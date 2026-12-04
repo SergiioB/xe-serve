@@ -853,6 +853,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         auto s = make_hadamard_signs(K, cfg_.had_seed, exp_sha, /*require_sha256=*/!exp_sha.empty());
         void* ds = l0_.alloc_device(s.size(), 64);
         l0_.h2d(ds, s.data(), s.size());
+        l0_.sync();  // the copy is asynchronous and s is freed at the end of this iteration
         signs_by_k_[K] = ds;
     }
 
@@ -1469,13 +1470,14 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
 
     // 2. Always maintain QSA Indexer compressed keys (even when pos < 2051!)
     launch_bf16_linear(x, lw.idx_qk_w, d_idx_qk_, M, 640, H);
-    l0_.launch(k_idx_qk_prep_, 5u, (uint32_t)M, 1, 64, 1, 1,
-               d_idx_qk_, d_positions_, d_inv_freq_, lw.idx_q_ln, d_idx_q_, lw.idx_raw_k_ring, M, cfg_.rms_norm_eps);
-
+    // Pool first: it reads the keys of a group started by an earlier chunk from the ring, which the prep kernel overwrites.
     uint32_t pool_wgs = (uint32_t)((M + 3) / 4);
     l0_.launch(k_idx_pool_, pool_wgs, 1, 1, 64, 1, 1,
                d_idx_qk_, lw.idx_raw_k_ring, d_inv_freq_, lw.idx_k_ln, lw.idx_k_pool,
                d_positions_, M, cfg_.rms_norm_eps);
+    l0_.launch(k_idx_qk_prep_, 5u, (uint32_t)M, 1, 64, 1, 1,
+               d_idx_qk_, d_positions_, d_inv_freq_, lw.idx_q_ln, d_idx_q_, lw.idx_raw_k_ring, M, cfg_.rms_norm_eps);
+
 
     // 3. Attention: exact dense shortcut for pos_max < 2051, exact QSA sparse beyond!
     if (!use_sparse) {
