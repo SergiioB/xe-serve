@@ -1,4 +1,5 @@
 #include "tokenizer.hpp"
+#include "gemma_tool_format.hpp"
 #include "json_mini.hpp"
 
 #include <algorithm>
@@ -966,7 +967,7 @@ std::string Tokenizer::StreamDecoder::push(int32_t id) {
     std::string chunk = tok_.decode_token_bytes(id, skip_special_);
     if (chunk.empty()) return "";
     pending_bytes_ += chunk;
-    if (!first_emitted_ && tok_.strip_leading_space_ && !pending_bytes_.empty() && pending_bytes_[0] == ' ') {
+    if (strip_initial_space_ && !first_emitted_ && tok_.strip_leading_space_ && !pending_bytes_.empty() && pending_bytes_[0] == ' ') {
         pending_bytes_.erase(0, 1);
     }
     if (pending_bytes_.empty()) return "";
@@ -1044,27 +1045,64 @@ bool Tokenizer::is_supported_role(const std::string& role) {
     return role == "system" || role == "user" || role == "assistant" || role == "tool" || role == "developer";
 }
 
+bool Tokenizer::supports_tool_calling(const std::string& model_family) const {
+    if (model_family == "inkling2_loop" || model_family == "inkling2") return false;
+    return model_family == "gemma4" || model_family == "qwen4_moe" || model_family == "qwen4_moe_text" ||
+           model_family == "qwen4" || model_family == "qwen3_5" || model_family == "qwen3_5_text" ||
+           model_family == "qwen3_next" || token_to_id("<|im_start|>") >= 0;
+}
+
 void Tokenizer::build_chat_spans(const std::string& model_family, const std::vector<ChatMessage>& messages,
                                  const ChatTemplateOptions& opt, std::vector<ChatSpan>& spans) const {
     const bool thinking = opt.enable_thinking && opt.effort != ThinkEffort::Off;
     const bool add_gen = opt.add_generation_prompt;
     spans.clear();
     // sp(): template-owned text, control tokens allowed. dt(): request text, control tokens disabled.
-    auto sp = [&](std::string s) { if (!s.empty()) spans.push_back({std::move(s), true}); };
-    auto dt = [&](const std::string& s) { if (!s.empty()) spans.push_back({s, false}); };
+    auto sp = [&](std::string s) { if (!s.empty()) spans.push_back({std::move(s), true, -1, 0}); };
+    auto dt = [&](const std::string& s) { if (!s.empty()) spans.push_back({s, false, -1, 0}); };
+    auto emit_qwen4_content = [&](const ChatMessage& msg) {
+        if (msg.parts.empty()) {
+            dt(msg.content);
+            return;
+        }
+        const int32_t vs_id = token_to_id("<|vision_start|>");
+        const int32_t im_id = token_to_id("<|image_pad|>");
+        const int32_t ve_id = token_to_id("<|vision_end|>");
+        for (const auto& part : msg.parts) {
+            if (part.kind == ChatContentPart::Kind::Text) {
+                dt(part.text);
+            } else if (part.kind == ChatContentPart::Kind::Image) {
+                if (vs_id >= 0 && im_id >= 0 && ve_id >= 0) {
+                    spans.push_back({"<|vision_start|>", true, vs_id, 1});
+                    if (part.num_image_tokens > 0) {
+                        spans.push_back({"<|image_pad|>", true, im_id, part.num_image_tokens});
+                    }
+                    spans.push_back({"<|vision_end|>", true, ve_id, 1});
+                } else {
+                    sp("<|vision_start|>");
+                    for (int k = 0; k < part.num_image_tokens; ++k) sp("<|image_pad|>");
+                    sp("<|vision_end|>");
+                }
+            }
+        }
+    };
 
+    if (!supports_tool_calling(model_family) && (!opt.tools_json.empty() ||
+        std::ranges::any_of(messages, [](const auto& m) { return m.role == "tool" || !m.tool_calls.empty(); }))) {
+        throw std::invalid_argument("tool calling is unavailable for model family '" + model_family + "'");
+    }
     if (model_family == "inkling2_loop" || model_family == "inkling2") {
         for (const auto& m : messages) {
-            if (m.role == "system") {
+            if (m.role == "system" || m.role == "developer") {
                 sp("<|message_system|><|content_text|>");
                 dt(m.content);
                 sp("<|end_message|>");
             }
         }
-        sp(std::string("<|message_system|><|content_text|>Thinking effort level: ") + (thinking ? "0.9" : "0.0") +
-           "<|end_message|>");
+        const char* effort = !thinking ? "0.0" : opt.effort == ThinkEffort::Low ? "0.3" :
+                             opt.effort == ThinkEffort::XHigh ? "1.0" : "0.9";
+        sp(std::string("<|message_system|><|content_text|>Thinking effort level: ") + effort + "<|end_message|>");
         for (const auto& m : messages) {
-            if (m.role == "system") continue;
             if (m.role == "user") {
                 sp("<|message_user|><|content_text|>");
                 dt(m.content);
@@ -1079,17 +1117,10 @@ void Tokenizer::build_chat_spans(const std::string& model_family, const std::vec
     }
 
     if (model_family == "gemma4") {
-        sp("<bos>");
-        for (const auto& m : messages) {
-            std::string role = (m.role == "assistant") ? "model" : m.role;
-            sp("<|turn>" + role + "\n");
-            dt(m.content);
-            sp("<turn|>\n");
-        }
-        if (add_gen) {
-            sp("<|turn>model\n");
-            sp(thinking ? "<|channel>thought\n" : "<|channel>thought\n<channel|>");
-        }
+        const auto tags = token_to_id("<|tool_call>") < 0 && token_to_id("<|call>") >= 0
+            ? xe2::GemmaToolTags{"<|call>", "<call|>", "<|response>", "<response|>"}
+            : xe2::GemmaToolTags{};
+        xe2::render_gemma_chat(messages, opt, tags, thinking, sp, dt);
         return;
     }
 
@@ -1210,7 +1241,7 @@ void Tokenizer::build_chat_spans(const std::string& model_family, const std::vec
             } else {
                 std::string role = (m.role == "developer") ? "system" : m.role;
                 sp("<|im_start|>" + role + "\n");
-                dt(m.content);
+                emit_qwen4_content(m);
             }
             sp("<|im_end|>\n");
         }
@@ -1422,6 +1453,12 @@ bool Tokenizer::chat_prompt_opens_thinking(const std::string& model_family, cons
 std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family, const ChatTemplateOptions& opt) const {
     if (!opt.add_generation_prompt || opt.tools_json.empty()) return "";
     if (chat_prompt_opens_thinking(model_family, opt)) return "";
+    if (model_family == "gemma4" && (opt.tool_choice_mode == "required" || opt.tool_choice_mode == "function")) {
+        const bool legacy = token_to_id("<|tool_call>") < 0 && token_to_id("<|call>") >= 0;
+        std::string prefix = legacy ? "<|call>call:" : "<|tool_call>call:";
+        if (opt.tool_choice_mode == "function") prefix += opt.tool_choice_name + "{";
+        return prefix;
+    }
     if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4") {
         if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
             return "<tool_call>\n<function=" + opt.tool_choice_name + ">\n";
@@ -1462,7 +1499,13 @@ std::string Tokenizer::apply_chat_template(
     std::vector<ChatSpan> spans;
     build_chat_spans(model_family, messages, opt, spans);
     std::string out;
-    for (const auto& s : spans) out += s.text;
+    for (const auto& s : spans) {
+        if (s.direct_count > 1) {
+            for (int k = 0; k < s.direct_count; ++k) out += s.text;
+        } else {
+            out += s.text;
+        }
+    }
     return out;
 }
 
@@ -1488,6 +1531,10 @@ std::vector<int32_t> Tokenizer::encode_chat(
     build_chat_spans(model_family, messages, opt, spans);
     std::vector<int32_t> out;
     for (const auto& s : spans) {
+        if (s.direct_count > 0 && s.direct_token >= 0) {
+            out.insert(out.end(), (size_t)s.direct_count, s.direct_token);
+            continue;
+        }
         auto v = encode(s.text, /*add_bos=*/false, /*allow_special=*/s.scaffold);
         out.insert(out.end(), v.begin(), v.end());
     }

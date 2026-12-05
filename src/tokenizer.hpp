@@ -12,12 +12,20 @@ struct ChatToolCall {
     std::string arguments_json; // canonical JSON object string, e.g. "{"city":"Madrid"}"
 };
 
+struct ChatContentPart {
+    enum class Kind { Text, Image };
+    Kind kind = Kind::Text;
+    std::string text;
+    int num_image_tokens = 0; // for Kind::Image: (grid_h / 2) * (grid_w / 2)
+};
+
 struct ChatMessage {
     std::string role;
     std::string content;
     std::string reasoning = {};                // assistant turns only: rendered inside the template's reasoning block
     std::string tool_call_id = {};             // tool turns only: correlates with preceding assistant.tool_calls[].id
     std::vector<ChatToolCall> tool_calls = {}; // assistant turns only
+    std::vector<ChatContentPart> parts = {};   // optional multimodal content parts (text + image placeholders)
 };
 
 struct ReasoningDelta {
@@ -27,6 +35,32 @@ struct ReasoningDelta {
 
 // Thinking-effort levels the chat templates can express (Qwen4: "Reasoning effort is set to <x>.").
 enum class ThinkEffort { Off = 0, Low = 1, High = 2, XHigh = 3 };
+
+inline const char* think_effort_name(ThinkEffort e) {
+    switch (e) {
+        case ThinkEffort::Off:   return "off";
+        case ThinkEffort::Low:   return "low";
+        case ThinkEffort::High:  return "high";
+        case ThinkEffort::XHigh: return "xhigh";
+    }
+    return "high";
+}
+
+// Parses CLI/API reasoning-effort tier strings (off|none|low|minimal|medium|high|xhigh|max|ultra).
+// Qwen4 native tiers are: off, low, high, xhigh (medium maps to high; minimal->low; max/ultra->xhigh).
+inline bool parse_think_effort_str(const std::string& raw, ThinkEffort& out) {
+    std::string k;
+    k.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (c <= ' ') continue;
+        k.push_back((c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : char(c));
+    }
+    if (k == "off" || k == "none" || k == "false" || k == "0" || k == "disabled") { out = ThinkEffort::Off; return true; }
+    if (k == "low" || k == "minimal") { out = ThinkEffort::Low; return true; }
+    if (k == "high" || k == "medium") { out = ThinkEffort::High; return true; }
+    if (k == "xhigh" || k == "max" || k == "ultra") { out = ThinkEffort::XHigh; return true; }
+    return false;
+}
 
 struct ChatTemplateOptions {
     bool add_generation_prompt = true;
@@ -54,6 +88,7 @@ public:
 
     // Message roles a request may carry. Anything else is refused by the HTTP layer before it can
     // reach a template: the role name is spliced into control-token scaffolding.
+    bool supports_tool_calling(const std::string& model_family) const;
     static bool is_supported_role(const std::string& role);
 
     std::vector<int32_t> encode(const std::string& text, bool add_bos = false, bool allow_special = true) const;
@@ -91,13 +126,14 @@ public:
     // Stateful UTF-8 streaming decoder (buffers incomplete multi-byte UTF-8 across tokens)
     class StreamDecoder {
     public:
-        explicit StreamDecoder(const Tokenizer& tok, bool skip_special = true)
-            : tok_(tok), skip_special_(skip_special) {}
+        explicit StreamDecoder(const Tokenizer& tok, bool skip_special = true, bool strip_initial_space = true)
+            : tok_(tok), skip_special_(skip_special), strip_initial_space_(strip_initial_space) {}
         std::string push(int32_t id);
         std::string finish();
     private:
         const Tokenizer& tok_;
         bool skip_special_ = true;
+        bool strip_initial_space_ = true;
         bool first_emitted_ = false;
         std::string pending_bytes_;
     };
@@ -106,6 +142,8 @@ public:
     class ReasoningSplitter {
     public:
         explicit ReasoningSplitter(const std::string& model_family, bool starts_in_thinking);
+        const std::string& start_tag() const { return start_tag_; }
+        const std::string& end_tag() const { return end_tag_; }
         ReasoningDelta push(int32_t id, const std::string& decoded_piece);
         ReasoningDelta finish();
     private:
@@ -145,7 +183,9 @@ private:
     // disabled so chat markup typed by a user can never become a control token.
     struct ChatSpan {
         std::string text;
-        bool scaffold;
+        bool scaffold = false;
+        int32_t direct_token = -1;
+        int direct_count = 0;
     };
     void build_chat_spans(const std::string& model_family, const std::vector<ChatMessage>& messages,
                           const ChatTemplateOptions& opt, std::vector<ChatSpan>& spans) const;

@@ -16,6 +16,29 @@ def http_get(base: str, path: str):
         return r.status, json.loads(r.read().decode("utf-8"))
 
 
+def http_metrics(base: str):
+    with urllib.request.urlopen(base + "/metrics", timeout=30) as r:
+        assert r.status == 200 and "version=0.0.4" in r.headers["Content-Type"]
+        rows = (line.split() for line in r.read().decode("utf-8").splitlines() if line and not line.startswith("#"))
+        return {name: float(value) for name, value in rows}
+
+
+def assert_http_metrics(before: dict, after: dict, usages: list[dict]):
+    delta = {name: value - before[name] for name, value in after.items()}
+    prompts = sum(u["prompt_tokens"] for u in usages)
+    cached = sum(u["prompt_tokens_details"]["cached_tokens"] for u in usages)
+    assert delta["xe_serve_prompt_tokens_total"] == prompts
+    assert delta["xe_serve_cached_tokens_total"] == cached
+    assert delta["xe_serve_prefill_tokens_total"] == prompts - cached
+    assert delta["xe_serve_generation_tokens_total"] == sum(u["completion_tokens"] for u in usages)
+    assert delta["xe_serve_decode_tokens_total"] == sum(max(0, u["completion_tokens"] - 1) for u in usages)
+    assert delta["xe_serve_prefill_seconds_total"] > 0
+    if delta["xe_serve_decode_tokens_total"] > 0:
+        assert delta["xe_serve_decode_seconds_total"] > 0
+    assert 0 <= delta["xe_serve_spec_accepted_tokens_total"] <= delta["xe_serve_spec_drafted_tokens_total"]
+    assert after["xe_serve_num_requests_running"] == after["xe_serve_num_requests_waiting"] == 0
+
+
 def http_post_json(base: str, path: str, payload: dict):
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(base + path, data=data, headers={"Content-Type": "application/json"})
@@ -108,10 +131,27 @@ def main():
             "seed": 42,
             "stream": False,
         }
+        metrics_before = http_metrics(base)
         st, r1 = http_post_json(base, "/v1/chat/completions", p1)
         assert st == 200
         m1 = r1["choices"][0]["message"]
         print(f"[PASS] non-stream: content={m1.get('content', '')[:80]!r} usage={r1['usage']}")
+
+        filtered = dict(p1, max_tokens=8, temperature=0.7,
+                        presence_penalty=1.5, frequency_penalty=0.25,
+                        repetition_penalty=1.15, min_p=0.05)
+        st, out = http_post_json(base, "/v1/chat/completions", filtered)
+        assert st == 200 and out["usage"]["completion_tokens"] > 0
+        for field, value in [("min_p", -0.01), ("min_p", 1.01),
+                             ("frequency_penalty", -2.01), ("presence_penalty", "1.5"),
+                             ("repetition_penalty", 0), ("repetition_penalty", 10.1)]:
+            try:
+                http_post_json(base, "/v1/chat/completions", dict(filtered, **{field: value}))
+            except urllib.error.HTTPError as error:
+                assert error.code == 400
+            else:
+                raise AssertionError(f"accepted invalid {field}={value!r}")
+        print("[PASS] sampling filters honored and invalid values rejected")
 
         p2 = {
             "model": mid,
@@ -125,6 +165,9 @@ def main():
         assert done and chunks > 0
         assert "\ufffd" not in reas2 and "\ufffd" not in cont2
         print(f"[PASS] SSE stream ({chunks} chunks, UTF-8 clean): content={cont2[:80]!r} usage={u2}")
+        assert u2 is not None
+        assert_http_metrics(metrics_before, http_metrics(base), [r1["usage"], u2])
+        print("[PASS] Prometheus accounting for JSON and SSE")
 
         st, r3 = http_post_json(base, "/v1/chat/completions", p1)
         assert st == 200 and r3["choices"][0]["message"] == m1, "State leak between consecutive requests!"
