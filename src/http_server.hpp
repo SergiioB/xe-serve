@@ -47,6 +47,13 @@ struct HttpServerConfig {
     int max_concurrent = 1;
     xe2::SamplingParams default_sampling;
     bool default_thinking = true;
+    // --metrics: serve Prometheus exposition text at GET /metrics. Without it /metrics answers
+    // 501 not_supported_error (same contract as llama.cpp).
+    bool metrics_enabled = false;
+    // Optional: number of requests currently queued inside the engine's batch scheduler
+    // (continuous batching, --max-concurrent > 1). When unset, xe_serve:requests_deferred falls
+    // back to the HTTP-layer slot-wait counter, which is only meaningful when max_concurrent == 1.
+    std::function<int()> queue_depth_probe;
 };
 
 int run_openai_http_server(

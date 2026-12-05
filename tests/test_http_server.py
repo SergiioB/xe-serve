@@ -16,6 +16,19 @@ def http_get(base: str, path: str):
         return r.status, json.loads(r.read().decode("utf-8"))
 
 
+def http_get_text(base: str, path: str):
+    with urllib.request.urlopen(base + path, timeout=30) as r:
+        return r.status, r.read().decode("utf-8")
+
+
+def metric_value(text: str, name: str) -> float:
+    """Parse one sample value out of Prometheus exposition text."""
+    for line in text.splitlines():
+        if line.startswith(name + " "):
+            return float(line.split()[1])
+    raise AssertionError(f"metric {name!r} missing from /metrics output")
+
+
 def http_post_json(base: str, path: str, payload: dict):
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(base + path, data=data, headers={"Content-Type": "application/json"})
@@ -175,6 +188,16 @@ def main():
             except urllib.error.HTTPError as e:
                 assert e.code == exp, f"Expected HTTP {exp}, got {e.code}"
 
+        # 4) /metrics is opt-in (llama.cpp contract): 501 without --metrics
+        if "--metrics" not in extra:
+            try:
+                urllib.request.urlopen(base + "/metrics", timeout=10)
+                raise AssertionError("Expected HTTP 501 for /metrics without --metrics")
+            except urllib.error.HTTPError as e:
+                assert e.code == 501, f"Expected HTTP 501, got {e.code}"
+                assert json.load(e)["error"]["type"] == "not_supported_error"
+            print("[PASS] /metrics answers 501 without --metrics")
+
         # Confirm server is still healthy after all adversarial inputs
         st, h_after = http_get(base, "/health")
         assert st == 200 and h_after.get("status") == "ok"
@@ -189,6 +212,83 @@ def main():
             raise AssertionError("Server did not shut down cleanly on SIGTERM within 10s")
         assert rc == 0, f"Expected clean SIGTERM exit code 0, got {rc}"
         print(f"[PASS] clean SIGTERM shutdown (rc={rc})")
+
+    # Second phase: a fresh server started with --metrics must expose the full Prometheus surface.
+    metrics_endpoint_checks(args, extra)
+
+
+def metrics_endpoint_checks(args, extra):
+    """Start a second server with --metrics and verify counters/gauges end-to-end."""
+    m_port = args.port
+    base2 = f"http://127.0.0.1:{m_port}"
+    cmd = [
+        args.bin, "serve", "--device", str(args.device), "--model", args.model,
+        "--host", "127.0.0.1", "--port", str(m_port), "--max-seq", str(args.max_seq),
+        "--metrics",
+    ] + extra
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        t0 = time.time()
+        ready = False
+        while time.time() - t0 < 180:
+            if proc.poll() is not None:
+                raise RuntimeError(f"Server exited early (rc={proc.returncode}):\n{proc.stdout.read()}")
+            try:
+                st, _ = http_get(base2, "/health")
+                if st == 200:
+                    ready = True
+                    break
+            except Exception:
+                time.sleep(0.3)
+        if not ready:
+            raise RuntimeError("metrics server did not become ready within 180s")
+        print(f"[PASS] metrics server ready ({time.time() - t0:.2f}s)")
+
+        st, text0 = http_get_text(base2, "/metrics")
+        assert st == 200
+        assert "# TYPE xe_serve:prompt_tokens_total counter" in text0
+        assert metric_value(text0, "xe_serve:prompt_tokens_total") == 0
+        assert metric_value(text0, "xe_serve:tokens_predicted_total") == 0
+        for name in ("xe_serve:prompt_tokens_seconds", "xe_serve:predicted_tokens_seconds",
+                     "xe_serve:requests_processing", "xe_serve:requests_deferred"):
+            assert ("# TYPE " + name + " gauge") in text0, f"missing gauge {name}"
+
+        st, models = http_get(base2, "/v1/models")
+        mid = models["data"][0]["id"]
+        st, r = http_post_json(base2, "/v1/chat/completions", {
+            "model": mid,
+            "messages": [{"role": "user", "content": "Reply with exactly one short sentence."}],
+            "max_tokens": 32,
+            "seed": 42,
+            "stream": False,
+        })
+        assert st == 200
+
+        st, text1 = http_get_text(base2, "/metrics")
+        assert st == 200
+        usage = r["usage"]
+        cached = usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)
+        # Prompt tokens reused from cache have a separate counter.
+        assert metric_value(text1, "xe_serve:prompt_tokens_total") == usage["prompt_tokens"] - cached
+        assert metric_value(text1, "xe_serve:prompt_tokens_cached_total") == cached
+        assert metric_value(text1, "xe_serve:tokens_predicted_total") == usage["completion_tokens"]
+        assert metric_value(text1, "xe_serve:prompt_seconds_total") > 0
+        assert metric_value(text1, "xe_serve:n_tokens_max") == usage["total_tokens"]
+        if usage["completion_tokens"] > 1:
+            assert metric_value(text1, "xe_serve:tokens_predicted_seconds_total") > 0
+            assert metric_value(text1, "xe_serve:predicted_tokens_seconds") > 0
+        print(f"[PASS] /metrics after 1 completion: prompt={usage['prompt_tokens'] - cached} "
+              f"cached={cached} gen={usage['completion_tokens']}")
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            rc = proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise AssertionError("metrics server did not shut down cleanly on SIGTERM within 10s")
+        assert rc == 0, f"Expected clean SIGTERM exit code 0, got {rc}"
+        print(f"[PASS] metrics server clean SIGTERM shutdown (rc={rc})")
 
 
 if __name__ == "__main__":

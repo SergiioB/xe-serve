@@ -41,6 +41,26 @@ Or run a quick single-turn CLI chat without starting a server:
 
 > **Linux GPU permissions:** If `./install.sh` warns about `/dev/dri/renderD128`, run `sudo usermod -aG render,video $USER && newgrp render`.
 
+### Prometheus metrics
+
+Add `--metrics` to the server command, then scrape `http://127.0.0.1:8000/metrics`.
+The endpoint serves Prometheus text format 0.0.4. Without the flag it returns HTTP
+`501` with error type `not_supported_error`.
+
+Every metric name starts with `xe_serve:`. Totals reset on server restart.
+
+| Metric | Meaning |
+|---|---|
+| `prompt_tokens_total`, `prompt_tokens_cached_total` | Prompt tokens processed by the backend and prompt tokens reused from the prefix cache, respectively |
+| `prompt_seconds_total`, `tokens_predicted_seconds_total` | Cumulative backend prefill and decode durations in seconds |
+| `tokens_predicted_total` | Generated tokens |
+| `spec_decode_num_draft_tokens_total`, `spec_decode_num_accepted_tokens_total` | Proposed and accepted speculative tokens |
+| `n_tokens_max` | Largest prompt plus completion token count recorded since startup |
+| `prompt_tokens_seconds`, `predicted_tokens_seconds` | Prefill and decode throughput for the latest recorded completion, in tokens per second. A phase with no work reports zero |
+| `requests_processing`, `requests_deferred` | Generation requests in flight and requests waiting for a slot. With Qwen4 continuous batching, deferred requests come from the scheduler queue |
+
+Run the HTTP metrics checks with a fake backend using the GPU-free build command in [`tests/test_metrics_http.cpp`](tests/test_metrics_http.cpp).
+
 ---
 
 ---
@@ -312,7 +332,7 @@ hf download SergiioB/Qwen3.8-27B-DFlash2-XeBit4 --local-dir ./models/qwen38-dfla
 - **Greedy speculative exactness:**
   - `Qwen3.8-27B-XeBit4` & `XeBit3` (128 tok): Serial `--dpas-m1 --greedy` vs `--dflash2 --greedy` **identical (`ndiff = 0`)**.
   - `Nanbeige4.3-33B` (64 & 128 tok): Serial `--greedy` vs `--suffix-draft 4 --greedy` **identical (`ndiff = 0`)**.
-- **Reproducible harnesses:** [`tests/bench_suite.py`](tests/bench_suite.py) (standardized Code/Math/Explain benchmark runner) and [`tests/test_http_server.py`](tests/test_http_server.py) (end-to-end OpenAI HTTP/SSE, UTF-8, state reset, stop-string holdback, crash resistance `413`/`400`/`404`, and `SIGTERM rc=0`).
+- **Reproducible harnesses:** [`tests/bench_suite.py`](tests/bench_suite.py) (standardized Code/Math/Explain benchmark runner) and [`tests/test_http_server.py`](tests/test_http_server.py) (end-to-end OpenAI HTTP/SSE, UTF-8, state reset, stop-string holdback, crash resistance `413`/`400`/`404`, metrics opt-in and accounting, and `SIGTERM rc=0`).
 - **Claim boundary:** All throughput numbers were measured live on **1× Intel Arc Pro B70 (`bmg_g31`, 32 GB, 230 W)**. Arc Pro B50 (`16 GB`, `bmg_g21`) and B60 (`24 GB`, `bmg_g21`) entries reflect 0-spill AOT `bmg_g21` compilation plus measured GPU allocations and the 1.00 GiB reserve guard, not live B50/B60 silicon runs.
 
 ---
