@@ -21,6 +21,7 @@
 #include <ctime>
 #include <iomanip>
 #include <iostream>
+#include <locale>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -68,16 +69,22 @@ std::string build_cors_headers(const std::string& cors_origin) {
            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
 }
 
-void send_http_json(int fd, int status, const char* status_text, const std::string& body,
-                    const std::string& cors_origin) {
+void send_http_response(int fd, int status, const char* status_text, const char* content_type,
+                        const std::string& body, const std::string& cors_origin) {
     std::ostringstream oss;
+    oss.imbue(std::locale::classic());
     oss << "HTTP/1.1 " << status << " " << status_text << "\r\n"
-        << "Content-Type: application/json; charset=utf-8\r\n"
+        << "Content-Type: " << content_type << "\r\n"
         << "Content-Length: " << body.size() << "\r\n"
         << build_cors_headers(cors_origin)
         << "Connection: close\r\n\r\n"
         << body;
     send_str(fd, oss.str());
+}
+
+void send_http_json(int fd, int status, const char* status_text, const std::string& body,
+                    const std::string& cors_origin) {
+    send_http_response(fd, status, status_text, "application/json; charset=utf-8", body, cors_origin);
 }
 
 void send_http_error(int fd, int status, const char* status_text, const std::string& message,
@@ -98,6 +105,91 @@ bool send_sse_headers(int fd, const std::string& cors_origin) {
         "\r\n";
     return send_str(fd, hdr);
 }
+
+struct ServerMetrics {
+    // A scrape sees the totals and both throughput gauges from the same set of completions.
+    std::mutex totals_mu;
+    uint64_t prompt_tokens = 0;
+    uint64_t cached_tokens = 0;
+    double prompt_seconds = 0;
+    uint64_t predicted_tokens = 0;
+    double predicted_seconds = 0;
+    uint64_t draft_tokens = 0;
+    uint64_t accepted_tokens = 0;
+    uint64_t n_tokens_max = 0;
+    double last_prompt_tps = 0;
+    double last_decode_tps = 0;
+    std::atomic<int> in_flight{0};
+    std::atomic<int> slot_waiters{0};
+
+    void record(const GenerateStats& st) {
+        const int prompt = std::max(0, st.prompt_tokens);
+        const int generated = std::max(0, st.completion_tokens);
+        // A queued request cancelled before admission returns empty stats.
+        if (prompt == 0 && generated == 0) return;
+
+        const int cached = std::clamp(st.cached_tokens, 0, prompt);
+        const int prefilled = prompt - cached;
+        const double prefill_ms = std::isfinite(st.prefill_ms) ? std::max(0.0, st.prefill_ms) : 0.0;
+        const double decode_ms = std::isfinite(st.decode_ms) ? std::max(0.0, st.decode_ms) : 0.0;
+
+        std::lock_guard<std::mutex> lock(totals_mu);
+        prompt_tokens += prefilled;
+        cached_tokens += cached;
+        prompt_seconds += prefill_ms / 1000.0;
+        predicted_tokens += generated;
+        predicted_seconds += decode_ms / 1000.0;
+        draft_tokens += std::max(0, st.spec_drafted);
+        accepted_tokens += std::max(0, st.spec_accepted);
+        n_tokens_max = std::max(n_tokens_max, static_cast<uint64_t>(prompt) + generated);
+        last_prompt_tps = prefill_ms > 0 ? 1000.0 * prefilled / prefill_ms : 0.0;
+        last_decode_tps = decode_ms > 0 ? 1000.0 * generated / decode_ms : 0.0;
+    }
+
+    std::string render(int processing, int deferred) {
+        std::ostringstream out;
+        out.imbue(std::locale::classic());
+        out << std::setprecision(15);
+        auto sample = [&](const char* name, const char* type, const char* help, auto value) {
+            const std::string metric = std::string("xe_serve:") + name;
+            out << "# HELP " << metric << ' ' << help << '\n'
+                << "# TYPE " << metric << ' ' << type << '\n'
+                << metric << ' ' << value << '\n';
+        };
+
+        std::lock_guard<std::mutex> lock(totals_mu);
+        sample("prompt_tokens_total", "counter", "Number of prompt tokens processed, excluding prefix-cache hits.", prompt_tokens);
+        sample("prompt_tokens_cached_total", "counter", "Number of prompt tokens served from the prefix cache.", cached_tokens);
+        sample("prompt_seconds_total", "counter", "Total time spent processing prompts, in seconds.", prompt_seconds);
+        sample("tokens_predicted_total", "counter", "Number of generated tokens.", predicted_tokens);
+        sample("tokens_predicted_seconds_total", "counter", "Total time spent generating tokens, in seconds.", predicted_seconds);
+        sample("spec_decode_num_draft_tokens_total", "counter", "Number of speculative-decoding draft tokens proposed.", draft_tokens);
+        sample("spec_decode_num_accepted_tokens_total", "counter", "Number of speculative-decoding draft tokens accepted.", accepted_tokens);
+        sample("n_tokens_max", "counter", "High-water mark of prompt plus generated tokens.", n_tokens_max);
+        sample("prompt_tokens_seconds", "gauge", "Prefill throughput of the last completed request, in tokens/s.", last_prompt_tps);
+        sample("predicted_tokens_seconds", "gauge", "Generation throughput of the last completed request, in tokens/s.", last_decode_tps);
+        sample("requests_processing", "gauge", "Number of generation requests in flight outside the slot queue.", processing);
+        sample("requests_deferred", "gauge", "Number of requests waiting for an engine slot.", deferred);
+        return out.str();
+    }
+};
+
+class ScopedRequestCount {
+public:
+    ScopedRequestCount(std::atomic<int>& count, bool enabled) : count_(enabled ? &count : nullptr) {
+        if (count_) count_->fetch_add(1, std::memory_order_relaxed);
+    }
+
+    ~ScopedRequestCount() {
+        if (count_) count_->fetch_sub(1, std::memory_order_relaxed);
+    }
+
+    ScopedRequestCount(const ScopedRequestCount&) = delete;
+    ScopedRequestCount& operator=(const ScopedRequestCount&) = delete;
+
+private:
+    std::atomic<int>* count_;
+};
 
 struct HttpRequest {
     std::string method;
@@ -1039,9 +1131,11 @@ int run_openai_http_server(
               << " | family=" << cfg.model_family
               << " | max_seq=" << cfg.max_seq
               << " | max_concurrent=" << cfg.max_concurrent << "\n"
-              << "[http] Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions\n"
+              << "[http] Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions"
+              << (cfg.metrics_enabled ? ", GET /metrics" : "") << "\n"
               << std::flush;
 
+    ServerMetrics metrics;
     std::mutex gpu_mu;
     std::mutex conn_mu;
     std::condition_variable drain_cv;
@@ -1108,6 +1202,24 @@ int run_openai_http_server(
                                    ",\"object\":\"model\",\"created\":" + std::to_string(created) +
                                    ",\"owned_by\":\"xe-serve\"}]}";
                 send_http_json(cfd, 200, "OK", body, cfg.cors_origin);
+                return;
+            }
+
+            if (req.method == "GET" && req.path == "/metrics") {
+                if (!cfg.metrics_enabled) {
+                    send_http_error(cfd, 501, "Not Implemented",
+                        "Metrics endpoint is disabled; restart the server with --metrics to enable it",
+                        cfg.cors_origin, "not_supported_error");
+                    return;
+                }
+                const int deferred = cfg.queue_depth_probe
+                                         ? std::max(0, cfg.queue_depth_probe())
+                                         : metrics.slot_waiters.load(std::memory_order_relaxed);
+                // Batched requests enter generate_fn before they wait for a scheduler slot.
+                const int in_flight = metrics.in_flight.load(std::memory_order_relaxed);
+                const int processing = std::max(0, in_flight - (cfg.queue_depth_probe ? deferred : 0));
+                send_http_response(cfd, 200, "OK", "text/plain; version=0.0.4; charset=utf-8",
+                                   metrics.render(processing, deferred), cfg.cors_origin);
                 return;
             }
 
@@ -1247,7 +1359,10 @@ int run_openai_http_server(
                 long long created = (long long)std::time(nullptr);
 
                 std::unique_lock<std::mutex> lock(gpu_mu, std::defer_lock);
-                if (cfg.max_concurrent <= 1) lock.lock();
+                if (cfg.max_concurrent <= 1) {
+                    ScopedRequestCount waiting(metrics.slot_waiters, cfg.metrics_enabled);
+                    lock.lock();
+                }
 
                 if (stream && !send_sse_headers(cfd, cfg.cors_origin)) {
                     return;
@@ -1379,6 +1494,7 @@ int run_openai_http_server(
 
                 GenerateStats stats;
                 try {
+                    ScopedRequestCount processing(metrics.in_flight, cfg.metrics_enabled);
                     stats = generate_fn(greq, [&](int32_t tid) -> bool {
                         if (stop_requested()) return false;
                         if ((++cb_tok_count & 3) == 0 && peer_disconnected()) return false;
@@ -1400,6 +1516,7 @@ int run_openai_http_server(
                         std::string piece = sdec.push(tid);
                         return feed_visible(tid, piece);
                     });
+                    if (cfg.metrics_enabled) metrics.record(stats);
                 } catch (const std::exception& e) {
                     if (!stream) {
                         send_http_error(cfd, 500, "Internal Server Error", e.what(), cfg.cors_origin, "server_error");

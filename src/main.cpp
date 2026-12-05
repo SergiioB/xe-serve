@@ -15,6 +15,7 @@
 #include "tokenizer.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -1450,6 +1451,8 @@ public:
         int cur_pos = 0;
         int cur_tok = 0;
         int completion_tokens = 0;
+        int spec_drafted = 0;
+        int spec_accepted = 0;
         bool prefilling = true;
         bool finished = false;
         bool mtp_ready = false;
@@ -1513,6 +1516,7 @@ public:
     std::mutex mu_;
     std::condition_variable cv_;
     std::deque<std::shared_ptr<Job>> pending_;
+    std::atomic<int> queued_{0}; // jobs awaiting a free slot (exposed via queued_jobs() for /metrics)
     bool stop_ = false;
     std::thread worker_;
 
@@ -1534,11 +1538,15 @@ public:
         if (worker_.joinable()) worker_.join();
     }
 
+    // Jobs queued and waiting for a free slot (drives the HTTP server's xe_serve:requests_deferred).
+    int queued_jobs() const { return queued_.load(std::memory_order_relaxed); }
+
     GenerateStats submit(const GenerateRequest& req, TokenCallback cb) {
         auto job = std::make_shared<Job>(req, std::move(cb));
         {
             std::lock_guard<std::mutex> lk(mu_);
             pending_.push_back(job);
+            queued_.fetch_add(1, std::memory_order_relaxed);
         }
         cv_.notify_one();
         auto cancel_and_wait = [&]() -> GenerateStats {
@@ -1619,6 +1627,8 @@ private:
                        ? std::chrono::duration<double, std::milli>(now - j->t_dec0).count()
                        : 0.0;
         st.finish_reason = j->finish_reason;
+        st.spec_drafted = j->spec_drafted;
+        st.spec_accepted = j->spec_accepted;
         free_slots.push_back(j->slot_id);
         j->finish_with_stats(st);
     }
@@ -1651,6 +1661,7 @@ private:
                 for (auto it = pending_.begin(); it != pending_.end();) {
                     if ((*it)->cancelled.load(std::memory_order_relaxed)) {
                         (*it)->finish_reason = "stop";
+                        queued_.fetch_sub(1, std::memory_order_relaxed);
                         (*it)->finish_with_stats(GenerateStats{});
                         it = pending_.erase(it);
                     } else {
@@ -1660,6 +1671,7 @@ private:
                 while (!pending_.empty() && !free_slots.empty()) {
                     auto job = pending_.front();
                     pending_.pop_front();
+                    queued_.fetch_sub(1, std::memory_order_relaxed);
                     const bool want_mtp = (active.empty() && mtp_k_ > 0 && engine_.cfg_.has_mtp);
                     const bool pc_on = (prefix_cache_ != nullptr && prefix_cache_->enabled());
 
@@ -1952,6 +1964,8 @@ private:
                     }
                 }
                 engine_.commit_verify(v_toks.data(), j->cur_pos, 1 + n_acc);
+                j->spec_drafted += k_want;
+                j->spec_accepted += n_acc;
                 if (slot_live_[(size_t)j->slot_id].valid) {
                     auto& stoks = slot_live_[(size_t)j->slot_id].tokens;
                     for (int cc = 0; cc < 1 + n_acc; ++cc) stoks.push_back(v_toks[cc]);
@@ -2767,6 +2781,7 @@ static void print_usage() {
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--cors-origin <origin>] [--force-spirv] [--stop-on-eos] [--version]\n\n"
+        "  --metrics  Enable the Prometheus GET /metrics endpoint in serve mode.\n\n"
         "Supported models (fail-closed DNR-014):\n"
         "  - Qwen3.5 / Qwen3.8 Hybrid (XeBit4, XeBit3.6m, XeBit3) + optional --dflash2\n"
         "  - Inkling-2-Mini (native NVFP4 / MXFP8) + built-in --dspark 1..7\n"
@@ -2817,6 +2832,7 @@ static int run_main(int argc, char** argv) {
     bool dpas_m1 = false;
     bool force_spirv = false;
     bool stop_on_eos = false;
+    bool metrics_enabled = false;
     bool force_greedy = false;
     bool enable_thinking = true;
     bool prefix_cache_enabled = true;
@@ -2859,6 +2875,7 @@ static int run_main(int argc, char** argv) {
         else if (a == "serve" && i == 1) serve_mode = true;
         else if (a == "--serve") serve_mode = true;
         else if (a == "--host") host = next_val(a, i);
+        else if (a == "--metrics") metrics_enabled = true;
         else if (a == "--port") port = parse_int(a, next_val(a, i));
         else if (a == "--served-model-name") served_model_name = next_val(a, i);
         else if (a == "--model") model_dir = next_val(a, i);
@@ -3146,6 +3163,7 @@ static int run_main(int argc, char** argv) {
             hcfg.max_concurrent = max_concurrent;
             hcfg.default_sampling = sp;
             hcfg.default_thinking = enable_thinking;
+            hcfg.metrics_enabled = metrics_enabled;
             xe2::Q4PrefixCache prefix_cache(prefix_cache_enabled, prefix_cache_mb);
             std::printf("[prefix-cache] %s (live-slot reuse%s)\n",
                         prefix_cache.enabled() ? "enabled" : "disabled",
@@ -3154,6 +3172,7 @@ static int run_main(int argc, char** argv) {
                             : (prefix_cache.enabled() ? " only, host LRU=0 MiB" : ""));
             if (max_concurrent > 1) {
                 Qwen4BatchScheduler<xe2::Qwen4TPGroup> sched(tp_engine, max_concurrent, chunk, mtp_k, eos_ids, &prefix_cache);
+                hcfg.queue_depth_probe = [&sched]() { return sched.queued_jobs(); };
                 return run_openai_http_server(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     return sched.submit(req, std::move(cb));
                 });
@@ -3191,6 +3210,7 @@ static int run_main(int argc, char** argv) {
         hc.max_seq = max_seq;
         hc.default_sampling = sp;
         hc.default_thinking = (model_type != "gemma4") ? enable_thinking : false;
+        hc.metrics_enabled = metrics_enabled;
         return hc;
     };
 
@@ -3263,6 +3283,7 @@ static int run_main(int argc, char** argv) {
                             : (prefix_cache.enabled() ? " only, host LRU=0 MiB" : ""));
             if (max_concurrent > 1) {
                 Qwen4BatchScheduler<xe2::Qwen4Engine> sched(engine, max_concurrent, chunk, mtp_k, eos_ids, &prefix_cache);
+                hcfg.queue_depth_probe = [&sched]() { return sched.queued_jobs(); };
                 return run_openai_http_server(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     return sched.submit(req, std::move(cb));
                 });
