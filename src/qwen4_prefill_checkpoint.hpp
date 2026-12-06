@@ -10,6 +10,7 @@ class Q4PrefillCheckpoint {
     Q4PrefixCache* cache_;
     const std::vector<int>& prompt_;
     int position_ = 0;
+    bool clamp_for_save_ = false;
 
     template <class Capture>
     void maybe_save(int pos, Capture capture) const {
@@ -23,15 +24,32 @@ class Q4PrefillCheckpoint {
     }
 
 public:
+    // `position_` is the snapshot length: the prompt minus its final token, because a restore needs
+    // at least one token forwarded to produce fresh logits.
+    //
+    // It used to also clamp the chunk size so that `pos` would land exactly on it and `save()` would
+    // fire. That forced the last chunk to end at n_prompt - 1 on every request with a cache budget,
+    // regrouping the GDN recurrence and changing cold-run outputs that restore nothing. The Tier-2
+    // tail checkpoint now provides the same reuse at a natural 64-row boundary, so the clamp is only
+    // kept for prompts too short to reach one, where no other boundary exists.
     Q4PrefillCheckpoint(Q4PrefixCache* cache, const std::vector<int>& prompt, int cached_tokens)
         : cache_(cache), prompt_(prompt) {
         const int length = static_cast<int>(prompt.size());
-        if (cache_ && cache_->should_save(length, cached_tokens)) position_ = length >= 33 ? length - 1 : length;
+        if (cache_ && cache_->should_save(length, cached_tokens)) {
+            position_ = length >= 33 ? length - 1 : length;
+            // Below the tail checkpoint's margin there is no natural boundary to use instead, so the
+            // forced boundary stays. Such a prompt fits in one chunk anyway, so the regrouping is
+            // invisible to the recurrence.
+            clamp_for_save_ = length <= Tier2CheckpointPlan::kTailMargin;
+        }
     }
 
+    // Chunk size for the chunk starting at `pos`. Natural (the caller's cap, bounded by the prompt
+    // end) except for a short prompt that still needs its forced save boundary.
     int chunk_size(int pos, int limit) const {
-        const int end = position_ > pos ? position_ : static_cast<int>(prompt_.size());
-        return std::min(limit, end - pos);
+        const int natural = std::min(limit, static_cast<int>(prompt_.size()) - pos);
+        if (!clamp_for_save_ || position_ <= pos) return natural;
+        return std::min(natural, position_ - pos);
     }
 
     template <class Engine>
