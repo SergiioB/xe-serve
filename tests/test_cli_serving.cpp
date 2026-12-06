@@ -3,6 +3,7 @@
 #include "../src/qwen4_prefill_checkpoint.hpp"
 
 #include <cassert>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -33,6 +34,46 @@ int main() {
     std::ofstream(config) << R"({"chat":true,"max_tokens":5})";
     args = merge({"exe", "--config", config});
     assert((args == std::vector<std::string>{"exe", "--repl", "--max-tokens", "5"}));
+    // --moe-cache-slots takes <N|auto|off> as one value; a JSON config must spell it as a string.
+    std::ofstream(config) << R"({"moe_cache_slots":"auto","vram_cap":9.5})";
+    assert((merge({"exe", "--config", config}) ==
+            std::vector<std::string>{"exe", "--moe-cache-slots", "auto", "--vram-cap", "9.5"}));
+    assert((merge({"exe", "--config", config, "--moe-cache-slots", "128"}) ==
+            std::vector<std::string>{"exe", "--vram-cap", "9.5", "--moe-cache-slots", "128"}));
+    assert((merge({"exe", "--moe-cache-slots", "off", "--prompt", "hi"}) ==
+            std::vector<std::string>{"exe", "--moe-cache-slots", "off", "--prompt", "hi"}));
+    std::ofstream(config) << R"({"kv_quant":"int8"})";
+    assert((merge({"exe", "--config", config}) ==
+            std::vector<std::string>{"exe", "--kv-quant", "int8"}));
+    assert((merge({"exe", "--config", config, "--kv-quant", "bf16"}) ==
+            std::vector<std::string>{"exe", "--kv-quant", "bf16"}));
+    std::ofstream(config) << R"({"moe_cache_slots":128})";
+    {
+        bool rejected = false;
+        try { merge({"exe", "--config", config}); } catch (const std::invalid_argument&) { rejected = true; }
+        assert(rejected);
+    }
+    // --moe-cache-policy (global|per-layer|rrip) and --moe-host-gb (<GiB|auto>) take one value each; a JSON config spells
+    // --moe-host-gb as a string, like --moe-cache-slots.
+    std::ofstream(config) << R"({"moe_cache_slots":"auto","moe_cache_policy":"per-layer","moe_host_gb":"4.5"})";
+    assert((merge({"exe", "--config", config}) ==
+            std::vector<std::string>{"exe", "--moe-cache-policy", "per-layer", "--moe-cache-slots", "auto", "--moe-host-gb", "4.5"}));
+    assert((merge({"exe", "--config", config, "--moe-cache-policy", "global", "--moe-host-gb", "auto"}) ==
+            std::vector<std::string>{"exe", "--moe-cache-slots", "auto", "--moe-cache-policy", "global", "--moe-host-gb", "auto"}));
+    assert((merge({"exe", "--moe-cache-policy", "global", "--moe-host-gb", "8", "--prompt", "hi"}) ==
+            std::vector<std::string>{"exe", "--moe-cache-policy", "global", "--moe-host-gb", "8", "--prompt", "hi"}));
+    std::ofstream(config) << R"({"moe_cache_policy":"rrip"})";
+    assert((merge({"exe", "--config", config}) ==
+            std::vector<std::string>{"exe", "--moe-cache-policy", "rrip"}));
+    std::ofstream(config) << R"({"moe_cache_policy":"global"})";
+    assert((merge({"exe", "--config", config, "--moe-cache-policy", "rrip"}) ==
+            std::vector<std::string>{"exe", "--moe-cache-policy", "rrip"}));
+    for (const char* invalid : {R"({"moe_cache_policy":3})", R"({"moe_host_gb":4})", R"({"moe_host_gb":true})"}) {
+        std::ofstream(config) << invalid;
+        bool rejected = false;
+        try { merge({"exe", "--config", config}); } catch (const std::invalid_argument&) { rejected = true; }
+        assert(rejected);
+    }
     assert((merge({"exe", "--prompt", "--config"}) == std::vector<std::string>{"exe", "--prompt", "--config"}));
     for (const char* invalid : {R"({"max_tokens":"1"})", R"({"unknown":1})", R"({"think":true,"no_think":true})",
                                 R"({"max_tokens":3.5})", R"({"max_tokens":3} garbage)"}) {
@@ -125,4 +166,5 @@ int main() {
     const auto dflash_match = cache.find_best(prompt, false, true);
     assert(dflash_target.snapshots == 1 && dflash_match && dflash_match->tokens.size() == prompt.size() - 1);
     assert(dflash_match->df_k_cache.at(0).at(1) == 2 && dflash_match->df_v_cache.at(0).at(1) == 4);
+    std::printf("TEST-CLI-SERVING-PASS\n");
 }

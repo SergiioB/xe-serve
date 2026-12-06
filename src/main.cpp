@@ -22,6 +22,7 @@
 #include "cli_repl.hpp"
 #include "qwen4_prefill_checkpoint.hpp"
 #include "qwen4_interleave_policy.hpp"
+#include <cmath>
 #include <optional>
 #include "tokenizer.hpp"
 
@@ -1451,15 +1452,6 @@ static int run_inkling2_dspark_session(xe2::Inkling2Engine& engine,
 // How often a waiting HTTP thread re-checks whether its client is still there (see submit()).
 static constexpr std::chrono::milliseconds kAbortProbeInterval{250};
 
-// The system-boundary split a request's own prefill runs with (0: none), i.e. what the Tier-2 prefix
-// cache's find_best must hold stored snapshots to for a bit-exact restore (qwen4_prefix_cache.hpp).
-static int q4_request_split(const std::vector<int>& prompt, int system_prefix_tokens) {
-    const int n_prompt = (int)prompt.size();
-    return (system_prefix_tokens >= xe2::Tier2CheckpointPlan::kMinSystemPrefix && system_prefix_tokens < n_prompt)
-               ? system_prefix_tokens
-               : 0;
-}
-
 // =========================================================================
 
 // Builds prompt-level Qwen4VisionContext on the GPU-owning thread for multimodal requests.
@@ -1877,7 +1869,7 @@ private:
                     int snap_len = 0;
                     if (pc_on) {
                         snap = prefix_cache_->find_best(job->req.prompt_ids, want_mtp, false,
-                                                        q4_request_split(job->req.prompt_ids, job->req.system_prefix_tokens));
+                                                        xe2::q4_request_split(job->req.prompt_ids, job->req.system_prefix_tokens));
                         if (snap) snap_len = (int)snap->tokens.size();
                     }
 
@@ -2354,7 +2346,7 @@ static int run_qwen4_session(EngineT& engine,
     const bool pc_on = (!has_vision && prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
     if (pc_on) {
         int live_len = live_state ? live_state->match_strict_prefix(prompt, use_mtp_early, false) : 0;
-        auto snap = prefix_cache->find_best(prompt, use_mtp_early, false, q4_request_split(prompt, system_prefix_tokens));
+        auto snap = prefix_cache->find_best(prompt, use_mtp_early, false, xe2::q4_request_split(prompt, system_prefix_tokens));
         int snap_len = snap ? (int)snap->tokens.size() : 0;
         if (live_len >= snap_len && live_len > 0) {
             if (io.stats) io.stats->prefix_result = PrefixCacheResult::Live;
@@ -2403,6 +2395,33 @@ static int run_qwen4_session(EngineT& engine,
     const xe2::Q4PrefillCheckpoint checkpoint((pc_on && plan.system_len == 0) ? prefix_cache : nullptr, prompt, cached_tokens);
     while (pos < n_prompt) {
         if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
+        if (engine.can_layer_major_prefill() && !use_mtp && !has_vision && !pc_on) {
+            const bool want_full_logits = (!dump_logits_path.empty() || (do_sample && !use_gpu_topk));
+            int lm_out_tok = 0;
+            const int lm_done = engine.forward_prefill_layer_major(&prompt[pos], pos, n_prompt - pos, prefill_chunk,
+                                                                   &lm_out_tok, /*compute_lm_head=*/true,
+                                                                   want_full_logits ? logits_host.data() : nullptr,
+                                                                   /*compute_topk=*/use_gpu_topk,
+                                                                   io.abort_probe);
+            if (lm_done > 0) pos += lm_done;
+            if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
+            if (lm_done > 0) {
+                if (pos < n_prompt) continue;
+                if (!dump_logits_path.empty()) {
+                    std::ofstream ofs(dump_logits_path, std::ios::binary);
+                    ofs.write(reinterpret_cast<const char*>(logits_host.data()), (size_t)vocab_size * sizeof(float));
+                }
+                if (!do_sample) {
+                    first_tok = lm_out_tok;
+                } else if (use_gpu_topk) {
+                    engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
+                    first_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+                } else {
+                    first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
+                }
+                break;
+            }
+        }
         const int chunk = (plan.system_len > 0)
             ? plan.clamp_chunk_end(pos, std::min(prefill_chunk, n_prompt - pos))
             : checkpoint.chunk_size(pos, prefill_chunk);
@@ -2784,7 +2803,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     const bool pc_on = (!has_vision && prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
     if (pc_on) {
         int live_len = live_state ? live_state->match_strict_prefix(prompt, false, true) : 0;
-        auto snap = prefix_cache->find_best(prompt, false, true, q4_request_split(prompt, system_prefix_tokens));
+        auto snap = prefix_cache->find_best(prompt, false, true, xe2::q4_request_split(prompt, system_prefix_tokens));
         int snap_len = snap ? (int)snap->tokens.size() : 0;
         if (live_len >= snap_len && live_len > 0) {
             if (io.stats) io.stats->prefix_result = PrefixCacheResult::Live;
@@ -2836,6 +2855,16 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     int first_tok = 0;
     std::vector<int> positions_buf(std::max(prefill_chunk, 16));
     const xe2::Q4PrefillCheckpoint checkpoint((pc_on && plan.system_len == 0) ? prefix_cache : nullptr, prompt, cached_tokens);
+    struct PendingDfCtx { bool armed = false; int pos0 = 0; int n = 0; int r0 = 0; };
+    PendingDfCtx pending_df_ctx;
+    const bool defer_ctx = df.defer_ctx();
+    const bool defer = df.async_commit();
+    auto flush_pending_df_ctx = [&](bool async_ok) {
+        if (!pending_df_ctx.armed) return;
+        const PendingDfCtx p = pending_df_ctx;
+        pending_df_ctx.armed = false;
+        df.ingest_context(p.pos0, p.n, p.r0, async_ok && defer);
+    };
     while (pos < n_prompt) {
         if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
         const int chunk = (plan.system_len > 0)
@@ -2852,7 +2881,11 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                              /*is_verify=*/false, /*compute_topk=*/use_gpu_topk);
         if (pos + chunk > ingest_from) {
             const int r0 = std::max(0, ingest_from - pos);
-            df.ingest_context(pos + r0, chunk - r0, r0);
+            if (is_last && defer_ctx) {
+                pending_df_ctx = {true, pos + r0, chunk - r0, r0};
+            } else {
+                df.ingest_context(pos + r0, chunk - r0, r0);
+            }
         }
         if (is_last) {
             if (!dump_logits_path.empty()) {
@@ -2882,7 +2915,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             }
         }
         pos += chunk;
-        checkpoint.save_dflash(pos, engine, df);
+        if (!is_last || !defer_ctx) checkpoint.save_dflash(pos, engine, df);
     }
     auto t_pre1 = std::chrono::steady_clock::now();
     double prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
@@ -2906,6 +2939,10 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     double draft_ms = 0.0, verify_ms = 0.0, commit_ms = 0.0;
     bool hit_eos = false;
     emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos);
+    if (pc_on && defer_ctx) {
+        flush_pending_df_ctx(false);
+        checkpoint.save_dflash(pos, engine, df);
+    }
     if (live_state && pc_on) {
         live_state->tokens = prompt;
         live_state->has_mtp = false;
@@ -2927,7 +2964,6 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     std::vector<float> q_probs((size_t)k_max * sel_k), conf((size_t)k_max);
     std::vector<int> v_toks((size_t)k_max + 1), v_pos((size_t)k_max + 1), next_toks((size_t)k_max + 1);
     const bool adaptive = df.adaptive_k();
-    const bool defer = df.async_commit();
     xe2::Qwen4AdaptiveK policy(engine.tp_size_ > 1);
     int k_hist[8] = {0};
 
@@ -2936,6 +2972,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         const int remaining = max_tokens - (int)gen.size();
         const int k_cap = std::min({k_max, remaining - 1, engine.max_seq_ - pos - 2});
         if (k_cap <= 0) {
+            flush_pending_df_ctx(false);
             int next_tok = 0;
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true, nullptr, /*is_verify=*/false,
                                  /*compute_topk=*/use_gpu_topk);
@@ -2956,6 +2993,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             continue;
         }
 
+        flush_pending_df_ctx(true);
         const uint64_t rec0 = adaptive ? graph_records(engine) : 0;
         auto td0 = std::chrono::steady_clock::now();
         // Always the k_cap-draft graph; adaptive K then verifies a prefix of the drafts.
@@ -3172,7 +3210,7 @@ static int run_qwen4_eval_seq_logits(EngineT& engine, const std::string& in_path
 
 static void print_usage() {
     std::fprintf(stderr,
-        "xe-serve 0.5.0 — Native Intel Xe2 Level-Zero Inference Engine\n\n"
+        "xe-serve " XE_SERVE_VERSION " — Native Intel Xe2 Level-Zero Inference Engine\n\n"
         "Usage:\n"
         "  xe-serve --list-devices\n"
         "  xe-serve inspect <model_dir> [--verify-sha256] [--json]\n"
@@ -3187,16 +3225,29 @@ static void print_usage() {
         "                                             T=3 ~half tok/s & +16.5 KiB VRAM/tok; install: xe-serve addon install loop)\n"
         "           [--vision <file_or_dir> | --no-vision] [--image <path>] (Native Qwen4 Vision)\n"
         "           [--kernels <dir>] [--device 0] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
+        "           [--kv-quant bf16|int8] (Qwen4 MoE full-attention KV cache; default bf16)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..7]]\n"
         "           [--dflash [qwen4_drafter_dir] [--dflash-k 1..7] [--dflash-vocab-map <ids.i32>]] (alias --dflash-model; Qwen4 MoE only)\n"
-        "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk 64|128] [--bf16-hc] [--bf16-head] [--no-mtp] [--vram-cap <GiB>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--no-think]\n"
+        "           [--dspark 1..7] [--suffix-draft 1..7] [--prefill-chunk 64|128] [--bf16-hc] [--bf16-head] [--no-mtp] [--vram-cap <GiB>] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--prefix-cache-mb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
         "           [--cors-origin <origin>] [--force-spirv] [--stop-on-eos] [--version]\n\n"
         "  --sse-keep-alive-interval N   Idle streaming heartbeat in seconds (default: 30, 0 disables)\n"
         "  --decode-steps-per-prefill N  With --max-concurrent > 1: decode steps between two prefill chunks while\n"
-        "                                slots are answering (1..64, default 1 = strict alternation)\n\n"
+        "                                slots are answering (1..64, default 1 = strict alternation)\n"
+        "  --print-tokens               Print numeric token IDs in --prompt/--chat instead of decoded text\n"
+        "  --moe-cache-slots N|auto|off  Qwen4 MoE / Gemma-4-26B-A4B: keep N routed experts per layer-equivalent on the GPU and the rest\n"
+        "                                in pinned host RAM or checkpoint-backed tiers (LRU, bit-exact). auto sizes N from free VRAM and keeps\n"
+        "                                every expert resident when all fit. Qwen4 global/rrip accepts 5..512, per-layer 64..512; Gemma-4 accepts\n"
+        "                                16..128. Single card. Env: XE_MOE_CACHE_SLOTS. Default off.\n"
+        "  --moe-cache-policy global|per-layer|rrip   Qwen4: global (default) decode evicts the least recently used expert of ANY layer;\n"
+        "                                per-layer: every layer keeps its own N slots; rrip: RRIP-FP M=5 frequency-priority replacement\n"
+        "                                over the global pool. Prefill is per-layer in all three. Env: XE_MOE_CACHE_POLICY.\n"
+        "  --moe-host-gb GiB|auto        Qwen4 MoE only: pinned host RAM for the routed experts (with --moe-cache-slots). auto (default):\n"
+        "                                the full set when MemAvailable covers it plus 4 GiB, else all the RAM that is free. A value below the\n"
+        "                                routed size caps tier 2; the rest is read from the checkpoint on a miss (O_DIRECT where the disk allows it;\n"
+        "                                bit-exact). Needs room for 320 experts. Env: XE_MOE_HOST_GB.\n\n"
         "Supported models (fail-closed DNR-014):\n"
         "  - Qwen3.5 / Qwen3.8 Hybrid (XeBit4, XeBit3.6m, XeBit3) + optional --dflash2\n"
         "  - Inkling-2-Mini (native NVFP4 / MXFP8) + built-in --dspark 1..7\n"
@@ -3227,6 +3278,7 @@ static int run_main(int argc, char** original_argv) {
     std::string model_dir;
     std::string kernel_dir;
     std::string kv_dtype_str = "bf16";
+    std::string kv_quant_str = "bf16";
     std::string prompt_csv;
     std::string prompt_file;
     std::string prompt_text;
@@ -3276,6 +3328,9 @@ static int run_main(int argc, char** original_argv) {
     bool set_draft_k = false;
     int bench_depth = 0;
     int prefill_chunk = 0;
+    std::string moe_cache_arg; // --moe-cache-slots <N|auto|off>; XE_MOE_CACHE_SLOTS when the flag is absent
+    std::string moe_policy_arg; // --moe-cache-policy <global|per-layer|rrip>; XE_MOE_CACHE_POLICY when the flag is absent
+    std::string moe_host_arg;   // --moe-host-gb <GiB|auto>; XE_MOE_HOST_GB when the flag is absent
     bool serve_mode = false;
     bool repl_mode = false;
     bool no_graph = false;
@@ -3284,6 +3339,7 @@ static int run_main(int argc, char** original_argv) {
     bool force_spirv = false;
     bool stop_on_eos = false;
     bool force_greedy = false;
+    bool print_token_ids = false;
     bool enable_thinking = true;
     ThinkEffort default_reasoning_effort = ThinkEffort::High;
     bool prefix_cache_enabled = true;
@@ -3386,7 +3442,11 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--dpas-m1") dpas_m1 = true;
         else if (a == "--bench-depth") bench_depth = parse_int(a, next_val(a, i));
         else if (a == "--prefill-chunk") prefill_chunk = parse_int(a, next_val(a, i));
+        else if (a == "--moe-cache-slots") moe_cache_arg = next_val(a, i);
+        else if (a == "--moe-cache-policy") moe_policy_arg = next_val(a, i);
+        else if (a == "--moe-host-gb") moe_host_arg = next_val(a, i);
         else if (a == "--kv-dtype") kv_dtype_str = next_val(a, i);
+        else if (a == "--kv-quant") kv_quant_str = next_val(a, i);
         else if (a == "--prompt-ids") prompt_csv = next_val(a, i);
         else if (a == "--prompt-file") prompt_file = next_val(a, i);
         else if (a == "--prompt") prompt_text = next_val(a, i);
@@ -3435,6 +3495,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--top-k") { cli_top_k = parse_int(a, next_val(a, i)); set_top_k = true; }
         else if (a == "--seed") seed = parse_u64(a, next_val(a, i));
         else if (a == "--greedy") force_greedy = true;
+        else if (a == "--print-tokens") print_token_ids = true;
         else if (a == "--no-graph") no_graph = true;
         else if (a == "--force-spirv") force_spirv = true;
         else if (a == "--stop-on-eos") stop_on_eos = true;
@@ -3486,12 +3547,56 @@ static int run_main(int argc, char** original_argv) {
     if (dspark_k < 0) throw std::runtime_error("--dspark must be >= 0");
     if (bench_depth < 0) throw std::runtime_error("--bench-depth must be >= 0");
     if (prefill_chunk < 0 || prefill_chunk > 2048) throw std::runtime_error("--prefill-chunk must be in 0..2048 (0 = auto)");
+    xe2::MoeCacheOptions moe_cache;
+    {
+        if (moe_cache_arg.empty()) {
+            if (const char* env = std::getenv("XE_MOE_CACHE_SLOTS")) moe_cache_arg = env;
+        }
+        if (moe_policy_arg.empty()) {
+            if (const char* env = std::getenv("XE_MOE_CACHE_POLICY")) moe_policy_arg = env;
+        }
+        if (moe_policy_arg.empty() || moe_policy_arg == "global") { moe_cache.global = true; moe_cache.rrip = false; }
+        else if (moe_policy_arg == "per-layer") { moe_cache.global = false; moe_cache.rrip = false; }
+        else if (moe_policy_arg == "rrip") { moe_cache.global = true; moe_cache.rrip = true; }
+        else throw std::runtime_error("--moe-cache-policy must be global, per-layer, or rrip (got '" + moe_policy_arg + "')");
+        if (moe_cache_arg == "auto") {
+            moe_cache.enabled = true;
+        } else if (!moe_cache_arg.empty() && moe_cache_arg != "off" && moe_cache_arg != "0") {
+            size_t idx = 0;
+            int n = 0;
+            try { n = std::stoi(moe_cache_arg, &idx); } catch (...) { idx = 0; }
+            if (idx != moe_cache_arg.size() || n < 5 || n > 512) {
+                throw std::runtime_error("--moe-cache-slots must be auto, off, or an integer in 5..512 (got '" + moe_cache_arg + "')");
+            }
+            moe_cache.enabled = true;
+            moe_cache.slots = n;
+        }
+        if (moe_host_arg.empty()) {
+            if (const char* env = std::getenv("XE_MOE_HOST_GB")) moe_host_arg = env;
+        }
+        if (!moe_host_arg.empty() && moe_host_arg != "auto") {
+            size_t idx = 0;
+            double gb = 0.0;
+            try { gb = std::stod(moe_host_arg, &idx); } catch (...) { idx = 0; }
+            if (idx != moe_host_arg.size() || !std::isfinite(gb) || gb <= 0.0) {
+                throw std::runtime_error("--moe-host-gb must be auto or a positive number of GiB (got '" + moe_host_arg + "')");
+            }
+            moe_cache.host_gb = gb;
+        }
+        if (moe_cache.enabled && tp_size > 1) {
+            throw std::runtime_error("--moe-cache-slots supports --tp 1 only: the cache plans expert residency per card");
+        }
+        if (moe_cache.enabled && want_loop) {
+            throw std::runtime_error("--moe-cache-slots cannot combine with --loop: the loop adapter re-runs layers on the recorded graph path");
+        }
+    }
     if (mtp_k < 0 || mtp_k > 7) throw std::runtime_error("--mtp-k must be in 0..7");
     if (dflash_k < 1 || dflash_k > 7) throw std::runtime_error("--dflash-k must be in 1..7");
     if (set_dflash_k && !want_dflash) throw std::runtime_error("--dflash-k needs --dflash [drafter_dir]");
     if (loop_depth != 0 && (loop_depth < 1 || loop_depth > 3)) throw std::runtime_error("--loop-depth must be 1, 2, or 3");
     if (loop_depth > 1 && !want_loop) throw std::runtime_error("--loop-depth > 1 requires --loop [adapter_dir]");
-    if (want_loop && (loop_depth == 0 || loop_depth > 1) && max_concurrent > 1) throw std::runtime_error("--loop currently requires --max-concurrent 1");
+    if (tp_size > 1 && want_loop && (loop_depth == 0 || loop_depth > 1) && max_concurrent > 1)
+        throw std::runtime_error("--tp > 1 with --loop currently requires --max-concurrent 1");
     if ((want_vision || !vision_path.empty()) && no_vision) throw std::runtime_error("--vision and --no-vision cannot both be specified");
     if (!verify_vision_png.empty()) {
         kernel_dir = resolve_kernel_dir(kernel_dir, explicit_kernels);
@@ -3513,6 +3618,29 @@ static int run_main(int argc, char** original_argv) {
 
     kernel_dir = resolve_kernel_dir(kernel_dir, explicit_kernels);
     std::string model_type = detect_model_type(model_dir);
+    const bool qwen4_moe_type = (model_type == "qwen4_moe" || model_type == "qwen4_moe_text" ||
+                                 model_type == "qwen4_exp" || model_type == "qwen4_exp_text");
+    if (qwen4_moe_type && moe_cache.enabled && moe_cache.slots > 0) {
+        const int n_min = moe_cache.global ? 5 : 64;
+        if (moe_cache.slots < n_min || moe_cache.slots > 512) {
+            throw std::runtime_error("--moe-cache-slots must be in " + std::to_string(n_min) +
+                                     "..512 for Qwen4 --moe-cache-policy " + (moe_cache.rrip ? "rrip" : (moe_cache.global ? "global" : "per-layer")) +
+                                     " (got " + std::to_string(moe_cache.slots) + ")");
+        }
+    }
+    if (qwen4_moe_type && moe_cache.host_gb >= 0.0 && !moe_cache.enabled) {
+        throw std::runtime_error("--moe-host-gb needs --moe-cache-slots <N|auto>: it sizes the host side of the expert cache");
+    }
+    if (model_type == "gemma4") {
+        if (!moe_policy_arg.empty() && (moe_policy_arg == "global" || moe_policy_arg == "rrip")) {
+            throw std::runtime_error("--moe-cache-policy global/rrip is Qwen4 MoE only; Gemma-4 uses per-layer expert cache slots");
+        }
+        if (!moe_host_arg.empty() && moe_host_arg != "auto") {
+            throw std::runtime_error("--moe-host-gb is Qwen4 MoE only; Gemma-4 does not use the Qwen4 host expert tier");
+        }
+    } else if (!qwen4_moe_type && moe_cache.host_gb >= 0.0) {
+        throw std::runtime_error("--moe-host-gb is Qwen4 MoE only (got model_type=" + model_type + ")");
+    }
     if (max_concurrent > 1 && model_type != "qwen4_moe") {
         throw std::runtime_error("--max-concurrent > 1 is currently supported on qwen4_moe only (got model_type=" +
                                  model_type + "); it would be silently ignored");
@@ -3520,6 +3648,13 @@ static int run_main(int argc, char** original_argv) {
     if (model_type != "qwen4_moe" && prefill_chunk > 128) {
         throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe");
     }
+    if (kv_quant_str != "bf16" && kv_quant_str != "int8") {
+        throw std::runtime_error("--kv-quant must be bf16 or int8 (got " + kv_quant_str + ")");
+    }
+    if (kv_quant_str != "bf16" && !qwen4_moe_type) {
+        throw std::runtime_error("--kv-quant int8 is currently supported on Qwen4 MoE model types only (got model_type=" + model_type + ")");
+    }
+    const bool kv_int8 = (kv_quant_str == "int8");
 
     if (model_type == "inkling2_loop" && suffix_k > 13) {
         std::fprintf(stderr, "Inkling-2-Mini supports --suffix-draft <= 13 (got %d)\n", suffix_k);
@@ -3712,7 +3847,7 @@ static int run_main(int argc, char** original_argv) {
     // Helper for streaming text CLI output (--chat / --prompt)
     auto make_cli_io = [&](Tokenizer::StreamDecoder*& out_dec) -> SessionIO {
         SessionIO io;
-        if (text_mode) {
+        if (text_mode && !print_token_ids) {
             io.print_tokens = false;
             out_dec = new Tokenizer::StreamDecoder(tok, /*skip_special=*/true);
             io.on_token = [out_dec](int32_t tid, const xe2::TokenLogprobInfo*) -> bool {
@@ -3762,7 +3897,7 @@ static int run_main(int argc, char** original_argv) {
             throw std::runtime_error("--devices count must match --tp " + std::to_string(tp_size));
         }
         int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
-        xe2::Qwen4TPGroup tp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, std::max(chunk, 1024));
+        xe2::Qwen4TPGroup tp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_int8);
         if (no_graph) tp_engine.set_use_graph_replay(false);
         if (!loop_dir.empty() && loop_depth > 1) tp_engine.attach_loop_adapter(kernel_dir, loop_dir, loop_depth);
         std::unique_ptr<xe2::Qwen4DFlash2Drafter> dflash;
@@ -3946,13 +4081,32 @@ static int run_main(int argc, char** original_argv) {
         return rc;
     }
 
-    if (model_type == "qwen4_moe") {
+    if (model_type == "qwen4_moe" || model_type == "qwen4_moe_text" || model_type == "qwen4_exp" || model_type == "qwen4_exp_text") {
         if (kv_dtype_str != "bf16") {
             std::fprintf(stderr, "Qwen4 MoE engine currently supports --kv-dtype bf16 only (got %s)\n", kv_dtype_str.c_str());
             return 1;
         }
         int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
-        xe2::Qwen4Engine engine(l0, kernel_dir, model_dir, ngram_table_path, max_seq, std::max(chunk, 1024));
+        if (moe_cache.enabled && prefill_chunk == 0) {
+            // Prefill scratch grows with the chunk; the cache wants the VRAM for expert slots instead.
+            const char* cap_env = std::getenv("XE_VRAM_CAP_GIB");
+            chunk = (cap_env != nullptr && std::atof(cap_env) <= 10.0) ? 512 : 1024;
+        }
+        if (moe_cache.enabled) {
+            // VRAM the slots must leave free for allocations made after the engine: Vision (~1.0 GiB) and the DFlash drafter.
+            if (!no_vision && !xe2::vision::discover_vision_weights_path(model_dir, vision_path).empty()) {
+                moe_cache.reserve_bytes += 1ULL << 30;
+            }
+            if (!dflash_dir.empty()) {
+                std::error_code ec;
+                uint64_t drafter_bytes = 0;
+                for (const auto& de : std::filesystem::recursive_directory_iterator(dflash_dir, ec)) {
+                    if (de.is_regular_file(ec) && de.path().extension() == ".safetensors") drafter_bytes += de.file_size(ec);
+                }
+                moe_cache.reserve_bytes += drafter_bytes + (512ULL << 20);
+            }
+        }
+        xe2::Qwen4Engine engine(l0, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, 0, 1, nullptr, moe_cache, kv_int8);
         if (no_graph) engine.use_graph_replay_ = false;
         if (!loop_dir.empty() && loop_depth > 1) engine.attach_loop_adapter(kernel_dir, loop_dir, loop_depth);
         std::unique_ptr<xe2::Qwen4DFlash2Drafter> dflash;
@@ -4135,7 +4289,7 @@ static int run_main(int argc, char** original_argv) {
     else if (kv_dtype_str == "int8-shared") kv_dtype = xe2::KvDtype::INT8_SHARED;
     else { std::fprintf(stderr, "Unsupported --kv-dtype: %s\n", kv_dtype_str.c_str()); return 1; }
     int chunk = (prefill_chunk > 0) ? prefill_chunk : 128;
-    xe2::Gemma4Engine engine(l0, kernel_dir, model_dir, max_seq, kv_dtype);
+    xe2::Gemma4Engine engine(l0, kernel_dir, model_dir, max_seq, kv_dtype, moe_cache);
     if (no_graph) engine.use_graph_replay_ = false;
     if (serve_mode) {
         return serve_or_repl(make_http_cfg(), tok, [&](const GenerateRequest& req, TokenCallback cb) {

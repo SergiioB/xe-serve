@@ -304,12 +304,27 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
     }
 }
 
+bool L0Runtime::try_drain_for_teardown() noexcept {
+    if (dma_fault_poisoned_) return false;
+    bool drained = true;
+    if (cmdlist_ && zeCommandListHostSynchronize(cmdlist_, UINT64_MAX) != ZE_RESULT_SUCCESS) drained = false;
+    if (queue_ && zeCommandQueueSynchronize(queue_, UINT64_MAX) != ZE_RESULT_SUCCESS) drained = false;
+    if (copy_cl_ && zeCommandListHostSynchronize(copy_cl_, UINT64_MAX) != ZE_RESULT_SUCCESS) drained = false;
+    if (!drained) dma_fault_poisoned_ = true;
+    return drained;
+}
+
 L0Runtime::~L0Runtime() {
-    if (cmdlist_) zeCommandListHostSynchronize(cmdlist_, UINT64_MAX);
-    if (queue_) zeCommandQueueSynchronize(queue_, UINT64_MAX);
+    if (!try_drain_for_teardown()) {
+        std::fprintf(stderr, "[L0] warning: skipping destruction of unconfirmed GPU command lists and buffers after DMA drain fault\n");
+        return;
+    }
     // Destroy command lists & queues BEFORE kernels, modules, and device memory!
     for (auto ev : ts_events_) zeEventDestroy(ev);
     if (ts_pool_) zeEventPoolDestroy(ts_pool_);
+    if (copy_cl_) zeCommandListDestroy(copy_cl_);
+    for (auto ev : copy_events_) zeEventDestroy(ev);
+    if (copy_pool_) zeEventPoolDestroy(copy_pool_);
     for (auto rc : recorded_cls_) zeCommandListDestroy(rc);
     if (queue_) zeCommandQueueDestroy(queue_);
     if (cmdlist_) zeCommandListDestroy(cmdlist_);
@@ -317,6 +332,17 @@ L0Runtime::~L0Runtime() {
     for (auto m : modules_) zeModuleDestroy(m);
     for (auto p : device_allocs_) zeMemFree(context_, p);
     for (auto p : host_allocs_) zeMemFree(context_, p);
+    for (const auto& ip : imported_host_allocs_) {
+        if (zex_release_ext_ptr_ && driver_) {
+            ze_result_t r = zex_release_ext_ptr_(driver_, ip.first);
+            if (r != ZE_RESULT_SUCCESS) {
+                std::fprintf(stderr, "[L0] warning: zexDriverReleaseImportedPointer failed (0x%x)\n", (unsigned)r);
+                continue;
+            }
+        }
+        std::free(ip.first);
+    }
+    imported_host_allocs_.clear();
     if (owns_context_ && context_) zeContextDestroy(context_);
 }
 
@@ -425,12 +451,16 @@ void L0Runtime::check_vram_budget(size_t extra_bytes, const char* what) const {
     constexpr uint64_t kMargin = 1024ULL * 1024ULL * 1024ULL; // 1.00 GiB driver residency reserve
     uint64_t projected = alloc_device_bytes_ + extra_bytes;
     if (projected + kMargin > total_vram_bytes_) {
-        char buf[640];
+        char buf[1024];
         std::snprintf(buf, sizeof(buf),
-                      "VRAM budget exceeded for %s: need %.2f GiB (+1.00 GiB reserve) > %.2f GiB available on %s. "
-                      "Tips: reduce --max-seq (e.g. --max-seq 4096), use --kv-dtype int8-shared (Gemma-4), "
-                      "or use a smaller XeBit tier (e.g. Qwen3.8-27B XeBit3 ~14.45 GiB @ 4K or Gemma-4-26B int8-shared ~13.91 GiB @ 8K).",
-                      what, projected / 1073741824.0, total_vram_bytes_ / 1073741824.0, device_name_.c_str());
+                      "VRAM budget exceeded for %s: need %.2f GiB (+1.00 GiB driver reserve) > %.2f GiB %s on %s. "
+                      "To make it fit, try in this order: "
+                      "--moe-cache-slots auto (Qwen4 MoE / Gemma-4-26B-A4B: keep a GPU LRU cache of routed experts, stream the rest from pinned host RAM), "
+                      "--no-vision (saves ~1.0 GiB), --no-mtp, --prefill-chunk 1024 (or 512: shrinks the prefill arena), "
+                      "a smaller --max-seq, or --tp 2 on two cards. "
+                      "To split the model across machines instead, see docs/CASCADIA.md.",
+                      what, projected / 1073741824.0, total_vram_bytes_ / 1073741824.0,
+                      vram_capped_ ? "available under --vram-cap" : "of device memory", device_name_.c_str());
         throw std::runtime_error(buf);
     }
 }
@@ -451,6 +481,21 @@ ze_kernel_handle_t L0Runtime::get_kernel(ze_module_handle_t mod, const std::stri
     return k;
 }
 
+ze_kernel_handle_t L0Runtime::try_get_kernel(ze_module_handle_t mod, const std::string& name) {
+    std::string key = std::to_string(reinterpret_cast<uintptr_t>(mod)) + ":" + name;
+    auto it = kernels_.find(key);
+    if (it != kernels_.end()) return it->second;
+    ze_kernel_desc_t kdesc{}; kdesc.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC;
+    kdesc.pKernelName = name.c_str();
+    ze_kernel_handle_t k = nullptr;
+    ze_result_t r = zeKernelCreate(mod, &kdesc, &k);
+    if (r == ZE_RESULT_ERROR_INVALID_KERNEL_NAME) return nullptr;
+    if (r != ZE_RESULT_SUCCESS) ze_check(r, ("zeKernelCreate(" + name + ")").c_str());
+    kernels_[key] = k;
+    kernel_names_[k] = name;
+    return k;
+}
+
 void* L0Runtime::alloc_device(size_t bytes, size_t align) {
     return alloc_device_impl(bytes, align, uncompressed_policy_ == UncompressedPolicy::All);
 }
@@ -461,7 +506,7 @@ void* L0Runtime::alloc_device_peer(size_t bytes, size_t align) {
 
 void* L0Runtime::alloc_device_impl(size_t bytes, size_t align, bool uncompressed) {
     if (bytes == 0) bytes = 64;
-    if (vram_capped_) check_vram_budget(bytes, "simulated --vram-cap");
+    check_vram_budget(bytes, vram_capped_ ? "simulated --vram-cap" : "device allocation");
     if (max_alloc_bytes_ > 0 && bytes > max_alloc_bytes_) {
         char buf[256];
         std::snprintf(buf, sizeof(buf),
@@ -483,6 +528,17 @@ void* L0Runtime::alloc_device_impl(size_t bytes, size_t align, bool uncompressed
     return ptr;
 }
 
+void L0Runtime::free_device(void* ptr, size_t bytes) {
+    if (ptr == nullptr) return;
+    if (bytes == 0) bytes = 64;
+    auto it = std::find(device_allocs_.begin(), device_allocs_.end(), ptr);
+    if (it == device_allocs_.end()) throw std::runtime_error("free_device: pointer was not allocated by alloc_device*");
+    sync(); // nothing queued may still read the allocation
+    ze_check(zeMemFree(context_, ptr), "zeMemFree");
+    device_allocs_.erase(it);
+    alloc_device_bytes_ = alloc_device_bytes_ >= bytes ? alloc_device_bytes_ - bytes : 0;
+}
+
 void* L0Runtime::alloc_host(size_t bytes, size_t align) {
     if (bytes == 0) bytes = 64;
     ze_host_mem_alloc_desc_t hdesc{}; hdesc.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;
@@ -490,6 +546,128 @@ void* L0Runtime::alloc_host(size_t bytes, size_t align) {
     ze_check(zeMemAllocHost(context_, &hdesc, bytes, align, &ptr), "zeMemAllocHost");
     host_allocs_.push_back(ptr);
     return ptr;
+}
+
+void* L0Runtime::alloc_imported_host(size_t bytes) {
+    if (!zex_import_probed_) {
+        zex_import_probed_ = true;
+        ZexImportExtPtrFn imp = nullptr;
+        ZexReleaseExtPtrFn rel = nullptr;
+        const ze_result_t ri = zeDriverGetExtensionFunctionAddress(driver_, "zexDriverImportExternalPointer", reinterpret_cast<void**>(&imp));
+        const ze_result_t rr = zeDriverGetExtensionFunctionAddress(driver_, "zexDriverReleaseImportedPointer", reinterpret_cast<void**>(&rel));
+        if (ri == ZE_RESULT_SUCCESS && rr == ZE_RESULT_SUCCESS && imp != nullptr && rel != nullptr) {
+            zex_import_ext_ptr_ = imp;
+            zex_release_ext_ptr_ = rel;
+        }
+    }
+    if (!zex_import_ext_ptr_ || !zex_release_ext_ptr_) return nullptr;
+
+    const size_t alloc_bytes = ((bytes == 0 ? 4096u : bytes) + 4095u) & ~size_t(4095u);
+    imported_host_allocs_.reserve(imported_host_allocs_.size() + 1);
+    void* ptr = nullptr;
+    if (::posix_memalign(&ptr, 4096, alloc_bytes) != 0 || ptr == nullptr) return nullptr;
+    uint8_t* p = static_cast<uint8_t*>(ptr);
+    for (size_t off = 0; off < alloc_bytes; off += 4096) p[off] = 0;
+    const ze_result_t r = zex_import_ext_ptr_(driver_, ptr, alloc_bytes);
+    if (r != ZE_RESULT_SUCCESS) {
+        std::free(ptr);
+        return nullptr;
+    }
+    try { imported_host_allocs_.push_back({ptr, alloc_bytes}); } catch (...) {
+        if (zex_release_ext_ptr_(driver_, ptr) == ZE_RESULT_SUCCESS) std::free(ptr);
+        throw;
+    }
+    return ptr;
+}
+
+void L0Runtime::free_imported_host(void* ptr, size_t bytes) {
+    (void)bytes;
+    if (ptr == nullptr) return;
+    auto it = std::find_if(imported_host_allocs_.begin(), imported_host_allocs_.end(),
+                           [ptr](const auto& ip) { return ip.first == ptr; });
+    if (it == imported_host_allocs_.end()) throw std::runtime_error("free_imported_host: pointer was not allocated by alloc_imported_host");
+    sync();
+    if (copy_cl_) sync_bcs();
+    if (queue_) sync_queue();
+    ze_check(zex_release_ext_ptr_(driver_, ptr), "zexDriverReleaseImportedPointer");
+    imported_host_allocs_.erase(it);
+    std::free(ptr);
+}
+
+bool L0Runtime::init_copy_engine(uint32_t n_events) {
+    if (n_events == 0) throw std::runtime_error("init_copy_engine needs at least one event");
+    if (copy_cl_ != nullptr) return n_events <= copy_events_.size();
+    if (copy_probed_) return false;
+    copy_probed_ = true;
+    uint32_t qg_cnt = 0;
+    if (zeDeviceGetCommandQueueGroupProperties(device_, &qg_cnt, nullptr) != ZE_RESULT_SUCCESS || qg_cnt == 0) return false;
+    std::vector<ze_command_queue_group_properties_t> qgp(qg_cnt);
+    for (auto& p : qgp) p.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES;
+    if (zeDeviceGetCommandQueueGroupProperties(device_, &qg_cnt, qgp.data()) != ZE_RESULT_SUCCESS) return false;
+    int copy_ord = -1;
+    for (uint32_t i = 0; i < qg_cnt; ++i) {
+        const auto f = qgp[i].flags;
+        if ((f & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY) && !(f & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE)) { copy_ord = (int)i; break; }
+    }
+    if (copy_ord < 0) return false;
+    ze_command_queue_desc_t qd{}; qd.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+    qd.ordinal = (uint32_t)copy_ord; qd.index = 0;
+    qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+    qd.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+    qd.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
+    ze_command_list_handle_t cl = nullptr;
+    if (zeCommandListCreateImmediate(context_, device_, &qd, &cl) != ZE_RESULT_SUCCESS) return false;
+    ze_event_pool_desc_t pd{}; pd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+    pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE; pd.count = n_events;
+    ze_event_pool_handle_t pool = nullptr;
+    if (zeEventPoolCreate(context_, &pd, 1, &device_, &pool) != ZE_RESULT_SUCCESS) { zeCommandListDestroy(cl); return false; }
+    std::vector<ze_event_handle_t> evs;
+    for (uint32_t i = 0; i < n_events; ++i) {
+        ze_event_desc_t ed{}; ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+        ed.index = i; ed.signal = ZE_EVENT_SCOPE_FLAG_HOST; ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
+        ze_event_handle_t ev = nullptr;
+        if (zeEventCreate(pool, &ed, &ev) != ZE_RESULT_SUCCESS) {
+            for (auto e : evs) zeEventDestroy(e);
+            zeEventPoolDestroy(pool); zeCommandListDestroy(cl);
+            return false;
+        }
+        evs.push_back(ev);
+    }
+    copy_cl_ = cl; copy_pool_ = pool; copy_events_ = std::move(evs);
+    return true;
+}
+
+void L0Runtime::event_host_reset(ze_event_handle_t ev) {
+    ze_check(zeEventHostReset(ev), "zeEventHostReset");
+}
+
+void L0Runtime::event_host_sync(ze_event_handle_t ev) {
+    ze_check(zeEventHostSynchronize(ev, UINT64_MAX), "zeEventHostSynchronize");
+}
+
+void L0Runtime::h2d_bcs(void* dst_dev, const void* src_host, size_t bytes, ze_event_handle_t signal_or_null) {
+    if (bytes == 0) throw std::runtime_error("h2d_bcs of zero bytes cannot signal its event");
+    if (!copy_cl_) throw std::runtime_error("h2d_bcs without a copy engine (call init_copy_engine first)");
+    ze_check(zeCommandListAppendMemoryCopy(copy_cl_, dst_dev, src_host, bytes, signal_or_null, 0, nullptr), "h2d_bcs");
+}
+
+void L0Runtime::bcs_wait(ze_event_handle_t ev) {
+    if (!copy_cl_) throw std::runtime_error("bcs_wait without a copy engine (call init_copy_engine first)");
+    ze_check(zeCommandListAppendWaitOnEvents(copy_cl_, 1, &ev), "bcs_wait");
+}
+
+void L0Runtime::ccs_wait(ze_event_handle_t ev) {
+    drain_before_imm_append();
+    ze_check(zeCommandListAppendWaitOnEvents(active_cl_, 1, &ev), "ccs_wait");
+}
+
+void L0Runtime::ccs_barrier_signal(ze_event_handle_t ev) {
+    drain_before_imm_append();
+    ze_check(zeCommandListAppendBarrier(active_cl_, ev, 0, nullptr), "ccs_barrier_signal");
+}
+
+void L0Runtime::sync_bcs() {
+    if (copy_cl_) ze_check(zeCommandListHostSynchronize(copy_cl_, UINT64_MAX), "sync_bcs");
 }
 
 void L0Runtime::h2d(void* dst_dev, const void* src_host, size_t bytes) {

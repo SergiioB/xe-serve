@@ -15,8 +15,8 @@ inline CliValue cli_value(std::string_view flag) {
     constexpr std::string_view strings[]{
         "cors-origin", "host", "served-model-name", "model", "kernels", "devices",
         "dflash2", "dflash2-lmhead", "dflash", "dflash-model", "dflash-vocab-map",
-        "ngram-table", "ngram-residency", "kv-dtype", "prompt-ids", "prompt-file",
-        "prompt", "system", "dump-logits", "api-key", "idle-exit", "reasoning-effort", "vision", "loop"
+        "ngram-table", "ngram-residency", "kv-dtype", "kv-quant", "prompt-ids", "prompt-file",
+        "prompt", "system", "dump-logits", "api-key", "idle-exit", "reasoning-effort", "vision", "loop", "moe-cache-slots", "moe-cache-policy", "moe-host-gb"
     };
     constexpr std::string_view integers[]{
         "port", "device", "tp", "max-concurrent", "max-seq", "max-tokens", "suffix-draft",
@@ -28,7 +28,7 @@ inline CliValue cli_value(std::string_view flag) {
         "serve", "repl", "verify-w4a8", "dpas-m1", "bf16-head", "bf16-hc", "bf16-lmh",
         "no-bf16-hc", "no-bf16-lmh", "prefix-cache", "no-prefix-cache", "update-check",
         "no-update-check", "think", "no-think", "greedy", "no-greedy", "no-graph",
-        "force-spirv", "stop-on-eos", "no-mtp", "no-vision"
+        "force-spirv", "stop-on-eos", "no-mtp", "no-vision", "print-tokens"
     };
     if (flag == "chat") return CliValue::Chat;
     if (std::ranges::find(strings, flag) != std::end(strings)) return CliValue::String;

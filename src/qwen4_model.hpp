@@ -6,12 +6,15 @@
 // 256-Expert MoE + Gated Shared Expert (40L), and Native Lossless MTP + XeBit4 Shadow Head.
 
 #include "l0_runtime.hpp"
+#include "qwen4_moe_residency.hpp"
+#include "qwen4_moe_tiers.hpp"
 #include "qwen4_ngram.hpp"
 #include "qwen4_prefix_cache.hpp"
 #include "qwen4_loop_adapter.hpp"
 #include "qwen4_vision.hpp"
 #include "safetensors.hpp"
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -67,6 +70,19 @@ struct Qwen4Config {
 
     uint64_t had_seed = 101;
     std::vector<bool> is_linear;
+
+    int hc_dim() const { return hc_count * hidden_size; }
+    int gdn_k_dim() const { return gdn_num_k_heads * gdn_k_head_dim; }
+    int gdn_v_dim() const { return gdn_num_v_heads * gdn_v_head_dim; }
+    int gdn_qkv_dim() const { return 2 * gdn_k_dim() + gdn_v_dim(); }
+    int gdn_qkvz_dim() const { return gdn_qkv_dim() + gdn_v_dim(); }
+    int gdn_ab_dim() const { return 2 * gdn_num_v_heads; }
+    int qsa_q_dim() const { return num_heads * head_dim; }
+    int qsa_kv_dim() const { return num_kv_heads * head_dim; }
+    int qsa_qkvg_dim() const { return 2 * qsa_q_dim() + 2 * qsa_kv_dim(); }
+    int idx_q_dim() const { return indexer_n_heads * indexer_head_dim; }
+    int idx_qk_dim() const { return (indexer_n_heads + indexer_kv_heads) * indexer_head_dim; }
+    int idx_sel_groups() const { return indexer_budget / indexer_compress_ratio; }
 };
 
 struct Q4Linear {
@@ -157,8 +173,10 @@ struct Q4LayerWeights {
     void* idx_qk_w = nullptr;       // [640, H] BF16
     void* idx_q_ln = nullptr;       // [128] BF16 (1+w)
     void* idx_k_ln = nullptr;       // [128] BF16 (1+w)
-    void* k_cache = nullptr;        // [max_seq, 2, 256] BF16
-    void* v_cache = nullptr;        // [max_seq, 2, 256] BF16
+    void* k_cache = nullptr;        // [max_seq, 2, 256] BF16 or INT8
+    void* v_cache = nullptr;        // [max_seq, 2, 256] BF16 or INT8
+    void* k_scale = nullptr;        // [max_seq, 2] FP32 when kv_int8_
+    void* v_scale = nullptr;        // [max_seq, 2] FP32 when kv_int8_
     void* idx_raw_k_ring = nullptr; // [64, 128] BF16
     void* idx_k_pool = nullptr;     // [max_seq/4, 128] BF16
 
@@ -167,8 +185,11 @@ struct Q4LayerWeights {
     void* sh_gate_w = nullptr;      // [H] BF16
     Q4Linear sh_gate_up;            // fused [H -> 1024]
     Q4Linear sh_down;               // [512 -> H]
-    Q4MoE exp_gate_up;              // [256, H -> 1024]
-    Q4MoE exp_down;                 // [256, 512 -> H]
+    Q4MoE exp_gate_up;              // [256, H -> 1024]; with a MoE cache: [K slots, ...] and E == K
+    Q4MoE exp_down;                 // [256, 512 -> H]; with a MoE cache: [K slots, ...] and E == K
+    int moe_cache_idx = -1;         // index into Qwen4Engine::moe_classes_ when this layer's experts are cached, else -1
+    int moe_local = 0;              // this layer's index inside that class (the planner's `layer`)
+    int moe_layer = -1;             // model layer index (layer 0 marks the start of a forward call)
 };
 
 
@@ -180,6 +201,8 @@ struct Q4SlotState {
     std::vector<void*> ab_save;        // [num_layers]
     std::vector<void*> k_cache;        // [num_layers] (non-null for QSA layers)
     std::vector<void*> v_cache;        // [num_layers]
+    std::vector<void*> k_scale;        // [num_layers]
+    std::vector<void*> v_scale;        // [num_layers]
     std::vector<void*> idx_raw_k_ring; // [num_layers]
     std::vector<void*> idx_k_pool;     // [num_layers]
     std::vector<int32_t> token_history;
@@ -209,9 +232,11 @@ public:
     int qsa_hq_local_ = 16;
     int qsa_hkv_local_ = 2;
     int moe_i_local_ = 512;
+    int shared_i_local_ = 512;
     int vocab_start_ = 0;
     int vocab_local_ = 248320;
     bool tp_peer_p2p_ = false;
+    bool kv_int8_ = false;
 
     // Host-resident embeddings (saves 1.02 GiB VRAM!) + Host-resident N-gram PLE table
     std::vector<uint16_t> h_embed_tokens_; // [vocab_size, 2048] BF16
@@ -295,6 +320,7 @@ public:
     ze_kernel_handle_t k_lm_head_actq8_       = nullptr;
     ze_kernel_handle_t k_lm_head_i8_vnni_     = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_      = nullptr;
+    ze_kernel_handle_t k_qsa_xmx_pre_v2_i8_   = nullptr;
     ze_kernel_handle_t k_gdn_wy_prep_         = nullptr;
     ze_kernel_handle_t k_gdn_wy_recur_        = nullptr;
     ze_kernel_handle_t k_fwht128_bf16_        = nullptr;
@@ -312,6 +338,14 @@ public:
     int  moe_bf16_xmx_   = 0;     // XE_MOE_BF16_XMX: 0=off, 1=M=2..8, 2=M=1..8 native BF16 XMX grouped MoE
     ze_kernel_handle_t k_moe_x3_gu_prerot_    = nullptr;
     ze_kernel_handle_t k_moe_x3_dn_red_       = nullptr;
+    ze_kernel_handle_t k_moe_x3_gu_fast_      = nullptr;
+    ze_kernel_handle_t k_moe_x4_gu_fast_      = nullptr;
+    ze_kernel_handle_t k_moe_x4_dn_fast_      = nullptr;
+    ze_kernel_handle_t k_moe_x3_dn_fast_      = nullptr;
+    ze_kernel_handle_t k_moe_x4_dn_fast_m2_             = nullptr;
+    ze_kernel_handle_t k_moe_x4_gu_bf16_xmx_grp_routed_ = nullptr;
+    ze_kernel_handle_t k_moe_x4_dn_bf16_xmx_grp_routed_ = nullptr;
+    bool moe_dec_fast_ = true; // XE_NO_MOE_DEC_FAST=1 disables Wave-5 128-GRF DPAS MoE decode/verify kernels
     ze_kernel_handle_t k_x4_dec_prerot_[9]    = {};
     ze_kernel_handle_t k_x4_dec_prerot_s16_[9] = {};
     ze_kernel_handle_t k_x4_dec_prerot_s8_[9]  = {};
@@ -346,6 +380,9 @@ public:
     ze_kernel_handle_t k_bf16_gemv_m_    = nullptr;
     ze_kernel_handle_t k_router_from_lg_ = nullptr;
     ze_kernel_handle_t k_router_group_m8_ = nullptr;
+    ze_kernel_handle_t k_router_gemv_m1_  = nullptr;
+    ze_kernel_handle_t k_hc_comb_norm_gen_ = nullptr; // width-generic combine + grouped RMSNorm (H % 8 == 0, H <= 4096)
+    ze_kernel_handle_t k_router_gen_      = nullptr; // E<=512, top_k<=16 router from logits
     ze_kernel_handle_t k_lm_head_gemv_   = nullptr;
     ze_kernel_handle_t k_ple_gate_norm_ = nullptr;
     ze_kernel_handle_t k_ple_conv_add_ = nullptr;
@@ -356,12 +393,14 @@ public:
     ze_kernel_handle_t k_gdn_step_pipe_= nullptr;
     ze_kernel_handle_t k_gdn_step_m8_  = nullptr;
     ze_kernel_handle_t k_gdn_conv_m8_  = nullptr;
+    ze_kernel_handle_t k_gdn_core_m1_  = nullptr;
     bool use_gdn_fast_m8_ = true; // XE_GDN_FAST_M8 (default 1; =0 disables): 128-GRF bit-exact SLM GDN recurrence + 2D conv for M=2..16
     ze_kernel_handle_t k_idx_qk_prep_ = nullptr;
     ze_kernel_handle_t k_idx_pool_ = nullptr;
     ze_kernel_handle_t k_idx_score_ = nullptr;
     ze_kernel_handle_t k_idx_topk512_ = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_ = nullptr;
+    ze_kernel_handle_t k_qsa_sparse_s1_i8_ = nullptr;
     ze_kernel_handle_t k_qsa_tile8_union_  = nullptr;
     ze_kernel_handle_t k_qsa_sparse_pre8_  = nullptr;
     ze_kernel_handle_t k_router_topk8_ = nullptr;
@@ -375,8 +414,11 @@ public:
     ze_kernel_handle_t k_gdn_step_ = nullptr;
     ze_kernel_handle_t k_qkv_gate_rope_ = nullptr;
     ze_kernel_handle_t k_qkv_gate_mrope_ = nullptr;
+    ze_kernel_handle_t k_qkv_gate_rope_i8_ = nullptr;
+    ze_kernel_handle_t k_qkv_gate_mrope_i8_ = nullptr;
     ze_kernel_handle_t k_attn_gate_mul_ = nullptr;
     ze_kernel_handle_t k_attn_dec_s1_ = nullptr;
+    ze_kernel_handle_t k_attn_dec_s1_i8_ = nullptr;
     ze_kernel_handle_t k_attn_dec_s2_ = nullptr;
     ze_kernel_handle_t k_attn_pre_ = nullptr;
     ze_kernel_handle_t k_silu_mul_ = nullptr;
@@ -476,6 +518,7 @@ public:
     void* d_hc_lr_sx_   = nullptr; // [M] FP32
     void* d_hc_dn_part_ = nullptr; // XE_HC_FAST: [hc_lowrank/16, 16, 8, 16] FP32 split-K partials
     void* d_hc_cnt_     = nullptr; // XE_HC_FAST: [hc_lowrank/16 + H/128] arrival counters (zeroed once)
+    void* d_router_cnt_ = nullptr; // T1b: [1] arrival counter for 65-WG fused M=1 router + rot
     void* d_lm_xi8_     = nullptr; // [max_decode_batch_, H] INT8
     void* d_lm_sx_      = nullptr; // [max_decode_batch_] FP32
     void* d_moe_x_rot_  = nullptr;
@@ -554,8 +597,8 @@ public:
 
     // MoE scratch
     void* d_router_logits_ = nullptr;
-    void* d_topk_ids_ = nullptr;    // [M, 8] I32
-    void* d_topk_w_ = nullptr;      // [M, 8] FP32
+    void* d_topk_ids_ = nullptr;    // [M, top_k] I32
+    void* d_topk_w_ = nullptr;      // [M, top_k] FP32
     void* d_sh_gate_ = nullptr;     // [M] FP32
     void* d_sh_gu_ = nullptr;       // [M, 1024] BF16
     void* d_sh_act_ = nullptr;      // [M, 512]  BF16
@@ -566,7 +609,8 @@ public:
     void* d_moe_counts_ = nullptr;  // [257] I32
     void* d_moe_perm_ = nullptr;    // [M*8] I32
     void* d_moe_tiles_ = nullptr;   // [max_tiles*3] I32
-    void* d_moe_grp_ = nullptr;     // [3 * 64] I32 unique-expert groups (qwen4_moe_group_m8)
+    void* d_moe_grp_ = nullptr;     // [3 * moe_grp_stride_] I32 unique-expert groups (qwen4_moe_group_m8)
+    int   moe_grp_stride_ = 64;     // group-table stride: 64 for top_k <= 8, 128 for top_k <= 16
     void* d_moe_ntiles_ = nullptr;  // [16] I32
     void* d_moe_xi8_ = nullptr;     // [M*8, 2048] I8
     void* d_moe_sx_ = nullptr;      // [M*8] FP32
@@ -614,10 +658,88 @@ public:
     ze_command_list_handle_t graph_mtp1_[6]{};
     ze_command_list_handle_t graph_mtp0_[9][6] = {};
     bool imm_dirty_ = false;
+    bool fatal_dma_fault_ = false;
+    void poison_for_teardown() noexcept {
+        fatal_dma_fault_ = true;
+        l0_.dma_fault_poisoned_ = true;
+        if (moe_tier_) (void)moe_tier_.release();
+        if (logits_d2h_stage_) {
+            (void)logits_d2h_stage_.release();
+            logits_d2h_stage_cap_ = 0;
+        }
+    }
+    std::unique_ptr<float[]> logits_d2h_stage_;
+    size_t logits_d2h_stage_cap_ = 0;
+    float* ensure_logits_d2h_stage(size_t n) {
+        if (n > logits_d2h_stage_cap_) {
+            logits_d2h_stage_ = std::make_unique<float[]>(n);
+            logits_d2h_stage_cap_ = n;
+        }
+        return logits_d2h_stage_.get();
+    }
+
+    // GPU LRU routed-expert cache. moe_slots_ == 0: every expert is resident (stock graph replay stays on).
+    // moe_slots_ == K < num_experts: each layer keeps K expert slots on the GPU, the full set lives in pinned
+    // host RAM, and the immediate command list serves every step (graph replay is off: the slot ids depend
+    // on this step's router output).
+    // One residency class = layers whose routed experts share one shape, one slab per tensor kind and one planner.
+    // Slot ids are class-wide. Classes are built from the per-layer expert shape signature; the global policy pools every layer of a class.
+    struct MoeCacheTensor { void* dev = nullptr; size_t per_expert = 0; };   // slab: S * per_expert bytes
+    struct MoeTensorRef { void** dev = nullptr; size_t per_expert = 0; };   // the Q4MoE pointer a slab is bound to
+    struct MoeClass {
+        std::vector<MoeCacheTensor> tensors;                // one entry per non-null Q4MoE tensor (gate_up, then down)
+        std::unique_ptr<MoeResidency> res;
+        std::vector<int> layers;                            // model layer index of each class-local layer
+        int S = 0;
+    };
+    struct MoeWave { int rows0 = 0, rows1 = 0, tiles0 = 0, tiles1 = 0, fence = -1; std::vector<MoeLoad> loads; };
+    struct MoeStats {
+        uint64_t hits = 0, misses = 0;           // unique (layer, step, expert) lookups
+        uint64_t dec_steps = 0, dec_tokens = 0;  // decode / verify steps (M <= max_decode_batch_) seen by layer 0
+        uint64_t pre_hits = 0, pre_misses = 0, pre_waves = 0, pre_chunks = 0;
+        uint64_t bytes_h2d = 0, bytes_h2d_pre = 0; // all copies / the prefill share
+        double   stage_ms = 0.0;                 // host time in LRU planning + copy issue (+ prefill copy stalls)
+        double   route_ms = 0.0;                 // host time in the router D2H + sync (includes draining the step so far)
+    };
+    // MoE cache state (moe_slots_ == 0: every expert resident)
+    MoeCacheOptions moe_opt_;
+    std::vector<MoeClass> moe_classes_;
+    std::vector<std::vector<uint8_t*>> moe_host_;        // [model layer][tensor]: pinned expert-major mirror
+    std::vector<std::vector<MoeTensorRef>> moe_tensors_; // [model layer][tensor]
+    int moe_canary_base_ = -1;            // >= 0 only inside the >4 GiB canary: expert e is read from slot base + e
+    int moe_wave_ = 32;                   // prefill wave size W (XE_MOE_WAVE 16|32|64)
+    std::unique_ptr<SafetensorsStore> moe_owned_store_;
+    const SafetensorsStore* moe_store_ = nullptr;
+    uint64_t moe_clock_ = 0;              // token clock: advances by M after every forward call (not the sequence position)
+    uint64_t moe_clock_cur_ = 0;          // clock of the forward call in progress
+    bool moe_loads_pending_ = false;      // decode: BCS copies queued for this layer whose wait is not yet on the compute list
+    // Host tiers (--moe-host-gb below the routed size): null = every routed expert is mirrored in pinned host RAM (moe_host_)
+    std::unique_ptr<MoeTierStore> moe_tier_;
+    std::vector<std::vector<const uint8_t*>> moe_init_src_;   // [model layer][tensor]: expert-major bytes valid during init (mirror or mapped checkpoint)
+    std::vector<const uint8_t*> moe_src_buf_;                 // sources of the loads being issued: [load * T + tensor]
+    bool moe_debug_ = false;              // XE_MOE_DEBUG=1: drain both engines after every prefill wave (serialised control run)
+    uint64_t moe_pinned_bytes_ = 0, moe_slot_vram_bytes_ = 0;
+    void* d_slot_ids_ = nullptr;          // [P_max] I32: slot id per routed pair (replaces d_topk_ids_ for the routed kernels)
+    int*  h_topk_ids_ = nullptr;          // pinned [P_max] router ids, read back after the router
+    int*  h_slot_ids_ = nullptr;          // pinned [P_max]
+    int*  h_moe_perm_ = nullptr;          // pinned [P_max] prefill: sorted row -> pair
+    int*  h_moe_tiles_ = nullptr;         // pinned [max_tiles * 3] prefill: (slot, start, len)
+    int*  h_moe_nt_ = nullptr;            // pinned [64] prefill: tiles per wave
+    std::vector<MoeWave> moe_waves_;
 
     Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
                 const std::string& ngram_path = "", int max_seq = 32768, int max_batch = 1024,
-                int tp_rank = 0, int tp_size = 1, const SafetensorsStore* shared_st = nullptr);
+                int tp_rank = 0, int tp_size = 1, const SafetensorsStore* shared_st = nullptr,
+                const MoeCacheOptions& moe_cache = MoeCacheOptions{}, bool kv_int8 = false);
+    ~Qwen4Engine();
+    Qwen4Engine(const Qwen4Engine&) = delete;
+    Qwen4Engine& operator=(const Qwen4Engine&) = delete;
+
+    int moe_slots_ = 0;                   // total slots over all classes (0: every expert resident)
+    bool moe_global_ = true;
+    bool moe_rrip_ = false;
+    MoeStats moe_stats_;
+    std::string moe_cache_summary() const;
 
     void setup_tp_peers(const std::vector<void*>& peer_recv_ptrs,
                         const std::vector<void*>& peer_flag_ptrs,
@@ -674,6 +796,11 @@ public:
                        int* out_next_tokens, bool compute_lm_head = true,
                        float* dump_last_logits = nullptr, bool is_verify = false,
                        bool compute_topk = true);
+    bool can_layer_major_prefill() const;
+    int forward_prefill_layer_major(const int* tok_ids, int pos0, int n_tokens, int chunk_size,
+                                    int* out_next_token, bool compute_lm_head, float* dump_last_logits,
+                                    bool compute_topk = false,
+                                    const std::function<bool()>& should_abort = nullptr);
 
     // Commit n_commit accepted tokens (1 <= n_commit <= M_verify) onto GDN S_state, GDN conv_ring, PLE ring, and token_history_!
     // defer (XE_ASYNC_COMMIT): a commit that replays its graph is left in flight; the next sync of the replay
@@ -720,6 +847,24 @@ private:
                     bool has_prev, void* mixed_out, void* inj_out, int M, bool ar_in = false,
                     void* rot_out = nullptr, void* rot_signs = nullptr);
     void launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool x_rot_ready = false);
+    // MoE cache (moe_slots_ > 0). Order in launch_moe: router -> moe_cache_route (D2H ids + host sync, LRU plan,
+    // slot ids / perm / tiles up) -> shared expert (overlaps the BCS expert copies) -> moe_cache_wait_loads ->
+    // routed kernels on slot ids (decode) or moe_cache_prefill (waves of <= K experts).
+    void init_moe_cache();
+    void moe_cache_route(const Q4LayerWeights& lw, int M);
+    void moe_cache_wait_loads();
+    void check_not_poisoned() const;
+    void moe_cache_rollback_on_error() noexcept;
+    void recover_step_on_error(bool sync_replay_queue = false) noexcept;
+    void recover_multi_slot_on_error() noexcept;
+    void moe_cache_begin_forward(const Q4LayerWeights& lw, int M);
+    void moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool via_bcs, bool prefill, ze_event_handle_t signal,
+                               const uint8_t* const* src_tbl = nullptr);
+    // Tier 2 / tier 3 sources for the loads of one decode step (ring_half < 0) or one prefill wave; null when the full mirror serves them.
+    const uint8_t* const* moe_tier_sources(const MoeClass& mc, const std::vector<MoeLoad>& loads, int ring_half, const uint8_t* admit_to_t2 = nullptr);
+    void moe_build_classes(const std::vector<std::vector<int>>& groups, const std::vector<int>& slots, bool global, bool rrip);
+    bool moe_canary(std::string& why);
+    void moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, int I, bool use_t128);
     // launch_linear's XeBit4 decode path, which reads x FWHT-128-rotated (from x_prerot or its own rotation).
     bool linear_takes_prerot(const Q4Linear& lin, int M) const {
         if (q4_is_i8_tier(lin) && lin.had_block == 128) {
@@ -749,7 +894,7 @@ private:
     }
     int bucket_splits(int b) const { return (b == 0) ? 1 : ((b == 1) ? 8 : 16); }
     int bucket_score_stride(int b) const {
-        int max_g = (max_seq_ + 3) / 4;
+        int max_g = (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio;
         static const int caps[6] = {512, 512, 2048, 8192, 16384, 262144};
         int s = std::min(caps[b], max_g);
         return std::max(s, 1);
@@ -792,7 +937,8 @@ public:
                  const std::string& model_dir,
                  const std::string& ngram_path = "",
                  int max_seq = 32768,
-                 int max_batch = 1024);
+                 int max_batch = 1024,
+                 bool kv_int8 = false);
 
     ~Qwen4TPGroup();
     void set_use_graph_replay(bool v);
@@ -819,6 +965,9 @@ public:
                        int* out_next_tokens, bool compute_lm_head = true,
                        float* dump_last_logits = nullptr, bool is_verify = false,
                        bool compute_topk = true);
+    bool can_layer_major_prefill() const { return false; }
+    int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false,
+                                    const std::function<bool()>& = nullptr) { return 0; }
     // defer: every rank whose commit replays its graph leaves it in flight. Rank 0's completes under the
     // drafter's next queue sync; each rank waits for its own before its host stage is rewritten (next forward).
     void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false);
