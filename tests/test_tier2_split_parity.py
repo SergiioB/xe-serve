@@ -28,13 +28,33 @@ Gates
                       --no-prefix-cache baseline. EXPECTED TO FAIL today; this
                       is the regression gate
   G2 plan reference   every response with XE_NO_TIER2_MID=1 is bit-identical
-                      to the baseline. Currently FAILS on one prompt, and
-                      that failure is explained below rather than being a
-                      mystery: it is the checkpoint clamping, not the split
-  G3 attribution      informational. Reports whether XE_TIER2_NO_CAPTURE,
-                      which keeps the forced split but refuses every snapshot,
-                      still diverges. It does today, which pins the cause to
-                      the split and not to the capture
+                      to the baseline. Now PASSES after the checkpoint clamp
+                      was removed; see below
+  G3 attribution      BROKEN on this branch. XE_TIER2_NO_CAPTURE lives only on
+                      fix/vision-prefix-cache-gate, so on a binary built from
+                      this branch the environment variable is set and ignored,
+                      the phase is identical to the cache phase, and its output
+                      proves nothing. Do not read it as an attribution
+
+The G3 result is void
+---------------------
+The `nocapture` phase sets XE_TIER2_NO_CAPTURE, but that switch was added on
+the vision branch and does not exist here. The variable is therefore ignored,
+nothing is refused, and the phase behaves exactly like the `cache` phase. Its
+identical cached=1039 readings and identical divergences are the evidence:
+a phase that refused every snapshot could not report cache hits.
+
+The earlier claim that the split, rather than the capture, changes the
+numerics was measured on a binary built from the vision branch, where the
+diagnostic does exist. It does not carry over to this branch and should not
+be quoted as justification for anything here.
+
+What the suite does show on this branch after the clamp fix
+-----------------------------------------------------------
+C0 is cold and matches the baseline, and it runs with the system split
+forced, so the split alone does not change the output. C1, C2 and C3 all
+report cached=1039 and all diverge. The remaining defect is on the restore
+path, not the chunking.
 
 The G2 anomaly, resolved
 ------------------------
