@@ -5,6 +5,7 @@
 #include <cstring>
 #include <fstream>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -142,8 +143,13 @@ struct Tier2CheckpointPlan {
     bool tail_on = false;
     int64_t next_ladder = 0;
 
+    // `snapshot_fits` answers whether a capture of `len` tokens would actually be stored. Forcing a
+    // chunk boundary regroups the GDN recurrence and changes the run's output, so it is only worth
+    // doing when a snapshot will really be taken there. A request whose snapshot cannot fit the
+    // budget therefore runs unperturbed instead of paying for a boundary nothing will use.
     static Tier2CheckpointPlan make(const Q4PrefixCache* cache, int n_prompt, int cached_tokens,
-                                    int system_prefix_tokens); // defined below Q4PrefixCache
+                                    int system_prefix_tokens,
+                                    const std::function<bool(int)>& snapshot_fits = {}); // defined below Q4PrefixCache
 
     // End of the chunk that starts at `pos` when the caller's cap allows `max_end`.
     int clamp_chunk_end(int pos, int max_len) const {
@@ -345,7 +351,8 @@ public:
 };
 
 inline Tier2CheckpointPlan Tier2CheckpointPlan::make(const Q4PrefixCache* cache, int n_prompt,
-                                                     int cached_tokens, int system_prefix_tokens) {
+                                                     int cached_tokens, int system_prefix_tokens,
+                                                     const std::function<bool(int)>& snapshot_fits) {
     Tier2CheckpointPlan p;
     p.n_prompt = n_prompt;
     // XE_NO_TIER2_MID keeps the pre-split numerics and the end-of-prompt-only snapshots of earlier
@@ -354,7 +361,11 @@ inline Tier2CheckpointPlan Tier2CheckpointPlan::make(const Q4PrefixCache* cache,
     if (disabled || !cache || !cache->enabled() || cache->max_bytes() == 0 || n_prompt <= 0) return p;
     if (system_prefix_tokens >= kMinSystemPrefix && system_prefix_tokens < n_prompt) {
         p.system_len = system_prefix_tokens;
-        if (cached_tokens < system_prefix_tokens) p.split_at = system_prefix_tokens;
+        // Only force the boundary when a snapshot of it would actually be stored. Without a caller
+        // predicate the historical behaviour is kept, so an unset predicate never silently disables
+        // the system checkpoint.
+        const bool will_store = !snapshot_fits || snapshot_fits(system_prefix_tokens);
+        if (cached_tokens < system_prefix_tokens && will_store) p.split_at = system_prefix_tokens;
     }
     p.can_save = q4_natural_boundary(cached_tokens, p.system_len);
     // The tail checkpoint no longer needs a system boundary. Q4PrefillCheckpoint used to force the
