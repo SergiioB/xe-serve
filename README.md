@@ -152,6 +152,7 @@ Prefer a desktop GUI, model downloader, and multi-engine manager? Use **[`b70-la
 | **Caching & Serving** | `--serve` / `serve` | Run HTTP server (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1/capabilities`) with 5 s SSE/Anthropic keep-alives & fail-closed sampling validation |
 | | `--host` / `--port` | Bind address (default `127.0.0.1:8000`) |
 | | `--max-concurrent <1..8>` | Concurrent request slots (`Qwen4`) |
+| | `--decode-steps-per-prefill <1..64>` | With `--max-concurrent > 1`: decode steps between two prefill chunks while slots are answering, so a short request stays responsive next to a long prompt (default `1` = strict alternation) |
 | | `--prefix-cache-mb <N>` / `--no-prefix-cache` | Dynamic Hybrid Prefix Cache host-RAM LRU cap (`auto` by default) |
 | | `--api-key <key>` | Require `Authorization: Bearer` / `x-api-key` on all non-health routes (`XE_API_KEY` or `XE_SERVE_API_KEY`) |
 | | `--idle-exit <duration>` | Auto-exit after idle period (e.g. `15m`, `900`) |
