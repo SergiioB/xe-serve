@@ -25,24 +25,34 @@ Gates
                       phase actually fired Tier-2 at least once; without both
                       the parity gates below would pass for the wrong reason
   G1 parity           every cache-phase response is bit-identical to the
-                      --no-prefix-cache baseline. EXPECTED TO FAIL today; this
-                      is the regression gate
+                      --no-prefix-cache baseline. This is the regression gate.
+                      PASSES after the system split was aligned down to a
+                      64-row boundary; see below
   G2 plan reference   every response with XE_NO_TIER2_MID=1 is bit-identical
-                      to the baseline. Now PASSES after the checkpoint clamp
-                      was removed; see below
+                      to the baseline. Passes after the checkpoint clamp was
+                      removed; see below
   G3 attribution      BROKEN on this branch. XE_TIER2_NO_CAPTURE lives only on
                       fix/vision-prefix-cache-gate, so on a binary built from
                       this branch the environment variable is set and ignored,
                       the phase is identical to the cache phase, and its output
                       proves nothing. Do not read it as an attribution
 
-The G3 result is void
----------------------
-The `nocapture` phase sets XE_TIER2_NO_CAPTURE, but that switch was added on
-the vision branch and does not exist here. The variable is therefore ignored,
-nothing is refused, and the phase behaves exactly like the `cache` phase. Its
-identical cached=1039 readings and identical divergences are the evidence:
-a phase that refused every snapshot could not report cache hits.
+Why the split changed the numerics
+----------------------------------
+The GDN WY recurrence (qwen4_gdn_wy_recur_c64 in kernels/qwen4_ops.cl) packs
+the linear-attention state to BF16 once per 64-row block, and the block grid
+runs from the launch start. A chunk boundary therefore changes which state
+value each block quantises. The system boundary was forced at the exact token
+count of the system prompt, which is arbitrary; for the fixture it was 1039,
+so the second launch's block grid was offset by 15 rows and every U_corr in it
+multiplied against a differently-rounded state. The run changed even when it
+restored nothing.
+
+Tier2CheckpointPlan::make now rounds the split down to a multiple of 64. The
+grid then matches what an unsplit run would use. The snapshot covers a prefix
+of the system prompt and a restore re-prefills the remainder, so reuse is
+slightly reduced in exchange for the same answer. The fixture now reports
+cached=1024 rather than 1039.
 
 The earlier claim that the split, rather than the capture, changes the
 numerics was measured on a binary built from the vision branch, where the
