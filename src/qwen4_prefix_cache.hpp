@@ -361,11 +361,22 @@ inline Tier2CheckpointPlan Tier2CheckpointPlan::make(const Q4PrefixCache* cache,
     if (disabled || !cache || !cache->enabled() || cache->max_bytes() == 0 || n_prompt <= 0) return p;
     if (system_prefix_tokens >= kMinSystemPrefix && system_prefix_tokens < n_prompt) {
         p.system_len = system_prefix_tokens;
-        // Only force the boundary when a snapshot of it would actually be stored. Without a caller
-        // predicate the historical behaviour is kept, so an unset predicate never silently disables
-        // the system checkpoint.
-        const bool will_store = !snapshot_fits || snapshot_fits(system_prefix_tokens);
-        if (cached_tokens < system_prefix_tokens && will_store) p.split_at = system_prefix_tokens;
+        // The GDN WY recurrence quantises the linear-attention state to BF16 once per 64-row block,
+        // and the block grid runs from the launch start. A split at an arbitrary token count therefore
+        // shifts every subsequent block boundary and changes the rounding the state sees, which changes
+        // the run's output even when nothing is restored. Rounding the split down to a 64-row boundary
+        // keeps the grid aligned with what an unsplit run would use, so the split is numerically
+        // neutral. The snapshot then covers a prefix of the system prompt and a restore re-prefills the
+        // remainder, which is less reuse but the same answer.
+        const int aligned = (system_prefix_tokens / 64) * 64;
+        if (aligned >= kMinSystemPrefix) {
+            p.system_len = aligned;
+            // Only force the boundary when a snapshot of it would actually be stored. Without a caller
+            // predicate the historical behaviour is kept, so an unset predicate never silently disables
+            // the system checkpoint.
+            const bool will_store = !snapshot_fits || snapshot_fits(aligned);
+            if (cached_tokens < aligned && will_store) p.split_at = aligned;
+        }
     }
     p.can_save = q4_natural_boundary(cached_tokens, p.system_len);
     // The tail checkpoint no longer needs a system boundary. Q4PrefillCheckpoint used to force the
