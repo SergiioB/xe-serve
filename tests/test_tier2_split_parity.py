@@ -28,12 +28,41 @@ Gates
                       --no-prefix-cache baseline. EXPECTED TO FAIL today; this
                       is the regression gate
   G2 plan reference   every response with XE_NO_TIER2_MID=1 is bit-identical
-                      to the baseline. EXPECTED TO PASS; it attributes the
-                      divergence to the plan rather than to the cache budget
+                      to the baseline. Currently FAILS on one prompt, and
+                      that failure is explained below rather than being a
+                      mystery: it is the checkpoint clamping, not the split
   G3 attribution      informational. Reports whether XE_TIER2_NO_CAPTURE,
                       which keeps the forced split but refuses every snapshot,
                       still diverges. It does today, which pins the cause to
                       the split and not to the capture
+
+The G2 anomaly, resolved
+------------------------
+G2 was expected to pass and does not: with the plan disabled, one prompt
+still diverges. Isolated on hordak card1 by adding a third reference:
+
+  nocache (--no-prefix-cache)   matches the baseline
+  notier2 (XE_NO_TIER2_MID=1)   diverges
+  zero-budget (--prefix-cache-mb 0)  matches the baseline
+
+--prefix-cache-mb 0 makes Q4PrefixCache::should_save() return false at
+max_bytes == 0, so Q4PrefillCheckpoint::position_ stays 0 and
+chunk_size() stops clamping the final chunk. Parity is restored. That
+pins G2 to the checkpoint's chunk clamping.
+
+When plan.system_len == 0 the checkpoint is still constructed whenever
+pc_on is true, and position_ = n_prompt - 1 clamps the last chunk to
+end one token early, forwarding the final prompt token as a chunk of
+its own. That regroups the GDN recurrence exactly as the system split
+does, so G2 is the same class of perturbation arriving through a
+second source. The prompts that matched under notier2 did so only
+because their argmax was stable across the regrouping; the one that
+diverges sits on a boundary that flips.
+
+Consequence for this suite: G2 does not isolate the split. The split
+attribution rests on G3. G2 should be re-pointed at a reference that
+disables the checkpoint clamping as well before it can serve as a
+control.
 
 Usage (needs a GPU and the model, e.g. on a Xe2 box):
 
