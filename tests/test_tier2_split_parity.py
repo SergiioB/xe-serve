@@ -49,12 +49,26 @@ numerics was measured on a binary built from the vision branch, where the
 diagnostic does exist. It does not carry over to this branch and should not
 be quoted as justification for anything here.
 
-What the suite does show on this branch after the clamp fix
------------------------------------------------------------
-C0 is cold and matches the baseline, and it runs with the system split
-forced, so the split alone does not change the output. C1, C2 and C3 all
-report cached=1039 and all diverge. The remaining defect is on the restore
-path, not the chunking.
+What this suite shows on this branch after the clamp fix
+--------------------------------------------------------
+Two separate sources of regrouping were found, and they were confused
+with each other for a while.
+
+The checkpoint clamp is fixed. G2 went from failing on C3 to passing,
+which is direct evidence that source is gone.
+
+The system split is NOT fixed, and an intermediate claim that it was
+innocent was wrong. That claim rested on C0 matching the baseline while
+running with the split forced. C0 matches only because its argmax
+happened to survive the regrouping. Sending C1 alone to a fresh
+cache-enabled server, with nothing cached and nothing restored, still
+diverges from the no-cache baseline. Disabling the plan with
+XE_NO_TIER2_MID makes it match again. So the split changes cold-run
+numerics, exactly as originally attributed, and C0 was a false
+negative.
+
+The remaining defect is therefore the forced split at the system
+boundary, on cold runs as well as restored ones.
 
 The G2 anomaly, resolved
 ------------------------
