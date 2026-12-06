@@ -113,9 +113,9 @@ struct Q4LiveSlotState {
 //                      S, and the continuation is chunked like a cold run.
 //   ladder checkpoint  prompts reaching 8192 tokens: at the first natural boundary at or past each
 //                      8192 * 2^j rung (no forced split).
-//   tail checkpoint    a request with a system boundary whose prompt does not end on a natural boundary:
-//                      the last natural boundary >= 64 tokens before the end, so the next turn resumes
-//                      from a boundary a cold run also has.
+//   tail checkpoint    a request whose prompt does not end on a natural boundary: the last natural
+//                      boundary >= 64 tokens before the end, so the next turn resumes from a boundary
+//                      a cold run also has. Applies with and without a system boundary.
 //
 // "Natural" means 64-row aligned: a multiple of 64 before the system split, S + 64k after it
 // (q4_natural_boundary). A run that itself started from a non-natural length (a live slot or a legacy
@@ -357,8 +357,12 @@ inline Tier2CheckpointPlan Tier2CheckpointPlan::make(const Q4PrefixCache* cache,
         if (cached_tokens < system_prefix_tokens) p.split_at = system_prefix_tokens;
     }
     p.can_save = q4_natural_boundary(cached_tokens, p.system_len);
-    // A prompt that ends on a natural boundary is served by its own end-of-prompt snapshot.
-    p.tail_on = p.can_save && p.system_len > 0 && (n_prompt > p.system_len + kTailMargin) && !q4_natural_boundary(n_prompt, p.system_len);
+    // The tail checkpoint no longer needs a system boundary. Q4PrefillCheckpoint used to force the
+    // final chunk to end at n_prompt - 1 so its end-of-prompt snapshot would fire, which regrouped
+    // the GDN recurrence on every request with a cache budget and changed cold-run outputs. The tail
+    // checkpoint gives the same reuse at a natural 64-row boundary instead, so the chunking stays
+    // whatever the caller's cap produces and the run is bit-identical to an uncached one.
+    p.tail_on = p.can_save && (n_prompt > kTailMargin) && !q4_natural_boundary(n_prompt, p.system_len);
     p.next_ladder = p.can_save ? kLadderBase : 0;
     return p;
 }
