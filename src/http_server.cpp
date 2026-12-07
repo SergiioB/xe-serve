@@ -1267,7 +1267,8 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
     greq.stop_on_eos = true;
     {
         const bool starts_in_thinking = is_chat && tok.chat_prompt_opens_thinking(cfg.model_family, p.chat_opt);
-        Tokenizer::ReasoningSplitter rsplit_tb(cfg.model_family, starts_in_thinking);
+        const bool empty_think_block = is_chat && tok.chat_template_emits_empty_think_block(cfg.model_family, p.chat_opt, cfg.default_thinking);
+        Tokenizer::ReasoningSplitter rsplit_tb(cfg.model_family, starts_in_thinking, empty_think_block);
         greq.thinking_token_budget = req_think_budget;
         greq.starts_in_thinking = starts_in_thinking;
         greq.thinking_open_id = rsplit_tb.start_tag().empty() ? -1 : tok.token_to_id(rsplit_tb.start_tag());
@@ -1275,7 +1276,8 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
     }
     if (vocab_cache) {
         const bool starts_in_thinking = is_chat && tok.chat_prompt_opens_thinking(cfg.model_family, p.chat_opt);
-        Tokenizer::ReasoningSplitter rsplit(cfg.model_family, starts_in_thinking);
+        const bool empty_think_block = is_chat && tok.chat_template_emits_empty_think_block(cfg.model_family, p.chat_opt, cfg.default_thinking);
+        Tokenizer::ReasoningSplitter rsplit(cfg.model_family, starts_in_thinking, empty_think_block);
         try {
             const auto format = xe2::parse_response_format(jbody);
             if (format.grammar) {
@@ -1330,7 +1332,8 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     const bool starts_in_thinking = is_chat && tok.chat_prompt_opens_thinking(cfg.model_family, p.chat_opt);
 
     Tokenizer::StreamDecoder sdec(tok, /*skip_special=*/false);
-    Tokenizer::ReasoningSplitter rsplit(cfg.model_family, starts_in_thinking);
+    const bool empty_think_block = is_chat && tok.chat_template_emits_empty_think_block(cfg.model_family, p.chat_opt, cfg.default_thinking);
+    Tokenizer::ReasoningSplitter rsplit(cfg.model_family, starts_in_thinking, empty_think_block);
     StopStringFilter stop_filter(p.greq.stop_strings);
     const bool gemma = (cfg.model_family == "gemma4");
     ToolCallStreamParser tool_parser(p.tool_schemas, gemma,

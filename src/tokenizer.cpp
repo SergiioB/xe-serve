@@ -1543,7 +1543,7 @@ std::vector<int32_t> Tokenizer::encode_chat(
 
 Tokenizer::ReasoningSplitter::ReasoningSplitter(const std::string& model_family, bool starts_in_thinking,
                                                bool empty_think_block)
-    : family_(model_family), in_thinking_(starts_in_thinking), empty_think_block_(empty_think_block) {
+    : family_(model_family), in_thinking_(starts_in_thinking && !empty_think_block), empty_think_block_(empty_think_block) {
     if (family_ == "gemma4") {
         start_tag_ = "<|channel>thought\n";
         end_tag_ = "<channel|>";
@@ -1557,6 +1557,7 @@ Tokenizer::ReasoningSplitter::ReasoningSplitter(const std::string& model_family,
 }
 
 ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t /*id*/, const std::string& piece) {
+    fprintf(stderr, "SPLITTER: empty_think_block=%d in_thinking=%d seen_end=%d piece_len=%zu\n", empty_think_block_, in_thinking_, seen_end_, piece.size());
     ReasoningDelta d;
     if (piece.empty()) return d;
     if (seen_end_) {
@@ -1574,7 +1575,7 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t /*id*/, const std::str
     }
     hold_ += piece;
 
-    if (!in_thinking_) {
+    if (!in_thinking_ && !empty_think_block_) {
         size_t pos = hold_.find(start_tag_);
         if (pos != std::string::npos) {
             d.content += hold_.substr(0, pos);
@@ -1643,4 +1644,14 @@ ReasoningDelta Tokenizer::ReasoningSplitter::finish() {
         hold_.clear();
     }
     return d;
+}
+
+bool Tokenizer::chat_template_emits_empty_think_block(const std::string& model_family, const ChatTemplateOptions& opt, bool server_default_thinking) const {
+    fprintf(stderr, "HELPER: model_family=%s enable_thinking=%d effort=%d add_generation_prompt=%d\n", model_family.c_str(), opt.enable_thinking, (int)opt.effort, opt.add_generation_prompt);
+    // The qwen3_5 family template emits an empty thinking block when thinking is disabled.
+    // In this case, the splitter should skip thinking mode and treat output as content.
+    const bool thinking = opt.enable_thinking && opt.effort != ThinkEffort::Off;
+    if (!server_default_thinking || !opt.add_generation_prompt) return false;
+    if (model_family == "qwen3_5" || model_family == "qwen3_5_text" || model_family == "qwen3_next") return true;
+    return false;
 }

@@ -107,7 +107,7 @@ public:
     bool chat_prompt_opens_thinking(const std::string& model_family, const ChatTemplateOptions& opt) const;
     // True when the template emits an empty thinking block (e.g. --no-think for qwen3_5),
     // so the splitter should skip thinking mode and treat output as content.
-    bool chat_template_emits_empty_think_block(const std::string& model_family, const ChatTemplateOptions& opt) const;
+    bool chat_template_emits_empty_think_block(const std::string& model_family, const ChatTemplateOptions& opt, bool server_default_thinking) const;
     // Assistant prefix forced by tool_choice="required" / {"type":"function",...} when thinking is off.
     std::string chat_tool_choice_prefill(const std::string& model_family, const ChatTemplateOptions& opt) const;
     std::string decode(const std::vector<int32_t>& ids, bool skip_special = true) const;
