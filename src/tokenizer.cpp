@@ -1541,8 +1541,9 @@ std::vector<int32_t> Tokenizer::encode_chat(
     return out;
 }
 
-Tokenizer::ReasoningSplitter::ReasoningSplitter(const std::string& model_family, bool starts_in_thinking)
-    : family_(model_family), in_thinking_(starts_in_thinking) {
+Tokenizer::ReasoningSplitter::ReasoningSplitter(const std::string& model_family, bool starts_in_thinking,
+                                               bool empty_think_block)
+    : family_(model_family), in_thinking_(starts_in_thinking), empty_think_block_(empty_think_block) {
     if (family_ == "gemma4") {
         start_tag_ = "<|channel>thought\n";
         end_tag_ = "<channel|>";
@@ -1578,31 +1579,19 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t /*id*/, const std::str
         if (pos != std::string::npos) {
             d.content += hold_.substr(0, pos);
             hold_.erase(0, pos + start_tag_.size());
-            // When the template emits an empty thinking block (e.g. --no-think for qwen3_5),
+            // When the template has emitted an empty thinking block (e.g. --no-think for qwen3_5),
             // the model may generate answer tokens immediately after the start tag without
-            // emitting the end tag. Detect this by checking if the end tag appears immediately
-            // after the start tag (with only whitespace between), and skip thinking mode.
-            size_t end_pos = hold_.find(end_tag_);
-            if (end_pos != std::string::npos) {
-                // Check if there is only whitespace between start and end tags
-                std::string between = hold_.substr(0, end_pos);
-                bool only_ws = true;
-                for (char c : between) {
-                    if (c != ' ' && c != '\n' && c != '\r' && c != '\t') { only_ws = false; break; }
+            // emitting the end tag. Skip thinking mode and treat the rest as content.
+            if (empty_think_block_) {
+                size_t nz = 0;
+                while (nz < hold_.size() && (hold_[nz] == '\n' || hold_[nz] == '\r')) ++nz;
+                if (nz < hold_.size()) {
+                    d.content += hold_.substr(nz);
                 }
-                if (only_ws) {
-                    // Empty thinking block: skip to after end tag, treat rest as content
-                    hold_.erase(0, end_pos + end_tag_.size());
-                    size_t nz = 0;
-                    while (nz < hold_.size() && (hold_[nz] == '\n' || hold_[nz] == '\r')) ++nz;
-                    if (nz < hold_.size()) {
-                        d.content += hold_.substr(nz);
-                    }
-                    hold_.clear();
-                    seen_end_ = true;
-                    trim_nl_after_end_ = true;
-                    return d;
-                }
+                hold_.clear();
+                seen_end_ = true;
+                trim_nl_after_end_ = true;
+                return d;
             }
             in_thinking_ = true;
         } else {

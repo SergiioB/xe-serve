@@ -105,6 +105,9 @@ public:
     // True when the generation prompt leaves the assistant INSIDE an open reasoning block, so the
     // generated text starts as reasoning. Single source of truth for the HTTP reasoning splitter.
     bool chat_prompt_opens_thinking(const std::string& model_family, const ChatTemplateOptions& opt) const;
+    // True when the template emits an empty thinking block (e.g. --no-think for qwen3_5),
+    // so the splitter should skip thinking mode and treat output as content.
+    bool chat_template_emits_empty_think_block(const std::string& model_family, const ChatTemplateOptions& opt) const;
     // Assistant prefix forced by tool_choice="required" / {"type":"function",...} when thinking is off.
     std::string chat_tool_choice_prefill(const std::string& model_family, const ChatTemplateOptions& opt) const;
     std::string decode(const std::vector<int32_t>& ids, bool skip_special = true) const;
@@ -141,7 +144,8 @@ public:
     // Stateful reasoning/content splitter for OpenAI chat completions
     class ReasoningSplitter {
     public:
-        explicit ReasoningSplitter(const std::string& model_family, bool starts_in_thinking);
+        explicit ReasoningSplitter(const std::string& model_family, bool starts_in_thinking,
+                                   bool empty_think_block = false);
         const std::string& start_tag() const { return start_tag_; }
         const std::string& end_tag() const { return end_tag_; }
         ReasoningDelta push(int32_t id, const std::string& decoded_piece);
@@ -151,6 +155,7 @@ public:
         bool in_thinking_ = false;
         bool seen_end_ = false;
         bool trim_nl_after_end_ = false;
+        bool empty_think_block_ = false;
         std::string hold_;
         std::string end_tag_;
         std::string start_tag_;
