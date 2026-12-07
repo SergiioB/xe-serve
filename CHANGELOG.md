@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- Explicit `--prefix-cache-mb` budgets may exceed the automatic 4096 MiB cap, while remaining limited to 25% of `MemAvailable` and disabled below 8 GiB available RAM. Automatic budgeting is unchanged.
+
 ### Planned
 - Async GPU->GPU Tier-2 snapshot staging + post-`[DONE]` `d2h` drain (Issue #34 async capture path).
 - Vision M-RoPE, image-keyed prefix cache, and XMX vision prefill (PRs #27, #28, #33).
