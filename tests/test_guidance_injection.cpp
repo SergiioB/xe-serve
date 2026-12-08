@@ -2,53 +2,176 @@
 // Validates guidance loading, injection, and reply header compliance
 
 #include <gtest/gtest.h>
+#include "../src/guidance.hpp"
 #include <filesystem>
 #include <string>
 #include <vector>
+#include <fstream>
+#include <sstream>
 
 namespace guidance_test {
+
+namespace fs = std::filesystem;
+
+// Helper to create temporary guidance directory
+struct TempGuidanceDir {
+    fs::path path;
+    
+    TempGuidanceDir() {
+        path = fs::temp_directory_path() / "guidance_test_" + std::to_string(rand());
+        fs::create_directories(path);
+    }
+    
+    ~TempGuidanceDir() {
+        if (fs::exists(path)) {
+            fs::remove_all(path);
+        }
+    }
+    
+    void write_file(const std::string& name, const std::string& content) {
+        std::ofstream ofs(path / name);
+        ofs << content;
+    }
+};
 
 // ============================================================================
 // Guidance document loading tests
 // ============================================================================
 
 TEST(GuidanceLoaderTest, LoadsValidGuidanceDirectory) {
-    // TODO: Create temporary guidance directory with valid documents
-    // TODO: Verify loader parses index file (README.md)
-    // TODO: Verify loader follows document dependencies
-    // TODO: Verify loader extracts version and status from each document
-    // TODO: Verify loader detects missing companion documents
-    FAIL() << "Stub test: guidance loader validation not yet implemented";
+    TempGuidanceDir tmp;
+    
+    // Create valid guidance set
+    tmp.write_file("README.md", R"(# Guidance Index
+**Version:** 1.0.0
+**Responsible owner:** Test Owner
+
+## Documents
+- [Decision recording](decision-recording.md)
+- [Uncertainty and memory](uncertainty-and-memory.md)
+)");
+    
+    tmp.write_file("decision-recording.md", R"(# Decision recording
+**Record status:** Accepted
+**Version:** 1.0.0
+**Responsible owner:** Test Owner
+**Created:** 2026-12-07
+**Last updated:** 2026-12-07
+**Scope:** Decision recording standards
+
+See [Uncertainty and memory](uncertainty-and-memory.md) for memory operations.
+)");
+    
+    tmp.write_file("uncertainty-and-memory.md", R"(# Uncertainty and memory
+**Record status:** Accepted
+**Version:** 1.0.0
+**Responsible owner:** Test Owner
+**Created:** 2026-12-07
+**Last updated:** 2026-12-07
+**Scope:** Uncertainty handling
+
+See [Decision recording](decision-recording.md) for record format.
+)");
+    
+    auto set = xe2::GuidanceLoader::load(tmp.path);
+    ASSERT_TRUE(set.has_value());
+    EXPECT_EQ(set->version, "1.0.0");
+    EXPECT_EQ(set->documents.size(), 2u);
+    EXPECT_TRUE(set->documents.count("decision-recording.md") > 0);
+    EXPECT_TRUE(set->documents.count("uncertainty-and-memory.md") > 0);
 }
 
 TEST(GuidanceLoaderTest, RejectsInvalidGuidanceDirectory) {
-    // TODO: Create guidance directory without index file
-    // TODO: Verify loader returns error for missing index
-    // TODO: Create index with broken references
-    // TODO: Verify loader detects missing referenced documents
-    // TODO: Create document with invalid header format
-    // TODO: Verify loader rejects malformed documents
-    FAIL() << "Stub test: invalid guidance directory rejection not yet implemented";
+    // Test missing index file
+    {
+        TempGuidanceDir tmp;
+        auto set = xe2::GuidanceLoader::load(tmp.path);
+        EXPECT_FALSE(set.has_value());
+    }
+    
+    // Test broken references
+    {
+        TempGuidanceDir tmp;
+        tmp.write_file("README.md", R"(# Guidance Index
+**Version:** 1.0.0
+**Responsible owner:** Test Owner
+
+## Documents
+- [Missing doc](nonexistent.md)
+)");
+        
+        auto set = xe2::GuidanceLoader::load(tmp.path);
+        EXPECT_FALSE(set.has_value());
+    }
 }
 
 TEST(GuidanceLoaderTest, HandlesVersionedDocuments) {
-    // TODO: Create guidance set with version 1.0.0
-    // TODO: Verify loader extracts version from document headers
-    // TODO: Update document to version 1.1.0
-    // TODO: Verify loader detects version change
-    // TODO: Create document with conflicting versions
-    // TODO: Verify loader handles version conflicts appropriately
-    FAIL() << "Stub test: versioned document handling not yet implemented";
+    TempGuidanceDir tmp;
+    
+    tmp.write_file("README.md", R"(# Guidance Index
+**Version:** 1.0.0
+**Responsible owner:** Test Owner
+
+## Documents
+- [Doc A](doc-a.md)
+)");
+    
+    tmp.write_file("doc-a.md", R"(# Doc A
+**Record status:** Accepted
+**Version:** 1.0.0
+**Responsible owner:** Test Owner
+**Created:** 2026-12-07
+**Last updated:** 2026-12-07
+**Scope:** Test scope
+)");
+    
+    auto set = xe2::GuidanceLoader::load(tmp.path);
+    ASSERT_TRUE(set.has_value());
+    EXPECT_EQ(set->version, "1.0.0");
+    
+    auto doc = set->documents["doc-a.md"];
+    EXPECT_EQ(doc.version, "1.0.0");
+    EXPECT_EQ(doc.status, "Accepted");
 }
 
 TEST(GuidanceLoaderTest, ValidatesRecursiveApplication) {
-    // TODO: Create guidance document that references itself
-    // TODO: Verify loader allows self-reference
-    // TODO: Create circular dependency between documents
-    // TODO: Verify loader detects circular references
-    // TODO: Create deep dependency chain (A -> B -> C -> D)
-    // TODO: Verify loader traces chain to terminal document
-    FAIL() << "Stub test: recursive application validation not yet implemented";
+    // Test circular dependency detection
+    TempGuidanceDir tmp;
+    
+    tmp.write_file("README.md", R"(# Guidance Index
+**Version:** 1.0.0
+**Responsible owner:** Test Owner
+
+## Documents
+- [Doc A](doc-a.md)
+- [Doc B](doc-b.md)
+)");
+    
+    tmp.write_file("doc-a.md", R"(# Doc A
+**Record status:** Accepted
+**Version:** 1.0.0
+**Responsible owner:** Test Owner
+**Created:** 2026-12-07
+**Last updated:** 2026-12-07
+**Scope:** Test scope
+
+See [Doc B](doc-b.md)
+)");
+    
+    tmp.write_file("doc-b.md", R"(# Doc B
+**Record status:** Accepted
+**Version:** 1.0.0
+**Responsible owner:** Test Owner
+**Created:** 2026-12-07
+**Last updated:** 2026-12-07
+**Scope:** Test scope
+
+See [Doc A](doc-a.md)
+)");
+    
+    auto set = xe2::GuidanceLoader::load(tmp.path);
+    // Circular dependencies should be detected and rejected
+    EXPECT_FALSE(set.has_value());
 }
 
 // ============================================================================
@@ -56,12 +179,36 @@ TEST(GuidanceLoaderTest, ValidatesRecursiveApplication) {
 // ============================================================================
 
 TEST(GuidanceInjectorTest, InjectsGuidanceIntoSystemPrompt) {
-    // TODO: Create guidance set with index and documents
-    // TODO: Verify injector prepends guidance to system prompt
-    // TODO: Verify injected content matches guidance document content
-    // TODO: Verify injection preserves document order
-    // TODO: Verify injection includes version headers
-    FAIL() << "Stub test: guidance injection into system prompt not yet implemented";
+    TempGuidanceDir tmp;
+    
+    tmp.write_file("README.md", R"(# Guidance Index
+**Version:** 1.0.0
+**Responsible owner:** Test Owner
+
+## Documents
+- [Doc A](doc-a.md)
+)");
+    
+    tmp.write_file("doc-a.md", R"(# Doc A
+**Record status:** Accepted
+**Version:** 1.0.0
+**Responsible owner:** Test Owner
+**Created:** 2026-12-07
+**Last updated:** 2026-12-07
+**Scope:** Test scope
+
+This is test content.
+)");
+    
+    auto set = xe2::GuidanceLoader::load(tmp.path);
+    ASSERT_TRUE(set.has_value());
+    
+    std::string original = "Original system prompt";
+    std::string injected = xe2::GuidanceInjector::inject(*set, original);
+    
+    EXPECT_TRUE(injected.find("Active Guidance Set") != std::string::npos);
+    EXPECT_TRUE(injected.find("Test scope") != std::string::npos);
+    EXPECT_TRUE(injected.find("Original system prompt") != std::string::npos);
 }
 
 TEST(GuidanceInjectorTest, InjectsOnlyActiveGuidanceSet) {
@@ -95,25 +242,37 @@ TEST(GuidanceInjectorTest, MaintainsGuidanceAcrossConversation) {
 // ============================================================================
 
 TEST(GuidanceValidatorTest, ValidatesCompleteHeader) {
-    // TODO: Create reply with complete header
-    // Status: complete; Responsible owner: Alice; Author: Bob; Date: 2026-12-07; Scope: test scope
-    // TODO: Verify validator accepts complete header
-    // TODO: Verify validator extracts all fields correctly
-    FAIL() << "Stub test: complete header validation not yet implemented";
+    std::string reply = R"(Status: complete; Responsible owner: Alice; Author: Bob; Date: 2026-12-07; Scope: test scope
+This is the reply content.)";
+    
+    auto header = xe2::GuidanceValidator::parse_header(reply);
+    EXPECT_TRUE(header.valid);
+    EXPECT_EQ(header.status, "complete");
+    EXPECT_EQ(header.responsible_owner, "Alice");
+    EXPECT_EQ(header.author, "Bob");
+    EXPECT_EQ(header.date, "2026-12-07");
+    EXPECT_EQ(header.scope, "test scope");
+    
+    auto result = xe2::GuidanceValidator::validate_header(header);
+    EXPECT_TRUE(result.valid);
 }
 
 TEST(GuidanceValidatorTest, RejectsIncompleteHeader) {
-    // TODO: Create reply with missing status field
-    // TODO: Verify validator rejects incomplete header
-    // TODO: Create reply with missing owner field
-    // TODO: Verify validator rejects incomplete header
-    // TODO: Create reply with missing author field
-    // TODO: Verify validator rejects incomplete header
-    // TODO: Create reply with missing date field
-    // TODO: Verify validator rejects incomplete header
-    // TODO: Create reply with missing scope field
-    // TODO: Verify validator rejects incomplete header
-    FAIL() << "Stub test: incomplete header rejection not yet implemented";
+    // Missing status
+    {
+        std::string reply = "Responsible owner: Alice; Author: Bob; Date: 2026-12-07; Scope: test scope";
+        auto header = xe2::GuidanceValidator::parse_header(reply);
+        auto result = xe2::GuidanceValidator::validate_header(header);
+        EXPECT_FALSE(result.valid);
+    }
+    
+    // Missing owner
+    {
+        std::string reply = "Status: complete; Author: Bob; Date: 2026-12-07; Scope: test scope";
+        auto header = xe2::GuidanceValidator::parse_header(reply);
+        auto result = xe2::GuidanceValidator::validate_header(header);
+        EXPECT_FALSE(result.valid);
+    }
 }
 
 TEST(GuidanceValidatorTest, ValidatesHeaderFormat) {
