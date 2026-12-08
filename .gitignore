@@ -4,3 +4,5 @@ kernels/*.bin
 kernels/*.spv
 __pycache__/
 *.pyc
+guidance/*
+!guidance/README.md
