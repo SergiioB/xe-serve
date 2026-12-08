@@ -57,3 +57,16 @@ target_compile_options(test_guidance_http PRIVATE -O3 -Wall -Wextra -Wno-unused-
 target_link_libraries(test_guidance_http PRIVATE Threads::Threads)
 
 add_test(NAME guidance_http COMMAND test_guidance_http)
+
+# GPU-free guidance response-validation suite. Pins that the validator distinguishes compliant
+# from non-compliant replies, that enforcement defaults off, and that validation never mutates the
+# reply bytes.
+add_executable(test_guidance_validate
+    tests/test_guidance_validate.cpp
+    src/tokenizer.cpp
+    src/guidance.cpp
+)
+target_include_directories(test_guidance_validate PRIVATE src)
+target_compile_options(test_guidance_validate PRIVATE -O3 -Wall -Wextra -Werror)
+
+add_test(NAME guidance_validate COMMAND test_guidance_validate)

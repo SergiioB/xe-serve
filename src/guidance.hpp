@@ -119,9 +119,21 @@ public:
     static std::string get_injection_string();
     static ValidationResult validate(const std::string& reply);
 
+    // Enforcement switches. Both default to false so a deployment that does not pass
+    // --enforce-guidance / --strict-guidance sees no change in behaviour. Set once at startup by
+    // main(); read on the response path. Validation never mutates the reply: it records whether
+    // the reply complied and leaves the bytes alone, because the reply is the product and the
+    // bit-exact parity invariant requires the served bytes to be what the decoder produced.
+    static void set_enforce(bool on) { enforce_ = on; }
+    static void set_strict(bool on) { strict_ = on; }
+    static bool enforce_enabled() { return enforce_; }
+    static bool strict_enabled() { return strict_; }
+
 private:
     static std::optional<GuidanceSet> active_set_;
     static std::string injection_string_;
+    static bool enforce_;
+    static bool strict_;
 };
 
 }  // namespace xe2

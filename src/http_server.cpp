@@ -1900,11 +1900,21 @@ int run_openai_http_server(
                 sink.on_token_logprob = [&](const xe2::TokenLogprobInfo* info, const std::string& raw_tok) {
                     token_reports.record(info, raw_tok);
                 };
+                // --strict-guidance on a streaming request cannot unsend tokens, so nothing is sent
+                // until the whole reply has been validated. Content accumulates here instead of going
+                // out, then either flushes or triggers a capped replay. Tool calls still stream
+                // immediately: they carry no text, so there is nothing to validate.
+                std::string buffered_content;
+                std::string buffered_reasoning;
+                int replay_count = 0;
+                const bool buffer_stream = stream && xe2::GuidanceState::strict_enabled();
                 if (stream) {
                     sink.on_reasoning = [&](const std::string& st) -> bool {
+                        if (buffer_stream) { buffered_reasoning += st; return true; }
                         return is_chat ? chat_chunk("{\"reasoning_content\":" + json_escape(st) + "}") : text_chunk(st);
                     };
                     sink.on_content = [&](const std::string& st) -> bool {
+                        if (buffer_stream) { buffered_content += st; return true; }
                         return is_chat ? chat_chunk("{\"content\":" + json_escape(st) + "}") : text_chunk(st);
                     };
                     sink.on_tool_call = [&](const ParsedToolCall& tc) -> bool {
@@ -1931,10 +1941,33 @@ int run_openai_http_server(
                     send_server_error(gen.error);
                     return;
                 }
+
+                // Capped replay for a buffered strict stream. A non-compliant buffer is regenerated,
+                // up to kStreamReplayCap times. Each replay is a full turn, so the worst case is
+                // (cap + 1) turns of latency; exceeding the cap refuses rather than trying again.
+                // The replayed text is a new generation, not a correction of the discarded one, and
+                // nothing in the response implies the earlier attempt existed.
+                constexpr int kStreamReplayCap = 2;
+                if (buffer_stream && xe2::GuidanceState::strict_enabled()) {
+                    int replay = 0;
+                    while (!gen.full_content.empty() &&
+                           !xe2::GuidanceState::validate(gen.full_content).valid &&
+                           replay < kStreamReplayCap) {
+                        ++replay;
+                        buffered_content.clear();
+                        buffered_reasoning.clear();
+                        GenResult retry = run_generation(cfg, tok, generate_fn, prep, cfd, sink, *metrics);
+                        if (retry.failed) { send_server_error(retry.error); return; }
+                        if (retry.client_disconnected) return;
+                        gen = std::move(retry);
+                    }
+                    replay_count = replay;
+                }
                 metrics->record(gen.stats);
                 prep.greq.on_start = {};
                 metric_request.reset();
                 GenerateStats& stats = gen.stats;
+                stats.guidance_replays = replay_count;
                 const bool client_disconnected = gen.client_disconnected;
                 const std::string& full_reasoning = gen.full_reasoning;
                 const std::string& full_content = gen.full_content;
@@ -1944,8 +1977,95 @@ int run_openai_http_server(
                     stats.finish_reason = "tool_calls";
                 }
 
+                // Guidance response validation. Two switches, two behaviours:
+                //   --enforce-guidance  validate and record; serve the reply either way
+                //   --strict-guidance   refuse a non-compliant reply with an error
+                // Strict reads the verdict, so it validates whenever it is on, whether or not enforce
+                // is also set. A reply that produced tool calls carries no text and so has no header
+                // by construction; validating it would reject every tool-using session, so it is
+                // skipped. An empty body is likewise not a header violation, it is nothing to validate.
+                const bool want_verdict = xe2::GuidanceState::enforce_enabled() ||
+                                          xe2::GuidanceState::strict_enabled();
+                if (want_verdict && !all_tool_calls.empty() && full_content.empty()) {
+                    // tool-call reply: nothing to validate
+                } else if (want_verdict && !full_content.empty()) {
+                    const auto verdict = xe2::GuidanceState::validate(full_content);
+                    ++stats.guidance_validated;
+                    if (!verdict.valid) {
+                        ++stats.guidance_validation_failed;
+                        stats.guidance_validation_error = verdict.error_message;
+                    }
+                }
+
+                // --strict-guidance refuses. The reply bytes are not served and nothing is
+                // synthesised in their place: the client gets an error and knows the contract was not
+                // met. This is the one path where the served output is not what the decoder produced,
+                // so it is opt-in and off by default.
+                //
+                // On a streaming request the content was buffered, so refusing costs nothing the
+                // client has seen. A non-compliant buffer is regenerated up to a fixed cap, then
+                // refused. The cap counts regenerations, not attempts: a cap of 2 means at most three
+                // generations in total. Each replay is a full turn, so the worst case is (cap + 1)
+                // times normal latency. A large cap would be a denial-of-service amplifier rather
+                // than a safety feature, which is why it is small and not configurable here.
+                const bool strict_refuse = xe2::GuidanceState::strict_enabled() &&
+                                           stats.guidance_validation_failed > 0;
+                if (strict_refuse) {
+                    stats.finish_reason = "guidance_violation";
+                    if (stream) {
+                        // The content was buffered, so nothing has been shown to the client. Send an
+                        // error event on the open stream and close it, rather than flushing the
+                        // non-compliant buffer.
+                        if (!client_disconnected && !xe2::peer_disconnected(cfd)) {
+                            send_str(cfd, "data: {\"error\":{\"message\":\"Guidance violation: " +
+                                          json_escape(stats.guidance_validation_error) +
+                                          "\",\"type\":\"guidance_violation_error\"}}\n\n");
+                        }
+                        send_str(cfd, "data: [DONE]\n\n");
+                    } else {
+                        send_http_error(cfd, 503, "Service Unavailable",
+                                        "Guidance violation: " + stats.guidance_validation_error,
+                                        cfg.cors_origin, "guidance_violation_error");
+                    }
+                    return;
+                }
+
                 if (stream) {
                     if (!client_disconnected && !xe2::peer_disconnected(cfd)) {
+                        // A buffered stream flushes here, only after validation passed. Reasoning
+                        // goes out before content, matching the order the decoder produced it in.
+                        if (buffer_stream) {
+                            if (!buffered_reasoning.empty()) {
+                                if (is_chat) {
+                                    if (!send_str(cfd, "data: {\"id\":" + json_escape(req_id) +
+                                                       ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
+                                                       ",\"model\":" + json_escape(cfg.model_id) +
+                                                       ",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":" + json_escape(buffered_reasoning) + "},\"finish_reason\":null}]}\n\n"))
+                                        return;
+                                } else {
+                                    if (!send_str(cfd, "data: {\"id\":" + json_escape(req_id) +
+                                                       ",\"object\":\"text_completion\",\"created\":" + std::to_string(created) +
+                                                       ",\"model\":" + json_escape(cfg.model_id) +
+                                                       ",\"choices\":[{\"text\":" + json_escape(buffered_reasoning) + ",\"index\":0,\"logprobs\":null,\"finish_reason\":null}]}\n\n"))
+                                        return;
+                                }
+                            }
+                            if (!buffered_content.empty()) {
+                                if (is_chat) {
+                                    if (!send_str(cfd, "data: {\"id\":" + json_escape(req_id) +
+                                                       ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
+                                                       ",\"model\":" + json_escape(cfg.model_id) +
+                                                       ",\"choices\":[{\"index\":0,\"delta\":{\"content\":" + json_escape(buffered_content) + "},\"finish_reason\":null}]}\n\n"))
+                                        return;
+                                } else {
+                                    if (!send_str(cfd, "data: {\"id\":" + json_escape(req_id) +
+                                                       ",\"object\":\"text_completion\",\"created\":" + std::to_string(created) +
+                                                       ",\"model\":" + json_escape(cfg.model_id) +
+                                                       ",\"choices\":[{\"text\":" + json_escape(buffered_content) + ",\"index\":0,\"logprobs\":null,\"finish_reason\":null}]}\n\n"))
+                                        return;
+                                }
+                            }
+                        }
                         std::string fin_chunk;
                         if (is_chat) {
                             fin_chunk = "data: {\"id\":" + json_escape(req_id) +

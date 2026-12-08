@@ -4307,7 +4307,27 @@ static void print_usage() {
         "    or DFlash block drafting on dense Gemma-4 --dflash <z-lab/gemma4-12B-it-DFlash dir> --dflash-k 1..7\n"
         "  - Qwen4-35B-A3B MoE (XeBit4, XeBit3.6m, XeBit3) + host N-gram (--ngram-table) + built-in --mtp-k 0..7\n"
         "    or DFlash-2 block drafting --dflash <RadixArk/Qwen4-35B-A3B-Dflash2 dir> --dflash-k 1..7 (TP=1 and TP=2)\n"
-        "  - Nanbeige4.3-33B / Llama dense (XeBit4) + optional --suffix-draft 1..7\n");
+        "  - Nanbeige4.3-33B / Llama dense (XeBit4) + optional --suffix-draft 1..7\n"
+        "\n"
+        "Guidance injection (--guidance-dir) prepends a directory of rule documents to the leading\n"
+        "system block of every request, on the HTTP and CLI paths alike. The bytes stay identical\n"
+        "across requests so the shared system prefix still matches the Tier-2 cache within a day.\n"
+        "  --guidance-dir <dir>         Load the guidance set from <dir> (README.md index plus the\n"
+        "                               documents it names). Startup flag: the set is fixed for the\n"
+        "                               life of the process, which is what keeps the prefix cache warm.\n"
+        "  --guidance-version <ver>     Require the index to declare this version; refuse to start on\n"
+        "                               a mismatch rather than serving an unintended rule set.\n"
+        "  --enforce-guidance           Validate each response against the header the guidance\n"
+        "                               mandates and record the result. Observation only: the reply\n"
+        "                               bytes are never altered, refused, or rewritten, so serving\n"
+        "                               behaviour is unchanged. Counted in GenerateStats.\n"
+        "  --strict-guidance            With --enforce-guidance: treat a non-compliant reply as a\n"
+        "                               failure rather than a recorded observation.\n"
+        "\n"
+        "Note: guidance that requires the model to apply a check to itself can make some families\n"
+        "degrade under --no-think. Measured on Gemma-4 12B dense: a rule set carrying recursive\n"
+        "self-application language enters a reasoning-channel repetition loop, while the same set\n"
+        "with that language removed does not. Qwen4 handled the full set without looping.\n");
 }
 
 static int run_main(int argc, char** original_argv) {
@@ -4726,6 +4746,10 @@ static int run_main(int argc, char** original_argv) {
             return 1;
         }
         std::printf("[guidance] Loaded guidance set from %s\n", guidance_dir.c_str());
+        // Hand the switches to GuidanceState so the response path can read them. They default to
+        // false, so a deployment that does not pass the flags is unaffected.
+        xe2::GuidanceState::set_enforce(enforce_guidance);
+        xe2::GuidanceState::set_strict(strict_guidance);
         if (enforce_guidance) {
             std::printf("[guidance] Validation enforcement enabled\n");
         }

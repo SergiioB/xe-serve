@@ -12,6 +12,8 @@ namespace fs = std::filesystem;
 // Static member initialization
 std::optional<GuidanceSet> GuidanceState::active_set_ = std::nullopt;
 std::string GuidanceState::injection_string_ = "";
+bool GuidanceState::enforce_ = false;
+bool GuidanceState::strict_ = false;
 
 std::optional<GuidanceSet> GuidanceLoader::load(const fs::path& guidance_dir) {
     if (!fs::exists(guidance_dir) || !fs::is_directory(guidance_dir)) {
@@ -336,6 +338,7 @@ ValidationResult GuidanceValidator::validate_header(const ReplyHeader& header) {
 
 ValidationResult GuidanceValidator::validate_reply(const std::string& reply, const GuidanceSet& guidance_set) {
     ValidationResult result;
+    (void)guidance_set;  // reserved: a future rule could require a document named by the active set
 
     auto header_opt = extract_header(reply);
     if (!header_opt.has_value()) {
