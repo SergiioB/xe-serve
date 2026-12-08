@@ -3629,7 +3629,17 @@ static int run_main(int argc, char** original_argv) {
     if (!serve_mode) {
         if (!chat_text.empty()) {
             std::vector<ChatMessage> msgs;
-            if (!system_text.empty()) msgs.push_back({"system", system_text, ""});
+            std::string final_system_text = system_text;
+            // Inject guidance if loaded
+            if (xe2::GuidanceState::is_loaded()) {
+                std::string guidance_injection = xe2::GuidanceState::get_injection_string();
+                if (!final_system_text.empty()) {
+                    final_system_text = guidance_injection + "\n\n" + final_system_text;
+                } else {
+                    final_system_text = guidance_injection;
+                }
+            }
+            if (!final_system_text.empty()) msgs.push_back({"system", final_system_text, ""});
             ChatMessage umsg;
             umsg.role = "user";
             umsg.content = chat_text;
