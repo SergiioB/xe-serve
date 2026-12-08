@@ -4,8 +4,8 @@ kernels/*.bin
 kernels/*.spv
 __pycache__/
 *.pyc
-guidance/*
-!guidance/README.md
+guidance/
+.playwright-mcp/
 build_test/
 .baseline_bins/
 *.local.md
