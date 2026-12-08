@@ -6,10 +6,10 @@ set -euo pipefail
 # (reusing complete local kernels, building with ocloc+python3, or downloading
 # a compatible SHA-256-verified release pack), builds Release binary, and checks GPUs.
 
-# Release version and compatible prebuilt kernel pack (57 files across 19 modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
-XE_SERVE_VERSION="v0.9.0"
-KERNEL_PACK_VERSION="v0.9.0"
-KERNELS_SHA256="3887ef0ce9f699bc9cbf836acd9efef8095e518862a6da2b95a762de9cfdaff2"
+# Release version and compatible prebuilt kernel pack (75 files across 25 modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
+XE_SERVE_VERSION="v0.11.0"
+KERNEL_PACK_VERSION="v0.11.0"
+KERNELS_SHA256="7711397612c437dd0d87be8d84e9e5bed87747efa1ed213fb3b7ed8ea43b879f"
 INSTALL_BIN=0
 
 for arg in "$@"; do
@@ -60,14 +60,24 @@ if [ -e /dev/dri/renderD128 ] && [ ! -r /dev/dri/renderD128 ]; then
 fi
 
 echo "==> Checking Xe2 kernel binaries (AOT bmg_g21 + bmg_g31 + portable SPIR-V)..."
+# Every module kernels/build_all.sh builds (tests/test_kernel_manifest.py keeps the two lists equal).
+KERNEL_STEMS="xe2_ops inkling2_ops qwen3_gdn qwen3_dflash2 qwen4_dflash2 qwen4_dflash2_decode128 dflash_xmx inkling2_dspark xebit3_kernels xebit3_kernels_decode128 hf_int4_kernels hf_int4_kernels_decode128 qwen4_ops qwen4_ops_decode128 qwen4_kv_int4 qwen4_kv_int4_decode128 qwen4_kv_manifold qwen4_kv_manifold_decode128 qwen4_loop qwen4_vision qwen4_moe_kernels qwen4_moe_kernels_decode128 qwen4_i8_tiers qwen4_i8_tiers_decode128 qwen4_multislot"
+# Prints the first module that lacks a binary in the given directory (default: kernels).
+missing_kernel() {
+  local dir="${1:-kernels}"
+  local stem
+  for stem in $KERNEL_STEMS; do
+    if [ ! -f "${dir}/${stem}.spv" ] || [ ! -f "${dir}/${stem}_bmg_g21.bin" ] || [ ! -f "${dir}/${stem}_bmg_g31.bin" ]; then
+      echo "$stem"
+      return 0
+    fi
+  done
+}
 need_kernels=0
-for stem in xe2_ops inkling2_ops qwen3_gdn qwen3_dflash2 qwen4_dflash2 qwen4_dflash2_decode128 inkling2_dspark xebit3_kernels xebit3_kernels_decode128 hf_int4_kernels hf_int4_kernels_decode128 qwen4_ops qwen4_ops_decode128 qwen4_loop qwen4_vision qwen4_moe_kernels qwen4_moe_kernels_decode128 qwen4_i8_tiers qwen4_i8_tiers_decode128; do
-  if [ ! -f "kernels/${stem}.spv" ] || [ ! -f "kernels/${stem}_bmg_g21.bin" ] || [ ! -f "kernels/${stem}_bmg_g31.bin" ]; then
-    need_kernels=1
-    break
-  fi
-done
-SRC_SHA="v0.9.0-abi2:$(cat kernels/*.cl kernels/build_all.sh | sha256sum | awk '{print $1}')"
+if [ -n "$(missing_kernel)" ]; then
+  need_kernels=1
+fi
+SRC_SHA="v0.11.0-abi4:$(cat kernels/*.cl kernels/build_all.sh | sha256sum | awk '{print $1}')"
 if [ "$need_kernels" -eq 0 ]; then
   stamp_src="$(cat kernels/.src_sha256 2>/dev/null || true)"
   if [ "$stamp_src" != "$SRC_SHA" ]; then
@@ -89,12 +99,12 @@ download_kernels() {
     echo "Error: curl not found and local ocloc build unavailable. Download ${url} into kernels/." >&2
     exit 1
   fi
-  local tmp_tar
+  local tmp_tar tmp_dir
   tmp_tar="$(mktemp)"
-  trap 'rm -f "$tmp_tar"' RETURN
+  tmp_dir="$(mktemp -d)"
+  trap 'rm -rf "$tmp_tar" "$tmp_dir"' RETURN
   echo "==> Downloading SHA-256-verified kernel pack (${tarball})..."
   if ! curl -fL "$url" -o "$tmp_tar"; then
-    rm -f "$tmp_tar"
     echo "Error: failed to download ${url}." >&2
     echo "Rebuild kernels locally via: bash kernels/build_all.sh" >&2
     echo "This requires intel-ocloc (and python3)." >&2
@@ -103,19 +113,29 @@ download_kernels() {
   local got_sha
   got_sha="$(sha256sum "$tmp_tar" | awk '{print $1}')"
   if [ "$got_sha" != "$KERNELS_SHA256" ]; then
-    rm -f "$tmp_tar"
     echo "Error: SHA-256 mismatch for ${tarball} (got ${got_sha}, expected ${KERNELS_SHA256})" >&2
     exit 1
   fi
-  tar -xzf "$tmp_tar" -C kernels/
+  tar -xzf "$tmp_tar" -C "$tmp_dir"
+  local lacking
+  lacking="$(missing_kernel "$tmp_dir")"
+  if [ -n "$lacking" ]; then
+    echo "Error: kernel pack ${pack_ver} has no binaries for module '${lacking}', which this checkout needs." >&2
+    echo "Rebuild kernels locally via: bash kernels/build_all.sh (requires intel-ocloc and python3)." >&2
+    exit 1
+  fi
+  local stem
+  for stem in $KERNEL_STEMS; do
+    cp -f "${tmp_dir}/${stem}.spv" "${tmp_dir}/${stem}_bmg_g21.bin" "${tmp_dir}/${stem}_bmg_g31.bin" kernels/
+  done
   echo "$SRC_SHA" > kernels/.src_sha256
-  rm -f "$tmp_tar"
+  rm -rf "$tmp_tar" "$tmp_dir"
   trap - RETURN
 }
 
 if [ "$need_kernels" -eq 1 ]; then
   if command -v ocloc >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-    echo "==> Building all 19 Xe2 kernel modules locally with ocloc (0-spill verified)..."
+    echo "==> Building all 25 Xe2 kernel modules locally with ocloc (0-spill verified)..."
     if bash kernels/build_all.sh; then
       echo "$SRC_SHA" > kernels/.src_sha256
     else
@@ -128,7 +148,7 @@ if [ "$need_kernels" -eq 1 ]; then
     download_kernels
   fi
 else
-  echo "    Found all 19 compiled kernel modules (bmg_g21 + bmg_g31 + SPIR-V) in kernels/."
+  echo "    Found all 25 compiled kernel modules (bmg_g21 + bmg_g31 + SPIR-V) in kernels/."
 fi
 
 echo "==> Building xe-serve (Release)..."

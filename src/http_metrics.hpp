@@ -31,14 +31,16 @@ class HttpMetricsRegistry {
     mutable std::mutex totals_mu_;
     Totals totals_;
     std::function<uint64_t()> cache_bytes_;
+    std::function<Q4CaptureRefusalStats()> cache_refusals_;
 
     static double seconds(double milliseconds) {
         return std::isfinite(milliseconds) && milliseconds > 0 ? milliseconds / 1000.0 : 0.0;
     }
 
 public:
-    explicit HttpMetricsRegistry(std::function<uint64_t()> cache_bytes = {})
-        : cache_bytes_(std::move(cache_bytes)) {}
+    explicit HttpMetricsRegistry(std::function<uint64_t()> cache_bytes = {},
+                                 std::function<Q4CaptureRefusalStats()> cache_refusals = {})
+        : cache_bytes_(std::move(cache_bytes)), cache_refusals_(std::move(cache_refusals)) {}
 
     class Request {
         std::shared_ptr<HttpMetricsRegistry> metrics_;
@@ -134,6 +136,16 @@ public:
                "Regenerations a buffered strict stream performed before complying or giving up",
                totals_.guidance_replays);
         append("xe_serve_prefix_cache_bytes", "gauge", "Bytes currently held in host prefix snapshots.", cache_bytes_ ? cache_bytes_() : 0);
+        if (cache_refusals_) {
+            const Q4CaptureRefusalStats r = cache_refusals_();
+            append("xe_serve_prefix_cache_capture_refused_total", "counter",
+                   "Tier-2 snapshot captures declined for exceeding the host-RAM budget. Distinct from a lookup miss.",
+                   r.count);
+            append("xe_serve_prefix_cache_capture_refused_bytes", "gauge",
+                   "Size in bytes of the largest declined snapshot. Compare against the effective budget.", r.max_bytes);
+            append("xe_serve_prefix_cache_capture_refused_tokens", "gauge",
+                   "Prefix length of the largest declined snapshot.", r.max_tokens);
+        }
         return out.str();
     }
 };

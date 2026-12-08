@@ -8,9 +8,209 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+---
+
+## [0.11.0] - 2026-12-08
+
+> **Upgrading from `v0.10.0`?** Start with [`docs/AGENT-UPGRADE-v0.11.0.md`](docs/AGENT-UPGRADE-v0.11.0.md). All **25 AOT kernel modules** (**75 files** across `bmg_g21`, `bmg_g31`, and SPIR-V; `250` gated 128-GRF lookups + all 256-GRF kernels) compile with **`0 B` register spills**, `tests/audit_static.py` passes **6/6** (`675` launches / `516` kernels, `0` warnings), `tests/test_tp_full_prefill.py` passes **6/6** (`max_abs_logit = 0`, `ndiff = 0/32`), and `tests/release_smoke_matrix.py --tp2` passes **15/15** on live `2× Arc Pro B70`.
+>
+> **Prebuilt kernel pack:** `xe-serve-kernels-v0.11.0.tar.gz` (SHA-256 `7711397612c437dd0d87be8d84e9e5bed87747efa1ed213fb3b7ed8ea43b879f`, fetched automatically by `./install.sh --install-bin`).
+
+### Added
+- **ManifoldKV QSA KV cache (`--kv-quant manifold_2b|manifold_3b|manifold_4b|manifold_5b`, PR `#68`):** 0-byte Cauchy-Schwarz preconditioning + in-register orthonormal FWHT-256 + exact `N(0,1)` Lloyd-Max 2/3/4/5-bit codebooks (`3.12×` to `7.53×` KV compression) with 4-token rotated BF16 attention sinks preserved across prefix-cache snapshots (`qwen4_kv_manifold` & `qwen4_kv_manifold_decode128`, 0-spill on `bmg_g21` & `bmg_g31`).
+- **Gemma 4 E4B-it text inference & native Assistant MTP (PR `#64`):** per-layer embeddings, shared KV across the final 18 layers, native thinking marker, official BF16 Assistant single-position MTP (`--mtp-model`, `--mtp-k`), and optional Rust CPU/OpenCL GPU Group-16 RTN converter (`--rtn-lib`, `--rtn-opencl-device`).
+- **`--vram-reserve-mb N` / `XE_VRAM_RESERVE_MB` (Issue `#57`):** configurable driver/runtime VRAM headroom (`128..16384 MiB`, default `1024`), applied to allocation budget checks, KV-pool and MoE-cache auto-sizing, prefill-chunk selection, and Qwen3 hybrid scratch sizing (fail-closed validation).
+- **Qwen4 `--tp 2` full-layer 2-microbatch BCS/CCS prefill overlap (now default ON when eligible; `XE_TP_OVERLAP=0` / `XE_TP_FULL_OVERLAP=0` opt-out):** pipelines half-chunk attention/MoE compute with Hyper-Connection reduce-scatter/all-gather transfers across dedicated copy engines for text chunks `M = 4096..8192` (step `1024`). Verified on live `2× Arc Pro B70` (`tests/test_tp_full_prefill.py`): **`max_abs_logit = 0.0` (`ndiff = 0/32`) across all 6 P2P and non-P2P host-staged modes**, lifting `Qwen4-35B-A3B-XeBit4.9` `8,820`-tok prefill from **`9,659.0 → 13,109.5 tok/s` (`+35.7%`, `-240.4 ms`)**, non-P2P host-staged (`XE_TP_NO_P2P=1`) to **`12,572.7–12,914 tok/s`**, and pure full-chunk `8K`/`16K` prefill to **`14,590.8` / `14,790.3 tok/s`**.
+- **Opt-in tensor-parallel Qwen4 DFlash-2 drafter (`XE_DFLASH_TP=1`, needs `--tp 2`):** each GPU holds half of the drafter's Q/K/V, O and MLP projections, KV rings and draft-head rows, with an all-reduce after the O and down projections and host-side candidate selection. Composes cleanly with `XE_DFLASH_W4=1`, `--dflash-vocab-map`, `K=15`, 2-block chaining, and adaptive K. Verified live on `2× B70`: saves **`665 MiB`** on Rank 0 (`10.97 → 10.32 GiB` INT8; `10.77 → 10.19 GiB` W4A16) with `draft = 1.06 ms` (INT8) / `0.92 ms` (W4A16) and **`ndiff = 0/127`** bit-exact parity.
+
+### Fixed
+- **Qwen4 async Tier-2 prefix snapshots no longer depend on cross-engine Level-Zero events (#66):** the CCS staging phase is host-confirmed before independent BCS readback commands are queued, and completion uses copy-queue synchronization rather than `snap_bcs_ev_`, avoiding the `libze-intel-gpu1 26.31` immediate-command-list event hang while preserving asynchronous host-memory capture.
+- **OpenAI `logit_bias` fail-closed validation:** `/v1/chat/completions` and `/v1/completions` now reject a non-empty or wrongly typed `logit_bias` with HTTP 400 (`logit_bias is not supported`) instead of returning HTTP 200 while ignoring it; `null` and `{}` remain accepted.
+- **Qwen3 hybrid `--tp 2` `M > 8` speculative verify fixes:** resized `merged_val_` / `merged_idx_` from `8 * 64` to `kQ3MaxVerifyRows * 64` (fixing a heap overflow at `M = 9..16`) and sliced `qwen4_i8_lm_head_row_w8a16` (`float8` accumulator) into `<= 8`-row chunks in `project_head()`. Verified live on `2× B70` (`--suffix-draft 15`): **`97.69 tok/s`**, **`ndiff = 0/159`**.
+- **Qwen3 hybrid MTP Step-0 decode stall:** pre-warmed `ensure_lm_head_i8()` at the end of `Qwen3HybridEngine` construction when `cfg_.has_mtp && shard_.rank == 0`, eliminating a `3.5 s` lazy quantization stall inside the first decode step. Live `2× B70` `--mtp-k 3` jumped from `40.1` to **`104.48 tok/s`** (`+90.2%` over `54.94 tok/s` serial, `draft = 9.40 ms`, `verify = 18.42 ms`, **`ndiff = 0/127`**).
+- **`tools/build_dflash_vocab_map.py` disjoint `added_tokens`:** merged HuggingFace `added_tokens` into `model.vocab` before dense validation (fixing failure on real Qwen4 `tokenizer.json` with `248,044` base + `33` added tokens). Live `2× B70` A/B with `32K` map + `XE_DFLASH_W4=1`: cuts draft **`1.06 → 0.92 ms` (`-13.2%`)** and load **`3,254 → 2,328 ms` (`-28%`)**, reaching **`353.55–369.24 tok/s`** (`ndiff = 0/127`).
+- **`XE_*=0` no longer turns a switch on:** presence-only checks such as `XE_TP_D2D`, `XE_NO_TP_SP`, `XE_BF16_LMH`,
+  `XE_BF16_HC` and `XE_NO_MTP` now treat unset, empty and `0` as off. Any other value is on, as before. If you set one
+  of these to `0` to turn it on, set it to `1`.
+- **Installer and kernel gate lists:** `install.sh` now requires the `dflash_xmx` module and stops if a downloaded
+  pack lacks a module. `kernels/build_all.sh` now spill-checks all 244 gated 128-GRF lookups (including
+  `qwen4_gdn_conv_commit_ring_bf16` and four previously unchecked `qwen4_moe_*` kernels) — verified `0 B` spills on both `bmg_g21` and `bmg_g31`.
+- **Multi-GPU shared L0 context teardown:** `Qwen4TPGroup`, `Qwen3HybridTPGroup`, and `Qwen4PPGroup` now unwind constructor failures and destroy `l0s_` in reverse rank order after clearing `ranks_`, avoiding shared-context use-after-free on partial init.
+
+### Changed
+- **Qwen4 single-pass `M = 9..16` speculative verify (`launch_moe` + `launch_hc`):** eliminates the 2×8-row slice loop and 2× weight-read cliff on `M = 9..16` single-slot verify while keeping `0-ULP` bit-exact parity with `M = 1` serial greedy and zero regressions on `M = 1..8`. Adds 9 128-GRF single-pass grouped BF16 XMX MoE (active by default), fused router+group, and W8A16 Split-K4 decode HC kernels with fused FWHT-128 `rot_out` and fused TP all-reduce (opt-in via `XE_HC_SK4_M8=1`; `XE_NO_M16_SINGLE_PASS=1` A/B toggle). Live `2× B70` (`0 B` spills on `bmg_g21`/`bmg_g31`, `ndiff = 0/255`): fresh C++20 code gen (`PCODE`, `255 tok`) **`335.71 → 379.76 tok/s` (`+13.1%`, `m16 = 15.30 ms`)**, code refactor (`PEDIT`/`PLONG`) **`502.10 → 534.01–535.25 tok/s` `C=1`** (`3.35×` serial `159.31 tok/s`, peak 16-tok step rate `~973 tok/s`).
+- **Qwen4 layer-major MoE prefill routing (`Flash-180B` `1× B70`):** router top-k readback and permutation/tile metadata uploads now use copy-engine events instead of draining the whole compute list, overlapping routing with shared-expert compute and expert H2D waves. Live `1× B70` (`Qwen3.8-Flash-Next-XeBit3`, `--moe-cache-slots auto`): `route` slashed **`3,035.3 → 1,597.0 ms` (`-47.4%`)**, `512`-tok prefill **`338.1 tok/s`**, decode **`45.94–66.32 tok/s`** (`88.9%–97.3%` cache hit), load **`6.49 s`**.
+- **Qwen3 hybrid `--tp 2` prefill BCS AG+RS overlap (now default ON; `XE_Q3_TP_SP=0` / `XE_Q3_RS_OVERLAP=0` opt-out):** overlaps both All-Gather (`launch_from_norm`) and Reduce-Scatter (`launch_row_proj_and_comm`) on the copy engine while CCS computes owned rows, eliminating the `144.1 ms` `qwen4_tp_rs_scatter_rows_bf16` CCS bottleneck (`0.0 ms` in `TS-PROFILE`). Live `2× B70` `8,820`-tok prefill rose from **`2,699.2 → 3,151.3 tok/s` (`M=2048`) / `3,196.8 tok/s` (`M=4096`, `+18.4%`)**, with `--kv-quant int8` verified **`55.56 tok/s`, `ndiff = 0/127`**.
+- **Qwen3 hybrid (`Qwen3.8-27B`) prefill & decode kernel overhaul:**
+  - **256M×256N (`Local=512`) / 128M×256N (`Local=256`) W3A8 & W4A8 XMX prefill kernels** (`xebit3_dpas_m256_n256` in `kernels/xebit3_kernels.cl`, `hf_dpas_m256_n256` in `kernels/hf_int4_kernels.cl`): `64M×32N`/SG tiles with value-returning 2D block reads (`u16_m32k16v2`, `u32_m8k16v1`), 3-op 16-bit-scale SWAR unpack, 4× L1 weight sharing across M-SGs, `PANEL_N=8` L2 swizzle, and deduplicated prefetches (`XE_NO_M256_DPAS=1` A/B fallback).
+  - **Vectorized BF16 elementwise & norm kernels:** `silu_mul_bf16` (`kernels/xe2_ops.cl`) and `qwen3_attn_gate_mul_bf16` (`kernels/qwen3_gdn.cl`) now process 8 BF16 elements/thread via `uint4`; `qwen3_rmsnorm_1pw_bf16`, `qwen3_add_rmsnorm_1pw_bf16`, and `qwen3_add_rmsnorm_1pw_tap_bf16` use `uint4` with 4×`uint4` register caching (single-pass for `H <= 8192`) and a single SLM barrier; `qwen3_gdn_norm_gate_bf16` uses 1 sub-group per head (`Local=16`) with 256-byte block reads/writes, 0 SLM, and 0 barriers.
+  - **Fused prefill activation + FWHT-128 + INT8 ActQ kernels** (`qwen3_rmsnorm_1pw_fwht128_actq`, `qwen3_add_rmsnorm_1pw_fwht128_actq`, `qwen3_gdn_norm_gate_fwht128_actq`, `qwen3_silu_mul_fwht128_actq` `Local=512`, `qwen3_attn_gate_mul_fwht128_actq`): eliminate all 256 separate `fused_fwht128_actq` launches and intermediate BF16 DRAM writes/reads during `M > 8` prefill (`XE_NO_FUSED_ACTQ=1` opt-out).
+- **Qwen3 hybrid `--tp 2`:** each GPU projects its own vocabulary rows. Greedy and top-k sampling merge the
+  rank-local top-64; full-logit requests still return the global vocabulary. BF16 remains the default;
+  `--int8-lm-head` / `XE_Q3_INT8_HEAD=1` / `XE_INT8_LMH=1` selects row-wise W8A16 INT8 `lm_head`.
+  Under TP, decode stripes wide hidden rows across workgroups, and `M=1..8` can replay recorded command lists
+  with `--dpas-m1` or DFlash taps.
+- **Experimental Qwen3 TP prefill:** `XE_Q3_TP_SP=1` splits residual updates across token rows. For chunks
+  divisible by 256 on two cards with copy engines, each GPU sends its normalized rows while projecting
+  those same rows locally (`XE_Q3_TP_BCS=0` uses in-order RS/AG for comparison).
+- **Qwen3 hybrid (`Qwen3.8-27B`) prefill:** `--prefill-chunk` now goes up to `4096` (was `128`). The default is
+  sized from free VRAM (`128`..`2048`). Long prompts use the chunked (WY) GDN path (`XE_WY_SUB`, default `512`;
+  `XE_NO_WY_GDN=1` turns it off), and chunks over `16` tokens use the 256-GRF XMX attention kernel (shorter ones take the
+  decode path). Prefill logits are
+  not guaranteed to be bit-identical to the previous release (different summation order).
+- **Qwen3 hybrid speculative verify takes up to `16` tokens** (was `8`): `--suffix-draft 1..15`, `--draft-k 1..15`
+  (DFlash-2 is also capped by the drafter's `block_size - 1`). A batch of `2..16` tokens reads each projection's weights
+  once on the 16-bit-activation XMX kernels; `9..16` would otherwise have used the 8-bit prefill kernels. GDN verify
+  runs the batch rows in parallel in the conv and uses `qwen4_gdn_step_m8_f32` for the recurrence, which also serves
+  the commit. Output is bit-identical to the previous kernels
+  (`tests/test_qwen3_verify_kernels_ocl.py`, run on the Intel CPU OpenCL runtime; GPU run pending).
+- **Qwen3 hybrid command-list replay** now also covers a one-token verify, `--dpas-m1` and DFlash-2 decode steps.
+- **XeBit3 `M=128` prefill kernels** (`xebit3_dpas_m128_n16`, `_wg8`): wider activation reads, next-block prefetch and
+  2D block writes. Same integer arithmetic and kernel signature. Qwen4 XeBit3 checkpoints use these kernels too.
+- **Qwen3 DFlash-2:** only the last `2048` rows of a prompt chunk are fed to the drafter ring, so chunks longer than
+  the ring cannot overwrite it out of order.
+- **Qwen4 MoE prefill bucketing** (`qwen4_moe_bucket_slm_hist` + `qwen4_moe_bucket_slm_scatter`, replacing the
+  one-work-group `qwen4_moe_bucket_slm` / `_inv`): 2 launches over `ceil(P / 2048)` work-groups instead of all
+  `P = M * top_k` pairs on one Xe-core. `Perm` is now a stable sort (each expert's pairs in ascending pair order), so
+  it no longer depends on atomic order. `Tiles` / `NTiles` are unchanged, and every routed row is computed exactly as
+  before. Needs the rebuilt `qwen4_moe_kernels` packs.
+- **`qwen4_moe_w4a8_dpas_tile256_bf16` epilogue:** the row scales, column scales and bias are read once after the K
+  loop instead of before every 2D store (IGC waited on 16 L2 loads per sub-group). Bit-identical output.
+- **QSA indexer prefill:** one score + top-512 launch covers as many query rows as fit `12 MiB` of FP32 scores (`1536`
+  rows at an 8K context, was `128`). Same kernels, same per-row result.
+- **GDN WY recurrence (`qwen4_gdn_wy_recur_c64`, Qwen4 and Qwen3 hybrid prefill):** the BF16 copy of the state is
+  kept in SLM in DPAS operand order, so each S operand is one SLM block read instead of 8 gathers (`144` SLM load
+  messages per sub-group and chunk down to `48`). The next chunk's first tiles are prefetched one chunk ahead.
+  Bit-identical output. Needs the rebuilt `qwen4_ops` pack.
+
+### Added
+- **Experimental Qwen4 `--tp 2` full-layer prefill overlap (`XE_TP_FULL_OVERLAP=1`, requires `XE_TP_OVERLAP=1`):** text-only, non-verify prefill chunks `M=4096..8192` in `1024`-row steps (no M-RoPE or loop adapter) can pipeline half-chunk attention/MoE compute with Hyper-Connection reduce-scatter/all-gather copies over the dedicated copy engines. The tail uses the same flush/AG schedule before MTP and `lm_head`; `XE_TP_NO_OVERLAP=1` keeps the identical microbatch compute serialized for diagnosis, and other shapes use the existing path. Initialization fails closed unless every layer's attention and MLP Hyper-Connections are W8A16 row-INT8. No speed or silicon result is claimed yet; the first successful execution prints a one-line `[Qwen4-TP2] full-layer prefill executed` diagnostic.
+- **Qwen3 hybrid (`Qwen3.8-27B`) speculative decode (1x & `--tp 2`):**
+  - `--dflash` / `--dflash2` (`Qwen3DFlash2Drafter`) on `Qwen3HybridEngine` (single-GPU & `--tp 2`): recorded-CL `propose` & `ingest_context` graphs, `q4df_block_attn_xmx_bf16` XMX block attention, INT8 `fc` ingest, `CompactInt8` LRU draft head (`--dflash-vocab-map` / auto 65K+4K ring) + `q4df_topk16_s1`/`s2`, `commit_gdn_state(..., defer=true)` async overlap, and `Qwen4AdaptiveK` / `Qwen4VerifyCost` (`XE_DFLASH_ADAPTIVE_K=1`).
+  - Native **`--mtp-k 1..7`** + **`--mtp-weights <file_or_dir>`** on `Qwen3HybridEngine` (1x & `--tp 2`, loading `mtp.*` from BF16 -> W8A8 INT8 VNNI or XeBit checkpoints on Rank 0) with recorded-CL `graph_mtp0_` / `graph_mtp1_` graphs, INT8 VNNI LM head acceleration, deferred commit overlap, and bit-exact greedy parity.
+  - `tests/test_qwen3_speculative_cpu.cpp` (33/33 CPU checks).
+- **`XE_SERVE_HOST_PROFILE=1`** prints host time per phase (`gather`, `record`, `submit`, `sync`, `topk_merge`,
+  `accept`, `commit`, `idle`, `other`) for the Qwen4 prefill, decode and serve windows. GPU kernels and graph replay
+  are not changed by it.
+- **`XE_L0_SPIN_SYNC=1`** (A/B only): host waits poll for `200 us`, then yield between polls, before blocking after
+  `20 ms`. The compute-runtime source already polls inside a blocking wait, so no gain is expected.
+- **Extended single-stream Qwen4 speculative drafting (`--dflash-k 1..15`, hybrid `--dflash` + `--suffix-draft`, 2-block chained DFlash-2, `M = 9..16` bit-exact recorded-CL verify/commit):**
+  - Extends single-slot verify/commit recorded command-list graphs (`graph_verify_`, `graph_commit_`), `raw_qkv_save` / `ab_save` buffers, and `exact_m1` decode/verify kernel paths (grouped BF16 XMX MoE, exact FP32 `exp()` HC, PLE, GDN conv/step, BF16 linear `N <= 1024`) to `M = 9..16` (TP=1 & TP=2) without falling back to prefill `tile64` or `native_exp`, preserving `ndiff = 0` vs `M = 1` serial greedy with zero kernel `.cl` rebuilds.
+  - Extends `Qwen4DFlash2Drafter` with recorded `n = 1..16` `ingest_context(defer=true)` and non-destructive 2-block chained drafting (`ring_cap = 2 * sliding_window = 4096` + `propose_chained`), plus `SuffixDrafter::match_tail` (hybrid DFlash-2 + suffix continuation & Suffix-First fast path skipping GPU drafting on `>= 6`-gram matches).
+  - Pipelines single-stream DFlash-2 steps (`commit_verify(defer=true)` → recorded `ingest_context(defer=true)` → early `propose_submit` overlapped with CPU token emission & policy updates). A/B toggles: `XE_DFLASH_SUFFIX=0|1`, `XE_DFLASH_CHAIN=0|1`, `XE_DFLASH_CHAIN_FORCE=1`, `XE_DFLASH_NO_SUFFIX_FIRST=1`.
+  - Adds `tests/test_dflash_ext_cpu.cpp` (29/29 CPU parity & sampled-exactness checks).
+- **Qwen4 DFlash-2:** opt-in group-128 W4 drafter projections (`XE_DFLASH_W4=1`), W4 compact head
+  (`XE_DFLASH_HEAD_W4=1`), fused INT8 head/top-16 and small BF16 XMX projections. The default does not
+  require new kernels. See [build, A/B switches and validation limits](docs/DFLASH2-XMX.md).
+- **`tests/bench_next_release_matrix.py`:** one-command B70 next-release benchmark + greedy parity harness (`--suite all|qwen4|qwen38|flash`, serial GPU jobs, Markdown table + `--json-out`).
+- **`--tp 2` for the Qwen3 hybrid engine**, over direct P2P or host memory (`XE_TP_NO_P2P=1`).
+- **`XE_SERVE_TS_PROFILE=1`** per-kernel timestamps for the Qwen3 hybrid engine: forward and GDN commit, one table per
+  GPU under `--tp 2`. A rank's all-reduce time includes waiting for its peer.
+- **`--kv-quant int8` for the Qwen3 hybrid engine** (single GPU and `--tp 2`), using the Qwen4 INT8 KV kernels: `260`
+  bytes per KV head and position for K, and for V, against `512` in BF16. `int4` is rejected on this engine. Output
+  differs from BF16 KV.
+- **Dense-MLP Qwen4 checkpoints** (`num_experts` absent or `0`, `model_type` `qwen4` / `qwen4_text`) load and run on
+  the Qwen4 engine. Limits that stay: `hidden_size` up to `4096`, and `--tp` only with `hidden_size` `2048`.
+- **Pipelined W8A16 dense decode (opt-in `XE_I8_DEC_PF=1`, `qwen4_i8_row_decode_pf`):** all 4 dense W8A16 decode projections per layer support prefetch-pipelined decode (`KS = 1|2|4|8`, `XE_I8_DEC_PFD=0..16`). Kept opt-in after live B70 A/B showed higher GRF pressure vs `nosplit`+`row_decode`.
+- **Fused split-K4 reduce + HC up for `M = 2..8` (opt-in `XE_HC_SK4_M8=1`, `qwen4_hc_up_w8a16_dec_fast_sk4_m8`):** kept opt-in after live B70 A/B showed SLM barrier occupancy cost vs `sk4_reduce` + `dec_fast`.
+- **Row-parallel P2P decode all-reduce (`qwen4_tp_ar_small_rows_bf16`):** the P2P `--tp N` decode / verify all-reduce runs one work-group per row instead of one work-group for all `M` rows, with the same epoch, slots, flags and rank order 0..tp-1 (bit-identical output). The last work-group to arrive publishes the rank's flag once. A/B: `XE_TP_AR_SMALL_1WG=1` (single-WG kernel).
+- **Posted P2P arrival flags (opt-in, `XE_TP_P2P_POSTED_FLAG=1`):** P2P all-reduce kernels publish the peer flag as fence + plain store + fence (one posted PCIe write, as the Host-USM path does) instead of a remote atomic store.
+- **`tests/test_i8_decode_pf_cpu.cpp`:** CPU sub-group emulator (337/337 checks).
+- **Non-P2P GPU-Direct Host-USM Tensor Parallelism (`--tp 2` / `--tp N`, zero CPU sync, zero PCIe AtomicOp):**
+  - Automatically activates when `L0Runtime::can_access_peer` returns `false` (IOMMU / ACS / dual-socket / PCIe-switch-less boards) or when forced via `XE_TP_NO_P2P=1`, eliminating the fatal P2P requirement on multi-GPU Qwen4 `--tp N`.
+  - Allocates shared pinned Write-Combined Host USM (`L0Runtime::alloc_host_wc`, `ZE_HOST_MEM_ALLOC_FLAG_BIAS_WRITE_COMBINED`) with 128-byte-isolated flag slots (`kTpEpochBytes = 65 × 64 B`) and explicit `memory_scope_all_svm_devices` release/acquire fences (pure posted PCIe MemWr / MemRd, zero `atomic_or`).
+  - Adds 7 new `128-GRF`, `0 B`-spill collective kernels in `kernels/qwen4_ops.cl` (`qwen4_tp_ar_host_small_bf16`, `qwen4_hc_comb_norm_actq8_inj_ar_host_bf16`, `qwen4_tp_barrier_host`, `qwen4_tp_ar_host_reduce_bf16`, `qwen4_tp_ar_host_pipe_bf16`, `qwen4_tp_rs_host_pipe_bf16`, `qwen4_tp_ag_host_pipe_bf16`), verified `0 B` spill across `115/115` kernels on both `bmg_g21` & `bmg_g31` + `.spv`.
+  - **Decode (`M=1..8`):** Parallel per-row `ar_host_small` (with register-cached `self_v` across the acquire fence) + 4-WG `hc_comb_norm_inj` achieves **`3.90 µs/layer`** net AR overhead (`0.454 ms` total across 80 layers @ `M=1`; `0.808 ms` @ `M=8`) on live `bmg_g31` L0 command-list replay (`XE_TP_HOST_FUSED_AR=1` opt-in for A/B testing).
+  - **Prefill (`M > 32`):** 16-WG persistent true full-duplex tile-pipelined `AR` / `RS` / `AG` (`TILE_V = 512`, `8 KiB/WG`) overlaps PCIe TX(tile `t+1`) + PCIe RX & reduce(tile `t`) inside one inner loop, reaching **`19.52 GB/s` bidirectional** at `M=1024` (`429.7 µs` vs `662.9 µs` copy-engine D2H, **`+54.3%` faster**; `XE_TP_HOST_COPY_PREFILL=1` fallback available).
+  - **Multi-slot `--serve --tp N`:** Upgraded `Qwen4TPGroup::forward_slots_batch` to 2-phase `prepare_multi_slot_cl` → `submit_prepared_multi_slot_cl` across all ranks, eliminating cold-graph/transient-CL TP barrier spin for both P2P and non-P2P.
+  - Added `tests/test_non_p2p_tp_host.cpp` (bit-exact `0 diffs, 0 timeouts` GPU regression across all 7 kernels + 800-call L0-graph replay).
+- **Xe2 optimization playbook (`docs/optimization_playbook.md`):** register budgets, M-invariance, GDN chunking, TP collectives, MoE offload tiers, command-list replay, Adaptive-K and the verification gate.
+- **`XE_SERVE_TS_PROFILE=1` covers the drafting step:** per-kernel times now print for DFlash-2 propose, DFlash-2 ingest and target commit (rank 0 under `--tp`).
+
+### Changed
+- **`--tp N` full-vocabulary logits readback** copies all ranks at the same time instead of one after another.
+- **Batched MTP** queues each slot's commit and waits once per round instead of once per slot.
+- **PLE gather for `2` to `8` slots, table resident in RAM,** runs on the calling thread. Measured on a Ryzen 7 255
+  host with a synthetic `512 MiB` LM4 table, one gather every `8 ms`, median: `61 -> 12 us` (`2` rows), `66 -> 22 us`
+  (`4`), `65 -> 45 us` (`8`). Tables read through mmap or NVMe still use the worker pool.
+- **TP top-64 merge (`src/qwen4_topk_merge.hpp`):** the host merges the sorted per-rank lists instead of sorting their union. Same output. `13.5 µs → 0.7 µs` per `M=8` step in a CPU microbenchmark (AMD Ryzen 7 255), about `0.1%` of a step.
+- **`--serve` full-vocabulary rounds reuse one logits buffer** instead of allocating it each round (`rows=8`: about `300 → 230 µs`, `rows=32`: about `2.0 → 1.6 ms`, same CPU microbenchmark).
+
+### Fixed
+- **Qwen4 TP group constructor exception order:** partial rank construction now joins loader threads and tears down rank objects before shared host allocations and the shared Level-Zero context are released.
+- **Qwen4 `--tp N` prefill replayed a command list recorded for another position** (in `v0.9.0` and `v0.10.0`). The
+  recorded list keeps the QSA indexer score stride, but the cache key had no position. With the default chunk, a prompt
+  longer than about `6K` tokens could reuse a stride too small for the later chunk: the newest keys were not scored and
+  top-k read into the next query's row. The stride and dense row count are now part of the key, with strides rounded up
+  to a power of two so a `128K` prompt needs few lists. Found by reading the code; not yet reproduced on a GPU.
+- **Slots `8` to `31` had no recorded graphs** (`--max-concurrent` above `8`): decode and verify ran on the immediate
+  list and commits waited. All `32` slots now record and replay.
+- **`--tp N` with `--max-concurrent` above `1` recorded a new command list for every prefill chunk.** Steps are now
+  cached per slot (up to `32` lists per rank, least recently used dropped first).
+- **DFlash-2 Adaptive-K cut drafting too short on `--tp 2`:** the verify-time table charged about `1.43 ms` per extra row where `2× B70` pays about `0.27 ms`, and the online update could not go below `0.55 ms`. On a logged acceptance state the policy chose `K=3` where the new cost table scores `K=7` about `17%` above `K=3` (modelled, in tokens per ms). The cost model is now one per drafter, shared by all requests, with separate `1×` and TP priors and a per-`M` online estimate that drops outliers and stays non-decreasing. Greedy output does not change. Live `2× B70` throughput is not yet re-measured.
+- **Command-list ordering between a deferred commit and the next verify:** a target step now opens with a barrier. TP ranks above 0 (and the single-GPU path when no draft was possible) could submit it while the commit was still running. No wrong output was observed. Also removed four waits on a sequence number that was never set.
+
+### Changed
+- **P2P fused HC all-reduce skips dead INT8 work:** with W8A16 HC (default), `qwen4_hc_comb_norm_actq8_inj_ar_bf16` gets `norm_i8 = norm_sx = 0` and skips the unused amax reduction, its two barriers and the INT8 `norm_i8` / `norm_sx` writes, as the Host-USM variant already did.
+- **Tier-2 prefix-cache per-key budget refusal (PR `#63`):** removed the non-monotonic `min_rejected_len_` rejection floor and `len_possible()` pre-filters so one oversized capture never permanently suppresses later captures; added `/metrics` refusal counters.
+- **Qwen4 deep-context QSA score strides & `ReasoningSplitter` contract pinning (PR `#62` / Issue `#56`, PR `#69`):** shared QSA score-stride helper for cached TP prefill buckets and documented/pinned the `ReasoningSplitter` second-block contract (`docs/REASONING-SPLITTER-MULTI-BLOCK.md`).
+
 ### Planned
 - DeepSeek-V4.1-Flash (748B) end-to-end breakthrough release.
 - LoopCD-Hidden (`--loop-cd-omega`) & looped speculative acceptance calibration (#8).
+
+---
+
+## [0.10.0] - 2026-12-08
+
+> **Upgrading from `v0.9.x` or running via Docker?** Follow [`docs/AGENT-UPGRADE-v0.10.0.md`](docs/AGENT-UPGRADE-v0.10.0.md).
+> **Kernel Pack Upgrade (`v0.9.0` -> `v0.10.0`):** `v0.10.0` ships a new 0-spill Xe2 kernel pack (`KERNEL_PACK_VERSION="v0.10.0"`, SHA-256 `b94520c26ef425455b89e23312c6fbc671241f606d974a81d50cf4310b03bd9d`, **66 files across 22 modules** — adding `qwen4_kv_int4`, `qwen4_kv_int4_decode128`, and `qwen4_multislot`, `0 B` spill on both `bmg_g21` and `bmg_g31` + SPIR-V). Run `./install.sh --install-bin` or `bash kernels/build_all.sh` to refresh `kernels/`.
+
+### Added
+- **Packed INT4 QSA KV Cache (`--kv-quant int4`, `kernels/qwen4_kv_int4.cl`), Default Single-GPU Paged KV, & Shared Phase Arena:**
+  - Added 2 new 0-spill kernel modules (`qwen4_kv_int4` + `qwen4_kv_int4_decode128`) implementing packed 4-bit QSA KV storage, XMX prefill, and 128-GRF sparse decode (`~3.4×` KV VRAM reduction vs BF16), verified on low-VRAM `XeBit4.3` (`c=2048`, `--moe-cache-slots 80`, `2.75 GiB` base VRAM, `3,325.6 tok/s` prefill / `67.93 tok/s` decode).
+  - Enabled unified Level-Zero paged KV by default on single-GPU Qwen4 with exact KV VRAM reservation (`+64 MiB` VMEM slack) and automatic `--kv-quant int8` under MoE offload.
+  - Aliased `PLE` / `HC` / `GDN` / `QSA` / `MoE` transient prefill/decode scratch buffers into a single shared phase arena, freeing substantial VRAM directly for KV cache and MoE expert slots.
+- **High-Concurrency Continuous Batching up to `--max-concurrent 32` (`kernels/qwen4_multislot.cl`, `C=32` **`688.3 tok/s`**):**
+  - Parameterized `max_decode_batch` up to `32` with `M=9..32` decode paths, 13 `128-GRF` multi-slot pointer-table decode kernels (`qwen4_multislot`), single-launch `M > 8` `lm_head`, and 3 correctness fixes (`idx_pool` predicate, registry upload outside Level-Zero graph recording, INT4 KV guard).
+  - Combined with Wave 7E small-`M` HC acceleration and Wave 7D coalesced SIMD PLE gather, `1× Arc Pro B70` `C=32` continuous batching scales from **`515.8 → 688.3 tok/s`** (**`+33.4%`**, `4,096` output tokens, `ndiff = 0`, `0/0` spills).
+- **Qwen4 MoE 8192-Token Prefill Chunks & VRAM-Aware Auto-Selection:** `--prefill-chunk` accepts up to `8192` (auto-upgrading to `4096` when resident weights, KV cache, and reserves leave `>= 3.5 GiB` VRAM headroom without shrinking `max_seq` or MoE cache slots), plus 16K `XE_SERVE_TS_PROFILE` buffer capacity.
+- **W3A8 Tile-128 Prefill Kernel (`qwen4_moe_w3a8_dpas_tile128_bf16`):** Added per-projection tile-128 dispatch (`moe_tile_kernel` / `moe_tile128_kernel`) with 64-byte `Xi8` rows and 16-bit sub-scales, plus redundant per-layer `sync_bcs` removal in layer-major offload prefill (`2,632.1 → 2,775.6 tok/s` B580-class 128K INT4-KV, `18.81 GiB` VRAM @ `c=2048`).
+- **`OCLOC` Compiler Override & Auto `--no-mtp` for `--dflash`:** `kernels/build_all.sh` now honors `OCLOC=<path>` (default `ocloc`), and Qwen4 MoE automatically skips loading unused MTP weights when `--dflash` is active (`-0.46 GiB` base VRAM returned directly to the unified paged KV pool).
+- **Native Community Hardware Receipts (`docs/HARDWARE-SETUP-GUIDE.md`, `README.md`, `AGENTS.md`):**
+  - **Arc Pro B65 (`32 GB`, `bmg_g31`, Issue #55, `@timnevits`):** Verified `v0.9.0` multi-slot `1207` MTP (`169.5 tok/s` `C=1`, `192.6` `C=2`, `273.5 agg` `C=4`), mixed-latency preemption (`778 → 252 ms` short TTFT under `28.7K` cold prefill), and dual `124K`/`256K` prefix-cache follow-ups (`0.73–0.84 s` TTFT, byte-identical).
+  - **Arc Pro B60 (`24 GB`, `bmg_g21`, Issue #59, `@jds1-ai`):** Verified native `bmg_g21` `v0.9.0` `1207` MTP head (`98.9 tok/s` plain → **`147.7–152.1 tok/s`** median, **`198.5 tok/s`** code, `+18.5%` over old MTP head).
+  - **Arc Pro B50 (`16 GB`, `bmg_g21`, PR #58, `@arryndoestech`):** Verified native Pro B50 `1207` MTP `K=2` + Vision (`51.4 → 77.9 tok/s`, `+51.6%`, `ndiff = 0`).
+
+### Changed
+- **Qwen4 Xe2 Prefill Kernel Overhaul (`1× Arc Pro B70`, `XeBit4.9`, real code corpus, `22/22` `0 B` spill on `bmg_g21`+`bmg_g31`, `ndiff = 0/64`, `KL = 0.000e+00`):**
+  - `8K` warm prefill: **`6,466 → 10,241`** (`chunk=4096`) **`→ 11,850.5 tok/s`** (`chunk=8192`, **`+83.3%` / `1.83×`** vs `v0.9.0`, `12,197 tok/s` GPU active at `671.6 ms`); `32K`: **`5,666 → 10,782.7 tok/s`** (**`+90.3%` / `1.90×`**); `128K` INT8-KV: **`5,056 → 8,789.3 tok/s`** (**`+73.8%`**); `XeBit4.3` `8K`: **`6,178 → 9,721.7 tok/s`** (**`+57.4%`**).
+  - **Fused 32-SG W4A8 MoE Gate/Up + Contiguous 2D-Block Down (`qwen4_moe_w4a8_gu_silu_had128_actq8`, `qwen4_moe_w4a8_dpas_tile256_bf16`, `qwen4_moe_bucket_slm_inv`, `qwen4_moe_reduce_add_shared_inv_bf16`):** Fused 64-row/WG 32-SG (`Local=512`) W4A8 MoE gate/up + SiLU + FWHT128 + actq8 eliminates `10.24 GB` BF16 `d_exp_gu_` DRAM traffic + 40 launches (`+212.9 tok/s`); contiguous 2D-block `down_proj` + `InvPerm` coalesced 4 KiB gather eliminates `10.74 GB` random 32B scatter (`+216.8 tok/s`); `128M×256N` 16-SG `tile256_bf16` adds another `+18.5 tok/s`.
+  - **256M×256N `Local=512` `panel_n=8` Dense W8A8 & BF16 XMX GEMMs (`qwen4_i8_row_w8a8_prefill`, `qwen4_bf16_gemm_xmx_v2`):** Scaled barrier-free W8A8 prefill to `256M×256N` (`4 M-SGs × 8 N-SGs`, `4×` L1 weight sharing, `kb=0,2` prefetch, `110.3 → 101.3 ms`, `+143.2 tok/s`) and added `qwen4_bf16_gemm_xmx_v2` for `M >= 128 && N > 512` (`10.70 → 6.04 ms`, `-43.6%`, `+100.5 tok/s`).
+  - **128-GRF Parallel-Stream HC Up (`qwen4_hc_up_w8a16_pre_v2`) & GDN L2 Pipeline (`sub=512`):** 128-GRF 16-SG `hc_up` achieves 4 WGs/Xe-core (`58.3 → 53.7 ms`, `+103.3 tok/s`); pipelining `conv1d → prep_qkab → wy_prep → wy_recur → norm_had_actq8` inside `sub=512` L2-hot slices plus 8-SG parallel Stage 4c/4d in `qwen4_gdn_wy_prep_c64` adds `+132.1 tok/s`.
+  - **QSA XMX Prefill v3 (`qwen4_qsa_xmx_prefill_v2` / `_v2_i8`):** Unified BF16/INT8 body with double-buffered 1-barrier SLM, 256-byte subgroup block IO, D-half QK split (`384 → 256` DPAS/WG), and 4-tile-ahead sparse index prefetch (`173 → 53.4 ms` at `8K` = `3.2×`, `255 → 81.1 ms` at `32K` = `3.1×`), plus internal dense/sparse row split for `M=4096/8192` chunk 0.
+  - **Fused Prefill Glue & Overlapped Host Staging:** Fused `had128+actq8` into GDN/Attn/`sh_down` glue, reused `sh_gate_up` `fwht128_actq`, zero-SLM `qwen4_qsa_indexer_score_xmx_bf16` (`1.73×` @ 32K), atomic-free `qwen4_qsa_topk512_select`, register-cached bit-exact PLE gate norm + 4-wide PLE dilated conv, 1-thread/head `qwen3_qkv_gate_norm_rope_store_bf16`, and pre-faulted double-buffered 8-thread overlapped host embed+PLE staging.
+- **Qwen4 Xe2 Decode & Speculative Verify Optimizations (`1× Arc Pro B70`, `0 B` spill at 128-GRF, `ndiff = 0`):**
+  - `8K` Serial decode: **`118.5 → 125.1 tok/s`** (`+5.6%`, `M=1` GPU active `8.27 → 7.75 ms`); `32K` Serial: **`115.1 → 122.5 tok/s`** (`+6.5%`); `1207`-MTP `K=3`: **`178.2 → 185.8 tok/s`** (`+4.2%`); `DFlash-2 K=7`: **`393.0 → 403.7–414.8 tok/s`** (`M=8` verify GPU active `14.42 → 13.62 ms`, `+5.8%`).
+  - Straight-line loads-in-flight overlap in `qwen4_qsa_sparse_attn_stage1` (`0.472 → 0.198 ms`, `2.38×`), `qwen4_qsa_sparse_attn_stage1_i8`, `qwen4_hc_up_w8a16_dec_f_sk8_m1`, `qwen4_hc_down_w8a16_dec_sk8`, `qwen4_i8_row_decode`, and `qwen4_moe_x4_down_bf16_xmx_grp_routed`; barrier-reduced block-IO `qwen4_gdn_decode_core_m1` (`0.352 → 0.290 ms`) and 4-row/SG `qwen4_gdn_step_m8_f32` (`0.475 → 0.384 ms`).
+- **Async `--serve` DFlash-2 Pipeline, Batched `C=2` Propose, & Monotonic Adaptive-K:**
+  - Replaced per-round `drain_deferred()` in HTTP `run_dflash_round` with deferred replay-queue pipelining into the next round's batched `propose_submit()` + single `sync_replay_queue()` (with explicit `drain_deferred()` at job finish, admission, prefill, and non-DFlash boundaries), expanded `h_commit_pos_stage_` (`8×` per-slot slices with `commit_stage_seq_[8]`) and `graph_commit_[8][32][9]` (so `C=2..4` `verify_row >= 8` commits stay on deferred recorded graphs), and switched `Qwen4AdaptiveK::observe_time()` to a strictly monotonic 2-parameter linear model wired into `--serve` `C=1` rounds (`XE_DFLASH_SERVE_ASYNC=0` rollback toggle).
+- **Small-Batch Multi-Slot Acceleration (`qwen4_hc_down_w8a16_pre_s16` & Small-N BF16 GEMV Slicing):**
+  - Added a `128-GRF`, `0 B` spill `8M × 16N` SLM Split-K=4 kernel (`4`-deep `kb` software pipelining in ascending order, identical `native_exp` SiLU & `inj_out`, `max_abs = 0.000e+00` / `KL = 0.000e+00` bit-exact vs `qwen4_hc_down_w8a16_pre`) dispatched for `9 <= M <= 192` (`XE_HC_PRE_S16_MAX_M`), cutting HC-down latency `2.48×` at `M=18` (`3.875 → 1.564 ms`) and `2.44×` at `M=36` (`3.881 → 1.591 ms`).
+  - Sliced small-`N` (`<= 512`, routers + GDN `ab` + QSA indexer) BF16 linear projections for `9 <= M <= 16` (`XE_BF16_SMALLN_MAX_M`) onto existing `128-GRF` `qwen4_bf16_gemv_s8`/`s16` kernels (`-0.52 ms` GPU active at `M=15`), lifting warm HTTP `C=2` DFlash-2 `K=7` aggregate by **`+9.4%`** combined and `C=32` by **`+7.4%`**.
+- **Target `M=1..8` W8A16 Decode, Zero-Atomic Split-K4 Hyper-Connections, & Sparse QSA Skip:**
+  - Added `128-GRF`, `0 B` spill `qwen4_i8_row_decode_nosplit` (`N >= 4096`, 8 N-blocks/WG, 0 B SLM, 0 barriers, 2-stage pipelined `W_vnni` reads, strictly `M=1..8` invariant; `-0.121 ms` at `M=8` and `-0.016 ms` at `M=1`, rollback toggle `XE_NO_I8_FAST_DEC=1`).
+  - Replaced `M=1..8` decode HC with zero-atomic Split-K4 `qwen4_hc_down_w8a16_dec_sk4` (`4 KiB` SLM, `32 KiB` L2 partials) + `qwen4_hc_down_sk4_reduce` (`M=2..8`) + `qwen4_hc_up_w8a16_dec_fast` (`-14.4%` HC at `M=8`) + fused `qwen4_hc_up_w8a16_dec_fast_sk4_m1` for `M=1` (`-5.5%` HC at `M=1`, rollback toggle `XE_HC_SK8=1`), plus `sc > m_max` online-softmax `exp2` skip in `qwen4_qsa_sparse_attn_stage1` / `_i8`.
+- **Bit-Exact AVX-512/AVX2 Host PLE Decoding & Coalesced Multi-Slot Gather:**
+  - Vectorized `INT8_ROW128` host PLE decoding (`src/qwen4_ngram.hpp`) with identical round-to-nearest-even integer BF16 conversion (`bits += 0x7FFF + ((bits >> 16) & 1)`) and portable x86-64 runtime CPUID dispatch (`target("avx512f")` / `target("avx2")` via `__builtin_cpu_supports`, `XE_PLE_SCALAR=1` override), delivering **`7.26–7.44×`** faster row decode (`124.43 → 17.13 ns/row`, `13.92 GiB/s` on Zen 3 AVX2) with **0 bit diffs across all 65,536 BF16 scales × 256 int8 codes** (`tests/test_ple_simd_cpu.cpp`, 151/151 pass, added to CI).
+  - Coalesced multi-slot PLE lookups into a single `gather_multi_positions()` worker-pool dispatch (`8.39×` faster at `M=8`: `224.53 → 26.76 µs`) and scaled `NgramWorkerPool` to `clamp(hardware_concurrency, 8, 16)`.
+- **DFlash-2 `128-GRF` XMX Block Attention & Vectorized `us8`/`uc8` GConv:**
+  - Added `q4df_block_attn_xmx_bf16` (`kernels/qwen4_dflash2.cl`, `128-GRF`, `0 B` spill on `bmg_g21`+`bmg_g31`, `32 KiB` double-buffered 1-barrier SLM, 8× `dpas.8x8` per tile, `XE_DFLASH_NO_XMX_ATTN=1` rollback toggle) processing all `B <= 8` query rows per `(8-head GQA tile, split)` to eliminate `8×` redundant K/V reads across the 2048-token sliding window, plus `intel_sub_group_block_read_us8` / `write_us8` / `write_uc8` vectorization across `q4df_gconv_pre_actq8`, `q4df_gconv_post_add_rmsnorm_bf16`, `q4df_rmsnorm_actq8`, `q4df_taps_gather_actq8_dev`, `q4df_silu_mul_actq8`, and `q4df_attn_merge_bf16`.
+  - Paired GPU-1 A/B (`1× B70`, `XeBit4.9` + DFlash-2 `K=7`): `8K` CLI decode **`370.16 → 403.67 tok/s` (`+9.1%`, `ndiff_vs_M1 = 0/128`)**, warm HTTP `C=1` short mean **`341.7 tok/s`** (`code 353.9` / `json 396.8` / `math 284.8` / `prose 196.0` / `6.4K 263.2`), warm HTTP `C=2` short aggregate **`380.3 → 438.4 tok/s` (`+15.3%`)**, and warm HTTP `C=2` 6.4K-context aggregate **`159.7 → 205.7 tok/s` (`+28.8%`)**.
+- **Partial-Sort `top_k` Full-Vocabulary Sampling (PR #61, `@vogeligor-oss`, fixes #60):** Replaced full `std::sort` over the 248K vocabulary in `Sampler::build_dist()` with `std::partial_sort` using a strict total order (weight desc, token id asc), cutting full-vocabulary sampling latency (e.g., when frequency/presence penalties are enabled at `T=1`) from **`~16 ms` → `< 1 ms` per row** with identical draws (`tests/test_sampler_partial_sort_cpu.cpp`, 4,320 draws across 720 parameter sets, 0 mismatches).
+
+### Fixed
+- **MTP Prefill `d_sx_` Activation-Scale Buffer Overflow (PR #58, `@arryndoestech`):** `mtp_forward` calls `launch_linear(mtp_fc_hid_, ..., 4 * M)`, which previously overflowed `d_sx_` (allocated for `M` FP32 rows) into neighbouring device buffers on prefill chunks longer than `max_batch / 4` (e.g., corrupting the vision encoder's patch-embed bias on Arc Pro B50 with `--vision --mtp-k 2`). Now allocates `hc_count * M` rows when `cfg_.has_mtp` is true and fails closed in `launch_linear()` if `M > sx_rows_`.
 
 ---
 

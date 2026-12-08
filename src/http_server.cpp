@@ -1231,6 +1231,13 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                             bool allow_prompt_ids = true, bool allow_empty_prompt = false,
                             bool strict_sampling_types = false) {
     p.is_chat = is_chat;
+    if (jbody.has("logit_bias")) {
+        const JsonVal& bias = jbody.at("logit_bias");
+        if (bias.type != JsonVal::Null && (bias.type != JsonVal::Object || !bias.obj.empty())) {
+            e.message = "logit_bias is not supported";
+            return false;
+        }
+    }
     p.stream = jbody.has("stream") && jbody.at("stream").as_bool(false);
     if (jbody.has("stream_options") && jbody.at("stream_options").type == JsonVal::Object) {
         const auto& so = jbody.at("stream_options");
@@ -1739,7 +1746,7 @@ int run_openai_http_server(
     }
 
     StructuredVocabCache structured_vocab_cache;
-    auto metrics = std::make_shared<xe2::HttpMetricsRegistry>(cfg.prefix_cache_bytes);
+    auto metrics = std::make_shared<xe2::HttpMetricsRegistry>(cfg.prefix_cache_bytes, cfg.prefix_cache_refusals);
     xe2::GpuRequestGate gpu_gate;
     std::mutex conn_mu;
     int active_conns = 0;

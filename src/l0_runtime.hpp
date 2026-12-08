@@ -1,7 +1,11 @@
 #pragma once
+#include "host_profile.hpp"
 #include <level_zero/ze_api.h>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -9,6 +13,12 @@
 #include <vector>
 
 namespace xe2 {
+
+// Boolean environment switch: unset, "" and "0" are off; any other value is on.
+inline bool env_flag_on(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
 
 inline void ze_check(ze_result_t r, const char* what) {
     if (r != ZE_RESULT_SUCCESS) {
@@ -71,6 +81,7 @@ public:
     ze_event_pool_handle_t   copy_pool_ = nullptr;
     std::vector<ze_event_handle_t> copy_events_;   // host-visible events shared by the compute (CCS) and copy (BCS) lists
     bool                     copy_probed_ = false;
+    bool                     copy_pool_all_devices_ = false;
 
     std::vector<ze_module_handle_t> modules_;
     std::unordered_map<std::string, ze_kernel_handle_t> kernels_;
@@ -157,6 +168,7 @@ public:
     void* alloc_device_peer(size_t bytes, size_t align = 64); // peer-written: UNCOMPRESSED unless XE_UNCOMPRESSED=none
     void* alloc_host(size_t bytes, size_t align = 64);
     void* alloc_host_cached(size_t bytes, size_t align = 64);
+    void* alloc_host_wc(size_t bytes, size_t align = 64);
     void free_host(void* ptr);
     void free_device(void* ptr, size_t bytes);   // returns a device allocation (and its bytes in alloc_device_bytes_) made by alloc_device*
     void* alloc_imported_host(size_t bytes);
@@ -172,11 +184,13 @@ public:
     //   ccs_barrier_signal(ev)     `ev` is signalled once every earlier CCS command has finished
     //   event_host_reset(ev)       only while no queued command still refers to `ev` (both lists idle or drained past it)
     // Waiting on an event before its signal is queued is legal. Events 0..n_events-1 are copy_event(i).
-    bool init_copy_engine(uint32_t n_events);
+    bool init_copy_engine(uint32_t n_events, bool all_devices = false);
     bool has_copy_engine() const { return copy_cl_ != nullptr; }
     ze_event_handle_t copy_event(uint32_t i) const { return copy_events_.at(i); }
     void event_host_reset(ze_event_handle_t ev);
     void event_host_sync(ze_event_handle_t ev);   // blocks the host until `ev` is signalled (it must already be queued to signal)
+    void copy_bcs(void* dst, const void* src, size_t bytes, ze_event_handle_t signal,
+                  uint32_t wait_count = 0, ze_event_handle_t* waits = nullptr);
     void h2d_bcs(void* dst_dev, const void* src_host, size_t bytes, ze_event_handle_t signal_or_null);
     void d2h_bcs(void* dst_host, const void* src_dev, size_t bytes, ze_event_handle_t signal_or_null);
     void bcs_barrier_signal(ze_event_handle_t ev);
@@ -209,6 +223,11 @@ public:
     uint64_t synced_seq_ = 0;
     uint64_t deferred_seq_ = 0;
     uint64_t records_ = 0; // begin_record*() calls: a step that recorded a graph is not a clean timing sample
+    // XE_L0_SPIN_SYNC=1: sync()/sync_queue() poll with a zero timeout (spin, then yield) before they block.
+    bool spin_sync_ = false;
+    std::optional<HostScope> record_phase_; // XE_SERVE_HOST_PROFILE "record", open from begin_record* to the end
+    // Drops a recording that failed: later appends go to the immediate list again.
+    void abort_record() noexcept { active_cl_ = cmdlist_; record_phase_.reset(); }
     uint64_t defer_last_submission() { deferred_seq_ = submit_seq_; return submit_seq_; }
     void wait_submission(uint64_t seq) { if (seq > synced_seq_) sync_queue(); }
     void drain_deferred() { wait_submission(deferred_seq_); }
@@ -245,6 +264,7 @@ public:
 
 private:
     void* alloc_device_impl(size_t bytes, size_t align, bool uncompressed);
+    template <class Wait> ze_result_t host_wait(Wait&& wait); // wait(timeout_ns) -> ze_result_t
     void drain_before_imm_append() {
         if (deferred_seq_ > synced_seq_ && active_cl_ == cmdlist_) sync_queue();
     }
