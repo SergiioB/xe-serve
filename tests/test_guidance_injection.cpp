@@ -18,7 +18,7 @@ struct TempGuidanceDir {
     fs::path path;
     
     TempGuidanceDir() {
-        path = fs::temp_directory_path() / "guidance_test_" + std::to_string(rand());
+        path = fs::temp_directory_path() / ("guidance_test_" + std::to_string(rand()));
         fs::create_directories(path);
     }
     
@@ -602,7 +602,7 @@ Version 1.1.0 content.
     auto set2 = xe2::GuidanceState::get_active_set();
     ASSERT_TRUE(set2 != nullptr);
     
-    auto doc = set2->documents["doc.md"];
+    auto doc = set2->documents.at("doc.md");
     EXPECT_EQ(doc.version, "1.1.0");
 }
 
