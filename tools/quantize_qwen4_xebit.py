@@ -667,7 +667,10 @@ def solve_experts_fast(
             "gptq_cnt": 0,
         }
 
-    u_prior, dead_prior = compute_cholesky_u(h_prior_cpu_f64, damp=damp)
+    if h_prior_cpu_f64 is not None:
+        u_prior, dead_prior = compute_cholesky_u(h_prior_cpu_f64, damp=damp)
+    else:
+        u_prior, dead_prior = None, None
 
     def fetch_h_chunk_cpu(e0: int, e1: int) -> torch.Tensor:
         if len(h_exp_gpu_halves) == 1:
@@ -689,16 +692,21 @@ def solve_experts_fast(
             e = e0 + bi
             ec = float(eff_cnt_cpu[e].item())
             if ec < 1e-6:
-                h_out[bi] = h_prior_cpu_f64.float()
-                if u_prior is not None:
-                    u_out[bi] = u_prior
-                    valid_out[bi] = True
+                if h_prior_cpu_f64 is not None:
+                    h_out[bi] = h_prior_cpu_f64.float()
+                    if u_prior is not None:
+                        u_out[bi] = u_prior
+                        valid_out[bi] = True
+                    else:
+                        u_out[bi] = torch.eye(k, dtype=torch.float32)
+                    dead_out[bi] = dead_prior
                 else:
+                    h_out[bi] = torch.eye(k, dtype=torch.float32)
                     u_out[bi] = torch.eye(k, dtype=torch.float32)
-                dead_out[bi] = dead_prior
+                    dead_out[bi] = False
             else:
                 hc = h_raw_cpu[bi].double() / ec
-                if ec < 4096.0:
+                if ec < 4096.0 and h_prior_cpu_f64 is not None:
                     alpha = min((4096.0 / ec - 1.0) * 0.1, 2.0)
                     hc = (hc + alpha * h_prior_cpu_f64) / (1.0 + alpha)
                 h_out[bi] = hc.float()
@@ -857,7 +865,9 @@ def run_stage_quantize(args) -> None:
         h_mhc_dn = torch.zeros((8192, 8192), dtype=torch.float64, device=dev)
         h_mhc_up = torch.zeros((256, 256), dtype=torch.float64, device=dev)
         h_moe_in_layer = torch.zeros((2048, 2048), dtype=torch.float64, device=dev)
-        h_sh_dn = torch.zeros((512, 512), dtype=torch.float64, device=dev)
+        # Read shared_expert_intermediate_size from config or infer from weight shape
+        _sh_inter = sr.get(f"model.language_model.layers.0.mlp.shared_expert.down_proj.weight").shape[1]
+        h_sh_dn = torch.zeros((_sh_inter, _sh_inter), dtype=torch.float64, device=dev)
 
         w_emb = sr.get("model.language_model.embed_tokens.weight")
         h_cpu = w_emb[cal_ids].repeat(1, 1, 4).contiguous()
@@ -1053,7 +1063,7 @@ def run_stage_quantize(args) -> None:
                     xf_v = xf[valid_idx]
                     xr_v = rotate_had_noperm(xf_v.float(), signs_map[2048])
                     h_moe_in_layer.add_((xr_v.T @ xr_v).double())
-                    sha_v = rotate_had_noperm(sh_act[valid_idx].float(), signs_map[512])
+                    sha_v = rotate_had_noperm(sh_act[valid_idx].float(), signs_map[_sh_inter])
                     h_sh_dn.add_((sha_v.T @ sha_v).double())
                     n_tok_valid += int(xf_v.shape[0])
 
@@ -1178,8 +1188,8 @@ def run_stage_quantize(args) -> None:
             r_gu = solve_experts_fast(
                 w_egu, h_exp_in_halves, eff_cnt_c, h_moe_in_c, signs_map[2048], 0.05, dev, (4, 3), chunk_size=64
             )
-            r_dn = solve_experts_fast(
-                w_edn, h_exp_dn_halves, eff_cnt_c, h_sh_dn_c, signs_map[512], 0.15, dev, (4, 3), chunk_size=256
+            r_dn = solve_experts_fast(  # shared_expert.down_proj left in BF16, no prior
+                w_edn, h_exp_dn_halves, eff_cnt_c, None, signs_map[512], 0.15, dev, (4, 3), chunk_size=256
             )
         else:
             r_gu = solve_experts_rtn(w_egu, signs_map[2048], dev, (4, 3), chunk_size=32)
