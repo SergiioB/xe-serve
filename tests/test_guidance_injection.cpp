@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 #include "../src/guidance.hpp"
+#include <cstdio>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -862,6 +863,49 @@ Test content.
     auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
     // 100 injections should take < 500ms (5ms per injection)
     EXPECT_LT(duration.count(), 500);
+}
+
+// -----------------------------------------------------------------------------------------------
+// Discovery: the guidance flags must appear in the usage text.
+//
+// The value of injecting a guidance set at the serving layer is that every client of that server
+// receives it, including ones that know nothing about the contract. That only happens if someone can
+// find the flag. `print_usage()` in main.cpp lists the other serving flags (--dflash-k, --mtp-k,
+// --prefix-cache-mb) but not --guidance-dir, so a user discovering the binary has no way to learn the
+// feature exists. This test is expected to FAIL until the usage text documents the flags; it exists to
+// keep the gap visible rather than to pass.
+//
+// It shells out to the built binary rather than calling print_usage(), because that function is static
+// to main.cpp and because the contract under test is what a user actually sees.
+// -----------------------------------------------------------------------------------------------
+
+TEST(GuidanceDiscoveryTest, UsageTextDocumentsTheGuidanceFlags) {
+    // Locate the binary relative to this test executable: <build>/test_guidance -> <build>/xe-serve.
+    fs::path self = fs::canonical("/proc/self/exe");
+    fs::path bin = self.parent_path() / "xe-serve";
+    if (!fs::exists(bin)) {
+        GTEST_SKIP() << "xe-serve binary not found next to the test executable; "
+                     << "run this from the build directory";
+    }
+
+    // Capture stderr: xe-serve writes its usage there and exits non-zero without a model directory.
+    const std::string cmd = "\"" + bin.string() + "\" --help 2>&1 || true";
+    FILE* pipe = ::popen(cmd.c_str(), "r");
+    ASSERT_NE(pipe, nullptr);
+    std::string out;
+    char buf[4096];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof(buf), pipe)) > 0) out.append(buf, n);
+    ::pclose(pipe);
+
+    // Every flag that turns the feature on has to be discoverable, or the feature is invisible.
+    EXPECT_NE(out.find("--guidance-dir"), std::string::npos)
+        << "--guidance-dir is parsed but absent from the usage text, so the guidance feature is "
+           "undiscoverable to anyone reading --help";
+    EXPECT_NE(out.find("--enforce-guidance"), std::string::npos)
+        << "--enforce-guidance is parsed but absent from the usage text";
+    EXPECT_NE(out.find("--strict-guidance"), std::string::npos)
+        << "--strict-guidance is parsed but absent from the usage text";
 }
 
 }  // namespace guidance_test
