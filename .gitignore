@@ -5,6 +5,7 @@ kernels/*.spv
 __pycache__/
 *.pyc
 guidance/
+STATUS.md
 .playwright-mcp/
 build_test/
 .baseline_bins/
