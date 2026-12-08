@@ -1146,6 +1146,35 @@ void send_openai_error(int fd, int status, const std::string& message, const std
     send_http_json(fd, status, http_status_text(status), xe2::responses::error_body(message, type, code), cors_origin);
 }
 
+// One verdict for every response route, so /v1/chat/completions, /v1/messages and /v1/responses
+// cannot drift apart on what counts as a violation. Records into out and returns whether strict
+// mode must refuse.
+//
+//   --enforce-guidance  validate and record; the reply is served either way
+//   --strict-guidance   refuse a non-compliant reply
+//
+// A reply that produced tool calls carries no text and so has no header by construction;
+// validating it would reject every tool-using session, so it is skipped. An empty body is likewise
+// not a violation, it is nothing to validate. Returns false when nothing was examined.
+bool record_guidance_verdict(int& validated, int& failed, std::string& error,
+                             const std::string& full_content,
+                             const std::vector<ParsedToolCall>& tool_calls) {
+    const bool want_verdict = xe2::GuidanceState::enforce_enabled() ||
+                              xe2::GuidanceState::strict_enabled();
+    if (!want_verdict) return false;
+    if (!tool_calls.empty() && full_content.empty()) return false;  // tool-call reply
+    if (full_content.empty()) return false;                         // nothing to validate
+
+    const auto verdict = xe2::GuidanceState::validate(full_content);
+    ++validated;
+    if (!verdict.valid) {
+        ++failed;
+        error = verdict.error_message;
+        return true;
+    }
+    return false;
+}
+
 struct PreparedChat {
     bool is_chat = true;
     bool stream = false;
@@ -1977,25 +2006,10 @@ int run_openai_http_server(
                     stats.finish_reason = "tool_calls";
                 }
 
-                // Guidance response validation. Two switches, two behaviours:
-                //   --enforce-guidance  validate and record; serve the reply either way
-                //   --strict-guidance   refuse a non-compliant reply with an error
-                // Strict reads the verdict, so it validates whenever it is on, whether or not enforce
-                // is also set. A reply that produced tool calls carries no text and so has no header
-                // by construction; validating it would reject every tool-using session, so it is
-                // skipped. An empty body is likewise not a header violation, it is nothing to validate.
-                const bool want_verdict = xe2::GuidanceState::enforce_enabled() ||
-                                          xe2::GuidanceState::strict_enabled();
-                if (want_verdict && !all_tool_calls.empty() && full_content.empty()) {
-                    // tool-call reply: nothing to validate
-                } else if (want_verdict && !full_content.empty()) {
-                    const auto verdict = xe2::GuidanceState::validate(full_content);
-                    ++stats.guidance_validated;
-                    if (!verdict.valid) {
-                        ++stats.guidance_validation_failed;
-                        stats.guidance_validation_error = verdict.error_message;
-                    }
-                }
+                // Guidance response validation. The shared helper keeps this route and the Anthropic
+                // and Responses routes judging a reply the same way.
+                record_guidance_verdict(stats.guidance_validated, stats.guidance_validation_failed,
+                                        stats.guidance_validation_error, full_content, all_tool_calls);
 
                 // --strict-guidance refuses. The reply bytes are not served and nothing is
                 // synthesised in their place: the client gets an error and knows the contract was not
@@ -2210,8 +2224,20 @@ int run_openai_http_server(
                     return heartbeat.write([&] { return send_str(cfd, ev); });
                 };
                 GenSink sink;
-                sink.on_reasoning = [&](const std::string& st) { return send_ev(asm_msg.thinking(st)); };
-                sink.on_content = [&](const std::string& st) { return send_ev(asm_msg.text(st)); };
+                // --strict-guidance buffers here as well: the Anthropic assembler emits one SSE
+                // event per chunk, so a refusal after the fact would leave content already on the
+                // wire. Content accumulates instead and is replayed only once it has passed.
+                std::string anth_buffered_content;
+                std::string anth_buffered_reasoning;
+                const bool anth_buffer = stream && xe2::GuidanceState::strict_enabled();
+                sink.on_reasoning = [&](const std::string& st) {
+                    if (anth_buffer) { anth_buffered_reasoning += st; return true; }
+                    return send_ev(asm_msg.thinking(st));
+                };
+                sink.on_content = [&](const std::string& st) {
+                    if (anth_buffer) { anth_buffered_content += st; return true; }
+                    return send_ev(asm_msg.text(st));
+                };
                 sink.on_tool_call = [&](const ParsedToolCall& tc) {
                     return send_ev(asm_msg.tool_use(xe2::proto::ToolCallOut{tc.id, tc.name, tc.arguments_json}));
                 };
@@ -2223,10 +2249,60 @@ int run_openai_http_server(
                     else send_anthropic_error(cfd, 500, gen.error, cfg.cors_origin);
                     return;
                 }
+
+                // Capped replay for a buffered strict stream, then the verdict. Same helper and same
+                // cap as the OpenAI route, so a caller cannot pick a protocol and get different
+                // enforcement.
+                int anth_replays = 0;
+                if (anth_buffer && xe2::GuidanceState::strict_enabled()) {
+                    constexpr int kStreamReplayCap = 2;
+                    int replay = 0;
+                    while (!gen.full_content.empty() &&
+                           !xe2::GuidanceState::validate(gen.full_content).valid &&
+                           replay < kStreamReplayCap) {
+                        ++replay;
+                        anth_buffered_content.clear();
+                        anth_buffered_reasoning.clear();
+                        GenResult retry = run_generation(cfg, tok, generate_fn, prep, cfd, sink, *metrics);
+                        if (retry.failed) { send_anthropic_error(cfd, 500, retry.error, cfg.cors_origin); return; }
+                        if (retry.client_disconnected) return;
+                        gen = std::move(retry);
+                    }
+                    anth_replays = replay;
+                }
+
+                int anth_validated = 0, anth_failed = 0;
+                std::string anth_error;
+                const bool anth_violation = record_guidance_verdict(
+                    anth_validated, anth_failed, anth_error, gen.full_content, gen.tool_calls);
+
+                if (anth_violation && xe2::GuidanceState::strict_enabled()) {
+                    // Nothing compliant reached the wire: the buffer was held back. Tell the client
+                    // and close rather than emitting the non-compliant text.
+                    if (stream) {
+                        send_str(cfd, xe2::anthropic::MessageAssembler::error_event(
+                            "api_error", "Guidance violation: " + anth_error));
+                    } else {
+                        send_anthropic_error(cfd, 503, "Guidance violation: " + anth_error, cfg.cors_origin);
+                    }
+                    return;
+                }
+
                 metrics->record(gen.stats);
+                gen.stats.guidance_validated = anth_validated;
+                gen.stats.guidance_validation_failed = anth_failed;
+                gen.stats.guidance_validation_error = anth_error;
+                gen.stats.guidance_replays = anth_replays;
                 prep.greq.on_start = {};
                 metric_request.reset();
                 if (gen.client_disconnected) return;
+
+                // A buffered stream replays its content now, having passed validation.
+                if (anth_buffer) {
+                    if (!anth_buffered_reasoning.empty()) send_ev(asm_msg.thinking(anth_buffered_reasoning));
+                    if (!anth_buffered_content.empty()) send_ev(asm_msg.text(anth_buffered_content));
+                }
+
                 const xe2::proto::UsageCounts usage = usage_from(gen.stats);
                 const std::string stop_reason = xe2::anthropic::stop_reason_for(
                     gen.stats.finish_reason, asm_msg.tool_call_count() > 0, !gen.matched_stop.empty());
@@ -2301,8 +2377,19 @@ int run_openai_http_server(
                     return heartbeat.write([&] { return send_str(cfd, ev); });
                 };
                 GenSink sink;
-                sink.on_reasoning = [&](const std::string& st) { return send_ev(asm_resp.reasoning(st)); };
-                sink.on_content = [&](const std::string& st) { return send_ev(asm_resp.text(st)); };
+                // --strict-guidance buffers here too, for the same reason as the other two routes:
+                // the Responses assembler emits one event per chunk.
+                std::string resp_buffered_content;
+                std::string resp_buffered_reasoning;
+                const bool resp_buffer = stream && xe2::GuidanceState::strict_enabled();
+                sink.on_reasoning = [&](const std::string& st) {
+                    if (resp_buffer) { resp_buffered_reasoning += st; return true; }
+                    return send_ev(asm_resp.reasoning(st));
+                };
+                sink.on_content = [&](const std::string& st) {
+                    if (resp_buffer) { resp_buffered_content += st; return true; }
+                    return send_ev(asm_resp.text(st));
+                };
                 sink.on_tool_call = [&](const ParsedToolCall& tc) {
                     return send_ev(asm_resp.tool_call(xe2::proto::ToolCallOut{tc.id, tc.name, tc.arguments_json}));
                 };
@@ -2314,10 +2401,57 @@ int run_openai_http_server(
                     else send_openai_error(cfd, 500, gen.error, "server_error", "", cfg.cors_origin);
                     return;
                 }
+
+                // Capped replay for a buffered strict stream, then the verdict. Same helper and same
+                // cap as the other two routes.
+                int resp_replays = 0;
+                if (resp_buffer && xe2::GuidanceState::strict_enabled()) {
+                    constexpr int kStreamReplayCap = 2;
+                    int replay = 0;
+                    while (!gen.full_content.empty() &&
+                           !xe2::GuidanceState::validate(gen.full_content).valid &&
+                           replay < kStreamReplayCap) {
+                        ++replay;
+                        resp_buffered_content.clear();
+                        resp_buffered_reasoning.clear();
+                        GenResult retry = run_generation(cfg, tok, generate_fn, prep, cfd, sink, *metrics);
+                        if (retry.failed) { send_openai_error(cfd, 500, retry.error, "server_error", "", cfg.cors_origin); return; }
+                        if (retry.client_disconnected) return;
+                        gen = std::move(retry);
+                    }
+                    resp_replays = replay;
+                }
+
+                int resp_validated = 0, resp_failed = 0;
+                std::string resp_error;
+                const bool resp_violation = record_guidance_verdict(
+                    resp_validated, resp_failed, resp_error, gen.full_content, gen.tool_calls);
+
+                if (resp_violation && xe2::GuidanceState::strict_enabled()) {
+                    if (stream) {
+                        send_str(cfd, asm_resp.failed("Guidance violation: " + resp_error));
+                    } else {
+                        send_openai_error(cfd, 503, "Guidance violation: " + resp_error,
+                                          "guidance_violation_error", "", cfg.cors_origin);
+                    }
+                    return;
+                }
+
                 metrics->record(gen.stats);
+                gen.stats.guidance_validated = resp_validated;
+                gen.stats.guidance_validation_failed = resp_failed;
+                gen.stats.guidance_validation_error = resp_error;
+                gen.stats.guidance_replays = resp_replays;
                 prep.greq.on_start = {};
                 metric_request.reset();
                 if (gen.client_disconnected) return;
+
+                // A buffered stream replays its content now, having passed validation.
+                if (resp_buffer) {
+                    if (!resp_buffered_reasoning.empty()) send_ev(asm_resp.reasoning(resp_buffered_reasoning));
+                    if (!resp_buffered_content.empty()) send_ev(asm_resp.text(resp_buffered_content));
+                }
+
                 xe2::proto::UsageCounts usage = usage_from(gen.stats);
                 if (!gen.full_reasoning.empty()) {
                     usage.reasoning_tokens = std::min(usage.completion_tokens,

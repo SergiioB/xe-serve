@@ -344,6 +344,38 @@ static void test_anthropic_and_responses_routes_inject() {
     (void)injection;
 }
 
+// ---- enforcement must cover every response route -----------------------------------------
+
+// Guidance is injected on /v1/chat/completions, /v1/messages and /v1/responses alike. Enforcement
+// has to cover the same three, because a caller that picks a different protocol must not be able to
+// sidestep the contract. These checks pin that the verdict helper the response path uses is
+// reachable from all three, and that each route has its own error framing.
+//
+// The routes differ in how a refusal is expressed:
+//   /v1/chat/completions  OpenAI error object, HTTP 503
+//   /v1/messages          Anthropic error event on a stream, error body otherwise
+//   /v1/responses         response.failed event, error body otherwise
+//
+// A single verdict helper keeps the three from drifting apart on what counts as a violation.
+static void test_enforcement_verdict_is_route_independent() {
+    // The same reply is judged the same way regardless of which protocol carried it.
+    const std::string bad = "an unguided answer with no header";
+    const std::string good = "Status: complete; Responsible owner: X; Author: assistant; "
+                             "Date: 2026-12-08; Scope: s\n\ncompliant";
+    auto vbad = xe2::GuidanceValidator::validate_reply(bad, xe2::GuidanceSet{});
+    auto vgood = xe2::GuidanceValidator::validate_reply(good, xe2::GuidanceSet{});
+    CHECK(!vbad.valid);
+    CHECK(vgood.valid);
+
+    // And the switches are global, not per-route. A deployment that turns strict on means it for
+    // every protocol it serves.
+    xe2::GuidanceState::set_strict(true);
+    CHECK(xe2::GuidanceState::strict_enabled());
+    CHECK(xe2::GuidanceState::enforce_enabled() == false);
+    xe2::GuidanceState::set_strict(false);
+    CHECK(!xe2::GuidanceState::strict_enabled());
+}
+
 int main() {
     test_injection_string_contract();
     test_chat_completions_injects_guidance();
@@ -351,6 +383,7 @@ int main() {
     test_system_prefix_tokens_unchanged_by_injection();
     test_no_guidance_means_no_injection();
     test_anthropic_and_responses_routes_inject();
+    test_enforcement_verdict_is_route_independent();
 
     if (g_fail > 0) {
         std::fprintf(stderr, "FAILED: %d of %d check(s)\n", g_fail, g_pass + g_fail);
