@@ -2017,9 +2017,14 @@ int run_openai_http_server(
                         // error event on the open stream and close it, rather than flushing the
                         // non-compliant buffer.
                         if (!client_disconnected && !xe2::peer_disconnected(cfd)) {
-                            send_str(cfd, "data: {\"error\":{\"message\":\"Guidance violation: " +
-                                          json_escape(stats.guidance_validation_error) +
-                                          "\",\"type\":\"guidance_violation_error\"}}\n\n");
+                            // json_escape() supplies the surrounding quotes, so the literal text is
+                            // escaped as one string rather than concatenated inside them. Concatenating
+                            // produced "Guidance violation: "No header found in reply"", which is not
+                            // valid JSON and is silently dropped by a conforming client.
+                            send_str(cfd, "data: {\"error\":{\"message\":" +
+                                          json_escape("Guidance violation: " +
+                                                     stats.guidance_validation_error) +
+                                          ",\"type\":\"guidance_violation_error\"}}\n\n");
                         }
                         send_str(cfd, "data: [DONE]\n\n");
                     } else {
