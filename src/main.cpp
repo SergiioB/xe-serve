@@ -4729,6 +4729,9 @@ static int run_main(int argc, char** original_argv) {
         if (enforce_guidance) {
             std::printf("[guidance] Validation enforcement enabled\n");
         }
+        if (strict_guidance) {
+            std::printf("[guidance] Strict guidance validation enabled\n");
+        }
     }
 
     kernel_dir = resolve_kernel_dir(kernel_dir, explicit_kernels);
