@@ -8,7 +8,7 @@ sudo apt-get install -y libgtest-dev cmake
 
 # Build project
 echo "Building xe-serve with tests..."
-cd ~/xe-serve
+cd "$(dirname "$0")"
 mkdir -p build && cd build
 cmake ..
 make -j$(nproc)
