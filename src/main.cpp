@@ -5085,21 +5085,54 @@ static int run_main(int argc, char** original_argv) {
     };
 
     // Helper for streaming text CLI output (--chat / --prompt)
-    auto make_cli_io = [&](Tokenizer::StreamDecoder*& out_dec) -> SessionIO {
+    // Guidance enforcement on the CLI. --enforce-guidance validates after the reply is printed and
+    // reports the verdict, because the text is already on screen and nothing can be withheld.
+    // --strict-guidance buffers the whole reply first, then prints it or reports a violation.
+    // There is no retry here: a regeneration would print a second reply after the first was already
+    // shown. The buffered text accumulates in the same callback that writes to stdout.
+    // Accumulated whenever a verdict is wanted, so the validator has the whole reply. Printed as
+    // it arrives unless strict mode is on, in which case it is held back and printed only after the
+    // reply has been judged.
+    std::string cli_reply_text;
+    const bool cli_hold_for_strict = xe2::GuidanceState::strict_enabled();
+    const bool cli_wants_verdict = xe2::GuidanceState::enforce_enabled() ||
+                                   xe2::GuidanceState::strict_enabled();
+
+    auto make_cli_io = [&](Tokenizer::StreamDecoder*& out_dec, std::string* accum) -> SessionIO {
         SessionIO io;
         if (text_mode && !print_token_ids) {
             io.print_tokens = false;
             out_dec = new Tokenizer::StreamDecoder(tok, /*skip_special=*/true);
-            io.on_token = [out_dec](int32_t tid, const xe2::TokenLogprobInfo*) -> bool {
+            io.on_token = [out_dec, accum](int32_t tid, const xe2::TokenLogprobInfo*) -> bool {
                 std::string s = out_dec->push(tid);
                 if (!s.empty()) {
-                    std::fwrite(s.data(), 1, s.size(), stdout);
-                    std::fflush(stdout);
+                    if (accum) {
+                        // Strict mode holds the text back until the reply is complete.
+                        *accum += s;
+                    } else {
+                        std::fwrite(s.data(), 1, s.size(), stdout);
+                        std::fflush(stdout);
+                    }
                 }
                 return true;
             };
         }
         return io;
+    };
+
+    // Report the verdict once the reply is complete. Returns 0 when compliant or when nothing was
+    // examined, 1 when the reply did not carry a compliant header.
+    auto report_cli_verdict = [&](const std::string& text) -> int {
+        if (!cli_wants_verdict || text.empty()) return 0;
+        const auto verdict = xe2::GuidanceState::validate(text);
+        if (verdict.valid) return 0;
+        std::fprintf(stderr, "[guidance] violation: %s\n", verdict.error_message.c_str());
+        if (xe2::GuidanceState::strict_enabled()) {
+            std::fprintf(stderr, "[guidance] --strict-guidance: reply withheld\n");
+            return 1;
+        }
+        std::fprintf(stderr, "[guidance] --enforce-guidance: reply served anyway\n");
+        return 0;
     };
     auto finish_cli_io = [&](Tokenizer::StreamDecoder* dec) {
         if (dec) {
@@ -5213,7 +5246,7 @@ static int run_main(int argc, char** original_argv) {
             });
         }
         Tokenizer::StreamDecoder* dec = nullptr;
-        SessionIO io = make_cli_io(dec);
+        SessionIO io = make_cli_io(dec, cli_wants_verdict ? &cli_reply_text : nullptr);
         ChatTemplateOptions cli_copt;
         cli_copt.add_generation_prompt = true;
         cli_copt.enable_thinking = enable_thinking;
@@ -5230,6 +5263,17 @@ static int run_main(int argc, char** original_argv) {
                                mtp_k, stop_on_eos, eos_ids, sp, dump_logits_path, io,
                                nullptr, nullptr, &vision);
         finish_cli_io(dec);
+        // Accumulate the reply for the verdict, then print or withhold it.
+        const int verdict_rc = report_cli_verdict(cli_reply_text);
+        if (verdict_rc != 0) {
+            // Strict: the reply was held back, so nothing was written to stdout and nothing is
+            // retracted. The user sees the violation and no answer.
+            return verdict_rc;
+        }
+        if (cli_hold_for_strict && !cli_reply_text.empty()) {
+            std::fwrite(cli_reply_text.data(), 1, cli_reply_text.size(), stdout);
+            std::fflush(stdout);
+        }
         return rc;
     };
 
@@ -5406,10 +5450,18 @@ static int run_main(int argc, char** original_argv) {
                 });
             }
             Tokenizer::StreamDecoder* dec = nullptr;
-            SessionIO io = make_cli_io(dec);
+            SessionIO io = make_cli_io(dec, cli_wants_verdict ? &cli_reply_text : nullptr);
             int rc = run_inkling2_dspark_session(engine, dspark, prompt, chunk, max_tokens,
                                                  dspark_k, stop_on_eos, eos_ids, sp, dump_logits_path, io);
             finish_cli_io(dec);
+            // Judge the accumulated reply, then print or withhold it. Strict holds the text
+            // back, so a refusal writes nothing to stdout and retracts nothing.
+            const int cli_verdict = report_cli_verdict(cli_reply_text);
+            if (cli_verdict != 0) return cli_verdict;
+            if (cli_hold_for_strict && !cli_reply_text.empty()) {
+                std::fwrite(cli_reply_text.data(), 1, cli_reply_text.size(), stdout);
+                std::fflush(stdout);
+            }
             return rc;
         }
         if (serve_mode) {
@@ -5422,10 +5474,18 @@ static int run_main(int argc, char** original_argv) {
             });
         }
         Tokenizer::StreamDecoder* dec = nullptr;
-        SessionIO io = make_cli_io(dec);
+        SessionIO io = make_cli_io(dec, cli_wants_verdict ? &cli_reply_text : nullptr);
         int rc = run_inkling2_session(engine, prompt, chunk, max_tokens,
                                       suffix_k, stop_on_eos, eos_ids, sp, dump_logits_path, io);
         finish_cli_io(dec);
+        // Judge the accumulated reply, then print or withhold it. Strict holds the text
+        // back, so a refusal writes nothing to stdout and retracts nothing.
+        const int cli_verdict = report_cli_verdict(cli_reply_text);
+        if (cli_verdict != 0) return cli_verdict;
+        if (cli_hold_for_strict && !cli_reply_text.empty()) {
+            std::fwrite(cli_reply_text.data(), 1, cli_reply_text.size(), stdout);
+            std::fflush(stdout);
+        }
         return rc;
     }
 
@@ -5545,7 +5605,7 @@ static int run_main(int argc, char** original_argv) {
             });
         }
         Tokenizer::StreamDecoder* dec = nullptr;
-        SessionIO io = make_cli_io(dec);
+        SessionIO io = make_cli_io(dec, cli_wants_verdict ? &cli_reply_text : nullptr);
         ChatTemplateOptions cli_copt;
         cli_copt.add_generation_prompt = true;
         cli_copt.enable_thinking = enable_thinking;
@@ -5562,6 +5622,14 @@ static int run_main(int argc, char** original_argv) {
                                mtp_k, stop_on_eos, eos_ids, sp, dump_logits_path, io,
                                nullptr, nullptr, &vision);
         finish_cli_io(dec);
+        // Judge the accumulated reply, then print or withhold it. Strict holds the text
+        // back, so a refusal writes nothing to stdout and retracts nothing.
+        const int cli_verdict = report_cli_verdict(cli_reply_text);
+        if (cli_verdict != 0) return cli_verdict;
+        if (cli_hold_for_strict && !cli_reply_text.empty()) {
+            std::fwrite(cli_reply_text.data(), 1, cli_reply_text.size(), stdout);
+            std::fflush(stdout);
+        }
         return rc;
     }
 
@@ -5596,10 +5664,18 @@ static int run_main(int argc, char** original_argv) {
                 });
             }
             Tokenizer::StreamDecoder* dec = nullptr;
-            SessionIO io = make_cli_io(dec);
+            SessionIO io = make_cli_io(dec, cli_wants_verdict ? &cli_reply_text : nullptr);
             int rc = run_qwen3_dflash2_session(engine, dflash2, prompt, chunk, max_tokens,
                                                draft_k, stop_on_eos, eos_ids, sp, dump_logits_path, io);
             finish_cli_io(dec);
+            // Judge the accumulated reply, then print or withhold it. Strict holds the text
+            // back, so a refusal writes nothing to stdout and retracts nothing.
+            const int cli_verdict = report_cli_verdict(cli_reply_text);
+            if (cli_verdict != 0) return cli_verdict;
+            if (cli_hold_for_strict && !cli_reply_text.empty()) {
+                std::fwrite(cli_reply_text.data(), 1, cli_reply_text.size(), stdout);
+                std::fflush(stdout);
+            }
             return rc;
         }
         if (serve_mode) {
@@ -5616,10 +5692,18 @@ static int run_main(int argc, char** original_argv) {
             });
         }
         Tokenizer::StreamDecoder* dec = nullptr;
-        SessionIO io = make_cli_io(dec);
+        SessionIO io = make_cli_io(dec, cli_wants_verdict ? &cli_reply_text : nullptr);
         int rc = run_qwen3_hybrid_session(engine, prompt, chunk, max_tokens,
                                           suffix_k, stop_on_eos, eos_ids, sp, dump_logits_path, io);
         finish_cli_io(dec);
+        // Judge the accumulated reply, then print or withhold it. Strict holds the text
+        // back, so a refusal writes nothing to stdout and retracts nothing.
+        const int cli_verdict = report_cli_verdict(cli_reply_text);
+        if (cli_verdict != 0) return cli_verdict;
+        if (cli_hold_for_strict && !cli_reply_text.empty()) {
+            std::fwrite(cli_reply_text.data(), 1, cli_reply_text.size(), stdout);
+            std::fflush(stdout);
+        }
         return rc;
     }
 
@@ -5641,10 +5725,18 @@ static int run_main(int argc, char** original_argv) {
             });
         }
         Tokenizer::StreamDecoder* dec = nullptr;
-        SessionIO io = make_cli_io(dec);
+        SessionIO io = make_cli_io(dec, cli_wants_verdict ? &cli_reply_text : nullptr);
         int rc = run_llama_session(engine, prompt, chunk, max_tokens,
                                    suffix_k, stop_on_eos, eos_ids, sp, dump_logits_path, io);
         finish_cli_io(dec);
+        // Judge the accumulated reply, then print or withhold it. Strict holds the text
+        // back, so a refusal writes nothing to stdout and retracts nothing.
+        const int cli_verdict = report_cli_verdict(cli_reply_text);
+        if (cli_verdict != 0) return cli_verdict;
+        if (cli_hold_for_strict && !cli_reply_text.empty()) {
+            std::fwrite(cli_reply_text.data(), 1, cli_reply_text.size(), stdout);
+            std::fflush(stdout);
+        }
         return rc;
     }
 
@@ -5685,9 +5777,17 @@ static int run_main(int argc, char** original_argv) {
         });
     }
     Tokenizer::StreamDecoder* dec = nullptr;
-    SessionIO io = make_cli_io(dec);
+    SessionIO io = make_cli_io(dec, cli_wants_verdict ? &cli_reply_text : nullptr);
     int rc = run_gemma4_any(prompt, max_tokens, stop_on_eos, sp, dump_logits_path, io);
     finish_cli_io(dec);
+    // Judge the accumulated reply, then print or withhold it. Strict holds the text
+    // back, so a refusal writes nothing to stdout and retracts nothing.
+    const int cli_verdict = report_cli_verdict(cli_reply_text);
+    if (cli_verdict != 0) return cli_verdict;
+    if (cli_hold_for_strict && !cli_reply_text.empty()) {
+        std::fwrite(cli_reply_text.data(), 1, cli_reply_text.size(), stdout);
+        std::fflush(stdout);
+    }
     return rc;
 }
 

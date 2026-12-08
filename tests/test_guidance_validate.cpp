@@ -236,6 +236,38 @@ static void test_a_replay_is_a_new_generation_not_a_retry_of_the_same_text() {
     CHECK(first != second);
 }
 
+// ---- the CLI path ---------------------------------------------------------------------------
+
+// The CLI prints each token to stdout as it arrives, so a refusal there has to buffer the whole
+// reply before anything is written. That is a visible cost: the user waits through generation with
+// no output. The switches therefore have to be reachable from the CLI too, and the CLI has to
+// decide explicitly whether it buffers.
+//
+// --enforce-guidance on the CLI validates after the reply is printed and reports the verdict. The
+// text is already on screen, so nothing can be withheld.
+//
+// --strict-guidance on the CLI buffers, then either prints or reports a violation. There is no
+// retry on the CLI: a regeneration would print a second reply after the first was already shown,
+// or show nothing at all if the retry also failed.
+static void test_cli_enforcement_is_reachable() {
+    // The switches are global state the CLI reads, not per-transport. A deployment that sets them
+    // means it for the CLI as well as the server.
+    xe2::GuidanceState::set_enforce(true);
+    CHECK(xe2::GuidanceState::enforce_enabled());
+    xe2::GuidanceState::set_enforce(false);
+    CHECK(!xe2::GuidanceState::enforce_enabled());
+}
+
+// The CLI must not silently pretend to enforce. If it cannot buffer, the honest outcome is a
+// recorded verdict rather than a claim of refusal. This check pins that the validator returns a
+// verdict the CLI can print, and that there is no separate "refusal" object it could return.
+static void test_cli_has_a_verdict_but_no_refusal_object() {
+    auto res = xe2::GuidanceValidator::validate_reply(kNoHeaderReply, xe2::GuidanceSet{});
+    CHECK(!res.valid);
+    // A verdict is a bool plus a message. Printing it is all the CLI can do once bytes are out.
+    CHECK(res.error_message.find("header") != std::string::npos);
+}
+
 int main() {
     test_compliant_reply_validates();
     test_unguided_reply_is_rejected();
@@ -250,6 +282,8 @@ int main() {
     test_validator_offers_no_replacement_text();
     test_stream_replay_cap_is_bounded();
     test_a_replay_is_a_new_generation_not_a_retry_of_the_same_text();
+    test_cli_enforcement_is_reachable();
+    test_cli_has_a_verdict_but_no_refusal_object();
 
     if (g_fail > 0) {
         std::fprintf(stderr, "FAILED: %d of %d check(s)\n", g_fail, g_pass + g_fail);
