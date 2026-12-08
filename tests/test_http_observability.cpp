@@ -44,6 +44,20 @@ int main() {
     one_token.prefill_ms = 125;
     one_token.decode_ms = 0.001; // Clock overhead with an empty decode loop.
     metrics->record(one_token);
+    // Guidance enforcement counters. Recorded so the cost and the violation rate of --strict-guidance
+    // are visible without reading logs. They must appear even at zero, because an absent series is
+    // indistinguishable from a feature that was never enabled.
+    GenerateStats guided;
+    // Timing left at zero so the existing timing assertions stay exact. This test is about the
+    // guidance series, not about re-deriving every accumulated total.
+    guided.prompt_tokens = 0;
+    guided.prefill_tokens = 0;
+    guided.completion_tokens = 0;
+    guided.prefill_ms = 0;
+    guided.guidance_validated = 2;
+    guided.guidance_validation_failed = 1;
+    guided.guidance_replays = 1;
+    metrics->record(guided);
     for (const char* line : {"xe_serve_num_requests_running 0\n", "xe_serve_num_requests_waiting 0\n",
                              "xe_serve_prompt_tokens_total 52\n", "xe_serve_cached_tokens_total 22\n",
                              "xe_serve_prefill_tokens_total 13\n", "xe_serve_generation_tokens_total 5\n",
@@ -51,8 +65,14 @@ int main() {
                              "xe_serve_decode_seconds_total 0.125\n",
                              "xe_serve_spec_drafted_tokens_total 4\n", "xe_serve_spec_accepted_tokens_total 2\n",
                              "xe_serve_prefix_cache_hits_total{tier=\"snapshot\"} 1\n",
-                             "xe_serve_prefix_cache_bytes 99\n"})
-        assert(metrics->prometheus().find(line) != std::string::npos);
+                             "xe_serve_prefix_cache_bytes 99\n",
+                             "xe_serve_guidance_validated_total 2\n",
+                             "xe_serve_guidance_validation_failed_total 1\n",
+                             "xe_serve_guidance_replays_total 1\n"})
+        if (metrics->prometheus().find(line) == std::string::npos) {
+            std::fprintf(stderr, "MISSING: [%s]\n", line);
+            assert(false);
+        }
 
     const auto dir = std::filesystem::temp_directory_path() / ("xe-observability-" + std::to_string(getpid()));
     std::filesystem::create_directory(dir);
