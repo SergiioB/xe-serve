@@ -1992,7 +1992,6 @@ int run_openai_http_server(
                     }
                     replay_count = replay;
                 }
-                metrics->record(gen.stats);
                 prep.greq.on_start = {};
                 metric_request.reset();
                 GenerateStats& stats = gen.stats;
@@ -2011,6 +2010,10 @@ int run_openai_http_server(
                 record_guidance_verdict(stats.guidance_validated, stats.guidance_validation_failed,
                                         stats.guidance_validation_error, full_content, all_tool_calls);
 
+                // Recorded after the verdict so the guidance counters are in the totals this request
+                // contributes. Recording earlier would report every request as zero.
+                metrics->record(stats);
+
                 // --strict-guidance refuses. The reply bytes are not served and nothing is
                 // synthesised in their place: the client gets an error and knows the contract was not
                 // met. This is the one path where the served output is not what the decoder produced,
@@ -2026,6 +2029,9 @@ int run_openai_http_server(
                                            stats.guidance_validation_failed > 0;
                 if (strict_refuse) {
                     stats.finish_reason = "guidance_violation";
+                    // Recorded before returning. A refused request is exactly the case the counters
+                    // exist to make visible, so it must reach the totals on the way out.
+                    metrics->record(stats);
                     if (stream) {
                         // The content was buffered, so nothing has been shown to the client. Send an
                         // error event on the open stream and close it, rather than flushing the
