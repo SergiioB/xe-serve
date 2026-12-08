@@ -67,6 +67,21 @@ class GuidanceInjector {
 public:
     static std::string inject(const GuidanceSet& guidance_set, const std::string& original_system_prompt);
     static std::string format_for_injection(const GuidanceSet& guidance_set);
+
+    /**
+     * Current UTC date as "YYYY-MM-DD", for the reply-header Date field.
+     *
+     * The reply header mandates a date and nothing in a request supplies one, so a model that has to
+     * produce the field otherwise completes it with a plausible value. This is the source for that
+     * field. It is rendered per request (not baked into the cached guidance block) so a long-running
+     * server never reports the date it started on.
+     */
+    static std::string current_utc_date();
+
+    /**
+     * The date line appended to the leading system block: a labelled source for the Date field.
+     */
+    static std::string date_directive();
 };
 
 /**

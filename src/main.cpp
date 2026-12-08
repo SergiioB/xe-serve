@@ -4934,6 +4934,8 @@ static int run_main(int argc, char** original_argv) {
                 } else {
                     final_system_text = guidance_injection;
                 }
+                // Same date source the HTTP path appends: the header's Date field has no other supply.
+                final_system_text += "\n\n" + xe2::GuidanceInjector::date_directive();
             }
             if (!final_system_text.empty()) msgs.push_back({"system", final_system_text, ""});
             ChatMessage umsg;
@@ -5033,8 +5035,15 @@ static int run_main(int argc, char** original_argv) {
     auto eos_ids = eos_info.ids;
 
     const auto serve_or_repl = [&](const HttpServerConfig& cfg, const Tokenizer& tokenizer, GenerateFn generate) {
-        if (repl_mode)
-            return xe2::run_cli_repl(cfg, tokenizer, generate, system_text, max_tokens, std::cin, std::cout);
+        if (repl_mode) {
+            // The REPL builds its own system message from --system, so it needs the date source too;
+            // the HTTP path appends it per request inside prepare_openai_request instead.
+            std::string repl_system = system_text;
+            if (xe2::GuidanceState::is_loaded()) {
+                repl_system += (repl_system.empty() ? "" : "\n\n") + xe2::GuidanceInjector::date_directive();
+            }
+            return xe2::run_cli_repl(cfg, tokenizer, generate, repl_system, max_tokens, std::cin, std::cout);
+        }
         return run_openai_http_server(cfg, tokenizer, std::move(generate));
     };
 

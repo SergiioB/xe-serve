@@ -1,5 +1,6 @@
 #include "http_server.hpp"
 #include "thinking_budget.hpp"
+#include "guidance.hpp"
 #include "qwen4_vision.hpp"
 #include "anthropic_api.hpp"
 #include "gemma_tool_format.hpp"
@@ -1283,14 +1284,22 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         // set to the leading system/developer block before the template renders it. Doing this before
         // encode_chat keeps chat_system_prefix_tokens measuring the same block the engine splits at,
         // so Tier-2 prefix-cache keys stay valid. Requests with no system message get one.
+        //
+        // The current UTC date is appended to the same block, per request and outside the stored
+        // guidance string: the reply header mandates a Date field that no request supplies, so without
+        // a source the model completes it with a plausible value. Appending it here rather than baking
+        // it into GuidanceState::injection_string_ keeps the guidance bytes identical across requests,
+        // so the shared system prefix still matches within a day. The boundary therefore changes once
+        // per day, at the date rollover, and the cache is warm again after that.
         if (!cfg.guidance_prefix.empty()) {
+            const std::string dated = cfg.guidance_prefix + "\n\n" + xe2::GuidanceInjector::date_directive();
             size_t n_lead = 0;
             while (n_lead < msgs.size() && (msgs[n_lead].role == "system" || msgs[n_lead].role == "developer")) ++n_lead;
             if (n_lead == 0) {
-                msgs.insert(msgs.begin(), ChatMessage{"system", cfg.guidance_prefix});
+                msgs.insert(msgs.begin(), ChatMessage{"system", dated});
             } else {
                 std::string& first = msgs[0].content;
-                first = cfg.guidance_prefix + (first.empty() ? "" : "\n\n") + first;
+                first = dated + (first.empty() ? "" : "\n\n") + first;
             }
         }
         try {

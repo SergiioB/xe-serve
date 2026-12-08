@@ -1,4 +1,5 @@
 #include "guidance.hpp"
+#include <ctime>
 #include <fstream>
 #include <sstream>
 #include <regex>
@@ -246,6 +247,26 @@ std::string GuidanceInjector::format_for_injection(const GuidanceSet& guidance_s
     ss << "This header is mandatory across the board, not just on consequential items.";
 
     return ss.str();
+}
+
+std::string GuidanceInjector::current_utc_date() {
+    const std::time_t now = std::time(nullptr);
+    std::tm utc{};
+#if defined(_WIN32)
+    gmtime_s(&utc, &now);
+#else
+    gmtime_r(&now, &utc);
+#endif
+    char buf[16];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%d", &utc);
+    return std::string(buf);
+}
+
+std::string GuidanceInjector::date_directive() {
+    return "Current UTC date: " + current_utc_date() +
+           "\nUse this value, and no other, for the Date field of the reply header. It is the only "
+           "date source in the request; if it were absent the field would have to be reported as "
+           "unavailable rather than guessed.";
 }
 
 ReplyHeader GuidanceValidator::parse_header(const std::string& reply) {

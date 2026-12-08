@@ -184,6 +184,60 @@ static void test_chat_completions_injects_guidance() {
     CHECK(prefix_matches);
 }
 
+// The reply header mandates a Date field. Nothing in a request supplies one, so the server appends a
+// labelled UTC date to the leading system block. These checks pin the source and its format, because
+// a wrong or absent value is the hallucination slot the header would otherwise fill by completion.
+static void test_date_directive_is_present_and_wellformed() {
+    TempModel model;
+    TempGuidance g;
+    const Tokenizer tok = model.tokenizer();
+    CHECK(xe2::GuidanceState::initialize(g.dir));
+
+    const std::string directive = xe2::GuidanceInjector::date_directive();
+    const std::string today = xe2::GuidanceInjector::current_utc_date();
+
+    // YYYY-MM-DD, and the same instant the process observes as UTC.
+    CHECK(today.size() == 10);
+    CHECK(today[4] == '-' && today[7] == '-');
+    std::tm expect{};
+    const std::time_t now = std::time(nullptr);
+    gmtime_r(&now, &expect);
+    char buf[16];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%d", &expect);
+    CHECK(today == std::string(buf));
+
+    // The directive labels the value and forbids guessing when it is absent.
+    CHECK(has_substr(directive, "Current UTC date: " + today));
+    CHECK(has_substr(directive, "Date field"));
+
+    // It reaches the rendered prompt, inside the leading system block.
+    HttpServerConfig cfg = make_cfg();
+    PreparedChat prep;
+    PrepError err;
+    const JsonVal body = JsonParser::parse(R"({
+        "model":"probe",
+        "messages":[{"role":"system","content":"Owner system prompt."},
+                    {"role":"user","content":"Say hi."}],
+        "max_tokens":8
+    })");
+    CHECK(prepare_openai_request(cfg, tok, body, /*is_chat=*/true, /*count_only=*/false, prep, err));
+    CHECK(prep.greq.system_prefix_tokens > 0);
+    CHECK(prep.greq.system_prefix_tokens < (int)prep.greq.prompt_ids.size());
+
+    // Re-encoding the guidance block the preparer built must reproduce the boundary exactly, which is
+    // only true if the date line is inside it.
+    ChatTemplateOptions opt = prep.chat_opt;
+    opt.add_generation_prompt = false;
+    const std::vector<ChatMessage> block{{"system", xe2::GuidanceState::get_injection_string() + "\n\n" +
+                                                 directive + "\n\nOwner system prompt."}};
+    const auto block_ids = tok.encode_chat(cfg.model_family, block, opt);
+    CHECK((int)block_ids.size() == prep.greq.system_prefix_tokens);
+
+    // And the cached guidance string itself must stay free of the date, so the shared system prefix
+    // is identical for every request within the same day.
+    CHECK(xe2::GuidanceState::get_injection_string().find(today) == std::string::npos);
+}
+
 static void test_system_prefix_tokens_unchanged_by_injection() {
     TempModel model;
     TempGuidance g;
@@ -206,11 +260,14 @@ static void test_system_prefix_tokens_unchanged_by_injection() {
     CHECK(prep.greq.system_prefix_tokens < (int)prep.greq.prompt_ids.size());
 
     // And it must equal the boundary computed from the injected system text alone: i.e. the block
-    // the engine splits at is exactly the guidance + owner prompt, encoded once.
+    // the engine splits at is exactly the guidance + date directive + owner prompt, encoded once.
+    // The date line is appended per request (see prepare_openai_request), so it is part of the
+    // boundary even though the cached guidance bytes do not contain it.
     ChatTemplateOptions opt = prep.chat_opt;
     opt.add_generation_prompt = false;
-    const std::string injected =
-        xe2::GuidanceState::get_injection_string() + "\n\n" + std::string("Owner system prompt.");
+    const std::string injected = xe2::GuidanceState::get_injection_string() + "\n\n" +
+                                 xe2::GuidanceInjector::date_directive() + "\n\n" +
+                                 std::string("Owner system prompt.");
     const std::vector<ChatMessage> sys_only{{"system", injected}};
     const auto sys_ids = tok.encode_chat(cfg.model_family, sys_only, opt);
     CHECK((int)sys_ids.size() == prep.greq.system_prefix_tokens);
@@ -290,6 +347,7 @@ static void test_anthropic_and_responses_routes_inject() {
 int main() {
     test_injection_string_contract();
     test_chat_completions_injects_guidance();
+    test_date_directive_is_present_and_wellformed();
     test_system_prefix_tokens_unchanged_by_injection();
     test_no_guidance_means_no_injection();
     test_anthropic_and_responses_routes_inject();
