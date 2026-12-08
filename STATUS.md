@@ -70,6 +70,11 @@ Other relevant files: `src/qwen4_model.hpp` (713 lines, layer struct + `Q4SlotSt
 - Drafter / DFlash-2 context rings and `kv_i8` are not covered by the snapshot layout at all.
 - Pool parameters are placeholders: `block_size = 16`, `max_tokens = 32768`; the pinned/in-use guard is a `TODO`. Needs sizing against real per-token snapshot cost and a decision on eviction policy.
 
+## Deferred ideas
+
+- **Subagent mechanism (`/v1/agents`).** The batch scheduler (`Qwen4BatchScheduler`, `--max-concurrent 1..8`) already provides the concurrency plumbing; what's missing is an HTTP route that accepts a sub-task, routes it to a free slot, and returns the result. Discovery without mentioning it in the prompt: add the route to `/v1/capabilities` endpoints (harnesses already probe it) and/or register a `spawn_agent` tool schema so the model finds it via tool calling. Open design questions: request/response shape, sync vs streaming, whether subagents inherit the parent's guidance injection.
+- Concurrency ceiling on the guidance server is set by DFlash: with `--dflash` active, `--max-concurrent` is capped at 2 (per-user ~144-158 tok/s). Dropping DFlash for `--mtp-k` unlocks `C=4` (~78-85 tok/s each, 312.9 aggregate). Pick per workload, not per version.
+
 ## Gotchas
 
 - Do not disturb the live instance on hordak (`~/xe-serve`, port 8000, card0) — it hosts the assistant.
