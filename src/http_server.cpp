@@ -2291,14 +2291,20 @@ int run_openai_http_server(
                     } else {
                         send_anthropic_error(cfd, 503, "Guidance violation: " + anth_error, cfg.cors_origin);
                     }
+                    // Recorded before returning: a refused request is the case the counters exist to
+                    // make visible, so it must reach the totals on the way out.
+                    gen.stats.guidance_validated = anth_validated;
+                    gen.stats.guidance_validation_failed = anth_failed;
+                    metrics->record(gen.stats);
                     return;
                 }
 
-                metrics->record(gen.stats);
                 gen.stats.guidance_validated = anth_validated;
                 gen.stats.guidance_validation_failed = anth_failed;
                 gen.stats.guidance_validation_error = anth_error;
                 gen.stats.guidance_replays = anth_replays;
+                // Recorded after the counters are written, as on the OpenAI route.
+                metrics->record(gen.stats);
                 prep.greq.on_start = {};
                 metric_request.reset();
                 if (gen.client_disconnected) return;
@@ -2440,14 +2446,19 @@ int run_openai_http_server(
                         send_openai_error(cfd, 503, "Guidance violation: " + resp_error,
                                           "guidance_violation_error", "", cfg.cors_origin);
                     }
+                    // Recorded before returning, as on the other two routes.
+                    gen.stats.guidance_validated = resp_validated;
+                    gen.stats.guidance_validation_failed = resp_failed;
+                    metrics->record(gen.stats);
                     return;
                 }
 
-                metrics->record(gen.stats);
                 gen.stats.guidance_validated = resp_validated;
                 gen.stats.guidance_validation_failed = resp_failed;
                 gen.stats.guidance_validation_error = resp_error;
                 gen.stats.guidance_replays = resp_replays;
+                // Recorded after the counters are written, as on the other two routes.
+                metrics->record(gen.stats);
                 prep.greq.on_start = {};
                 metric_request.reset();
                 if (gen.client_disconnected) return;
