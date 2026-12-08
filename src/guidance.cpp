@@ -236,6 +236,15 @@ std::string GuidanceInjector::format_for_injection(const GuidanceSet& guidance_s
         ss << doc.content << "\n\n";
     }
 
+    // Wrap in an instruction so the model knows the header rule is directive, not just context.
+    ss << "---\n\n";
+    ss << "Every reply, summary, sub-output, and derived view under this guidance set begins with a ";
+    ss << "compact header carrying five fields:\n\n";
+    ss << "Status: <complete | pending input | incomplete | cannot verify>; ";
+    ss << "Responsible owner: <person>; Author: <person or assistant>; ";
+    ss << "Date: <date>; Scope: <task or subject>\n\n";
+    ss << "This header is mandatory across the board, not just on consequential items.";
+
     return ss.str();
 }
 
