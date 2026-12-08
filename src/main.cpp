@@ -21,6 +21,7 @@
 #include "cli_config.hpp"
 #include "cli_repl.hpp"
 #include "qwen4_prefill_checkpoint.hpp"
+#include "guidance.hpp"
 #include <optional>
 #include "tokenizer.hpp"
 
@@ -3284,6 +3285,10 @@ static int run_main(int argc, char** original_argv) {
     int cli_top_k = 0;
     uint64_t seed = 42;
     xe2::SamplingParams cli_sampling;
+    std::string guidance_dir;
+    std::string guidance_version;
+    bool enforce_guidance = false;
+    bool strict_guidance = false;
 
     auto parse_int = [](const std::string& flag, const std::string& s) -> int {
         size_t idx = 0;
@@ -3423,6 +3428,10 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--top-p") { cli_top_p = parse_f32(a, next_val(a, i)); set_top_p = true; }
         else if (a == "--top-k") { cli_top_k = parse_int(a, next_val(a, i)); set_top_k = true; }
         else if (a == "--seed") seed = parse_u64(a, next_val(a, i));
+        else if (a == "--guidance-dir") guidance_dir = next_val(a, i);
+        else if (a == "--guidance-version") guidance_version = next_val(a, i);
+        else if (a == "--enforce-guidance") enforce_guidance = true;
+        else if (a == "--strict-guidance") strict_guidance = true;
         else if (a == "--greedy") force_greedy = true;
         else if (a == "--no-graph") no_graph = true;
         else if (a == "--force-spirv") force_spirv = true;
@@ -3494,6 +3503,18 @@ static int run_main(int argc, char** original_argv) {
         throw std::runtime_error("--max-concurrent must be in 1..8 (the Qwen4 slot pool holds at most 8 concurrent slots)");
     if (serve_mode) xe2::check_for_updates_async(XE_SERVE_VERSION, check_updates);
     if (model_dir.empty()) { print_usage(); return 1; }
+
+    // Initialize guidance system if directory specified
+    if (!guidance_dir.empty()) {
+        if (!xe2::GuidanceState::initialize(guidance_dir)) {
+            std::fprintf(stderr, "Error: Failed to load guidance from %s\n", guidance_dir.c_str());
+            return 1;
+        }
+        std::printf("[guidance] Loaded guidance set from %s\n", guidance_dir.c_str());
+        if (enforce_guidance) {
+            std::printf("[guidance] Validation enforcement enabled\n");
+        }
+    }
 
     kernel_dir = resolve_kernel_dir(kernel_dir, explicit_kernels);
     std::string model_type = detect_model_type(model_dir);
