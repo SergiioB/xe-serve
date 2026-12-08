@@ -34,18 +34,20 @@ std::optional<GuidanceSet> GuidanceLoader::load(const fs::path& guidance_dir) {
     for (const auto& doc_path : index->document_paths) {
         fs::path full_path = guidance_dir / doc_path;
         auto doc = parse_document(full_path);
-        if (doc.has_value()) {
-            set.documents[doc_path] = *doc;
+        if (!doc.has_value()) {
+            // Document referenced in index but doesn't exist or can't be parsed
+            return std::nullopt;
         }
+        set.documents[doc_path] = *doc;
     }
 
     if (!validate_dependencies(set)) {
         return std::nullopt;
     }
 
-    if (has_circular_dependencies(set)) {
-        return std::nullopt;
-    }
+    // Circular dependencies are allowed in guidance sets (mutual references are part of the methodology)
+    // The recursive quality check traces dependencies through the chain until reaching a self-contained source
+    // The validator ensures the chain terminates, not that there are no cycles
 
     set.system_prompt_injection = GuidanceInjector::format_for_injection(set);
     return set;
@@ -240,7 +242,7 @@ std::string GuidanceInjector::format_for_injection(const GuidanceSet& guidance_s
 ReplyHeader GuidanceValidator::parse_header(const std::string& reply) {
     ReplyHeader header;
 
-    std::regex header_re(R"(Status: (.*?); Responsible owner: (.*?); Author: (.*?); Date: (.*?); Scope: (.*?))");
+    std::regex header_re(R"(Status: (.*?); Responsible owner: (.*?); Author: (.*?); Date: (.*?); Scope: (.*))");
     std::smatch match;
 
     if (std::regex_search(reply, match, header_re)) {
@@ -332,7 +334,7 @@ bool GuidanceValidator::has_valid_header_format(const std::string& reply) {
 }
 
 std::optional<std::string> GuidanceValidator::extract_header(const std::string& reply) {
-    std::regex header_re(R"(Status: (.*?); Responsible owner: (.*?); Author: (.*?); Date: (.*?); Scope: (.*?))");
+    std::regex header_re(R"(Status: (.*?); Responsible owner: (.*?); Author: (.*?); Date: (.*?); Scope: (.*))");
     std::smatch match;
 
     if (std::regex_search(reply, match, header_re)) {

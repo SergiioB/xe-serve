@@ -6,3 +6,4 @@ __pycache__/
 *.pyc
 guidance/*
 !guidance/README.md
+build_test/
