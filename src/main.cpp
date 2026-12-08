@@ -4732,6 +4732,19 @@ static int run_main(int argc, char** original_argv) {
         if (strict_guidance) {
             std::printf("[guidance] Strict guidance validation enabled\n");
         }
+        // Thinking mode and tool_choice:auto interact badly on some families. Measured on Gemma-4
+        // (gemma4_unified, XeBit4): with reasoning_effort off and tool_choice auto, the model emits
+        // hundreds of thought-channel tokens and never issues a tool call, hitting the length limit.
+        // tool_choice required is unaffected. Warn rather than refuse: the contract itself does not
+        // depend on thinking mode, so this is a client-compatibility note, not a correctness failure.
+        if (enable_thinking) {
+            std::fflush(stdout);  // keep the warning after the [guidance] lines when both streams merge
+            std::fprintf(stderr,
+                "[guidance] WARNING: thinking mode is enabled alongside an active guidance set. "
+                "Some model families loop on the thought channel when tool_choice is auto with "
+                "reasoning_effort off; use tool_choice required, or start with --no-think. "
+                "Guidance injection is unaffected either way.\n");
+        }
     }
 
     kernel_dir = resolve_kernel_dir(kernel_dir, explicit_kernels);
