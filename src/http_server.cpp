@@ -1279,6 +1279,20 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             }
             msgs.push_back(std::move(m));
         }
+        // Guidance injection (matches the CLI --chat/--prompt/--repl path): prepend the loaded guidance
+        // set to the leading system/developer block before the template renders it. Doing this before
+        // encode_chat keeps chat_system_prefix_tokens measuring the same block the engine splits at,
+        // so Tier-2 prefix-cache keys stay valid. Requests with no system message get one.
+        if (!cfg.guidance_prefix.empty()) {
+            size_t n_lead = 0;
+            while (n_lead < msgs.size() && (msgs[n_lead].role == "system" || msgs[n_lead].role == "developer")) ++n_lead;
+            if (n_lead == 0) {
+                msgs.insert(msgs.begin(), ChatMessage{"system", cfg.guidance_prefix});
+            } else {
+                std::string& first = msgs[0].content;
+                first = cfg.guidance_prefix + (first.empty() ? "" : "\n\n") + first;
+            }
+        }
         try {
             greq.prompt_ids = tok.encode_chat(cfg.model_family, msgs, p.chat_opt);
         } catch (const std::invalid_argument& ex) {

@@ -5119,6 +5119,7 @@ static int run_main(int argc, char** original_argv) {
             hcfg.api_key = api_key;
             hcfg.idle_exit_seconds = idle_exit_seconds;
             hcfg.version = XE_SERVE_VERSION;
+            hcfg.guidance_prefix = xe2::GuidanceState::is_loaded() ? xe2::GuidanceState::get_injection_string() : std::string();
             xe2::Q4PrefixCache prefix_cache(prefix_cache_enabled, prefix_cache_mb);
             hcfg.prefix_cache = prefix_cache.enabled();
             hcfg.prefix_cache_bytes = [&prefix_cache] { return prefix_cache.cur_bytes(); };
@@ -5327,6 +5328,7 @@ static int run_main(int argc, char** original_argv) {
         hc.api_key = api_key;
         hc.idle_exit_seconds = idle_exit_seconds;
         hc.version = XE_SERVE_VERSION;
+        hc.guidance_prefix = xe2::GuidanceState::is_loaded() ? xe2::GuidanceState::get_injection_string() : std::string();
         return hc;
     };
 

@@ -44,3 +44,16 @@ target_compile_options(test_guidance PRIVATE -O3 -Wall -Wextra)
 target_link_libraries(test_guidance PRIVATE GTest::GTest GTest::Main Threads::Threads)
 
 gtest_discover_tests(test_guidance)
+
+# GPU-free HTTP guidance-injection suite (no Level Zero, no GTest).
+add_executable(test_guidance_http
+    tests/test_guidance_http.cpp
+    src/tokenizer.cpp
+    src/guidance.cpp
+    src/structured_output.cpp
+)
+target_include_directories(test_guidance_http PRIVATE src)
+target_compile_options(test_guidance_http PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(test_guidance_http PRIVATE Threads::Threads)
+
+add_test(NAME guidance_http COMMAND test_guidance_http)

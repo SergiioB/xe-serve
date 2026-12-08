@@ -91,6 +91,9 @@ struct HttpServerConfig {
     // Empty = no authentication. Otherwise every route except GET /health, GET /v1/health and CORS
     // preflight requires "Authorization: Bearer <api_key>" or "x-api-key: <api_key>" (--api-key / XE_API_KEY / XE_SERVE_API_KEY).
     std::string api_key;
+    // Guidance injection prepended to every chat request's leading system block ("" = disabled).
+    // Filled from --guidance-dir at startup; the CLI --chat/--prompt/--repl paths inject the same text.
+    std::string guidance_prefix;
     // Exit the serve loop after this many seconds with no requests in flight (0 = never).
     double idle_exit_seconds = 0.0;
     // True when the backend restores prompt prefixes (reported via GenerateStats::cached_tokens).
