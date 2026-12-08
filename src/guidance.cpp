@@ -72,7 +72,7 @@ std::optional<GuidanceDocument> GuidanceLoader::parse_document(const fs::path& p
     doc.content = content;
 
     std::regex status_re(R"(\*\*Record status:\*\*\s+(.*))");
-    std::regex version_re(R"(\*\*Version:\*\*\s+(.*))");
+    std::regex version_re(R"(\*\*Version:\*\*\s+([0-9]+\.[0-9]+\.[0-9]+))");
     std::regex owner_re(R"(\*\*Responsible owner:\*\*\s+(.*))");
     std::regex created_re(R"(\*\*Created:\*\*\s+(.*))");
     std::regex updated_re(R"(\*\*Last updated:\*\*\s+(.*))");
@@ -129,7 +129,7 @@ std::optional<GuidanceIndex> GuidanceLoader::parse_index(const fs::path& path) {
 
     GuidanceIndex index;
 
-    std::regex version_re(R"(\*\*Version:\*\*\s+(.*))");
+    std::regex version_re(R"(\*\*Version:\*\*\s+([0-9]+\.[0-9]+\.[0-9]+))");
     std::regex owner_re(R"(\*\*Responsible owner:\*\*\s+(.*))");
     std::regex scope_re(R"(\*\*Scope:\*\*\s+(.*))");
 
