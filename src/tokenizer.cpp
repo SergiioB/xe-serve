@@ -1047,13 +1047,32 @@ bool Tokenizer::is_supported_role(const std::string& role) {
 
 bool Tokenizer::supports_tool_calling(const std::string& model_family) const {
     if (model_family == "inkling2_loop" || model_family == "inkling2") return false;
-    return model_family == "gemma4" || model_family == "qwen4_moe" || model_family == "qwen4_moe_text" ||
+    return model_family == "gemma4" || model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" ||
            model_family == "qwen4" || model_family == "qwen3_5" || model_family == "qwen3_5_text" ||
            model_family == "qwen3_next" || token_to_id("<|im_start|>") >= 0;
 }
 
 void Tokenizer::build_chat_spans(const std::string& model_family, const std::vector<ChatMessage>& messages,
                                  const ChatTemplateOptions& opt, std::vector<ChatSpan>& spans) const {
+    std::vector<const ChatMessage*> image_msgs;
+    render_chat_spans(model_family, messages, opt, spans, image_msgs);
+    // The vision encoder pairs images with <|image_pad|> runs by count; an image the template dropped
+    // would surface later as an M-RoPE alignment failure, after the image was already decoded.
+    for (size_t i = 0; i < messages.size(); ++i) {
+        const auto& m = messages[i];
+        const bool has_image = std::ranges::any_of(m.parts, [](const ChatContentPart& p) {
+            return p.kind == ChatContentPart::Kind::Image;
+        });
+        if (has_image && std::ranges::find(image_msgs, &m) == image_msgs.end()) {
+            throw std::invalid_argument("messages[" + std::to_string(i) + "]: image content is not supported in '" +
+                                        m.role + "' messages for model family '" + model_family + "'");
+        }
+    }
+}
+
+void Tokenizer::render_chat_spans(const std::string& model_family, const std::vector<ChatMessage>& messages,
+                                  const ChatTemplateOptions& opt, std::vector<ChatSpan>& spans,
+                                  std::vector<const ChatMessage*>& image_msgs) const {
     const bool thinking = opt.enable_thinking && opt.effort != ThinkEffort::Off;
     const bool add_gen = opt.add_generation_prompt;
     spans.clear();
@@ -1065,6 +1084,7 @@ void Tokenizer::build_chat_spans(const std::string& model_family, const std::vec
             dt(msg.content);
             return;
         }
+        image_msgs.push_back(&msg);
         const int32_t vs_id = token_to_id("<|vision_start|>");
         const int32_t im_id = token_to_id("<|image_pad|>");
         const int32_t ve_id = token_to_id("<|vision_end|>");
@@ -1132,7 +1152,7 @@ void Tokenizer::build_chat_spans(const std::string& model_family, const std::vec
         }
     };
 
-    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4") {
+    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" || model_family == "qwen4") {
         // Matches Qwen/Qwen4-35B-A3B chat_template.jinja & encoding_qwen4.py byte-for-byte
         const char* effort_word = !thinking ? "off"
                                : (opt.effort == ThinkEffort::Low)   ? "low"
@@ -1236,7 +1256,7 @@ void Tokenizer::build_chat_spans(const std::string& model_family, const std::vec
                 }
             } else if (m.role == "tool") {
                 sp("<|im_start|>tool\n");
-                dt(m.content);
+                emit_qwen4_content(m);
                 sp("\n");
             } else {
                 std::string role = (m.role == "developer") ? "system" : m.role;
@@ -1438,28 +1458,35 @@ void Tokenizer::build_chat_spans(const std::string& model_family, const std::vec
     if (add_gen) sp("assistant: ");
 }
 
-bool Tokenizer::chat_prompt_opens_thinking(const std::string& model_family, const ChatTemplateOptions& opt) const {
+PromptReasoning Tokenizer::chat_prompt_reasoning(const std::string& model_family, const ChatTemplateOptions& opt) const {
+    if (!opt.add_generation_prompt) return PromptReasoning::None;
+    if (model_family == "inkling2_loop" || model_family == "inkling2") return PromptReasoning::None;
     const bool thinking = opt.enable_thinking && opt.effort != ThinkEffort::Off;
-    if (!thinking || !opt.add_generation_prompt) return false;
-    if (model_family == "inkling2_loop" || model_family == "inkling2") return false;
-    if (model_family == "gemma4") return true;
-    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4") return true;
-    if (model_family == "qwen3_5" || model_family == "qwen3_5_text" || model_family == "qwen3_next") return true;
-    // Generic ChatML branch only opens a reasoning block when the tokenizer actually has <think>.
-    if (token_to_id("<|im_start|>") >= 0) return token_to_id("<think>") >= 0;
-    return false;
+    const PromptReasoning on_off = thinking ? PromptReasoning::Open : PromptReasoning::Closed;
+    // gemma4: "<|channel>thought\n" / "<|channel>thought\n<channel|>"
+    if (model_family == "gemma4") return on_off;
+    // qwen4: "<think>" / "<think></think>"
+    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" || model_family == "qwen4") return on_off;
+    // qwen3_5: "<think>\n" / "<think>\n\n</think>\n\n"
+    if (model_family == "qwen3_5" || model_family == "qwen3_5_text" || model_family == "qwen3_next") return on_off;
+    // Generic ChatML emits a block only when the tokenizer has <think>; only qwen3 closes an empty one.
+    if (token_to_id("<|im_start|>") >= 0 && token_to_id("<think>") >= 0) {
+        if (thinking) return PromptReasoning::Open;
+        return model_family == "qwen3" ? PromptReasoning::Closed : PromptReasoning::None;
+    }
+    return PromptReasoning::None;
 }
 
 std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family, const ChatTemplateOptions& opt) const {
     if (!opt.add_generation_prompt || opt.tools_json.empty()) return "";
-    if (chat_prompt_opens_thinking(model_family, opt)) return "";
+    if (chat_prompt_reasoning(model_family, opt) == PromptReasoning::Open) return "";
     if (model_family == "gemma4" && (opt.tool_choice_mode == "required" || opt.tool_choice_mode == "function")) {
         const bool legacy = token_to_id("<|tool_call>") < 0 && token_to_id("<|call>") >= 0;
         std::string prefix = legacy ? "<|call>call:" : "<|tool_call>call:";
         if (opt.tool_choice_mode == "function") prefix += opt.tool_choice_name + "{";
         return prefix;
     }
-    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4") {
+    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" || model_family == "qwen4") {
         if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
             return "<tool_call>\n<function=" + opt.tool_choice_name + ">\n";
         }
@@ -1478,6 +1505,21 @@ std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family,
         }
     }
     return "";
+}
+
+std::vector<size_t> Tokenizer::chat_image_message_order(const std::string& model_family,
+                                                        const std::vector<ChatMessage>& messages,
+                                                        const ChatTemplateOptions& opt) const {
+    std::vector<ChatSpan> spans;
+    std::vector<const ChatMessage*> image_msgs;
+    render_chat_spans(model_family, messages, opt, spans, image_msgs);
+    std::vector<size_t> order;
+    for (const ChatMessage* m : image_msgs) {
+        if (std::ranges::any_of(m->parts, [](const ChatContentPart& p) { return p.kind == ChatContentPart::Kind::Image; })) {
+            order.push_back((size_t)(m - messages.data()));
+        }
+    }
+    return order;
 }
 
 std::string Tokenizer::apply_chat_template(
@@ -1541,8 +1583,8 @@ std::vector<int32_t> Tokenizer::encode_chat(
     return out;
 }
 
-Tokenizer::ReasoningSplitter::ReasoningSplitter(const std::string& model_family, bool starts_in_thinking)
-    : family_(model_family), in_thinking_(starts_in_thinking) {
+Tokenizer::ReasoningSplitter::ReasoningSplitter(const std::string& model_family, PromptReasoning prompt)
+    : family_(model_family), in_thinking_(prompt == PromptReasoning::Open), hold_block_(prompt == PromptReasoning::Closed) {
     if (family_ == "gemma4") {
         start_tag_ = "<|channel>thought\n";
         end_tag_ = "<channel|>";
@@ -1555,10 +1597,12 @@ Tokenizer::ReasoningSplitter::ReasoningSplitter(const std::string& model_family,
     }
 }
 
-ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t /*id*/, const std::string& piece) {
+ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t id, const std::string& piece) {
     ReasoningDelta d;
     if (piece.empty()) return d;
     if (seen_end_) {
+        // The block already ended at a tool call; a close tag the model still emits is not content.
+        if (ended_by_tool_call_ && piece == end_tag_) return d;
         if (trim_nl_after_end_) {
             size_t nz = 0;
             while (nz < piece.size() && (piece[nz] == '\n' || piece[nz] == '\r')) ++nz;
@@ -1571,6 +1615,22 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t /*id*/, const std::str
         }
         return d;
     }
+    if (in_thinking_ && tool_call_id_ >= 0 && id == tool_call_id_) {
+        // A tool call that starts inside the reasoning block ends it (#48). The token itself is content,
+        // so the tool-call parser downstream receives the call instead of it staying in reasoning_content.
+        std::string reasoning = std::move(hold_);
+        hold_.clear();
+        // A held block that was blank ("<think>\n\n") carries no reasoning.
+        if (!hold_block_ || reasoning.find_first_not_of(" \t\r\n") != std::string::npos)
+            d.reasoning = std::move(reasoning);
+        d.content = piece;
+        in_thinking_ = false;
+        seen_end_ = true;
+        ended_by_tool_call_ = true;
+        return d;
+    }
+    const bool was_thinking = in_thinking_;
+    const size_t prev_size = hold_.size();
     hold_ += piece;
 
     if (!in_thinking_) {
@@ -1594,9 +1654,13 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t /*id*/, const std::str
     }
 
     if (in_thinking_) {
-        size_t pos = hold_.find(end_tag_);
+        // Only the new piece, plus a partial tag just before it, can complete the end tag.
+        const size_t from = (was_thinking && prev_size >= end_tag_.size()) ? prev_size - end_tag_.size() + 1 : 0;
+        size_t pos = hold_.find(end_tag_, from);
         if (pos != std::string::npos) {
-            d.reasoning += hold_.substr(0, pos);
+            std::string reasoning = hold_.substr(0, pos);
+            // A held block that closed empty ("<think>\n\n</think>") carries no reasoning.
+            if (!hold_block_ || reasoning.find_first_not_of(" \t\r\n") != std::string::npos) d.reasoning += reasoning;
             std::string after = hold_.substr(pos + end_tag_.size());
             size_t nz = 0;
             while (nz < after.size() && (after[nz] == '\n' || after[nz] == '\r')) ++nz;
@@ -1606,7 +1670,7 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t /*id*/, const std::str
             in_thinking_ = false;
             seen_end_ = true;
             trim_nl_after_end_ = rem.empty();
-        } else {
+        } else if (!hold_block_) {
             size_t keep = 0;
             for (size_t k = std::min(hold_.size(), end_tag_.size() - 1); k > 0; --k) {
                 if (hold_.compare(hold_.size() - k, k, end_tag_, 0, k) == 0) { keep = k; break; }
@@ -1623,8 +1687,16 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t /*id*/, const std::str
 ReasoningDelta Tokenizer::ReasoningSplitter::finish() {
     ReasoningDelta d;
     if (!hold_.empty()) {
-        if (in_thinking_) d.reasoning = std::move(hold_);
-        else d.content = std::move(hold_);
+        if (in_thinking_ && !hold_block_) {
+            d.reasoning = std::move(hold_);
+        } else if (in_thinking_) {
+            // The model opened a block after the prompt closed reasoning and never closed it: with
+            // reasoning off, this text is the answer.
+            const size_t nz = hold_.find_first_not_of("\r\n");
+            if (nz != std::string::npos) d.content = hold_.substr(nz);
+        } else {
+            d.content = std::move(hold_);
+        }
         hold_.clear();
     }
     return d;

@@ -19,7 +19,7 @@ outdir = root / "build"
 TARGETS = [
     ("xe2_ops", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     35, True, None),
+     36, True, None),
     ("inkling2_ops", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      41, True, None),
@@ -34,7 +34,7 @@ TARGETS = [
      6, True, None),
     ("qwen4_vision", "qwen4_vision.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     8, True, None),
+     11, True, None),
     ("qwen4_dflash2", "qwen4_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      19, True, None),
@@ -74,26 +74,28 @@ TARGETS = [
      )),
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     92, True, None),
+     104, True, None),
     ("qwen4_ops_decode128", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     92, False, (
+     104, False, (
          "qwen4_embed_", "qwen4_hc_combine", "qwen4_hc_silu", "qwen4_hc_up_gate",
          "qwen4_hc_comb_norm_", "qwen4_hc_down_silu_", "qwen4_hc_up_mix_", "qwen4_hc_lr_actq8", "qwen4_hc_down_i8_vnni_dec", "qwen4_hc_up_i8_vnni_dec", "qwen4_lm_head_actq8", "qwen4_lm_head_i8_vnni_dpas",
          "qwen4_bf16_gemv", "qwen4_ple_",
          "qwen4_gdn_norm_", "qwen4_attn_gate_mul_", "qwen4_gdn_prep_", "qwen4_gdn_step_pipelined", "qwen4_gdn_conv_silu_prefill",
          "qwen4_qsa_indexer_qk", "qwen4_qsa_indexer_pool", "qwen4_qsa_indexer_score_f32",
          "qwen4_qsa_topk512", "qwen4_qsa_sparse_attn_stage1", "qwen4_router_",
+         "qwen4_qkv_gate_norm_rope_store_i8", "qwen4_qkv_gate_norm_mrope_store_i8",
+         "qwen4_attn_gqa_i8_d256", "qwen4_qsa_sparse_attn_stage1_i8",
          "qwen4_moe_reduce", "qwen4_mtp_", "qwen4_bf16_to_f32", "qwen4_lm_head_i8_", "qwen4_tp_",
          "qwen4_topk64_", "qwen4_actq8_rows", "qwen4_i8_vnni_dpas_m8",
-         "qwen4_x4_bf16_dpas_", "qwen4_gdn_step_m8", "qwen4_gdn_conv_silu_m8",
+         "qwen4_x4_bf16_dpas_", "qwen4_gdn_step_m8", "qwen4_gdn_conv_silu_m8", "qwen4_gdn_decode_core_m1",
      )),
     ("qwen4_moe_kernels", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     53, True, None),
+     60, True, None),
     ("qwen4_moe_kernels_decode128", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable",
-     53, False, (
+     60, False, (
          "qwen4_moe_x4_", "qwen4_moe_x3_", "qwen4_moe_xebit3_", "qwen4_fwht128_", "qwen4_x4_dec_prerot_",
          "qwen4_moe_group_", "qwen4_moe_bucket_slm", "qwen4_moe_gather_bf16", "qwen4_silu_mul_vec_bf16",
      )),
@@ -101,13 +103,13 @@ TARGETS = [
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
     ("qwen4_i8_tiers", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread -ze-opt-large-register-file",
-     14, True, None),
+     17, True, None),
     ("qwen4_i8_tiers_decode128", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     14, False, (
+     17, False, (
          "qwen4_i8_g128_decode", "qwen4_i8_row_decode", "qwen4_i8_moe_decode", "qwen4_i8_silu_mul_had128",
          "qwen4_i8_lm_head_row_w8a16",
-         "qwen4_hc_down_w8a16_dec_sk", "qwen4_hc_up_w8a16_dec_f",
+         "qwen4_hc_down_w8a16_dec_sk", "qwen4_hc_up_w8a16_dec_f", "qwen4_hc_down_sk8_reduce",
      )),
 ]
 

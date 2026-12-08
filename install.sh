@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# xe-serve installer — zero Python runtime required, zero Docker, zero PyTorch.
+# xe-serve installer — native C++20 binary (no Python runtime or PyTorch required; optional GHCR Docker image available).
 # Checks toolchain + Intel Level Zero + GPU permissions, prepares Xe2 kernels
 # (reusing complete local kernels, building with ocloc+python3, or downloading
-# the SHA-256-verified v0.5.0 kernel pack), builds Release binary, and checks GPUs.
+# a compatible SHA-256-verified release pack), builds Release binary, and checks GPUs.
 
-XE_SERVE_VERSION="v0.5.0"
-KERNELS_SHA256="bbe419b25d15a02f7140f6135a823588c7c0a7b48dc604223b21c7b5bdbaba3c"
+# Release version and compatible prebuilt kernel pack (57 files across 19 modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
+XE_SERVE_VERSION="v0.9.0"
+KERNEL_PACK_VERSION="v0.9.0"
+KERNELS_SHA256="3887ef0ce9f699bc9cbf836acd9efef8095e518862a6da2b95a762de9cfdaff2"
 INSTALL_BIN=0
 
 for arg in "$@"; do
@@ -65,7 +67,7 @@ for stem in xe2_ops inkling2_ops qwen3_gdn qwen3_dflash2 qwen4_dflash2 qwen4_dfl
     break
   fi
 done
-SRC_SHA="$(cat kernels/*.cl kernels/build_all.sh | sha256sum | awk '{print $1}')"
+SRC_SHA="v0.9.0-abi2:$(cat kernels/*.cl kernels/build_all.sh | sha256sum | awk '{print $1}')"
 if [ "$need_kernels" -eq 0 ]; then
   stamp_src="$(cat kernels/.src_sha256 2>/dev/null || true)"
   if [ "$stamp_src" != "$SRC_SHA" ]; then
@@ -74,8 +76,15 @@ if [ "$need_kernels" -eq 0 ]; then
 fi
 
 download_kernels() {
-  local tarball="xe-serve-kernels-${XE_SERVE_VERSION}.tar.gz"
-  local url="https://github.com/SergiioB/xe-serve/releases/download/${XE_SERVE_VERSION}/${tarball}"
+  if [ -z "$KERNELS_SHA256" ]; then
+    echo "Error: No compatible prebuilt kernel pack is pinned for this checkout." >&2
+    echo "Install intel-ocloc (and python3) and rebuild kernels locally via:" >&2
+    echo "  bash kernels/build_all.sh" >&2
+    exit 1
+  fi
+  local pack_ver="${KERNEL_PACK_VERSION:-$XE_SERVE_VERSION}"
+  local tarball="xe-serve-kernels-${pack_ver}.tar.gz"
+  local url="https://github.com/SergiioB/xe-serve/releases/download/${pack_ver}/${tarball}"
   if ! command -v curl >/dev/null 2>&1; then
     echo "Error: curl not found and local ocloc build unavailable. Download ${url} into kernels/." >&2
     exit 1
@@ -86,6 +95,9 @@ download_kernels() {
   echo "==> Downloading SHA-256-verified kernel pack (${tarball})..."
   if ! curl -fL "$url" -o "$tmp_tar"; then
     rm -f "$tmp_tar"
+    echo "Error: failed to download ${url}." >&2
+    echo "Rebuild kernels locally via: bash kernels/build_all.sh" >&2
+    echo "This requires intel-ocloc (and python3)." >&2
     exit 1
   fi
   local got_sha
@@ -107,7 +119,9 @@ if [ "$need_kernels" -eq 1 ]; then
     if bash kernels/build_all.sh; then
       echo "$SRC_SHA" > kernels/.src_sha256
     else
-      echo "[Notice] Local ocloc build failed (e.g. older ocloc without bmg_g31, or IGC 0-spill gate failure on some toolchains such as IGC 2.42.6); falling back to prebuilt kernel pack..." >&2
+      if [ -n "$KERNELS_SHA256" ]; then
+        echo "[Notice] Local ocloc build failed (e.g. older ocloc without bmg_g31, or IGC 0-spill gate failure on some toolchains such as IGC 2.42.6); falling back to prebuilt kernel pack..." >&2
+      fi
       download_kernels
     fi
   else

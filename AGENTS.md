@@ -1,15 +1,15 @@
 # AGENTS.md — `xe-serve`
 
-Standalone C++20 Level-Zero inference engine with custom 0-spill Xe2 (Battlemage) OpenCL kernels for Intel Arc Pro B50 / B60 / B70 GPUs. No Python runtime, no PyTorch, no Docker.
+Standalone C++20 Level-Zero inference engine with custom 0-spill Xe2 (Battlemage) OpenCL kernels for Intel Arc Pro B50 / B60 / B70 GPUs. Native C++20 binary: no Python runtime or PyTorch required; an optional official Docker image is published at `ghcr.io/sergiiob/xe-serve` (since `v0.7.1`).
 
-> **Upgrading from `v0.4.x` to `v0.5.0`?** Start with [`docs/AGENT-UPGRADE-v0.5.0.md`](docs/AGENT-UPGRADE-v0.5.0.md) (mandatory `kernels/build_all.sh` rebuild, zero-surprise behavioral delta, and 60s verification checklist).
+> **Upgrading to `v0.9.0`?** Start with [`docs/AGENT-UPGRADE-v0.9.0.md`](docs/AGENT-UPGRADE-v0.9.0.md) (new `v0.9.0` 0-spill kernel pack via PR `#53`, Hardware-MMU Unified Paged KV `#25`, Batched Multi-Slot MTP `C=1..4`, Priority Prefill Preemption, COW Tier-2 KV deduplication `#50`, Cache-Miss Inspector, Anthropic `cache_control`, `#49` MTP layer-major prefill, and Gemma-4/Qwen3 `d256_pf` + Tier-1 live reuse). Older hops: [`docs/AGENT-UPGRADE-v0.8.1.md`](docs/AGENT-UPGRADE-v0.8.1.md), [`docs/AGENT-UPGRADE-v0.8.0.md`](docs/AGENT-UPGRADE-v0.8.0.md), [`docs/AGENT-UPGRADE-v0.7.1.md`](docs/AGENT-UPGRADE-v0.7.1.md), [`docs/AGENT-UPGRADE-v0.7.0.md`](docs/AGENT-UPGRADE-v0.7.0.md), [`docs/AGENT-UPGRADE-v0.6.0.md`](docs/AGENT-UPGRADE-v0.6.0.md), [`docs/AGENT-UPGRADE-v0.5.0.md`](docs/AGENT-UPGRADE-v0.5.0.md).
 
 ## Repo map
 
 - `src/` — Engine, Level-Zero runtime (`l0_runtime.*`), model engines (`qwen4_model.*`, `qwen3_hybrid_model.*`, `gemma4_model.*`, `inkling2_model.*`, `llama_model.*`), HTTP protocols (`http_server.*`, `anthropic_api.hpp`, `responses_api.hpp`, `proto_common.hpp`), prefix cache (`qwen4_prefix_cache.hpp`), loop adapter (`qwen4_loop_adapter.hpp`), harness launcher (`agent_launcher.hpp`).
 - `kernels/` — OpenCL C sources + AOT packs (`*_bmg_g21.bin`, `*_bmg_g31.bin`, `*.spv`) built via `kernels/build_all.sh`.
-- `tools/` — `xe_census.py` (unified safetensors/GGUF effective-bpw census & fit table), `convert_ngram_lm4.py`.
-- `docs/` — `AGENT-UPGRADE-v0.5.0.md` (v0.5.0 upgrade guide & checklist), `QUANTIZATION-TIERS.md` (4-tier ladder & GPU picker), `BENCHMARKS.md`, `DRAFTING-ARCHITECTURE.md`.
+- `tools/` — `xe_census.py` (unified safetensors/GGUF effective-bpw census & fit table), `convert_ngram_lm4.py`, `quantize_gemma4_12b_xebit4.py` (dense `gemma-4-12B-it` BF16 -> `XeBit4`).
+- `docs/` — `AGENT-UPGRADE-v0.5.0.md` to `AGENT-UPGRADE-v0.8.0.md` (per-version upgrade guides & checklists), `QUANTIZATION-TIERS.md` (4-tier ladder & GPU picker), `BENCHMARKS.md`, `DRAFTING-ARCHITECTURE.md`, `CASCADIA.md` (when to use open-source Cascadia, shared vs separate files, planned Cascadia-side adapter; OSS `labscommunity/cascadia` only).
 - `tests/` — `audit_static.py` (6 static gates), `release_smoke_matrix.py`, unit tests (`test_*.cpp`), `test_tool_calling.py`.
 - `CHANGELOG.md` — Keep-a-Changelog release history. Update on every user-visible change.
 
@@ -23,18 +23,35 @@ cmake --build build -j              # incremental C++ rebuild
 ./kernels/build_all.sh              # rebuild all AOT kernel packs + enforce 0-spill gate (needs ocloc)
 ```
 
+## Quick Card Picker (Out-of-the-Box Recommendations — `v0.9.0`)
+
+Use this table whenever recommending a model, context length, or launch command for an Intel Arc Battlemage rig (full measurement shapes, caveats, and receipts in [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md) and [`docs/QUANTIZATION-TIERS.md`](docs/QUANTIZATION-TIERS.md)):
+
+| If You Own... | Best Default Model | Context Window | Observed / Expected Speed *(Measured On)* | Ready-to-Run Flags (`xe-serve serve ...`) |
+|---|---|---|---|---|
+| **1× Arc B570** (`10 GB`) | `Gemma-4 12B Dense (XeBit4)` + DFlash *(100% resident, `8.82 GiB` @ `32K`)* or `Qwen4-35B-A3B-XeBit4.3` | `32K` (`64K–128K` Qwen4 w/ `--kv-quant int8`) | `~60–75 tok/s` derived (32 GB RAM) / `~45–60` (16 GB RAM) *(B70 `--vram-cap 9.2 GiB` fit, `v0.6.0`; needs native B570 test)* | `--moe-cache-slots auto --max-seq 32768 --no-vision --no-mtp` |
+| **1× Arc B580** (`12 GB`) | `Qwen4-35B-A3B-XeBit4.3` *(w/ `1207` MTP)* or `Gemma-4 12B Dense` + DFlash `K=4` | **`32K`** BF16 KV · **`128K`** w/ `--kv-quant int8` | **Native (`v0.8.0/v0.8.1`, `#43`/`#49`, `@vogeligor-oss`):** Qwen4 `1207` MTP **`98–123 tok/s`** (`0–32K`, `ndiff=0`, beats DFlash-2); Gemma-4 12B **`40.8 → 73.2 tok/s`** DFlash `K=4` (`96.1` batched) · `v0.9.0` adds `+27.8%` layer-major MTP prefill | `--moe-cache-slots auto --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision` *(use `--mtp-k 3` for code; `--no-mtp` for max cache slots)* |
+| **1× Arc Pro B50** (`16 GB`, 70W LP) | `Qwen4-35B-A3B-XeBit4.3` *(w/ `1207` MTP)* or `Gemma-4 12B Dense` | **`64K`** BF16 KV (`128K+` w/ `--kv-quant int8`) | **Native plain (`v0.6.0`, `#40`, `@VisorDTE`):** **`39–44 tok/s`** flat (`1.5K–64K`), **`4,017 tok/s`** eff. prefill · **Capped-B70 `15.0 GiB` (`v0.8.1`):** **`1207` MTP `K=2/3` (`+40–70%` vs plain)** *(needs native B50 `1207` MTP test)* | `--moe-cache-slots auto --moe-host-gb 14 --mtp-k 2 --max-seq 65536 --no-vision` |
+| **1× Arc Pro B60** (`24 GB`) | `Qwen4-35B-A3B-XeBit4.3` or `XeBit4.9` *(100% resident)* | **`224K`** (`4.3`) / **`112–128K`** (`4.9`) | **Native (`v0.4.1/v0.4.2`, `#3`, `@jds1-ai`):** **`95–105 tok/s`** plain · **`170 tok/s`** DFlash-2 · `v0.9.0` adds unified paged KV (`#25`) + batched `1207` MTP `C=1..4` | `--max-concurrent 4 --mtp-k 3 --max-seq 131072` *(or `--dflash --dflash-k 7 --max-concurrent 2`)* |
+| **1× Arc Pro B65 / B70** (`32 GB`) | `Qwen4-35B-A3B-XeBit4.9` *(default)* or `XeBit6.1` Ultra | **`384K`** (`4.9`) / **`192–224K`** (`6.1`) | **Native B65 (`v0.6.0`, `#36`):** `109 tok/s` · **B70 (`v0.9.0`):** `124.1` serial (`+5.8%`) · **`211.2`** `C=1` / **`288.3`** `C=2` (`+67.5%`) / **`312.9`** `C=4` (`+24.9%`) batched `1207` MTP · **`334.9`** `C=8` · **`212–396 tok/s`** DFlash-2 (`8K–128K`) | `--max-concurrent 4 --mtp-k 3 --max-seq 262144` *(unified paged KV auto-ON; or `--dflash --dflash-k 7 --max-concurrent 2`)* |
+| **2× Arc Pro B50 / B60 / B70** (`--tp 2`) | `XeBit4.9` (`2× B50`) · `XeBit6.1` Ultra (`2× B60/B70`) · `XeBit8.6` Max | **`256K`** (`2× B50`) · **`768K`** (`2× B60`) · **`1M + Vision`** (`2× B70`) | **Native `2× B60` (`v0.4.2`, `#3`):** `126–142` / `211–220 tok/s` · **`2× B70` (`v0.8.1`):** `143 tok/s` serial · **`256.0 tok/s`** **`1207` MTP `K=3`** · **`222–315 tok/s`** DFlash-2 | `--tp 2 --max-concurrent 4 --mtp-k 3 --max-seq 1048576` *(or `--tp 2 --dflash --dflash-k 7`)* |
+| **16 GB Host RAM PC** (any 10–16 GB Arc) | `Qwen4-35B-A3B-XeBit4.3` + `LM4` (`9.54 GiB`) NVMe PLE | `32K` (`64K–128K` w/ `--kv-quant int8`) | Zero-bounce 3-tier `VRAM → RAM → O_DIRECT NVMe` (`ndiff = 0`, verified `v0.9.0`) | Add `--moe-host-gb 4 --ngram-table .../ngram_lm4_row128.bin` |
+
+> **Display tip (Issue #29):** Keep desktop monitors on the iGPU when possible — running a desktop compositor on the inference Arc card can cut decode throughput nearly in half.
+> **`1207` MTP on 12–16 GB Arc cards (`v0.8.1`):** Uses only `11` MoE cache slots (`~0.5 GiB`, zero extra drafter repo) vs `24` slots (`~1.2 GiB`) for DFlash-2; on B70 `--vram-cap 11.2 GiB` (`B580`), `1207` MTP `K=2/3` beats both plain and DFlash-2 on code and prose (`ndiff = 0`). Existing XeBit downloads can add `--mtp-weights .../qwen4_mtp_1207_xebit4.safetensors`.
+> **Dual 124K+ chats (`v0.8.1`):** Prefer `--kv-quant int8` (fits both `124K` chats in the default `4096 MiB` cache: `4/4` follow-up hits in `5.1 s`, `23.7 GiB` VRAM). If using BF16 KV with `--prefix-cache-mb 8192`, check the effective budget printed in the startup log (`25%` of `MemAvailable` can clamp it below the `~7.7 GiB` needed for two `124K` chats + ladder snapshots).
+> **Gemma-4 12B Dense (`v0.8.0`):** `7.96 + 0.86 = 8.82 GiB` VRAM @ `32K` (`--kv-dtype bf16-shared`), `53.9 → 77.3 tok/s` on `1× B70` (`ndiff = 0` including `> 2048` wrap); native `bmg_g21` B570/B580/B50 speeds not yet measured.
+
 ## Quantization tiers & context defaults
 
 One unified metric computed by `python3 tools/xe_census.py <dir|gguf> --int8-runtime-head`:
 `effective_bpw = 8 * decoder_weight_bytes / decoder_params` (host/NVMe PLE engram and MTP/shadow heads reported separately).
 
-6 final tiers (`docs/QUANTIZATION-TIERS.md`), zero overlap:
-- **Mini (`~2.8 bpw`)** — `1× B50 (16 GB)` (35B MoE; smaller models run Compact/Standard on B50).
-- **Compact (`4.1 bpw`)** — `1× B60 (24 GB)` (`192K` BF16 KV).
-- **Standard (`4.9 bpw`)** — `1× B70 (32 GB)` daily driver (`384K–448K`) / `2× B50` (`320K`).
-- **High (`5.5 bpw`)** — byte-matched to `UD-Q4_K_XL`; `1× B70` (`256K–320K`) / `2× B50` (`256K`).
-- **Ultra (`6.2 bpw`)** — max `1× B70` quality (`192K`) / `2× B60` (`768K`) / `2× B70` (`1M`).
-- **Max (`8.3 bpw`)** — all-INT8 near-lossless (`2× B60` `320K`, `2× B70` `768K–1M`).
+4 shipped `Qwen4-35B-A3B` tiers (`docs/QUANTIZATION-TIERS.md`), zero overlap:
+- **Compact (`XeBit4.3`, `4.29 bpw`, `16.24 GiB` VRAM)** — `1× B570/B580/B50` (`--moe-cache-slots auto`) or `1× B60` (`224K` resident).
+- **Standard (`XeBit4.9`, `4.91 bpw`, `18.74 GiB` VRAM)** — daily driver for `1× B65/B70` (`384K`) / `1× B60` (`112–128K`) / `2× B50` (`256K`).
+- **Ultra (`XeBit6.1`, `6.11 bpw`, `23.66 GiB` VRAM)** — max `1× B70` quality (`192–224K`) / `2× B60` (`768K`) / `2× B70` (`1M + Vision`).
+- **Max (`XeBit8.6`, `8.56 bpw`, `32.22 GiB` VRAM)** — all-W8A16 INT8 near-lossless (`2× B60` `256K`, `2× B70` `896K`).
 
 **Context rule:** Never default recipes or auto-sizers to `128K` or low contexts when GPU VRAM fits more. Default to the largest practical context window up to `max_position_embeddings` (`1,048,576` on Qwen4).
 
@@ -44,7 +61,7 @@ One unified metric computed by `python3 tools/xe_census.py <dir|gguf> --int8-run
 - **Fail closed:** Never infer tensor quant format from filenames or shapes; reject unknown formats, mismatched loop depths, or unsupported penalties cleanly.
 - **DMA safety:** Never return or free a host vector before `l0_.sync()` after `l0_.h2d()`.
 - **Public hygiene:** No private host paths, LAN IPs, credentials, or tool/agent attribution in commits, code, or docs.
-- **Bit-exact speculative parity:** Greedy `--mtp-k > 0` and `--dflash` must match serial greedy (`ndiff = 0`).
+- **Bit-exact speculative parity:** Greedy `--mtp-k > 0` and `--dflash` must match serial greedy (`ndiff = 0`). Opt-in `XE_G4DF_BATCH_VERIFY=1` (Gemma-4 dense) is outside this guarantee.
 
 Run before every commit or release:
 
@@ -52,3 +69,7 @@ Run before every commit or release:
 python3 tests/audit_static.py       # 6/6 static, ABI, warning, DMA & hygiene gates
 python3 tests/release_smoke_matrix.py --model <dir> [--dflash <dir>] [--tp2]
 ```
+
+## Community
+
+- **Discord:** https://discord.gg/VvJ5urCfva (discussion, support, native B570/B580/B50/B60/B65 benchmarks, and contributor coordination for `xe-serve`).

@@ -7,3 +7,5 @@ __pycache__/
 guidance/*
 !guidance/README.md
 build_test/
+.baseline_bins/
+*.local.md

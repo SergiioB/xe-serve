@@ -6,12 +6,16 @@
 // 256-Expert MoE + Gated Shared Expert (40L), and Native Lossless MTP + XeBit4 Shadow Head.
 
 #include "l0_runtime.hpp"
+#include "qwen4_moe_residency.hpp"
+#include "qwen4_moe_tiers.hpp"
 #include "qwen4_ngram.hpp"
+#include "qwen4_pp_split.hpp"
 #include "qwen4_prefix_cache.hpp"
 #include "qwen4_loop_adapter.hpp"
 #include "qwen4_vision.hpp"
 #include "safetensors.hpp"
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -67,6 +71,19 @@ struct Qwen4Config {
 
     uint64_t had_seed = 101;
     std::vector<bool> is_linear;
+
+    int hc_dim() const { return hc_count * hidden_size; }
+    int gdn_k_dim() const { return gdn_num_k_heads * gdn_k_head_dim; }
+    int gdn_v_dim() const { return gdn_num_v_heads * gdn_v_head_dim; }
+    int gdn_qkv_dim() const { return 2 * gdn_k_dim() + gdn_v_dim(); }
+    int gdn_qkvz_dim() const { return gdn_qkv_dim() + gdn_v_dim(); }
+    int gdn_ab_dim() const { return 2 * gdn_num_v_heads; }
+    int qsa_q_dim() const { return num_heads * head_dim; }
+    int qsa_kv_dim() const { return num_kv_heads * head_dim; }
+    int qsa_qkvg_dim() const { return 2 * qsa_q_dim() + 2 * qsa_kv_dim(); }
+    int idx_q_dim() const { return indexer_n_heads * indexer_head_dim; }
+    int idx_qk_dim() const { return (indexer_n_heads + indexer_kv_heads) * indexer_head_dim; }
+    int idx_sel_groups() const { return indexer_budget / indexer_compress_ratio; }
 };
 
 struct Q4Linear {
@@ -157,8 +174,10 @@ struct Q4LayerWeights {
     void* idx_qk_w = nullptr;       // [640, H] BF16
     void* idx_q_ln = nullptr;       // [128] BF16 (1+w)
     void* idx_k_ln = nullptr;       // [128] BF16 (1+w)
-    void* k_cache = nullptr;        // [max_seq, 2, 256] BF16
-    void* v_cache = nullptr;        // [max_seq, 2, 256] BF16
+    void* k_cache = nullptr;        // [max_seq, 2, 256] BF16 or INT8
+    void* v_cache = nullptr;        // [max_seq, 2, 256] BF16 or INT8
+    void* k_scale = nullptr;        // [max_seq, 2] FP32 when kv_int8_
+    void* v_scale = nullptr;        // [max_seq, 2] FP32 when kv_int8_
     void* idx_raw_k_ring = nullptr; // [64, 128] BF16
     void* idx_k_pool = nullptr;     // [max_seq/4, 128] BF16
 
@@ -167,8 +186,11 @@ struct Q4LayerWeights {
     void* sh_gate_w = nullptr;      // [H] BF16
     Q4Linear sh_gate_up;            // fused [H -> 1024]
     Q4Linear sh_down;               // [512 -> H]
-    Q4MoE exp_gate_up;              // [256, H -> 1024]
-    Q4MoE exp_down;                 // [256, 512 -> H]
+    Q4MoE exp_gate_up;              // [256, H -> 1024]; with a MoE cache: [K slots, ...] and E == K
+    Q4MoE exp_down;                 // [256, 512 -> H]; with a MoE cache: [K slots, ...] and E == K
+    int moe_cache_idx = -1;         // index into Qwen4Engine::moe_classes_ when this layer's experts are cached, else -1
+    int moe_local = 0;              // this layer's index inside that class (the planner's `layer`)
+    int moe_layer = -1;             // model layer index (layer 0 marks the start of a forward call)
 };
 
 
@@ -180,17 +202,42 @@ struct Q4SlotState {
     std::vector<void*> ab_save;        // [num_layers]
     std::vector<void*> k_cache;        // [num_layers] (non-null for QSA layers)
     std::vector<void*> v_cache;        // [num_layers]
+    std::vector<void*> k_scale;        // [num_layers]
+    std::vector<void*> v_scale;        // [num_layers]
     std::vector<void*> idx_raw_k_ring; // [num_layers]
     std::vector<void*> idx_k_pool;     // [num_layers]
+    // Per-slot native MTP state (allocated on rank 0 when cfg_.has_mtp so C>1 & interleaved prefill keep MTP!)
+    void* mtp_k_cache = nullptr;
+    void* mtp_v_cache = nullptr;
+    void* mtp_k_scale = nullptr;
+    void* mtp_v_scale = nullptr;
+    void* mtp_idx_raw_k_ring = nullptr;
+    void* mtp_idx_k_pool = nullptr;
+    void* mtp_h_save = nullptr;        // [max_decode_batch_, hc_dim] BF16 (128 KiB)
+    // Hardware-MMU unified paged KV range IDs (L0Runtime::VmemRange indices; -1 when unpaged/linear)
+    std::vector<int> vm_k_cache;
+    std::vector<int> vm_v_cache;
+    std::vector<int> vm_k_scale;
+    std::vector<int> vm_v_scale;
+    std::vector<int> vm_idx_k_pool;
+    int vm_mtp_k_cache = -1;
+    int vm_mtp_v_cache = -1;
+    int vm_mtp_k_scale = -1;
+    int vm_mtp_v_scale = -1;
+    int vm_mtp_idx_k_pool = -1;
+    int mapped_kv_tokens = 0;          // guaranteed mapped KV capacity [0..mapped_kv_tokens-1]
     std::vector<int32_t> token_history;
     int mrope_delta = 0;
+    Qwen4VisionContext::RotaryTail mrope_tail;
 };
 
 class Qwen4TPGroup;
+class Qwen4PPGroup;
 class Qwen4DFlash2Drafter;
 
 class Qwen4Engine {
     friend class Qwen4TPGroup;
+    friend class Qwen4PPGroup;
     friend class Qwen4DFlash2Drafter;
 public:
     L0Runtime& l0_;
@@ -209,9 +256,27 @@ public:
     int qsa_hq_local_ = 16;
     int qsa_hkv_local_ = 2;
     int moe_i_local_ = 512;
+    int shared_i_local_ = 512;
     int vocab_start_ = 0;
     int vocab_local_ = 248320;
     bool tp_peer_p2p_ = false;
+    bool kv_int8_ = false;
+    bool kv_unified_ = false;          // Hardware-MMU unified paged KV pool (--kv-unified, RFC #25)
+    size_t kv_pool_bytes_ = 0;         // Explicit physical KV pool budget in bytes (0 = auto from free VRAM)
+    size_t kv_bytes_per_token_ = 0;    // Approximate physical bytes per token per slot (for pool capacity stats)
+    std::function<bool()> kv_evict_idle_cb_; // Optional scheduler callback to evict an LRU idle slot when pool is full
+    // Slot-0 unified VMEM range handles populated during alloc_scratch_and_kv() and moved into slots_[0].
+    std::vector<int> slot0_vm_k_;
+    std::vector<int> slot0_vm_v_;
+    std::vector<int> slot0_vm_ks_;
+    std::vector<int> slot0_vm_vs_;
+    std::vector<int> slot0_vm_pool_;
+    int slot0_vm_mtp_k_ = -1;
+    int slot0_vm_mtp_v_ = -1;
+    int slot0_vm_mtp_ks_ = -1;
+    int slot0_vm_mtp_vs_ = -1;
+    int slot0_vm_mtp_pool_ = -1;
+    void* slot0_mtp_h_save_ = nullptr;
 
     // Host-resident embeddings (saves 1.02 GiB VRAM!) + Host-resident N-gram PLE table
     std::vector<uint16_t> h_embed_tokens_; // [vocab_size, 2048] BF16
@@ -249,6 +314,9 @@ public:
     ze_kernel_handle_t k_i8_lmh_row_  = nullptr;   // qwen4_i8_lm_head_row_w8a16: lossless BF16-act per-row VNNI lm_head
     ze_kernel_handle_t k_hc_down_w8a16_dec_sk_ = nullptr; // qwen4_hc_down_w8a16_dec_sk (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_up_w8a16_dec_f_    = nullptr; // qwen4_hc_up_w8a16_dec_f (128-GRF, 0-spill)
+    ze_kernel_handle_t k_hc_down_w8a16_dec_sk8_ = nullptr; // qwen4_hc_down_w8a16_dec_sk8 (zero-atomic Split-K8)
+    ze_kernel_handle_t k_hc_up_w8a16_dec_f_sk8_ = nullptr; // qwen4_hc_up_w8a16_dec_f_sk8 (fused L2 reduce + up, M=1)
+    ze_kernel_handle_t k_hc_down_sk8_reduce_    = nullptr; // qwen4_hc_down_sk8_reduce (tiny M=2..8 reduce -> Y_lr)
     ze_kernel_handle_t k_hc_down_w8a16_pre_    = nullptr; // qwen4_hc_down_w8a16_pre (256-GRF, 0-spill)
     ze_kernel_handle_t k_hc_up_w8a16_pre_      = nullptr; // qwen4_hc_up_w8a16_pre (256-GRF, 0-spill)
     bool use_w8a16_hc_ = true;
@@ -295,6 +363,7 @@ public:
     ze_kernel_handle_t k_lm_head_actq8_       = nullptr;
     ze_kernel_handle_t k_lm_head_i8_vnni_     = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_      = nullptr;
+    ze_kernel_handle_t k_qsa_xmx_pre_v2_i8_   = nullptr;
     ze_kernel_handle_t k_gdn_wy_prep_         = nullptr;
     ze_kernel_handle_t k_gdn_wy_recur_        = nullptr;
     ze_kernel_handle_t k_fwht128_bf16_        = nullptr;
@@ -309,9 +378,17 @@ public:
     ze_kernel_handle_t k_moe_x4_gu_bf16_xmx_grp_ = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_bf16_xmx_grp_ = nullptr;
     bool moe_grp_verify_ = true;  // XE_MOE_GRP_VERIFY=0: M = 2..8 steps keep the per-pair _sh kernels
-    int  moe_bf16_xmx_   = 0;     // XE_MOE_BF16_XMX: 0=off, 1=M=2..8, 2=M=1..8 native BF16 XMX grouped MoE
+    int  moe_bf16_xmx_   = 1;     // XE_MOE_BF16_XMX: 0=off, 1=M=2..8, 2=M=1..8 native BF16 XMX grouped MoE
     ze_kernel_handle_t k_moe_x3_gu_prerot_    = nullptr;
     ze_kernel_handle_t k_moe_x3_dn_red_       = nullptr;
+    ze_kernel_handle_t k_moe_x3_gu_fast_      = nullptr;
+    ze_kernel_handle_t k_moe_x4_gu_fast_      = nullptr;
+    ze_kernel_handle_t k_moe_x4_dn_fast_      = nullptr;
+    ze_kernel_handle_t k_moe_x3_dn_fast_      = nullptr;
+    ze_kernel_handle_t k_moe_x4_dn_fast_m2_             = nullptr;
+    ze_kernel_handle_t k_moe_x4_gu_bf16_xmx_grp_routed_ = nullptr;
+    ze_kernel_handle_t k_moe_x4_dn_bf16_xmx_grp_routed_ = nullptr;
+    bool moe_dec_fast_ = true; // XE_NO_MOE_DEC_FAST=1 disables Wave-5 128-GRF DPAS MoE decode/verify kernels
     ze_kernel_handle_t k_x4_dec_prerot_[9]    = {};
     ze_kernel_handle_t k_x4_dec_prerot_s16_[9] = {};
     ze_kernel_handle_t k_x4_dec_prerot_s8_[9]  = {};
@@ -322,6 +399,10 @@ public:
     int minv_m_max_ = 8;
     bool ple_fast_gemv_ = true;  // XE_PLE_FAST_GEMV (default 1): see launch_ple_linear
     bool use_xmx_dense_ = true; // XE_QWEN4_XMX_DENSE (default 1; =0 disables): native BF16 XMX DPAS on pre-rotated XeBit4 dense projections (M=1..16)
+    ze_kernel_handle_t k_x4_bf16_dpas_m1_sk16_  = nullptr;
+    ze_kernel_handle_t k_x4_bf16_dpas_m1_sk4_   = nullptr;
+    ze_kernel_handle_t k_x4_bf16_dpas_m4_sk16_  = nullptr;
+    ze_kernel_handle_t k_x4_bf16_dpas_m4_sk4_   = nullptr;
     ze_kernel_handle_t k_x4_bf16_dpas_m8_sk16_  = nullptr;
     ze_kernel_handle_t k_x4_bf16_dpas_m8_sk4_   = nullptr;
     ze_kernel_handle_t k_x4_bf16_dpas_m16_sk16_ = nullptr;
@@ -342,10 +423,12 @@ public:
     ze_kernel_handle_t k_bf16_lin_ = nullptr;
     ze_kernel_handle_t k_bf16_lin_xmx_ = nullptr;
     ze_kernel_handle_t k_bf16_gemm_fast_ = nullptr;
-    ze_kernel_handle_t k_qsa_xmx_pre_    = nullptr;
     ze_kernel_handle_t k_bf16_gemv_m_    = nullptr;
     ze_kernel_handle_t k_router_from_lg_ = nullptr;
     ze_kernel_handle_t k_router_group_m8_ = nullptr;
+    ze_kernel_handle_t k_router_gemv_m1_  = nullptr;
+    ze_kernel_handle_t k_hc_comb_norm_gen_ = nullptr; // width-generic combine + grouped RMSNorm (H % 8 == 0, H <= 4096)
+    ze_kernel_handle_t k_router_gen_      = nullptr; // E<=512, top_k<=16 router from logits
     ze_kernel_handle_t k_lm_head_gemv_   = nullptr;
     ze_kernel_handle_t k_ple_gate_norm_ = nullptr;
     ze_kernel_handle_t k_ple_conv_add_ = nullptr;
@@ -356,12 +439,16 @@ public:
     ze_kernel_handle_t k_gdn_step_pipe_= nullptr;
     ze_kernel_handle_t k_gdn_step_m8_  = nullptr;
     ze_kernel_handle_t k_gdn_conv_m8_  = nullptr;
+    ze_kernel_handle_t k_gdn_core_m1_  = nullptr;
     bool use_gdn_fast_m8_ = true; // XE_GDN_FAST_M8 (default 1; =0 disables): 128-GRF bit-exact SLM GDN recurrence + 2D conv for M=2..16
     ze_kernel_handle_t k_idx_qk_prep_ = nullptr;
     ze_kernel_handle_t k_idx_pool_ = nullptr;
+    ze_kernel_handle_t k_idx_qk_mrope_ = nullptr;
+    ze_kernel_handle_t k_idx_pool_mrope_ = nullptr;
     ze_kernel_handle_t k_idx_score_ = nullptr;
     ze_kernel_handle_t k_idx_topk512_ = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_ = nullptr;
+    ze_kernel_handle_t k_qsa_sparse_s1_i8_ = nullptr;
     ze_kernel_handle_t k_qsa_tile8_union_  = nullptr;
     ze_kernel_handle_t k_qsa_sparse_pre8_  = nullptr;
     ze_kernel_handle_t k_router_topk8_ = nullptr;
@@ -375,8 +462,11 @@ public:
     ze_kernel_handle_t k_gdn_step_ = nullptr;
     ze_kernel_handle_t k_qkv_gate_rope_ = nullptr;
     ze_kernel_handle_t k_qkv_gate_mrope_ = nullptr;
+    ze_kernel_handle_t k_qkv_gate_rope_i8_ = nullptr;
+    ze_kernel_handle_t k_qkv_gate_mrope_i8_ = nullptr;
     ze_kernel_handle_t k_attn_gate_mul_ = nullptr;
     ze_kernel_handle_t k_attn_dec_s1_ = nullptr;
+    ze_kernel_handle_t k_attn_dec_s1_i8_ = nullptr;
     ze_kernel_handle_t k_attn_dec_s2_ = nullptr;
     ze_kernel_handle_t k_attn_pre_ = nullptr;
     ze_kernel_handle_t k_silu_mul_ = nullptr;
@@ -451,9 +541,19 @@ public:
     void* d_loop_delta_  = nullptr; // [max_batch_, 8192] F32
     void* d_loop_rms_a_  = nullptr; // [max_batch_, 4] F32
     void* d_loop_rms_ns_ = nullptr; // [max_batch_, 4] F32
-    int total_state_layers() const { return cfg_.num_layers + (int)loop_pass_layers_.size(); }
-    Q4LayerWeights& state_layer(int idx) { return idx < cfg_.num_layers ? layers_[idx] : loop_pass_layers_[idx - cfg_.num_layers]; }
-    const Q4LayerWeights& state_layer(int idx) const { return idx < cfg_.num_layers ? layers_[idx] : loop_pass_layers_[idx - cfg_.num_layers]; }
+    // Pipeline-parallel stage range [layer_begin_, layer_end_). A stand-alone engine owns every layer. Only owned layers
+    // hold weights, KV and state; the first stage owns the embedding / n-gram table, the last owns the final mixer and
+    // the lm_head. state_layer(i) indexes the owned layers (then the loop passes), so every state loop is stage-local.
+    int layer_begin_ = 0;
+    int layer_end_   = -1;
+    int  local_layers() const { return layer_end_ - layer_begin_; }
+    bool owns_layer(int l) const { return l >= layer_begin_ && l < layer_end_; }
+    bool pp_front() const { return layer_begin_ == 0; }
+    bool pp_back() const { return layer_end_ == cfg_.num_layers; }
+    bool pp_stage() const { return !(pp_front() && pp_back()); }
+    int total_state_layers() const { return local_layers() + (int)loop_pass_layers_.size(); }
+    Q4LayerWeights& state_layer(int idx) { return idx < local_layers() ? layers_[layer_begin_ + idx] : loop_pass_layers_[idx - local_layers()]; }
+    const Q4LayerWeights& state_layer(int idx) const { return idx < local_layers() ? layers_[layer_begin_ + idx] : loop_pass_layers_[idx - local_layers()]; }
 
     // Native MTP layer weights & states
     void* mtp_pre_emb_norm_ = nullptr;
@@ -476,6 +576,7 @@ public:
     void* d_hc_lr_sx_   = nullptr; // [M] FP32
     void* d_hc_dn_part_ = nullptr; // XE_HC_FAST: [hc_lowrank/16, 16, 8, 16] FP32 split-K partials
     void* d_hc_cnt_     = nullptr; // XE_HC_FAST: [hc_lowrank/16 + H/128] arrival counters (zeroed once)
+    void* d_router_cnt_ = nullptr; // T1b: [1] arrival counter for 65-WG fused M=1 router + rot
     void* d_lm_xi8_     = nullptr; // [max_decode_batch_, H] INT8
     void* d_lm_sx_      = nullptr; // [max_decode_batch_] FP32
     void* d_moe_x_rot_  = nullptr;
@@ -499,9 +600,15 @@ public:
     ze_command_list_handle_t pending_cl_   = nullptr;
     bool last_used_recorded_               = false;
     bool last_commit_recorded_             = false;
-    uint64_t stage_seq_                    = 0; // newest deferred submission that reads h_pos_stage_ (commit graph)
+    uint64_t stage_seq_                    = 0; // newest deferred submission that reads h_pos_stage_
+    uint64_t commit_stage_seq_             = 0; // newest deferred submission that reads h_commit_pos_stage_
     std::unordered_map<uint64_t, ze_command_list_handle_t> graph_tp_prefill_;
-    std::unordered_map<uint64_t, ze_command_list_handle_t> graph_multi_slot_;     // [M, 8192] BF16
+    struct MultiSlotGraph {
+        ze_command_list_handle_t commands;
+        uint64_t last_submission;
+    };
+    static constexpr size_t kMultiSlotGraphCacheSize = 64;
+    std::unordered_map<uint64_t, MultiSlotGraph> graph_multi_slot_;
     void* d_hc_lr_ = nullptr;       // [M, 256]  BF16
     void* d_hc_up_ = nullptr;       // [M, 8192] BF16
     void* d_hc_inj_ = nullptr;
@@ -554,8 +661,8 @@ public:
 
     // MoE scratch
     void* d_router_logits_ = nullptr;
-    void* d_topk_ids_ = nullptr;    // [M, 8] I32
-    void* d_topk_w_ = nullptr;      // [M, 8] FP32
+    void* d_topk_ids_ = nullptr;    // [M, top_k] I32
+    void* d_topk_w_ = nullptr;      // [M, top_k] FP32
     void* d_sh_gate_ = nullptr;     // [M] FP32
     void* d_sh_gu_ = nullptr;       // [M, 1024] BF16
     void* d_sh_act_ = nullptr;      // [M, 512]  BF16
@@ -566,7 +673,8 @@ public:
     void* d_moe_counts_ = nullptr;  // [257] I32
     void* d_moe_perm_ = nullptr;    // [M*8] I32
     void* d_moe_tiles_ = nullptr;   // [max_tiles*3] I32
-    void* d_moe_grp_ = nullptr;     // [3 * 64] I32 unique-expert groups (qwen4_moe_group_m8)
+    void* d_moe_grp_ = nullptr;     // [3 * moe_grp_stride_] I32 unique-expert groups (qwen4_moe_group_m8)
+    int   moe_grp_stride_ = 64;     // group-table stride: 64 for top_k <= 8, 128 for top_k <= 16
     void* d_moe_ntiles_ = nullptr;  // [16] I32
     void* d_moe_xi8_ = nullptr;     // [M*8, 2048] I8
     void* d_moe_sx_ = nullptr;      // [M*8] FP32
@@ -597,9 +705,11 @@ public:
     uint16_t* h_emb_stage_ = nullptr; // [max_batch_, 2048] BF16
     uint16_t* h_ple_stage_ = nullptr; // [max_batch_, 2048] BF16
     int*      h_pos_stage_ = nullptr; // [max_batch_] I32
+    int*      h_commit_pos_stage_ = nullptr; // [max_decode_batch_] I32 (dedicated to commit_verify so defer never stalls h_pos_stage_)
     int*      h_mrope_stage_ = nullptr; // [max_batch_ * 3] I32
     Qwen4VisionContext vision_ctx_;
     bool      mrope_step_active_ = false;
+    std::array<int, 3> mrope_pool_prev_{};
     int*      h_out_tok_ = nullptr;   // [max_decode_batch_] I32
     float*    h_topk_val_ = nullptr;  // [max_decode_batch_ * 64] FP32
     int*      h_topk_idx_ = nullptr;  // [max_decode_batch_ * 64] I32
@@ -610,14 +720,116 @@ public:
     // [slot][M][bucket][compute_topk]: greedy steps replay a graph without the top-64 pass.
     ze_command_list_handle_t graph_m1_[8][6][2]{};
     ze_command_list_handle_t graph_verify_[8][9][6][2]{};
-    ze_command_list_handle_t graph_commit_[8][9]{};
-    ze_command_list_handle_t graph_mtp1_[6]{};
-    ze_command_list_handle_t graph_mtp0_[9][6] = {};
+    ze_command_list_handle_t graph_commit_[8][8][9]{}; // slot, first verify row, committed rows
+    ze_command_list_handle_t graph_mtp1_[8][6]{};
+    ze_command_list_handle_t graph_mtp0_[8][9][6] = {};
     bool imm_dirty_ = false;
+    bool fatal_dma_fault_ = false;
+    void poison_for_teardown() noexcept {
+        fatal_dma_fault_ = true;
+        l0_.dma_fault_poisoned_ = true;
+        if (moe_tier_) (void)moe_tier_.release();
+        if (logits_d2h_stage_) {
+            (void)logits_d2h_stage_.release();
+            logits_d2h_stage_cap_ = 0;
+        }
+    }
+    std::unique_ptr<float[]> logits_d2h_stage_;
+    size_t logits_d2h_stage_cap_ = 0;
+    float* ensure_logits_d2h_stage(size_t n) {
+        if (n > logits_d2h_stage_cap_) {
+            logits_d2h_stage_ = std::make_unique<float[]>(n);
+            logits_d2h_stage_cap_ = n;
+        }
+        return logits_d2h_stage_.get();
+    }
+
+    // GPU LRU routed-expert cache. moe_slots_ == 0: every expert is resident (stock graph replay stays on).
+    // moe_slots_ == K < num_experts: each layer keeps K expert slots on the GPU, the full set lives in pinned
+    // host RAM, and the immediate command list serves every step (graph replay is off: the slot ids depend
+    // on this step's router output).
+    // One residency class = layers whose routed experts share one shape, one slab per tensor kind and one planner.
+    // Slot ids are class-wide. Classes are built from the per-layer expert shape signature; the global policy pools every layer of a class.
+    struct MoeCacheTensor { void* dev = nullptr; size_t per_expert = 0; };   // slab: S * per_expert bytes
+    struct MoeTensorRef { void** dev = nullptr; size_t per_expert = 0; };   // the Q4MoE pointer a slab is bound to
+    struct MoeClass {
+        std::vector<MoeCacheTensor> tensors;                // one entry per non-null Q4MoE tensor (gate_up, then down)
+        std::unique_ptr<MoeResidency> res;
+        std::vector<int> layers;                            // model layer index of each class-local layer
+        int S = 0;
+    };
+    struct MoeWave { int rows0 = 0, rows1 = 0, tiles0 = 0, tiles1 = 0, fence = -1; std::vector<MoeLoad> loads; };
+    struct MoeStats {
+        uint64_t hits = 0, misses = 0;           // unique (layer, step, expert) lookups
+        uint64_t dec_steps = 0, dec_tokens = 0;  // decode / verify steps (M <= max_decode_batch_) seen by layer 0
+        uint64_t pre_hits = 0, pre_misses = 0, pre_waves = 0, pre_chunks = 0;
+        uint64_t bytes_h2d = 0, bytes_h2d_pre = 0; // all copies / the prefill share
+        double   stage_ms = 0.0;                 // host time in LRU planning + copy issue (+ prefill copy stalls)
+        double   route_ms = 0.0;                 // host time in the router D2H + sync (includes draining the step so far)
+    };
+    // MoE cache state (moe_slots_ == 0: every expert resident)
+    MoeCacheOptions moe_opt_;
+    std::vector<MoeClass> moe_classes_;
+    std::vector<std::vector<uint8_t*>> moe_host_;        // [model layer][tensor]: pinned expert-major mirror
+    std::vector<std::vector<MoeTensorRef>> moe_tensors_; // [model layer][tensor]
+    int moe_canary_base_ = -1;            // >= 0 only inside the >4 GiB canary: expert e is read from slot base + e
+    int moe_wave_ = 32;                   // prefill wave size W (XE_MOE_WAVE 16|32|64)
+    std::unique_ptr<SafetensorsStore> moe_owned_store_;
+    const SafetensorsStore* moe_store_ = nullptr;
+    uint64_t moe_clock_ = 0;              // token clock: advances by M after every forward call (not the sequence position)
+    uint64_t moe_clock_cur_ = 0;          // clock of the forward call in progress
+    bool moe_loads_pending_ = false;      // decode: BCS copies queued for this layer whose wait is not yet on the compute list
+    // Host tiers (--moe-host-gb below the routed size): null = every routed expert is mirrored in pinned host RAM (moe_host_)
+    std::unique_ptr<MoeTierStore> moe_tier_;
+    std::vector<std::vector<const uint8_t*>> moe_init_src_;   // [model layer][tensor]: expert-major bytes valid during init (mirror or mapped checkpoint)
+    std::vector<const uint8_t*> moe_src_buf_;                 // sources of the loads being issued: [load * T + tensor]
+    bool moe_debug_ = false;              // XE_MOE_DEBUG=1: drain both engines after every prefill wave (serialised control run)
+    uint64_t moe_pinned_bytes_ = 0, moe_slot_vram_bytes_ = 0;
+    void* d_slot_ids_ = nullptr;          // [P_max] I32: slot id per routed pair (replaces d_topk_ids_ for the routed kernels)
+    int*  h_topk_ids_ = nullptr;          // pinned [P_max] router ids, read back after the router
+    int*  h_slot_ids_ = nullptr;          // pinned [P_max]
+    int*  h_moe_perm_ = nullptr;          // pinned [P_max] prefill: sorted row -> pair
+    int*  h_moe_tiles_ = nullptr;         // pinned [max_tiles * 3] prefill: (slot, start, len)
+    int*  h_moe_nt_ = nullptr;            // pinned [64] prefill: tiles per wave
+    std::vector<MoeWave> moe_waves_;
+
+    // Async Tier-2 prefix-cache capture (Issue #34): D2D stage mutable recurrent states (~68 MiB) on CCS,
+    // then stream mutable + append-only [0..len) KV via BCS DMA into pinned host RAM in parallel with decode.
+    struct PendingAsyncSnap {
+        bool active = false;
+        int len = 0;
+        bool has_mtp = false;
+        size_t total_bytes = 0;
+        Q4PrefixCache* cache = nullptr;
+        std::vector<int32_t> tokens;
+        int split_len = 0;
+        std::vector<Qwen4ImageKey> images;
+    };
+    void* d_snap_mutable_ = nullptr;
+    size_t d_snap_mutable_cap_ = 0;
+    uint8_t* h_snap_pinned_ = nullptr;
+    size_t h_snap_pinned_cap_ = 0;
+    ze_event_pool_handle_t snap_ev_pool_ = nullptr;
+    ze_event_handle_t snap_ccs_ev_ = nullptr;
+    ze_event_handle_t snap_bcs_ev_ = nullptr;
+    bool snap_async_disabled_ = false;
+    PendingAsyncSnap pending_snap_;
 
     Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
                 const std::string& ngram_path = "", int max_seq = 32768, int max_batch = 1024,
-                int tp_rank = 0, int tp_size = 1, const SafetensorsStore* shared_st = nullptr);
+                int tp_rank = 0, int tp_size = 1, const SafetensorsStore* shared_st = nullptr,
+                const MoeCacheOptions& moe_cache = MoeCacheOptions{}, bool kv_int8 = false,
+                int layer_begin = 0, int layer_end = -1,
+                bool kv_unified = false, size_t kv_pool_bytes = 0);
+    ~Qwen4Engine();
+    Qwen4Engine(const Qwen4Engine&) = delete;
+    Qwen4Engine& operator=(const Qwen4Engine&) = delete;
+
+    int moe_slots_ = 0;                   // total slots over all classes (0: every expert resident)
+    bool moe_global_ = true;
+    bool moe_rrip_ = false;
+    MoeStats moe_stats_;
+    std::string moe_cache_summary() const;
 
     void setup_tp_peers(const std::vector<void*>& peer_recv_ptrs,
                         const std::vector<void*>& peer_flag_ptrs,
@@ -632,7 +844,7 @@ public:
     void submit_prepared_forward_cl();
     void submit_forward_batch_async(int M, int bucket, bool compute_lm_head, bool is_verify);
     void finish_forward_batch_sync(int M, bool compute_lm_head, bool is_verify, int* out_next_tokens, float* dump_last_logits);
-    void submit_commit_async(int n_commit);
+    void submit_commit_async(int n_commit, int verify_row = 0);
     void finish_commit_sync();
     uint32_t read_tp_err() const;
     void reset_tp_sync_state();
@@ -657,14 +869,31 @@ public:
     // from `len` continues the same chunk sequence a cold prefill that splits at `len` runs, so the result
     // is bit-identical to that cold run.
     std::shared_ptr<Q4PrefixEntry> capture_prefix_prefix(const std::vector<int32_t>& prompt, int len, bool include_mtp);
+    bool begin_async_rank_snapshot(int len, bool include_mtp);
+    Q4RankSnapshot finish_async_rank_snapshot();
+    void cancel_async_rank_snapshot() noexcept;
+    void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
+                                    int split_len = 0, std::vector<Qwen4ImageKey> images = {});
+    void flush_async_prefix_entry();
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
     void reset_slot(int slot_id);
+    bool kv_unified() const { return kv_unified_; }
+    void set_kv_evict_callback(std::function<bool()> cb) { kv_evict_idle_cb_ = std::move(cb); }
+    void ensure_slot_kv_capacity(int slot_id, int needed_tokens);
+    size_t reclaim_slot_kv(int slot_id);
+    int slot_mapped_kv_tokens(int slot_id) const {
+        if (!kv_unified_ || slot_id < 0 || slot_id >= (int)slots_.size()) return max_seq_;
+        return slots_[slot_id].mapped_kv_tokens;
+    }
+    int kv_pool_free_tokens() const;
+    int kv_pool_capacity_tokens() const;
+    void copy_slot_mtp_h(int slot_id, int n_rows);
     void forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
-                             int* out_next_tokens, bool compute_topk = true);
-    void enqueue_multi_slot_step_body(const int* slot_ids, const int* positions, int M, bool compute_topk);
-    void gather_multi_slot_host_inputs(const int* slot_ids, const int* tok_ids, const int* positions, int M);
-    void submit_multi_slot_async(const int* slot_ids, const int* positions, int M, bool compute_topk);
+                             int* out_next_tokens, bool compute_topk = true, bool verify = false);
+    void enqueue_multi_slot_step_body(const int* slot_ids, const int* positions, int M, bool compute_topk, bool verify);
+    void gather_multi_slot_host_inputs(const int* slot_ids, const int* tok_ids, const int* positions, int M, bool verify = false);
+    void submit_multi_slot_async(const int* slot_ids, const int* positions, int M, bool compute_topk, bool verify = false);
     void finish_multi_slot_sync(int M, int* out_next_tokens);
 
     // Forward a batch of M tokens starting at positions[0] (must be contiguous!).
@@ -674,11 +903,17 @@ public:
                        int* out_next_tokens, bool compute_lm_head = true,
                        float* dump_last_logits = nullptr, bool is_verify = false,
                        bool compute_topk = true);
+    bool can_layer_major_prefill() const;
+    int forward_prefill_layer_major(const int* tok_ids, int pos0, int n_tokens, int chunk_size,
+                                    int* out_next_token, bool compute_lm_head, float* dump_last_logits,
+                                    bool compute_topk = false,
+                                    const std::function<bool()>& should_abort = nullptr,
+                                    bool feed_mtp = false);
 
     // Commit n_commit accepted tokens (1 <= n_commit <= M_verify) onto GDN S_state, GDN conv_ring, PLE ring, and token_history_!
     // defer (XE_ASYNC_COMMIT): a commit that replays its graph is left in flight; the next sync of the replay
     // queue completes it, and the next write to the host stage waits for it. Without graph replay it runs eagerly.
-    void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false);
+    void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false, int verify_row = 0);
     // Waits for every deferred replay-queue submission (session end).
     void drain_deferred() { l0_.drain_deferred(); }
 
@@ -709,6 +944,7 @@ private:
     void load_config_and_weights(const std::string& model_dir, const std::string& ngram_path, const SafetensorsStore* shared_st = nullptr);
     void alloc_scratch_and_kv();
     void gather_host_inputs(const int* tok_ids, int pos0, int M, bool commit_hist);
+    void stage_commit_positions(const int* tok_ids, int pos0, int n_commit);
     void launch_bf16_linear(void* x, void* w, void* out, int M, int N, int K);
     void launch_ple_linear(void* x, void* w, void* out, int M, int N, int K);
     void launch_linear(const Q4Linear& lin, void* x, void* out, int M, void* x_prerot = nullptr);
@@ -720,6 +956,24 @@ private:
                     bool has_prev, void* mixed_out, void* inj_out, int M, bool ar_in = false,
                     void* rot_out = nullptr, void* rot_signs = nullptr);
     void launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool x_rot_ready = false);
+    // MoE cache (moe_slots_ > 0). Order in launch_moe: router -> moe_cache_route (D2H ids + host sync, LRU plan,
+    // slot ids / perm / tiles up) -> shared expert (overlaps the BCS expert copies) -> moe_cache_wait_loads ->
+    // routed kernels on slot ids (decode) or moe_cache_prefill (waves of <= K experts).
+    void init_moe_cache();
+    void moe_cache_route(const Q4LayerWeights& lw, int M);
+    void moe_cache_wait_loads();
+    void check_not_poisoned() const;
+    void moe_cache_rollback_on_error() noexcept;
+    void recover_step_on_error(bool sync_replay_queue = false) noexcept;
+    void recover_multi_slot_on_error() noexcept;
+    void moe_cache_begin_forward(const Q4LayerWeights& lw, int M);
+    void moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool via_bcs, bool prefill, ze_event_handle_t signal,
+                               const uint8_t* const* src_tbl = nullptr);
+    // Tier 2 / tier 3 sources for the loads of one decode step (ring_half < 0) or one prefill wave; null when the full mirror serves them.
+    const uint8_t* const* moe_tier_sources(const MoeClass& mc, const std::vector<MoeLoad>& loads, int ring_half, const uint8_t* admit_to_t2 = nullptr);
+    void moe_build_classes(const std::vector<std::vector<int>>& groups, const std::vector<int>& slots, bool global, bool rrip);
+    bool moe_canary(std::string& why);
+    void moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, int I, bool use_t128);
     // launch_linear's XeBit4 decode path, which reads x FWHT-128-rotated (from x_prerot or its own rotation).
     bool linear_takes_prerot(const Q4Linear& lin, int M) const {
         if (q4_is_i8_tier(lin) && lin.had_block == 128) {
@@ -747,23 +1001,25 @@ private:
         if (pos_max < 65536) return 4;
         return 5;
     }
-    int bucket_splits(int b) const { return (b == 0) ? 1 : ((b == 1) ? 8 : 16); }
+    int bucket_splits(int b) const { return (b == 0) ? 4 : ((b == 1) ? 16 : 32); }
     int bucket_score_stride(int b) const {
-        int max_g = (max_seq_ + 3) / 4;
+        int max_g = (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio;
         static const int caps[6] = {512, 512, 2048, 8192, 16384, 262144};
         int s = std::min(caps[b], max_g);
         return std::max(s, 1);
     }
-    void launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot = nullptr);
+    void launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot = nullptr, int pos_max_hint = -1);
+    void launch_qsa_output(const Q4LayerWeights& lw, void* out, int M, int width, bool fuse_had);
+    void launch_gdn_output(const Q4LayerWeights& lw, int M, int z_off, int in_stride, int Hv, bool fuse_had);
     void enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk);
     void launch_loop_entry(int pass_idx, void* A, void* S_prev, void* out_bf16, int rows);
     void launch_loop_mixer(int pass_idx, int mixer_idx, void* X_inout, void* S_prev, int rows);
     void enqueue_step_body(int M, int bucket, bool compute_lm_head, bool is_verify, bool compute_topk);
-    void enqueue_commit_body(int n_commit);
+    void enqueue_commit_body(int n_commit, int verify_row = 0);
     void enqueue_mtp_body(int M, int bucket, bool from_target_h, bool compute_lm_head, bool compute_topk);
     ze_command_list_handle_t get_or_record_m1_graph(int bucket, bool compute_topk);
     ze_command_list_handle_t get_or_record_verify_graph(int M, int bucket, bool compute_topk);
-    ze_command_list_handle_t get_or_record_commit_graph(int n_commit);
+    ze_command_list_handle_t get_or_record_commit_graph(int n_commit, int verify_row = 0);
     ze_command_list_handle_t get_or_record_mtp1_graph(int bucket);
     ze_command_list_handle_t get_or_record_mtp0_graph(int M, int bucket);
 };
@@ -780,9 +1036,18 @@ public:
     Qwen4Config cfg_;
     int tp_size_ = 1;
     int max_seq_ = 32768;
+    int max_decode_batch_ = 8;
     bool use_graph_replay_ = true;
     bool peer_p2p_ = false;
     bool last_was_mtp_ = false;
+    struct PendingGroupSnap {
+        bool active = false;
+        Q4PrefixCache* cache = nullptr;
+        std::vector<int32_t> tokens;
+        bool include_mtp = false;
+        int split_len = 0;
+        std::vector<Qwen4ImageKey> images;
+    } pending_group_snap_;
     std::vector<float> h_merged_topk_val_;
     std::vector<int>   h_merged_topk_idx_;
 
@@ -792,7 +1057,10 @@ public:
                  const std::string& model_dir,
                  const std::string& ngram_path = "",
                  int max_seq = 32768,
-                 int max_batch = 1024);
+                 int max_batch = 1024,
+                 bool kv_int8 = false,
+                 bool kv_unified = false,
+                 size_t kv_pool_bytes = 0);
 
     ~Qwen4TPGroup();
     void set_use_graph_replay(bool v);
@@ -810,18 +1078,47 @@ public:
     // from `len` continues the same chunk sequence a cold prefill that splits at `len` runs, so the result
     // is bit-identical to that cold run.
     std::shared_ptr<Q4PrefixEntry> capture_prefix_prefix(const std::vector<int32_t>& prompt, int len, bool include_mtp);
+    void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
+                                    int split_len = 0, std::vector<Qwen4ImageKey> images = {});
+    void flush_async_prefix_entry();
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
     void reset_slot(int slot_id);
+    bool kv_unified() const { return !ranks_.empty() && ranks_[0]->kv_unified(); }
+    void set_kv_evict_callback(std::function<bool()> cb) {
+        for (auto& rk : ranks_) rk->set_kv_evict_callback(cb);
+    }
+    size_t reclaim_slot_kv(int slot_id) {
+        size_t freed = 0;
+        for (auto& rk : ranks_) freed += rk->reclaim_slot_kv(slot_id);
+        return freed;
+    }
+    int slot_mapped_kv_tokens(int slot_id) const {
+        return ranks_.empty() ? max_seq_ : ranks_[0]->slot_mapped_kv_tokens(slot_id);
+    }
+    int kv_pool_free_tokens() const {
+        int m = max_seq_;
+        for (const auto& rk : ranks_) m = std::min(m, rk->kv_pool_free_tokens());
+        return m;
+    }
+    int kv_pool_capacity_tokens() const {
+        int m = max_seq_;
+        for (const auto& rk : ranks_) m = std::min(m, rk->kv_pool_capacity_tokens());
+        return m;
+    }
+    void copy_slot_mtp_h(int slot_id, int n_rows) { ranks_[0]->copy_slot_mtp_h(slot_id, n_rows); }
     void forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
-                             int* out_next_tokens, bool compute_topk = true);
+                             int* out_next_tokens, bool compute_topk = true, bool verify = false);
     void forward_batch(const int* tok_ids, const int* positions, int M,
                        int* out_next_tokens, bool compute_lm_head = true,
                        float* dump_last_logits = nullptr, bool is_verify = false,
                        bool compute_topk = true);
+    bool can_layer_major_prefill() const { return false; }
+    int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false,
+                                    const std::function<bool()>& = nullptr, bool = false) { return 0; }
     // defer: every rank whose commit replays its graph leaves it in flight. Rank 0's completes under the
     // drafter's next queue sync; each rank waits for its own before its host stage is rewritten (next forward).
-    void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false);
+    void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false, int verify_row = 0);
     void drain_deferred() { for (auto& rk : ranks_) rk->drain_deferred(); }
     void mtp_forward(const int* tok_ids, const int* positions, int M,
                      bool from_target_h, int* out_next_token,
@@ -829,6 +1126,115 @@ public:
     void read_topk_logits(int M, int K, float* out_vals, int* out_idxs);
     void read_all_logits(float* dst, int rows);
     void read_logits_row(int row, float* dst);
+};
+
+// Two-or-more-stage pipeline parallelism (--pp N): stage s runs layers [bounds_[s], bounds_[s+1]) on its own GPU. The only
+// data crossing a stage boundary is the flushed Hyper-Connection state [M, hc_count * H] BF16 (20 KiB per row at H = 2560),
+// copied P2P (zeCommandListAppendMemoryCopy between devices of one context) or through a pinned host buffer when the
+// devices cannot reach each other. Stages run one after another per step: this is memory capacity, not throughput, scaling.
+// The public surface mirrors Qwen4TPGroup so the serving templates in main.cpp take either group.
+// Per-layer resident bytes from the checkpoint headers (nothing is copied). Shared by Qwen4PPGroup and the --pp auto planner.
+PPCensus qwen4_pp_census(const std::string& model_dir);
+
+class Qwen4PPGroup {
+public:
+    std::vector<std::unique_ptr<L0Runtime>> l0s_;
+    std::vector<std::unique_ptr<Qwen4Engine>> ranks_;   // one engine per stage; the name keeps template parity with Qwen4TPGroup
+    Qwen4Config cfg_;
+    int pp_size_ = 1;
+    int tp_size_ = 1;
+    int max_seq_ = 32768;
+    int max_decode_batch_ = 8;
+    bool use_graph_replay_ = false;                     // stages run the immediate (non-recorded) step body
+    bool peer_p2p_ = false;
+    bool last_was_mtp_ = false;
+    std::vector<int> bounds_;                           // pp_size_ + 1 layer boundaries, bounds_[0] = 0, bounds_.back() = num_layers
+    void* h_hop_ = nullptr;                             // pinned host bounce buffer for the no-P2P hop
+    uint64_t hop_count_ = 0;
+    struct PendingGroupSnap {
+        bool active = false;
+        Q4PrefixCache* cache = nullptr;
+        std::vector<int32_t> tokens;
+        bool include_mtp = false;
+        int split_len = 0;
+        std::vector<Qwen4ImageKey> images;
+    } pending_group_snap_;
+    double hop_ms_total_ = 0.0;                         // XE_PP_HOP_STATS=1 only (adds a sync per hop)
+
+    // `split` holds the first layer of stages 1..pp-1 (--pp-split); empty picks the split that balances resident bytes.
+    // `moe_cache` applies to every stage (its slot sizing and host budget are divided per stage).
+    Qwen4PPGroup(const std::vector<int>& device_indices, bool force_spirv, const std::string& kernel_dir,
+                 const std::string& model_dir, const std::string& ngram_path, int max_seq, int max_batch, bool kv_int8,
+                 const std::vector<int>& split, const MoeCacheOptions& moe_cache,
+                 bool kv_unified = false, size_t kv_pool_bytes = 0);
+    ~Qwen4PPGroup();
+
+    // Hop timing: copies M rows of hc state stage 0 -> 1 `iters` times, each followed by a sync; microseconds.
+    void bench_hop(int M, int iters, double& mean_us, double& min_us);
+    void hop(int from_stage, int M);
+
+    void set_use_graph_replay(bool) {}
+    void warmup_graphs(int, bool) {}
+    void check_tp_errors() {}
+    void attach_loop_adapter(const std::string&, const std::string&, int) {
+        throw std::runtime_error("Fail-closed: --loop cannot combine with --pp");
+    }
+    void reset_state();
+    void set_vision_context(const Qwen4VisionContext& ctx);
+    void clear_vision_context();
+    size_t prefix_snapshot_bytes(int len, bool include_mtp) const;
+    std::shared_ptr<Q4PrefixEntry> capture_prefix_entry(const std::vector<int32_t>& tokens, bool include_mtp);
+    void restore_prefix_entry(const Q4PrefixEntry& entry);
+    std::shared_ptr<Q4PrefixEntry> capture_prefix_prefix(const std::vector<int32_t>& prompt, int len, bool include_mtp);
+    void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
+                                    int split_len = 0, std::vector<Qwen4ImageKey> images = {});
+    void flush_async_prefix_entry();
+    void init_slot_pool(int max_slots);
+    void select_slot(int slot_id);
+    void reset_slot(int slot_id);
+    bool kv_unified() const { return !ranks_.empty() && ranks_[0]->kv_unified(); }
+    void set_kv_evict_callback(std::function<bool()> cb) {
+        for (auto& rk : ranks_) rk->set_kv_evict_callback(cb);
+    }
+    size_t reclaim_slot_kv(int slot_id) {
+        size_t freed = 0;
+        for (auto& rk : ranks_) freed += rk->reclaim_slot_kv(slot_id);
+        return freed;
+    }
+    int slot_mapped_kv_tokens(int slot_id) const {
+        return ranks_.empty() ? max_seq_ : ranks_[0]->slot_mapped_kv_tokens(slot_id);
+    }
+    int kv_pool_free_tokens() const {
+        int m = max_seq_;
+        for (const auto& rk : ranks_) m = std::min(m, rk->kv_pool_free_tokens());
+        return m;
+    }
+    int kv_pool_capacity_tokens() const {
+        int m = max_seq_;
+        for (const auto& rk : ranks_) m = std::min(m, rk->kv_pool_capacity_tokens());
+        return m;
+    }
+    void copy_slot_mtp_h(int, int) {}
+    void forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
+                             int* out_next_tokens, bool compute_topk = true, bool verify = false);
+    void forward_batch(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
+                       bool compute_lm_head = true, float* dump_last_logits = nullptr, bool is_verify = false,
+                       bool compute_topk = true);
+    bool can_layer_major_prefill() const { return false; }
+    int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false,
+                                    const std::function<bool()>& = nullptr, bool = false) { return 0; }
+    // Speculative decoding (MTP / DFlash) needs the embedding on the first stage and the pre-mixer residual on the last:
+    // not available across a pipeline. The stage engines load without the MTP layer, so cfg_.has_mtp is false.
+    void commit_verify(const int*, int, int, bool = false, int = 0) {
+        throw std::runtime_error("Fail-closed: speculative verify/commit is not supported with --pp");
+    }
+    void drain_deferred() {}
+    void mtp_forward(const int*, const int*, int, bool, int*, bool = true, bool = true) {
+        throw std::runtime_error("Fail-closed: MTP is not supported with --pp");
+    }
+    void read_topk_logits(int M, int K, float* out_vals, int* out_idxs) { ranks_.back()->read_topk_logits(M, K, out_vals, out_idxs); }
+    void read_all_logits(float* dst, int rows) { ranks_.back()->read_all_logits(dst, rows); }
+    void read_logits_row(int row, float* dst) { ranks_.back()->read_logits_row(row, dst); }
 };
 
 } // namespace xe2

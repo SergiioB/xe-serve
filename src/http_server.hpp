@@ -34,6 +34,15 @@ struct GenerateRequest {
     // Tier-2 prefix-cache state at that boundary; 0 = none (raw completions, CLI prompts).
     int system_prefix_tokens = 0;
     std::function<void()> on_start;
+    // Reports each token counted in completion_tokens, before EOS or socket handling.
+    std::function<void()> on_generated_token;
+    // Opt-in hard token budget for reasoning blocks (RFC #24); -1 = uncapped.
+    int thinking_token_budget = -1;
+    bool starts_in_thinking = false;
+    int thinking_open_id = -1;
+    int thinking_close_id = -1;
+    // Tool requests on <think> families: the <tool_call> token, which also ends a reasoning block; -1 = none.
+    int thinking_tool_call_id = -1;
 };
 
 enum class PrefixCacheResult { Disabled, Live, Snapshot, Miss };
@@ -48,7 +57,13 @@ struct GenerateStats {
     std::string finish_reason = "stop"; // "stop" or "length"
     int spec_drafted = 0;
     int spec_accepted = 0;
+    int spec_batched_steps = 0; // verify passes with drafts from two independent requests
     PrefixCacheResult prefix_result = PrefixCacheResult::Disabled;
+    int cache_miss_pos = -1;            // Cache-Miss Inspector: first diverging token index (-1 when hit/disabled)
+    std::string cache_miss_reason;      // Cache-Miss Inspector: empty/token_mismatch/mode_mismatch_*/split_mismatch/image_mismatch/budget_zero
+
+    // Tokens produced inside decode_ms. The first completion token comes from prefill.
+    int decode_tokens() const { return completion_tokens > 1 ? completion_tokens - 1 : 0; }
 };
 
 // Callback invoked for each generated token id. Return false to abort early (e.g. client disconnect or stop string).
@@ -72,6 +87,7 @@ struct HttpServerConfig {
     xe2::SamplingParams default_sampling;
     bool default_thinking = true;
     ThinkEffort default_reasoning_effort = ThinkEffort::High;
+    int default_thinking_token_budget = -1;
     // Empty = no authentication. Otherwise every route except GET /health, GET /v1/health and CORS
     // preflight requires "Authorization: Bearer <api_key>" or "x-api-key: <api_key>" (--api-key / XE_API_KEY / XE_SERVE_API_KEY).
     std::string api_key;

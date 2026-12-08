@@ -10,6 +10,7 @@
 #include "proto_common.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -117,6 +118,94 @@ inline std::string tool_result_text(const JsonVal& block, std::vector<std::strin
     return out;
 }
 
+// Image block -> OpenAI image_url content part (inline data URIs only). `where` prefixes `err`.
+inline bool image_url_part(const JsonVal& block, const std::string& where, JsonVal& part, std::string& err) {
+    const JsonVal* src = jget(block, "source");
+    if (!src || src->type != JsonVal::Object) {
+        err = where + ": image block requires a 'source' object";
+        return false;
+    }
+    const std::string stype = jget_str(*src, "type");
+    std::string data_uri;
+    if (stype == "base64") {
+        std::string mt = jget_str(*src, "media_type");
+        if (mt.empty()) mt = "image/png";
+        if (mt.rfind("image/", 0) != 0) {
+            err = where + ": image.source.media_type must start with 'image/'";
+            return false;
+        }
+        const std::string data = jget_str(*src, "data");
+        if (data.empty()) {
+            err = where + ": image.source.data is required";
+            return false;
+        }
+        data_uri = "data:" + mt + ";base64," + data;
+    } else if (stype == "url") {
+        data_uri = jget_str(*src, "url");
+        if (data_uri.rfind("data:image/", 0) != 0) {
+            err = where + ": image.source.url only supports inline data:image/...;base64,... URIs";
+            return false;
+        }
+    } else {
+        err = where + ": unsupported image.source.type '" + stype.substr(0, 32) + "'";
+        return false;
+    }
+    JsonVal iu = jv_obj();
+    iu.obj["url"] = jv_str(data_uri);
+    part = jv_obj();
+    part.obj["type"] = jv_str("image_url");
+    part.obj["image_url"] = std::move(iu);
+    return true;
+}
+
+// Multimodal content of a tool_result that holds at least one image (vision servers only): text
+// parts keep tool_result_text's "\n" joins, images become image_url parts. `parts` is left
+// untouched (not an array) when there is no image, so the caller keeps the plain-text path.
+inline bool tool_result_parts(const JsonVal& block, const std::string& where, JsonVal& parts,
+                              std::vector<std::string>& warnings, std::string& err) {
+    const JsonVal* c = jget(block, "content");
+    if (!c || c->type != JsonVal::Array ||
+        std::ranges::none_of(c->arr, [](const JsonVal& p) { return jget_str(p, "type") == "image"; })) {
+        return true;
+    }
+    JsonVal out = jv_arr();
+    std::string text;
+    bool any = false; // tool_result_text's `!out.empty()`, with each image standing in for its placeholder
+    auto add_text = [&](const std::string& t, bool join) {
+        if (join && any) text += "\n";
+        text += t;
+        any = any || !t.empty();
+    };
+    auto flush_text = [&] {
+        if (text.empty()) return;
+        JsonVal tp = jv_obj();
+        tp.obj["type"] = jv_str("text");
+        tp.obj["text"] = jv_str(text);
+        out.arr.push_back(std::move(tp));
+        text.clear();
+    };
+    for (const auto& part : c->arr) {
+        if (part.type == JsonVal::String) { add_text(part.str, false); continue; }
+        const std::string ty = jget_str(part, "type");
+        if (ty == "text") {
+            add_text(jget_str(part, "text"), true);
+        } else if (ty == "image") {
+            JsonVal ip;
+            if (!image_url_part(part, where, ip, err)) return false;
+            if (any) text += "\n";
+            flush_text();
+            out.arr.push_back(std::move(ip));
+            any = true;
+        } else if (ty == "document") {
+            add_text(proto::kDocumentOmitted, true);
+            warnings.push_back("tool_result document replaced with a text placeholder (model is text-only)");
+        }
+    }
+    flush_text();
+    parts = std::move(out);
+    return true;
+}
+
 inline std::string document_text(const JsonVal& block, std::vector<std::string>& warnings) {
     const JsonVal* src = jget(block, "source");
     if (src && jget_str(*src, "type") == "text" && jis_str(jget(*src, "data"))) return jget(*src, "data")->str;
@@ -163,7 +252,17 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
         if (ty == "enabled") {
             out.obj["enable_thinking"] = jv_bool(true);
             const JsonVal* b = jget(*th, "budget_tokens");
-            out.obj["reasoning_effort"] = jv_str((b && b->type == JsonVal::Number) ? effort_for_budget(b->as_int()) : "high");
+            if (b && b->type != JsonVal::Null) {
+                if (b->type != JsonVal::Number || !std::isfinite(b->num) || std::floor(b->num) != b->num || b->as_int() < -1) {
+                    err = "thinking.budget_tokens: must be an integer >= -1";
+                    return false;
+                }
+                const int64_t bv = b->as_int();
+                out.obj["reasoning_effort"] = jv_str(bv >= 0 ? effort_for_budget(bv) : "high");
+                out.obj["thinking_token_budget"] = *b;
+            } else {
+                out.obj["reasoning_effort"] = jv_str("high");
+            }
         } else if (ty == "disabled") {
             out.obj["enable_thinking"] = jv_bool(false);
         } else if (ty == "adaptive") {
@@ -237,10 +336,16 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
         }
     }
 
-    // System prompt.
+    // System prompt (honor Anthropic cache_control: {"type": "ephemeral"} breakpoints for Tier-2 pinning).
+    auto has_ephemeral_cc = [](const JsonVal& obj) -> bool {
+        const JsonVal* cc = jget(obj, "cache_control");
+        return cc && cc->type == JsonVal::Object && jget_str(*cc, "type") == "ephemeral";
+    };
+    int cache_bp_msg_idx = -1;
     JsonVal msgs = jv_arr();
     if (const JsonVal* sys = jget(in, "system"); sys && sys->type != JsonVal::Null) {
         std::string text;
+        bool sys_cc = false;
         if (sys->type == JsonVal::String) {
             text = sys->str;
         } else if (sys->type == JsonVal::Array) {
@@ -254,14 +359,18 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                     warnings.push_back("non-text system block skipped");
                     continue;
                 }
+                if (has_ephemeral_cc(b)) sys_cc = true;
                 if (!text.empty()) text += "\n";
-                text += jget_str(b, "text"); // cache_control is accepted and ignored
+                text += jget_str(b, "text");
             }
         } else {
             err = "system: must be a string or an array of text blocks";
             return false;
         }
-        if (!text.empty()) detail::push_msg(msgs, "system", text);
+        if (!text.empty()) {
+            detail::push_msg(msgs, "system", text);
+            if (sys_cc) cache_bp_msg_idx = (int)msgs.arr.size() - 1;
+        }
     }
 
     // Conversation.
@@ -322,57 +431,29 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                 pending += t;
                 any_user_part = true;
             };
+            bool user_cc = false;
             for (const auto& b : content->arr) {
                 if (b.type == JsonVal::String) { add_text(b.str); continue; }
+                const bool block_cc = has_ephemeral_cc(b);
                 const std::string ty = jget_str(b, "type");
                 if (ty == "text") {
                     add_text(jget_str(b, "text"));
+                    if (block_cc) user_cc = true;
                 } else if (ty == "image") {
+                    if (block_cc) user_cc = true;
                     if (!vision_enabled) {
                         add_text(proto::kImageOmitted);
                         warnings.push_back("image block replaced with a text placeholder (model is text-only)");
                     } else {
-                        const JsonVal* src = jget(b, "source");
-                        if (!src || src->type != JsonVal::Object) {
-                            err = where + ".content: image block requires a 'source' object";
-                            return false;
-                        }
-                        const std::string stype = jget_str(*src, "type");
-                        std::string data_uri;
-                        if (stype == "base64") {
-                            std::string mt = jget_str(*src, "media_type");
-                            if (mt.empty()) mt = "image/png";
-                            if (mt.rfind("image/", 0) != 0) {
-                                err = where + ".content: image.source.media_type must start with 'image/'";
-                                return false;
-                            }
-                            const std::string data = jget_str(*src, "data");
-                            if (data.empty()) {
-                                err = where + ".content: image.source.data is required";
-                                return false;
-                            }
-                            data_uri = "data:" + mt + ";base64," + data;
-                        } else if (stype == "url") {
-                            data_uri = jget_str(*src, "url");
-                            if (data_uri.rfind("data:image/", 0) != 0) {
-                                err = where + ".content: image.source.url only supports inline data:image/...;base64,... URIs";
-                                return false;
-                            }
-                        } else {
-                            err = where + ".content: unsupported image.source.type '" + stype.substr(0, 32) + "'";
-                            return false;
-                        }
+                        JsonVal ip;
+                        if (!detail::image_url_part(b, where + ".content", ip, err)) return false;
                         flush_pending_text_to_mm();
                         has_real_image = true;
-                        JsonVal iu = jv_obj();
-                        iu.obj["url"] = jv_str(data_uri);
-                        JsonVal ip = jv_obj();
-                        ip.obj["type"] = jv_str("image_url");
-                        ip.obj["image_url"] = std::move(iu);
                         mm_parts.arr.push_back(std::move(ip));
                     }
                 } else if (ty == "document") {
                     add_text(detail::document_text(b, warnings));
+                    if (block_cc) user_cc = true;
                 } else if (ty == "tool_result") {
                     flush();
                     const std::string tool_use_id = jget_str(b, "tool_use_id");
@@ -380,8 +461,12 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                     JsonVal t = jv_obj();
                     t.obj["role"] = jv_str("tool");
                     t.obj["tool_call_id"] = jv_str(tool_use_id);
-                    t.obj["content"] = jv_str(detail::tool_result_text(b, warnings));
+                    JsonVal parts;
+                    if (vision_enabled && !detail::tool_result_parts(b, where + ".content", parts, warnings, err)) return false;
+                    t.obj["content"] = parts.type == JsonVal::Array ? std::move(parts)
+                                                                    : jv_str(detail::tool_result_text(b, warnings));
                     msgs.arr.push_back(std::move(t));
+                    if (block_cc) cache_bp_msg_idx = (int)msgs.arr.size() - 1;
                 } else if (ty == "thinking" || ty == "redacted_thinking") {
                     // not meaningful on a user turn
                 } else {
@@ -389,13 +474,16 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                 }
             }
             flush();
+            if (user_cc && !msgs.arr.empty()) cache_bp_msg_idx = (int)msgs.arr.size() - 1;
         } else {
             JsonVal a = jv_obj();
             a.obj["role"] = jv_str("assistant");
             std::string text, reasoning;
             JsonVal calls = jv_arr();
+            bool asst_cc = false;
             for (const auto& b : content->arr) {
                 if (b.type == JsonVal::String) { text += b.str; continue; }
+                if (has_ephemeral_cc(b)) asst_cc = true;
                 const std::string ty = jget_str(b, "type");
                 if (ty == "text") {
                     text += jget_str(b, "text");
@@ -426,7 +514,11 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
             if (!reasoning.empty()) a.obj["reasoning"] = jv_str(reasoning);
             if (!calls.arr.empty()) a.obj["tool_calls"] = std::move(calls);
             msgs.arr.push_back(std::move(a));
+            if (asst_cc) cache_bp_msg_idx = (int)msgs.arr.size() - 1;
         }
+    }
+    if (cache_bp_msg_idx >= 0) {
+        out.obj["_xe_cache_breakpoint_msg_idx"] = jv_int(cache_bp_msg_idx);
     }
     out.obj["messages"] = std::move(msgs);
     return true;

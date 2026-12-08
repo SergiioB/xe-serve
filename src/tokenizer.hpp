@@ -62,6 +62,13 @@ inline bool parse_think_effort_str(const std::string& raw, ThinkEffort& out) {
     return false;
 }
 
+// Where the generation prompt leaves the assistant turn's reasoning block.
+enum class PromptReasoning {
+    None,   // the prompt has no reasoning block: the model may open one
+    Open,   // the prompt opened the block (thinking on): generation starts as reasoning
+    Closed, // the prompt opened and closed an empty block (thinking off): the turn's reasoning is over
+};
+
 struct ChatTemplateOptions {
     bool add_generation_prompt = true;
     bool enable_thinking = true;
@@ -102,11 +109,17 @@ public:
         const std::vector<ChatMessage>& messages,
         bool add_generation_prompt,
         bool enable_thinking) const;
-    // True when the generation prompt leaves the assistant INSIDE an open reasoning block, so the
-    // generated text starts as reasoning. Single source of truth for the HTTP reasoning splitter.
-    bool chat_prompt_opens_thinking(const std::string& model_family, const ChatTemplateOptions& opt) const;
+    // Reasoning state the generation prompt leaves the assistant in. Single source of truth for the
+    // reasoning splitter, the thinking budget and structured output.
+    PromptReasoning chat_prompt_reasoning(const std::string& model_family, const ChatTemplateOptions& opt) const;
     // Assistant prefix forced by tool_choice="required" / {"type":"function",...} when thinking is off.
     std::string chat_tool_choice_prefill(const std::string& model_family, const ChatTemplateOptions& opt) const;
+    // Indices of the messages carrying image parts, in the order the template renders their
+    // <|image_pad|> runs. Tool turns may be reordered to match assistant.tool_calls[].id, so this can
+    // differ from request order; request images must be passed to the vision encoder in this order.
+    std::vector<size_t> chat_image_message_order(const std::string& model_family,
+                                                 const std::vector<ChatMessage>& messages,
+                                                 const ChatTemplateOptions& opt) const;
     std::string decode(const std::vector<int32_t>& ids, bool skip_special = true) const;
     std::string decode_token_raw(int32_t id, bool skip_special = false) const;
     bool is_special_token(int32_t id) const;
@@ -138,12 +151,16 @@ public:
         std::string pending_bytes_;
     };
 
-    // Stateful reasoning/content splitter for OpenAI chat completions
+    // Stateful reasoning/content splitter for OpenAI chat completions. After a Closed prompt, a block
+    // the model opens anyway is held back: reasoning if it closes, content if it never does.
     class ReasoningSplitter {
     public:
-        explicit ReasoningSplitter(const std::string& model_family, bool starts_in_thinking);
+        explicit ReasoningSplitter(const std::string& model_family, PromptReasoning prompt);
         const std::string& start_tag() const { return start_tag_; }
         const std::string& end_tag() const { return end_tag_; }
+        // Tool requests: this token (the <tool_call> special token) also ends an open reasoning block,
+        // and is passed on as content so the tool-call parser sees it. -1 (default) = only end_tag().
+        void set_tool_call_token(int32_t id) { tool_call_id_ = id; }
         ReasoningDelta push(int32_t id, const std::string& decoded_piece);
         ReasoningDelta finish();
     private:
@@ -151,6 +168,9 @@ public:
         bool in_thinking_ = false;
         bool seen_end_ = false;
         bool trim_nl_after_end_ = false;
+        bool hold_block_ = false; // prompt closed reasoning: emit a model-opened block only once it closes
+        int32_t tool_call_id_ = -1;
+        bool ended_by_tool_call_ = false;
         std::string hold_;
         std::string end_tag_;
         std::string start_tag_;
@@ -187,8 +207,14 @@ private:
         int32_t direct_token = -1;
         int direct_count = 0;
     };
+    // Renders the template, then fails closed (std::invalid_argument) when a message carries image
+    // parts the template did not render: every image must become exactly one <|image_pad|> run.
     void build_chat_spans(const std::string& model_family, const std::vector<ChatMessage>& messages,
                           const ChatTemplateOptions& opt, std::vector<ChatSpan>& spans) const;
+    // `image_msgs` receives every message whose image parts were rendered as vision spans.
+    void render_chat_spans(const std::string& model_family, const std::vector<ChatMessage>& messages,
+                           const ChatTemplateOptions& opt, std::vector<ChatSpan>& spans,
+                           std::vector<const ChatMessage*>& image_msgs) const;
 
     // GPT-2 ByteLevel tables
     std::array<std::string, 256> byte_to_utf8_;

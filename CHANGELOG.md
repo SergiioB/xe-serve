@@ -8,12 +8,229 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-### Planned for v0.6.0
-- Host-RAM MoE layer split (`--moe-host-layers`) for single-card `1× Arc B570 (10 GB)` and `1× Arc B580 (12 GB)` 35B MoE serving.
-- Async GPU→GPU Tier-2 snapshot staging + post-`[DONE]` `d2h` drain (#3).
+### Planned
+- DeepSeek-V4.1-Flash (748B) end-to-end breakthrough release.
 - LoopCD-Hidden (`--loop-cd-omega`) & looped speculative acceptance calibration (#8).
-- Dynamic/paged KV pool (#5).
-- IGC `26.35/26.40` `bmg_g21` register-pressure tuning for `qwen4_qsa_xmx_prefill` (#3).
+
+---
+
+## [0.9.0] - 2026-12-07
+
+> **Upgrading from `v0.8.x` or running via Docker?** Follow [`docs/AGENT-UPGRADE-v0.9.0.md`](docs/AGENT-UPGRADE-v0.9.0.md).
+> **Kernel Pack Upgrade (`v0.8.0` -> `v0.9.0`):** `v0.9.0` ships a new 0-spill Xe2 kernel pack (`KERNEL_PACK_VERSION="v0.9.0"`, SHA-256 `3887ef0ce9f699bc9cbf836acd9efef8095e518862a6da2b95a762de9cfdaff2`, 57 files across 19 modules, `0 B` spill on `bmg_g21` and `bmg_g31`) incorporating PR `#53`'s Qwen4 kernel optimizations. Run `./install.sh --install-bin` or `bash kernels/build_all.sh` to refresh `kernels/`.
+
+### Added
+- **Hardware-MMU Unified Paged KV Pool (RFC #25, `--kv-unified` / `--no-kv-unified` / `--kv-pool-mb`):**
+  - Uses Level-Zero virtual memory (`zeVirtualMemReserve` / `zePhysicalMemCreate` / `zeVirtualMemMap` / `zeVirtualMemUnmap`) with 2 MiB hardware-TLB-aligned pages and strict 1-to-1 physical page ownership so recorded replay graphs keep fixed virtual base addresses while physical VRAM is shared dynamically across all serving slots.
+  - Auto-enabled when `--max-concurrent > 1` on resident Qwen4 (`TP=1`, `TP=2`, `PP`), eliminating static `C × max_seq` VRAM multiplication: `8 × 262,144` virtual slots (`2.1M` virtual tokens) boot in `20.23 GiB` base VRAM with a single `9.07 GiB` (`~409K` pooled BF16 tokens) pool, and dual-slot DFlash-2 (`C=2`) uses `20.56 GiB` (less than static `C=1`'s `21.71 GiB`).
+  - Includes LRU idle-slot KV reclamation and pool-aware admission control (verified under a tight `--kv-pool-mb 512` eviction stress test across `5 × 8.2K` requests: zero OOM, `ndiff = 0`).
+- **Priority Prefill Preemption (#25 mixed-latency serving):** Short prompts (`<= 4,096` remaining tokens) preempt long prefills (`> 16,384` remaining tokens) at chunk boundaries with `2 s` anti-starvation queuing. Verified on `1× B70`: a short request arriving `200 ms` into a `28K` cold prefill finishes in **`0.28 s` vs `8.15 s`** (`29×` faster TTFT).
+- **Batched Multi-Slot `1207` MTP (`C = 1..4`, `TP=1` & `TP=2`):** Eliminates the `v0.8.1` cliff where concurrent requests disabled MTP whenever `active.size() > 1`. Each slot keeps its own MTP KV/hidden state and recorded replay graphs; `C=2` batches `K=3` (`4+4=8` verify rows) and `C=3..4` batches `K=1` (`6..8` rows) in one `forward_slots_batch` call. Measured on `1× B70` (`XeBit4.9`, `8 × 256K` unified KV, `ndiff = 0` vs `C=1` across all concurrencies):
+  - `C=1`: **`211.2 tok/s`** · `C=2`: **`288.3 agg tok/s`** (`144–158/user`, **`+67.5%`** vs `v0.8.1`) · `C=4`: **`312.9 agg tok/s`** (`78–85/user`, **`+24.9%`**) · `C=8`: **`334.9 agg tok/s`** (`42–44/user`, `ndiff = 0`).
+- **COW Tier-2 KV Block Deduplication & Explicit Clamp Warning (#50):**
+  - Tier-2 host-RAM QSA KV / indexer snapshots now store immutable `1,024`-token `shared_ptr` blocks (`Q4CowBuf`) with refcounted budget accounting, sharing 100% of overlapping prefix blocks across ladder rungs (`8K / 16K / 32K / 64K`) and multi-turn chats (verified `20.8K` snapshot restore in `0.43 s` vs `4.10 s` cold = `9.62×` speedup, `ndiff = 0`).
+  - Startup prints an explicit `[WARNING]` whenever `--prefix-cache-mb` is clamped by the `25% MemAvailable` ceiling.
+- **Cache-Miss Inspector & Anthropic `cache_control` Breakpoint Pinning:**
+  - Non-streaming OpenAI & Anthropic responses emit `X-Xe-Cache-Status`, `X-Xe-Cache-Matched`, `X-Xe-Cache-Miss-Pos`, and `X-Xe-Cache-Miss-Reason` headers (plus `timings.cache_miss_*` JSON) pinpointing the exact diverging token index and reason (`empty`, `token_mismatch`, `mode_mismatch_*`, etc.).
+  - Anthropic `/v1/messages` `"cache_control": {"type": "ephemeral"}` pins exact Tier-2 checkpoint boundaries across `system`, `user`, `tool_result`, and `assistant` blocks (verified `3,904`-token off-grid pinned snapshot hit).
+- **Cross-Architecture Wins (Gemma-4 & Qwen3 Hybrid):**
+  - Wired `attn_gqa_bf16_d256_pf` (default ON, `XE_ATTN_PF=0` disables) into `Gemma4Engine` (`48.73 -> 49.46 tok/s`, `ndiff = 0`) and `Qwen3HybridEngine`.
+  - Added zero-copy Tier-1 live-slot prefix reuse (with sliding-ring rewind for Gemma-4 + DFlash, `+4 MiB` drafter ring slack) reporting `cached_tokens` and `X-Xe-Cache-Status: live` (verified Gemma-4 12B Dense + DFlash `K=4`: `3,864` cached tokens, `3.09 s -> 0.60 s` = `5.15×` faster, `ndiff = 0` vs cold `--no-prefix-cache`).
+- **Native Arc B580 Community Receipts (Issue #49, `@vogeligor-oss`):** Added native B580 `Qwen4-35B-A3B-XeBit4.3 + 1207 MTP` (`74.3 -> 113.2` code, `78.7 -> 113.4` prose, `70.2 -> 123.4` @ `8K`, `71.5 -> 98.4` @ `32K`, `ndiff = 0`) and `Gemma-4-12B-it-XeBit4 + DFlash` (`40.8 -> 73.2 tok/s` `K=4` `ndiff = 0`, `96.1` batched verify) receipts to `docs/HARDWARE-SETUP-GUIDE.md`, `README.md`, and `AGENTS.md`.
+- **Hardened CI & Release Regression Pipeline (Issue #40 follow-up):**
+  - Added `tests/test_ngram_nvme_cpu.cpp` (`O_DIRECT` NVMe vs RAM bit-exact fuzz for `LM4_GLOBAL_ROW128` and `INT8_ROW128`), `tools/check_kernel_pack_diff.py` (per-kernel `.text.*` diff gate on `bmg_g21` + `bmg_g31`), `.github/workflows/ci.yml` (static + 5 `-Werror` C++20 CPU suites on every PR/push), and `tests/release_smoke_matrix.py` upgrades (`--device`, S1b CPU suites, S4e inspector, S8 low-VRAM 3-tier MoE + NVMe PLE `ndiff = 0` gate, S9 cross-release baseline regression gate).
+
+### Changed
+- **Qwen4 Prefill & Speculative Decode Kernel Optimizations (PR #53, `@Danmoreng`):** Tiled QSA indexing (`qwen4_qsa_topk512_select` `4.78×` faster at `128K`: `2.193 -> 0.459 ms`), tiled INT8 attention, vectorized MoE/GDN operations, specialized small-batch XeBit4 projections, and staged/deferred MTP verify commits (`1× B70` `XeBit4.9` serial `+5.8%` `117.3 -> 124.1 tok/s`, `128K` `1207` MTP `K=3` `218.1 tok/s`, DFlash-2 `K=7` up to `395.8 tok/s` @ `8K`, `ndiff = 0`).
+- **Documentation & Build Fixes (PR #51, PR #52 `@vogeligor-oss`):** Synced `docs/HARDWARE-SETUP-GUIDE.md` & `README.md`, and fixed Qwen4 tool-call reasoning leak before `</think>` (`#48`).
+
+### Fixed
+- **Layer-Major Prefill with `--mtp-k > 0` under `--moe-cache-slots` (Issue #49, reported by `@vogeligor-oss`):** Previously, enabling MTP fell back to chunk-major prefill (`2×` chunks and nearly `2×` H2D traffic). `forward_prefill_layer_major` now feeds the MTP layer directly from the completed layer-39 superchunk hidden states — cutting prefill chunks `360 -> 200` (`-44%`), prefill H2D `36.23 -> 24.84 GiB` (`-31.4%`), and boosting `B580`-cap `8.5K` MTP prefill `1,867 -> 2,386 tok/s` (`+27.8%`) with `ndiff = 0`.
+- **Multi-slot `C=8` Fused-Hadamard Parity (`src/qwen4_model.cpp`):** `enqueue_multi_slot_step_body` now enables fused Hadamard output projection on non-verify multi-slot decode steps as well, restoring `ndiff = 0` vs `C=1` at `C=8` and lifting `C=8` aggregate decode from `319.1 -> 334.9 tok/s`.
+
+---
+
+## [0.8.1] - 2026-12-07
+
+> **Upgrading from `v0.8.0` or running via Docker?** Follow [`docs/AGENT-UPGRADE-v0.8.1.md`](docs/AGENT-UPGRADE-v0.8.1.md).
+> **Zero kernel changes:** `v0.8.1` reuses the `v0.8.0` kernel pack (`KERNEL_PACK_VERSION="v0.8.0"`, SHA-256 `fab5e69a73f725eb7a039cb37e28818496f356c5b293d3f882f38e23350c04e8`). No `kernels/build_all.sh` rebuild is required if you already have `v0.8.0` kernels.
+
+### Added
+- **Standalone `--mtp-weights <file.safetensors>` override (`src/main.cpp`, `src/qwen4_model.cpp`):** Lets existing Qwen4-35B-A3B XeBit users drop in the updated upstream `1207` MTP head (`SergiioB/Qwen4-35B-A3B-PLE/qwen4_mtp_1207_xebit4.safetensors`, `440.9 MiB`, SHA-256 `99c4643aded8363e8eaaf9c011ad9464730ca402bc4c99ece86346ee2e1a9229`) without re-downloading 4.3 GB model shards. Fresh downloads of `XeBit4.3`, `XeBit4.9`, `XeBit6.1`, and `XeBit8.6` already bundle the updated `1207` MTP head in-place.
+  - **Fail-closed validation:** Rejects non-Qwen4 models, `--no-mtp`, `--dflash`, `--pp > 1`, missing files, and safetensors containing non-`mtp.*` keys or missing `mtp.pre_fc_norm_embedding.weight`.
+  - **Measured `1207` MTP speedups (`xe-serve v0.8.1`, greedy 256 tok, bit-exact `ndiff = 0` vs serial):**
+    - **`1× Arc Pro B70` (`XeBit4.9`, 4-domain mean, Serial `117.1 tok/s`):** `K=2` `178.7 -> 189.6 tok/s` (`+6.1%`), **`K=3` `173.9 -> 202.2 tok/s` (`+16.3%`, peak `223.4 tok/s` on edit, `+45.0 tok/s`)**. `K=3` now beats `K=2` across every domain (`d1: ~51% -> 77–81%`, `d2: ~30–44% -> 64–86%`).
+    - **`2× Arc Pro B70 --tp 2` (`XeBit4.9`, code, Serial `142.7 tok/s`):** `K=2` `217.7 -> 240.5 tok/s`, **`K=3` `204.9 -> 256.0 tok/s` (`+51.1 tok/s`, `+24.9%`, `2.93 tok/step`)**.
+    - **`B580-cap 11.2 GiB` (`XeBit4.3`, `--moe-cache-slots auto`, capped-B70):** Code: Plain `92.0` (`K=128`) · DFlash-2 `131.2` (`K=104`) · **`1207` MTP `K=3` `141.7 tok/s` (`K=117`, `+54%` vs plain, `+10.5` faster than DFlash-2)**. Prose: Plain `97.3` · DFlash-2 `117.4` · **`1207` MTP `K=2` `131.3 tok/s` (`+35%` vs plain, `+13.9` faster than DFlash-2)**.
+    - **`B50-cap 15.0 GiB` (`XeBit4.3`, `--moe-cache-slots auto`, capped-B70):** Code: Plain `94.3` · DFlash-2 `163.2` · **`1207` MTP `K=3` `160.5 tok/s`**. Prose: Plain `97.3` · DFlash-2 `135.3` · **`1207` MTP `K=2` `136.7 tok/s`**.
+- **Upgrade guide:** [`docs/AGENT-UPGRADE-v0.8.1.md`](docs/AGENT-UPGRADE-v0.8.1.md) + refreshed Quick Card Picker (`AGENTS.md`, `README.md`, `docs/HARDWARE-SETUP-GUIDE.md`).
+
+### Fixed
+- **DFlash-2 Tier-2 prefix cache on prompts `> 2,048` tokens (`src/qwen4_prefix_cache.hpp`, `src/main.cpp`):** Both single-slot and `--max-concurrent 2` Qwen4 DFlash-2 previously skipped all Tier-2 mid-prompt checkpoints whenever `n_prompt > 2,048` (`sliding_window`), causing 0% context reuse on follow-ups in long coding chats when `<think>` was stripped. Replaced with `Q4DFlashIngestTracker`, which ingests only the `2,048`-token window before each active system split, ladder rung, and tail checkpoint (plus the prompt end), restoring full Tier-2 reuse at any context length with bit-exact greedy parity (`ndiff = 0` vs `--no-prefix-cache`).
+
+---
+
+## [0.8.0] - 2026-12-07
+
+> **Upgrading from `v0.7.1` or running via Docker?** Follow [`docs/AGENT-UPGRADE-v0.8.0.md`](docs/AGENT-UPGRADE-v0.8.0.md) and [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md).
+
+> **Kernel Pack Upgrade (`v0.7.1` -> `v0.8.0`):** `v0.8.0` ships a new kernel pack. `kernels/xe2_ops.cl` adds `gemma4_dense_post_ffn_bf16` (`35 -> 36` kernels, `0 B` spill on `bmg_g21` and `bmg_g31`; the pack stays at `19` modules and `57` files). Run `./install.sh` or `bash kernels/build_all.sh` to refresh `kernels/`.
+
+### Added
+- **Gemma-4 Dense (`google/gemma-4-12B-it`) with `XeBit4` and lossless DFlash:**
+  - **Quantizer:** `tools/quantize_gemma4_12b_xebit4.py` converts the BF16 checkpoint (single-file or sharded) to `XeBit4` (`hf_int4_g16`, Hadamard-128, Group-16 RTN) and checks every packed tensor by round trip (`<= 1e-4`). Output is `7.81 GB` on disk; the conversion took `286 s` on an Intel XPU.
+  - **Drafter:** [`z-lab/gemma4-12B-it-DFlash`](https://huggingface.co/z-lab/gemma4-12B-it-DFlash) (`0.86 GiB`, 5-layer INT8 VNNI, 6 target hidden-state taps) via `--dflash <dir> --dflash-k 1..7`.
+  - **Kernel:** `gemma4_dense_post_ffn_bf16`.
+  - **Measured on `1× Arc Pro B70`** (`--max-seq 32768 --kv-dtype bf16-shared`, `7.96 + 0.86 = 8.82 GiB` VRAM):
+    - Greedy output with `--dflash` on and off is identical (`ndiff = 0`): `3/3` short/medium prompts × `256` tokens at `K=7`, `4` and `1`, plus live sliding-window wrap past `2,048` tokens (`2,119`, `2,738`, and `4,784` prompt tokens at `K=4` and `K=7`), default verify path (`m_invariant=true`).
+    - Decode on an OpenCL 512-token prompt: `53.9 tok/s` serial, `77.3 tok/s` DFlash `K=4` (default verify path).
+    - Opt-in batched verify (`XE_G4DF_BATCH_VERIFY=1`): `104.4 tok/s` sampled (`T=0.7`), `125.5 tok/s` greedy. It runs `m_invariant=false`, so the `ndiff = 0` result above does not cover it.
+- **Live generation throughput:** `xe_serve_live_generation_tokens_total` counts tokens as the backend produces them, including the first token and terminal EOS. Streaming, stop-string filtering, and a disconnected client do not drop tokens already counted. Tokens counted before a request fails stay in the live counter. `xe_serve_generation_tokens_total` is still updated only when the backend returns request statistics, and `xe_serve_decode_tokens_total` still excludes the prefill token (PR #44, `@Danmoreng`).
+- **Two-slot Qwen4 DFlash-2 (PR #47, `@Danmoreng`):** `--max-concurrent 2` on one GPU shares target verification across two requests. Each request keeps its own draft state, KV, image positions, accepted rows, cache entries, and thinking budget. `timings.spec_batched_steps` appears only when both requests contribute drafts to the same verify pass. `predicted_per_second` still uses `decode_tokens()` (PR #37). The server rejects any other concurrency, `--tp > 1`, `--pp > 1`, and `--loop` with `--dflash`. No kernel change.
+- **`--moe-host-gb` near-mirror hint (Issue #40):** when a value caps tier 2 below the routed-expert size but RAM could hold the full mirror, startup prints the value that removes all tier-3 NVMe reads.
+- **Native Intel Arc B580 Community Hardware Receipts (`docs/HARDWARE-SETUP-GUIDE.md`, Issue #43):** first native `Arc B580 (12 GB)` measurements for `Qwen4-35B-A3B-XeBit4.3`, contributed by `@vogeligor-oss`: plain `32K` (`68.0–72.2 tok/s` decode), DFlash-2 `K=7` (`62.2–97.5 tok/s`, `ndiff = 0`), and `128K` INT8 KV (`57.7–69.4 tok/s`), plus a warning that `--bench-depth` overstates MoE-cache hit rate and DFlash acceptance.
+- **Upgrade guide:** [`docs/AGENT-UPGRADE-v0.8.0.md`](docs/AGENT-UPGRADE-v0.8.0.md).
+- **Native Intel Arc Pro B50 Community Hardware Receipts (`docs/HARDWARE-SETUP-GUIDE.md`):**
+  - Added the first native `Arc Pro B50 (16 GB, bmg_g21, 8086:e212)` measurements for `Qwen4-35B-A3B-XeBit4.3` contributed by `@VisorDTE` (Issue #40): the `6K–64K` synthetic sweep (`39.3–43.6 tok/s` decode, `1,603–1,797 tok/s` prefill), an `82`-request production workload (`42.3 tok/s` decode, `84.9%` prefix-cache reuse, `4,017 tok/s` effective prefill), and the `--moe-host-gb` `12 GiB` vs `8 GiB` comparison.
+  - Added a setup tip from Issue #29: moving the desktop display off the inference GPU removes decode throttling (community B70: `75.5` -> `107.8 tok/s` on `v0.7.1`).
+
+### Changed
+- **`--ngram-residency nvme` row cache uses the whole `--ngram-cache-mb` budget** (`src/qwen4_ngram.hpp`, Issue #40 reported by `@VisorDTE`): the slot count is no longer rounded down to a power of two. The default `256` now allocates `256 MiB` with 64 B rows (was `144 MiB`), so NVMe-mode host RAM rises by up to `112 MiB`.
+- **NVMe prefill gather reads in file order** (`M > 16`): missing rows are deduplicated, dispatched in file-offset order, and rows that share a 4 KiB page share one `pread`. Verified bit-exact (`ndiff = 0`) vs `ram`/`mmap-fast` on live B70 (`5,471`-token prompt, `cache=256 MiB / 1,945,152 slots`, `4,192.0 tok/s` prefill / `105.65 tok/s` decode).
+- **Documentation Refresh:** `AGENTS.md` now points at the `v0.7.x` upgrade guides and describes the optional GHCR image instead of claiming no Docker support. `docs/PP2-GIANT-MOE-DESIGN.md` status reflects that `Qwen3.8-Flash-Next` shipped and was measured in `v0.7.0`/`v0.7.1`. `docs/DEEPSEEK-V41-FLASH-ARCHITECTURE.md` section 6 uses dependency-ordered milestones instead of passed release tags.
+
+### Fixed
+- HTTP `timings.predicted_per_second` (JSON and SSE) now divides by the tokens generated inside `predicted_ms`, excluding the first token that prefill produces, matching the CLI `[decode]` line and `xe_serve_decode_tokens_total`. `predicted_n` and `usage` still count every generated token (PR #37, reported by `@chad-atexpedient`).
+- An explicit `--prefix-cache-mb N` above 4096 MiB is no longer clamped to the automatic 4096 MiB cap. Explicit budgets are limited to 25% of `MemAvailable` (overflow-safe), and Tier-2 stays off below 8 GiB available. The automatic budget is unchanged: `min(4096 MiB, 25% MemAvailable)` (PR #42, reported by `@chad-atexpedient`).
+- `--no-think` (and `enable_thinking=false` / `reasoning_effort=off`) no longer returns an empty `content` when the model opens a `<think>` block after the template already closed one (`qwen3_5`, `qwen3_next`, `qwen4*`, `qwen3`, `gemma4`). The splitter now knows the prompt closed reasoning: such a block is reported as `reasoning_content` only if the model closes it, and as `content` if it never does. A repeated empty `<think>\n\n</think>` block no longer leaks into either field. Output from models that follow the template is unchanged (PR #41, reported by `@harpsychord`).
+- **Vision prefix cache when a prefill chunk ends inside an image (PR #38):** The tail checkpoint is taken at the latest 64-row boundary that does not cut an image and still sits at least 64 tokens before the prompt end, so a repeated or extended turn restores that prefix. A prompt whose image covers every such boundary still stores nothing (`cached_tokens` stays 0 on an identical resend): a snapshot inside the image, or off the 64-row grid, is not bit-exact. Distinct image bytes still miss.
+- **Images in tool results (Issue #46, reported by `@idontneedonetho`):** an `image_url` part inside a `role: "tool"` message is now rendered in the Qwen4 tool turn as `<|vision_start|><|image_pad|>×N<|vision_end|>`, in order with the message text. Before, the template dropped it and the request failed with HTTP 500 (`Provided image count (2) does not match <|image_pad|> spans in prompt (1)`). Text-only tool turns render byte-identically.
+  - When consecutive tool turns are reordered to match `assistant.tool_calls[].id`, request images now follow the rendered order, so each image meets its own `<|image_pad|>` run.
+  - An image in a message the template does not render (Qwen4 `assistant` turns; every role on `qwen3_5`, `qwen3_next`, generic ChatML, Gemma 4, Inkling 2 and Llama templates) now fails with HTTP 400 naming the message index, role and model family, before the vision encoder runs.
+  - On vision servers, Anthropic `/v1/messages` `tool_result` image blocks and Responses `/v1/responses` `function_call_output` `input_image` parts now reach the model as images instead of the `[image omitted: model is text-only]` placeholder. Text-only servers keep the placeholder.
+- **Fail-closed `--suffix-draft` on Qwen4 MoE:** Passing `--suffix-draft > 0` with `qwen4_moe` / `qwen4_exp` now exits with a clear error directing users to `--dflash` or `--mtp-k`, instead of silently ignoring the flag.
+- Qwen4 multi-slot decode waits on the command list that ran the batch. The replay cache stays at 64 graphs, keeps recently used batch shapes, and evicts the least recently used command list only after that submission retires (PR #45, `@Danmoreng`).
+
+---
+
+## [0.7.1] - 2026-12-07
+
+> **Upgrading from `v0.7.0` or running via Docker?** Follow [`docs/AGENT-UPGRADE-v0.7.1.md`](docs/AGENT-UPGRADE-v0.7.1.md) and [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md).
+
+> **Kernel Pack Upgrade (`v0.7.0` -> `v0.7.1`):** `v0.7.1` adds the Battlemage XMX DPAS vision-attention kernel (`qwen4_vision.cl`: `10 -> 11` kernels, `0 B` spill across all `19/19` modules on `bmg_g21` and `bmg_g31` + SPIR-V, `57` files). Run `./install.sh` or `bash kernels/build_all.sh` to refresh `kernels/`.
+
+### Added
+- **Native Multimodal Vision on `Qwen3.8-Flash-Next (180B)` + Battlemage XMX Vision Attention + Vision Prefix Cache:**
+  - **XMX DPAS Vision Attention (PR #33, contributed by `@Danmoreng`):** Accelerates Qwen4 ViT self-attention using Battlemage Xe2 XMX matrix engines (`11/11` `qwen4_vision` kernels `0 B` spill, `~4.5×` faster ViT encode on high-res inputs).
+  - **M-RoPE on Qwen4 Sparse-Attention Indexer (PR #27, contributed by `@Danmoreng`):** Applies full 3D M-RoPE (`mrope_t`, `mrope_h`, `mrope_w`) to the QSA sparse-attention indexer so multimodal prompts crossing the `2,051`-token sparse boundary attend accurately to image tokens (`2,568`-token live B70 proof PASS).
+  - **Content-Hashed Vision Prefix Cache (PR #28, contributed by `@Danmoreng`):** Keys Qwen4 vision prefix-cache entries by image content hash + span positions (`33/33` CPU tests + live B70 proof: `cached=2048` bit-exact hit on same image, `cached=0` miss on distinct image with identical dimensions and token IDs).
+  - **Native `Qwen3.8-Flash-Next (180B)` Vision (`out_hidden_size=2560`) & `qwen4_exp` Chat/Tool/Vision Template Parity:** Removed the `out_hidden_size=2560` fail-closed block (`856.3 MiB` vision encoder loads on stage 0 in `--pp auto`), added fail-closed `vision_enc->cfg_.out_hidden_size == engine.cfg_.hidden_size` guard, propagated `rotary_tail` across PP stages, and wired `qwen4_exp`/`qwen4_exp_text` across tokenizer, HTTP server, and prefill chunking. Verified live on `2× Arc Pro B70` (`--pp auto --devices all`, NO `--no-vision`): `64.3 tok/s` decode, `1,384–1,848 tok/s` prefill on `576×576` (`N=1,296`, `N % 32 == 16`) inputs.
+- **Opt-In Reasoning Token Budget (`--thinking-token-budget`, RFC #24):**
+  - Hard upper bound on thinking tokens before forcing `</think>` across CLI (`--thinking-token-budget <N>`), OpenAI `/v1/chat/completions` (`thinking_token_budget`), OpenAI `/v1/responses` (`thinking_token_budget`), and Anthropic `/v1/messages` (`thinking.budget_tokens`). Rejects `< -1` fail-closed (HTTP `400`).
+  - Wired identically across Serial, MTP, DFlash-2, `Qwen4BatchScheduler`, single-GPU, TP, and PP (`154/154` CPU tests + live B70 silicon parity: **Serial `118.1 tok/s` == MTP-1 `172.2 tok/s` == DFlash-K7 `290.9 tok/s`, `ndiff = 0 / 94` tokens**).
+- **Async GPU D2D + Cached BCS DMA Prefix-Cache Capture (Issue #34):**
+  - Replaces synchronous host-stalling `d2h` snapshot capture with a 2-phase pipeline: fast GPU-side D2D staging of mutable recurrent states (`~68 MiB` + any partial `idx_k_pool` tail row) on CCS, followed by asynchronous BCS DMA of the staged block + append-only `[0..len)` KV into `ZE_HOST_MEM_ALLOC_FLAG_BIAS_CACHED` pinned host RAM overlapping prefill/decode, with post-decode drain (`XE_NO_ASYNC_PREFIX_CAPTURE=1` switches back to sync control; automatic fallback when VRAM cap is tight).
+  - Measured on live Arc Pro B70 (`Qwen4-35B-A3B-XeBit4.9`): cuts cold prefix-capture TTFT overhead by **44% at 8K** (`1,576.9 ms -> 1,454.0 ms`, `-122.9 ms`) and **56% at 15K** (`3,024.6 ms -> 2,826.6 ms`, `-198.0 ms`), while preserving **bit-exact** Tier-2 split parity (`test_tier2_split_parity.py` G0/G1/G2 `4/4` identical) and user-only `8K+` parity (`14,491` tokens, `cached=14,336`, `ndiff = 0` vs `--no-prefix-cache`).
+- **Official Container Image (`ghcr.io/sergiiob/xe-serve`):**
+  - Added multi-stage `Dockerfile` (Ubuntu 26.04 LTS + Intel Level Zero `26.05` + native `xe-serve` + all `57` Xe2 AOT & SPIR-V kernels, `~116 MB` compressed), `.dockerignore`, and `.github/workflows/docker.yml` auto-publishing `:vX.Y.Z`, `:vX.Y`, and `:latest` to GHCR on every release. Verified live on Arc Pro B70 GPU 0 inside Docker.
+- **Native Intel Arc Pro B65 Community Hardware Receipts (`docs/HARDWARE-SETUP-GUIDE.md`):**
+  - Added verified native `Arc Pro B65 (32 GB, bmg_g31, 0xe222, 200 W)` measurements for `Qwen4-35B-A3B-XeBit4.9`, capped `XeBit4.3`, and `Gemma-4-26B-A4B` contributed by `@timnevits` (Issue #36).
+
+---
+
+## [0.7.0] - 2026-12-06
+
+> **Upgrading from `v0.6.0` or running `Qwen3.8-Flash-Next (180B)` on `2× B70`, `1× B70`, or a `10–16 GB` Arc GPU?** Follow [`docs/AGENT-UPGRADE-v0.7.0.md`](docs/AGENT-UPGRADE-v0.7.0.md) and [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md).
+
+> **Mandatory Kernel Pack Upgrade (`v0.6.0` -> `v0.7.0`):** `v0.7.0` updates the Qwen4 QSA (`GQA > 8`), PLE (`2560`), and i8-tier kernels and removes the dead unused v1 `qwen4_qsa_xmx_prefill` kernel (`101 -> 100` kernels in `qwen4_ops.cl`, `57` total kernel files across `19` modules). Older `v0.6.0` kernel packs are ABI-incompatible; run `./install.sh` or `bash kernels/build_all.sh`.
+
+### Added
+- **End-to-End `Qwen3.8-Flash-Next (180B, E=512, top_k=10, I=640, H=2560)` Native Intel Xe2 Inference:**
+  - Public quantized checkpoint published and verified on Hugging Face: [`SergiioB/Qwen3.8-Flash-Next-XeBit3`](https://huggingface.co/SergiioB/Qwen3.8-Flash-Next-XeBit3) (`77.03 GiB` total: `53.2 GiB` GPU decoder weights + `23.8 GiB` NVMe-streamed `LM4` PLE table).
+  - Full engine support for Flash-Next PLE `16×160` at `ple_embed_dim=2560`, `hc_lowrank=320`, dynamic `ple_layer_ids`, QSA attention at `GQA > 8` (`Hq=24, Hkv=2`) via per-launch head passes (zero regression on `Qwen4-35B-A3B`: `ndiff=0 / 248,320` logits), and 3-tier `--moe-cache-slots` support for `XeBit3` (`3-bit gate_up, 3-bit down`).
+  - **Reproducible Flash-Next Quantizer (`tools/quantize_qwen38_flashnext.py`):** Streaming quantizer supporting `XeBit3`, `XeBit4.3`, and `XeBit4` tiers with built-in engine-reader gather verification, `tools/xe_census.py` validation (fail-closed `config.json` publication), and `39/39` CPU unit checks (`tests/test_quantize_qwen38_flashnext_cpu.py`).
+  - **Live Silicon Results (`2× Arc Pro B70 32 GB`, `--pp auto --devices all --no-vision`, BF16 KV, full native `256K` = `262,144` max context):**
+    - Fits **100% resident** across both cards (`25.37 / 25.91 GiB` at `0K–2K`, `28.45 / 28.98 GiB` at full `256K` BF16 KV; `26.97 / 27.51 GiB` at `256K` INT8 KV).
+    - **Prefill (`2K -> 8K -> 32K -> 64K -> 128K -> 256K MAX`):** `1,476.1 -> 1,823.6 -> 2,286.4 -> 2,146.3 -> 1,850.9 -> 1,831.6 tok/s` (`1,752.6 tok/s` at `256K` INT8 KV).
+    - **Decode (`0K warm -> 2K -> 8K -> 32K -> 64K -> 128K -> 256K MAX`):** `70.89 -> 61.96 -> 60.80 -> 60.11 -> 57.42 -> 53.87 -> 44.00 tok/s` (`62%` speed retention at full `256K`; `42.97 tok/s` at `256K` INT8 KV with **`ndiff = 0 / 64`** vs `256K` BF16).
+  - **Live Silicon Results (`1× Arc Pro B70 32 GB`, `--moe-cache-slots auto --moe-host-gb 28 --no-vision`):**
+    - `0K`: `14.40 tok/s` (`93.3%` hit), `2K`: `30.15 tok/s` (`98.1%` hit), `8K`: `15.85 tok/s` (`89.3%` hit), all **`ndiff = 0`** vs `2× B70`.
+    - Also fits full native `max_seq = 262,144` (`256K`) on a single B70 in both BF16 KV (`K=199`, `8K` prompt: `14.57 tok/s`, `ndiff=0` vs `2× B70`) and INT8 KV (`K=234`, `+1,707` extra GPU expert slots, `32K` prompt: `8.79 tok/s`).
+  - **Universal Low-VRAM Fit & Bit-Exact Parity (`--vram-cap` + `--moe-host-gb 4` on `16 GB RAM` PC budget, `max_seq=4096`):**
+    - Simulated on a VRAM-capped B70 (`Needs native test` on physical `bmg_g21` cards; capped-B70 tok/s are not reported as native B570/B580/B50 speeds): **`15.0 GiB`** (Pro B50 budget: `13.94 GiB`, `K=102`, `85.7–86.0%` hit), **`11.2 GiB`** (Arc B580 budget: `10.14 GiB`, `K=60`, `71.3–73.2%` hit), **`9.2 GiB`** (Arc B570 budget: `8.14 GiB`, `K=41`, `63.0–66.9%` hit) — all **bit-exact `ndiff = 0 / 64`** vs `2× B70` resident.
+- **Zero-Config Pipeline Parallelism (`--pp N|auto`, `--pp-split`, `--devices all`):**
+  - Multi-stage layer pipeline parallelism (`Qwen4PPGroup`) with Level Zero P2P device-to-device hop (`~9.5 us` at `M=1`) and automatic pinned-host fallback (`XE_PP_NO_P2P=1`).
+  - `--pp auto` and `--devices all` probe real per-GPU VRAM, pick the fewest cards needed for full residency (proportionally balanced across heterogeneous capacities), or engage 3-tier `--moe-cache-slots auto --moe-host-gb auto` when a model exceeds combined VRAM (`tests/test_qwen4_pp_split_cpu.cpp`: `1,156` checks; live `--pp auto --devices all` bit-exact `ndiff = 0` vs explicit `--pp 2`).
+- **Interleaved Decode Scheduling (`--decode-steps-per-prefill N`, PR #32 — thanks `@ivogel`):**
+  - Bounds short-request latency while a long prefill is running in `--serve` mode; registered in `cli_config.hpp` so `--config` JSON accepts it cleanly.
+- **Small Qwen3.5 Checkpoint Support (PR #23 — thanks `@ivogel`):**
+  - Supports F32 GDN norm weights and `generation_config.json` / `config.json` EOS id fallback (`--serve` fails closed if no EOS token ID can be resolved).
+- **Serving Edge Cases & Responses API Parity (PR #26 — thanks `@Danmoreng`):**
+  - JSON CLI configs accept booleans and paths for optional DFlash, Vision, and Loop switches while preserving CLI overrides; Qwen4 TP speculative verification uses the MRoPE path for vision requests; `/v1/capabilities` advertises `/metrics`, `/tokenize`, and `/detokenize`; `/v1/responses` enforces `text.format`, forwards sampling parameters through the shared validator, and rejects non-object `text` fields with HTTP `400`.
+- **New Upgrade & Architecture Docs:** [`docs/AGENT-UPGRADE-v0.7.0.md`](docs/AGENT-UPGRADE-v0.7.0.md), updated [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md), and live silicon sections in [`docs/PP2-GIANT-MOE-DESIGN.md`](docs/PP2-GIANT-MOE-DESIGN.md).
+
+### Fixed
+- **Prefix-Cache Cold-Run & Tier-2 Parity (PR #30 remaining half / Issue #34):** Stopped `Tier2CheckpointPlan` and the end-of-prompt checkpoint from perturbing cold runs; verified on live B70 (`tests/test_tier2_split_parity.py`: `G0` non-vacuous `cached=1024`, `G1` `4/4` bit-exact, `G2` `4/4` bit-exact).
+- **Dead v1 `qwen4_qsa_xmx_prefill` Removal (Issue #22):** Removed the unused v1 kernel from `kernels/qwen4_ops.cl`, `src/qwen4_model.hpp`, `src/qwen4_model.cpp`, and `kernels/build_all.sh` (`101 -> 100` kernels), resolving IGC `26.35/26.40` `bmg_g21` register-spill build failures on local `ocloc` builds (`19/19` modules `0 B` spill verified).
+- **HTTP Metrics Test Alignment (PR #31 — thanks `@ivogel`):** Counted the sampling-filter request in `tests/test_http_server.py` (`10/10` PASS on live server).
+- **Fail-Closed `--pp` Layer-Count Guard:** `Qwen4PPGroup` now rejects checkpoints whose indexed layer count does not cover `cfg_.num_layers` (`!ranks_.back()->pp_back()`), preventing silent garbage output on truncated checkpoints.
+- **`tests/test_wave3_cpu.cpp` Calibration:** Retargeted the 5 stale v0.4 verify-curve expectations in `test_wave3_cpu.cpp` to the `v0.5+` verify curve (`ALL PASSED`).
+
+### Known Limitations & Claim Boundaries (`v0.7.0`)
+- **`--no-vision` required on `Qwen3.8-Flash-Next`:** If `qwen4_vision.safetensors` is present, `xe-serve` fails closed on the `out_hidden_size=2560` vision geometry (`2048` on Qwen4-35B); pass `--no-vision` (vision support for Flash-Next is tracked for `v0.7.1`).
+- **`--pp` mode scope:** Layer-major prefill, MTP, DFlash, `--loop`, and `--max-concurrent > 1` on `qwen4_exp` remain explicitly rejected under `--pp`.
+- **Quantized fidelity & hardware coverage:** `Qwen3.8-Flash-Next-XeBit3` uses 3-bit routed MoE + 4-bit dense weights (not BF16); end-to-end BF16 KL/perplexity parity is not yet measured, and `10–16 GB` low-VRAM Flash-Next runs were verified on a `--vram-cap` B70 (native `bmg_g21` speeds await community measurements).
+
+---
+
+## [0.6.0] - 2026-12-06
+
+> **Upgrading from `v0.5.0` or running on a `10–16 GB` Arc B570/B580/B50 / `16 GB RAM` PC?** Follow [`docs/AGENT-UPGRADE-v0.6.0.md`](docs/AGENT-UPGRADE-v0.6.0.md) and [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md) (mandatory kernel pack rebuild + card-by-card launch commands + 60-second verification checklist).
+
+> **Upgrading from `v0.5.0`?** `v0.6.0` updates the MoE kernel ABI (`top_k`/stride arguments across `kernels/qwen4_moe_kernels.cl` and `kernels/qwen4_ops.cl`) and requires rebuilding the kernel pack with `bash kernels/build_all.sh` (`install.sh` fails closed if no matching `v0.6.0` pack is pinned rather than falling back to ABI-incompatible `v0.5.0` kernels).
+
+### Added
+- **3-Tier MoE Expert Cache (`VRAM -> RAM -> NVMe`) with Zero-Bounce `O_DIRECT` & T3 Layer-Major Prefill:**
+  - `--moe-cache-policy global|per-layer|rrip` (env `XE_MOE_CACHE_POLICY`, default `global`) for `--moe-cache-slots <N|auto|off>`. `global` shares one slot pool across layers with identical expert shapes and evicts the global LRU; `per-layer` keeps fixed per-layer quotas; `rrip` enables opt-in RRIP-FP (compile-time define `XE2_RRIP_M`, default `5`) frequency-priority replacement over the global pool (in CPU routing-trace replay on the `K=93` WT2 trace, cuts decode misses from `18.94` to `16.94` misses/token; on live B70 `code64` / 128 tok, `rrip` measures `9.86` vs `9.56` misses/token and `97.96` vs `101.40 tok/s` while staying bit-exact). `--moe-cache-slots N` counts slots per layer-equivalent (`S = N × layers`); `auto` sizes from free VRAM.
+  - `--moe-host-gb <GiB|auto>` (env `XE_MOE_HOST_GB`, default `auto`) caps Tier-2 pinned host RAM for routed experts (fail-closed below 320 host experts); missing experts stream from Tier-3 checkpoint shards through an 8-thread `pread` pool with automatic zero-bounce `O_DIRECT` via `zexDriverImportExternalPointer` / `zexDriverReleaseImportedPointer` (`XE_MOE_NO_ZEX_IMPORT=1` opt-out; graceful fallback to aligned bounce or buffered reads), pre-faulted Tier-2 buffers, prefill warm-fill, and `--ngram-residency auto` RAM-reserve coordination.
+  - **T3 Layer-Major Super-Chunk Prefill** (`XE_NO_LAYER_MAJOR_PREFILL=1` opt-out): runs when `--moe-cache-slots` is active and **prefix cache is off** (CLI one-shot mode or `--serve --no-prefix-cache`, and without DFlash taps, MTP, vision, loop, or `TP>1`); default `--serve` with prefix cache enabled uses chunk-major cached prefill. Streams missing experts once per layer across VRAM-bounded super-chunks via double-buffered BCS copy-engine waves and per-wave Level-Zero events (`XE_MOE_DEBUG=1` serialised control).
+  - Start-up `>4 GiB` expert-slab canary (verifies top-of-slab vs bottom-of-slab bit-exactness through real decode/verify/prefill kernels, automatically regrouping below 4 GiB on failure; `XE_MOE_FORCE_LAYER_GROUPS=1` forces fallback) plus fail-closed recovery (`MoeResidency::reset()`, `uint64_t` epochs, DMA lifetime hardening, `fatal_dma_fault_` engine poisoning on unrecoverable drain failure).
+- **Wave-5 `XeBit3/XeBit4` Full-Occupancy `dpas.8x1` MoE Decode & T1a+T1b Launch Diet:**
+  - 7 new 128-GRF 0-spill bitselect (`bfn.0xCA`) BF16 `dpas.8x1` (`M=1`) and `dpas.8x8` (`M=2..8`) routed MoE decode and grouped-verify kernels (`kernels/qwen4_moe_kernels.cl`). `v0.6.0` updates the MoE kernel ABI (`top_k`/stride args) and requires rebuilding the kernel pack via `bash kernels/build_all.sh`; only these 7 optional Wave-5 fast kernels use `try_get_kernel` (enabled all-or-nothing so serial `M=1` and DFlash verify never diverge; opt-out `XE_NO_MOE_DEC_FAST=1`).
+  - T1a fused `M=1` GDN decode core (`6 -> 3` launches/layer, `-90` launches/tok) and T1b fused `M=1` MoE router GEMV + top-8 + X FWHT-128 (`-80` launches/tok; opt-out `XE_NO_MOE_ROUTER_FUSE=1`), cutting Qwen4 `M=1` kernel launches from `914` to `744` (`-170/tok`).
+- **Compressed INT8 Full-Attention KV Cache (`--kv-quant int8`):**
+  - Opt-in per-(token, kv_head) symmetric INT8 KV cache (`~2×` KV VRAM reduction, default `bf16`) backed by 5 zero-spill kernels in `kernels/qwen4_ops.cl` across `TP=1` / `TP=2`, MTP, loop adapters, multi-slot serving, and prefix-cache snapshots.
+- **Deferred DFlash-2 Context Pass & Multi-Slot Looped Concurrency:**
+  - `XE_DFLASH_DEFER_CTX` (enabled by default; `XE_DFLASH_DEFER_CTX=0` opt-out) defers the DFlash-2 last-chunk context pass off the first-token latency path.
+  - `--loop` adapters now support `--max-concurrent > 1` (`T=2` and `T=3` continuous batching up to `C=4`, bit-exact `ndiff = 0` vs serial).
+- **Gemma-4-26B-A4B MoE Expert Cache:**
+  - Per-layer GPU LRU routed-expert cache (`--moe-cache-slots <N|auto>`) for single-card Gemma-4-26B-A4B (bit-exact `ndiff = 0` vs resident).
+- **Qwen3.8-Flash-Next (`E=512, top_k=10, I=640, H=2560`) Kernel-Level Support & Architecture Docs:**
+  - Kernel-level only (`ple_embed_dim != 2048` and `ple_conv_kernel_size != 4` still fail closed in `Qwen4Engine` until a real checkpoint is qualified end to end): parameterized `qwen4_ops.cl`, `qwen4_moe_kernels.cl`, and `qwen4_i8_tiers.cl` for `E <= 512`, `top_k <= 16`, `I % 128 == 0 <= 2048`, and `H % 128 == 0 <= 4096` (including generic router, width-generic HC combine+RMSNorm, `hist[513]` SLM bucketing, runtime grouped-verify stride `64|128`, and n-gram header v2 geometry cross-checks in `src/qwen4_ngram.hpp` and `tools/convert_ngram_lm4.py`), verified by `test_qwen38_kernels_gpu` (`1,090/1,090` checks) and `test_qwen4_ngram_geometry` (`116/116` checks).
+  - **Hardware-First Setup & Expectations Guide:** [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md) — card-by-card copy-paste launch commands, RAM rules, agent quick-reference flags, and explicit `[measured]` vs `[derived]` expectations for `Arc B570 (10 GB)`, `B580 (12 GB)`, `Pro B50 (16 GB)`, `Pro B60 (24 GB)`, `Pro B70 (32 GB)`, and `16 GB RAM` PCs.
+  - New docs: [`docs/CASCADIA.md`](docs/CASCADIA.md) (open-source `labscommunity/cascadia` route guide), [`docs/QWEN38-FLASH-NEXT-PORT-CHECKLIST.md`](docs/QWEN38-FLASH-NEXT-PORT-CHECKLIST.md), [`docs/DEEPSEEK-V41-FLASH-ARCHITECTURE.md`](docs/DEEPSEEK-V41-FLASH-ARCHITECTURE.md), and [`docs/PP2-GIANT-MOE-DESIGN.md`](docs/PP2-GIANT-MOE-DESIGN.md).
+
+### Fixed
+- **Prefix-cache `q4_request_split` 64-row GDN alignment (`477ab64`):** Moved system-boundary split calculation into `xe2::q4_request_split()` (`system_prefix_tokens & ~63`) shared by `Tier2CheckpointPlan::make()` and all `find_best()` call sites so unaligned system prompts align to 64-row GDN WY boundaries (`26,182/26,182` checks in `test_i8_tiers_and_prefix`; verified on live B70 GPU 0 with `XeBit4.9` across unaligned system prompts when the cached suffix stays on the `M >= 64` WY GDN path).
+- **Release ABI, DMA, and Error-Recovery Hardening:** Bumped `XE_SERVE_VERSION` / `CMakeLists.txt` to `0.6.0`; hardened `install.sh` with a versioned kernel stamp (`v0.6.0-abi2:`) that invalidates legacy bare-hash stamps and fails closed rather than downloading `v0.5.0` kernels; restricted `L0Runtime::try_get_kernel()` fallback strictly to `ZE_RESULT_ERROR_INVALID_KERNEL_NAME`; gated Wave-5 fast MoE decode/grouped kernels all-or-nothing; routed single-card, TP `forward_batch`, and TP multi-slot exception catches through full replay/copy drain and residency reset (`recover_step_on_error`); added fail-closed `fatal_dma_fault_` engine poisoning, engine-owned logits D2H staging (published to caller memory only after sync succeeds), and retention of transient command lists and staging buffers on unrecoverable DMA drain failure; pre-reserved `imported_host_allocs_` before `zexDriverImportExternalPointer` with release-checked `free()`; fell back to chunk-major prefill when total VRAM is unknown (`0`); and added a fail-closed `ple_conv_kernel_size != 4` guard.
+- **Known issue (prefix cache):** With the prefix cache enabled (default `--serve`), outputs can differ from `--no-prefix-cache` (exact-repeat checkpoint at `n_prompt-1` since `v0.5.0` PR #20; restores with a suffix under 64 tokens); `tests/test_prefix_cache_parity.py` fails G1/G2/G5/G6. Use `--no-prefix-cache` for bit-exact serving.
+
+### Verified Silicon Summary (`1× Intel Arc Pro B70` `bmg_g31`, GPU 0)
+> **Claim boundary:** All runtime numbers below were measured on a single `Intel Arc Pro B70` (`bmg_g31`, `30.30 GiB` VRAM, `--device 0`, `--no-vision --no-mtp`). Unless explicitly marked `n=1` (`6,009.1 tok/s` uncapped 8K prefill reference and `115.62 tok/s` resident `int8` reference), throughput cells are `n=3` medians; looped concurrency (`C=1/2/4`) reports client-wall-clock aggregate throughputs from `tests/test_loop_concurrency.py`; `--dump-logits` SHA-256 covers the first-token (prefill last-position) logits of greedy runs; decode parity is per-token `ndiff`. Wave-5 fast MoE kernels are on by default and change greedy output relative to `v0.5.0` / `XE_NO_MOE_DEC_FAST=1` (XeBit4.9 `code64`: 106/128 tokens differ); quality is unchanged within the 95% CI (KL below), and the `+1.30%` XeBit4.9 serial delta is within the `n=3` run-to-run spread. Low-VRAM rows use `--vram-cap` on B70 to simulate 10–16 GB VRAM budgets and are **not** native `bmg_g21` (Arc B570 / B580 / Pro B50) hardware measurements. All **19/19** AOT kernel packs compile with **0 B register spill** on both `bmg_g21` and `bmg_g31`, `tests/audit_static.py` passes **6/6**, and all CPU/GPU unit suites pass (`test_qwen38_kernels_gpu` `1,090/1,090`, `test_i8_tiers_and_prefix` `26,182/26,182`, `test_qwen4_ngram_geometry` `116/116`, `test_qwen4_vision_cpu` `30/30`, `test_moe_residency_cpu`, `test_moe_tiers_cpu`, `test_cli_serving`).
+
+- **`Qwen4-35B-A3B-XeBit4.9` Uncapped (`code64` / 128 tok, `--greedy`):** **`117.38 tok/s`** serial (`XE_NO_MOE_DEC_FAST=0`) vs **`115.87 tok/s`** same-binary control (`XE_NO_MOE_DEC_FAST=1`, `+1.30%`), and **`182.89 tok/s`** DFlash-K7 (`XE_DFLASH_ADAPTIVE_K=0`, `avg_tok_step=2.70`, **`ndiff = 0`** `128/128` exact vs serial); `4×512` `--eval-seq-logits` vs BF16 gold reference: **WT2 KL `0.06609`** (`pos 1..511`: `0.06616`, Top-1 `89.06%`, PPL `7.361`; vs `v0.5.0` `0.06581`), **Code KL `0.11360`** (`pos 1..511`: `0.11378`, Top-1 `92.24%`, PPL `2.125`; vs `v0.5.0` `0.11622`).
+- **`Qwen4-35B-A3B-XeBit4.3` Uncapped (`K=256`, T1a+T1b + Wave-5 fast MoE, `code64` / 128 tok):** **`118.73 tok/s`** greedy (`119.64 tok/s` sampled `T=0.6, p=0.95, k=20`); `4×512` `--eval-seq-logits` vs BF16 gold reference: **WT2 KL `0.11033`** (Top-1 `86.47%`), **Code KL `0.18095`** (Top-1 `90.92%`).
+- **`XeBit4.3` Capped-B70 Low-VRAM (`--moe-cache-slots auto`, `code64` / 128 tok, all `ndiff = 0` & greedy logits SHA match vs uncapped):**
+  - `15.0 GiB / 64K` (`K=187`, `global`): **`104.51 tok/s`** greedy (`97.8%` hit, `7.04` misses/tok) / **`102.38 tok/s`** sampled.
+  - `11.2 GiB / 32K` (`K=128`, `global`): **`100.41 tok/s`** greedy (`97.7%` hit, `7.37` misses/tok) / **`101.06 tok/s`** sampled.
+  - `9.2 GiB / 32K` (`K=93`, `global`): **`101.40 tok/s`** greedy (`97.0%` hit, `9.56` misses/tok) / **`99.78 tok/s`** sampled.
+  - `9.2 GiB / 32K` (`K=93`, `rrip`): **`97.96 tok/s`** greedy (`96.9%` hit, `9.86` misses/tok vs `9.56` `global`) / **`96.64 tok/s`** sampled (`ndiff = 0` & greedy logits SHA match vs `global`; steady-state reduction of `16.94` vs `18.94` misses/tok is from CPU routing-trace replay on longer WT2 traces).
+- **`XeBit4.3` `11.2 GiB / 32K + DFlash-2` (`K=104`, `XE_DFLASH_ADAPTIVE_K=0`):** **`174.58 tok/s`** (`avg_tok_step=3.85`, `95.1%` hit, **`ndiff = 0`** vs serial and uncapped).
+- **`XeBit4.3` `11.2 GiB / 128K --kv-quant int8` (`K=114`):** **`97.72 tok/s`** (`96.2%` hit, **`ndiff = 0`** & greedy logits SHA match vs `115.62 tok/s` `n=1` resident `int8` reference).
+- **`XeBit4.3` 8K Prefill T3 Layer-Major (CLI one-shot / prefix-cache-off, `8,192` tokens, all `ndiff = 0` & greedy logits SHA match vs `6,009.1 tok/s` `n=1` uncapped reference):** **`3,537.8 tok/s`** (`K=128`, `13.29 GiB` H2D), **`1,696.2 tok/s`** (`9.2 GiB / 32K`, `K=93`, `41.63 GiB` H2D), and **`497.6 tok/s`** (`9.2 GiB / 32K` + `--moe-host-gb 4.0 --ngram-residency nvme`, zero-bounce `direct` I/O).
+- **`XeBit4.3` 3-Tier `4 GiB RAM` (`11.2 GiB / 32K`, `K=128`, `--moe-host-gb 4.0 --ngram-residency nvme`, zero-bounce `direct` I/O, `ndiff = 0` & greedy logits SHA match):** **`66.61 tok/s`** on `code64` (`128` tok) and **`93.11 tok/s`** decode (`377.7 tok/s` prefill) on `p2k` (`2,048` prompt + `64` tok).
+- **Looped Concurrency (`XeBit4.3`, `tests/test_loop_concurrency.py`, client-wall-clock aggregates, `ndiff = 0` across `C=1/2/4`):** `T=2` **`67.05 / 94.26 / 126.58 tok/s`**; `T=3` **`52.50 / 76.41 / 104.04 tok/s`**.
+- **`Gemma-4-26B-A4B` (`max_seq=4096`, 64 tok greedy, all `ndiff = 0` & greedy logits SHA match):** **`101.07 tok/s`** stock vs **`80.14 tok/s`** (`--vram-cap 11.2`, `K=85`, `96.5%` hit) vs **`79.96 tok/s`** (`--vram-cap 9.2`, `K=62`, `96.4%` hit).
 
 ---
 

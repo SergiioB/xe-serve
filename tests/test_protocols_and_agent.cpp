@@ -653,6 +653,96 @@ void test_vision_protocols_and_vram_sizing() {
               "responses vision on: passes input_image as OpenAI image_url");
     }
 
+    // 3b. Issue #46: images inside tool results reach the chat body as image_url parts on vision
+    // servers, keep the text-only placeholder otherwise, and keep the text-only result unchanged.
+    {
+        JsonVal in = JsonParser::parse(R"({
+            "model": "qwen4",
+            "max_tokens": 64,
+            "messages": [
+                {"role": "user", "content": "Take a screenshot"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_01", "name": "shot", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_01", "content": [
+                        {"type": "text", "text": "Captured:"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+                        {"type": "text", "text": "done"}
+                    ]},
+                    {"type": "text", "text": "What do you see?"}
+                ]}
+            ]
+        })");
+        JsonVal out_on, out_off;
+        std::string err;
+        std::vector<std::string> w_on, w_off;
+        check(anthropic::translate_request(in, out_on, err, w_on, true, /*vision_enabled=*/true),
+              "anthropic vision on: tool_result with image translates cleanly");
+        const auto& tool = out_on.at("messages").arr[2];
+        const auto& tc = tool.at("content");
+        check(tool.at("role").str == "tool" && tool.at("tool_call_id").str == "toolu_01" &&
+              tc.type == JsonVal::Array && tc.arr.size() == 3 &&
+              tc.arr[0].at("type").str == "text" && tc.arr[0].at("text").str == "Captured:\n" &&
+              tc.arr[1].at("type").str == "image_url" &&
+              tc.arr[1].at("image_url").at("url").str == "data:image/png;base64,iVBORw0KGgo=" &&
+              tc.arr[2].at("type").str == "text" && tc.arr[2].at("text").str == "\ndone" && w_on.empty(),
+              "anthropic vision on: tool_result image becomes an image_url part between its texts");
+        check(out_on.at("messages").arr[3].at("role").str == "user" &&
+              out_on.at("messages").arr[3].at("content").str == "What do you see?",
+              "anthropic vision on: user text after tool_result stays a separate user turn");
+        check(anthropic::translate_request(in, out_off, err, w_off, true, /*vision_enabled=*/false) &&
+                  out_off.at("messages").arr[2].at("content").type == JsonVal::String &&
+                  out_off.at("messages").arr[2].at("content").str ==
+                      std::string("Captured:\n") + proto::kImageOmitted + "\ndone",
+              "anthropic vision off: tool_result image keeps the text placeholder");
+
+        JsonVal bad = JsonParser::parse(R"({"model":"qwen4","max_tokens":8,"messages":[{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"t","content":[{"type":"image","source":{"type":"url","url":"https://x/y.png"}}]}]}]})");
+        check(!anthropic::translate_request(bad, out_on, err, w_on, true, /*vision_enabled=*/true) &&
+                  has_substr(err, "messages.0.content: image.source.url only supports inline data:image"),
+              "anthropic vision on: remote tool_result image URL fails closed");
+
+        JsonVal text_only = JsonParser::parse(R"({"model":"qwen4","max_tokens":8,"messages":[{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"t","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}]}]})");
+        check(anthropic::translate_request(text_only, out_on, err, w_on, true, /*vision_enabled=*/true) &&
+                  out_on.at("messages").arr[0].at("content").type == JsonVal::String &&
+                  out_on.at("messages").arr[0].at("content").str == "a\nb",
+              "anthropic vision on: text-only tool_result stays a plain string");
+    }
+    {
+        JsonVal in = JsonParser::parse(R"({
+            "model": "qwen4",
+            "input": [
+                {"type": "message", "role": "user", "content": "Take a screenshot"},
+                {"type": "function_call", "call_id": "call_1", "name": "shot", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": [
+                    {"type": "input_text", "text": "Captured:"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}
+                ]},
+                {"type": "function_call_output", "call_id": "call_2", "output": "plain"}
+            ]
+        })");
+        JsonVal out_on, out_off;
+        std::string err;
+        std::vector<std::string> warnings;
+        std::set<std::string> custom_tools;
+        check(responses::translate_request(in, out_on, err, warnings, custom_tools, /*vision_enabled=*/true),
+              "responses vision on: function_call_output with image translates cleanly");
+        const auto& tool = out_on.at("messages").arr[2];
+        const auto& tc = tool.at("content");
+        check(tool.at("role").str == "tool" && tool.at("tool_call_id").str == "call_1" &&
+              tc.type == JsonVal::Array && tc.arr.size() == 2 &&
+              tc.arr[0].at("text").str == "Captured:" && tc.arr[1].at("type").str == "image_url" &&
+              tc.arr[1].at("image_url").at("url").str == "data:image/png;base64,iVBORw0KGgo=",
+              "responses vision on: function_call_output image becomes an image_url part");
+        check(out_on.at("messages").arr[3].at("content").type == JsonVal::String &&
+              out_on.at("messages").arr[3].at("content").str == "plain",
+              "responses vision on: text-only function_call_output stays a plain string");
+        check(responses::translate_request(in, out_off, err, warnings, custom_tools, /*vision_enabled=*/false) &&
+                  out_off.at("messages").arr[2].at("content").type == JsonVal::String &&
+                  has_substr(out_off.at("messages").arr[2].at("content").str, proto::kImageOmitted),
+              "responses vision off: function_call_output image keeps the text placeholder");
+    }
+
     // 4. Capabilities parser reads vision & vision_vram_mib
     {
         agent::ServerCapabilities cap;
@@ -665,10 +755,66 @@ void test_vision_protocols_and_vram_sizing() {
     }
 }
 
+static void test_responses_format_and_sampling() {
+    JsonVal out;
+    std::string err;
+    std::vector<std::string> warnings;
+    std::set<std::string> custom_tools;
+    const auto translate = [&](const char* body) {
+        warnings.clear();
+        err.clear();
+        return responses::translate_request(JsonParser::parse(body), out, err, warnings, custom_tools);
+    };
+    for (const char* body : {R"({"input":"hi"})", R"({"input":"hi","text":{"format":null}})",
+                             R"({"input":"hi","text":{"format":{"type":"text"}}})"}) {
+        check(translate(body) && !out.has("response_format") && warnings.empty(),
+              "responses: plain text needs no response_format or warning");
+    }
+    check(translate(R"({"input":"hi","text":{"format":{"type":"json_object"}}})") &&
+              json_stringify(out.at("response_format")) == R"({"type":"json_object"})" && warnings.empty(),
+          "responses: json_object selects chat JSON mode");
+    check(translate(R"({"input":"hi","text":{"format":{
+              "type":"json_schema","name":"answer","schema":{"type":"object"},
+              "strict":true,"description":"An answer"
+          }}})") &&
+              json_stringify(out.at("response_format")) ==
+                  R"({"json_schema":{"description":"An answer","name":"answer","schema":{"type":"object"},"strict":true},"type":"json_schema"})" &&
+              warnings.empty(),
+          "responses: flat JSON schema maps to the chat schema wrapper");
+    for (const char* body : {R"({"input":"hi","text":{"format":{"type":"yaml"}}})",
+                             R"({"input":"hi","text":{"format":{"type":true}}})",
+                             R"({"input":"hi","text":{"format":{}}})",
+                             R"({"input":"hi","text":{"format":"json_object"}})"}) {
+        check(!translate(body) && has_substr(err, "text.format"), "responses: reject invalid text.format");
+    }
+
+    // A non-object `text` must fail closed instead of silently dropping the requested format.
+    for (const char* body : {R"({"input":"hi","text":"json_object"})", R"({"input":"hi","text":7})",
+                             R"({"input":"hi","text":[]})", R"({"input":"hi","text":true})"}) {
+        check(!translate(body) && has_substr(err, "text must be an object"), "responses: reject non-object text");
+    }
+    check(translate(R"({"input":"hi","text":null})") && !out.has("response_format") && warnings.empty(),
+          "responses: null text is the same as no text");
+
+    check(translate(R"({"input":"hi","temperature":0.5,"top_p":0.9,"top_k":12,"min_p":0.1,
+                      "presence_penalty":0.25,"frequency_penalty":0.125,"repetition_penalty":1.25,
+                      "typical_p":1.0,"seed":9007199254740993})") &&
+              out.at("temperature").as_double() == 0.5 && out.at("top_p").as_double() == 0.9 &&
+              out.at("top_k").as_int() == 12 && out.at("min_p").as_double() == 0.1 &&
+              out.at("presence_penalty").as_double() == 0.25 && out.at("frequency_penalty").as_double() == 0.125 &&
+              out.at("repetition_penalty").as_double() == 1.25 && out.at("typical_p").as_double() == 1.0 &&
+              out.at("seed").as_int() == 9007199254740993LL,
+          "responses: forward sampling values without losing seed precision");
+    check(translate(R"({"input":"hi","temperature":"bad","top_p":false,"seed":null})") &&
+              out.at("temperature").type == JsonVal::String && out.at("top_p").type == JsonVal::Bool && !out.has("seed"),
+          "responses: forward invalid sampling types for validation and omit nulls");
+}
+
 int main() {
     test_anthropic_request_translation();
     test_anthropic_sse_and_cache_tokens();
     test_responses_request_and_sse();
+    test_responses_format_and_sampling();
     test_capabilities_auth_duration_and_optouts();
     test_auto_max_seq_sizing();
     test_harness_plans();

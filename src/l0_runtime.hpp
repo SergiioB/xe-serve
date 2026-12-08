@@ -18,8 +18,24 @@ inline void ze_check(ze_result_t r, const char* what) {
     }
 }
 
+
+// GPU LRU routed-expert cache (--moe-cache-slots <N|auto|off>, XE_MOE_CACHE_SLOTS). Opt-in: off keeps every
+// routed expert resident. enabled with slots == 0 means auto-size from free VRAM.
+struct MoeCacheOptions {
+    bool enabled = false;
+    bool global = true;           // --moe-cache-policy global (default) | per-layer (Qwen4)
+    bool rrip = false;            // --moe-cache-policy rrip (RRIP-FP M=5 over the global pool; Qwen4)
+    int  slots = 0;               // slots per layer-equivalent N; 0 = size from free VRAM
+    uint64_t reserve_bytes = 0;   // VRAM auto-sizing leaves free for allocations made after the engine
+    double host_gb = -1.0;        // --moe-host-gb: pinned host RAM for routed experts, in GiB; < 0 = auto
+    double host_share = 1.0;      // fraction of --moe-host-gb that host_gb is (--pp splits it by routed bytes)
+};
+
 class L0Runtime {
 public:
+    using ZexImportExtPtrFn  = ze_result_t (*)(ze_driver_handle_t, void*, size_t);
+    using ZexReleaseExtPtrFn = ze_result_t (*)(ze_driver_handle_t, void*);
+
     ze_driver_handle_t driver_ = nullptr;
     ze_device_handle_t device_ = nullptr;
     ze_context_handle_t context_ = nullptr;
@@ -34,6 +50,8 @@ public:
     uint32_t ip_version_ = 0;
     std::string arch_tag_; // "bmg_g21" (B50/B60/B580), "bmg_g31" (B65/B70), or "" (SPIR-V JIT)
     bool force_spirv_ = false;
+    bool dma_fault_poisoned_ = false;
+    bool try_drain_for_teardown() noexcept;
     mutable bool spirv_notified_ = false;
     uint64_t total_vram_bytes_ = 0;
     bool vram_capped_ = false;
@@ -49,11 +67,52 @@ public:
     UncompressedPolicy uncompressed_policy_ = UncompressedPolicy::Peer;
     bool has_compression_hints_ext_ = false;
 
+    ze_command_list_handle_t copy_cl_   = nullptr; // immediate list on the copy-only queue group (BCS)
+    ze_event_pool_handle_t   copy_pool_ = nullptr;
+    std::vector<ze_event_handle_t> copy_events_;   // host-visible events shared by the compute (CCS) and copy (BCS) lists
+    bool                     copy_probed_ = false;
+
     std::vector<ze_module_handle_t> modules_;
     std::unordered_map<std::string, ze_kernel_handle_t> kernels_;
     std::unordered_map<ze_kernel_handle_t, std::string> kernel_names_;
     std::vector<void*> device_allocs_;
     std::vector<void*> host_allocs_;
+    ZexImportExtPtrFn  zex_import_ext_ptr_  = nullptr;
+    ZexReleaseExtPtrFn zex_release_ext_ptr_ = nullptr;
+    bool               zex_import_probed_   = false;
+    std::vector<std::pair<void*, size_t>> imported_host_allocs_;
+
+    // Hardware-MMU Unified Paged KV pool (Level-Zero virtual memory, 2 MiB chunks, strict 1-to-1 ownership).
+    // Each VirtualRange owns a fixed GPU virtual address [va_base, va_base + reserved_bytes) so recorded
+    // replay command lists never need re-recording when physical pages are mapped or reclaimed on idle slots.
+    struct VmemRange {
+        void* va_base = nullptr;
+        size_t reserved_bytes = 0;
+        size_t mapped_chunks = 0;
+        std::vector<int> chunk_ids; // -1 when unmapped, else index into vmem_phys_
+    };
+    bool vmem_ready_ = false;
+    size_t vmem_chunk_bytes_ = 0;
+    size_t vmem_max_chunks_ = 0;
+    std::vector<ze_physical_mem_handle_t> vmem_phys_;
+    std::vector<int> vmem_free_chunks_;
+    std::vector<VmemRange> vmem_ranges_;
+
+    bool vmem_init(size_t pool_bytes);
+    int vmem_reserve(size_t bytes, void** out_va);
+    size_t vmem_needed_chunks(int range_id, size_t byte_end) const;
+    size_t vmem_available_chunks() const {
+        if (!vmem_ready_) return 0;
+        size_t unalloc = (vmem_phys_.size() < vmem_max_chunks_) ? (vmem_max_chunks_ - vmem_phys_.size()) : 0;
+        return unalloc + vmem_free_chunks_.size();
+    }
+    size_t vmem_used_chunks() const {
+        return vmem_phys_.size() >= vmem_free_chunks_.size() ? (vmem_phys_.size() - vmem_free_chunks_.size()) : 0;
+    }
+    size_t vmem_max_chunks() const { return vmem_max_chunks_; }
+    size_t vmem_chunk_bytes() const { return vmem_chunk_bytes_; }
+    bool vmem_ensure_mapped(int range_id, size_t byte_end);
+    size_t vmem_unmap_all(int range_id);
 
     // Zero-skew GPU kernel timestamp profiler (enabled via XE_SERVE_TS_PROFILE=1)
     bool ts_enabled_ = false;
@@ -92,10 +151,40 @@ public:
                                    const std::string& jit_build_flags = "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
     void check_vram_budget(size_t extra_bytes, const char* what) const;
     ze_kernel_handle_t get_kernel(ze_module_handle_t mod, const std::string& name);
+    ze_kernel_handle_t try_get_kernel(ze_module_handle_t mod, const std::string& name);
 
     void* alloc_device(size_t bytes, size_t align = 64);
     void* alloc_device_peer(size_t bytes, size_t align = 64); // peer-written: UNCOMPRESSED unless XE_UNCOMPRESSED=none
     void* alloc_host(size_t bytes, size_t align = 64);
+    void* alloc_host_cached(size_t bytes, size_t align = 64);
+    void free_host(void* ptr);
+    void free_device(void* ptr, size_t bytes);   // returns a device allocation (and its bytes in alloc_device_bytes_) made by alloc_device*
+    void* alloc_imported_host(size_t bytes);
+    void  free_imported_host(void* ptr, size_t bytes = 0);
+
+    // Dedicated copy engine (BCS, a copy-only queue group): an immediate list that runs host->device
+    // copies beside the compute list (CCS). init_copy_engine() returns false when the device has no copy-only
+    // group; callers then fall back to h2d() on the compute list, which orders itself.
+    // The caller owns the event protocol; both lists are in order, so one event covers every earlier command:
+    //   h2d_bcs(dst, src, n, ev)   queues a copy on the BCS list; `ev` (or null) is signalled when that copy finishes
+    //   bcs_wait(ev)               the BCS list stalls until `ev` is signalled (typically by ccs_barrier_signal)
+    //   ccs_wait(ev)               the CCS list stalls until `ev` is signalled (typically by an h2d_bcs copy)
+    //   ccs_barrier_signal(ev)     `ev` is signalled once every earlier CCS command has finished
+    //   event_host_reset(ev)       only while no queued command still refers to `ev` (both lists idle or drained past it)
+    // Waiting on an event before its signal is queued is legal. Events 0..n_events-1 are copy_event(i).
+    bool init_copy_engine(uint32_t n_events);
+    bool has_copy_engine() const { return copy_cl_ != nullptr; }
+    ze_event_handle_t copy_event(uint32_t i) const { return copy_events_.at(i); }
+    void event_host_reset(ze_event_handle_t ev);
+    void event_host_sync(ze_event_handle_t ev);   // blocks the host until `ev` is signalled (it must already be queued to signal)
+    void h2d_bcs(void* dst_dev, const void* src_host, size_t bytes, ze_event_handle_t signal_or_null);
+    void d2h_bcs(void* dst_host, const void* src_dev, size_t bytes, ze_event_handle_t signal_or_null);
+    void bcs_barrier_signal(ze_event_handle_t ev);
+    bool create_host_event_pair(ze_event_pool_handle_t& pool, ze_event_handle_t& ev0, ze_event_handle_t& ev1);
+    void bcs_wait(ze_event_handle_t ev);
+    void ccs_wait(ze_event_handle_t ev);
+    void ccs_barrier_signal(ze_event_handle_t ev);
+    void sync_bcs();
 
     void h2d(void* dst_dev, const void* src_host, size_t bytes);
     void d2h(void* dst_host, const void* src_dev, size_t bytes);

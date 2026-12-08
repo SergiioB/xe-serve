@@ -1,4 +1,5 @@
 #include "http_server.hpp"
+#include "thinking_budget.hpp"
 #include "qwen4_vision.hpp"
 #include "anthropic_api.hpp"
 #include "gemma_tool_format.hpp"
@@ -80,20 +81,48 @@ std::string build_cors_headers(const std::string& cors_origin) {
 }
 
 bool send_http_body(int fd, int status, const char* status_text, const std::string& body,
-                    const std::string& cors_origin, const char* content_type, bool keep_alive = false) {
+                    const std::string& cors_origin, const char* content_type, bool keep_alive = false,
+                    const std::string& extra_headers = "") {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status << " " << status_text << "\r\n"
         << "Content-Type: " << content_type << "\r\n"
         << "Content-Length: " << body.size() << "\r\n"
         << build_cors_headers(cors_origin)
+        << extra_headers
         << (keep_alive ? "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=100\r\n" : "Connection: close\r\n")
         << "\r\n" << body;
     return send_str(fd, oss.str());
 }
 
 bool send_http_json(int fd, int status, const char* status_text, const std::string& body,
-                    const std::string& cors_origin, bool keep_alive = false) {
-    return send_http_body(fd, status, status_text, body, cors_origin, "application/json; charset=utf-8", keep_alive);
+                    const std::string& cors_origin, bool keep_alive = false,
+                    const std::string& extra_headers = "") {
+    return send_http_body(fd, status, status_text, body, cors_origin, "application/json; charset=utf-8",
+                          keep_alive, extra_headers);
+}
+
+const char* prefix_cache_status_str(PrefixCacheResult r) {
+    switch (r) {
+        case PrefixCacheResult::Live:     return "live";
+        case PrefixCacheResult::Snapshot: return "snapshot";
+        case PrefixCacheResult::Miss:     return "miss";
+        default:                          return "disabled";
+    }
+}
+
+std::string build_cache_headers(const GenerateStats& st) {
+    if (st.prefix_result == PrefixCacheResult::Disabled) return "";
+    std::string h;
+    h += "X-Xe-Cache-Status: ";
+    h += prefix_cache_status_str(st.prefix_result);
+    h += "\r\nX-Xe-Cache-Matched: " + std::to_string(st.cached_tokens) + "\r\n";
+    if (st.prefix_result == PrefixCacheResult::Miss && st.cache_miss_pos >= 0) {
+        h += "X-Xe-Cache-Miss-Pos: " + std::to_string(st.cache_miss_pos) + "\r\n";
+        if (!st.cache_miss_reason.empty()) {
+            h += "X-Xe-Cache-Miss-Reason: " + st.cache_miss_reason + "\r\n";
+        }
+    }
+    return h;
 }
 
 void send_http_error(int fd, int status, const char* status_text, const std::string& message,
@@ -926,8 +955,16 @@ void parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEff
 // Applies per-request sampling overrides. Returns false (with a client-facing reason) on values the
 // sampler could not honour, instead of silently substituting a different distribution.
 bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& defaults, xe2::SamplingParams& s,
-                              std::string& err) {
+                              std::string& err, bool strict_types) {
     s = defaults;
+    if (strict_types) {
+        for (const char* key : {"temperature", "top_p", "top_k", "seed"}) {
+            if (body.has(key) && body.at(key).type != JsonVal::Null && body.at(key).type != JsonVal::Number) {
+                err = std::string(key) + " must be a number";
+                return false;
+            }
+        }
+    }
     if (body.has("temperature") && body.at("temperature").type == JsonVal::Number) {
         double t = body.at("temperature").as_double(defaults.temperature);
         if (!std::isfinite(t)) { err = "temperature must be a finite number"; return false; }
@@ -989,25 +1026,42 @@ std::vector<std::string> parse_stop_strings(const JsonVal& body) {
 std::string build_timings_json(const GenerateStats& st) {
     int new_prompt_toks = std::max(0, st.prompt_tokens - st.cached_tokens);
     double pre_tps = (st.prefill_ms > 0.0) ? (1000.0 * (new_prompt_toks > 0 ? new_prompt_toks : st.prompt_tokens) / st.prefill_ms) : 0.0;
-    double dec_tps = (st.decode_ms > 0.0) ? (1000.0 * st.completion_tokens / st.decode_ms) : 0.0;
+    const int decoded = st.decode_tokens();
+    double dec_tps = (decoded > 0 && st.decode_ms > 0.0) ? (1000.0 * decoded / st.decode_ms) : 0.0;
     char buf[512];
+    std::string json;
     if (st.spec_drafted > 0) {
         double acc = 100.0 * (double)st.spec_accepted / (double)st.spec_drafted;
         std::snprintf(buf, sizeof(buf),
             "{\"prompt_n\":%d,\"prompt_ms\":%.2f,\"prompt_per_second\":%.2f,"
             "\"predicted_n\":%d,\"predicted_ms\":%.2f,\"predicted_per_second\":%.2f,"
-            "\"spec_drafted\":%d,\"spec_accepted\":%d,\"spec_accept_rate\":%.2f}",
+            "\"spec_drafted\":%d,\"spec_accepted\":%d,\"spec_accept_rate\":%.2f",
             st.prompt_tokens, st.prefill_ms, pre_tps,
             st.completion_tokens, st.decode_ms, dec_tps,
             st.spec_drafted, st.spec_accepted, acc);
+        json = buf;
+        if (st.spec_batched_steps > 0)
+            json += ",\"spec_batched_steps\":" + std::to_string(st.spec_batched_steps);
     } else {
         std::snprintf(buf, sizeof(buf),
             "{\"prompt_n\":%d,\"prompt_ms\":%.2f,\"prompt_per_second\":%.2f,"
-            "\"predicted_n\":%d,\"predicted_ms\":%.2f,\"predicted_per_second\":%.2f}",
+            "\"predicted_n\":%d,\"predicted_ms\":%.2f,\"predicted_per_second\":%.2f",
             st.prompt_tokens, st.prefill_ms, pre_tps,
             st.completion_tokens, st.decode_ms, dec_tps);
+        json = buf;
     }
-    return std::string(buf);
+    if (st.prefix_result != PrefixCacheResult::Disabled) {
+        json += ",\"cache_status\":\"";
+        json += prefix_cache_status_str(st.prefix_result);
+        json += "\",\"cache_matched\":" + std::to_string(st.cached_tokens);
+        if (st.prefix_result == PrefixCacheResult::Miss && st.cache_miss_pos >= 0) {
+            json += ",\"cache_miss_pos\":" + std::to_string(st.cache_miss_pos);
+            if (!st.cache_miss_reason.empty()) {
+                json += ",\"cache_miss_reason\":" + json_escape(st.cache_miss_reason);
+            }
+        }
+    }
+    return json + '}';
 }
 
 // Holdback filter ensuring stop strings spanning multiple tokens NEVER leak their prefix.
@@ -1114,17 +1168,24 @@ struct PrepError {
 // that share the block but differ in the user turn restore the Tier-2 prefix-cache state at the split.
 static int chat_system_prefix_tokens(const Tokenizer& tok, const std::string& model_family,
                                      const std::vector<ChatMessage>& msgs, const ChatTemplateOptions& opt,
-                                     const std::vector<int32_t>& full_ids) {
+                                     const std::vector<int32_t>& full_ids, int explicit_bp_msg_idx = -1) {
+    auto encode_prefix_n = [&](size_t n_msgs) -> int {
+        if (n_msgs == 0 || n_msgs >= msgs.size()) return 0;
+        ChatTemplateOptions head_opt = opt;
+        head_opt.add_generation_prompt = false;
+        const std::vector<int32_t> head = tok.encode_chat(
+            model_family, std::vector<ChatMessage>(msgs.begin(), msgs.begin() + (ptrdiff_t)n_msgs), head_opt);
+        if (head.empty() || head.size() >= full_ids.size()) return 0;
+        if (std::memcmp(head.data(), full_ids.data(), head.size() * sizeof(int32_t)) != 0) return 0;
+        return (int)head.size();
+    };
+    if (explicit_bp_msg_idx >= 0 && (size_t)(explicit_bp_msg_idx + 1) < msgs.size()) {
+        int bp_tok = encode_prefix_n((size_t)(explicit_bp_msg_idx + 1));
+        if (bp_tok > 0) return bp_tok;
+    }
     size_t n_sys = 0;
     while (n_sys < msgs.size() && (msgs[n_sys].role == "system" || msgs[n_sys].role == "developer")) ++n_sys;
-    if (n_sys == 0 || n_sys >= msgs.size()) return 0;
-    ChatTemplateOptions head_opt = opt;
-    head_opt.add_generation_prompt = false;
-    const std::vector<int32_t> head = tok.encode_chat(
-        model_family, std::vector<ChatMessage>(msgs.begin(), msgs.begin() + (ptrdiff_t)n_sys), head_opt);
-    if (head.empty() || head.size() >= full_ids.size()) return 0;
-    if (std::memcmp(head.data(), full_ids.data(), head.size() * sizeof(int32_t)) != 0) return 0;
-    return (int)head.size();
+    return encode_prefix_n(n_sys);
 }
 
 // Validates an OpenAI-shaped body and renders its prompt. All failures are client errors (HTTP 400).
@@ -1137,7 +1198,8 @@ struct StructuredVocabCache {
 bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, const JsonVal& jbody, bool is_chat,
                             bool count_only, PreparedChat& p, PrepError& e,
                             StructuredVocabCache* vocab_cache = nullptr,
-                            bool allow_prompt_ids = true, bool allow_empty_prompt = false) {
+                            bool allow_prompt_ids = true, bool allow_empty_prompt = false,
+                            bool strict_sampling_types = false) {
     p.is_chat = is_chat;
     p.stream = jbody.has("stream") && jbody.at("stream").as_bool(false);
     if (jbody.has("stream_options") && jbody.at("stream_options").type == JsonVal::Object) {
@@ -1147,6 +1209,14 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
 
     p.chat_opt.add_generation_prompt = true;
     parse_thinking_options(jbody, cfg.default_thinking, cfg.default_reasoning_effort, p.chat_opt);
+    int req_think_budget = -1;
+    if (!xe2::parse_thinking_token_budget(jbody, cfg.default_thinking_token_budget, req_think_budget, e.message)) {
+        return false;
+    }
+    if (req_think_budget == 0) {
+        p.chat_opt.enable_thinking = false;
+        p.chat_opt.effort = ThinkEffort::Off;
+    }
     if (is_chat && jbody.has("functions") && jbody.at("functions").type == JsonVal::Array && !jbody.at("functions").arr.empty()) {
         e.message = "Legacy 'functions' / 'function_call' are not supported by xe-serve; use OpenAI 'tools' / 'tool_choice' instead.";
         return false;
@@ -1161,6 +1231,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             return false;
         }
         std::vector<ChatMessage> msgs;
+        std::vector<std::pair<size_t, size_t>> msg_images; // per message: [first, count) into greq.images
         const auto& jmsgs = jbody.at("messages");
         for (size_t mi = 0; mi < jmsgs.arr.size(); ++mi) {
             const auto& jm = jmsgs.arr[mi];
@@ -1177,6 +1248,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                             "]: expected system, user, assistant, tool or developer";
                 return false;
             }
+            const size_t first_image = greq.images.size();
             if (jm.has("content")) {
                 std::string cerr;
                 if (!extract_message_content(jm.at("content"), cfg.vision, cfg.vision_probe, m, greq.images, cerr)) {
@@ -1184,6 +1256,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                     return false;
                 }
             }
+            msg_images.emplace_back(first_image, greq.images.size() - first_image);
             if (m.role == "assistant") {
                 // Prior-turn reasoning is rendered back into the template; `reasoning` wins
                 // over the deprecated `reasoning_content` spelling.
@@ -1212,7 +1285,22 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             e.message = ex.what();
             return false;
         }
-        greq.system_prefix_tokens = chat_system_prefix_tokens(tok, cfg.model_family, msgs, p.chat_opt, greq.prompt_ids);
+        if (!greq.images.empty()) {
+            // The vision encoder pairs images with <|image_pad|> runs by position, so images follow the
+            // rendered order (tool turns may be reordered to match assistant.tool_calls[].id).
+            std::vector<RequestImage> rendered;
+            rendered.reserve(greq.images.size());
+            for (size_t mi : tok.chat_image_message_order(cfg.model_family, msgs, p.chat_opt)) {
+                const auto [first, count] = msg_images[mi];
+                for (size_t k = 0; k < count; ++k) rendered.push_back(std::move(greq.images[first + k]));
+            }
+            greq.images = std::move(rendered);
+        }
+        int explicit_bp = -1;
+        if (jbody.has("_xe_cache_breakpoint_msg_idx") && jbody.at("_xe_cache_breakpoint_msg_idx").type == JsonVal::Number) {
+            explicit_bp = (int)jbody.at("_xe_cache_breakpoint_msg_idx").as_int(-1);
+        }
+        greq.system_prefix_tokens = chat_system_prefix_tokens(tok, cfg.model_family, msgs, p.chat_opt, greq.prompt_ids, explicit_bp);
     } else {
         if (!xe2::parse_completion_prompt(tok, jbody, allow_prompt_ids, greq.prompt_ids, e.message)) {
             return false;
@@ -1243,13 +1331,26 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         return false;
     }
     greq.max_tokens = (max_tok64 > (int64_t)avail) ? avail : (int)max_tok64;
-    if (!parse_sampling_overrides(jbody, cfg.default_sampling, greq.sampling, e.message) ||
+    if (!parse_sampling_overrides(jbody, cfg.default_sampling, greq.sampling, e.message, strict_sampling_types) ||
         !xe2::parse_logprobs(jbody, is_chat, greq.sampling, e.message)) return false;
     greq.stop_strings = parse_stop_strings(jbody);
     greq.stop_on_eos = true;
+    {
+        const PromptReasoning prompt_reasoning = is_chat ? tok.chat_prompt_reasoning(cfg.model_family, p.chat_opt) : PromptReasoning::None;
+        const bool starts_in_thinking = prompt_reasoning == PromptReasoning::Open;
+        Tokenizer::ReasoningSplitter rsplit_tb(cfg.model_family, prompt_reasoning);
+        greq.thinking_token_budget = req_think_budget;
+        greq.starts_in_thinking = starts_in_thinking;
+        greq.thinking_open_id = rsplit_tb.start_tag().empty() ? -1 : tok.token_to_id(rsplit_tb.start_tag());
+        greq.thinking_close_id = rsplit_tb.end_tag().empty() ? -1 : tok.token_to_id(rsplit_tb.end_tag());
+        // Tool requests: a tool call that starts before </think> also ends the reasoning block (#48).
+        greq.thinking_tool_call_id =
+            (p.tools_enabled && rsplit_tb.start_tag() == "<think>") ? tok.token_to_id("<tool_call>") : -1;
+    }
     if (vocab_cache) {
-        const bool starts_in_thinking = is_chat && tok.chat_prompt_opens_thinking(cfg.model_family, p.chat_opt);
-        Tokenizer::ReasoningSplitter rsplit(cfg.model_family, starts_in_thinking);
+        const PromptReasoning prompt_reasoning = is_chat ? tok.chat_prompt_reasoning(cfg.model_family, p.chat_opt) : PromptReasoning::None;
+        const bool starts_in_thinking = prompt_reasoning == PromptReasoning::Open;
+        Tokenizer::ReasoningSplitter rsplit(cfg.model_family, prompt_reasoning);
         try {
             const auto format = xe2::parse_response_format(jbody);
             if (format.grammar) {
@@ -1295,16 +1396,16 @@ struct GenResult {
 // Runs generation for a prepared request: token stream -> UTF-8 decode -> reasoning split ->
 // stop strings (visible text only) -> tool-call parsing -> sink events.
 GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, const GenerateFn& generate_fn,
-                         PreparedChat& p, int cfd, const GenSink& sink) {
+                         PreparedChat& p, int cfd, const GenSink& sink, xe2::HttpMetricsRegistry& metrics) {
     GenResult r;
     const bool is_chat = p.is_chat;
     const bool tools_enabled = p.tools_enabled;
-    // Derived from the code that actually builds the prompt (not a hardcoded family list):
-    // true only when the generation prompt leaves an open reasoning block.
-    const bool starts_in_thinking = is_chat && tok.chat_prompt_opens_thinking(cfg.model_family, p.chat_opt);
+    // Open: generation starts inside a reasoning block. Closed: the prompt already closed it (thinking off).
+    const PromptReasoning prompt_reasoning = is_chat ? tok.chat_prompt_reasoning(cfg.model_family, p.chat_opt) : PromptReasoning::None;
 
     Tokenizer::StreamDecoder sdec(tok, /*skip_special=*/false);
-    Tokenizer::ReasoningSplitter rsplit(cfg.model_family, starts_in_thinking);
+    Tokenizer::ReasoningSplitter rsplit(cfg.model_family, prompt_reasoning);
+    rsplit.set_tool_call_token(p.greq.thinking_tool_call_id);
     StopStringFilter stop_filter(p.greq.stop_strings);
     const bool gemma = (cfg.model_family == "gemma4");
     ToolCallStreamParser tool_parser(p.tool_schemas, gemma,
@@ -1387,6 +1488,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
         return stop_requested() || peer_disconnected();
     };
 
+    p.greq.on_generated_token = [&metrics] { metrics.record_live_token(); };
     try {
         r.stats = generate_fn(p.greq, [&](int32_t tid, const xe2::TokenLogprobInfo* info) -> bool {
             if (stop_requested()) return false;
@@ -1482,17 +1584,18 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
     ChatTemplateOptions think_opt;
     think_opt.enable_thinking = true;
     think_opt.effort = ThinkEffort::High;
-    const bool reasoning = tok.chat_prompt_opens_thinking(cfg.model_family, think_opt);
+    const bool reasoning = tok.chat_prompt_reasoning(cfg.model_family, think_opt) == PromptReasoning::Open;
     const bool tools = family_supports_tools(cfg.model_family, tok);
     char idle[32];
     std::snprintf(idle, sizeof(idle), "%.0f", cfg.idle_exit_seconds > 0 ? cfg.idle_exit_seconds : 0.0);
-    const bool is_qwen4 = (cfg.model_family == "qwen4_moe" || cfg.model_family == "qwen4_moe_text" || cfg.model_family == "qwen4");
+    const bool is_qwen4 = (cfg.model_family == "qwen4_moe" || cfg.model_family == "qwen4_moe_text" || cfg.model_family == "qwen4_exp" || cfg.model_family == "qwen4_exp_text" || cfg.model_family == "qwen4");
     const std::string efforts_json = !reasoning ? "[]"
         : (is_qwen4 ? "[\"off\",\"low\",\"high\",\"xhigh\"]" : "[\"off\",\"high\"]");
     const ThinkEffort eff_def = (!reasoning || !cfg.default_thinking) ? ThinkEffort::Off : cfg.default_reasoning_effort;
     return std::string("{\"object\":\"capabilities\"") +
            ",\"protocols\":[\"chat\",\"completions\",\"messages\",\"responses\"]" +
-           ",\"endpoints\":[\"/v1/chat/completions\",\"/v1/completions\",\"/v1/messages\",\"/v1/messages/count_tokens\",\"/v1/responses\",\"/v1/models\",\"/v1/capabilities\",\"/health\"]" +
+           ",\"endpoints\":[\"/v1/chat/completions\",\"/v1/completions\",\"/v1/messages\",\"/v1/messages/count_tokens\","
+           "\"/v1/responses\",\"/v1/models\",\"/v1/capabilities\",\"/health\",\"/metrics\",\"/tokenize\",\"/detokenize\"]" +
            ",\"model\":" + json_escape(cfg.model_id) +
            ",\"family\":" + json_escape(cfg.model_family) +
            ",\"max_seq\":" + std::to_string(cfg.max_seq) +
@@ -1799,7 +1902,7 @@ int run_openai_http_server(
                     };
                 }
 
-                GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink);
+                GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink, *metrics);
                 heartbeat.stop();
                 if (gen.failed) {
                     send_server_error(gen.error);
@@ -1891,7 +1994,8 @@ int run_openai_http_server(
                                ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) + "}}," +
                                "\"timings\":" + build_timings_json(stats) + "}";
                     }
-                    reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive) && keep_alive;
+                    reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive,
+                                            build_cache_headers(stats)) && keep_alive;
                 }
                 return;
             }
@@ -1964,7 +2068,7 @@ int run_openai_http_server(
                     return send_ev(asm_msg.tool_use(xe2::proto::ToolCallOut{tc.id, tc.name, tc.arguments_json}));
                 };
 
-                GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink);
+                GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink, *metrics);
                 heartbeat.stop();
                 if (gen.failed) {
                     if (stream) send_str(cfd, xe2::anthropic::MessageAssembler::error_event("api_error", gen.error));
@@ -1983,7 +2087,7 @@ int run_openai_http_server(
                     send_str(cfd, asm_msg.finish(stop_reason, stop_seq, usage));
                 } else {
                     reused = send_http_json(cfd, 200, "OK", asm_msg.message_json(stop_reason, stop_seq, usage),
-                                            cfg.cors_origin, keep_alive) && keep_alive;
+                                            cfg.cors_origin, keep_alive, build_cache_headers(gen.stats)) && keep_alive;
                 }
                 return;
             }
@@ -2008,7 +2112,9 @@ int run_openai_http_server(
                 log_warnings("responses", warnings);
                 PreparedChat prep;
                 PrepError perr;
-                if (!prepare_openai_request(cfg, tok, chat_body, /*is_chat=*/true, /*count_only=*/false, prep, perr, &structured_vocab_cache)) {
+                if (!prepare_openai_request(cfg, tok, chat_body, /*is_chat=*/true, /*count_only=*/false, prep, perr,
+                                            &structured_vocab_cache, /*allow_prompt_ids=*/true,
+                                            /*allow_empty_prompt=*/false, /*strict_sampling_types=*/true)) {
                     if (perr.context_overflow) {
                         send_openai_error(cfd, 400, xe2::responses::context_exceeded_message(perr.prompt_tokens, cfg.max_seq - 1),
                                           "invalid_request_error", "context_length_exceeded", cfg.cors_origin);
@@ -2053,7 +2159,7 @@ int run_openai_http_server(
                     return send_ev(asm_resp.tool_call(xe2::proto::ToolCallOut{tc.id, tc.name, tc.arguments_json}));
                 };
 
-                GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink);
+                GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink, *metrics);
                 heartbeat.stop();
                 if (gen.failed) {
                     if (stream) send_str(cfd, asm_resp.failed(gen.error));
