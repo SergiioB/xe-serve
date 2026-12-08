@@ -69,12 +69,12 @@ std::optional<GuidanceDocument> GuidanceLoader::parse_document(const fs::path& p
     doc.path = path.string();
     doc.content = content;
 
-    std::regex status_re(R"(\*\*Record status:\*\* (.*?))");
-    std::regex version_re(R"(\*\*Version:\*\* (.*?))");
-    std::regex owner_re(R"(\*\*Responsible owner:\*\* (.*?))");
-    std::regex created_re(R"(\*\*Created:\*\* (.*?))");
-    std::regex updated_re(R"(\*\*Last updated:\*\* (.*?))");
-    std::regex scope_re(R"(\*\*Scope:\*\* (.*?))");
+    std::regex status_re(R"(\*\*Record status:\*\*\s+(.*))");
+    std::regex version_re(R"(\*\*Version:\*\*\s+(.*))");
+    std::regex owner_re(R"(\*\*Responsible owner:\*\*\s+(.*))");
+    std::regex created_re(R"(\*\*Created:\*\*\s+(.*))");
+    std::regex updated_re(R"(\*\*Last updated:\*\*\s+(.*))");
+    std::regex scope_re(R"(\*\*Scope:\*\*\s+(.*))");
 
     std::smatch match;
 
@@ -127,9 +127,9 @@ std::optional<GuidanceIndex> GuidanceLoader::parse_index(const fs::path& path) {
 
     GuidanceIndex index;
 
-    std::regex version_re(R"(\*\*Version:\*\* (.*?))");
-    std::regex owner_re(R"(\*\*Responsible owner:\*\* (.*?))");
-    std::regex scope_re(R"(\*\*Scope:\*\* (.*?))");
+    std::regex version_re(R"(\*\*Version:\*\*\s+(.*))");
+    std::regex owner_re(R"(\*\*Responsible owner:\*\*\s+(.*))");
+    std::regex scope_re(R"(\*\*Scope:\*\*\s+(.*))");
 
     std::smatch match;
 
@@ -166,11 +166,13 @@ bool GuidanceLoader::validate_dependencies(const GuidanceSet& guidance_set) {
 }
 
 bool GuidanceLoader::has_circular_dependencies(const GuidanceSet& guidance_set) {
+    // Build dependency graph
     std::map<std::string, std::vector<std::string>> graph;
     for (const auto& [path, doc] : guidance_set.documents) {
         graph[path] = doc.dependencies;
     }
 
+    // DFS with 3-color marking: 0=white (unvisited), 1=gray (in stack), 2=black (done)
     std::map<std::string, int> state;
     for (const auto& [path, _] : guidance_set.documents) {
         state[path] = 0;
@@ -178,21 +180,28 @@ bool GuidanceLoader::has_circular_dependencies(const GuidanceSet& guidance_set) 
 
     std::function<bool(const std::string&)> dfs = [&](const std::string& node) -> bool {
         if (state[node] == 1) {
+            // Back edge found - circular dependency
             return true;
         }
         if (state[node] == 2) {
+            // Already fully processed, no cycle through this node
             return false;
         }
 
-        state[node] = 1;
-        for (const auto& neighbor : graph[node]) {
-            if (graph.find(neighbor) != graph.end()) {
-                if (dfs(neighbor)) {
-                    return true;
+        state[node] = 1;  // Mark as gray (in current DFS path)
+        
+        auto it = graph.find(node);
+        if (it != graph.end()) {
+            for (const auto& neighbor : it->second) {
+                if (graph.find(neighbor) != graph.end()) {
+                    if (dfs(neighbor)) {
+                        return true;
+                    }
                 }
             }
         }
-        state[node] = 2;
+        
+        state[node] = 2;  // Mark as black (fully processed)
         return false;
     };
 
