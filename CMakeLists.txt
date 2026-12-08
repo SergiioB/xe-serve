@@ -5,6 +5,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(Threads REQUIRED)
 
+# GoogleTest for testing
+find_package(GTest REQUIRED)
+include(GoogleTest)
+enable_testing()
+
 add_executable(xe-serve
     src/l0_runtime.cpp
     src/safetensors.cpp
@@ -21,8 +26,20 @@ add_executable(xe-serve
     src/qwen4_dflash2.cpp
     src/inkling2_model.cpp
     src/inkling2_dspark.cpp
+    src/guidance.cpp
     src/main.cpp
 )
 target_include_directories(xe-serve PRIVATE src)
 target_compile_options(xe-serve PRIVATE -O3 -Wall -Wextra)
 target_link_libraries(xe-serve PRIVATE ze_loader Threads::Threads)
+
+# Test executable
+add_executable(test_guidance
+    tests/test_guidance_injection.cpp
+    src/guidance.cpp
+)
+target_include_directories(test_guidance PRIVATE src)
+target_compile_options(test_guidance PRIVATE -O3 -Wall -Wextra)
+target_link_libraries(test_guidance PRIVATE GTest::GTest GTest::Main Threads::Threads)
+
+gtest_discover_tests(test_guidance)
