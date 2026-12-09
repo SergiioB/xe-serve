@@ -9,7 +9,7 @@
 using namespace xe2;
 
 int main() {
-    auto metrics = std::make_shared<HttpMetricsRegistry>([] { return 99; });
+    auto metrics = std::make_shared<HttpMetricsRegistry>([] { return 99; }, std::function<Q4CaptureRefusalStats()>{}, [] { return 3; });
     {
         HttpMetricsRegistry::Request a(metrics);
         a.start();
@@ -73,6 +73,8 @@ int main() {
             std::fprintf(stderr, "MISSING: [%s]\n", line);
             assert(false);
         }
+                             "xe_serve_kv_pool_exhausted_total 3\n"})
+        assert(metrics->prometheus().find(line) != std::string::npos);
 
     // Capture-refusal telemetry: present when the backend supplies it, absent when it does not.
     // A refusal is a declined Tier-2 capture, not a lookup miss, and no existing series reports it.

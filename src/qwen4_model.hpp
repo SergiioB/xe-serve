@@ -12,6 +12,7 @@
 #include "qwen4_moe_residency.hpp"
 #include "qwen4_moe_tiers.hpp"
 #include "qwen4_ngram.hpp"
+#include "qwen4_lora.hpp"
 #include "qwen4_pp_split.hpp"
 #include "qwen4_prefix_cache.hpp"
 #include "qwen4_step_graph.hpp"
@@ -20,6 +21,7 @@
 #include "qwen4_vision.hpp"
 #include "safetensors.hpp"
 #include "qwen4_qsa_score_stride.hpp"
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -78,6 +80,21 @@ constexpr const char* q4_kv_quant_name(Q4KvQuant quant) {
     }
     return "bf16";
 }
+
+class Q4KvPoolExhausted : public std::runtime_error {
+public:
+    int slot_id = -1;
+    int needed_tokens = 0;
+    int free_tokens = 0;
+    int capacity_tokens = 0;
+
+    Q4KvPoolExhausted(int slot, int needed, int free_tok, int capacity_tok)
+        : std::runtime_error("Unified KV pool exhausted on slot " + std::to_string(slot) +
+                             " (needed " + std::to_string(needed) + " tokens, free " + std::to_string(free_tok) +
+                             ", capacity " + std::to_string(capacity_tok) +
+                             "; use --kv-quant int8 or int4, reduce --max-concurrent, or increase --kv-pool-mb)"),
+          slot_id(slot), needed_tokens(needed), free_tokens(free_tok), capacity_tokens(capacity_tok) {}
+};
 
 struct Qwen4Config {
     int hidden_size = 2048;
@@ -196,6 +213,15 @@ struct Q4HyperConn {
     void* inject_w = nullptr; // [4, 4*H] BF16 (nullptr for final mixer)
 };
 
+struct Q4LoraDevProj {
+    void* a = nullptr;       // [rank, in_dim] FP32
+    void* b = nullptr;       // [out_dim, rank] FP32
+    int rank = 0;
+    int in_dim = 0;
+    int out_dim = 0;
+    bool active() const { return rank > 0; }
+};
+
 struct Q4LayerWeights {
     bool is_linear = false;
     Q4HyperConn attn_hc;
@@ -227,6 +253,10 @@ struct Q4LayerWeights {
     // QSA sparse attention
     Q4Linear qkv_gate_proj;         // fused [H -> 16*512 + 2*256 + 2*256 = 9216]
     Q4Linear attn_o_proj;           // [4096 -> H]
+    // Runtime PEFT LoRA (--lora): FP32 A/B on device, rank 0 = inactive. One slot per dense
+    // projection enum; applied to the projection output immediately after its base launch.
+    std::array<Q4LoraDevProj, qwen4_lora_module_count()> lora{};
+    float lora_scale  = 0.0f;       // (lora_alpha / r) * --lora-scale
     void* q_norm = nullptr;         // [256] BF16 (1+w)
     void* k_norm = nullptr;         // [256] BF16 (1+w)
     void* idx_qk_w = nullptr;       // [640, H] BF16
@@ -628,6 +658,8 @@ public:
     ze_kernel_handle_t k_mtp_pre_norms_ = nullptr;
     ze_kernel_handle_t k_mtp_add_emb_ = nullptr;
     ze_kernel_handle_t k_bf16_to_f32_ = nullptr;
+    ze_kernel_handle_t k_lora_a_proj_ = nullptr;  // q4_lora_a_proj_bf16_f32 (runtime PEFT LoRA, --lora)
+    ze_kernel_handle_t k_lora_b_add_  = nullptr;  // q4_lora_b_add_f32_bf16
 
     // Reused kernels from qwen3_gdn.cl, xe2_ops.cl, hf_int4_kernels.cl, xebit3_kernels.cl, qwen4_moe_kernels.cl
     ze_kernel_handle_t k_gdn_conv_ = nullptr;
@@ -891,6 +923,8 @@ public:
 
     // QSA scratch
     void* d_qkv_gate_ = nullptr;    // [M, 9216] BF16
+    void* d_lora_h_ = nullptr;      // [M, 64] FP32 LoRA hidden scratch (allocated only when --lora is active)
+    bool  has_lora_ = false;          // runtime PEFT LoRA active (--lora)
     void* d_q_ = nullptr;           // [M, 4096] BF16
     void* d_gate_ = nullptr;        // [M, 4096] BF16
     void* d_attn_out_ = nullptr;    // [M, 4096] BF16
@@ -1406,6 +1440,16 @@ private:
     void launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk, int Hv, int c_qkv, int in_stride, int z_off, int ab_stride, int commit_flag, void* out_buf, int row0 = 0);
     void launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot = nullptr,
                     const Q4QsaChunkShape& chunk = {}, bool exact_m1 = false, int row0 = 0);
+    // Runtime PEFT LoRA (--lora): y += scale * B @ (A @ x), FP32 exact. x is always the un-rotated
+    // BF16 activation of the projection; helpers no-op when their projection rank is 0.
+    void launch_lora_apply(const Q4LoraDevProj& proj, const void* x, void* dst, int M,
+                           int dst_stride, int col_offset, float scale);
+    void launch_lora_qkv(const Q4LayerWeights& lw, const void* x, int M);
+    void launch_lora_gdn_in(const Q4LayerWeights& lw, const void* x, int M);
+    void launch_lora_attn_out(const Q4LayerWeights& lw, void* out, int M);
+    void launch_lora_gdn_out(const Q4LayerWeights& lw, void* out, int M);
+    void launch_lora_shared_gu(const Q4LayerWeights& lw, const void* x, int M);
+    void launch_lora_shared_down(const Q4LayerWeights& lw, void* dst, int M);
     // QSA shape of the staged step; `replayable` is the form recorded into a cached command list.
     Q4QsaChunkShape step_qsa_shape(int M, int bucket, bool replayable) const {
         const int max_g = (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio;

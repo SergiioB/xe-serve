@@ -2,7 +2,7 @@
 
 Standalone C++20 Level-Zero inference engine with custom 0-spill Xe2 (Battlemage) OpenCL kernels for Intel Arc Pro B50 / B60 / B70 GPUs. Native C++20 binary: no Python runtime or PyTorch required; an optional official Docker image is published at `ghcr.io/sergiiob/xe-serve` (since `v0.7.1`).
 
-> **Upgrading to `v0.11.0`?** Start with [`docs/AGENT-UPGRADE-v0.11.0.md`](docs/AGENT-UPGRADE-v0.11.0.md) (new `v0.11.0` 0-spill kernel pack: 75 files / 25 modules, Qwen4 TP=2 full-layer BCS/CCS prefill overlap `14,744.7 tok/s` + non-P2P Host-USM `13,242.0 tok/s`, single-pass `M=9..16` verify `535.3 tok/s C=1`, Qwen3.8-27B TP=2 `106.0 tok/s` MTP-3 / `3,196.8 tok/s` prefill, ManifoldKV `manifold_2b..5b` PR `#68`, Gemma 4 E4B + Assistant MTP PR `#64`, `--vram-reserve-mb` `#57`, async snapshot hang fix `#66`, plus PRs `#62`/`#63`/`#69` & `#65`/`#70`). Older hops: [`docs/AGENT-UPGRADE-v0.10.0.md`](docs/AGENT-UPGRADE-v0.10.0.md), [`docs/AGENT-UPGRADE-v0.9.0.md`](docs/AGENT-UPGRADE-v0.9.0.md), [`docs/AGENT-UPGRADE-v0.8.1.md`](docs/AGENT-UPGRADE-v0.8.1.md), [`docs/AGENT-UPGRADE-v0.8.0.md`](docs/AGENT-UPGRADE-v0.8.0.md), [`docs/AGENT-UPGRADE-v0.7.1.md`](docs/AGENT-UPGRADE-v0.7.1.md), [`docs/AGENT-UPGRADE-v0.7.0.md`](docs/AGENT-UPGRADE-v0.7.0.md), [`docs/AGENT-UPGRADE-v0.6.0.md`](docs/AGENT-UPGRADE-v0.6.0.md), [`docs/AGENT-UPGRADE-v0.5.0.md`](docs/AGENT-UPGRADE-v0.5.0.md).
+> **Upgrading to `v0.12.0`?** Start with [`docs/AGENT-UPGRADE-v0.12.0.md`](docs/AGENT-UPGRADE-v0.12.0.md) (new `v0.12.0` 0-spill kernel pack: 75 files / 25 modules, runtime FP32 PEFT LoRA for all 10 dense Qwen4 projections via `--lora` / `--lora-scale`, split-KV attention stage-2 reduce `3.51x` kernel speedup, 10-skill contributor pack + hash-locked Intel XPU skill sync, and expanded docs/public-hygiene gates). Older hops: [`docs/AGENT-UPGRADE-v0.11.0.md`](docs/AGENT-UPGRADE-v0.11.0.md), [`docs/AGENT-UPGRADE-v0.10.0.md`](docs/AGENT-UPGRADE-v0.10.0.md), [`docs/AGENT-UPGRADE-v0.9.0.md`](docs/AGENT-UPGRADE-v0.9.0.md), [`docs/AGENT-UPGRADE-v0.8.1.md`](docs/AGENT-UPGRADE-v0.8.1.md), [`docs/AGENT-UPGRADE-v0.8.0.md`](docs/AGENT-UPGRADE-v0.8.0.md), [`docs/AGENT-UPGRADE-v0.7.1.md`](docs/AGENT-UPGRADE-v0.7.1.md), [`docs/AGENT-UPGRADE-v0.7.0.md`](docs/AGENT-UPGRADE-v0.7.0.md), [`docs/AGENT-UPGRADE-v0.6.0.md`](docs/AGENT-UPGRADE-v0.6.0.md), [`docs/AGENT-UPGRADE-v0.5.0.md`](docs/AGENT-UPGRADE-v0.5.0.md).
 
 ## Repo map
 
@@ -66,9 +66,34 @@ One unified metric computed by `python3 tools/xe_census.py <dir|gguf> --int8-run
 Run before every commit or release:
 
 ```bash
-python3 tests/audit_static.py       # 6/6 static, ABI, warning, DMA & hygiene gates
+python3 tests/audit_static.py       # static, ABI, warning, DMA, Docker parity & hygiene gates
 python3 tests/release_smoke_matrix.py --model <dir> [--dflash <dir>] [--tp2]
 ```
+
+## Contributor Skills Pack
+
+Repository-local contributor skills live under `skills/` and install with the repository (or through the public skills installer). Load the narrowest skill for the PR, then add `xe-serve-contracts` whenever correctness, privacy, ABI, or release evidence is in scope:
+
+| PR / question type | Skill to load |
+|---|---|
+| Engineering rules, fail-closed behavior, kernel ABI, DMA lifetime, privacy, release evidence | `skills/xe-serve-contracts/SKILL.md` |
+| Whole-repository orientation, engine map, architectural invariants, measured dead ends | `skills/xe-serve-architecture/SKILL.md` |
+| OpenCL/XMX kernel optimization, 0-spill proof, measured kernel PR | `skills/xe-serve-kernel-pr/SKILL.md` |
+| DFlash-2, `1207` MTP, DSpark, suffix drafting, adaptive K, speculative verify parity | `skills/xe-serve-speculative-decoding/SKILL.md` |
+| Unified paged KV, VRAM reserve, Tier-1/Tier-2 prefix cache, snapshots, QSA depth boundaries, `--kv-quant` | `skills/xe-serve-kv-and-prefix-cache/SKILL.md` |
+| XeBit/INT8 formats, Hadamard rotation, census accounting, MoE VRAM/RAM/NVMe residency, LM4 PLE | `skills/xe-serve-quantization-and-moe-offload/SKILL.md` |
+| OpenAI/Anthropic/Responses APIs, SSE, reasoning splitters, tools, structured outputs, metrics | `skills/xe-serve-serving-and-protocols/SKILL.md` |
+| `--tp`, `--pp`, P2P/host relay, command-list graphs, graph keys/invalidation, multi-slot batching | `skills/xe-serve-multi-gpu-and-graphs/SKILL.md` |
+| Adding a model architecture, checkpoint variant, tokenizer family, or conversion path | `skills/xe-serve-adding-a-model/SKILL.md` |
+| Upstream Intel XPU/Xe2 optimization and kernel-doctor reference material | `skills/intel-xpu-inference-optimisation/SKILL.md` |
+
+The vendored upstream skill is hash-locked by `skills/intel-xpu-inference-optimisation/.upstream-sync.json`. Before release, verify the payload and public-hygiene scan with:
+
+```bash
+./tools/sync_xpu_skill.sh --check
+```
+
+Use `./tools/sync_xpu_skill.sh --from <local_checkout>` or `./tools/sync_xpu_skill.sh --ref <branch_or_tag>` to refresh it from upstream.
 
 ## Community
 

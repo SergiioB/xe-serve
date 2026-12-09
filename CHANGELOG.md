@@ -8,6 +8,47 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-09
+
+> **Upgrading from `v0.11.x`?** Start with [`docs/AGENT-UPGRADE-v0.12.0.md`](docs/AGENT-UPGRADE-v0.12.0.md). All **25 AOT kernel modules** (**75 files** across `bmg_g21`, `bmg_g31`, and SPIR-V) compile with **`0 B` register spills**.
+>
+> **Prebuilt kernel pack:** `xe-serve-kernels-v0.12.0.tar.gz` (SHA-256 `cc6b754fd0593f717d9f6a5c669c072f23c49a419c909cc741d17eabefbc12b4`, fetched automatically by `./install.sh --install-bin`).
+
+### Added
+- **Contributor skills pack:** repository-local `xe-serve-contracts`, `xe-serve-architecture`, and `xe-serve-kernel-pr` skills plus a hash-locked vendored copy of the public `intel-xpu-inference-optimisation` skill. `tools/sync_xpu_skill.sh` refreshes the vendored skill from a local checkout or upstream branch/tag and verifies payload hashes plus public-hygiene rules before release.
+- **Focused contributor skill suite:** six source-grounded deep-dive skills for speculative decoding, KV/prefix cache, quantization/MoE offload, serving protocols, multi-GPU/graph replay, and adding a model, plus a 10-skill routing table in `AGENTS.md` so contributors can load the exact PR-specific playbook.
+- **Runtime PEFT LoRA (`--lora <adapter_dir>`) for all ten dense Qwen4 projections:** exact FP32 `y += scale * B @ (A @ x)` for `self_attn.{q_proj,k_proj,v_proj,o_proj}` on full-attention layers, `linear_attn.{in_proj_qkv,in_proj_z,out_proj}` on GDN layers, and `mlp.shared_expert.{gate_proj,up_proj,down_proj}` on every layer (PEFT `adapter_config.json` + `adapter_model.safetensors`, including regex-string `target_modules`). Base quantized weights stay untouched; `--lora-scale <float>` (default `1.0`) multiplies `lora_alpha / r`. Fail closed on non-Qwen4 models, `--tp`/`--pp` > 1, routed experts/embeddings/`lm_head`, invalid rank, incomplete pairs, shape mismatches, layer-type mismatches and non-finite scales. The 0-spill `q4_lora_a_proj_bf16_f32` and `q4_lora_b_add_f32_bf16` kernels are reused unchanged. CPU-only coverage validates all ten projections, every rejection path, FP32 reference math with nonzero random `B`, and bit-identical output for `B = 0`.
+
+### Changed
+- **Documentation hygiene & privacy gate:** removed internal pre-port scratch design documents, neutralized stale references and internal review attribution, and expanded `tests/audit_static.py` public-hygiene scanning across tracked text files for coding-agent attribution and internal host wording.
+
+### Performance
+- **BF16 split-KV attention stage-2 reduce:** unroll complete 16-split blocks while preserving the original split order and bit-identical output. The kernel microbenchmark improved `18.645 -> 5.312 µs` (`3.51×`, `ndiff = 0`), and the rebuilt AOT pack keeps `0 B` spills on both `bmg_g21` and `bmg_g31`.
+
+---
+
+## [0.11.1] - 2026-12-09
+
+Code-only patch release. Uses the `v0.11.0` kernel pack unchanged.
+
+### Added
+- **Cross-engine `--eval-seq-logits`:** the `[S, L] -> [S, L, V]` row-logits evaluator now supports Qwen3 hybrid and Gemma 4 in addition to Qwen4 single-GPU/TP, using the same FP16 output format for cross-family and cross-KV-quant numerical comparisons.
+- **`tests/quality_gate_suite.py`:** unified quality gate with a zero-GPU CPU self-test, exact full-vocabulary FP32 KL / delta-PPL / Top-1 / Top-5 comparison of two `--eval-seq-logits` binaries, and a live HTTP battery for structured JSON extraction, multi-depth NIAH retrieval, tool calling, and reasoning-tag leaks.
+
+### Changed
+- **`response_format` (`json_object` / `json_schema`) speculative decoding (`XE_STRUCTURED_SPEC=1` opt-in):** exact grammar-constrained speculative verification for `--dflash`, `--mtp-k` and `--suffix-draft` on Qwen4 (single-slot and batched), Qwen3.5/3.8 hybrid (also `--dflash2`) and Gemma-4. Every verify row is masked with the grammar state of the tokens before it, drafts run greedy, and a draft is accepted only when it equals the target's selection. CPU parity with serial structured selection is verified (`tests/test_structured_speculative_cpu.cpp`, 2,304 runs / 141,776 tokens, `ndiff = 0`); kept opt-in until live GPU A/B measurement. Logprob requests, Llama and Inkling-2 structured requests decode serially.
+
+### Fixed
+- **Unified KV pool (Issues `#71`–`#74`):** VMEM bookkeeping is serialized and TP/PP prefix restore reserves capacity before starting per-rank threads, closing the concurrent eviction path behind the `#71` `SIGABRT`. TP startup logs each rank's pooled-token capacity and the group limit (`#72`; surplus pages on other ranks are never allocated). A prompt larger than the pool is rejected at admission; under pressure, including a refused device allocation that idle slots cannot cover, the request that needed the pages fails with a clear error and the others continue. Every case is logged as `[KV-POOL]` and counted in the new `xe_serve_kv_pool_exhausted_total` metric (`#73`). `/health` reports live total VRAM plus `vram_kv_pool_gib` (`#74`).
+- **Gemma 4 repeated reasoning channels (PR `#69`):** `<|channel>thought ... <channel|>` markers are structural on every occurrence. Repeated blocks route to `reasoning_content`, empty repetitions are suppressed, split control tokens remain buffered, and orphaned close markers no longer leak into `content`. Qwen/DeepSeek `<think>` terminal semantics and tool-call behavior are unchanged.
+
+### Verified on 2x Arc Pro B70
+- `tests/release_smoke_matrix.py --tp2`: all functional checks passed, `ndiff = 0` against the `v0.11.0` binary.
+- Greedy output identical to `v0.11.0` on 8 prompts in each of MTP, DFlash-2 and TP=2.
+- Speed, one short prompt, serial, one B70, alternating runs: median prefill 1000.7 (`v0.11.0`, n=8) vs 999.9 tok/s (`v0.11.1`, n=10). Both versions had slow outliers near 700 tok/s, which also tripped the matrix's single-sample 5% regression check once.
+- Forced KV-pool exhaustion: one request returned the pool error, the other completed, the server stayed up and served both again.
+- Not tested: `#71` crash reproduction (it did not reproduce on `v0.11.0` here), B50/B60/B65, structured speculative decoding.
+
 ---
 
 ## [0.11.0] - 2026-12-08
@@ -101,7 +142,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Adds `tests/test_dflash_ext_cpu.cpp` (29/29 CPU parity & sampled-exactness checks).
 - **Qwen4 DFlash-2:** opt-in group-128 W4 drafter projections (`XE_DFLASH_W4=1`), W4 compact head
   (`XE_DFLASH_HEAD_W4=1`), fused INT8 head/top-16 and small BF16 XMX projections. The default does not
-  require new kernels. See [build, A/B switches and validation limits](docs/DFLASH2-XMX.md).
+  require new kernels.
 - **`tests/bench_next_release_matrix.py`:** one-command B70 next-release benchmark + greedy parity harness (`--suite all|qwen4|qwen38|flash`, serial GPU jobs, Markdown table + `--json-out`).
 - **`--tp 2` for the Qwen3 hybrid engine**, over direct P2P or host memory (`XE_TP_NO_P2P=1`).
 - **`XE_SERVE_TS_PROFILE=1`** per-kernel timestamps for the Qwen3 hybrid engine: forward and GDN commit, one table per
@@ -297,7 +338,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 - **`--ngram-residency nvme` row cache uses the whole `--ngram-cache-mb` budget** (`src/qwen4_ngram.hpp`, Issue #40 reported by `@VisorDTE`): the slot count is no longer rounded down to a power of two. The default `256` now allocates `256 MiB` with 64 B rows (was `144 MiB`), so NVMe-mode host RAM rises by up to `112 MiB`.
 - **NVMe prefill gather reads in file order** (`M > 16`): missing rows are deduplicated, dispatched in file-offset order, and rows that share a 4 KiB page share one `pread`. Verified bit-exact (`ndiff = 0`) vs `ram`/`mmap-fast` on live B70 (`5,471`-token prompt, `cache=256 MiB / 1,945,152 slots`, `4,192.0 tok/s` prefill / `105.65 tok/s` decode).
-- **Documentation Refresh:** `AGENTS.md` now points at the `v0.7.x` upgrade guides and describes the optional GHCR image instead of claiming no Docker support. `docs/PP2-GIANT-MOE-DESIGN.md` status reflects that `Qwen3.8-Flash-Next` shipped and was measured in `v0.7.0`/`v0.7.1`. `docs/DEEPSEEK-V41-FLASH-ARCHITECTURE.md` section 6 uses dependency-ordered milestones instead of passed release tags.
+- **Documentation Refresh:** `AGENTS.md` now points at the `v0.7.x` upgrade guides and describes the optional GHCR image instead of claiming no Docker support.
 
 ### Fixed
 - HTTP `timings.predicted_per_second` (JSON and SSE) now divides by the tokens generated inside `predicted_ms`, excluding the first token that prefill produces, matching the CLI `[decode]` line and `xe_serve_decode_tokens_total`. `predicted_n` and `usage` still count every generated token (PR #37, reported by `@chad-atexpedient`).
@@ -367,7 +408,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Supports F32 GDN norm weights and `generation_config.json` / `config.json` EOS id fallback (`--serve` fails closed if no EOS token ID can be resolved).
 - **Serving Edge Cases & Responses API Parity (PR #26 — thanks `@Danmoreng`):**
   - JSON CLI configs accept booleans and paths for optional DFlash, Vision, and Loop switches while preserving CLI overrides; Qwen4 TP speculative verification uses the MRoPE path for vision requests; `/v1/capabilities` advertises `/metrics`, `/tokenize`, and `/detokenize`; `/v1/responses` enforces `text.format`, forwards sampling parameters through the shared validator, and rejects non-object `text` fields with HTTP `400`.
-- **New Upgrade & Architecture Docs:** [`docs/AGENT-UPGRADE-v0.7.0.md`](docs/AGENT-UPGRADE-v0.7.0.md), updated [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md), and live silicon sections in [`docs/PP2-GIANT-MOE-DESIGN.md`](docs/PP2-GIANT-MOE-DESIGN.md).
+- **New Upgrade & Architecture Docs:** [`docs/AGENT-UPGRADE-v0.7.0.md`](docs/AGENT-UPGRADE-v0.7.0.md) and updated [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md).
 
 ### Fixed
 - **Prefix-Cache Cold-Run & Tier-2 Parity (PR #30 remaining half / Issue #34):** Stopped `Tier2CheckpointPlan` and the end-of-prompt checkpoint from perturbing cold runs; verified on live B70 (`tests/test_tier2_split_parity.py`: `G0` non-vacuous `cached=1024`, `G1` `4/4` bit-exact, `G2` `4/4` bit-exact).
@@ -408,7 +449,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Qwen3.8-Flash-Next (`E=512, top_k=10, I=640, H=2560`) Kernel-Level Support & Architecture Docs:**
   - Kernel-level only (`ple_embed_dim != 2048` and `ple_conv_kernel_size != 4` still fail closed in `Qwen4Engine` until a real checkpoint is qualified end to end): parameterized `qwen4_ops.cl`, `qwen4_moe_kernels.cl`, and `qwen4_i8_tiers.cl` for `E <= 512`, `top_k <= 16`, `I % 128 == 0 <= 2048`, and `H % 128 == 0 <= 4096` (including generic router, width-generic HC combine+RMSNorm, `hist[513]` SLM bucketing, runtime grouped-verify stride `64|128`, and n-gram header v2 geometry cross-checks in `src/qwen4_ngram.hpp` and `tools/convert_ngram_lm4.py`), verified by `test_qwen38_kernels_gpu` (`1,090/1,090` checks) and `test_qwen4_ngram_geometry` (`116/116` checks).
   - **Hardware-First Setup & Expectations Guide:** [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md) — card-by-card copy-paste launch commands, RAM rules, agent quick-reference flags, and explicit `[measured]` vs `[derived]` expectations for `Arc B570 (10 GB)`, `B580 (12 GB)`, `Pro B50 (16 GB)`, `Pro B60 (24 GB)`, `Pro B70 (32 GB)`, and `16 GB RAM` PCs.
-  - New docs: [`docs/CASCADIA.md`](docs/CASCADIA.md) (open-source `labscommunity/cascadia` route guide), [`docs/QWEN38-FLASH-NEXT-PORT-CHECKLIST.md`](docs/QWEN38-FLASH-NEXT-PORT-CHECKLIST.md), [`docs/DEEPSEEK-V41-FLASH-ARCHITECTURE.md`](docs/DEEPSEEK-V41-FLASH-ARCHITECTURE.md), and [`docs/PP2-GIANT-MOE-DESIGN.md`](docs/PP2-GIANT-MOE-DESIGN.md).
+  - New docs: [`docs/CASCADIA.md`](docs/CASCADIA.md) (open-source `labscommunity/cascadia` route guide).
 
 ### Fixed
 - **Prefix-cache `q4_request_split` 64-row GDN alignment (`477ab64`):** Moved system-boundary split calculation into `xe2::q4_request_split()` (`system_prefix_tokens & ~63`) shared by `Tier2CheckpointPlan::make()` and all `find_best()` call sites so unaligned system prompts align to 64-row GDN WY boundaries (`26,182/26,182` checks in `test_i8_tiers_and_prefix`; verified on live B70 GPU 0 with `XeBit4.9` across unaligned system prompts when the cached suffix stays on the `M >= 64` WY GDN path).

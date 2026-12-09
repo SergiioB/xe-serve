@@ -1,0 +1,531 @@
+#pragma once
+// Runtime PEFT LoRA loader and CPU reference for the dense Qwen4 projections.
+// The loader is intentionally fail-closed: every tensor in adapter_model.safetensors must be a complete
+// LoRA A/B pair on one of the ten supported dense projections, with the layer type and both matrix
+// shapes checked against the model geometry. Routed MoE experts, embeddings and lm_head are rejected.
+
+#include "json_mini.hpp"
+#include "safetensors.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <map>
+#include <regex>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <vector>
+
+namespace xe2 {
+
+// The ten dense projections a Qwen4 PEFT LoRA may target. Routed expert tensors are deliberately absent.
+enum class Qwen4LoraModule : int {
+    QProj = 0,          // self_attn.q_proj (fused q + sigmoid gate)
+    KProj = 1,          // self_attn.k_proj
+    VProj = 2,          // self_attn.v_proj
+    OProj = 3,          // self_attn.o_proj
+    InProjQKV = 4,      // linear_attn.in_proj_qkv
+    InProjZ = 5,        // linear_attn.in_proj_z
+    GDNOutProj = 6,     // linear_attn.out_proj
+    SharedGateProj = 7, // mlp.shared_expert.gate_proj
+    SharedUpProj = 8,   // mlp.shared_expert.up_proj
+    SharedDownProj = 9, // mlp.shared_expert.down_proj
+    Count = 10
+};
+
+inline constexpr int qwen4_lora_module_index(Qwen4LoraModule m) { return static_cast<int>(m); }
+inline constexpr size_t qwen4_lora_module_count() { return static_cast<size_t>(Qwen4LoraModule::Count); }
+
+inline const char* qwen4_lora_module_name(Qwen4LoraModule m) {
+    switch (m) {
+        case Qwen4LoraModule::QProj: return "q_proj";
+        case Qwen4LoraModule::KProj: return "k_proj";
+        case Qwen4LoraModule::VProj: return "v_proj";
+        case Qwen4LoraModule::OProj: return "o_proj";
+        case Qwen4LoraModule::InProjQKV: return "in_proj_qkv";
+        case Qwen4LoraModule::InProjZ: return "in_proj_z";
+        case Qwen4LoraModule::GDNOutProj: return "out_proj";
+        case Qwen4LoraModule::SharedGateProj: return "gate_proj";
+        case Qwen4LoraModule::SharedUpProj: return "up_proj";
+        case Qwen4LoraModule::SharedDownProj: return "down_proj";
+        case Qwen4LoraModule::Count: break;
+    }
+    return "unknown";
+}
+
+inline bool qwen4_lora_module_is_qsa(Qwen4LoraModule m) {
+    return m == Qwen4LoraModule::QProj || m == Qwen4LoraModule::KProj ||
+           m == Qwen4LoraModule::VProj || m == Qwen4LoraModule::OProj;
+}
+inline bool qwen4_lora_module_is_gdn(Qwen4LoraModule m) {
+    return m == Qwen4LoraModule::InProjQKV || m == Qwen4LoraModule::InProjZ || m == Qwen4LoraModule::GDNOutProj;
+}
+inline bool qwen4_lora_module_is_shared(Qwen4LoraModule m) {
+    return m == Qwen4LoraModule::SharedGateProj || m == Qwen4LoraModule::SharedUpProj ||
+           m == Qwen4LoraModule::SharedDownProj;
+}
+
+struct Qwen4LoraModelSpec {
+    int hidden_size = 2048;
+    int num_layers = 40;
+    int num_heads = 16;
+    int num_kv_heads = 2;
+    int head_dim = 256;
+    int gdn_num_k_heads = 16;
+    int gdn_k_head_dim = 128;
+    int gdn_num_v_heads = 32;
+    int gdn_v_head_dim = 128;
+    int shared_expert_intermediate_size = 512;
+    std::vector<bool> is_linear; // true = GDN linear-attention layer, false = full-attention QSA layer
+
+    int q_proj_dim() const { return 2 * num_heads * head_dim; }     // fused query + sigmoid gate
+    int kv_proj_dim() const { return num_kv_heads * head_dim; }
+    int qsa_attn_dim() const { return num_heads * head_dim; }
+    int gdn_k_dim() const { return gdn_num_k_heads * gdn_k_head_dim; }
+    int gdn_v_dim() const { return gdn_num_v_heads * gdn_v_head_dim; }
+    int gdn_qkv_dim() const { return 2 * gdn_k_dim() + gdn_v_dim(); }
+    int shared_i_dim() const { return shared_expert_intermediate_size; }
+};
+
+struct Qwen4LoraProjection {
+    int layer = -1;
+    Qwen4LoraModule module = Qwen4LoraModule::QProj;
+    int rank = 0;
+    int in_dim = 0;
+    int out_dim = 0;
+    std::vector<float> a;      // [rank, in_dim], row-major FP32
+    std::vector<float> b;      // [out_dim, rank], row-major FP32
+};
+
+struct Qwen4LoraAdapter {
+    int rank = 0;
+    double lora_alpha = 0.0;
+    float scale = 0.0f;        // (lora_alpha / rank) * user scale
+    std::vector<Qwen4LoraProjection> projections;
+
+    size_t param_count() const {
+        size_t n = 0;
+        for (const auto& p : projections) n += p.a.size() + p.b.size();
+        return n;
+    }
+};
+
+inline float qwen4_lora_bf16_to_f32(uint16_t b) {
+    const uint32_t u = (uint32_t)b << 16;
+    float f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+inline uint16_t qwen4_lora_f32_to_bf16(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, sizeof(u));
+    const uint32_t lsb = (u >> 16) & 1u;
+    return (uint16_t)((u + 0x7FFFu + lsb) >> 16);
+}
+
+// Exact CPU oracle for y += scale * B @ (A @ x), with FP32 FMA accumulation and one final
+// round-to-nearest-even BF16 store. B==0 must leave every destination word bit-identical.
+inline void qwen4_lora_reference_apply(uint16_t* dst_bf16,
+                                       const uint16_t* x_bf16,
+                                       const float* A,
+                                       const float* B,
+                                       int M, int H, int R,
+                                       int dst_stride, int col_offset, int N_out,
+                                       float scale) {
+    if (!dst_bf16 || !x_bf16 || !A || !B) throw std::invalid_argument("qwen4_lora_reference_apply: null input");
+    if (M < 0 || H <= 0 || R < 0 || dst_stride < N_out + col_offset || col_offset < 0 || N_out < 0) {
+        throw std::invalid_argument("qwen4_lora_reference_apply: invalid shape");
+    }
+    std::vector<float> h((size_t)M * (size_t)R, 0.0f);
+    for (int m = 0; m < M; ++m) {
+        for (int r = 0; r < R; ++r) {
+            float acc = 0.0f;
+            for (int k = 0; k < H; ++k) {
+                acc = std::fma(qwen4_lora_bf16_to_f32(x_bf16[(size_t)m * (size_t)H + (size_t)k]),
+                               A[(size_t)r * (size_t)H + (size_t)k], acc);
+            }
+            h[(size_t)m * (size_t)R + (size_t)r] = acc;
+        }
+    }
+    for (int m = 0; m < M; ++m) {
+        for (int n = 0; n < N_out; ++n) {
+            float acc = 0.0f;
+            for (int r = 0; r < R; ++r) {
+                acc = std::fma(B[(size_t)n * (size_t)R + (size_t)r],
+                               h[(size_t)m * (size_t)R + (size_t)r], acc);
+            }
+            const size_t di = (size_t)m * (size_t)dst_stride + (size_t)col_offset + (size_t)n;
+            const float y = qwen4_lora_bf16_to_f32(dst_bf16[di]) + scale * acc;
+            dst_bf16[di] = qwen4_lora_f32_to_bf16(y);
+        }
+    }
+}
+
+namespace detail {
+
+struct Qwen4LoraKey {
+    int layer = -1;
+    Qwen4LoraModule module = Qwen4LoraModule::QProj;
+    bool b_matrix = false;
+};
+
+inline bool parse_decimal_int(const std::string& s, size_t& pos, int& out) {
+    if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') return false;
+    int64_t v = 0;
+    while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+        v = v * 10 + (s[pos] - '0');
+        if (v > 1000000) return false;
+        ++pos;
+    }
+    out = (int)v;
+    return true;
+}
+
+inline bool parse_module_at(const std::string& key, size_t& pos,
+                            const char* const* names, const Qwen4LoraModule* mods, size_t n,
+                            Qwen4LoraModule& out) {
+    for (size_t i = 0; i < n; ++i) {
+        const std::string name = names[i];
+        if (key.compare(pos, name.size(), name) == 0) {
+            pos += name.size();
+            out = mods[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool parse_qwen4_lora_key(const std::string& key, Qwen4LoraKey& out) {
+    static const char* kPrefixes[] = {
+        "base_model.model.model.language_model.layers.",
+        "base_model.model.model.layers.",
+        "model.language_model.layers.",
+    };
+    static const char* kQSANames[] = {"q_proj", "k_proj", "v_proj", "o_proj"};
+    static const Qwen4LoraModule kQSAMods[] = {
+        Qwen4LoraModule::QProj, Qwen4LoraModule::KProj, Qwen4LoraModule::VProj, Qwen4LoraModule::OProj,
+    };
+    static const char* kGDNNames[] = {"in_proj_qkv", "in_proj_z", "out_proj"};
+    static const Qwen4LoraModule kGDNMods[] = {
+        Qwen4LoraModule::InProjQKV, Qwen4LoraModule::InProjZ, Qwen4LoraModule::GDNOutProj,
+    };
+    static const char* kSharedNames[] = {"gate_proj", "up_proj", "down_proj"};
+    static const Qwen4LoraModule kSharedMods[] = {
+        Qwen4LoraModule::SharedGateProj, Qwen4LoraModule::SharedUpProj, Qwen4LoraModule::SharedDownProj,
+    };
+
+    for (const char* pfx_c : kPrefixes) {
+        const std::string pfx(pfx_c);
+        if (key.rfind(pfx, 0) != 0) continue;
+        size_t pos = pfx.size();
+        int layer = -1;
+        if (!parse_decimal_int(key, pos, layer)) return false;
+        if (pos >= key.size() || key[pos] != '.') return false;
+        ++pos;
+
+        Qwen4LoraModule module = Qwen4LoraModule::QProj;
+        bool section_ok = false;
+        if (key.compare(pos, 10, "self_attn.") == 0) {
+            pos += 10;
+            section_ok = parse_module_at(key, pos, kQSANames, kQSAMods, 4, module);
+        } else if (key.compare(pos, 12, "linear_attn.") == 0) {
+            pos += 12;
+            section_ok = parse_module_at(key, pos, kGDNNames, kGDNMods, 3, module);
+        } else if (key.compare(pos, 18, "mlp.shared_expert.") == 0) {
+            pos += 18;
+            section_ok = parse_module_at(key, pos, kSharedNames, kSharedMods, 3, module);
+        }
+        if (!section_ok) return false;
+        if (pos >= key.size() || key[pos] != '.') return false;
+        ++pos;
+
+        bool b_matrix = false;
+        if (key.compare(pos, 13, "lora_A.weight") == 0) {
+            pos += 13;
+        } else if (key.compare(pos, 13, "lora_B.weight") == 0) {
+            b_matrix = true;
+            pos += 13;
+        } else {
+            return false;
+        }
+        if (pos != key.size()) return false;
+        out = {layer, module, b_matrix};
+        return true;
+    }
+    return false;
+}
+
+inline float fp16_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x3FFu;
+    float v;
+    if (exp == 0) {
+        v = std::ldexp((float)mant / 1024.0f, -14);
+    } else if (exp == 31) {
+        v = mant ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+    } else {
+        v = std::ldexp(1.0f + (float)mant / 1024.0f, (int)exp - 15);
+    }
+    if (sign) v = -v;
+    return v;
+}
+
+inline std::vector<float> tensor_to_f32(const TensorView& tv, const std::string& key) {
+    const size_t numel = tv.shape.empty() ? 0 : (size_t)tv.shape[0] * (tv.shape.size() > 1 ? (size_t)tv.shape[1] : 1);
+    std::vector<float> out(numel);
+    if (tv.dtype == "F32") {
+        if (tv.nbytes != numel * sizeof(float)) throw std::runtime_error("Fail-closed: LoRA tensor byte mismatch for " + key);
+        std::memcpy(out.data(), tv.data, tv.nbytes);
+    } else if (tv.dtype == "BF16") {
+        if (tv.nbytes != numel * sizeof(uint16_t)) throw std::runtime_error("Fail-closed: LoRA tensor byte mismatch for " + key);
+        for (size_t i = 0; i < numel; ++i) {
+            uint16_t u;
+            std::memcpy(&u, tv.data + 2 * i, 2);
+            out[i] = qwen4_lora_bf16_to_f32(u);
+        }
+    } else if (tv.dtype == "F16") {
+        if (tv.nbytes != numel * sizeof(uint16_t)) throw std::runtime_error("Fail-closed: LoRA tensor byte mismatch for " + key);
+        for (size_t i = 0; i < numel; ++i) {
+            uint16_t u;
+            std::memcpy(&u, tv.data + 2 * i, 2);
+            out[i] = fp16_to_f32(u);
+        }
+    } else {
+        throw std::runtime_error("Fail-closed: LoRA tensor " + key + " has unsupported dtype " + tv.dtype + " (supported: F32, BF16, F16)");
+    }
+    return out;
+}
+
+inline int64_t json_required_int(const JsonVal& obj, const std::string& key) {
+    if (!obj.has(key) || obj.at(key).type != JsonVal::Number) {
+        throw std::runtime_error("Fail-closed: LoRA adapter_config.json missing numeric key '" + key + "'");
+    }
+    const JsonVal& v = obj.at(key);
+    if (!v.is_int && std::floor(v.num) != v.num) {
+        throw std::runtime_error("Fail-closed: LoRA adapter_config.json key '" + key + "' must be an integer");
+    }
+    return v.is_int ? v.i64 : (int64_t)v.num;
+}
+
+inline bool is_supported_target_name(const std::string& t) {
+    return t == "q_proj" || t == "k_proj" || t == "v_proj" || t == "o_proj" ||
+           t == "in_proj_qkv" || t == "in_proj_z" || t == "out_proj" ||
+           t == "gate_proj" || t == "up_proj" || t == "down_proj";
+}
+
+inline bool is_all_dense_target_regex(const std::string& t) {
+    // PEFT may express targets as one regex rather than a leaf-module array. Validate behaviorally:
+    // the regex must compile, match at least one supported dense projection path, and match none of
+    // the fail-closed expert/embedding/lm_head paths. Tensor keys themselves are still strictly
+    // parsed and shape-checked later, so a broad prefix such as `.*` cannot smuggle a module in.
+    if (!is_supported_target_name(t)) {
+        try {
+            const std::regex re(t);
+            static const char* supported[] = {
+                "model.language_model.layers.39.self_attn.q_proj",
+                "model.language_model.layers.39.self_attn.k_proj",
+                "model.language_model.layers.39.self_attn.v_proj",
+                "model.language_model.layers.39.self_attn.o_proj",
+                "model.language_model.layers.0.linear_attn.in_proj_qkv",
+                "model.language_model.layers.0.linear_attn.in_proj_z",
+                "model.language_model.layers.0.linear_attn.out_proj",
+                "model.language_model.layers.0.mlp.shared_expert.gate_proj",
+                "model.language_model.layers.0.mlp.shared_expert.up_proj",
+                "model.language_model.layers.0.mlp.shared_expert.down_proj",
+            };
+            static const char* forbidden[] = {
+                "model.language_model.layers.0.mlp.experts.0.gate_proj",
+                "model.language_model.layers.0.mlp.gate_proj",
+                "model.language_model.embed_tokens",
+                "model.language_model.lm_head",
+                "lm_head", "embed_tokens", "mlp.experts",
+            };
+            bool any = false;
+            for (const char* x : supported) any = any || std::regex_search(x, re);
+            if (!any) return false;
+            for (const char* x : forbidden) {
+                if (std::regex_search(x, re)) return false;
+            }
+            return true;
+        } catch (const std::regex_error&) {
+            return false;
+        }
+    }
+    return false;
+}
+
+struct Qwen4LoraTargets {
+    std::set<std::string> names;
+    bool all_dense_regex = false;
+};
+
+inline void add_target_string(const std::string& s, Qwen4LoraTargets& out) {
+    if (is_all_dense_target_regex(s)) {
+        out.all_dense_regex = true;
+        return;
+    }
+    if (!is_supported_target_name(s)) {
+        throw std::runtime_error("Fail-closed: unsupported LoRA target module '" + s +
+            "' (supported: q_proj, k_proj, v_proj, o_proj, in_proj_qkv, in_proj_z, out_proj, gate_proj, up_proj, down_proj)");
+    }
+    out.names.insert(s);
+}
+
+inline Qwen4LoraTargets json_target_modules(const JsonVal& cfg) {
+    Qwen4LoraTargets out;
+    if (!cfg.has("target_modules")) return out;
+    const JsonVal& tm = cfg.at("target_modules");
+    if (tm.type == JsonVal::Array) {
+        for (const auto& v : tm.arr) {
+            if (v.type != JsonVal::String) throw std::runtime_error("Fail-closed: LoRA target_modules entries must be strings");
+            add_target_string(v.str, out);
+        }
+    } else if (tm.type == JsonVal::Object) {
+        for (const auto& kv : tm.obj) add_target_string(kv.first, out);
+    } else if (tm.type == JsonVal::String) {
+        add_target_string(tm.str, out);
+    } else {
+        throw std::runtime_error("Fail-closed: LoRA target_modules must be a string, array or object");
+    }
+    return out;
+}
+
+inline void expected_shape(const Qwen4LoraModelSpec& spec, Qwen4LoraModule module, int& in_dim, int& out_dim) {
+    switch (module) {
+        case Qwen4LoraModule::QProj: in_dim = spec.hidden_size; out_dim = spec.q_proj_dim(); return;
+        case Qwen4LoraModule::KProj:
+        case Qwen4LoraModule::VProj: in_dim = spec.hidden_size; out_dim = spec.kv_proj_dim(); return;
+        case Qwen4LoraModule::OProj: in_dim = spec.qsa_attn_dim(); out_dim = spec.hidden_size; return;
+        case Qwen4LoraModule::InProjQKV: in_dim = spec.hidden_size; out_dim = spec.gdn_qkv_dim(); return;
+        case Qwen4LoraModule::InProjZ: in_dim = spec.hidden_size; out_dim = spec.gdn_v_dim(); return;
+        case Qwen4LoraModule::GDNOutProj: in_dim = spec.gdn_v_dim(); out_dim = spec.hidden_size; return;
+        case Qwen4LoraModule::SharedGateProj:
+        case Qwen4LoraModule::SharedUpProj: in_dim = spec.hidden_size; out_dim = spec.shared_i_dim(); return;
+        case Qwen4LoraModule::SharedDownProj: in_dim = spec.shared_i_dim(); out_dim = spec.hidden_size; return;
+        case Qwen4LoraModule::Count: break;
+    }
+    throw std::runtime_error("Fail-closed: invalid Qwen4 LoRA module enum");
+}
+
+} // namespace detail
+
+inline Qwen4LoraAdapter load_qwen4_lora_adapter(const std::string& adapter_dir,
+                                                const Qwen4LoraModelSpec& spec,
+                                                float user_scale = 1.0f) {
+    if (!std::isfinite(user_scale)) {
+        throw std::runtime_error("Fail-closed: --lora-scale must be finite");
+    }
+    if (spec.hidden_size <= 0 || spec.num_layers <= 0 || spec.num_heads <= 0 || spec.num_kv_heads <= 0 || spec.head_dim <= 0 ||
+        spec.gdn_num_k_heads <= 0 || spec.gdn_k_head_dim <= 0 || spec.gdn_num_v_heads <= 0 || spec.gdn_v_head_dim <= 0 ||
+        spec.shared_expert_intermediate_size <= 0 || (int)spec.is_linear.size() != spec.num_layers) {
+        throw std::runtime_error("Fail-closed: invalid Qwen4 LoRA model geometry or layer-type table");
+    }
+
+    const std::string cfg_path = adapter_dir + "/adapter_config.json";
+    std::ifstream ifs(cfg_path);
+    if (!ifs) throw std::runtime_error("Fail-closed: cannot open LoRA " + cfg_path);
+    const std::string cfg_txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    JsonVal cfg;
+    if (!JsonParser::try_parse_strict(cfg_txt, cfg, true) || cfg.type != JsonVal::Object) {
+        throw std::runtime_error("Fail-closed: invalid JSON in LoRA " + cfg_path);
+    }
+    if (!cfg.has("peft_type") || cfg.at("peft_type").type != JsonVal::String || cfg.at("peft_type").str != "LORA") {
+        throw std::runtime_error("Fail-closed: LoRA adapter_config.json requires peft_type=\"LORA\"");
+    }
+    const int64_t rank64 = detail::json_required_int(cfg, "r");
+    if (rank64 < 1 || rank64 > 64) {
+        throw std::runtime_error("Fail-closed: LoRA rank r must be in 1..64 (got " + std::to_string(rank64) + ")");
+    }
+    if (!cfg.has("lora_alpha") || cfg.at("lora_alpha").type != JsonVal::Number ||
+        !std::isfinite(cfg.at("lora_alpha").num) || cfg.at("lora_alpha").num <= 0.0) {
+        throw std::runtime_error("Fail-closed: LoRA lora_alpha must be a positive finite number");
+    }
+    const int rank = (int)rank64;
+    const double alpha = cfg.at("lora_alpha").num;
+    const detail::Qwen4LoraTargets targets = detail::json_target_modules(cfg);
+
+    SafetensorsStore st;
+    st.open_file(adapter_dir + "/adapter_model.safetensors");
+    if (st.num_tensors() == 0) {
+        throw std::runtime_error("Fail-closed: LoRA adapter_model.safetensors is empty");
+    }
+
+    struct Parts { std::string a_key, b_key; };
+    std::map<std::pair<int, int>, Parts> parts;
+    for (const auto& kv : st.tensors()) {
+        detail::Qwen4LoraKey parsed;
+        if (!detail::parse_qwen4_lora_key(kv.first, parsed)) {
+            throw std::runtime_error("Fail-closed: unrecognized LoRA tensor/target module '" + kv.first + "'");
+        }
+        const std::string proj = qwen4_lora_module_name(parsed.module);
+        if (!targets.all_dense_regex && !targets.names.empty() && !targets.names.count(proj)) {
+            throw std::runtime_error("Fail-closed: LoRA tensor '" + kv.first + "' is not listed in target_modules");
+        }
+        auto& p = parts[{parsed.layer, qwen4_lora_module_index(parsed.module)}];
+        std::string& slot = parsed.b_matrix ? p.b_key : p.a_key;
+        if (!slot.empty()) throw std::runtime_error("Fail-closed: duplicate LoRA tensor '" + kv.first + "'");
+        slot = kv.first;
+    }
+    if (parts.empty()) {
+        throw std::runtime_error("Fail-closed: LoRA adapter has no supported dense-projection tensors");
+    }
+
+    Qwen4LoraAdapter out;
+    out.rank = rank;
+    out.lora_alpha = alpha;
+    out.scale = (float)((alpha / (double)rank) * (double)user_scale);
+    if (!std::isfinite(out.scale)) {
+        throw std::runtime_error("Fail-closed: LoRA effective scale is not finite");
+    }
+
+    for (const auto& kv : parts) {
+        const int layer = kv.first.first;
+        const Qwen4LoraModule module = static_cast<Qwen4LoraModule>(kv.first.second);
+        const Parts& keys = kv.second;
+        const std::string proj = qwen4_lora_module_name(module);
+        const char* section = qwen4_lora_module_is_qsa(module) ? "self_attn" :
+                              (qwen4_lora_module_is_gdn(module) ? "linear_attn" : "mlp.shared_expert");
+        if (keys.a_key.empty() || keys.b_key.empty()) {
+            throw std::runtime_error("Fail-closed: incomplete LoRA A/B pair for layers." + std::to_string(layer) + "." + section + "." + proj);
+        }
+        if (layer < 0 || layer >= spec.num_layers) {
+            throw std::runtime_error("Fail-closed: LoRA layer " + std::to_string(layer) + " outside 0.." + std::to_string(spec.num_layers - 1));
+        }
+        const bool linear_layer = spec.is_linear[(size_t)layer];
+        if (qwen4_lora_module_is_qsa(module) && linear_layer) {
+            throw std::runtime_error("Fail-closed: LoRA layer " + std::to_string(layer) + " is a GDN linear-attention layer; self_attn." + proj + " is not valid there");
+        }
+        if (qwen4_lora_module_is_gdn(module) && !linear_layer) {
+            throw std::runtime_error("Fail-closed: LoRA layer " + std::to_string(layer) + " is a full-attention QSA layer; linear_attn." + proj + " is not valid there");
+        }
+        int expected_in = 0, expected_out = 0;
+        detail::expected_shape(spec, module, expected_in, expected_out);
+        const TensorView& ta = st.get(keys.a_key);
+        const TensorView& tb = st.get(keys.b_key);
+        if (ta.shape.size() != 2 || ta.shape[0] != rank || ta.shape[1] != expected_in) {
+            throw std::runtime_error("Fail-closed: LoRA A shape mismatch for " + keys.a_key + " (expected [" + std::to_string(rank) + ", " + std::to_string(expected_in) + "])");
+        }
+        if (tb.shape.size() != 2 || tb.shape[0] != expected_out || tb.shape[1] != rank) {
+            throw std::runtime_error("Fail-closed: LoRA B shape mismatch for " + keys.b_key + " (expected [" + std::to_string(expected_out) + ", " + std::to_string(rank) + "])");
+        }
+        Qwen4LoraProjection p;
+        p.layer = layer;
+        p.module = module;
+        p.rank = rank;
+        p.in_dim = expected_in;
+        p.out_dim = expected_out;
+        p.a = detail::tensor_to_f32(ta, keys.a_key);
+        p.b = detail::tensor_to_f32(tb, keys.b_key);
+        out.projections.push_back(std::move(p));
+    }
+    return out;
+}
+
+} // namespace xe2
