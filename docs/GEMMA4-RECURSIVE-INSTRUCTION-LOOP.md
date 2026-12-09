@@ -58,6 +58,50 @@ Three separate layers are involved and each one's correct behaviour is a decisio
 
 A change at any one layer would alter behaviour that other code and tests currently depend on.
 
+## Reproducing it
+
+The comparison above used one model, one quantization, and one guidance directory. The exact
+inputs are listed here so the result can be re-checked rather than taken on faith.
+
+**Model.** `google/gemma-4-12B-it`, quantized to `XeBit4` (`hf_int4_g16`, Hadamard-128,
+group-16). The dense 12B, not the A4B MoE variant. It measured `8.82 GiB` of VRAM at
+`--max-seq 32768 --kv-dtype bf16-shared`, so a 12 GB card runs it on one device.
+
+**Guidance directory.** A directory containing the rule set named in the first table row. The
+published set at `github.com/harpsychord/guidance` is five documents; the run that looped used
+that set together with the conversational register, six documents in total. The variant in the
+second row is the same files with the recursive self-application lines removed.
+
+**Flags.** Everything else held constant across all five rows:
+
+```
+--no-think              thinking disabled; this is the condition the loop needs
+--no-update-check       no network call at startup
+--max-tokens 4096       the loop is capped here and never terminates on its own
+--device 0              one GPU
+guidance-dir <dir>      the rule set under test
+```
+
+Sampling was the CLI default: `temperature: 0`, top-p 1.0, top-k 0 (disabled), seed 42, which
+makes greedy decoding exact.
+`reasoning_effort` was `off`.
+
+**Conversation script.** Five turns, each a short user message with no instruction to produce or
+avoid a header. The loop began on turn 1 for the rule-set row and did not begin for any other row.
+
+**What to look for.** A response body consisting of repeated `<|channel>thought` tokens with no
+prose, and `finish_reason: length`. The prompt grows by roughly 1,360 tokens per subsequent turn
+once it starts.
+
+The measurement was taken on a single Battlemage card running xe-serve `v0.11.0` with the
+`v0.11.0-abi4` AOT kernel packs. Neither the card model nor its VRAM was recorded.
+
+The Gemma weights used are no longer on the test machine, so this run cannot be re-executed as
+recorded. The inputs above are listed so that someone with the weights and a Battlemage card can
+run it; the table in this document is reported from the original runs, not from anything
+reproducible on the machine that produced it. Re-running it is the check that would confirm or
+correct the table.
+
 ## What a client can do today
 
 Detect the condition and avoid storing it. A response with `finish_reason: length` whose body is dominated by repeated channel tags carries no content. Dropping that turn instead of appending it to the history prevents the +1,360 token growth and keeps the session usable.
