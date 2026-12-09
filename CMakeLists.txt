@@ -83,6 +83,15 @@ target_link_libraries(test_guidance_validate PRIVATE OpenSSL::Crypto)
 
 add_test(NAME guidance_validate COMMAND test_guidance_validate)
 
+# Seal tool: signs a guidance directory with an Ed25519 private key.
+add_executable(xe-serve-seal
+    tools/xe_seal.cpp
+    src/guidance.cpp
+)
+target_include_directories(xe-serve-seal PRIVATE src)
+target_compile_options(xe-serve-seal PRIVATE -O3 -Wall -Wextra)
+target_link_libraries(xe-serve-seal PRIVATE OpenSSL::Crypto)
+
 add_executable(test_qwen3_tp_gpu EXCLUDE_FROM_ALL
     tests/test_qwen3_tp_gpu.cpp
     src/qwen3_hybrid_model.cpp

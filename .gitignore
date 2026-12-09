@@ -11,3 +11,6 @@ STATUS.md
 build_test/
 .baseline_bins/
 *.local.md
+guidance-private*.der
+guidance-pubkey.hex
+guidance-public.der
