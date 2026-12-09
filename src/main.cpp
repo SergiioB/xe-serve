@@ -4976,7 +4976,12 @@ static void print_usage() {
         "                               bytes are never altered, refused, or rewritten, so serving\n"
         "                               behaviour is unchanged. Counted in GenerateStats.\n"
         "  --strict-guidance            With --enforce-guidance: treat a non-compliant reply as a\n"
-        "                               failure rather than a recorded observation.\n"
+        "                               failure rather than a recorded observation, and withhold\n"
+        "                               it. Opt-in: the default is observation, so a deployment\n"
+        "                               sees its own failure rate before refusal is turned on.\n"
+        "  --guidance-serve-on-violation  Serve a non-compliant reply and mark it, rather than\n"
+        "                               withholding it. The reply reaches the user with the\n"
+        "                               violation recorded beside it.\n"
         "\n"
         "Note: guidance that requires the model to apply a check to itself can make some families\n"
         "degrade under --no-think. Measured on Gemma-4 12B dense: a rule set carrying recursive\n"
@@ -5091,6 +5096,10 @@ static int run_main(int argc, char** original_argv) {
     std::string guidance_version;
     bool enforce_guidance = false;
     bool strict_guidance = false;
+    // Serve a non-compliant reply anyway and mark it, rather than withholding it. The reply
+    // reaches the user with the violation recorded, so the flag is a quality signal instead of
+    // a switch that eats answers.
+    bool guidance_serve_on_violation = false;
 
     auto parse_int = [](const std::string& flag, const std::string& s) -> int {
         size_t idx = 0;
@@ -5269,6 +5278,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--guidance-version") guidance_version = next_val(a, i);
         else if (a == "--enforce-guidance") enforce_guidance = true;
         else if (a == "--strict-guidance") strict_guidance = true;
+        else if (a == "--guidance-serve-on-violation") guidance_serve_on_violation = true;
         else if (a == "--greedy") force_greedy = true;
         else if (a == "--print-tokens") print_token_ids = true;
         else if (a == "--no-graph") no_graph = true;
@@ -5888,6 +5898,14 @@ static int run_main(int argc, char** original_argv) {
         const auto verdict = xe2::GuidanceState::validate(text);
         if (verdict.valid) return 0;
         std::fprintf(stderr, "[guidance] violation: %s\n", verdict.error_message.c_str());
+        if (guidance_serve_on_violation) {
+            // The reply is already on screen and stays there. The violation is reported beside
+            // it rather than acting as a gate.
+            std::fprintf(stderr,
+                         "[guidance] --guidance-serve-on-violation: reply served, violation "
+                         "marked\n");
+            return 0;
+        }
         if (xe2::GuidanceState::strict_enabled()) {
             std::fprintf(stderr, "[guidance] --strict-guidance: reply withheld\n");
             return 1;

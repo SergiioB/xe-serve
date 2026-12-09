@@ -33,7 +33,8 @@ add_executable(xe-serve
 )
 target_include_directories(xe-serve PRIVATE src)
 target_compile_options(xe-serve PRIVATE -O3 -Wall -Wextra)
-target_link_libraries(xe-serve PRIVATE ze_loader Threads::Threads)
+find_package(OpenSSL REQUIRED)
+target_link_libraries(xe-serve PRIVATE ze_loader Threads::Threads OpenSSL::Crypto)
 
 # Test executable
 add_executable(test_guidance
@@ -42,7 +43,7 @@ add_executable(test_guidance
 )
 target_include_directories(test_guidance PRIVATE src)
 target_compile_options(test_guidance PRIVATE -O3 -Wall -Wextra)
-target_link_libraries(test_guidance PRIVATE GTest::GTest GTest::Main Threads::Threads)
+target_link_libraries(test_guidance PRIVATE GTest::GTest GTest::Main Threads::Threads OpenSSL::Crypto)
 
 gtest_discover_tests(test_guidance)
 
@@ -55,7 +56,7 @@ add_executable(test_guidance_http
 )
 target_include_directories(test_guidance_http PRIVATE src)
 target_compile_options(test_guidance_http PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
-target_link_libraries(test_guidance_http PRIVATE Threads::Threads)
+target_link_libraries(test_guidance_http PRIVATE Threads::Threads OpenSSL::Crypto)
 
 add_test(NAME guidance_http COMMAND test_guidance_http)
 
@@ -69,6 +70,7 @@ add_executable(test_guidance_validate
 )
 target_include_directories(test_guidance_validate PRIVATE src)
 target_compile_options(test_guidance_validate PRIVATE -O3 -Wall -Wextra -Werror)
+target_link_libraries(test_guidance_validate PRIVATE OpenSSL::Crypto)
 
 add_test(NAME guidance_validate COMMAND test_guidance_validate)
 

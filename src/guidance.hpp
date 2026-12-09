@@ -30,11 +30,73 @@ struct GuidanceIndex {
     std::vector<std::string> document_paths;
     std::map<std::string, std::string> document_scopes;  // path -> scope
 };
+// Result of checking a directory against its SEAL.manifest. Absent means the
+// directory carries no seal, which is not a failure: an unsigned set loads.
+enum class SealState {
+    Absent,      // no SEAL.manifest; nothing to check
+    Verified,    // every document hash matches the manifest
+    Mismatch,    // at least one document differs from the manifest
+    Unsigned,    // hashes match but no signature, or the signature does not verify
+    Forged,      // hashes match but the signature verifies against the wrong key
+};
+
 struct GuidanceSet {
     std::string version;
     GuidanceIndex index;
     std::map<std::string, GuidanceDocument> documents;  // path -> document
     std::string system_prompt_injection;  // formatted guidance for injection
+    SealState seal_state = SealState::Absent;
+    // Whether the manifest carries a signature that verifies against the embedded key.
+    // False when the set is unsigned, when the signature is malformed, or when it was made
+    // with a different key. A build without an embedded key cannot verify anything.
+    bool signature_verified = false;
+};
+
+// Offline seal verification. A seal is a manifest of per-document SHA-256 hashes.
+// Verification reads the manifest and hashes the files on disk; it performs no
+// network access, so an air-gapped deployment can check its own copy.
+//
+// A mismatch is reported, never enforced by refusing to load. A deployment that
+// cannot reproduce the signature still receives the guidance, because refusing would
+// break the offline systems the seal exists to protect.
+class GuidanceSeal {
+public:
+    static constexpr const char* kManifestName = "SEAL.manifest";
+
+    // SHA-256 of the documents named by the index, in index order, formatted as the
+    // manifest the loader expects. Used to create a seal and to re-derive it in tests.
+    static std::string manifest_for(const fs::path& guidance_dir);
+
+    // Compare the directory against its manifest. Returns Absent when no manifest exists.
+    static SealState verify(const fs::path& guidance_dir);
+};
+
+// Ed25519 signature over the manifest, so the manifest cannot be rewritten along with the
+// documents. The private key signs once at release time and is never in the repository;
+// the public key is embedded and verification is local, so an air-gapped deployment can
+// still check its own copy. Verification uses libcrypto.
+class GuidanceSignature {
+public:
+    static constexpr const char* kSignatureName = "SEAL.sig";
+
+    // Sign the manifest text with a PKCS#8 Ed25519 private key. Returns base64, or empty
+    // on failure. Release-time only; the loader never calls this.
+    static std::string sign(const std::string& manifest, const std::vector<uint8_t>& priv_der);
+
+    // Verify a signature over the manifest text against a DER or raw Ed25519 public key.
+    static bool verify(const std::string& manifest, const std::string& sig_b64,
+                       const std::vector<uint8_t>& pub);
+
+    // Read the manifest and signature from a directory and verify them against the public
+    // key. Returns false when either file is missing; a missing seal is not a failure.
+    static bool verify_file(const fs::path& guidance_dir,
+                            const std::string& manifest_name,
+                            const std::string& signature_name,
+                            const std::vector<uint8_t>& pub);
+
+    // The public key compiled into this binary. Empty when the build was made without one,
+    // in which case no signature can verify and the set loads unsigned.
+    static const std::vector<uint8_t>& embedded_public_key();
 };
 struct ReplyHeader {
     std::string status;

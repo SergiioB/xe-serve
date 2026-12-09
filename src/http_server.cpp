@@ -1146,6 +1146,20 @@ void send_openai_error(int fd, int status, const std::string& message, const std
     send_http_json(fd, status, http_status_text(status), xe2::responses::error_body(message, type, code), cors_origin);
 }
 
+// The body a guidance refusal carries. It names what was missing and the shape to use, so a
+// client that surfaces the message tells the user how to fix it instead of reading as a server
+// fault. The status is 422 and the type is guidance_violation_error for the same reason: the
+// reply failed validation, the server is healthy, and a retry with a different prompt can work.
+std::string guidance_refusal_body(const std::string& reason) {
+    return "Guidance violation: " + reason +
+           ". The reply did not begin with the header the loaded guidance set mandates: "
+           "Status: <complete | pending input | incomplete | cannot verify>; "
+           "Responsible owner: <person>; Author: <person or model>; Date: <YYYY-MM-DD>; "
+           "Scope: <task or subject>. No guidance is configured on this server beyond the "
+           "loaded set; running with --enforce-guidance instead of --strict-guidance records "
+           "the violation and serves the reply anyway.";
+}
+
 // One verdict for every response route, so /v1/chat/completions, /v1/messages and /v1/responses
 // cannot drift apart on what counts as a violation. Records into out and returns whether strict
 // mode must refuse.
@@ -2055,8 +2069,9 @@ int run_openai_http_server(
                         }
                         send_str(cfd, "data: [DONE]\n\n");
                     } else {
-                        send_http_error(cfd, 503, "Service Unavailable",
-                                        "Guidance violation: " + stats.guidance_validation_error,
+                        // 422, not 503: the reply failed validation, the server is healthy.
+                        send_http_error(cfd, 422, "Unprocessable Content",
+                                        guidance_refusal_body(stats.guidance_validation_error),
                                         cfg.cors_origin, "guidance_violation_error");
                     }
                     return;
@@ -2294,9 +2309,9 @@ int run_openai_http_server(
                     // and close rather than emitting the non-compliant text.
                     if (stream) {
                         send_str(cfd, xe2::anthropic::MessageAssembler::error_event(
-                            "api_error", "Guidance violation: " + anth_error));
+                            "guidance_error", guidance_refusal_body(anth_error)));
                     } else {
-                        send_anthropic_error(cfd, 503, "Guidance violation: " + anth_error, cfg.cors_origin);
+                        send_anthropic_error(cfd, 422, guidance_refusal_body(anth_error), cfg.cors_origin);
                     }
                     // Recorded before returning: a refused request is the case the counters exist to
                     // make visible, so it must reach the totals on the way out.
@@ -2450,7 +2465,7 @@ int run_openai_http_server(
                     if (stream) {
                         send_str(cfd, asm_resp.failed("Guidance violation: " + resp_error));
                     } else {
-                        send_openai_error(cfd, 503, "Guidance violation: " + resp_error,
+                        send_openai_error(cfd, 422, guidance_refusal_body(resp_error),
                                           "guidance_violation_error", "", cfg.cors_origin);
                     }
                     // Recorded before returning, as on the other two routes.

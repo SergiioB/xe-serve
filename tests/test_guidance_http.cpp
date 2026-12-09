@@ -376,6 +376,24 @@ static void test_enforcement_verdict_is_route_independent() {
     CHECK(!xe2::GuidanceState::strict_enabled());
 }
 
+// A guidance refusal is 422, not 503. The server is healthy; the reply failed validation.
+// The body names what was missing and the shape to use, so a client that surfaces the message
+// tells the user how to fix it instead of reading as a server fault.
+static void test_refusal_is_a_policy_outcome_not_a_server_fault() {
+    const std::string reason = "No header found in reply";
+    const std::string body = guidance_refusal_body(reason);
+
+    CHECK(body.find(reason) != std::string::npos);
+    CHECK(body.find("Status: <complete | pending input | incomplete | cannot verify>")
+          != std::string::npos);
+    CHECK(body.find("--enforce-guidance") != std::string::npos);
+
+    // The status maps to a dedicated type rather than overloaded_error.
+    CHECK(std::string(xe2::anthropic::error_type_for_status(422)) == "guidance_error");
+    // 503 still means the server is busy, so the two cannot be confused.
+    CHECK(std::string(xe2::anthropic::error_type_for_status(503)) == "overloaded_error");
+}
+
 int main() {
     test_injection_string_contract();
     test_chat_completions_injects_guidance();
@@ -384,6 +402,7 @@ int main() {
     test_no_guidance_means_no_injection();
     test_anthropic_and_responses_routes_inject();
     test_enforcement_verdict_is_route_independent();
+    test_refusal_is_a_policy_outcome_not_a_server_fault();
 
     if (g_fail > 0) {
         std::fprintf(stderr, "FAILED: %d of %d check(s)\n", g_fail, g_pass + g_fail);
