@@ -2,6 +2,7 @@
 #include "vram_reserve.hpp"
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
+#include "platform.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -284,12 +285,7 @@ void* upload_raw(L0Runtime& l0, const SafetensorsStore& st, const std::string& n
 }
 
 uint64_t mem_available_bytes() {
-    std::ifstream f("/proc/meminfo");
-    std::string line;
-    while (std::getline(f, line)) {
-        if (line.rfind("MemAvailable:", 0) == 0) return std::strtoull(line.c_str() + 13, nullptr, 10) * 1024ULL;
-    }
-    return 0;
+    return xep::mem_available_bytes();
 }
 
 } // namespace

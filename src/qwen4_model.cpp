@@ -5,6 +5,7 @@
 #include "json_mini.hpp"
 #include "qwen4_i8_tiers.hpp"
 #include "qwen4_lora.hpp"
+#include "platform.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -4979,12 +4980,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
 // =========================================================================
 namespace {
 uint64_t mem_available_bytes() {
-    std::ifstream f("/proc/meminfo");
-    std::string line;
-    while (std::getline(f, line)) {
-        if (line.rfind("MemAvailable:", 0) == 0) return std::strtoull(line.c_str() + 13, nullptr, 10) * 1024ULL;
-    }
-    return 0;
+    return xep::mem_available_bytes();
 }
 } // namespace
 

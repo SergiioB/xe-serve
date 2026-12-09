@@ -1,5 +1,7 @@
 #pragma once
 
+#include "platform.hpp"
+
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -10,25 +12,22 @@
 #include <vector>
 
 #include <cerrno>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 namespace xe2 {
 
-inline bool peer_disconnected(int fd) {
+inline bool peer_disconnected(xep::sock_t fd) {
     constexpr short gone = POLLRDHUP | POLLHUP | POLLERR | POLLNVAL;
-    pollfd pfd{fd, gone, 0};
-    return ::poll(&pfd, 1, 0) > 0 && (pfd.revents & gone);
+    xep::pollfd pfd{fd, gone, 0};
+    return xep::net_poll(&pfd, 1, 0) > 0 && (pfd.revents & gone);
 }
 
 template <class Stop>
-bool wait_keepalive(int fd, const Stop& stop) {
+bool wait_keepalive(xep::sock_t fd, const Stop& stop) {
     using namespace std::chrono;
     const auto deadline = steady_clock::now() + seconds(15);
     while (!stop() && steady_clock::now() < deadline) {
-        pollfd pfd{fd, POLLIN | POLLRDHUP, 0};
-        const int ready = ::poll(&pfd, 1, 200);
+        xep::pollfd pfd{fd, POLLIN | POLLRDHUP, 0};
+        const int ready = xep::net_poll(&pfd, 1, 200);
         if (ready > 0) return (pfd.revents & POLLIN) != 0;
         if (ready < 0 && errno != EINTR) return false;
     }
@@ -36,11 +35,11 @@ bool wait_keepalive(int fd, const Stop& stop) {
 }
 
 class HttpWorkerPool {
-    using Handle = std::function<void(int)>;
+    using Handle = std::function<void(xep::sock_t)>;
     std::mutex mu_;
     std::condition_variable cv_;
-    std::deque<int> pending_;
-    std::set<int> active_;
+    std::deque<xep::sock_t> pending_;
+    std::set<xep::sock_t> active_;
     std::vector<std::thread> threads_;
     Handle handle_;
     size_t max_pending_;
@@ -48,7 +47,7 @@ class HttpWorkerPool {
 
     void run() {
         for (;;) {
-            int fd;
+            xep::sock_t fd;
             {
                 std::unique_lock lock(mu_);
                 cv_.wait(lock, [&] { return stopping_ || !pending_.empty(); });
@@ -61,7 +60,7 @@ class HttpWorkerPool {
             {
                 std::lock_guard lock(mu_);
                 active_.erase(fd);
-                ::close(fd);
+                xep::net_close(fd);
             }
         }
     }
@@ -82,7 +81,7 @@ public:
     ~HttpWorkerPool() { stop(); }
 
     // Ownership transfers to the pool on success only.
-    bool enqueue(int fd) {
+    bool enqueue(xep::sock_t fd) {
         {
             std::lock_guard lock(mu_);
             if (stopping_ || pending_.size() >= max_pending_) return false;
@@ -96,9 +95,9 @@ public:
         {
             std::lock_guard lock(mu_);
             stopping_ = true;
-            for (int fd : pending_) ::close(fd);
+            for (xep::sock_t fd : pending_) xep::net_close(fd);
             pending_.clear();
-            for (int fd : active_) ::shutdown(fd, SHUT_RDWR);
+            for (xep::sock_t fd : active_) xep::net_shutdown(fd, SHUT_RDWR);
         }
         cv_.notify_all();
         for (auto& worker : threads_) if (worker.joinable()) worker.join();
@@ -115,7 +114,7 @@ public:
         GpuRequestGate* owner_ = nullptr;
     public:
         template <class Stop>
-        Lease(GpuRequestGate& gate, bool serialize, int fd, const Stop& stop) {
+        Lease(GpuRequestGate& gate, bool serialize, xep::sock_t fd, const Stop& stop) {
             if (!serialize) {
                 allowed = !stop() && !peer_disconnected(fd);
                 return;

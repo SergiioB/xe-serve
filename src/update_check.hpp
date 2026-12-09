@@ -1,4 +1,6 @@
 #pragma once
+#include "platform.hpp"
+
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -6,7 +8,6 @@
 #include <ctime>
 #include <fstream>
 #include <string>
-#include <sys/stat.h>
 #include <thread>
 
 namespace xe2 {
@@ -49,17 +50,10 @@ inline void print_update_banner_if_newer(const std::string& current_ver, const s
 }
 
 inline std::string update_cache_path() {
-    const char* xdg = std::getenv("XDG_CACHE_HOME");
-    std::string base;
-    if (xdg && xdg[0] != '\0') {
-        base = std::string(xdg) + "/xe-serve";
-    } else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
-        base = std::string(home) + "/.cache/xe-serve";
-    } else {
-        return "";
-    }
-    ::mkdir(base.c_str(), 0755);
-    return base + "/latest_version";
+    const std::string base = xep::cache_dir();
+    if (base.empty()) return base;
+    xep::make_dirs(base);
+    return base + xep::kPathSep + "latest_version";
 }
 
 inline bool env_truthy(const char* name) {
@@ -103,10 +97,10 @@ inline void check_for_updates_async(const std::string& current_ver, bool enabled
     }
 
     std::thread([current_ver, cache_file, cached_tag, now]() {
-        FILE* fp = popen(
+        const std::string cmd =
             "curl -fsSL --max-time 2 -H \"Accept: application/vnd.github+json\" "
-            "\"https://api.github.com/repos/SergiioB/xe-serve/releases/latest\" 2>/dev/null",
-            "r");
+            "\"https://api.github.com/repos/SergiioB/xe-serve/releases/latest\"" + std::string(xep::kStderrToNull);
+        FILE* fp = xep::pipe_open(cmd.c_str());
         if (!fp) return;
         std::string body;
         std::array<char, 512> buf{};
@@ -114,7 +108,7 @@ inline void check_for_updates_async(const std::string& current_ver, bool enabled
             body.append(buf.data(), n);
             if (body.size() > 65536) break;
         }
-        int rc = pclose(fp);
+        int rc = xep::pipe_close(fp);
         if (rc != 0 || body.empty()) return;
 
         size_t pos = body.find("\"tag_name\"");
@@ -134,7 +128,7 @@ inline void check_for_updates_async(const std::string& current_ver, bool enabled
             if (ofs) {
                 ofs << now << " " << tag << "\n";
                 ofs.close();
-                ::rename(tmp.c_str(), cache_file.c_str());
+                xep::replace_file(tmp, cache_file);
             }
         }
         if (tag != cached_tag) {
