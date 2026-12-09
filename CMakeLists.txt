@@ -58,7 +58,9 @@ target_compile_options(test_guidance PRIVATE -O3 -Wall -Wextra)
 target_link_libraries(test_guidance PRIVATE GTest::GTest GTest::Main Threads::Threads OpenSSL::Crypto)
 
 endif()
-gtest_discover_tests(test_guidance)
+if(GTest_FOUND)
+    gtest_discover_tests(test_guidance)
+endif()
 
 # GPU-free HTTP guidance-injection suite (no Level Zero, no GTest).
 add_executable(test_guidance_http
