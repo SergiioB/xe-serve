@@ -5,10 +5,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(Threads REQUIRED)
 
-# GoogleTest for testing
-find_package(GTest REQUIRED)
-include(GoogleTest)
-enable_testing()
+# GoogleTest for testing (optional — CI may not have it)
+find_package(GTest QUIET)
+if(GTest_FOUND)
+    include(GoogleTest)
+    enable_testing()
+endif()
 
 add_executable(xe-serve
     src/l0_runtime.cpp
@@ -46,6 +48,7 @@ else()
 endif()
 
 # Test executable
+if(GTest_FOUND)
 add_executable(test_guidance
     tests/test_guidance_injection.cpp
     src/guidance.cpp
@@ -54,6 +57,7 @@ target_include_directories(test_guidance PRIVATE src)
 target_compile_options(test_guidance PRIVATE -O3 -Wall -Wextra)
 target_link_libraries(test_guidance PRIVATE GTest::GTest GTest::Main Threads::Threads OpenSSL::Crypto)
 
+endif()
 gtest_discover_tests(test_guidance)
 
 # GPU-free HTTP guidance-injection suite (no Level Zero, no GTest).
