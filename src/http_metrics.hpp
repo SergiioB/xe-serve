@@ -20,6 +20,10 @@ class HttpMetricsRegistry {
         uint64_t drafted = 0, accepted = 0;
         uint64_t live = 0, snapshot = 0, miss = 0;
         double prefill_seconds = 0, decode_seconds = 0;
+        // Guidance enforcement (--enforce-guidance / --strict-guidance). Validated counts replies the
+        // validator examined; failed counts those that did not comply; replays counts the regenerations
+        // a buffered strict stream performed before giving up or succeeding.
+        uint64_t guidance_validated = 0, guidance_failed = 0, guidance_replays = 0;
     };
 
     std::atomic<uint64_t> running_{0}, waiting_{0};
@@ -80,6 +84,9 @@ public:
         totals_.drafted += drafted;
         totals_.accepted += std::clamp(s.spec_accepted, 0, drafted);
         totals_.prefill_seconds += seconds(s.prefill_ms);
+        totals_.guidance_validated += std::max(0, s.guidance_validated);
+        totals_.guidance_failed += std::max(0, s.guidance_validation_failed);
+        totals_.guidance_replays += std::max(0, s.guidance_replays);
         if (decoded > 0) totals_.decode_seconds += seconds(s.decode_ms);
         switch (s.prefix_result) {
             case PrefixCacheResult::Disabled: break;
@@ -122,6 +129,15 @@ public:
             << "xe_serve_prefix_cache_hits_total{tier=\"snapshot\"} " << totals.snapshot << '\n';
         append("xe_serve_prefix_cache_misses_total", "counter", "Requests with prefix caching enabled and no reusable prefix.", totals.miss);
         append("xe_serve_prefix_cache_saved_tokens_total", "counter", "Prompt tokens reused from the prefix cache.", totals.cached);
+        append("xe_serve_guidance_validated_total", "counter",
+               "Replies the guidance validator examined, non-zero only when enforcement is set",
+               totals_.guidance_validated);
+        append("xe_serve_guidance_validation_failed_total", "counter",
+               "Replies that did not carry a compliant header",
+               totals_.guidance_failed);
+        append("xe_serve_guidance_replays_total", "counter",
+               "Regenerations a buffered strict stream performed before complying or giving up",
+               totals_.guidance_replays);
         append("xe_serve_prefix_cache_bytes", "gauge", "Bytes currently held in host prefix snapshots.", cache_bytes_ ? cache_bytes_() : 0);
         append("xe_serve_kv_pool_exhausted_total", "counter", "Unified KV-pool exhaustion events handled by the batch scheduler.",
                kv_pool_exhausted_ ? kv_pool_exhausted_() : 0);

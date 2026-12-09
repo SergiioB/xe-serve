@@ -63,6 +63,20 @@ struct GenerateStats {
     int cache_miss_pos = -1;            // Cache-Miss Inspector: first diverging token index (-1 when hit/disabled)
     std::string cache_miss_reason;      // Cache-Miss Inspector: empty/token_mismatch/mode_mismatch_*/split_mismatch/image_mismatch/budget_zero
 
+    // Guidance response validation (--enforce-guidance / --strict-guidance). Recorded, never acted
+    // on: the reply bytes are left exactly as the decoder produced them, because the reply is the
+    // product and the bit-exact parity invariant requires the served bytes to be what the decoder
+    // produced. `guidance_validated` counts replies that carried a header the validator examined;
+    // `guidance_validation_failed` counts those that did not comply. Both stay zero when guidance
+    // is not loaded or enforcement is off.
+    int guidance_validated = 0;
+    int guidance_validation_failed = 0;
+    std::string guidance_validation_error;
+    // Regenerations performed by the capped strict replay on a buffered stream. Zero when strict is
+    // off, when the first reply complied, or on the non-streaming path. Counted separately from
+    // guidance_validation_failed so the cost of enforcement is visible apart from the violation rate.
+    int guidance_replays = 0;
+
     // Tokens produced inside decode_ms. The first completion token comes from prefill.
     int decode_tokens() const { return completion_tokens > 1 ? completion_tokens - 1 : 0; }
 };
@@ -96,6 +110,9 @@ struct HttpServerConfig {
     // Empty = no authentication. Otherwise every route except GET /health, GET /v1/health and CORS
     // preflight requires "Authorization: Bearer <api_key>" or "x-api-key: <api_key>" (--api-key / XE_API_KEY / XE_SERVE_API_KEY).
     std::string api_key;
+    // Guidance injection prepended to every chat request's leading system block ("" = disabled).
+    // Filled from --guidance-dir at startup; the CLI --chat/--prompt/--repl paths inject the same text.
+    std::string guidance_prefix;
     // Exit the serve loop after this many seconds with no requests in flight (0 = never).
     double idle_exit_seconds = 0.0;
     // True when the backend restores prompt prefixes (reported via GenerateStats::cached_tokens).

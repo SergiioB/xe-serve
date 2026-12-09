@@ -1,0 +1,14 @@
+=== [QUANTIZE] layers [0..40) | mode=RTN | device=cpu | cpu_threads=4 ===
+Traceback (most recent call last):
+  File "/home/harpsychord/xe-serve/tools/quantize_qwen4_xebit.py", line 1624, in <module>
+    main()
+    ~~~~^^
+  File "/home/harpsychord/xe-serve/tools/quantize_qwen4_xebit.py", line 1616, in main
+    run_stage_quantize(args)
+    ~~~~~~~~~~~~~~~~~~^^^^^^
+  File "/home/harpsychord/xe-serve/tools/quantize_qwen4_xebit.py", line 831, in run_stage_quantize
+    sr = ShardReader(bf16_dir, max_open=2)
+  File "/home/harpsychord/xe-serve/tools/quantize_qwen4_xebit.py", line 119, in __init__
+    with open(self.root / "model.safetensors.index.json", "r", encoding="utf-8") as f:
+         ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '/home/harpsychord/models/Qwen4-35B-A3B-uncensored-BF16/model.safetensors.index.json'

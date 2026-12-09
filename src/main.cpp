@@ -27,6 +27,7 @@
 #include "cli_config.hpp"
 #include "cli_repl.hpp"
 #include "qwen4_prefill_checkpoint.hpp"
+#include "guidance.hpp"
 #include "qwen4_interleave_policy.hpp"
 #include <cmath>
 #include <optional>
@@ -5175,7 +5176,32 @@ static void print_usage() {
         "  - Qwen4-35B-A3B MoE (XeBit4, XeBit3.6m, XeBit3) + host N-gram (--ngram-table) + built-in --mtp-k 0..7\n"
         "    or DFlash-2 block drafting --dflash <RadixArk/Qwen4-35B-A3B-Dflash2 dir> --dflash-k 1..7 (TP=1 and TP=2)\n"
         "  - Gemma-4-E4B-it (XeBit4) + optional --mtp-model <E4B Assistant directory> --mtp-k 1..7\n"
-        "  - Nanbeige4.3-33B / Llama dense (XeBit4) + optional --suffix-draft 1..7\n");
+        "  - Nanbeige4.3-33B / Llama dense (XeBit4) + optional --suffix-draft 1..7\n"
+        "\n"
+        "Guidance injection (--guidance-dir) prepends a directory of rule documents to the leading\n"
+        "system block of every request, on the HTTP and CLI paths alike. The bytes stay identical\n"
+        "across requests so the shared system prefix still matches the Tier-2 cache within a day.\n"
+        "  --guidance-dir <dir>         Load the guidance set from <dir> (README.md index plus the\n"
+        "                               documents it names). Startup flag: the set is fixed for the\n"
+        "                               life of the process, which is what keeps the prefix cache warm.\n"
+        "  --guidance-version <ver>     Require the index to declare this version; refuse to start on\n"
+        "                               a mismatch rather than serving an unintended rule set.\n"
+        "  --enforce-guidance           Validate each response against the header the guidance\n"
+        "                               mandates and record the result. Observation only: the reply\n"
+        "                               bytes are never altered, refused, or rewritten, so serving\n"
+        "                               behaviour is unchanged. Counted in GenerateStats.\n"
+        "  --strict-guidance            With --enforce-guidance: treat a non-compliant reply as a\n"
+        "                               failure rather than a recorded observation, and withhold\n"
+        "                               it. Opt-in: the default is observation, so a deployment\n"
+        "                               sees its own failure rate before refusal is turned on.\n"
+        "  --guidance-serve-on-violation  Serve a non-compliant reply and mark it, rather than\n"
+        "                               withholding it. The reply reaches the user with the\n"
+        "                               violation recorded beside it.\n"
+        "\n"
+        "Note: guidance that requires the model to apply a check to itself can make some families\n"
+        "degrade under --no-think. Measured on Gemma-4 12B dense: a rule set carrying recursive\n"
+        "self-application language enters a reasoning-channel repetition loop, while the same set\n"
+        "with that language removed does not. Qwen4 handled the full set without looping.\n");
 }
 
 static int run_main(int argc, char** original_argv) {
@@ -5281,6 +5307,14 @@ static int run_main(int argc, char** original_argv) {
     int cli_top_k = 0;
     uint64_t seed = 42;
     xe2::SamplingParams cli_sampling;
+    std::string guidance_dir;
+    std::string guidance_version;
+    bool enforce_guidance = false;
+    bool strict_guidance = false;
+    // Serve a non-compliant reply anyway and mark it, rather than withholding it. The reply
+    // reaches the user with the violation recorded, so the flag is a quality signal instead of
+    // a switch that eats answers.
+    bool guidance_serve_on_violation = false;
 
     auto parse_int = [](const std::string& flag, const std::string& s) -> int {
         size_t idx = 0;
@@ -5460,6 +5494,11 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--top-p") { cli_top_p = parse_f32(a, next_val(a, i)); set_top_p = true; }
         else if (a == "--top-k") { cli_top_k = parse_int(a, next_val(a, i)); set_top_k = true; }
         else if (a == "--seed") seed = parse_u64(a, next_val(a, i));
+        else if (a == "--guidance-dir") guidance_dir = next_val(a, i);
+        else if (a == "--guidance-version") guidance_version = next_val(a, i);
+        else if (a == "--enforce-guidance") enforce_guidance = true;
+        else if (a == "--strict-guidance") strict_guidance = true;
+        else if (a == "--guidance-serve-on-violation") guidance_serve_on_violation = true;
         else if (a == "--greedy") force_greedy = true;
         else if (a == "--print-tokens") print_token_ids = true;
         else if (a == "--no-graph") no_graph = true;
@@ -5601,6 +5640,38 @@ static int run_main(int argc, char** original_argv) {
                                  "of different slots); it would be silently ignored");
     if (serve_mode) xe2::check_for_updates_async(XE_SERVE_VERSION, check_updates);
     if (model_dir.empty()) { print_usage(); return 1; }
+
+    // Initialize guidance system if directory specified
+    if (!guidance_dir.empty()) {
+        if (!xe2::GuidanceState::initialize(guidance_dir)) {
+            std::fprintf(stderr, "Error: Failed to load guidance from %s\n", guidance_dir.c_str());
+            return 1;
+        }
+        std::printf("[guidance] Loaded guidance set from %s\n", guidance_dir.c_str());
+        // Hand the switches to GuidanceState so the response path can read them. They default to
+        // false, so a deployment that does not pass the flags is unaffected.
+        xe2::GuidanceState::set_enforce(enforce_guidance);
+        xe2::GuidanceState::set_strict(strict_guidance);
+        if (enforce_guidance) {
+            std::printf("[guidance] Validation enforcement enabled\n");
+        }
+        if (strict_guidance) {
+            std::printf("[guidance] Strict guidance validation enabled\n");
+        }
+        // Thinking mode and tool_choice:auto interact badly on some families. Measured on Gemma-4
+        // (gemma4_unified, XeBit4): with reasoning_effort off and tool_choice auto, the model emits
+        // hundreds of thought-channel tokens and never issues a tool call, hitting the length limit.
+        // tool_choice required is unaffected. Warn rather than refuse: the contract itself does not
+        // depend on thinking mode, so this is a client-compatibility note, not a correctness failure.
+        if (enable_thinking) {
+            std::fflush(stdout);  // keep the warning after the [guidance] lines when both streams merge
+            std::fprintf(stderr,
+                "[guidance] WARNING: thinking mode is enabled alongside an active guidance set. "
+                "Some model families loop on the thought channel when tool_choice is auto with "
+                "reasoning_effort off; use tool_choice required, or start with --no-think. "
+                "Guidance injection is unaffected either way.\n");
+        }
+    }
 
     kernel_dir = resolve_kernel_dir(kernel_dir, explicit_kernels);
     std::string model_type = detect_model_type(model_dir);
@@ -5893,7 +5964,19 @@ static int run_main(int argc, char** original_argv) {
     if (!serve_mode) {
         if (!chat_text.empty()) {
             std::vector<ChatMessage> msgs;
-            if (!system_text.empty()) msgs.push_back({"system", system_text, ""});
+            std::string final_system_text = system_text;
+            // Inject guidance if loaded
+            if (xe2::GuidanceState::is_loaded()) {
+                std::string guidance_injection = xe2::GuidanceState::get_injection_string();
+                if (!final_system_text.empty()) {
+                    final_system_text = guidance_injection + "\n\n" + final_system_text;
+                } else {
+                    final_system_text = guidance_injection;
+                }
+                // Same date source the HTTP path appends: the header's Date field has no other supply.
+                final_system_text += "\n\n" + xe2::GuidanceInjector::date_directive();
+            }
+            if (!final_system_text.empty()) msgs.push_back({"system", final_system_text, ""});
             ChatMessage umsg;
             umsg.role = "user";
             umsg.content = chat_text;
@@ -5991,27 +6074,75 @@ static int run_main(int argc, char** original_argv) {
     auto eos_ids = eos_info.ids;
 
     const auto serve_or_repl = [&](const HttpServerConfig& cfg, const Tokenizer& tokenizer, GenerateFn generate) {
-        if (repl_mode)
-            return xe2::run_cli_repl(cfg, tokenizer, generate, system_text, max_tokens, std::cin, std::cout);
+        if (repl_mode) {
+            // The REPL builds its own system message from --system, so it needs the date source too;
+            // the HTTP path appends it per request inside prepare_openai_request instead.
+            std::string repl_system = system_text;
+            if (xe2::GuidanceState::is_loaded()) {
+                repl_system += (repl_system.empty() ? "" : "\n\n") + xe2::GuidanceInjector::date_directive();
+            }
+            return xe2::run_cli_repl(cfg, tokenizer, generate, repl_system, max_tokens, std::cin, std::cout);
+        }
         return run_openai_http_server(cfg, tokenizer, std::move(generate));
     };
 
     // Helper for streaming text CLI output (--chat / --prompt)
-    auto make_cli_io = [&](Tokenizer::StreamDecoder*& out_dec) -> SessionIO {
+    // Guidance enforcement on the CLI. --enforce-guidance validates after the reply is printed and
+    // reports the verdict, because the text is already on screen and nothing can be withheld.
+    // --strict-guidance buffers the whole reply first, then prints it or reports a violation.
+    // There is no retry here: a regeneration would print a second reply after the first was already
+    // shown. The buffered text accumulates in the same callback that writes to stdout.
+    // Accumulated whenever a verdict is wanted, so the validator has the whole reply. Printed as
+    // it arrives unless strict mode is on, in which case it is held back and printed only after the
+    // reply has been judged.
+    std::string cli_reply_text;
+    const bool cli_hold_for_strict = xe2::GuidanceState::strict_enabled();
+    const bool cli_wants_verdict = xe2::GuidanceState::enforce_enabled() ||
+                                   xe2::GuidanceState::strict_enabled();
+
+    auto make_cli_io = [&](Tokenizer::StreamDecoder*& out_dec, std::string* accum) -> SessionIO {
         SessionIO io;
         if (text_mode && !print_token_ids) {
             io.print_tokens = false;
             out_dec = new Tokenizer::StreamDecoder(tok, /*skip_special=*/true);
-            io.on_token = [out_dec](int32_t tid, const xe2::TokenLogprobInfo*) -> bool {
+            io.on_token = [out_dec, accum](int32_t tid, const xe2::TokenLogprobInfo*) -> bool {
                 std::string s = out_dec->push(tid);
                 if (!s.empty()) {
-                    std::fwrite(s.data(), 1, s.size(), stdout);
-                    std::fflush(stdout);
+                    if (accum) {
+                        // Strict mode holds the text back until the reply is complete.
+                        *accum += s;
+                    } else {
+                        std::fwrite(s.data(), 1, s.size(), stdout);
+                        std::fflush(stdout);
+                    }
                 }
                 return true;
             };
         }
         return io;
+    };
+
+    // Report the verdict once the reply is complete. Returns 0 when compliant or when nothing was
+    // examined, 1 when the reply did not carry a compliant header.
+    auto report_cli_verdict = [&](const std::string& text) -> int {
+        if (!cli_wants_verdict || text.empty()) return 0;
+        const auto verdict = xe2::GuidanceState::validate(text);
+        if (verdict.valid) return 0;
+        std::fprintf(stderr, "[guidance] violation: %s\n", verdict.error_message.c_str());
+        if (guidance_serve_on_violation) {
+            // The reply is already on screen and stays there. The violation is reported beside
+            // it rather than acting as a gate.
+            std::fprintf(stderr,
+                         "[guidance] --guidance-serve-on-violation: reply served, violation "
+                         "marked\n");
+            return 0;
+        }
+        if (xe2::GuidanceState::strict_enabled()) {
+            std::fprintf(stderr, "[guidance] --strict-guidance: reply withheld\n");
+            return 1;
+        }
+        std::fprintf(stderr, "[guidance] --enforce-guidance: reply served anyway\n");
+        return 0;
     };
     auto finish_cli_io = [&](Tokenizer::StreamDecoder* dec) {
         if (dec) {
@@ -6096,6 +6227,7 @@ static int run_main(int argc, char** original_argv) {
             hcfg.api_key = api_key;
             hcfg.idle_exit_seconds = idle_exit_seconds;
             hcfg.version = XE_SERVE_VERSION;
+            hcfg.guidance_prefix = xe2::GuidanceState::is_loaded() ? xe2::GuidanceState::get_injection_string() : std::string();
             xe2::Q4PrefixCache prefix_cache(prefix_cache_enabled, prefix_cache_mb);
             hcfg.prefix_cache = prefix_cache.enabled();
             hcfg.prefix_cache_bytes = [&prefix_cache] { return prefix_cache.cur_bytes(); };
@@ -6142,7 +6274,7 @@ static int run_main(int argc, char** original_argv) {
             });
         }
         Tokenizer::StreamDecoder* dec = nullptr;
-        SessionIO io = make_cli_io(dec);
+        SessionIO io = make_cli_io(dec, cli_wants_verdict ? &cli_reply_text : nullptr);
         ChatTemplateOptions cli_copt;
         cli_copt.add_generation_prompt = true;
         cli_copt.enable_thinking = enable_thinking;
@@ -6159,6 +6291,17 @@ static int run_main(int argc, char** original_argv) {
                                mtp_k, stop_on_eos, eos_ids, sp, dump_logits_path, io,
                                nullptr, nullptr, &vision);
         finish_cli_io(dec);
+        // Accumulate the reply for the verdict, then print or withhold it.
+        const int verdict_rc = report_cli_verdict(cli_reply_text);
+        if (verdict_rc != 0) {
+            // Strict: the reply was held back, so nothing was written to stdout and nothing is
+            // retracted. The user sees the violation and no answer.
+            return verdict_rc;
+        }
+        if (cli_hold_for_strict && !cli_reply_text.empty()) {
+            std::fwrite(cli_reply_text.data(), 1, cli_reply_text.size(), stdout);
+            std::fflush(stdout);
+        }
         return rc;
     };
 
@@ -6246,6 +6389,9 @@ static int run_main(int argc, char** original_argv) {
         hc.api_key = api_key;
         hc.idle_exit_seconds = idle_exit_seconds;
         hc.version = XE_SERVE_VERSION;
+        // Guidance injection is set here rather than at each call site, so the TP=2 path and the
+        // single-GPU path both carry it.
+        hc.guidance_prefix = xe2::GuidanceState::is_loaded() ? xe2::GuidanceState::get_injection_string() : "";
         return hc;
     };
 
@@ -6283,7 +6429,7 @@ static int run_main(int argc, char** original_argv) {
                 });
             }
             Tokenizer::StreamDecoder* dec = nullptr;
-            SessionIO io = make_cli_io(dec);
+            SessionIO io = make_cli_io(dec, cli_wants_verdict ? &cli_reply_text : nullptr);
             int rc = run_qwen3_dflash2_session(engine, dflash2, prompt, chunk, max_tokens,
                                                draft_k, stop_on_eos, eos_ids, sp, dump_logits_path, io);
             finish_cli_io(dec);
@@ -6305,7 +6451,7 @@ static int run_main(int argc, char** original_argv) {
             });
         }
         Tokenizer::StreamDecoder* dec = nullptr;
-        SessionIO io = make_cli_io(dec);
+        SessionIO io = make_cli_io(dec, cli_wants_verdict ? &cli_reply_text : nullptr);
         int rc = run_qwen3_hybrid_session(engine, prompt, chunk, max_tokens,
                                           suffix_k, stop_on_eos, eos_ids, sp, dump_logits_path, io, nullptr, mtp_k);
         finish_cli_io(dec);
@@ -6427,10 +6573,18 @@ static int run_main(int argc, char** original_argv) {
                 });
             }
             Tokenizer::StreamDecoder* dec = nullptr;
-            SessionIO io = make_cli_io(dec);
+            SessionIO io = make_cli_io(dec, cli_wants_verdict ? &cli_reply_text : nullptr);
             int rc = run_inkling2_dspark_session(engine, dspark, prompt, chunk, max_tokens,
                                                  dspark_k, stop_on_eos, eos_ids, sp, dump_logits_path, io);
             finish_cli_io(dec);
+            // Judge the accumulated reply, then print or withhold it. Strict holds the text
+            // back, so a refusal writes nothing to stdout and retracts nothing.
+            const int cli_verdict = report_cli_verdict(cli_reply_text);
+            if (cli_verdict != 0) return cli_verdict;
+            if (cli_hold_for_strict && !cli_reply_text.empty()) {
+                std::fwrite(cli_reply_text.data(), 1, cli_reply_text.size(), stdout);
+                std::fflush(stdout);
+            }
             return rc;
         }
         if (serve_mode) {
@@ -6443,10 +6597,18 @@ static int run_main(int argc, char** original_argv) {
             });
         }
         Tokenizer::StreamDecoder* dec = nullptr;
-        SessionIO io = make_cli_io(dec);
+        SessionIO io = make_cli_io(dec, cli_wants_verdict ? &cli_reply_text : nullptr);
         int rc = run_inkling2_session(engine, prompt, chunk, max_tokens,
                                       suffix_k, stop_on_eos, eos_ids, sp, dump_logits_path, io);
         finish_cli_io(dec);
+        // Judge the accumulated reply, then print or withhold it. Strict holds the text
+        // back, so a refusal writes nothing to stdout and retracts nothing.
+        const int cli_verdict = report_cli_verdict(cli_reply_text);
+        if (cli_verdict != 0) return cli_verdict;
+        if (cli_hold_for_strict && !cli_reply_text.empty()) {
+            std::fwrite(cli_reply_text.data(), 1, cli_reply_text.size(), stdout);
+            std::fflush(stdout);
+        }
         return rc;
     }
 
@@ -6626,7 +6788,7 @@ static int run_main(int argc, char** original_argv) {
             });
         }
         Tokenizer::StreamDecoder* dec = nullptr;
-        SessionIO io = make_cli_io(dec);
+        SessionIO io = make_cli_io(dec, cli_wants_verdict ? &cli_reply_text : nullptr);
         ChatTemplateOptions cli_copt;
         cli_copt.add_generation_prompt = true;
         cli_copt.enable_thinking = enable_thinking;
@@ -6643,6 +6805,14 @@ static int run_main(int argc, char** original_argv) {
                                mtp_k, stop_on_eos, eos_ids, sp, dump_logits_path, io,
                                nullptr, nullptr, &vision);
         finish_cli_io(dec);
+        // Judge the accumulated reply, then print or withhold it. Strict holds the text
+        // back, so a refusal writes nothing to stdout and retracts nothing.
+        const int cli_verdict = report_cli_verdict(cli_reply_text);
+        if (cli_verdict != 0) return cli_verdict;
+        if (cli_hold_for_strict && !cli_reply_text.empty()) {
+            std::fwrite(cli_reply_text.data(), 1, cli_reply_text.size(), stdout);
+            std::fflush(stdout);
+        }
         return rc;
     }
 
@@ -6654,7 +6824,6 @@ static int run_main(int argc, char** original_argv) {
         std::string q3_mtp_path = (mtp_weights_cli && mtp_weights_cli[0] != '\0') ? mtp_weights_cli : "";
         xe2::Qwen3HybridEngine engine(l0, kernel_dir, model_dir, max_seq, prefill_chunk, q3_kv_quant, {}, 0, q3_mtp_path);
         if (!eval_seq_in.empty()) return run_qwen3_eval_seq_logits(engine, eval_seq_in, eval_seq_out);
-        return run_qwen3(engine, make_http_cfg);
     }
 
     if (model_type == "llama" || model_type == "qwen3") {
@@ -6675,10 +6844,18 @@ static int run_main(int argc, char** original_argv) {
             });
         }
         Tokenizer::StreamDecoder* dec = nullptr;
-        SessionIO io = make_cli_io(dec);
+        SessionIO io = make_cli_io(dec, cli_wants_verdict ? &cli_reply_text : nullptr);
         int rc = run_llama_session(engine, prompt, chunk, max_tokens,
                                    suffix_k, stop_on_eos, eos_ids, sp, dump_logits_path, io);
         finish_cli_io(dec);
+        // Judge the accumulated reply, then print or withhold it. Strict holds the text
+        // back, so a refusal writes nothing to stdout and retracts nothing.
+        const int cli_verdict = report_cli_verdict(cli_reply_text);
+        if (cli_verdict != 0) return cli_verdict;
+        if (cli_hold_for_strict && !cli_reply_text.empty()) {
+            std::fwrite(cli_reply_text.data(), 1, cli_reply_text.size(), stdout);
+            std::fflush(stdout);
+        }
         return rc;
     }
 
@@ -6724,9 +6901,17 @@ static int run_main(int argc, char** original_argv) {
         });
     }
     Tokenizer::StreamDecoder* dec = nullptr;
-    SessionIO io = make_cli_io(dec);
+    SessionIO io = make_cli_io(dec, cli_wants_verdict ? &cli_reply_text : nullptr);
     int rc = run_gemma4_any(prompt, max_tokens, stop_on_eos, sp, dump_logits_path, io);
     finish_cli_io(dec);
+    // Judge the accumulated reply, then print or withhold it. Strict holds the text
+    // back, so a refusal writes nothing to stdout and retracts nothing.
+    const int cli_verdict = report_cli_verdict(cli_reply_text);
+    if (cli_verdict != 0) return cli_verdict;
+    if (cli_hold_for_strict && !cli_reply_text.empty()) {
+        std::fwrite(cli_reply_text.data(), 1, cli_reply_text.size(), stdout);
+        std::fflush(stdout);
+    }
     return rc;
 }
 

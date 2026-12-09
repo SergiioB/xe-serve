@@ -5,6 +5,13 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(Threads REQUIRED)
 
+# GoogleTest for testing (optional — CI may not have it)
+find_package(GTest QUIET)
+if(GTest_FOUND)
+    include(GoogleTest)
+    enable_testing()
+endif()
+
 add_executable(xe-serve
     src/l0_runtime.cpp
     src/safetensors.cpp
@@ -23,11 +30,73 @@ add_executable(xe-serve
     src/qwen4_dflash2.cpp
     src/inkling2_model.cpp
     src/inkling2_dspark.cpp
+    src/guidance.cpp
     src/main.cpp
 )
 target_include_directories(xe-serve PRIVATE src)
 target_compile_options(xe-serve PRIVATE -O3 -Wall -Wextra)
-target_link_libraries(xe-serve PRIVATE ze_loader Threads::Threads)
+find_package(OpenSSL REQUIRED)
+target_link_libraries(xe-serve PRIVATE ze_loader Threads::Threads OpenSSL::Crypto)
+
+# The Ed25519 public key compiled into the binary, as hex of the DER form. A build without
+# it ships an empty key, so no signature can verify and the set loads unsigned.
+if(DEFINED XE_GUIDANCE_PUBKEY_HEX AND NOT XE_GUIDANCE_PUBKEY_HEX STREQUAL "")
+    target_compile_definitions(xe-serve PRIVATE XE_GUIDANCE_PUBKEY_HEX="${XE_GUIDANCE_PUBKEY_HEX}")
+    message(STATUS "guidance: embedded public key set (${XE_GUIDANCE_PUBKEY_HEX} hex chars)")
+else()
+    message(STATUS "guidance: no embedded public key; sets load unsigned")
+endif()
+
+# Test executable
+if(GTest_FOUND)
+add_executable(test_guidance
+    tests/test_guidance_injection.cpp
+    src/guidance.cpp
+)
+target_include_directories(test_guidance PRIVATE src)
+target_compile_options(test_guidance PRIVATE -O3 -Wall -Wextra)
+target_link_libraries(test_guidance PRIVATE GTest::GTest GTest::Main Threads::Threads OpenSSL::Crypto)
+
+endif()
+if(GTest_FOUND)
+    gtest_discover_tests(test_guidance)
+endif()
+
+# GPU-free HTTP guidance-injection suite (no Level Zero, no GTest).
+add_executable(test_guidance_http
+    tests/test_guidance_http.cpp
+    src/tokenizer.cpp
+    src/guidance.cpp
+    src/structured_output.cpp
+)
+target_include_directories(test_guidance_http PRIVATE src)
+target_compile_options(test_guidance_http PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(test_guidance_http PRIVATE Threads::Threads OpenSSL::Crypto)
+
+add_test(NAME guidance_http COMMAND test_guidance_http)
+
+# GPU-free guidance response-validation suite. Pins that the validator distinguishes compliant
+# from non-compliant replies, that enforcement defaults off, and that validation never mutates the
+# reply bytes.
+add_executable(test_guidance_validate
+    tests/test_guidance_validate.cpp
+    src/tokenizer.cpp
+    src/guidance.cpp
+)
+target_include_directories(test_guidance_validate PRIVATE src)
+target_compile_options(test_guidance_validate PRIVATE -O3 -Wall -Wextra -Werror)
+target_link_libraries(test_guidance_validate PRIVATE OpenSSL::Crypto)
+
+add_test(NAME guidance_validate COMMAND test_guidance_validate)
+
+# Seal tool: signs a guidance directory with an Ed25519 private key.
+add_executable(xe-serve-seal
+    tools/xe_seal.cpp
+    src/guidance.cpp
+)
+target_include_directories(xe-serve-seal PRIVATE src)
+target_compile_options(xe-serve-seal PRIVATE -O3 -Wall -Wextra)
+target_link_libraries(xe-serve-seal PRIVATE OpenSSL::Crypto)
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen3_tp_gpu.cpp")
     add_executable(test_qwen3_tp_gpu EXCLUDE_FROM_ALL

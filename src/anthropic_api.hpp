@@ -34,6 +34,7 @@ inline const char* error_type_for_status(int status) {
         case 403: return "permission_error";
         case 404: return "not_found_error";
         case 413: return "request_too_large";
+        case 422: return "guidance_error";  // a reply failed guidance validation, not a server fault
         case 429: return "rate_limit_error";
         case 503: return "overloaded_error";
         case 529: return "overloaded_error";
