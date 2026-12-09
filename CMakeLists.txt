@@ -36,6 +36,15 @@ target_compile_options(xe-serve PRIVATE -O3 -Wall -Wextra)
 find_package(OpenSSL REQUIRED)
 target_link_libraries(xe-serve PRIVATE ze_loader Threads::Threads OpenSSL::Crypto)
 
+# The Ed25519 public key compiled into the binary, as hex of the DER form. A build without
+# it ships an empty key, so no signature can verify and the set loads unsigned.
+if(DEFINED XE_GUIDANCE_PUBKEY_HEX AND NOT XE_GUIDANCE_PUBKEY_HEX STREQUAL "")
+    target_compile_definitions(xe-serve PRIVATE XE_GUIDANCE_PUBKEY_HEX="${XE_GUIDANCE_PUBKEY_HEX}")
+    message(STATUS "guidance: embedded public key set (${XE_GUIDANCE_PUBKEY_HEX} hex chars)")
+else()
+    message(STATUS "guidance: no embedded public key; sets load unsigned")
+endif()
+
 # Test executable
 add_executable(test_guidance
     tests/test_guidance_injection.cpp
