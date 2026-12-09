@@ -6822,10 +6822,8 @@ static int run_main(int argc, char** original_argv) {
             return 1;
         }
         std::string q3_mtp_path = (mtp_weights_cli && mtp_weights_cli[0] != '\0') ? mtp_weights_cli : "";
-=======
         xe2::Qwen3HybridEngine engine(l0, kernel_dir, model_dir, max_seq, prefill_chunk, q3_kv_quant, {}, 0, q3_mtp_path);
         if (!eval_seq_in.empty()) return run_qwen3_eval_seq_logits(engine, eval_seq_in, eval_seq_out);
->>>>>>> upstream/main
     }
 
     if (model_type == "llama" || model_type == "qwen3") {
