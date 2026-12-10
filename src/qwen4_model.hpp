@@ -518,6 +518,7 @@ public:
     ze_kernel_handle_t k_hc_silu_inj_ = nullptr;
     ze_kernel_handle_t k_hc_up_mix_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_inj_ = nullptr;
+    ze_kernel_handle_t k_hc_comb_norm_actq8_inj_ = nullptr;
     ze_kernel_handle_t k_hc_down_silu_inj_ = nullptr;
     ze_kernel_handle_t k_hc_up_mix_fused_  = nullptr;
     ze_kernel_handle_t k_i8_gemm_fast_        = nullptr;

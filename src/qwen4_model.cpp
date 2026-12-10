@@ -1166,6 +1166,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_hc_silu_inj_  = l0_.get_kernel(mod_q4_, "qwen4_hc_silu_and_inject_bf16");
     k_hc_up_mix_    = l0_.get_kernel(mod_q4_, "qwen4_hc_up_gate_mix_bf16");
     k_hc_comb_norm_inj_ = l0_.get_kernel(mod_q4_128_, "qwen4_hc_comb_norm_inj_bf16");
+    k_hc_comb_norm_actq8_inj_ = l0_.get_kernel(mod_q4_128_, "qwen4_hc_comb_norm_actq8_pre_bf16");
     k_hc_down_silu_inj_ = l0_.get_kernel(mod_q4_128_, "qwen4_hc_down_silu_inj_bf16");
     k_hc_up_mix_fused_  = l0_.get_kernel(mod_q4_128_, "qwen4_hc_up_mix_fused_bf16");
     k_i8_gemm_fast_        = l0_.get_kernel(mod_q4_, "qwen4_i8_gemm_xmx_fast");
@@ -3846,17 +3847,17 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
     if (M > 8 && q4_is_vnni_row_i8(hc.down_proj) && q4_is_vnni_row_i8(hc.up_proj) && (w8a16_pre ? hc_fused : hc_std)) {
         if (w8a16_pre) {
             const int H = cfg_.hidden_size;
-            // Rows per sub-chunk. 1024 keeps the launch count (a comb_norm / down / up launch on few rows is a
-            // latency chain: down takes 54 us for 314 rows and 70 us for 1024). 512 keeps hc_state + d_hc_norm_
-            // (8 + 8 MiB at H = 2048) inside a 24 MiB L2 between comb_norm, down and up. XE_HC_PRE_M_SUB=512 A/Bs it.
-            static const int hc_m_sub = []() {
-                const char* v = std::getenv("XE_HC_PRE_M_SUB");
-                return v ? std::max(64, std::atoi(v) & ~63) : 1024;
-            }();
-            const int m_sub = (M > hc_m_sub) ? hc_m_sub : M;
             // XE_HC_W8A8: hn and Y_lr quantized to INT8 and both projections on INT8 DPAS (lossy, no weight
             // unpack). qwen4_hc_lr_actq8 is 256 wide, so K_lr = 320 (Flash-Next) keeps W8A16.
             const bool w8a8 = use_hc_w8a8_pre_ && cfg_.hc_lowrank == 256;
+            // Rows per sub-chunk. W8A16 defaults to 1024 (keeps launch count low). W8A8 writes both BF16 d_hc_norm_
+            // and INT8 d_hc_norm_i8_, so 512 keeps (8 + 4 MiB) inside the 24 MiB L2 between comb_norm, down and up.
+            static const int hc_m_sub_env = []() {
+                const char* v = std::getenv("XE_HC_PRE_M_SUB");
+                return v ? std::max(64, std::atoi(v) & ~63) : 0;
+            }();
+            const int hc_m_sub = (hc_m_sub_env > 0) ? hc_m_sub_env : (w8a8 ? 512 : 1024);
+            const int m_sub = (M > hc_m_sub) ? hc_m_sub : M;
             if (w8a8 && (k_hc_norm_q8_pre_ == nullptr || k_hc_down_w8a8_pre_ == nullptr || k_hc_up_w8a8_pre_ == nullptr)) {
                 throw std::runtime_error("Fail-closed: XE_HC_W8A8 needs qwen4_hc_{norm_actq8,down_w8a8,up_w8a8}_pre, missing from the loaded qwen4_i8_tiers pack");
             }
@@ -3869,12 +3870,10 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                 void* pi_s   = prev_inj ? (void*)(static_cast<float*>(prev_inj) + (size_t)m_off * 4) : d_dummy_;
                 void* mo_s   = static_cast<uint16_t*>(mixed_out) + (size_t)m_off * H;
                 void* io_s   = (hi && inj_out) ? (void*)(static_cast<float*>(inj_out) + (size_t)m_off * 4) : d_dummy_;
-                l0_.launch(k_hc_comb_norm_inj_, 4u, (uint32_t)((ms + comb_tpw - 1) / comb_tpw), 1, hc_thr, 1, 1,
-                           hs_s, pb_s, pi_s, hc.hc_norm, hi ? hc.inject_w : d_dummy_,
-                           d_hc_norm_, d_hc_partial_inj_, H, hp, hi, cfg_.rms_norm_eps, ms);
                 if (w8a8) {
-                    l0_.launch(k_hc_norm_q8_pre_, 4u, (uint32_t)ms, 1, (uint32_t)(H / 8), 1, 1,
-                               d_hc_norm_, d_hc_norm_i8_, d_hc_norm_sx_, H);
+                    l0_.launch(k_hc_comb_norm_actq8_inj_, 4u, (uint32_t)((ms + comb_tpw - 1) / comb_tpw), 1, hc_thr, 1, 1,
+                               hs_s, pb_s, pi_s, hc.hc_norm, hi ? hc.inject_w : d_dummy_,
+                               d_hc_norm_, d_hc_norm_i8_, d_hc_norm_sx_, d_hc_partial_inj_, H, hp, hi, cfg_.rms_norm_eps, ms);
                     l0_.launch(k_hc_down_w8a8_pre_, (uint32_t)((hc.down_proj.N + 63) / 64), (uint32_t)((ms + 31) / 32), 1, 256, 1, 1,
                                d_hc_norm_i8_, d_hc_norm_sx_, hc.down_proj.q_pack, hc.down_proj.d_row,
                                d_hc_partial_inj_, d_hc_lr_, io_s,
@@ -3886,6 +3885,9 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                                d_hc_norm_, mo_s, ms, H, cfg_.hc_lowrank);
                     continue;
                 }
+                l0_.launch(k_hc_comb_norm_inj_, 4u, (uint32_t)((ms + comb_tpw - 1) / comb_tpw), 1, hc_thr, 1, 1,
+                           hs_s, pb_s, pi_s, hc.hc_norm, hi ? hc.inject_w : d_dummy_,
+                           d_hc_norm_, d_hc_partial_inj_, H, hp, hi, cfg_.rms_norm_eps, ms);
                 static const int hc_s16_max_m = []() {
                     const char* v = std::getenv("XE_HC_PRE_S16_MAX_M");
                     return v ? std::atoi(v) : 192;
