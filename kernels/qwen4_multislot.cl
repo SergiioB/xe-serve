@@ -31,9 +31,7 @@ inline float ms_bf16_to_f32(ushort b) {
 }
 
 inline ushort ms_f32_to_bf16(float f) {
-    uint u = as_uint(f);
-    uint lsb = (u >> 16) & 1u;
-    return (ushort)((u + 0x7FFFu + lsb) >> 16);
+    return intel_convert_bfloat16_as_ushort(f);
 }
 
 inline float ms_dot8(float8 a, float8 b) {

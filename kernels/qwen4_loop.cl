@@ -10,11 +10,7 @@ inline float bf16_to_f32(ushort u) {
 }
 
 inline ushort f32_to_bf16_rne(float f) {
-    uint u = as_uint(f);
-    if ((u & 0x7fffffffu) > 0x7f800000u) return (ushort)((u >> 16) | 0x0040u); // NaN
-    uint lsb = (u >> 16) & 1u;
-    u += 0x7fffu + lsb;
-    return (ushort)(u >> 16);
+    return intel_convert_bfloat16_as_ushort(f);
 }
 
 // 1. Entry prep: grouped (1+w) RMSNorm on A and S_prev per stream h in 0..3.

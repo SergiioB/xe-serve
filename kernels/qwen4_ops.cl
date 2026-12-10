@@ -13,9 +13,7 @@ inline float bf16_to_f32(ushort b) {
     return as_float(((uint)b) << 16);
 }
 inline ushort f32_to_bf16(float f) {
-    uint u = as_uint(f);
-    uint lsb = (u >> 16) & 1u;
-    return (ushort)((u + 0x7FFFu + lsb) >> 16);
+    return intel_convert_bfloat16_as_ushort(f);
 }
 
 // 1. Broadcast [M, H] BF16 embeddings -> [M, 4*H] BF16 (4 identical HC streams)
@@ -2479,9 +2477,8 @@ inline void q4_hc_unpack8(const uint4 u, float* v) {
     v[6] = as_float((u.w & 0xFFFFu) << 16); v[7] = as_float(u.w & 0xFFFF0000u);
 }
 inline uint4 q4_hc_pack8(const float* v) {
-    return (uint4)(
-        (uint)f32_to_bf16(v[0]) | ((uint)f32_to_bf16(v[1]) << 16), (uint)f32_to_bf16(v[2]) | ((uint)f32_to_bf16(v[3]) << 16),
-        (uint)f32_to_bf16(v[4]) | ((uint)f32_to_bf16(v[5]) << 16), (uint)f32_to_bf16(v[6]) | ((uint)f32_to_bf16(v[7]) << 16));
+    return as_uint4(intel_convert_bfloat168_as_ushort8(
+        (float8)(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7])));
 }
 
 // Fast path of qwen4_hc_comb_norm_inj_bf16 for H = 8 * threads: thread lid owns uint4 lid (8 BF16) of NT consecutive
@@ -6411,9 +6408,7 @@ inline int gdn_slot(int bi, int jb) {
 
 // f32_to_bf16 over 8 values.
 inline short8 gdn_bf16x8(float8 f) {
-    uint8 u = as_uint8(f);
-    uint8 lsb = (u >> 16) & 1u;
-    return as_short8(as_ushort16(u + 0x7FFFu + lsb).odd);
+    return as_short8(intel_convert_bfloat168_as_ushort8(f));
 }
 
 __attribute__((intel_reqd_sub_group_size(16)))

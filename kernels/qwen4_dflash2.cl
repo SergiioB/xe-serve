@@ -16,9 +16,7 @@
 // arguments. anchor = {anchor_pos, anchor_tok} is a device int[2] that the step's first H2D copy writes.
 
 inline ushort q4df_f32_to_bf16(float f) {
-    uint u = as_uint(f);
-    uint lsb = (u >> 16) & 1u;
-    return (ushort)((u + 0x7FFFu + lsb) >> 16);
+    return intel_convert_bfloat16_as_ushort(f);
 }
 inline float q4df_bf16(ushort b) {
     return as_float(((uint)b) << 16);
