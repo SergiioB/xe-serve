@@ -140,10 +140,10 @@ inline void q4mf_fwht256_sg16(float8* v0, float8* v1, int lane) {
 inline float8 q4mf_load_bf16_8(global const ushort* p) {
     uint4 pk = *((global const uint4*)p);
     return (float8)(
-        as_float((pk.x & 0xFFFFu) << 16), as_float(pk.x & 0xFFFF0000u),
-        as_float((pk.y & 0xFFFFu) << 16), as_float(pk.y & 0xFFFF0000u),
-        as_float((pk.z & 0xFFFFu) << 16), as_float(pk.z & 0xFFFF0000u),
-        as_float((pk.w & 0xFFFFu) << 16), as_float(pk.w & 0xFFFF0000u)
+        as_float(pk.x << 16), as_float(pk.x & 0xFFFF0000u),
+        as_float(pk.y << 16), as_float(pk.y & 0xFFFF0000u),
+        as_float(pk.z << 16), as_float(pk.z & 0xFFFF0000u),
+        as_float(pk.w << 16), as_float(pk.w & 0xFFFF0000u)
     );
 }
 
@@ -164,78 +164,104 @@ inline float q4mf_dot8(float8 a, float8 b) {
     return s;
 }
 
-// Fast register-resident codebook decoders (zero global/SLM codebook loads in hot loops!).
-// Each lane holds 1 centroid in `cb_reg`; 2-bit is pure 2-op ALU, 3/4/5-bit use 1-cycle sub-group shuffle.
-inline float q4mf_cb_reg_2b(int lane) { (void)lane; return 0.0f; }
-inline float q4mf_cb_reg_3b(int lane) { return kMfCb3[lane & 7]; }
-inline float q4mf_cb_reg_4b(int lane) { return kMfCb4[lane]; }
-inline float q4mf_cb_reg_5b(int lane) { return kMfCb5[16 + lane]; }
+// Fast bank-conflict-free 2-element packed-BF16 SLM LUT decoders for decode kernels (8 SGs cooperatively fill).
+// Each SLM read decodes 2 elements at once (half the SLM reads of 1-element LUTs; zero dynamic shuffles).
+#define Q4MF_DEC_LUT_DECL_2(DLUT) \
+    local uint DLUT[256] __attribute__((aligned(64))); \
+    { \
+        const ushort _c0 = f32_to_bf16(kMfCb2[(sg * 2 + 0) & 3]); \
+        const ushort _c1 = f32_to_bf16(kMfCb2[(sg * 2 + 0) >> 2]); \
+        const ushort _c2 = f32_to_bf16(kMfCb2[(sg * 2 + 1) & 3]); \
+        const ushort _c3 = f32_to_bf16(kMfCb2[(sg * 2 + 1) >> 2]); \
+        intel_sub_group_block_write2((DLUT) + sg * 32, (uint2)((uint)_c0 | ((uint)_c1 << 16), (uint)_c2 | ((uint)_c3 << 16))); \
+    }
+#define Q4MF_DEC_LUT_DECL_3(DLUT) \
+    local uint DLUT[1024] __attribute__((aligned(64))); \
+    { \
+        const ushort _cb = f32_to_bf16(kMfCb3[lane & 7]); \
+        const int _b0 = sg * 8; \
+        intel_sub_group_block_write8((DLUT) + sg * 128, (uint8)( \
+            (uint)sub_group_broadcast(_cb, ((_b0+0) & 3) | (((_b0+0) >> 2) & 4)) | ((uint)sub_group_broadcast(_cb, (((_b0+0) >> 2) & 3) | (((_b0+0) >> 3) & 4)) << 16), \
+            (uint)sub_group_broadcast(_cb, ((_b0+1) & 3) | (((_b0+1) >> 2) & 4)) | ((uint)sub_group_broadcast(_cb, (((_b0+1) >> 2) & 3) | (((_b0+1) >> 3) & 4)) << 16), \
+            (uint)sub_group_broadcast(_cb, ((_b0+2) & 3) | (((_b0+2) >> 2) & 4)) | ((uint)sub_group_broadcast(_cb, (((_b0+2) >> 2) & 3) | (((_b0+2) >> 3) & 4)) << 16), \
+            (uint)sub_group_broadcast(_cb, ((_b0+3) & 3) | (((_b0+3) >> 2) & 4)) | ((uint)sub_group_broadcast(_cb, (((_b0+3) >> 2) & 3) | (((_b0+3) >> 3) & 4)) << 16), \
+            (uint)sub_group_broadcast(_cb, ((_b0+4) & 3) | (((_b0+4) >> 2) & 4)) | ((uint)sub_group_broadcast(_cb, (((_b0+4) >> 2) & 3) | (((_b0+4) >> 3) & 4)) << 16), \
+            (uint)sub_group_broadcast(_cb, ((_b0+5) & 3) | (((_b0+5) >> 2) & 4)) | ((uint)sub_group_broadcast(_cb, (((_b0+5) >> 2) & 3) | (((_b0+5) >> 3) & 4)) << 16), \
+            (uint)sub_group_broadcast(_cb, ((_b0+6) & 3) | (((_b0+6) >> 2) & 4)) | ((uint)sub_group_broadcast(_cb, (((_b0+6) >> 2) & 3) | (((_b0+6) >> 3) & 4)) << 16), \
+            (uint)sub_group_broadcast(_cb, ((_b0+7) & 3) | (((_b0+7) >> 2) & 4)) | ((uint)sub_group_broadcast(_cb, (((_b0+7) >> 2) & 3) | (((_b0+7) >> 3) & 4)) << 16))); \
+    }
+#define Q4MF_DEC_LUT_FILL16(DLUT, CB_VAL) \
+    local uint DLUT[4096] __attribute__((aligned(64))); \
+    { \
+        const ushort _cb = f32_to_bf16(CB_VAL); \
+        const uint _hi0 = (uint)sub_group_broadcast(_cb, sg * 2) << 16; \
+        const uint _hi1 = (uint)sub_group_broadcast(_cb, sg * 2 + 1) << 16; \
+        const uint _l0 = (uint)sub_group_broadcast(_cb, 0),  _l1 = (uint)sub_group_broadcast(_cb, 1); \
+        const uint _l2 = (uint)sub_group_broadcast(_cb, 2),  _l3 = (uint)sub_group_broadcast(_cb, 3); \
+        const uint _l4 = (uint)sub_group_broadcast(_cb, 4),  _l5 = (uint)sub_group_broadcast(_cb, 5); \
+        const uint _l6 = (uint)sub_group_broadcast(_cb, 6),  _l7 = (uint)sub_group_broadcast(_cb, 7); \
+        const uint _l8 = (uint)sub_group_broadcast(_cb, 8),  _l9 = (uint)sub_group_broadcast(_cb, 9); \
+        const uint _la = (uint)sub_group_broadcast(_cb, 10), _lb = (uint)sub_group_broadcast(_cb, 11); \
+        const uint _lc = (uint)sub_group_broadcast(_cb, 12), _ld = (uint)sub_group_broadcast(_cb, 13); \
+        const uint _le = (uint)sub_group_broadcast(_cb, 14), _lf = (uint)sub_group_broadcast(_cb, 15); \
+        intel_sub_group_block_write8((DLUT) + (sg * 2 + 0) * 256,       (uint8)(_l0|_hi0, _l1|_hi0, _l2|_hi0, _l3|_hi0, _l4|_hi0, _l5|_hi0, _l6|_hi0, _l7|_hi0)); \
+        intel_sub_group_block_write8((DLUT) + (sg * 2 + 0) * 256 + 128, (uint8)(_l8|_hi0, _l9|_hi0, _la|_hi0, _lb|_hi0, _lc|_hi0, _ld|_hi0, _le|_hi0, _lf|_hi0)); \
+        intel_sub_group_block_write8((DLUT) + (sg * 2 + 1) * 256,       (uint8)(_l0|_hi1, _l1|_hi1, _l2|_hi1, _l3|_hi1, _l4|_hi1, _l5|_hi1, _l6|_hi1, _l7|_hi1)); \
+        intel_sub_group_block_write8((DLUT) + (sg * 2 + 1) * 256 + 128, (uint8)(_l8|_hi1, _l9|_hi1, _la|_hi1, _lb|_hi1, _lc|_hi1, _ld|_hi1, _le|_hi1, _lf|_hi1)); \
+    }
+#define Q4MF_DEC_LUT_DECL_4(DLUT) Q4MF_DEC_LUT_FILL16(DLUT, kMfCb4[lane])
+#define Q4MF_DEC_LUT_DECL_5(DLUT) Q4MF_DEC_LUT_FILL16(DLUT, kMfCb5[16 + lane])
 
-inline float q4mf_dec_2b(uint q, float cb_reg) {
-    (void)cb_reg;
-    const uint m = (q ^ (q >> 1)) & 1u;
-    const float mag = m ? 0.4527800f : 1.5104176f;
-    return (q & 2u) ? mag : -mag;
-}
-inline float q4mf_dec_3b(uint q, float cb_reg) {
-    return intel_sub_group_shuffle(cb_reg, q);
-}
-inline float q4mf_dec_4b(uint q, float cb_reg) {
-    return intel_sub_group_shuffle(cb_reg, q);
-}
-
-inline float8 q4mf_dec8_2b(uint u16, float cb_reg) {
+inline float8 q4mf_bf16pairs_to_f8(uint p0, uint p1, uint p2, uint p3) {
     return (float8)(
-        q4mf_dec_2b((u16 >>  0) & 3u, cb_reg), q4mf_dec_2b((u16 >>  2) & 3u, cb_reg),
-        q4mf_dec_2b((u16 >>  4) & 3u, cb_reg), q4mf_dec_2b((u16 >>  6) & 3u, cb_reg),
-        q4mf_dec_2b((u16 >>  8) & 3u, cb_reg), q4mf_dec_2b((u16 >> 10) & 3u, cb_reg),
-        q4mf_dec_2b((u16 >> 12) & 3u, cb_reg), q4mf_dec_2b((u16 >> 14) & 3u, cb_reg)
-    );
-}
-inline float8 q4mf_dec8_4b(uint u32, float cb_reg) {
-    return (float8)(
-        q4mf_dec_4b((u32 >>  0) & 15u, cb_reg), q4mf_dec_4b((u32 >>  4) & 15u, cb_reg),
-        q4mf_dec_4b((u32 >>  8) & 15u, cb_reg), q4mf_dec_4b((u32 >> 12) & 15u, cb_reg),
-        q4mf_dec_4b((u32 >> 16) & 15u, cb_reg), q4mf_dec_4b((u32 >> 20) & 15u, cb_reg),
-        q4mf_dec_4b((u32 >> 24) & 15u, cb_reg), q4mf_dec_4b((u32 >> 28) & 15u, cb_reg)
-    );
-}
-inline float q4mf_dec_5b_ms(uint m, uint s, float cb_reg) {
-    const float v = intel_sub_group_shuffle(cb_reg, m);
-    return as_float(as_uint(v) | (s << 31));
-}
-inline float8 q4mf_dec8_5b_ms(uint m32, uint s8, float cb_reg) {
-    return (float8)(
-        q4mf_dec_5b_ms((m32 >>  0) & 15u, (s8 >> 0) & 1u, cb_reg),
-        q4mf_dec_5b_ms((m32 >>  4) & 15u, (s8 >> 1) & 1u, cb_reg),
-        q4mf_dec_5b_ms((m32 >>  8) & 15u, (s8 >> 2) & 1u, cb_reg),
-        q4mf_dec_5b_ms((m32 >> 12) & 15u, (s8 >> 3) & 1u, cb_reg),
-        q4mf_dec_5b_ms((m32 >> 16) & 15u, (s8 >> 4) & 1u, cb_reg),
-        q4mf_dec_5b_ms((m32 >> 20) & 15u, (s8 >> 5) & 1u, cb_reg),
-        q4mf_dec_5b_ms((m32 >> 24) & 15u, (s8 >> 6) & 1u, cb_reg),
-        q4mf_dec_5b_ms((m32 >> 28) & 15u, (s8 >> 7) & 1u, cb_reg)
-    );
-}
-inline float8 q4mf_dec8_3b_lh(uint lo16, uint hi8, float cb_reg) {
-    return (float8)(
-        q4mf_dec_3b(((lo16 >>  0) & 3u) | ((hi8 << 2) & 4u), cb_reg),
-        q4mf_dec_3b(((lo16 >>  2) & 3u) | ((hi8 << 1) & 4u), cb_reg),
-        q4mf_dec_3b(((lo16 >>  4) & 3u) | ((hi8 >> 0) & 4u), cb_reg),
-        q4mf_dec_3b(((lo16 >>  6) & 3u) | ((hi8 >> 1) & 4u), cb_reg),
-        q4mf_dec_3b(((lo16 >>  8) & 3u) | ((hi8 >> 2) & 4u), cb_reg),
-        q4mf_dec_3b(((lo16 >> 10) & 3u) | ((hi8 >> 3) & 4u), cb_reg),
-        q4mf_dec_3b(((lo16 >> 12) & 3u) | ((hi8 >> 4) & 4u), cb_reg),
-        q4mf_dec_3b(((lo16 >> 14) & 3u) | ((hi8 >> 5) & 4u), cb_reg)
+        as_float(p0 << 16), as_float(p0 & 0xFFFF0000u),
+        as_float(p1 << 16), as_float(p1 & 0xFFFF0000u),
+        as_float(p2 << 16), as_float(p2 & 0xFFFF0000u),
+        as_float(p3 << 16), as_float(p3 & 0xFFFF0000u)
     );
 }
 
-inline void q4mf_store_v_pairs_from_u4(local uint* dst, uint4 pa, uint4 pb) {
-    vstore8((uint8)(
+inline float8 q4mf_dec8_2b(uint u16, const local uint* dlut, int lane) {
+    return q4mf_bf16pairs_to_f8(
+        dlut[((u16 << 4) & 0xF0u) + lane],
+        dlut[(u16 & 0xF0u) + lane],
+        dlut[((u16 >> 4) & 0xF0u) + lane],
+        dlut[((u16 >> 8) & 0xF0u) + lane]
+    );
+}
+inline float8 q4mf_dec8_4b(uint u32, const local uint* dlut, int lane) {
+    return q4mf_bf16pairs_to_f8(
+        dlut[((u32 <<  4) & 0xFF0u) + lane],
+        dlut[((u32 >>  4) & 0xFF0u) + lane],
+        dlut[((u32 >> 12) & 0xFF0u) + lane],
+        dlut[((u32 >> 20) & 0xFF0u) + lane]
+    );
+}
+inline float8 q4mf_dec8_5b_ms(uint m32, uint s8, const local uint* dlut, int lane) {
+    const uint p0 = dlut[((m32 <<  4) & 0xFF0u) + lane] | ((s8 << 15) & 0x8000u) | ((s8 << 30) & 0x80000000u);
+    const uint p1 = dlut[((m32 >>  4) & 0xFF0u) + lane] | ((s8 << 13) & 0x8000u) | ((s8 << 28) & 0x80000000u);
+    const uint p2 = dlut[((m32 >> 12) & 0xFF0u) + lane] | ((s8 << 11) & 0x8000u) | ((s8 << 26) & 0x80000000u);
+    const uint p3 = dlut[((m32 >> 20) & 0xFF0u) + lane] | ((s8 <<  9) & 0x8000u) | ((s8 << 24) & 0x80000000u);
+    return q4mf_bf16pairs_to_f8(p0, p1, p2, p3);
+}
+inline float8 q4mf_dec8_3b_lh(uint lo16, uint hi8, const local uint* dlut, int lane) {
+    const uint i0 = (((lo16 >>  0) & 15u) | (((hi8 >> 0) & 3u) << 4)) << 4;
+    const uint i1 = (((lo16 >>  4) & 15u) | (((hi8 >> 2) & 3u) << 4)) << 4;
+    const uint i2 = (((lo16 >>  8) & 15u) | (((hi8 >> 4) & 3u) << 4)) << 4;
+    const uint i3 = (((lo16 >> 12) & 15u) | (((hi8 >> 6) & 3u) << 4)) << 4;
+    return q4mf_bf16pairs_to_f8(dlut[i0 + lane], dlut[i1 + lane], dlut[i2 + lane], dlut[i3 + lane]);
+}
+
+inline uint8 q4mf_pack_v_pairs_from_u4(uint4 pa, uint4 pb) {
+    return (uint8)(
         (pa.s0 & 0xFFFFu) | (pb.s0 << 16), (pa.s0 >> 16) | (pb.s0 & 0xFFFF0000u),
         (pa.s1 & 0xFFFFu) | (pb.s1 << 16), (pa.s1 >> 16) | (pb.s1 & 0xFFFF0000u),
         (pa.s2 & 0xFFFFu) | (pb.s2 << 16), (pa.s2 >> 16) | (pb.s2 & 0xFFFF0000u),
         (pa.s3 & 0xFFFFu) | (pb.s3 << 16), (pa.s3 >> 16) | (pb.s3 & 0xFFFF0000u)
-    ), 0, dst);
+    );
+}
+inline void q4mf_store_v_pairs_from_u4(local uint* dst, uint4 pa, uint4 pb) {
+    vstore8(q4mf_pack_v_pairs_from_u4(pa, pb), 0, dst);
 }
 
 inline uint q4mf_dec_k_5b_s(uint m_byte, uint s_bits, int j, const local uint* lut, int lane) {
@@ -243,108 +269,98 @@ inline uint q4mf_dec_k_5b_s(uint m_byte, uint s_bits, int j, const local uint* l
 }
 
 // Extract lane's two 8-element blocks from a staged SLM row (planar 2+1 for 3b, 4+1 sign-mag for 5b).
-inline void q4mf_slm_unpack_k_2b(const local uint* row, int lane, float cb_reg, float8* out0, float8* out1) {
-    (void)lane;
+inline void q4mf_slm_unpack_k_2b(const local uint* row, int lane, const local uint* dlut, float8* out0, float8* out1) {
     const ushort2 p = intel_sub_group_block_read_us2((const local ushort*)row);
-    *out0 = q4mf_dec8_2b((uint)p.s0, cb_reg);
-    *out1 = q4mf_dec8_2b((uint)p.s1, cb_reg);
+    *out0 = q4mf_dec8_2b((uint)p.s0, dlut, lane);
+    *out1 = q4mf_dec8_2b((uint)p.s1, dlut, lane);
 }
-inline void q4mf_slm_unpack_v_2b(const local uint* row, int lane, float cb_reg, float8* out0, float8* out1) {
-    q4mf_slm_unpack_k_2b(row, lane, cb_reg, out0, out1);
+inline void q4mf_slm_unpack_v_2b(const local uint* row, int lane, const local uint* dlut, float8* out0, float8* out1) {
+    q4mf_slm_unpack_k_2b(row, lane, dlut, out0, out1);
 }
-inline void q4mf_slm_unpack_k_3b(const local uint* row, int lane, float cb_reg, float8* out0, float8* out1) {
-    (void)lane;
+inline void q4mf_slm_unpack_k_3b(const local uint* row, int lane, const local uint* dlut, float8* out0, float8* out1) {
     const local uchar* rb = (const local uchar*)row;
     const ushort2 lo = intel_sub_group_block_read_us2((const local ushort*)rb);
     const uchar2  hi = intel_sub_group_block_read_uc2(rb + 64);
-    *out0 = q4mf_dec8_3b_lh((uint)lo.s0, (uint)hi.s0, cb_reg);
-    *out1 = q4mf_dec8_3b_lh((uint)lo.s1, (uint)hi.s1, cb_reg);
+    *out0 = q4mf_dec8_3b_lh((uint)lo.s0, (uint)hi.s0, dlut, lane);
+    *out1 = q4mf_dec8_3b_lh((uint)lo.s1, (uint)hi.s1, dlut, lane);
 }
-inline void q4mf_slm_unpack_v_3b(const local uint* row, int lane, float cb_reg, float8* out0, float8* out1) {
-    (void)lane;
+inline void q4mf_slm_unpack_v_3b(const local uint* row, int lane, const local uint* dlut, float8* out0, float8* out1) {
     const local uchar* rb = (const local uchar*)row;
     const ushort lo0 = intel_sub_group_block_read_us((const local ushort*)rb);
     const uchar  hi0 = intel_sub_group_block_read_uc(rb + 32);
     const ushort lo1 = intel_sub_group_block_read_us((const local ushort*)(rb + 48));
     const uchar  hi1 = intel_sub_group_block_read_uc(rb + 80);
-    *out0 = q4mf_dec8_3b_lh((uint)lo0, (uint)hi0, cb_reg);
-    *out1 = q4mf_dec8_3b_lh((uint)lo1, (uint)hi1, cb_reg);
+    *out0 = q4mf_dec8_3b_lh((uint)lo0, (uint)hi0, dlut, lane);
+    *out1 = q4mf_dec8_3b_lh((uint)lo1, (uint)hi1, dlut, lane);
 }
-inline void q4mf_slm_unpack_k_4b(const local uint* row, int lane, float cb_reg, float8* out0, float8* out1) {
-    (void)lane;
+inline void q4mf_slm_unpack_k_4b(const local uint* row, int lane, const local uint* dlut, float8* out0, float8* out1) {
     const uint2 p = intel_sub_group_block_read2(row);
-    *out0 = q4mf_dec8_4b(p.s0, cb_reg);
-    *out1 = q4mf_dec8_4b(p.s1, cb_reg);
+    *out0 = q4mf_dec8_4b(p.s0, dlut, lane);
+    *out1 = q4mf_dec8_4b(p.s1, dlut, lane);
 }
-inline void q4mf_slm_unpack_v_4b(const local uint* row, int lane, float cb_reg, float8* out0, float8* out1) {
-    q4mf_slm_unpack_k_4b(row, lane, cb_reg, out0, out1);
+inline void q4mf_slm_unpack_v_4b(const local uint* row, int lane, const local uint* dlut, float8* out0, float8* out1) {
+    q4mf_slm_unpack_k_4b(row, lane, dlut, out0, out1);
 }
-inline void q4mf_slm_unpack_k_5b(const local uint* row, int lane, float cb_reg, float8* out0, float8* out1) {
-    (void)lane;
+inline void q4mf_slm_unpack_k_5b(const local uint* row, int lane, const local uint* dlut, float8* out0, float8* out1) {
     const local uchar* rb = (const local uchar*)row;
     const uint2  m = intel_sub_group_block_read2((const local uint*)rb);
     const uchar2 s = intel_sub_group_block_read_uc2(rb + 128);
-    *out0 = q4mf_dec8_5b_ms(m.s0, (uint)s.s0, cb_reg);
-    *out1 = q4mf_dec8_5b_ms(m.s1, (uint)s.s1, cb_reg);
+    *out0 = q4mf_dec8_5b_ms(m.s0, (uint)s.s0, dlut, lane);
+    *out1 = q4mf_dec8_5b_ms(m.s1, (uint)s.s1, dlut, lane);
 }
-inline void q4mf_slm_unpack_v_5b(const local uint* row, int lane, float cb_reg, float8* out0, float8* out1) {
-    (void)lane;
+inline void q4mf_slm_unpack_v_5b(const local uint* row, int lane, const local uint* dlut, float8* out0, float8* out1) {
     const local uchar* rb = (const local uchar*)row;
     const uint  m0 = intel_sub_group_block_read((const local uint*)rb);
     const uchar s0 = intel_sub_group_block_read_uc(rb + 64);
     const uint  m1 = intel_sub_group_block_read((const local uint*)(rb + 80));
     const uchar s1 = intel_sub_group_block_read_uc(rb + 144);
-    *out0 = q4mf_dec8_5b_ms(m0, (uint)s0, cb_reg);
-    *out1 = q4mf_dec8_5b_ms(m1, (uint)s1, cb_reg);
+    *out0 = q4mf_dec8_5b_ms(m0, (uint)s0, dlut, lane);
+    *out1 = q4mf_dec8_5b_ms(m1, (uint)s1, dlut, lane);
 }
 
-inline void q4mf_unpack_kv_2b(global const uchar* kp, global const uchar* vp, int lane, float cb_reg,
+inline void q4mf_unpack_kv_2b(global const uchar* kp, global const uchar* vp, int lane, const local uint* dlut,
                               float8* kf0, float8* kf1, float8* vf0, float8* vf1) {
-    (void)lane;
     const ushort2 pk = intel_sub_group_block_read_us2((global const ushort*)kp);
     const ushort2 pv = intel_sub_group_block_read_us2((global const ushort*)vp);
-    *kf0 = q4mf_dec8_2b((uint)pk.s0, cb_reg);
-    *kf1 = q4mf_dec8_2b((uint)pk.s1, cb_reg);
-    *vf0 = q4mf_dec8_2b((uint)pv.s0, cb_reg);
-    *vf1 = q4mf_dec8_2b((uint)pv.s1, cb_reg);
+    *kf0 = q4mf_dec8_2b((uint)pk.s0, dlut, lane);
+    *kf1 = q4mf_dec8_2b((uint)pk.s1, dlut, lane);
+    *vf0 = q4mf_dec8_2b((uint)pv.s0, dlut, lane);
+    *vf1 = q4mf_dec8_2b((uint)pv.s1, dlut, lane);
 }
-inline void q4mf_unpack_kv_3b(global const uchar* kp, global const uchar* vp, int lane, float cb_reg,
+inline void q4mf_unpack_kv_3b(global const uchar* kp, global const uchar* vp, int lane, const local uint* dlut,
                               float8* kf0, float8* kf1, float8* vf0, float8* vf1) {
-    (void)lane;
     const ushort2 klo = intel_sub_group_block_read_us2((global const ushort*)kp);
     const uchar2  khi = intel_sub_group_block_read_uc2(kp + 64);
     const ushort  vlo0 = intel_sub_group_block_read_us((global const ushort*)vp);
     const uchar   vhi0 = intel_sub_group_block_read_uc(vp + 32);
     const ushort  vlo1 = intel_sub_group_block_read_us((global const ushort*)(vp + 48));
     const uchar   vhi1 = intel_sub_group_block_read_uc(vp + 80);
-    *kf0 = q4mf_dec8_3b_lh((uint)klo.s0, (uint)khi.s0, cb_reg);
-    *kf1 = q4mf_dec8_3b_lh((uint)klo.s1, (uint)khi.s1, cb_reg);
-    *vf0 = q4mf_dec8_3b_lh((uint)vlo0, (uint)vhi0, cb_reg);
-    *vf1 = q4mf_dec8_3b_lh((uint)vlo1, (uint)vhi1, cb_reg);
+    *kf0 = q4mf_dec8_3b_lh((uint)klo.s0, (uint)khi.s0, dlut, lane);
+    *kf1 = q4mf_dec8_3b_lh((uint)klo.s1, (uint)khi.s1, dlut, lane);
+    *vf0 = q4mf_dec8_3b_lh((uint)vlo0, (uint)vhi0, dlut, lane);
+    *vf1 = q4mf_dec8_3b_lh((uint)vlo1, (uint)vhi1, dlut, lane);
 }
-inline void q4mf_unpack_kv_4b(global const uchar* kp, global const uchar* vp, int lane, float cb_reg,
+inline void q4mf_unpack_kv_4b(global const uchar* kp, global const uchar* vp, int lane, const local uint* dlut,
                               float8* kf0, float8* kf1, float8* vf0, float8* vf1) {
-    (void)lane;
     const uint2 pk = intel_sub_group_block_read2((global const uint*)kp);
     const uint2 pv = intel_sub_group_block_read2((global const uint*)vp);
-    *kf0 = q4mf_dec8_4b(pk.s0, cb_reg);
-    *kf1 = q4mf_dec8_4b(pk.s1, cb_reg);
-    *vf0 = q4mf_dec8_4b(pv.s0, cb_reg);
-    *vf1 = q4mf_dec8_4b(pv.s1, cb_reg);
+    *kf0 = q4mf_dec8_4b(pk.s0, dlut, lane);
+    *kf1 = q4mf_dec8_4b(pk.s1, dlut, lane);
+    *vf0 = q4mf_dec8_4b(pv.s0, dlut, lane);
+    *vf1 = q4mf_dec8_4b(pv.s1, dlut, lane);
 }
-inline void q4mf_unpack_kv_5b(global const uchar* kp, global const uchar* vp, int lane, float cb_reg,
+inline void q4mf_unpack_kv_5b(global const uchar* kp, global const uchar* vp, int lane, const local uint* dlut,
                               float8* kf0, float8* kf1, float8* vf0, float8* vf1) {
-    (void)lane;
     const uint2  km = intel_sub_group_block_read2((global const uint*)kp);
     const uchar2 ks = intel_sub_group_block_read_uc2(kp + 128);
     const uint   vm0 = intel_sub_group_block_read((global const uint*)vp);
     const uchar  vs0 = intel_sub_group_block_read_uc(vp + 64);
     const uint   vm1 = intel_sub_group_block_read((global const uint*)(vp + 80));
     const uchar  vs1 = intel_sub_group_block_read_uc(vp + 144);
-    *kf0 = q4mf_dec8_5b_ms(km.s0, (uint)ks.s0, cb_reg);
-    *kf1 = q4mf_dec8_5b_ms(km.s1, (uint)ks.s1, cb_reg);
-    *vf0 = q4mf_dec8_5b_ms(vm0, (uint)vs0, cb_reg);
-    *vf1 = q4mf_dec8_5b_ms(vm1, (uint)vs1, cb_reg);
+    *kf0 = q4mf_dec8_5b_ms(km.s0, (uint)ks.s0, dlut, lane);
+    *kf1 = q4mf_dec8_5b_ms(km.s1, (uint)ks.s1, dlut, lane);
+    *vf0 = q4mf_dec8_5b_ms(vm0, (uint)vs0, dlut, lane);
+    *vf1 = q4mf_dec8_5b_ms(vm1, (uint)vs1, dlut, lane);
 }
 
 inline void q4mf_store_kv_2b(global uchar* dst, int is_value, int lane, uint8 q0, uint8 q1) {
@@ -430,20 +446,95 @@ kernel void qwen4_fwht256_bf16_inplace(
     q4mf_store_bf16_8(p + 128 + lane * 8, v1);
 }
 
-// Compute 0-byte Cauchy-Schwarz gain d_c* = clip(sqrt(g_k / max(g_q, 1e-4)), 0.25, 4.0)
-// Pair-shared on RoPE dims 0..63 (lane 0..7 in v0, paired across lane^4), per-dim on NoPE dims 64..255.
+// =========================================================================
+// 0b. Split-KV Stage 2 Reduce + Fused Inverse FWHT-256 (16 SGs parallel over D=256,
+//     then SG 0 runs 1x FWHT-256 per Q head instead of 64x in stage1!).
+//     Grid: (Hq, M, 1), Local: (256, 1, 1).
+// =========================================================================
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_attn_gqa_stage2_mf(
+    global const float* restrict mid_o,
+    global const float* restrict mid_ml,
+    global ushort* restrict out,
+    const int Hq,
+    const int D,
+    const int num_splits
+) {
+    const int hq   = (int)get_group_id(0);
+    const int m    = (int)get_group_id(1);
+    const int lid  = (int)get_local_id(0);
+    const int sg   = lid >> 4;
+    const int lane = lid & 15;
+    const long ml_base = ((long)m * Hq + hq) * num_splits * 2;
+    const long o_base  = ((long)m * Hq + hq) * num_splits * D;
+
+    local float o_slm[256] __attribute__((aligned(64)));
+
+    float local_m = -1e30f;
+    for (int s0 = 0; s0 < num_splits; s0 += 16) {
+        const int s = s0 + lane;
+        if (s < num_splits) {
+            const float l = mid_ml[ml_base + (long)s * 2 + 1];
+            if (l > 0.0f) local_m = fmax(local_m, mid_ml[ml_base + (long)s * 2]);
+        }
+    }
+    const float global_m = sub_group_reduce_max(local_m);
+    const float LOG2E = 1.4426950408889634f;
+
+    float total_l = 0.0f;
+    float acc = 0.0f;
+    for (int s0 = 0; s0 < num_splits; s0 += 16) {
+        const int s = s0 + lane;
+        float w_l = 0.0f, l_l = 0.0f;
+        if (s < num_splits) {
+            l_l = mid_ml[ml_base + (long)s * 2 + 1];
+            if (l_l > 0.0f) {
+                const float ms = mid_ml[ml_base + (long)s * 2];
+                w_l = native_exp2((ms - global_m) * LOG2E);
+            }
+        }
+        const int n = min(16, num_splits - s0);
+        for (int j = 0; j < n; ++j) {
+            const float w = intel_sub_group_shuffle(w_l, (uint)j);
+            const float l = intel_sub_group_shuffle(l_l, (uint)j);
+            if (l > 0.0f) {
+                total_l = fma(l, w, total_l);
+                acc = fma(mid_o[o_base + (long)(s0 + j) * D + lid], w, acc);
+            }
+        }
+    }
+    const float inv_l = (total_l > 0.0f) ? (1.0f / total_l) : 0.0f;
+    o_slm[lid] = acc * inv_l;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        float8 ov0 = vload8(0, o_slm + lane * 8);
+        float8 ov1 = vload8(0, o_slm + 128 + lane * 8);
+        q4mf_fwht256_sg16(&ov0, &ov1, lane);
+        global ushort* dst = out + ((long)m * Hq + hq) * D;
+        q4mf_store_bf16_8(dst + lane * 8,       ov0);
+        q4mf_store_bf16_8(dst + 128 + lane * 8, ov1);
+    }
+}
+
+// Compute 0-byte Cauchy-Schwarz gain: for Q returns d_c* = clip(sqrt(g_k / max(g_q, 1e-4)), 0.25, 4.0);
+// for K returns 1 / d_c* = clip(sqrt(max(g_q, 1e-4) / max(g_k, 1e-12)), 0.25, 4.0) (no vector division!).
+// Reuses already-loaded (w0, w1) for the active side (Q or K) to halve norm-weight loads.
 __attribute__((always_inline))
 inline void q4mf_cs_gains(
-    global const ushort* restrict q_norm_w,
-    global const ushort* restrict k_norm_w,
+    int is_q,
+    float8 w_self0,
+    float8 w_self1,
+    global const ushort* restrict other_norm_w,
     int lane,
     float8* d0_out,
     float8* d1_out
 ) {
-    float8 wq0 = (float8)(1.0f) + q4mf_load_bf16_8(q_norm_w + lane * 8);
-    float8 wk0 = (float8)(1.0f) + q4mf_load_bf16_8(k_norm_w + lane * 8);
-    float8 wq1 = (float8)(1.0f) + q4mf_load_bf16_8(q_norm_w + 128 + lane * 8);
-    float8 wk1 = (float8)(1.0f) + q4mf_load_bf16_8(k_norm_w + 128 + lane * 8);
+    const float8 w_oth0 = (float8)(1.0f) + q4mf_load_bf16_8(other_norm_w + lane * 8);
+    const float8 w_oth1 = (float8)(1.0f) + q4mf_load_bf16_8(other_norm_w + 128 + lane * 8);
+    const float8 wq0 = is_q ? w_self0 : w_oth0;
+    const float8 wk0 = is_q ? w_oth0  : w_self0;
+    const float8 wq1 = is_q ? w_self1 : w_oth1;
+    const float8 wk1 = is_q ? w_oth1  : w_self1;
 
     float8 d0;
     #define CS_PAIR_COMP(C) { \
@@ -453,7 +544,8 @@ inline void q4mf_cs_gains(
         float _kkp = intel_sub_group_shuffle_xor(_kk, 4u); \
         float _gq = (lane < 8) ? sqrt(0.5f * (_qk + _qkp)) : fabs(wq0.s##C); \
         float _gk = (lane < 8) ? sqrt(0.5f * (_kk + _kkp)) : fabs(wk0.s##C); \
-        d0.s##C = clamp(sqrt(_gk / fmax(_gq, 1e-4f)), 0.25f, 4.0f); \
+        float _dc = clamp(sqrt(_gk / fmax(_gq, 1e-4f)), 0.25f, 4.0f); \
+        d0.s##C = is_q ? _dc : native_recip(_dc); \
     }
     CS_PAIR_COMP(0) CS_PAIR_COMP(1) CS_PAIR_COMP(2) CS_PAIR_COMP(3)
     CS_PAIR_COMP(4) CS_PAIR_COMP(5) CS_PAIR_COMP(6) CS_PAIR_COMP(7)
@@ -461,7 +553,7 @@ inline void q4mf_cs_gains(
 
     float8 d1 = clamp(sqrt(fabs(wk1) / fmax(fabs(wq1), (float8)(1e-4f))), (float8)(0.25f), (float8)(4.0f));
     *d0_out = d0;
-    *d1_out = d1;
+    *d1_out = is_q ? d1 : native_recip(d1);
 }
 
 // Apply partial RoPE (dims 0..63, pairs (i, i+32)) in-register across lane 0..3 <-> lane 4..7.
@@ -657,168 +749,74 @@ inline uint q4mf_pre_tile_mask(const int J, const int tl, const int is_sparse, c
     } \
     barrier(CLK_LOCAL_MEM_FENCE);
 
-#define Q4MF_PRE_K_DECL_2(SG) \
-    uint kr = 0u; \
-    global const uchar* kc = k_cache + (long)hk * 64 + (SG) * 4;
-#define Q4MF_PRE_K_LOAD_2(TL) \
-    if ((TL) >= 4) kr = *((global const uint*)(kc + (ulong)(uint)(TL) * (ulong)(uint)kv_tok));
-#define Q4MF_PRE_K_STORE_2(KDST, TL_K, LUT) { \
+#define Q4MF_PRE_K_STORE_IMPL(KDST, TL_K, DEC8) { \
     uint8 _kraw = (uint8)(0u); \
-    if ((TL_K) >= 4) { \
-        _kraw = (uint8)( \
-            (LUT)[(((kr >>  0) & 15u) << 4) + lane], (LUT)[(((kr >>  4) & 15u) << 4) + lane], \
-            (LUT)[(((kr >>  8) & 15u) << 4) + lane], (LUT)[(((kr >> 12) & 15u) << 4) + lane], \
-            (LUT)[(((kr >> 16) & 15u) << 4) + lane], (LUT)[(((kr >> 20) & 15u) << 4) + lane], \
-            (LUT)[(((kr >> 24) & 15u) << 4) + lane], (LUT)[(((kr >> 28) & 15u) << 4) + lane]  \
-        ); \
-    } else if ((TL_K) >= 0) { \
-        _kraw = vload8(0, (global const uint*)(k_sink + ((long)(TL_K) * Hkv + hk) * 256 + sg * 16)); \
-    } \
+    if ((TL_K) >= 4) { _kraw = DEC8; } \
+    else if ((TL_K) >= 0) { _kraw = vload8(0, (global const uint*)(k_sink + ((long)(TL_K) * Hkv + hk) * 256 + sg * 16)); } \
     intel_sub_group_block_write8((KDST), _kraw); \
 }
-#define Q4MF_PRE_V_DECL_2(VH) \
-    ushort va = 0, vb = 0; \
-    global const uchar* vc = v_cache + (long)hk * 64 + (VH) * 32;
-#define Q4MF_PRE_V_LOAD_A_2(TK) \
-    if ((TK) >= 4) va = intel_sub_group_block_read_us((global const ushort*)(vc + (ulong)(uint)(TK) * (ulong)(uint)kv_tok));
-#define Q4MF_PRE_V_LOAD_B_2(TK) \
-    if ((TK) >= 4) vb = intel_sub_group_block_read_us((global const ushort*)(vc + (ulong)(uint)(TK) * (ulong)(uint)kv_tok));
-#define Q4MF_PRE_V_STORE_2(DST, TA, TB, LUT) { \
-    const uint _va = (uint)va, _vb = (uint)vb; \
-    const uint4 _pa = ((TA) >= 0 && (TA) < 4) ? vload4(0, (global const uint*)(v_sink + ((long)(TA) * Hkv + hk) * 256 + vh * 128 + lane * 8)) \
-                                               : (((TA) >= 4) ? (uint4)((LUT)[(((_va >>  0) & 15u) << 4) + lane], (LUT)[(((_va >>  4) & 15u) << 4) + lane], (LUT)[(((_va >>  8) & 15u) << 4) + lane], (LUT)[(((_va >> 12) & 15u) << 4) + lane]) : (uint4)(0u)); \
-    const uint4 _pb = ((TB) >= 0 && (TB) < 4) ? vload4(0, (global const uint*)(v_sink + ((long)(TB) * Hkv + hk) * 256 + vh * 128 + lane * 8)) \
-                                               : (((TB) >= 4) ? (uint4)((LUT)[(((_vb >>  0) & 15u) << 4) + lane], (LUT)[(((_vb >>  4) & 15u) << 4) + lane], (LUT)[(((_vb >>  8) & 15u) << 4) + lane], (LUT)[(((_vb >> 12) & 15u) << 4) + lane]) : (uint4)(0u)); \
+#define Q4MF_PRE_V_STORE_IMPL(DST, TA, TB, DEC_A, DEC_B) { \
+    uint4 _pa, _pb; \
+    if ((TA) >= 4 && (TB) >= 4) { \
+        _pa = DEC_A; _pb = DEC_B; \
+    } else { \
+        _pa = ((TA) >= 0 && (TA) < 4) ? vload4(0, (global const uint*)(v_sink + ((long)(TA) * Hkv + hk) * 256 + vh * 128 + lane * 8)) : (((TA) >= 4) ? (DEC_A) : (uint4)(0u)); \
+        _pb = ((TB) >= 0 && (TB) < 4) ? vload4(0, (global const uint*)(v_sink + ((long)(TB) * Hkv + hk) * 256 + vh * 128 + lane * 8)) : (((TB) >= 4) ? (DEC_B) : (uint4)(0u)); \
+    } \
     q4mf_store_v_pairs_from_u4((DST), _pa, _pb); \
 }
+
+#define Q4MF_PRE_K_DECL_2(SG) uint kr = 0u; global const uchar* kc = k_cache + (long)hk * 64 + (SG) * 4;
+#define Q4MF_PRE_K_LOAD_2(TL) if ((TL) >= 4) kr = *((global const uint*)(kc + (ulong)(uint)(TL) * (ulong)(uint)kv_tok));
+#define Q4MF_PRE_K_STORE_2(KDST, TL_K, LUT) Q4MF_PRE_K_STORE_IMPL(KDST, TL_K, ((uint8)( \
+    (LUT)[((kr <<  4) & 0xF0u) + lane], (LUT)[( kr        & 0xF0u) + lane], (LUT)[((kr >>  4) & 0xF0u) + lane], (LUT)[((kr >>  8) & 0xF0u) + lane], \
+    (LUT)[((kr >> 12) & 0xF0u) + lane], (LUT)[((kr >> 16) & 0xF0u) + lane], (LUT)[((kr >> 20) & 0xF0u) + lane], (LUT)[((kr >> 24) & 0xF0u) + lane])))
+#define Q4MF_PRE_V_DECL_2(VH) ushort va = 0, vb = 0; global const uchar* vc = v_cache + (long)hk * 64 + (VH) * 32;
+#define Q4MF_PRE_V_LOAD_A_2(TK) if ((TK) >= 4) va = intel_sub_group_block_read_us((global const ushort*)(vc + (ulong)(uint)(TK) * (ulong)(uint)kv_tok));
+#define Q4MF_PRE_V_LOAD_B_2(TK) if ((TK) >= 4) vb = intel_sub_group_block_read_us((global const ushort*)(vc + (ulong)(uint)(TK) * (ulong)(uint)kv_tok));
+#define Q4MF_PRE_V_DEC2(V, LUT) ((uint4)((LUT)[(((uint)(V) << 4) & 0xF0u) + lane], (LUT)[((uint)(V) & 0xF0u) + lane], (LUT)[(((uint)(V) >> 4) & 0xF0u) + lane], (LUT)[(((uint)(V) >> 8) & 0xF0u) + lane]))
+#define Q4MF_PRE_V_STORE_2(DST, TA, TB, LUT) Q4MF_PRE_V_STORE_IMPL(DST, TA, TB, Q4MF_PRE_V_DEC2(va, LUT), Q4MF_PRE_V_DEC2(vb, LUT))
 
 #define Q4MF_P3_IDX(LO, HI, J) (((((LO) >> ((J) * 4)) & 15u) | ((((HI) >> ((J) * 2)) & 3u) << 4)) << 4)
-#define Q4MF_PRE_K_DECL_3(SG) \
-    uint kr_lo = 0u, kr_hi = 0u; \
-    global const uchar* kc = k_cache + (long)hk * 96;
-#define Q4MF_PRE_K_LOAD_3(TL) \
-    if ((TL) >= 4) { \
-        global const uchar* _kp = kc + (ulong)(uint)(TL) * (ulong)(uint)kv_tok; \
-        kr_lo = *((global const uint*)(_kp + sg * 4)); \
-        kr_hi = (uint)(*((global const ushort*)(_kp + 64 + sg * 2))); \
-    }
-#define Q4MF_PRE_K_STORE_3(KDST, TL_K, LUT) { \
-    uint8 _kraw = (uint8)(0u); \
-    if ((TL_K) >= 4) { \
-        _kraw = (uint8)( \
-            (LUT)[Q4MF_P3_IDX(kr_lo, kr_hi, 0) + lane], (LUT)[Q4MF_P3_IDX(kr_lo, kr_hi, 1) + lane], \
-            (LUT)[Q4MF_P3_IDX(kr_lo, kr_hi, 2) + lane], (LUT)[Q4MF_P3_IDX(kr_lo, kr_hi, 3) + lane], \
-            (LUT)[Q4MF_P3_IDX(kr_lo, kr_hi, 4) + lane], (LUT)[Q4MF_P3_IDX(kr_lo, kr_hi, 5) + lane], \
-            (LUT)[Q4MF_P3_IDX(kr_lo, kr_hi, 6) + lane], (LUT)[Q4MF_P3_IDX(kr_lo, kr_hi, 7) + lane]  \
-        ); \
-    } else if ((TL_K) >= 0) { \
-        _kraw = vload8(0, (global const uint*)(k_sink + ((long)(TL_K) * Hkv + hk) * 256 + sg * 16)); \
-    } \
-    intel_sub_group_block_write8((KDST), _kraw); \
-}
-#define Q4MF_PRE_V_DECL_3(VH) \
-    uint vab_lo = 0u, vab_hi = 0u; \
-    global const uchar* vc = v_cache + (long)hk * 96 + (VH) * 48;
-#define Q4MF_PRE_V_LOAD_A_3(TK) \
-    if ((TK) >= 4) { \
-        global const uchar* _vp = vc + (ulong)(uint)(TK) * (ulong)(uint)kv_tok; \
-        vab_lo = (uint)intel_sub_group_block_read_us((global const ushort*)_vp); \
-        vab_hi = (uint)intel_sub_group_block_read_uc(_vp + 32); \
-    }
-#define Q4MF_PRE_V_LOAD_B_3(TK) \
-    if ((TK) >= 4) { \
-        global const uchar* _vp = vc + (ulong)(uint)(TK) * (ulong)(uint)kv_tok; \
-        vab_lo = (vab_lo & 0xFFFFu) | ((uint)intel_sub_group_block_read_us((global const ushort*)_vp) << 16); \
-        vab_hi = (vab_hi & 0xFFu) | ((uint)intel_sub_group_block_read_uc(_vp + 32) << 8); \
-    }
+#define Q4MF_PRE_K_DECL_3(SG) uint kr_lo = 0u, kr_hi = 0u; global const uchar* kc = k_cache + (long)hk * 96;
+#define Q4MF_PRE_K_LOAD_3(TL) if ((TL) >= 4) { global const uchar* _kp = kc + (ulong)(uint)(TL) * (ulong)(uint)kv_tok; kr_lo = *((global const uint*)(_kp + sg * 4)); kr_hi = (uint)(*((global const ushort*)(_kp + 64 + sg * 2))); }
+#define Q4MF_PRE_K_STORE_3(KDST, TL_K, LUT) Q4MF_PRE_K_STORE_IMPL(KDST, TL_K, ((uint8)( \
+    (LUT)[Q4MF_P3_IDX(kr_lo, kr_hi, 0) + lane], (LUT)[Q4MF_P3_IDX(kr_lo, kr_hi, 1) + lane], (LUT)[Q4MF_P3_IDX(kr_lo, kr_hi, 2) + lane], (LUT)[Q4MF_P3_IDX(kr_lo, kr_hi, 3) + lane], \
+    (LUT)[Q4MF_P3_IDX(kr_lo, kr_hi, 4) + lane], (LUT)[Q4MF_P3_IDX(kr_lo, kr_hi, 5) + lane], (LUT)[Q4MF_P3_IDX(kr_lo, kr_hi, 6) + lane], (LUT)[Q4MF_P3_IDX(kr_lo, kr_hi, 7) + lane])))
+#define Q4MF_PRE_V_DECL_3(VH) uint vab_lo = 0u, vab_hi = 0u; global const uchar* vc = v_cache + (long)hk * 96 + (VH) * 48;
+#define Q4MF_PRE_V_LOAD_A_3(TK) if ((TK) >= 4) { global const uchar* _vp = vc + (ulong)(uint)(TK) * (ulong)(uint)kv_tok; vab_lo = (uint)intel_sub_group_block_read_us((global const ushort*)_vp); vab_hi = (uint)intel_sub_group_block_read_uc(_vp + 32); }
+#define Q4MF_PRE_V_LOAD_B_3(TK) if ((TK) >= 4) { global const uchar* _vp = vc + (ulong)(uint)(TK) * (ulong)(uint)kv_tok; vab_lo = (vab_lo & 0xFFFFu) | ((uint)intel_sub_group_block_read_us((global const ushort*)_vp) << 16); vab_hi = (vab_hi & 0xFFu) | ((uint)intel_sub_group_block_read_uc(_vp + 32) << 8); }
+#define Q4MF_PRE_V_DEC3(LO, HI, LUT) ((uint4)((LUT)[Q4MF_P3_IDX(LO, HI, 0) + lane], (LUT)[Q4MF_P3_IDX(LO, HI, 1) + lane], (LUT)[Q4MF_P3_IDX(LO, HI, 2) + lane], (LUT)[Q4MF_P3_IDX(LO, HI, 3) + lane]))
 #define Q4MF_PRE_V_STORE_3(DST, TA, TB, LUT) { \
     const uint _al = vab_lo & 0xFFFFu, _ah = vab_hi & 0xFFu, _bl = vab_lo >> 16, _bh = (vab_hi >> 8) & 0xFFu; \
-    const uint4 _pa = ((TA) >= 0 && (TA) < 4) ? vload4(0, (global const uint*)(v_sink + ((long)(TA) * Hkv + hk) * 256 + vh * 128 + lane * 8)) \
-                                               : (((TA) >= 4) ? (uint4)((LUT)[Q4MF_P3_IDX(_al, _ah, 0) + lane], (LUT)[Q4MF_P3_IDX(_al, _ah, 1) + lane], (LUT)[Q4MF_P3_IDX(_al, _ah, 2) + lane], (LUT)[Q4MF_P3_IDX(_al, _ah, 3) + lane]) : (uint4)(0u)); \
-    const uint4 _pb = ((TB) >= 0 && (TB) < 4) ? vload4(0, (global const uint*)(v_sink + ((long)(TB) * Hkv + hk) * 256 + vh * 128 + lane * 8)) \
-                                               : (((TB) >= 4) ? (uint4)((LUT)[Q4MF_P3_IDX(_bl, _bh, 0) + lane], (LUT)[Q4MF_P3_IDX(_bl, _bh, 1) + lane], (LUT)[Q4MF_P3_IDX(_bl, _bh, 2) + lane], (LUT)[Q4MF_P3_IDX(_bl, _bh, 3) + lane]) : (uint4)(0u)); \
-    q4mf_store_v_pairs_from_u4((DST), _pa, _pb); \
+    Q4MF_PRE_V_STORE_IMPL(DST, TA, TB, Q4MF_PRE_V_DEC3(_al, _ah, LUT), Q4MF_PRE_V_DEC3(_bl, _bh, LUT)) \
 }
 
-#define Q4MF_PRE_K_DECL_4(SG) \
-    uint2 kr = (uint2)(0u); \
-    global const uchar* kc = k_cache + (long)hk * 128 + (SG) * 8;
-#define Q4MF_PRE_K_LOAD_4(TL) \
-    if ((TL) >= 4) kr = vload2(0, (global const uint*)(kc + (ulong)(uint)(TL) * (ulong)(uint)kv_tok));
-#define Q4MF_PRE_K_STORE_4(KDST, TL_K, LUT) { \
-    uint8 _kraw = (uint8)(0u); \
-    if ((TL_K) >= 4) { \
-        _kraw = (uint8)( \
-            (LUT)[(((kr.s0 >>  0) & 255u) << 4) + lane], (LUT)[(((kr.s0 >>  8) & 255u) << 4) + lane], \
-            (LUT)[(((kr.s0 >> 16) & 255u) << 4) + lane], (LUT)[(((kr.s0 >> 24) & 255u) << 4) + lane], \
-            (LUT)[(((kr.s1 >>  0) & 255u) << 4) + lane], (LUT)[(((kr.s1 >>  8) & 255u) << 4) + lane], \
-            (LUT)[(((kr.s1 >> 16) & 255u) << 4) + lane], (LUT)[(((kr.s1 >> 24) & 255u) << 4) + lane]  \
-        ); \
-    } else if ((TL_K) >= 0) { \
-        _kraw = vload8(0, (global const uint*)(k_sink + ((long)(TL_K) * Hkv + hk) * 256 + sg * 16)); \
-    } \
-    intel_sub_group_block_write8((KDST), _kraw); \
-}
-#define Q4MF_PRE_V_DECL_4(VH) \
-    uint va = 0u, vb = 0u; \
-    global const uchar* vc = v_cache + (long)hk * 128 + (VH) * 64;
-#define Q4MF_PRE_V_LOAD_A_4(TK) \
-    if ((TK) >= 4) va = intel_sub_group_block_read((global const uint*)(vc + (ulong)(uint)(TK) * (ulong)(uint)kv_tok));
-#define Q4MF_PRE_V_LOAD_B_4(TK) \
-    if ((TK) >= 4) vb = intel_sub_group_block_read((global const uint*)(vc + (ulong)(uint)(TK) * (ulong)(uint)kv_tok));
-#define Q4MF_PRE_V_STORE_4(DST, TA, TB, LUT) { \
-    const uint4 _pa = ((TA) >= 0 && (TA) < 4) ? vload4(0, (global const uint*)(v_sink + ((long)(TA) * Hkv + hk) * 256 + vh * 128 + lane * 8)) \
-                                               : (((TA) >= 4) ? (uint4)((LUT)[(((va >>  0) & 255u) << 4) + lane], (LUT)[(((va >>  8) & 255u) << 4) + lane], (LUT)[(((va >> 16) & 255u) << 4) + lane], (LUT)[(((va >> 24) & 255u) << 4) + lane]) : (uint4)(0u)); \
-    const uint4 _pb = ((TB) >= 0 && (TB) < 4) ? vload4(0, (global const uint*)(v_sink + ((long)(TB) * Hkv + hk) * 256 + vh * 128 + lane * 8)) \
-                                               : (((TB) >= 4) ? (uint4)((LUT)[(((vb >>  0) & 255u) << 4) + lane], (LUT)[(((vb >>  8) & 255u) << 4) + lane], (LUT)[(((vb >> 16) & 255u) << 4) + lane], (LUT)[(((vb >> 24) & 255u) << 4) + lane]) : (uint4)(0u)); \
-    q4mf_store_v_pairs_from_u4((DST), _pa, _pb); \
-}
+#define Q4MF_PRE_K_DECL_4(SG) uint2 kr = (uint2)(0u); global const uchar* kc = k_cache + (long)hk * 128 + (SG) * 8;
+#define Q4MF_PRE_K_LOAD_4(TL) if ((TL) >= 4) kr = vload2(0, (global const uint*)(kc + (ulong)(uint)(TL) * (ulong)(uint)kv_tok));
+#define Q4MF_PRE_K_STORE_4(KDST, TL_K, LUT) Q4MF_PRE_K_STORE_IMPL(KDST, TL_K, ((uint8)( \
+    (LUT)[((kr.s0 <<  4) & 0xFF0u) + lane], (LUT)[((kr.s0 >>  4) & 0xFF0u) + lane], (LUT)[((kr.s0 >> 12) & 0xFF0u) + lane], (LUT)[((kr.s0 >> 20) & 0xFF0u) + lane], \
+    (LUT)[((kr.s1 <<  4) & 0xFF0u) + lane], (LUT)[((kr.s1 >>  4) & 0xFF0u) + lane], (LUT)[((kr.s1 >> 12) & 0xFF0u) + lane], (LUT)[((kr.s1 >> 20) & 0xFF0u) + lane])))
+#define Q4MF_PRE_V_DECL_4(VH) uint va = 0u, vb = 0u; global const uchar* vc = v_cache + (long)hk * 128 + (VH) * 64;
+#define Q4MF_PRE_V_LOAD_A_4(TK) if ((TK) >= 4) va = intel_sub_group_block_read((global const uint*)(vc + (ulong)(uint)(TK) * (ulong)(uint)kv_tok));
+#define Q4MF_PRE_V_LOAD_B_4(TK) if ((TK) >= 4) vb = intel_sub_group_block_read((global const uint*)(vc + (ulong)(uint)(TK) * (ulong)(uint)kv_tok));
+#define Q4MF_PRE_V_DEC4(V, LUT) ((uint4)((LUT)[(((V) << 4) & 0xFF0u) + lane], (LUT)[(((V) >> 4) & 0xFF0u) + lane], (LUT)[(((V) >> 12) & 0xFF0u) + lane], (LUT)[(((V) >> 20) & 0xFF0u) + lane]))
+#define Q4MF_PRE_V_STORE_4(DST, TA, TB, LUT) Q4MF_PRE_V_STORE_IMPL(DST, TA, TB, Q4MF_PRE_V_DEC4(va, LUT), Q4MF_PRE_V_DEC4(vb, LUT))
 
-#define Q4MF_PRE_K_DECL_5(SG) \
-    uint2 kr_m = (uint2)(0u); uint kr_s = 0u; \
-    global const uchar* kc = k_cache + (long)hk * 160;
-#define Q4MF_PRE_K_LOAD_5(TL) \
-    if ((TL) >= 4) { \
-        global const uchar* _kp = kc + (ulong)(uint)(TL) * (ulong)(uint)kv_tok; \
-        kr_m = vload2(0, (global const uint*)(_kp + sg * 8)); \
-        kr_s = (uint)(*((global const ushort*)(_kp + 128 + sg * 2))); \
-    }
-#define Q4MF_PRE_K_STORE_5(KDST, TL_K, LUT) { \
-    uint8 _kraw = (uint8)(0u); \
-    if ((TL_K) >= 4) { \
-        _kraw = (uint8)( \
-            q4mf_dec_k_5b_s((kr_m.s0 >>  0) & 255u, kr_s, 0, (LUT), lane), q4mf_dec_k_5b_s((kr_m.s0 >>  8) & 255u, kr_s, 1, (LUT), lane), \
-            q4mf_dec_k_5b_s((kr_m.s0 >> 16) & 255u, kr_s, 2, (LUT), lane), q4mf_dec_k_5b_s((kr_m.s0 >> 24) & 255u, kr_s, 3, (LUT), lane), \
-            q4mf_dec_k_5b_s((kr_m.s1 >>  0) & 255u, kr_s, 4, (LUT), lane), q4mf_dec_k_5b_s((kr_m.s1 >>  8) & 255u, kr_s, 5, (LUT), lane), \
-            q4mf_dec_k_5b_s((kr_m.s1 >> 16) & 255u, kr_s, 6, (LUT), lane), q4mf_dec_k_5b_s((kr_m.s1 >> 24) & 255u, kr_s, 7, (LUT), lane)  \
-        ); \
-    } else if ((TL_K) >= 0) { \
-        _kraw = vload8(0, (global const uint*)(k_sink + ((long)(TL_K) * Hkv + hk) * 256 + sg * 16)); \
-    } \
-    intel_sub_group_block_write8((KDST), _kraw); \
-}
-#define Q4MF_PRE_V_DECL_5(VH) \
-    uint va_m = 0u, vb_m = 0u, vab_s = 0u; \
-    global const uchar* vc = v_cache + (long)hk * 160 + (VH) * 80;
-#define Q4MF_PRE_V_LOAD_A_5(TK) \
-    if ((TK) >= 4) { \
-        global const uchar* _vp = vc + (ulong)(uint)(TK) * (ulong)(uint)kv_tok; \
-        va_m = intel_sub_group_block_read((global const uint*)_vp); \
-        vab_s = (uint)intel_sub_group_block_read_uc(_vp + 64); \
-    }
-#define Q4MF_PRE_V_LOAD_B_5(TK) \
-    if ((TK) >= 4) { \
-        global const uchar* _vp = vc + (ulong)(uint)(TK) * (ulong)(uint)kv_tok; \
-        vb_m = intel_sub_group_block_read((global const uint*)_vp); \
-        vab_s = (vab_s & 0xFFu) | ((uint)intel_sub_group_block_read_uc(_vp + 64) << 8); \
-    }
+#define Q4MF_PRE_K_DECL_5(SG) uint2 kr_m = (uint2)(0u); uint kr_s = 0u; global const uchar* kc = k_cache + (long)hk * 160;
+#define Q4MF_PRE_K_LOAD_5(TL) if ((TL) >= 4) { global const uchar* _kp = kc + (ulong)(uint)(TL) * (ulong)(uint)kv_tok; kr_m = vload2(0, (global const uint*)(_kp + sg * 8)); kr_s = (uint)(*((global const ushort*)(_kp + 128 + sg * 2))); }
+#define Q4MF_PRE_K_STORE_5(KDST, TL_K, LUT) Q4MF_PRE_K_STORE_IMPL(KDST, TL_K, ((uint8)( \
+    q4mf_dec_k_5b_s((kr_m.s0 >>  0) & 255u, kr_s, 0, (LUT), lane), q4mf_dec_k_5b_s((kr_m.s0 >>  8) & 255u, kr_s, 1, (LUT), lane), \
+    q4mf_dec_k_5b_s((kr_m.s0 >> 16) & 255u, kr_s, 2, (LUT), lane), q4mf_dec_k_5b_s((kr_m.s0 >> 24) & 255u, kr_s, 3, (LUT), lane), \
+    q4mf_dec_k_5b_s((kr_m.s1 >>  0) & 255u, kr_s, 4, (LUT), lane), q4mf_dec_k_5b_s((kr_m.s1 >>  8) & 255u, kr_s, 5, (LUT), lane), \
+    q4mf_dec_k_5b_s((kr_m.s1 >> 16) & 255u, kr_s, 6, (LUT), lane), q4mf_dec_k_5b_s((kr_m.s1 >> 24) & 255u, kr_s, 7, (LUT), lane))))
+#define Q4MF_PRE_V_DECL_5(VH) uint va_m = 0u, vb_m = 0u, vab_s = 0u; global const uchar* vc = v_cache + (long)hk * 160 + (VH) * 80;
+#define Q4MF_PRE_V_LOAD_A_5(TK) if ((TK) >= 4) { global const uchar* _vp = vc + (ulong)(uint)(TK) * (ulong)(uint)kv_tok; va_m = intel_sub_group_block_read((global const uint*)_vp); vab_s = (uint)intel_sub_group_block_read_uc(_vp + 64); }
+#define Q4MF_PRE_V_LOAD_B_5(TK) if ((TK) >= 4) { global const uchar* _vp = vc + (ulong)(uint)(TK) * (ulong)(uint)kv_tok; vb_m = intel_sub_group_block_read((global const uint*)_vp); vab_s = (vab_s & 0xFFu) | ((uint)intel_sub_group_block_read_uc(_vp + 64) << 8); }
+#define Q4MF_PRE_V_DEC5(M, S, LUT) ((uint4)(q4mf_dec_k_5b_s(((M) >> 0) & 255u, S, 0, (LUT), lane), q4mf_dec_k_5b_s(((M) >> 8) & 255u, S, 1, (LUT), lane), q4mf_dec_k_5b_s(((M) >> 16) & 255u, S, 2, (LUT), lane), q4mf_dec_k_5b_s(((M) >> 24) & 255u, S, 3, (LUT), lane)))
 #define Q4MF_PRE_V_STORE_5(DST, TA, TB, LUT) { \
     const uint _as = vab_s & 0xFFu, _bs = (vab_s >> 8) & 0xFFu; \
-    const uint4 _pa = ((TA) >= 0 && (TA) < 4) ? vload4(0, (global const uint*)(v_sink + ((long)(TA) * Hkv + hk) * 256 + vh * 128 + lane * 8)) \
-                                               : (((TA) >= 4) ? (uint4)(q4mf_dec_k_5b_s((va_m >>  0) & 255u, _as, 0, (LUT), lane), q4mf_dec_k_5b_s((va_m >>  8) & 255u, _as, 1, (LUT), lane), q4mf_dec_k_5b_s((va_m >> 16) & 255u, _as, 2, (LUT), lane), q4mf_dec_k_5b_s((va_m >> 24) & 255u, _as, 3, (LUT), lane)) : (uint4)(0u)); \
-    const uint4 _pb = ((TB) >= 0 && (TB) < 4) ? vload4(0, (global const uint*)(v_sink + ((long)(TB) * Hkv + hk) * 256 + vh * 128 + lane * 8)) \
-                                               : (((TB) >= 4) ? (uint4)(q4mf_dec_k_5b_s((vb_m >>  0) & 255u, _bs, 0, (LUT), lane), q4mf_dec_k_5b_s((vb_m >>  8) & 255u, _bs, 1, (LUT), lane), q4mf_dec_k_5b_s((vb_m >> 16) & 255u, _bs, 2, (LUT), lane), q4mf_dec_k_5b_s((vb_m >> 24) & 255u, _bs, 3, (LUT), lane)) : (uint4)(0u)); \
-    q4mf_store_v_pairs_from_u4((DST), _pa, _pb); \
+    Q4MF_PRE_V_STORE_IMPL(DST, TA, TB, Q4MF_PRE_V_DEC5(va_m, _as, LUT), Q4MF_PRE_V_DEC5(vb_m, _bs, LUT)) \
 }
 
 #define Q4MF_TILE(J, TOK, AM) { \
@@ -868,23 +866,285 @@ inline uint q4mf_pre_tile_mask(const int J, const int tl, const int is_sparse, c
     local const ushort* _rp = ((local const ushort*)fwht_u_slm) + (gqa_h * 8 + (R)) * 256; \
     const uint4 _pk0 = vload4(0, (local const uint*)(_rp + lane * 8)); \
     const uint4 _pk1 = vload4(0, (local const uint*)(_rp + 128 + lane * 8)); \
-    float8 _v0 = (float8)( \
-        as_float((_pk0.x & 0xFFFFu) << 16), as_float(_pk0.x & 0xFFFF0000u), \
-        as_float((_pk0.y & 0xFFFFu) << 16), as_float(_pk0.y & 0xFFFF0000u), \
-        as_float((_pk0.z & 0xFFFFu) << 16), as_float(_pk0.z & 0xFFFF0000u), \
-        as_float((_pk0.w & 0xFFFFu) << 16), as_float(_pk0.w & 0xFFFF0000u)  \
-    ); \
-    float8 _v1 = (float8)( \
-        as_float((_pk1.x & 0xFFFFu) << 16), as_float(_pk1.x & 0xFFFF0000u), \
-        as_float((_pk1.y & 0xFFFFu) << 16), as_float(_pk1.y & 0xFFFF0000u), \
-        as_float((_pk1.z & 0xFFFFu) << 16), as_float(_pk1.z & 0xFFFF0000u), \
-        as_float((_pk1.w & 0xFFFFu) << 16), as_float(_pk1.w & 0xFFFF0000u)  \
-    ); \
+    float8 _v0 = q4mf_bf16pairs_to_f8(_pk0.x, _pk0.y, _pk0.z, _pk0.w); \
+    float8 _v1 = q4mf_bf16pairs_to_f8(_pk1.x, _pk1.y, _pk1.z, _pk1.w); \
     q4mf_fwht256_sg16(&_v0, &_v1, lane); \
     global ushort* _dst = out_direct + ((long)(m0 + (R)) * Hq + hq) * 256; \
     q4mf_store_bf16_8(_dst + lane * 8, _v0); \
     q4mf_store_bf16_8(_dst + 128 + lane * 8, _v1); \
 }
+
+#define Q4MF_ONLINE_SOFTMAX(SC, VS) \
+    if ((SC) > m_max) { \
+        const float _al = native_exp2((m_max - (SC)) * LOG2E); \
+        ov0 = fma(vf0, (float8)(VS), ov0 * _al); \
+        ov1 = fma(vf1, (float8)(VS), ov1 * _al); \
+        l_sum = fma(l_sum, _al, 1.0f); \
+        m_max = (SC); \
+    } else { \
+        const float _bt = native_exp2(((SC) - m_max) * LOG2E); \
+        const float _pv = _bt * (VS); \
+        ov0 = fma(vf0, (float8)(_pv), ov0); \
+        ov1 = fma(vf1, (float8)(_pv), ov1); \
+        l_sum += _bt; \
+    }
+
+#define Q4MF_LOAD_SINK_KV(KSK, VSK, SLOT) { \
+    const long _so = ((long)(SLOT) * Hkv + hkv) * 256; \
+    kf0 = q4mf_load_bf16_8((KSK) + _so + lane * 8); \
+    kf1 = q4mf_load_bf16_8((KSK) + _so + 128 + lane * 8); \
+    vf0 = q4mf_load_bf16_8((VSK) + _so + lane * 8); \
+    vf1 = q4mf_load_bf16_8((VSK) + _so + 128 + lane * 8); \
+}
+
+#define Q4MF_SPARSE_NEXT2(TP_OUT, NTOK_OUT) { \
+    int _nt = 0, _grps = 0; \
+    while (bi < nb && _grps < 2) { \
+        const int _g = (bi < 64) ? g_slm[bi] : ((b0 + bi < 512) ? sgrp[b0 + bi] : -2); \
+        ++bi; \
+        if (_g == -1) continue; \
+        const int _bp = (_g == -2) ? tail_start : (_g << 2); \
+        const int _gl = (_g == -2) ? tail_len : 4; \
+        if (sg >= _nt && sg < _nt + _gl) (TP_OUT) = _bp + (sg - _nt); \
+        _nt += _gl; \
+        ++_grps; \
+    } \
+    (NTOK_OUT) = _nt; \
+}
+
+#define Q4MF_MS_LOAD_PTRS(KC, VC, KS, VS, KSK, VSK) \
+    const int _ms_m = (int)get_group_id(2); \
+    global const uchar*  KC  = (global const uchar*)k_ptrs[_ms_m]; \
+    global const uchar*  VC  = (global const uchar*)v_ptrs[_ms_m]; \
+    global const float*  KS  = (global const float*)ks_ptrs[_ms_m]; \
+    global const float*  VS  = (global const float*)vs_ptrs[_ms_m]; \
+    global const ushort* KSK = (global const ushort*)ksink_ptrs[_ms_m]; \
+    global const ushort* VSK = (global const ushort*)vsink_ptrs[_ms_m];
+
+#define Q4MF_ATTN_GQA_BODY(BITS, ROWBYTES) \
+    const int sp   = (int)get_group_id(0); \
+    const int hkv  = (int)get_group_id(1); \
+    const int m    = (int)get_group_id(2); \
+    const int sg   = (int)get_sub_group_id(); \
+    const int lane = (int)get_sub_group_local_id(); \
+    const int G    = Hq / Hkv; \
+    const int hq   = hkv * G + sg; \
+    const int pos  = positions[m]; \
+    int row_splits = (sliding_window > 0) ? ((pos < 128) ? 1 : 16) \
+        : ((pos < 16) ? 1 : ((pos < 128) ? 4 : ((pos < 2048) ? 16 : \
+          ((pos < 8192) ? 16 : ((pos < 32768) ? 32 : ((pos < 65536) ? 64 : 128)))))); \
+    if (row_splits > num_splits) row_splits = num_splits; \
+    if (sp >= row_splits) { \
+        if (num_splits > 1 && lane == 0) { \
+            long base_ml = (((long)m * Hq + hq) * num_splits + sp) * 2; \
+            mid_ml[base_ml]     = -1e30f; \
+            mid_ml[base_ml + 1] = 0.0f; \
+        } \
+        return; \
+    } \
+    const int t_start = (sliding_window > 0 && pos + 1 > sliding_window) ? (pos + 1 - sliding_window) : 0; \
+    const int t_end   = pos + 1; \
+    const int total_len = t_end - t_start; \
+    const int chunk = (total_len + row_splits - 1) / row_splits; \
+    const int s0 = t_start + sp * chunk; \
+    int s1 = s0 + chunk; \
+    if (s1 > t_end) s1 = t_end; \
+    Q4MF_DEC_LUT_DECL_##BITS(dec_lut) \
+    global const ushort* qptr = q_in + ((long)m * Hq + hq) * D; \
+    float8 qv0 = q4mf_load_bf16_8(qptr + lane * 8) * scale; \
+    float8 qv1 = q4mf_load_bf16_8(qptr + 128 + lane * 8) * scale; \
+    float8 ov0 = (float8)(0.0f); \
+    float8 ov1 = (float8)(0.0f); \
+    const float LOG2E = 1.4426950408889634f; \
+    float m_max = -1e30f; \
+    float l_sum = 0.0f; \
+    local uint  dk_slm[2][8][Q4MF_SLM_UINTS_##BITS] __attribute__((aligned(64))); \
+    local uint  dv_slm[2][8][Q4MF_SLM_UINTS_##BITS] __attribute__((aligned(64))); \
+    local float dks_slm[2][8]; \
+    local float dvs_slm[2][8]; \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    if (G == 8 && ring_cap == 0) { \
+        int tb = s0; \
+        while (tb < s1 && tb < 4) { \
+            float8 kf0, kf1, vf0, vf1; \
+            Q4MF_LOAD_SINK_KV(k_sink, v_sink, tb) \
+            const float sc = sub_group_reduce_add(q4mf_dot8(qv0, kf0) + q4mf_dot8(qv1, kf1)); \
+            Q4MF_ONLINE_SOFTMAX(sc, 1.0f) \
+            ++tb; \
+        } \
+        global const uchar* K_cache = k_cache; \
+        global const uchar* V_cache = v_cache; \
+        int cur_ntok = min(8, max(0, s1 - tb)); \
+        if (cur_ntok > 0) { \
+            const int my_t = (sg < cur_ntok) ? (tb + sg) : tb; \
+            const long so_ = (long)my_t * Hkv + hkv; \
+            Q4MF_ISSUE_##BITS(so_, ki0, ki1, ki2, vi0, vi1, vi2) \
+            const float ksi = k_scale[so_]; \
+            const float vsi = v_scale[so_]; \
+            if (sg < cur_ntok) { \
+                Q4MF_STAGE_TO_##BITS(dk_slm, dv_slm, 0, ki0, ki1, ki2, vi0, vi1, vi2) \
+                if (lane == 0) { dks_slm[0][sg] = ksi; dvs_slm[0][sg] = vsi; } \
+            } \
+        } \
+        int cur_buf = 0; \
+        tb += cur_ntok; \
+        while (cur_ntok > 0) { \
+            barrier(CLK_LOCAL_MEM_FENCE); \
+            const int nxt_buf = cur_buf ^ 1; \
+            const int nxt_ntok = min(8, max(0, s1 - tb)); \
+            const int nxt_t = (nxt_ntok > 0) ? ((sg < nxt_ntok) ? (tb + sg) : tb) : 0; \
+            const long nso_ = (long)nxt_t * Hkv + hkv; \
+            Q4MF_ISSUE_##BITS(nso_, nki0, nki1, nki2, nvi0, nvi1, nvi2) \
+            const float nksi = k_scale[nso_]; \
+            const float nvsi = v_scale[nso_]; \
+            for (int j = 0; j < cur_ntok; ++j) { \
+                float8 kf0, kf1, vf0, vf1; \
+                q4mf_slm_unpack_k_##BITS##b(dk_slm[cur_buf][j], lane, dec_lut, &kf0, &kf1); \
+                q4mf_slm_unpack_v_##BITS##b(dv_slm[cur_buf][j], lane, dec_lut, &vf0, &vf1); \
+                const float sc = sub_group_reduce_add(q4mf_dot8(qv0, kf0) + q4mf_dot8(qv1, kf1)) * dks_slm[cur_buf][j]; \
+                Q4MF_ONLINE_SOFTMAX(sc, dvs_slm[cur_buf][j]) \
+            } \
+            if (sg < nxt_ntok) { \
+                Q4MF_STAGE_TO_##BITS(dk_slm, dv_slm, nxt_buf, nki0, nki1, nki2, nvi0, nvi1, nvi2) \
+                if (lane == 0) { dks_slm[nxt_buf][sg] = nksi; dvs_slm[nxt_buf][sg] = nvsi; } \
+            } \
+            cur_buf = nxt_buf; \
+            cur_ntok = nxt_ntok; \
+            tb += nxt_ntok; \
+        } \
+    } else { \
+        for (int t = s0; t < s1; ++t) { \
+            const int slot = (ring_cap > 0) ? (t % ring_cap) : t; \
+            float8 kf0, kf1, vf0, vf1; \
+            float ks, vs; \
+            if (slot < 4) { \
+                Q4MF_LOAD_SINK_KV(k_sink, v_sink, slot) \
+                ks = 1.0f; vs = 1.0f; \
+            } else { \
+                const long kv_row = (long)slot * Hkv + hkv; \
+                q4mf_unpack_kv_##BITS##b(k_cache + kv_row * (ROWBYTES), v_cache + kv_row * (ROWBYTES), lane, dec_lut, &kf0, &kf1, &vf0, &vf1); \
+                ks = k_scale[kv_row]; vs = v_scale[kv_row]; \
+            } \
+            const float sc = sub_group_reduce_add(q4mf_dot8(qv0, kf0) + q4mf_dot8(qv1, kf1)) * ks; \
+            Q4MF_ONLINE_SOFTMAX(sc, vs) \
+        } \
+    } \
+    if (num_splits == 1) { \
+        q4mf_fwht256_sg16(&ov0, &ov1, lane); \
+        const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f; \
+        global ushort* dst = out_direct + ((long)m * Hq + hq) * D; \
+        q4mf_store_bf16_8(dst + lane * 8, ov0 * inv_l); \
+        q4mf_store_bf16_8(dst + 128 + lane * 8, ov1 * inv_l); \
+    } else { \
+        const long base_o = (((long)m * Hq + hq) * num_splits + sp) * D; \
+        vstore8(ov0, 0, mid_o + base_o + lane * 8); \
+        vstore8(ov1, 0, mid_o + base_o + 128 + lane * 8); \
+        if (lane == 0) { \
+            const long base_ml = (((long)m * Hq + hq) * num_splits + sp) * 2; \
+            mid_ml[base_ml]     = m_max; \
+            mid_ml[base_ml + 1] = l_sum; \
+        } \
+    }
+
+#define Q4MF_SPARSE_S1_BODY(BITS) \
+    const int hkv  = (int)get_group_id(0); \
+    const int sid  = (int)get_group_id(1); \
+    const int m    = (int)get_group_id(2); \
+    const int lid  = (int)get_local_id(0); \
+    const int sg   = lid >> 4; \
+    const int lane = lid & 15; \
+    const int gqa  = Hq / Hkv; \
+    const int hq   = hkv * gqa + min(head_base + sg, gqa - 1); \
+    local uint  k_slm[2][8][Q4MF_SLM_UINTS_##BITS] __attribute__((aligned(64))); \
+    local uint  v_slm[2][8][Q4MF_SLM_UINTS_##BITS] __attribute__((aligned(64))); \
+    local float ks_slm[2][8]; \
+    local float vs_slm[2][8]; \
+    local int   tp_slm[2][8]; \
+    local int   g_slm[64]; \
+    Q4MF_DEC_LUT_DECL_##BITS(dec_lut) \
+    const int pos  = positions[m]; \
+    const int comp_g = (pos + 1) >> 2; \
+    const int tail_start = comp_g * 4; \
+    const int tail_len = (pos + 1) - tail_start; \
+    const int total_blks = 512 + (tail_len > 0 ? 1 : 0); \
+    const int b0 = (sid * total_blks) / num_splits; \
+    const int b1 = ((sid + 1) * total_blks) / num_splits; \
+    const int nb = max(0, b1 - b0); \
+    global const int* sgrp = sel_groups + (long)m * 512; \
+    if (lid < nb && lid < 64) { \
+        const int blk = b0 + lid; \
+        g_slm[lid] = (blk < 512) ? sgrp[blk] : -2; \
+    } \
+    global const ushort* qptr = Q + ((long)m * Hq + hq) * 256; \
+    float8 qv0 = q4mf_load_bf16_8(qptr + lane * 8) * scale; \
+    float8 qv1 = q4mf_load_bf16_8(qptr + 128 + lane * 8) * scale; \
+    float8 ov0 = (float8)(0.0f); \
+    float8 ov1 = (float8)(0.0f); \
+    const float LOG2E = 1.4426950408889634f; \
+    float m_max = -1e30f; \
+    float l_sum = 0.0f; \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    int bi = 0, cur_ntok = 0; \
+    { \
+        int tp = -1; \
+        Q4MF_SPARSE_NEXT2(tp, cur_ntok) \
+        const long so_ = (long)max(tp, 0) * Hkv + hkv; \
+        Q4MF_ISSUE_##BITS(so_, ki0, ki1, ki2, vi0, vi1, vi2) \
+        const float ksi = K_scale[so_], vsi = V_scale[so_]; \
+        if (tp >= 0) { \
+            Q4MF_STAGE_##BITS(0, ki0, ki1, ki2, vi0, vi1, vi2) \
+            if (lane == 0) { ks_slm[0][sg] = ksi; vs_slm[0][sg] = vsi; tp_slm[0][sg] = tp; } \
+        } \
+    } \
+    int cur_buf = 0; \
+    while (cur_ntok > 0) { \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        const int nxt_buf = cur_buf ^ 1; \
+        int nxt_ntok = 0, nxt_tp = -1; \
+        Q4MF_SPARSE_NEXT2(nxt_tp, nxt_ntok) \
+        const long nso_ = (long)max(nxt_tp, 0) * Hkv + hkv; \
+        Q4MF_ISSUE_##BITS(nso_, nki0, nki1, nki2, nvi0, nvi1, nvi2) \
+        const float nksi = K_scale[nso_], nvsi = V_scale[nso_]; \
+        if (!sub_group_any(lane < cur_ntok && tp_slm[cur_buf][lane] < 4)) { \
+            for (int t = 0; t < cur_ntok; ++t) { \
+                float8 kf0, kf1, vf0, vf1; \
+                q4mf_slm_unpack_k_##BITS##b(k_slm[cur_buf][t], lane, dec_lut, &kf0, &kf1); \
+                q4mf_slm_unpack_v_##BITS##b(v_slm[cur_buf][t], lane, dec_lut, &vf0, &vf1); \
+                const float sc = sub_group_reduce_add(q4mf_dot8(qv0, kf0) + q4mf_dot8(qv1, kf1)) * ks_slm[cur_buf][t]; \
+                Q4MF_ONLINE_SOFTMAX(sc, vs_slm[cur_buf][t]) \
+            } \
+        } else { \
+            for (int t = 0; t < cur_ntok; ++t) { \
+                const int tp = tp_slm[cur_buf][t]; \
+                float8 kf0, kf1, vf0, vf1; \
+                float ks, vs; \
+                if (tp < 4) { \
+                    Q4MF_LOAD_SINK_KV(K_sink, V_sink, tp) \
+                    ks = 1.0f; vs = 1.0f; \
+                } else { \
+                    q4mf_slm_unpack_k_##BITS##b(k_slm[cur_buf][t], lane, dec_lut, &kf0, &kf1); \
+                    q4mf_slm_unpack_v_##BITS##b(v_slm[cur_buf][t], lane, dec_lut, &vf0, &vf1); \
+                    ks = ks_slm[cur_buf][t]; vs = vs_slm[cur_buf][t]; \
+                } \
+                const float sc = sub_group_reduce_add(q4mf_dot8(qv0, kf0) + q4mf_dot8(qv1, kf1)) * ks; \
+                Q4MF_ONLINE_SOFTMAX(sc, vs) \
+            } \
+        } \
+        if (nxt_tp >= 0) { \
+            Q4MF_STAGE_##BITS(nxt_buf, nki0, nki1, nki2, nvi0, nvi1, nvi2) \
+            if (lane == 0) { ks_slm[nxt_buf][sg] = nksi; vs_slm[nxt_buf][sg] = nvsi; tp_slm[nxt_buf][sg] = nxt_tp; } \
+        } \
+        cur_buf = nxt_buf; \
+        cur_ntok = nxt_ntok; \
+    } \
+    const long mo = (((long)m * Hq + hq) * num_splits + sid) * 256; \
+    vstore8(ov0, 0, Mid_o + mo + lane * 8); \
+    vstore8(ov1, 0, Mid_o + mo + 128 + lane * 8); \
+    if (lane == 0) { \
+        const long ml = (((long)m * Hq + hq) * num_splits + sid) * 2; \
+        Mid_ml[ml + 0] = m_max; \
+        Mid_ml[ml + 1] = l_sum; \
+    }
 
 // =========================================================================
 // Templated generator for 2b, 3b, 4b, 5b ManifoldKV kernels (zero runtime branches!)
@@ -932,6 +1192,7 @@ inline void q4mf_quant_store_##BITS##b( \
 __attribute__((always_inline)) \
 inline void q4mf_store_body_##BITS##b( \
     const int is_mrope, \
+    const int m, \
     global const ushort* restrict qkv_gate_in, \
     global const int*    restrict kv_positions, \
     global const int*    restrict mrope_pos, \
@@ -949,11 +1210,21 @@ inline void q4mf_store_body_##BITS##b( \
     const int Hq, const int Hkv, const float eps \
 ) { \
     const int h    = (int)get_group_id(0); \
-    const int m    = (int)get_group_id(1); \
     const int lane = (int)get_sub_group_local_id(); \
     const int kv_pos = kv_positions[m]; \
     const long row_stride = (long)Hq * 512 + (long)2 * Hkv * 256; \
     global const ushort* row = qkv_gate_in + (long)m * row_stride; \
+    if (h >= Hq + Hkv) { \
+        const int hk = h - (Hq + Hkv); \
+        global const ushort* vsrc = row + (long)Hq * 512 + (long)(Hkv + hk) * 256; \
+        float8 u0 = q4mf_load_bf16_8(vsrc + lane * 8); \
+        float8 u1 = q4mf_load_bf16_8(vsrc + 128 + lane * 8); \
+        q4mf_fwht256_sg16(&u0, &u1, lane); \
+        const long kv_row = (long)kv_pos * Hkv + hk; \
+        const long sink_off = ((long)clamp(kv_pos, 0, 3) * Hkv + hk) * 256; \
+        q4mf_quant_store_##BITS##b(u0, u1, lane, 1, v_cache + kv_row * (ROWBYTES), v_scale + kv_row, kv_pos, v_sink + sink_off); \
+        return; \
+    } \
     const int is_q = (h < Hq); \
     const int hk   = h - Hq; \
     global const ushort* src = is_q ? (row + (long)h * 512) \
@@ -969,11 +1240,11 @@ inline void q4mf_store_body_##BITS##b( \
     v1 = v1 * inv_r * w1; \
     q4mf_partial_rope(&v0, lane, is_mrope, kv_pos, mrope_pos, m, inv_freq); \
     float8 cs0, cs1; \
-    q4mf_cs_gains(q_norm_w, k_norm_w, lane, &cs0, &cs1); \
+    q4mf_cs_gains(is_q, w0, w1, is_q ? k_norm_w : q_norm_w, lane, &cs0, &cs1); \
+    v0 *= cs0; \
+    v1 *= cs1; \
+    q4mf_fwht256_sg16(&v0, &v1, lane); \
     if (is_q) { \
-        v0 *= cs0; \
-        v1 *= cs1; \
-        q4mf_fwht256_sg16(&v0, &v1, lane); \
         global ushort* qd = q_out + ((long)m * Hq + h) * 256; \
         q4mf_store_bf16_8(qd + lane * 8, v0); \
         q4mf_store_bf16_8(qd + 128 + lane * 8, v1); \
@@ -982,17 +1253,9 @@ inline void q4mf_store_body_##BITS##b( \
         gd[lane]      = gs[lane]; \
         gd[16 + lane] = gs[16 + lane]; \
     } else { \
-        v0 /= cs0; \
-        v1 /= cs1; \
-        q4mf_fwht256_sg16(&v0, &v1, lane); \
         const long kv_row = (long)kv_pos * Hkv + hk; \
         const long sink_off = ((long)clamp(kv_pos, 0, 3) * Hkv + hk) * 256; \
         q4mf_quant_store_##BITS##b(v0, v1, lane, 0, k_cache + kv_row * (ROWBYTES), k_scale + kv_row, kv_pos, k_sink + sink_off); \
-        global const ushort* vsrc = row + (long)Hq * 512 + (long)(Hkv + hk) * 256; \
-        float8 u0 = q4mf_load_bf16_8(vsrc + lane * 8); \
-        float8 u1 = q4mf_load_bf16_8(vsrc + 128 + lane * 8); \
-        q4mf_fwht256_sg16(&u0, &u1, lane); \
-        q4mf_quant_store_##BITS##b(u0, u1, lane, 1, v_cache + kv_row * (ROWBYTES), v_scale + kv_row, kv_pos, v_sink + sink_off); \
     } \
 } \
 \
@@ -1013,7 +1276,7 @@ kernel void qwen4_qkv_gate_norm_rope_store_m##BITS( \
     global ushort*       restrict v_sink, \
     const int Hq, const int Hkv, const float eps \
 ) { \
-    q4mf_store_body_##BITS##b(0, qkv_gate_in, positions, (global const int*)0, inv_freq, q_norm_w, k_norm_w, \
+    q4mf_store_body_##BITS##b(0, (int)get_group_id(1), qkv_gate_in, positions, (global const int*)0, inv_freq, q_norm_w, k_norm_w, \
                               q_out, gate_out, k_cache, v_cache, k_scale, v_scale, k_sink, v_sink, Hq, Hkv, eps); \
 } \
 \
@@ -1035,8 +1298,34 @@ kernel void qwen4_qkv_gate_norm_mrope_store_m##BITS( \
     global ushort*       restrict v_sink, \
     const int Hq, const int Hkv, const float eps \
 ) { \
-    q4mf_store_body_##BITS##b(1, qkv_gate_in, kv_positions, mrope_pos, inv_freq, q_norm_w, k_norm_w, \
+    q4mf_store_body_##BITS##b(1, (int)get_group_id(1), qkv_gate_in, kv_positions, mrope_pos, inv_freq, q_norm_w, k_norm_w, \
                               q_out, gate_out, k_cache, v_cache, k_scale, v_scale, k_sink, v_sink, Hq, Hkv, eps); \
+} \
+\
+__attribute__((intel_reqd_sub_group_size(16))) \
+kernel void qwen4_ms_qkv_gate_rope_store_m##BITS( \
+    global const ushort* restrict qkv_gate_in, \
+    global const int*    restrict positions, \
+    global const float*  restrict inv_freq, \
+    global const ushort* restrict q_norm_w, \
+    global const ushort* restrict k_norm_w, \
+    global const ulong*  restrict k_ptrs, \
+    global const ulong*  restrict v_ptrs, \
+    global const ulong*  restrict ks_ptrs, \
+    global const ulong*  restrict vs_ptrs, \
+    global const ulong*  restrict ksink_ptrs, \
+    global const ulong*  restrict vsink_ptrs, \
+    global ushort*       restrict q_out, \
+    global ushort*       restrict gate_out, \
+    const int Hq, const int Hkv, const float eps \
+) { \
+    const int m = (int)get_group_id(2); \
+    q4mf_store_body_##BITS##b(0, m, qkv_gate_in, positions, (global const int*)0, inv_freq, q_norm_w, k_norm_w, \
+                              q_out, gate_out, \
+                              (global uchar*)k_ptrs[m], (global uchar*)v_ptrs[m], \
+                              (global float*)ks_ptrs[m], (global float*)vs_ptrs[m], \
+                              (global ushort*)ksink_ptrs[m], (global ushort*)vsink_ptrs[m], \
+                              Hq, Hkv, eps); \
 } \
 \
 __attribute__((intel_reqd_sub_group_size(16))) \
@@ -1055,137 +1344,27 @@ kernel void qwen4_attn_gqa_m##BITS##_d256( \
     const int Hq, const int Hkv, const int D, const int num_splits, \
     const int sliding_window, const int ring_cap, const float scale \
 ) { \
-    const int sp   = (int)get_group_id(0); \
-    const int hkv  = (int)get_group_id(1); \
-    const int m    = (int)get_group_id(2); \
-    const int sg   = (int)get_sub_group_id(); \
-    const int lane = (int)get_sub_group_local_id(); \
-    const int G    = Hq / Hkv; \
-    const int hq   = hkv * G + sg; \
-    const int pos  = positions[m]; \
-    int row_splits = (sliding_window > 0) ? ((pos < 128) ? 1 : 16) \
-        : ((pos < 16) ? 1 : ((pos < 128) ? 4 : ((pos < 2048) ? 16 : \
-          ((pos < 8192) ? 16 : ((pos < 32768) ? 32 : ((pos < 65536) ? 64 : 128)))))); \
-    if (row_splits > num_splits) row_splits = num_splits; \
-    if (sp >= row_splits) { \
-        if (num_splits > 1 && lane == 0) { \
-            long base_ml = (((long)m * Hq + hq) * num_splits + sp) * 2; \
-            mid_ml[base_ml]     = -1e30f; \
-            mid_ml[base_ml + 1] = 0.0f; \
-        } \
-        return; \
-    } \
-    const int t_start = (sliding_window > 0 && pos + 1 > sliding_window) ? (pos + 1 - sliding_window) : 0; \
-    const int t_end   = pos + 1; \
-    const int total_len = t_end - t_start; \
-    const int chunk = (total_len + row_splits - 1) / row_splits; \
-    const int s0 = t_start + sp * chunk; \
-    int s1 = s0 + chunk; \
-    if (s1 > t_end) s1 = t_end; \
-    const float cb_reg = q4mf_cb_reg_##BITS##b(lane); \
-    global const ushort* qptr = q_in + ((long)m * Hq + hq) * D; \
-    float8 qv0 = q4mf_load_bf16_8(qptr + lane * 8) * scale; \
-    float8 qv1 = q4mf_load_bf16_8(qptr + 128 + lane * 8) * scale; \
-    float8 ov0 = (float8)(0.0f); \
-    float8 ov1 = (float8)(0.0f); \
-    const float LOG2E = 1.4426950408889634f; \
-    float m_max = -1e30f; \
-    float l_sum = 0.0f; \
-    /* Cooperative 8-SG SLM staging when G == 8 (standard Qwen4 GQA) for 8x less global bandwidth! */ \
-    local uint  dk_slm[1][8][Q4MF_SLM_UINTS_##BITS] __attribute__((aligned(64))); \
-    local uint  dv_slm[1][8][Q4MF_SLM_UINTS_##BITS] __attribute__((aligned(64))); \
-    local float dks_slm[8]; \
-    local float dvs_slm[8]; \
-    if (G == 8) { \
-        for (int tb = s0; tb < s1; tb += 8) { \
-            const int ntok = min(8, s1 - tb); \
-            const int my_t = (sg < ntok) ? (tb + sg) : tb; \
-            const int my_slot = (ring_cap > 0) ? (my_t % ring_cap) : my_t; \
-            const long so_ = (long)my_slot * Hkv + hkv; \
-            global const uchar* K_cache = k_cache; \
-            global const uchar* V_cache = v_cache; \
-            Q4MF_ISSUE_##BITS(so_, ki0, ki1, ki2, vi0, vi1, vi2) \
-            const float ksi = k_scale[so_]; \
-            const float vsi = v_scale[so_]; \
-            if (sg < ntok) { \
-                Q4MF_STAGE_TO_##BITS(dk_slm, dv_slm, 0, ki0, ki1, ki2, vi0, vi1, vi2) \
-                if (lane == 0) { dks_slm[sg] = ksi; dvs_slm[sg] = vsi; } \
-            } \
-            barrier(CLK_LOCAL_MEM_FENCE); \
-            for (int j = 0; j < ntok; ++j) { \
-                const int slot = (ring_cap > 0) ? ((tb + j) % ring_cap) : (tb + j); \
-                float8 kf0, kf1, vf0, vf1; \
-                float ks, vs; \
-                if (slot < 4) { \
-                    const long so = ((long)slot * Hkv + hkv) * 256; \
-                    kf0 = q4mf_load_bf16_8(k_sink + so + lane * 8); \
-                    kf1 = q4mf_load_bf16_8(k_sink + so + 128 + lane * 8); \
-                    vf0 = q4mf_load_bf16_8(v_sink + so + lane * 8); \
-                    vf1 = q4mf_load_bf16_8(v_sink + so + 128 + lane * 8); \
-                    ks = 1.0f; vs = 1.0f; \
-                } else { \
-                    q4mf_slm_unpack_k_##BITS##b(dk_slm[0][j], lane, cb_reg, &kf0, &kf1); \
-                    q4mf_slm_unpack_v_##BITS##b(dv_slm[0][j], lane, cb_reg, &vf0, &vf1); \
-                    ks = dks_slm[j]; \
-                    vs = dvs_slm[j]; \
-                } \
-                const float sc = sub_group_reduce_add(q4mf_dot8(qv0, kf0) + q4mf_dot8(qv1, kf1)) * ks; \
-                const float new_m = fmax(m_max, sc); \
-                const float alpha = native_exp2((m_max - new_m) * LOG2E); \
-                const float beta  = native_exp2((sc - new_m) * LOG2E); \
-                ov0 = fma(vf0, (float8)(beta * vs), ov0 * alpha); \
-                ov1 = fma(vf1, (float8)(beta * vs), ov1 * alpha); \
-                l_sum = fma(l_sum, alpha, beta); \
-                m_max = new_m; \
-            } \
-            barrier(CLK_LOCAL_MEM_FENCE); \
-        } \
-    } else { \
-        for (int t = s0; t < s1; ++t) { \
-            const int slot = (ring_cap > 0) ? (t % ring_cap) : t; \
-            float8 kf0, kf1, vf0, vf1; \
-            float ks, vs; \
-            if (slot < 4) { \
-                const long so = ((long)slot * Hkv + hkv) * 256; \
-                kf0 = q4mf_load_bf16_8(k_sink + so + lane * 8); \
-                kf1 = q4mf_load_bf16_8(k_sink + so + 128 + lane * 8); \
-                vf0 = q4mf_load_bf16_8(v_sink + so + lane * 8); \
-                vf1 = q4mf_load_bf16_8(v_sink + so + 128 + lane * 8); \
-                ks = 1.0f; vs = 1.0f; \
-            } else { \
-                const long kv_row = (long)slot * Hkv + hkv; \
-                global const uchar* kp = k_cache + kv_row * (ROWBYTES); \
-                global const uchar* vp = v_cache + kv_row * (ROWBYTES); \
-                q4mf_unpack_kv_##BITS##b(kp, vp, lane, cb_reg, &kf0, &kf1, &vf0, &vf1); \
-                ks = k_scale[kv_row]; \
-                vs = v_scale[kv_row]; \
-            } \
-            const float sc = sub_group_reduce_add(q4mf_dot8(qv0, kf0) + q4mf_dot8(qv1, kf1)) * ks; \
-            const float new_m = fmax(m_max, sc); \
-            const float alpha = native_exp2((m_max - new_m) * LOG2E); \
-            const float beta  = native_exp2((sc - new_m) * LOG2E); \
-            ov0 = fma(vf0, (float8)(beta * vs), ov0 * alpha); \
-            ov1 = fma(vf1, (float8)(beta * vs), ov1 * alpha); \
-            l_sum = fma(l_sum, alpha, beta); \
-            m_max = new_m; \
-        } \
-    } \
-    q4mf_fwht256_sg16(&ov0, &ov1, lane); \
-    if (num_splits == 1) { \
-        const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f; \
-        global ushort* dst = out_direct + ((long)m * Hq + hq) * D; \
-        q4mf_store_bf16_8(dst + lane * 8, ov0 * inv_l); \
-        q4mf_store_bf16_8(dst + 128 + lane * 8, ov1 * inv_l); \
-    } else { \
-        const long base_o = (((long)m * Hq + hq) * num_splits + sp) * D; \
-        vstore8(ov0, 0, mid_o + base_o + lane * 8); \
-        vstore8(ov1, 0, mid_o + base_o + 128 + lane * 8); \
-        if (lane == 0) { \
-            const long base_ml = (((long)m * Hq + hq) * num_splits + sp) * 2; \
-            mid_ml[base_ml]     = m_max; \
-            mid_ml[base_ml + 1] = l_sum; \
-        } \
-    } \
+    Q4MF_ATTN_GQA_BODY(BITS, ROWBYTES) \
+} \
+\
+__attribute__((intel_reqd_sub_group_size(16))) \
+kernel void qwen4_ms_attn_gqa_m##BITS##_d256_s1( \
+    global const ushort* restrict q_in, \
+    global const ulong*  restrict k_ptrs, \
+    global const ulong*  restrict v_ptrs, \
+    global const ulong*  restrict ks_ptrs, \
+    global const ulong*  restrict vs_ptrs, \
+    global const ulong*  restrict ksink_ptrs, \
+    global const ulong*  restrict vsink_ptrs, \
+    global const int*    restrict positions, \
+    global float*        restrict mid_o, \
+    global float*        restrict mid_ml, \
+    global ushort*       restrict out_direct, \
+    const int Hq, const int Hkv, const int D, const int num_splits, const float scale \
+) { \
+    Q4MF_MS_LOAD_PTRS(k_cache, v_cache, k_scale, v_scale, k_sink, v_sink) \
+    const int sliding_window = 0, ring_cap = 0; \
+    Q4MF_ATTN_GQA_BODY(BITS, ROWBYTES) \
 } \
 \
 __attribute__((intel_reqd_sub_group_size(16))) \
@@ -1203,134 +1382,26 @@ kernel void qwen4_qsa_sparse_attn_stage1_m##BITS( \
     global float*        restrict Mid_ml, \
     const int Hq, const int Hkv, const int num_splits, const float scale, const int head_base \
 ) { \
-    const int hkv  = (int)get_group_id(0); \
-    const int sid  = (int)get_group_id(1); \
-    const int m    = (int)get_group_id(2); \
-    const int lid  = (int)get_local_id(0); \
-    const int sg   = lid >> 4; \
-    const int lane = lid & 15; \
-    const int gqa  = Hq / Hkv; \
-    const int hq   = hkv * gqa + min(head_base + sg, gqa - 1); \
-    local uint  k_slm[2][8][Q4MF_SLM_UINTS_##BITS] __attribute__((aligned(64))); \
-    local uint  v_slm[2][8][Q4MF_SLM_UINTS_##BITS] __attribute__((aligned(64))); \
-    local float ks_slm[2][8]; \
-    local float vs_slm[2][8]; \
-    local int   tp_slm[2][8]; \
-    local int   g_slm[64]; \
-    const int pos  = positions[m]; \
-    const int comp_g = (pos + 1) >> 2; \
-    const int tail_start = comp_g * 4; \
-    const int tail_len = (pos + 1) - tail_start; \
-    const int total_blks = 512 + (tail_len > 0 ? 1 : 0); \
-    const int b0 = (sid * total_blks) / num_splits; \
-    const int b1 = ((sid + 1) * total_blks) / num_splits; \
-    const int nb = max(0, b1 - b0); \
-    global const int* sgrp = sel_groups + (long)m * 512; \
-    if (lid < nb && lid < 64) { \
-        const int blk = b0 + lid; \
-        g_slm[lid] = (blk < 512) ? sgrp[blk] : -2; \
-    } \
-    const float cb_reg = q4mf_cb_reg_##BITS##b(lane); \
-    global const ushort* qptr = Q + ((long)m * Hq + hq) * 256; \
-    float8 qv0 = q4mf_load_bf16_8(qptr + lane * 8) * scale; \
-    float8 qv1 = q4mf_load_bf16_8(qptr + 128 + lane * 8) * scale; \
-    float8 ov0 = (float8)(0.0f); \
-    float8 ov1 = (float8)(0.0f); \
-    const float LOG2E = 1.4426950408889634f; \
-    float m_max = -1e30f; \
-    float l_sum = 0.0f; \
-    barrier(CLK_LOCAL_MEM_FENCE); \
-    int bi = 0; \
-    int cur_ntok = 0; \
-    { \
-        int tp = -1; \
-        int _nt = 0, _grps = 0; \
-        while (bi < nb && _grps < 2) { \
-            const int _g = (bi < 64) ? g_slm[bi] : ((b0 + bi < 512) ? sgrp[b0 + bi] : -2); \
-            ++bi; \
-            if (_g == -1) continue; \
-            const int _bp = (_g == -2) ? tail_start : (_g << 2); \
-            const int _gl = (_g == -2) ? tail_len : 4; \
-            if (sg >= _nt && sg < _nt + _gl) tp = _bp + (sg - _nt); \
-            _nt += _gl; \
-            ++_grps; \
-        } \
-        cur_ntok = _nt; \
-        const long so_ = (long)max(tp, 0) * Hkv + hkv; \
-        Q4MF_ISSUE_##BITS(so_, ki0, ki1, ki2, vi0, vi1, vi2) \
-        const float ksi = K_scale[so_]; \
-        const float vsi = V_scale[so_]; \
-        if (tp >= 0) { \
-            Q4MF_STAGE_##BITS(0, ki0, ki1, ki2, vi0, vi1, vi2) \
-            if (lane == 0) { ks_slm[0][sg] = ksi; vs_slm[0][sg] = vsi; tp_slm[0][sg] = tp; } \
-        } \
-    } \
-    int cur_buf = 0; \
-    while (cur_ntok > 0) { \
-        barrier(CLK_LOCAL_MEM_FENCE); \
-        const int nxt_buf = cur_buf ^ 1; \
-        int nxt_ntok = 0; \
-        int nxt_tp = -1; \
-        { \
-            int _nt = 0, _grps = 0; \
-            while (bi < nb && _grps < 2) { \
-                const int _g = (bi < 64) ? g_slm[bi] : ((b0 + bi < 512) ? sgrp[b0 + bi] : -2); \
-                ++bi; \
-                if (_g == -1) continue; \
-                const int _bp = (_g == -2) ? tail_start : (_g << 2); \
-                const int _gl = (_g == -2) ? tail_len : 4; \
-                if (sg >= _nt && sg < _nt + _gl) nxt_tp = _bp + (sg - _nt); \
-                _nt += _gl; \
-                ++_grps; \
-            } \
-            nxt_ntok = _nt; \
-        } \
-        const long nso_ = (long)max(nxt_tp, 0) * Hkv + hkv; \
-        Q4MF_ISSUE_##BITS(nso_, nki0, nki1, nki2, nvi0, nvi1, nvi2) \
-        const float nksi = K_scale[nso_]; \
-        const float nvsi = V_scale[nso_]; \
-        for (int t = 0; t < cur_ntok; ++t) { \
-            const int tp = tp_slm[cur_buf][t]; \
-            float8 kf0, kf1, vf0, vf1; \
-            float ks, vs; \
-            if (tp < 4) { \
-                const long so = ((long)tp * Hkv + hkv) * 256; \
-                kf0 = q4mf_load_bf16_8(K_sink + so + lane * 8); \
-                kf1 = q4mf_load_bf16_8(K_sink + so + 128 + lane * 8); \
-                vf0 = q4mf_load_bf16_8(V_sink + so + lane * 8); \
-                vf1 = q4mf_load_bf16_8(V_sink + so + 128 + lane * 8); \
-                ks = 1.0f; vs = 1.0f; \
-            } else { \
-                q4mf_slm_unpack_k_##BITS##b(k_slm[cur_buf][t], lane, cb_reg, &kf0, &kf1); \
-                q4mf_slm_unpack_v_##BITS##b(v_slm[cur_buf][t], lane, cb_reg, &vf0, &vf1); \
-                ks = ks_slm[cur_buf][t]; \
-                vs = vs_slm[cur_buf][t]; \
-            } \
-            const float sc = sub_group_reduce_add(q4mf_dot8(qv0, kf0) + q4mf_dot8(qv1, kf1)) * ks; \
-            const float new_m = fmax(m_max, sc); \
-            const float alpha = native_exp2((m_max - new_m) * LOG2E); \
-            const float p_val = native_exp2((sc - new_m) * LOG2E); \
-            ov0 = fma(vf0, (float8)(p_val * vs), ov0 * alpha); \
-            ov1 = fma(vf1, (float8)(p_val * vs), ov1 * alpha); \
-            l_sum = fma(l_sum, alpha, p_val); \
-            m_max = new_m; \
-        } \
-        if (nxt_tp >= 0) { \
-            Q4MF_STAGE_##BITS(nxt_buf, nki0, nki1, nki2, nvi0, nvi1, nvi2) \
-            if (lane == 0) { ks_slm[nxt_buf][sg] = nksi; vs_slm[nxt_buf][sg] = nvsi; tp_slm[nxt_buf][sg] = nxt_tp; } \
-        } \
-        cur_buf = nxt_buf; \
-        cur_ntok = nxt_ntok; \
-    } \
-    q4mf_fwht256_sg16(&ov0, &ov1, lane); \
-    const long mo = (((long)m * Hq + hq) * num_splits + sid) * 256; \
-    vstore8(ov0, 0, Mid_o + mo + lane * 8); \
-    vstore8(ov1, 0, Mid_o + mo + 128 + lane * 8); \
-    if (lane == 0) { \
-        const long ml = (((long)m * Hq + hq) * num_splits + sid) * 2; \
-        Mid_ml[ml + 0] = m_max; \
-        Mid_ml[ml + 1] = l_sum; \
-    } \
+    Q4MF_SPARSE_S1_BODY(BITS) \
+} \
+\
+__attribute__((intel_reqd_sub_group_size(16))) \
+kernel void qwen4_ms_qsa_sparse_s1_m##BITS( \
+    global const ushort* restrict Q, \
+    global const ulong*  restrict k_ptrs, \
+    global const ulong*  restrict v_ptrs, \
+    global const ulong*  restrict ks_ptrs, \
+    global const ulong*  restrict vs_ptrs, \
+    global const ulong*  restrict ksink_ptrs, \
+    global const ulong*  restrict vsink_ptrs, \
+    global const int*    restrict sel_groups, \
+    global const int*    restrict positions, \
+    global float*        restrict Mid_o, \
+    global float*        restrict Mid_ml, \
+    const int Hq, const int Hkv, const int num_splits, const float scale, const int head_base \
+) { \
+    Q4MF_MS_LOAD_PTRS(K_cache, V_cache, K_scale, V_scale, K_sink, V_sink) \
+    Q4MF_SPARSE_S1_BODY(BITS) \
 } \
 \
 __attribute__((intel_reqd_sub_group_size(16))) \
@@ -1496,8 +1567,16 @@ kernel void qwen4_qsa_xmx_prefill_v2_m##BITS( \
         uint _am_n; \
         Q4MF_TILE(i + 4, t3, _am_n); \
         am_q = (am_q >> 8) | ((_am_n & 0xFFu) << 24); \
-        ks0 = ks1; ks1 = ks2; ks2 = Q4MF_SCALE(k_scale, t2); \
-        vs0 = vs1; vs1 = vs2; vs2 = Q4MF_SCALE(v_scale, t2); \
+        ks0 = ks1; ks1 = ks2; \
+        vs0 = vs1; vs1 = vs2; \
+        if (t2 >= 4) { \
+            const ulong _so2 = (ulong)(uint)t2 * (ulong)(uint)Hkv + hk; \
+            ks2 = k_scale[_so2]; \
+            vs2 = v_scale[_so2]; \
+        } else { \
+            const float _s2 = (t2 >= 0) ? 1.0f : 0.0f; \
+            ks2 = _s2; vs2 = _s2; \
+        } \
     } \
     /* Fused in-epilogue FWHT-256 via SLM reuse (stages all 8 rows as BF16 in 32 KiB, 1 barrier). */ \
     barrier(CLK_LOCAL_MEM_FENCE); \
