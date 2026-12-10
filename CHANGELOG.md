@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Performance
+- **Fused prefill Hyper-Connection `comb_norm_actq8` + L2-resident sub-chunking (`XE_HC_W8A8=1`):** added `qwen4_hc_comb_norm_actq8_pre_bf16` in `kernels/qwen4_ops.cl` (reusing `hv[4]` registers and sharing the `has_inj` barrier inside `q4_hc_comb_inj_slots`) to quantize the BF16-rounded norm values already in registers, eliminating the standalone `qwen4_hc_norm_actq8_pre` pass (`23.8 ms` / `320` launches per 4K prefill) bit-identically. Defaulted `XE_HC_W8A8=1` sub-chunking to `m_sub = 512` (when `XE_HC_PRE_M_SUB` is unset, keeping `1024` for W8A16) so both `d_hc_norm_` (`8 MiB`) and `d_hc_norm_i8_` (`4 MiB`) stay resident inside the 24 MiB L2 between `comb_norm`, `down`, and `up`. Measured on `1x Intel Arc Pro B70` (`bmg_g31`, uncontended), `Qwen4-35B-A3B` (`qwen4_moe`, `XeBit4.9`, `effective_bpw = 4.8829`), `--kv-quant int8 --no-vision --no-mtp --no-prefix-cache`, 4 interleaved AB/BA pairs: 8K prefill (`2x4096` chunks) `gpu_active` drops from `698.40 ms` (`697.79..699.47`, default W8A16) and `~712 ms` (old unfused `XE_HC_W8A8=1`) to **`679.56 ms`** (`678.85..680.17`, **-18.85 ms / +2.70% vs W8A16**, **~+4.7% vs old W8A8**); `host_wall` `714.64 -> 701.39 ms` (`-13.24 ms`, `+1.85%`). `qwen4_ops` (`128/128`) and `qwen4_ops_decode128` (`109/128`) pass the `0 B` spill gate on both `bmg_g21` and `bmg_g31`. **Requires a rebuilt kernel pack** (`qwen4_ops` kernel count `127 -> 128`).
+
+---
+
 ## [0.13.0] - 2026-12-10
 
 > **Upgrading from `v0.12.x`?** Start with [`docs/AGENT-UPGRADE-v0.13.0.md`](docs/AGENT-UPGRADE-v0.13.0.md). Two changes can stop an existing setup:
