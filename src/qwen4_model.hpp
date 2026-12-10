@@ -174,6 +174,7 @@ struct Qwen4Config {
     int idx_q_dim() const { return indexer_n_heads * indexer_head_dim; }
     int idx_qk_dim() const { return (indexer_n_heads + indexer_kv_heads) * indexer_head_dim; }
     int idx_sel_groups() const { return indexer_budget / indexer_compress_ratio; }
+    Q4QsaIndexGeometry qsa_index() const { return {indexer_compress_ratio, indexer_budget}; }
 };
 
 struct Q4Linear {
@@ -1466,7 +1467,7 @@ private:
     }
     int depth_bucket(int pos_max) const {
         if (pos_max < 128)   return 0;
-        if (pos_max < 2051)  return 1;
+        if (pos_max < cfg_.qsa_index().first_sparse_pos()) return 1;
         if (pos_max < 8192)  return 2;
         if (pos_max < 32768) return 3;
         if (pos_max < 65536) return 4;
@@ -1497,7 +1498,7 @@ private:
         const int max_g = (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio;
         const int decode_rows = q4_step_decode_rows(is_verify, max_decode_batch_);
         const int pos_max = (M > decode_rows) ? cur_pos_stage()[M - 1] : -1;
-        const Q4QsaChunkShape exact = q4_qsa_chunk_shape(M, decode_rows, pos_max, max_g);
+        const Q4QsaChunkShape exact = q4_qsa_chunk_shape(M, decode_rows, pos_max, max_g, cfg_.qsa_index());
         return replayable ? q4_qsa_replay_shape(exact, bucket, max_g) : exact;
     }
     void launch_qsa_output(const Q4LayerWeights& lw, void* out, int M, int width, bool fuse_had, bool exact_m1 = false);

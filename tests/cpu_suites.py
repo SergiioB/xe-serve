@@ -90,6 +90,7 @@ SUITES = [
     cpp("test_qwen4_launch_fusion_cpu"),
     cpp("test_qwen4_ngram_geometry", flags=PTHREAD),
     cpp("test_qwen4_pp_split_cpu"),
+    cpp("test_qwen4_qsa_chunk_shape_cpu"),
     cpp("test_qwen4_qsa_score_stride_cpu"),
     cpp("test_qwen4_qsa_top512_cpu"),
     cpp("test_qwen4_verify_rows_cpu"),
