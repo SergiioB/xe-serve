@@ -687,9 +687,7 @@ kernel void qwen4_moe_silu_actq8_had128(
         float u = intel_convert_as_bfloat16_float(uraw[j]);
         float act = (g / (1.0f + exp(-g))) * u;
         // Round through BF16 to match exact k_silu_mul_ numerics!
-        uint bits = as_uint(act);
-        uint lsb  = (bits >> 16) & 1u;
-        ushort bf = (ushort)((bits + 0x7FFFu + lsb) >> 16);
+        ushort bf = intel_convert_bfloat16_as_ushort(act);
         v[j] = intel_convert_as_bfloat16_float(bf) * (float)(char)sraw[j];
     }
     q4_fwht128_sg16(v, lane);
@@ -3577,8 +3575,7 @@ kernel void qwen4_moe_w4a8_dpas_tile128_bf16(
                     const float  gv   = intel_convert_as_bfloat16_float(g_bf);                               \
                     const float  uv   = intel_convert_as_bfloat16_float(u_bf);                               \
                     const float  av   = (gv / (1.0f + exp(-gv))) * uv;                                       \
-                    const uint   bu_i = as_uint(av);                                                         \
-                    act_slm[m][cg]    = (ushort)((bu_i + 0x7FFFu + ((bu_i >> 16) & 1u)) >> 16);              \
+                    act_slm[m][cg]    = intel_convert_bfloat16_as_ushort(av);                                \
                 }                                                                                            \
             }                                                                                                \
         }                                                                                                    \
@@ -4329,9 +4326,7 @@ kernel void qwen4_moe_bucket_slm_scatter(
 //   with all 9 row chunks in flight; any other top_k runs the per-row loop.
 // =========================================================================
 inline ushort q4rw_f32_to_bf16(float f) {
-    const uint u = as_uint(f);
-    const uint lsb = (u >> 16) & 1u;
-    return (ushort)((u + 0x7FFFu + lsb) >> 16);
+    return intel_convert_bfloat16_as_ushort(f);
 }
 // acc[OFF + 2j], acc[OFF + 2j + 1] += W * the BF16 pair in element j of X (low half first).
 #define Q4RW_ADD(W, X, OFF) {                                                                              \

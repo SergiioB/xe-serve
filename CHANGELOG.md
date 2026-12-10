@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Performance
+- **Hardware Xe2 FP32→BF16 RTNE conversion across OpenCL kernel modules:** replaced software 5-op integer `f32_to_bf16` / `gdn_bf16x8` / `q4_hc_pack8` helpers (`(u + 0x7FFFu + ((u >> 16) & 1u)) >> 16`) with Intel Xe2's native hardware builtins (`intel_convert_bfloat16_as_ushort` / `intel_convert_bfloat168_as_ushort8`) across 15 kernel files (`qwen4_ops.cl`, `qwen4_i8_tiers.cl`, `qwen4_moe_kernels.cl`, `qwen4_multislot.cl`, `qwen4_kv_int4.cl`, `qwen4_loop.cl`, `qwen4_vision.cl`, `qwen4_dflash2.cl`, `dflash_xmx.cl`, `qwen3_gdn.cl`, `qwen3_dflash2.cl`, `qwen3_verify_shared_kv.cl`, `inkling2_ops.cl`, `inkling2_dspark.cl`, `xe2_ops.cl`). Measured on `1x Intel Arc Pro B70` (`bmg_g31`, uncontended), `Qwen4-35B-A3B` (`qwen4_moe`, `XeBit4.9`, `effective_bpw = 4.8829`), `--kv-quant int8 --no-vision --no-mtp --no-prefix-cache`, 4 interleaved AB/BA pairs: 8K prefill (`2x4096` chunks) `701.17 -> 692.08 ms` (`-9.09 ms`, `+1.30%`, non-overlapping ranges `700.39..702.53` vs `691.71..692.78`), led by `qwen4_gdn_wy_prep_c64` `41.10 -> 36.73 ms` (`-4.37 ms`, `+10.62%`) and `qwen4_hc_comb_norm_inj_bf16` `52.27 -> 51.86 ms` (`-0.41 ms`, `+0.78%`); M=1 decode greedy parity `ndiff = 0` (`128/128` tokens identical). All 26 kernel modules pass the `0 B` spill gate on both `bmg_g21` and `bmg_g31` (`qwen4_ops` `-67 KiB`, `qwen4_i8_tiers` `-61 KiB`, `qwen4_moe_kernels` `-15 KiB`). **Requires a rebuilt kernel pack.**
+
+---
+
 ## [0.13.0] - 2026-12-10
 
 > **Upgrading from `v0.12.x`?** Start with [`docs/AGENT-UPGRADE-v0.13.0.md`](docs/AGENT-UPGRADE-v0.13.0.md). Two changes can stop an existing setup:

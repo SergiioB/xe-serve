@@ -46,8 +46,7 @@ inline float8 unpack_bf16(uint4 p) {
 }
 
 inline ushort to_bf16(float x) {
-    const uint bits = as_uint(x);
-    return (ushort)((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+    return intel_convert_bfloat16_as_ushort(x);
 }
 
 inline Query query_init(global const uint4* input, int lane, float scale, bool valid) {
