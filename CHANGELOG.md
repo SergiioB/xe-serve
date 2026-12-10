@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Performance
+- **ManifoldKV decode, prefill, store, and fused multi-slot batched decode (`manifold_2b`..`manifold_5b`):**
+  - **Decode kernels (`qwen4_attn_gqa_m*_d256`, `qwen4_qsa_sparse_attn_stage1_m*`, `qwen4_attn_gqa_stage2_mf`):** replaced 32/token per-lane `intel_sub_group_shuffle` calls with cooperatively-filled 16-way bank-conflict-free 2-element BF16 SLM LUTs, added a uniform `sc > m_max` softmax fast path, overlapped V SLM unpack with Q·K dot products, added double-buffered SLM staging (1 barrier / 8 tokens) with prologue sink handling in dense decode and a `sub_group_any` hoisted sink-free hot loop in sparse decode, and added a 256-thread `qwen4_attn_gqa_stage2_mf` reduction with single-subgroup inverse FWHT-256 (removing redundant per-split FWHT-256 from stage-1).
+  - **Store & prefill kernels (`qwen4_qkv_gate_rope_store_m*`, `qwen4_qsa_xmx_prefill_v2_m*`):** split K and V store across parallel workgroups (`Hq + 2 * Hkv`), deduplicated `q4mf_cs_gains` with `native_recip`, added a uniform `TA >= 4 && TB >= 4` fast path in `Q4MF_PRE_V_STORE_*`, and combined K/V scale fetches in prefill.
+  - **Fused multi-slot batched decode (`--max-concurrent > 1`):** added 12 pointer-table multi-slot kernels (`qwen4_ms_qkv_gate_rope_store_m{2,3,4,5}`, `qwen4_ms_attn_gqa_m{2,3,4,5}_d256_s1`, `qwen4_ms_qsa_sparse_s1_m{2,3,4,5}`), reusing unused GDN registry columns 6–7 on QSA layers for `k_sink`/`v_sink` (no `qwen4_ms_build_tables` ABI change), and enabled `ms_rows` and `prepare_multi_slot_cl` for ManifoldKV.
+  - **Measured on `1x Intel Arc Pro B70` (`bmg_g31`, uncontended), `Qwen4-35B-A3B` (`qwen4_moe`, `XeBit4.9`, `effective_bpw = 4.8829`), `--no-vision --no-mtp --no-prefix-cache`:**
+    - *Multi-slot sparse (`prompt = 2,604` tok, `128` decode tok/req):* `manifold_4b` `C=8` `169.5 -> 197.8 tok/s` (+16.7%), `C=16` `180.9 -> 208.7 tok/s` (+15.4%, beats `int4` `185.1` by +12.8%, matches `int8` `210.8`); `manifold_2b` `C=8` `157.9 -> 188.0 tok/s` (+19.1%), `C=16` `177.0 -> 200.1 tok/s` (+13.1%).
+    - *Multi-slot decode-dominated (`C=16`, `prompt = 156` tok, `256` decode tok/req = `4,096` tok):* `manifold_4b` `440.0 tok/s` (`9.31 s`, +15.3% vs `int8` `381.6`, +22.5% vs `int4` `359.3`); `manifold_2b` `402.3 tok/s` (`9.78 s`, +5.4% vs `int8`, +12.0% vs `int4`).
+    - *Single-slot long-context prefill / decode (`128` decode tok):* 64K `m4` `10,363 / 107.6`, `m2` `10,441 / 108.9` (vs `int8` `8,910 / 110.2`, `int4` `10,304 / 110.3`); 128K `m4` `9,512 / 104.0`, `m2` `9,645 / 115.3` (vs `int8` `9,123 / 107.7`, `int4` `9,391 / 114.4`); 256K `m4` `8,212 / 100.6`, `m2` `8,411 / 116.1` (vs `int8` `7,909 / 103.8`, `int4` `8,119 / 105.8`).
+  - **Verification:** `0 B` spills on `bmg_g21` and `bmg_g31` (`qwen4_kv_manifold` `35/35`, `qwen4_kv_manifold_decode128` `30/35`), GPU vs CPU FP32 differential `rel_l2 = 0.0027..0.0034` across `2b/3b/4b/5b`, multi-slot greedy parity `ndiff = 0` on dense (`C=4`, `2b/3b/4b/5b`) and sparse (`prompt = 3,864`, `C=8`, `int8`/`manifold_4b`/`manifold_2b`), `tests/audit_static.py` and `tests/test_kernel_manifest.py` pass. **Requires a rebuilt kernel pack** (`qwen4_kv_manifold` / `qwen4_kv_manifold_decode128` kernel count `23 -> 35`).
+
+---
+
 ## [0.13.0] - 2026-12-10
 
 > **Upgrading from `v0.12.x`?** Start with [`docs/AGENT-UPGRADE-v0.13.0.md`](docs/AGENT-UPGRADE-v0.13.0.md). Two changes can stop an existing setup:
