@@ -463,8 +463,8 @@ void test_kernel_source_and_build_invariants() {
             "qwen4_ms_attn_gqa_xmx_d256_s1 must preserve exact XMX DPAS ((N) << 7) addressing");
     require(ms.find("if (sc > m_max)") != std::string::npos,
             "qwen4_multislot.cl sparse attention must use exact if (sc > m_max) branch");
-    require(bld.find("53, True, None") != std::string::npos,
-            "build_all.sh must gate xe2_ops at 53 kernels with all-kernel 0-spill");
+    require(bld.find("64, True, None") != std::string::npos,
+            "build_all.sh must gate xe2_ops at 64 kernels with all-kernel 0-spill");
     require(bld.find("14, True, None") != std::string::npos,
             "build_all.sh must gate qwen4_multislot at 14 kernels with all-kernel 0-spill");
 }
