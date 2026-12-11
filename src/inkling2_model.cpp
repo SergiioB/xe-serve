@@ -800,7 +800,7 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
         // FUSION #5: Single-launch 1-pass local SWA attention + gate/sink; split-KV for global!
         // Prompt chunks (M > 16): XMX flash attention for both, gate and sink fused.
         if (M > 16) {
-            l0_.launch(k_prefill_attn_xmx_, (uint32_t)((M + 31) / 32), 8, 1, 192, 1, 1,
+            l0_.launch(k_prefill_attn_xmx_, (uint32_t)((M + 7) / 8), 8, 1, 48, 1, 1,
                        q_clip_buf_, v.k_cache, v.v_cache, rel_bias_buf_,
                        qside_buf_, attn_gated_buf_, pos_dev_, M, v.kv_cap, is_local_i);
         } else if (lw.is_local) {

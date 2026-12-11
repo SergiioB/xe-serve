@@ -3520,13 +3520,12 @@ __kernel void ink2_prefill_attn_xmx(
     const int kv_cap,
     const int is_local
 ) {
-    const int sg = get_sub_group_id();          // 0..11
+    const int sg = get_sub_group_id();          // 0..2: one SG per GQA head (small WGs fill an Xe core at 256 GRF)
     const int lane = get_sub_group_local_id();
-    const int g = sg >> 2;                       // GQA head within the KV group
-    const int qb = sg & 3;
+    const int g = sg;                            // GQA head within the KV group
     const int hk = get_group_id(1);
     const int hq = hk * 3 + g;
-    const int m0 = get_group_id(0) * 32 + qb * 8;
+    const int m0 = get_group_id(0) * 8;
     if (m0 >= M) return;
     const int q_cnt = min(8, M - m0);
     const int pos0 = pos_ptr[0];
