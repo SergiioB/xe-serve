@@ -139,8 +139,16 @@ Vram estimate(const JsonVal& text, bool qwen4, double weights, unsigned context)
     const double head_dim = size_field(text, "head_dim", heads ? size_field(text, "hidden_size") / heads : 0);
     const double kv_heads = size_field(text, "num_key_value_heads", heads);
     if (!layers || !head_dim || !kv_heads) return {context, 0, 0};
-    const double attn_layers = qwen4 ? std::floor(layers / std::max(1.0, size_field(text, "full_attention_interval", 4))) : layers;
-    const double mtp = qwen4 && size_field(text, "mtp_num_hidden_layers") > 0 ? 1 : 0;
+    double attn_layers = qwen4 ? std::floor(layers / std::max(1.0, size_field(text, "full_attention_interval", 4))) : layers;
+    if (text.has("layer_types") && text.at("layer_types").type == JsonVal::Array && !text.at("layer_types").arr.empty()) {
+        double non_linear = 0;
+        for (const auto& lt : text.at("layer_types").arr) {
+            if (lt.type == JsonVal::String && lt.str != "linear_attention") non_linear += 1.0;
+        }
+        attn_layers = non_linear;
+    }
+    const double mtp = (size_field(text, "mtp_num_hidden_layers") > 0 ||
+                        size_field(text, "num_nextn_predict_layers") > 0) ? 1 : 0;
     const double indexer = qwen4 ? (attn_layers + mtp) * size_field(text, "indexer_head_dim", 128) *
                                    2 / std::max(1.0, size_field(text, "indexer_compress_ratio", 4)) : 0;
     const double kv = (4 * head_dim * kv_heads * (attn_layers + mtp) + indexer) * context / gib;

@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
+"""CPU-only unit tests for tools/quantize_o11y_flash_xebit.py across XeBit8.6, XeBit5.8, and XeBit4."""
+
+from __future__ import annotations
+
+import json
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import torch
+from safetensors.torch import save_file as save_safetensors
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+
+import quantize_o11y_flash_xebit as qtool  # noqa: E402
+
+
+def _make_synthetic_o11y_bf16_checkpoint(src_dir: Path) -> None:
+    """Builds a minimal 2-layer Qwen3.5 hybrid BF16 sharded checkpoint (layer 0 GDN, layer 1 Full-Attn + MTP + Visual)."""
+    src_dir.mkdir(parents=True, exist_ok=True)
+    h = 128
+    inter = 256
+    hq, hkv, d = 4, 2, 64
+    hk, dk, hv, dv = 2, 64, 4, 64
+    c_qkv = 2 * hk * dk + hv * dv  # 512
+    v = 160
+
+    cfg = {
+        "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "model_type": "qwen3_5",
+        "language_model_only": False,
+        "tie_word_embeddings": False,
+        "text_config": {
+            "model_type": "qwen3_5_text",
+            "hidden_size": h,
+            "intermediate_size": inter,
+            "num_hidden_layers": 2,
+            "num_attention_heads": hq,
+            "num_key_value_heads": hkv,
+            "head_dim": d,
+            "attn_output_gate": True,
+            "layer_types": ["linear_attention", "full_attention"],
+            "linear_conv_kernel_dim": 4,
+            "linear_num_key_heads": hk,
+            "linear_key_head_dim": dk,
+            "linear_num_value_heads": hv,
+            "linear_value_head_dim": dv,
+            "max_position_embeddings": 262144,
+            "mtp_num_hidden_layers": 1,
+            "rms_norm_eps": 1e-6,
+            "tie_word_embeddings": False,
+            "vocab_size": v,
+        },
+        "vision_config": {"depth": 1, "hidden_size": 64, "out_hidden_size": h},
+    }
+    (src_dir / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    (src_dir / "chat_template.jinja").write_text("{#- O11y-1 Flash chat template. -#}\n", encoding="utf-8")
+    (src_dir / "generation_config.json").write_text(
+        json.dumps({"do_sample": True, "temperature": 1.0, "top_p": 0.95, "top_k": 20, "eos_token_id": [248046, 248044]}) + "\n",
+        encoding="utf-8",
+    )
+    (src_dir / "tokenizer_config.json").write_text(
+        json.dumps({"eos_token": "<|im_end|>", "pad_token": "<|endoftext|>"}) + "\n",
+        encoding="utf-8",
+    )
+    (src_dir / "tokenizer.json").write_text(
+        json.dumps({"model": {"type": "BPE", "vocab": {"a": 0}, "merges": []}, "added_tokens": []}) + "\n",
+        encoding="utf-8",
+    )
+
+    gen = torch.Generator().manual_seed(2026)
+
+    def rand_bf16(shape: tuple[int, ...]) -> torch.Tensor:
+        return (torch.randn(shape, generator=gen, dtype=torch.float32) * 0.04).to(torch.bfloat16)
+
+    lp0 = "model.language_model.layers.0"
+    lp1 = "model.language_model.layers.1"
+
+    shard1 = {
+        "model.language_model.embed_tokens.weight": rand_bf16((v, h)),
+        f"{lp0}.input_layernorm.weight": torch.ones((h,), dtype=torch.bfloat16),
+        f"{lp0}.post_attention_layernorm.weight": torch.ones((h,), dtype=torch.bfloat16),
+        f"{lp0}.linear_attn.in_proj_qkv.weight": rand_bf16((c_qkv, h)),
+        f"{lp0}.linear_attn.in_proj_z.weight": rand_bf16((hv * dv, h)),
+        f"{lp0}.linear_attn.in_proj_a.weight": rand_bf16((16, h)),  # >= 16 and % 16 == 0
+        f"{lp0}.linear_attn.in_proj_b.weight": rand_bf16((16, h)),
+        f"{lp0}.linear_attn.out_proj.weight": rand_bf16((h, hv * dv)),
+        f"{lp0}.linear_attn.conv1d.weight": rand_bf16((c_qkv, 1, 4)),
+        f"{lp0}.linear_attn.A_log": torch.linspace(0.1, 1.0, hv, dtype=torch.float32),
+        f"{lp0}.linear_attn.dt_bias": torch.zeros((hv,), dtype=torch.float32),
+        f"{lp0}.linear_attn.norm.weight": torch.ones((dv,), dtype=torch.bfloat16),
+        f"{lp0}.mlp.gate_proj.weight": rand_bf16((inter, h)),
+        f"{lp0}.mlp.up_proj.weight": rand_bf16((inter, h)),
+        f"{lp0}.mlp.down_proj.weight": rand_bf16((h, inter)),
+        "model.visual.patch_embed.weight": rand_bf16((32, 32)),
+    }
+
+    shard2 = {
+        f"{lp1}.input_layernorm.weight": torch.ones((h,), dtype=torch.bfloat16),
+        f"{lp1}.post_attention_layernorm.weight": torch.ones((h,), dtype=torch.bfloat16),
+        f"{lp1}.self_attn.q_norm.weight": torch.ones((d,), dtype=torch.bfloat16),
+        f"{lp1}.self_attn.k_norm.weight": torch.ones((d,), dtype=torch.bfloat16),
+        f"{lp1}.self_attn.q_proj.weight": rand_bf16((hq * 2 * d, h)),
+        f"{lp1}.self_attn.k_proj.weight": rand_bf16((hkv * d, h)),
+        f"{lp1}.self_attn.v_proj.weight": rand_bf16((hkv * d, h)),
+        f"{lp1}.self_attn.o_proj.weight": rand_bf16((h, hq * d)),
+        f"{lp1}.mlp.gate_proj.weight": rand_bf16((inter, h)),
+        f"{lp1}.mlp.up_proj.weight": rand_bf16((inter, h)),
+        f"{lp1}.mlp.down_proj.weight": rand_bf16((h, inter)),
+        "model.language_model.norm.weight": torch.ones((h,), dtype=torch.bfloat16),
+        "lm_head.weight": rand_bf16((v, h)),
+        "mtp.pre_fc_norm_embedding.weight": torch.ones((h,), dtype=torch.bfloat16),
+        "mtp.pre_fc_norm_hidden.weight": torch.ones((h,), dtype=torch.bfloat16),
+        "mtp.norm.weight": torch.ones((h,), dtype=torch.bfloat16),
+        "mtp.fc.weight": rand_bf16((h, 2 * h)),
+    }
+
+    s1_name = "model-00001-of-00002.safetensors"
+    s2_name = "model-00002-of-00002.safetensors"
+    save_safetensors(shard1, str(src_dir / s1_name))
+    save_safetensors(shard2, str(src_dir / s2_name))
+
+    wm = {k: s1_name for k in shard1}
+    wm.update({k: s2_name for k in shard2})
+    (src_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": 0}, "weight_map": wm}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    sums = [
+        f"{qtool.file_sha256(src_dir / s1_name)}  {s1_name}",
+        f"{qtool.file_sha256(src_dir / s2_name)}  {s2_name}",
+    ]
+    (src_dir / "SHA256SUMS").write_text("\n".join(sums) + "\n", encoding="utf-8")
+
+
+def _read_safetensors_headers(model_dir: Path) -> dict[str, dict]:
+    idx = json.loads((model_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    headers: dict[str, dict] = {}
+    for shard_name in sorted(set(idx["weight_map"].values())):
+        with (model_dir / shard_name).open("rb") as f:
+            (hlen,) = struct.unpack("<Q", f.read(8))
+            hdr = json.loads(f.read(hlen).decode("utf-8"))
+            for k, v in hdr.items():
+                if k != "__metadata__":
+                    headers[k] = v
+    return headers
+
+
+class TestQuantizeO11yFlash(unittest.TestCase):
+    def test_hadamard_sign_determinism_and_orthogonality(self) -> None:
+        # Must match src/hadamard_signs.hpp MT19937 seed = (101 * 100003 + K) & 0xFFFFFFFF
+        s128 = qtool.signs_for_k(128, 101)
+        self.assertEqual(s128.dtype, torch.int8)
+        self.assertEqual(set(s128.tolist()), {-1, 1})
+        w = torch.randn(32, 256, dtype=torch.float32)
+        s256 = qtool.signs_for_k(256, 101)
+        w_rot = qtool.rotate_had128(w, s256)
+        w_back = qtool.unrotate_had128(w_rot, s256)
+        self.assertLess(float((w - w_back).abs().max().item()), 1e-5)
+
+    def test_all_three_tiers_end_to_end_and_census(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="xe_o11y_quant_") as tmp:
+            root = Path(tmp)
+            src = root / "bf16_src"
+            _make_synthetic_o11y_bf16_checkpoint(src)
+
+            # 1. Tier 8.6 (XeBit8.6 Max: 100% int8_had128 on all 15 linear projections)
+            dst_86 = root / "out_86"
+            rc = qtool.main(["--src", str(src), "--dst", str(dst_86), "--tier", "8.6", "--device", "cpu"])
+            self.assertEqual(rc, 0)
+            summary_86 = qtool.verify_converted_checkpoint(dst_86)
+            self.assertEqual(summary_86["tier"], "XeBit8.6")
+            self.assertEqual(summary_86["layout"], "int8_had128_v1")
+            self.assertEqual(summary_86["num_quantized_modules"], 15)  # 5 GDN + 3 MLP + 4 Attn + 3 MLP
+            hdr_86 = _read_safetensors_headers(dst_86)
+            self.assertNotIn("model.visual.patch_embed.weight", hdr_86)
+            self.assertIn("mtp.fc.weight", hdr_86)
+            self.assertEqual(hdr_86["model.language_model.layers.0.linear_attn.A_log"]["dtype"], "F32")
+            self.assertTrue((dst_86 / "chat_template.jinja").is_file())
+            self.assertTrue((dst_86 / "generation_config.json").is_file())
+
+            # Verify tools/xe_census.py (v0.14.0 xe-serve.tier.v1 schema) parses the converted XeBit8.6 checkpoint cleanly
+            census_proc = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "tools" / "xe_census.py"), str(dst_86), "--json"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            census_86 = json.loads(census_proc.stdout)
+            self.assertEqual(census_86["schema"], "xe-serve.tier.v1")
+            self.assertEqual(census_86["rung"], "Max")
+            self.assertEqual(census_86["warnings"], [])
+            self.assertEqual(census_86["quantization"]["packed_groups"], 15)
+
+            # 2. Tier 5.8 (XeBit5.8 Ultra: 9 Attn/GDN in int8_had128 + 6 MLP in XeBit4 with I16 u_pack)
+            dst_58 = root / "out_58"
+            rc = qtool.main(["--src", str(src), "--dst", str(dst_58), "--tier", "5.8", "--device", "cpu"])
+            self.assertEqual(rc, 0)
+            summary_58 = qtool.verify_converted_checkpoint(dst_58)
+            self.assertEqual(summary_58["tier"], "XeBit5.8")
+            self.assertEqual(summary_58["layout"], "xebit_mixed_v1")
+            hdr_58 = _read_safetensors_headers(dst_58)
+            self.assertEqual(hdr_58["model.language_model.layers.0.linear_attn.in_proj_qkv.i8_weight"]["dtype"], "I8")
+            self.assertEqual(hdr_58["model.language_model.layers.1.self_attn.q_proj.i8_weight"]["dtype"], "I8")
+            self.assertEqual(hdr_58["model.language_model.layers.0.mlp.gate_proj.q_pack"]["dtype"], "I32")
+            self.assertEqual(hdr_58["model.language_model.layers.0.mlp.gate_proj.u_pack"]["dtype"], "I16")
+            self.assertEqual(hdr_58["model.language_model.layers.0.mlp.gate_proj.d_row"]["dtype"], "F32")
+
+            # 3. Tier 4.0 (XeBit4 Standard + GPTQ Hessian path check)
+            hess_dir = root / "hessians"
+            (hess_dir / "model.language_model.layers.0.mlp").mkdir(parents=True)
+            x_cal = torch.randn(64, 128, dtype=torch.float32)
+            torch.save(x_cal.T @ x_cal, str(hess_dir / "model.language_model.layers.0.mlp.gate_proj.pt"))
+
+            dst_40 = root / "out_40"
+            rc = qtool.main(
+                [
+                    "--src",
+                    str(src),
+                    "--dst",
+                    str(dst_40),
+                    "--tier",
+                    "4.0",
+                    "--device",
+                    "cpu",
+                    "--hessian-dir",
+                    str(hess_dir),
+                    "--no-mtp",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            summary_40 = qtool.verify_converted_checkpoint(dst_40)
+            self.assertEqual(summary_40["tier"], "XeBit4")
+            self.assertEqual(summary_40["layout"], "xe2_dpas_native_v1")
+            cfg_40 = json.loads((dst_40 / "config.json").read_text(encoding="utf-8"))
+            self.assertNotIn("hadamard_block", cfg_40["quantization_config"])
+            self.assertEqual(cfg_40["quantization_config"]["solver"], "gptq_cholesky_g16")
+            self.assertEqual(cfg_40["text_config"]["mtp_num_hidden_layers"], 0)
+
+            # 4. Calibration JSONL generator
+            cal_jsonl = root / "o11y_cal.jsonl"
+            self.assertEqual(qtool.main(["--build-o11y-calibration-jsonl", str(cal_jsonl)]), 0)
+            self.assertEqual(len(cal_jsonl.read_text(encoding="utf-8").splitlines()), 128)
+
+
+if __name__ == "__main__":
+    unittest.main()
