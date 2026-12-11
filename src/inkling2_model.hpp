@@ -94,8 +94,10 @@ public:
     L0Runtime& l0_;
     Inkling2Config cfg_;
     int max_seq_ = 32768;
-    int ring_cap_ = 1216;
-    int max_m_ = 64;
+    // max_m_: largest forward_batch (prompt chunk). Local KV rings keep the 1024-key window plus one chunk
+    // (and DSpark slack), so ring_cap_ follows it: 1152 + max_m_ (1216 at the former max_m_ = 64).
+    int max_m_ = 2048;
+    int ring_cap_ = 1152 + 2048;
     bool use_graph_replay_ = true;
 
     // Kernels
@@ -137,6 +139,17 @@ public:
     ze_kernel_handle_t k_moe_reduce_sconv_ = nullptr;
     ze_kernel_handle_t k_prologue_all_ = nullptr;
     ze_kernel_handle_t k_attn_local_1pass_ = nullptr;
+    ze_kernel_handle_t k_local_attn_dec_ = nullptr;   // decode / verify local SWA (M <= 16)
+    ze_kernel_handle_t k_attn_dec_split_ = nullptr;   // decode / verify split-KV attention (M <= 16)
+    ze_kernel_handle_t k_ar_stats_ = nullptr;   // decode / verify block AttnRes (M <= 16)
+    ze_kernel_handle_t k_ar_mix_ = nullptr;
+    ze_kernel_handle_t k_ar_norm_ = nullptr;
+    ze_kernel_handle_t k_gemv_splitk_ = nullptr;    // decode / verify ctrl down + router
+    ze_kernel_handle_t k_blend_part_ = nullptr;
+    ze_kernel_handle_t k_argmax_part_ = nullptr;
+    ze_kernel_handle_t k_argmax_final_ = nullptr;
+    ze_kernel_handle_t k_ctrl_up_lane_ = nullptr;   // decode / verify ctrl up (M <= 16)
+    ze_kernel_handle_t k_wo_xmx_k4_ = nullptr;      // decode / verify wo (M <= 16)
     ze_kernel_handle_t k_sconv_attn_res_m1_ = nullptr;
     ze_kernel_handle_t k_moe_red_sconv_ar_m1_ = nullptr;
     ze_kernel_handle_t k_msg_pair_rms_ = nullptr;
@@ -150,6 +163,18 @@ public:
     ze_kernel_handle_t k_bf16_xmx_f32_ = nullptr;
     ze_kernel_handle_t k_qkv_xmx_fused_ = nullptr;
     ze_kernel_handle_t k_copy_tap_ = nullptr;
+    // Prompt-chunk MoE (M > 16): expert-sorted routes + XMX grouped GEMMs
+    ze_kernel_handle_t k_moe_sort_xmx_ = nullptr;
+    ze_kernel_handle_t k_moe_gather_rows_ = nullptr;
+    ze_kernel_handle_t k_nvfp4_w13_xmx_ = nullptr;
+    ze_kernel_handle_t k_nvfp4_w2_xmx_ = nullptr;
+    ze_kernel_handle_t k_mxfp8_w13_xmx_ = nullptr;
+    ze_kernel_handle_t k_mxfp8_w2_xmx_ = nullptr;
+    ze_kernel_handle_t k_prefill_attn_xmx_ = nullptr;  // prompt-chunk XMX flash attention (M > 16)
+    ze_kernel_handle_t k_xmx_gemm_nt_ = nullptr;       // prompt-chunk router / loop-controller GEMMs (M > 16)
+    ze_kernel_handle_t k_sconv_par_ = nullptr;         // prompt-chunk short convs in 16-row blocks (M > 16)
+    ze_kernel_handle_t k_ring_commit_ = nullptr;
+    ze_kernel_handle_t k_prologue_kv_par_ = nullptr;
     ze_kernel_handle_t k_router_topk_ = nullptr;
     ze_kernel_handle_t k_nvfp4_w13_ = nullptr;
     ze_kernel_handle_t k_mxfp8_w13_ = nullptr;
@@ -177,6 +202,11 @@ public:
     void* out_tok_dev_ = nullptr;
     void* dummy_dev_ = nullptr;
 
+    void* ar_part_ = nullptr;            // F32 [3, 16, 6, 9, 2] ink2_ar_stats slice sums
+    void* ar_norm_part_ = nullptr;       // F32 [3, 16, 9]
+    void* argmax_pv_ = nullptr;          // F32 [max_m, 64] argmax stage 1
+    void* argmax_pi_ = nullptr;
+    void* ar_mix_ = nullptr;             // F32 [3, 16, 2304]
     void* stack_buf_ = nullptr;          // BF16 [5, max_m, 2304]
     void* prelude_partial_ = nullptr;    // BF16 [max_m, 2304]
     void* bank_buf_ = nullptr;           // BF16 [2, max_m, 2304]
@@ -214,6 +244,11 @@ public:
     void* moe_act_ = nullptr;            // BF16 [max_m * 8, 1152]
     void* moe_w2_part_ = nullptr;        // BF16 [max_m * 8, 2304]
     void* moe_out_ = nullptr;            // BF16 [max_m, 2304]
+    void* moe_xmx_sorted_ = nullptr;     // I32  [max_m * 8] original route per sorted row
+    void* moe_xmx_tiles_ = nullptr;      // I32x4 [max_m * 8 / 32 + 128] (expert, row0, count, 0)
+    void* moe_xmx_ntiles_ = nullptr;     // I32  [1]
+    void* moe_xmx_xg_ = nullptr;         // BF16 [max_m * 8, 2304] gathered MoE inputs (sorted order)
+    void* moe_xmx_act_ = nullptr;        // BF16 [max_m * 8, 1152] SwiGLU output (sorted order)
     void* logits_buf_ = nullptr;         // F32  [16, 200058]
     void* target_taps_buf_ = nullptr;    // BF16 [max_m, 4, 2304] (visits 5, 23, 41, final_norm)
 
