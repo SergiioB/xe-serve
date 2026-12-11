@@ -6819,12 +6819,12 @@ static int run_main(int argc, char** original_argv) {
         if (set_dflash_k && !set_draft_k) draft_k = dflash_k;
     }
     if (!mtp_model_dir.empty()) {
-        if (!gemma4_type) throw std::runtime_error("--mtp-model is only supported on Gemma-4 E4B");
+        if (!gemma4_type) throw std::runtime_error("--mtp-model is only supported on Gemma-4 E4B and 26B-A4B");
         if (mtp_k > 0 && (want_dflash || suffix_k > 0)) {
-            throw std::runtime_error("Gemma-4 E4B MTP cannot combine with --dflash or --suffix-draft");
+            throw std::runtime_error("Gemma-4 MTP cannot combine with --dflash or --suffix-draft");
         }
     } else if (gemma4_type && mtp_k > 0) {
-        throw std::runtime_error("Gemma-4 MTP requires --mtp-model <E4B Assistant directory>");
+        throw std::runtime_error("Gemma-4 MTP requires --mtp-model <Gemma-4 Assistant directory>");
     }
     if (want_dflash) {
         if (!qwen4_full_type && !gemma4_type && model_type != "nemotron_h") {

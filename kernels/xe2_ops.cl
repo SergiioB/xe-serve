@@ -171,8 +171,7 @@ kernel void rmsnorm_add_bf16(
 }
 
 // 4. Fused Gemma-4 Q/K/V Norm + NeoX RoPE + KV Cache Store (BF16)
-__attribute__((intel_reqd_sub_group_size(16)))
-kernel void gemma4_qkv_norm_rope_store_bf16(
+inline void gemma4_qkv_norm_rope_store_body(
     global const ushort* restrict qkv,
     global const ushort* restrict q_norm_w,
     global const ushort* restrict k_norm_w,
@@ -187,15 +186,16 @@ kernel void gemma4_qkv_norm_rope_store_bf16(
     const int rope_angles,
     const float rope_theta,
     const float eps,
-    const int ring_cap
+    const int ring_cap,
+    global const float2* restrict rope_tab,   // [pos][rope_angles] (cos, sin), or 0: computed in place
+    local float* sg_sums,
+    local float* buf
 ) {
     int wid = (int)get_group_id(0);
     int m = (int)get_group_id(1);
     int lid = (int)get_local_id(0);
     int sg = lid >> 4;
     int lane = lid & 15;
-    local float sg_sums[16];
-    local float buf[512];
 
     int pos = positions[m];
     int q_dim = Hq * D;
@@ -231,10 +231,17 @@ kernel void gemma4_qkv_norm_rope_store_bf16(
             float x0 = buf[i];
             float x1 = buf[i + half_d];
             if (i < rope_angles) {
-                float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
-                float ang = (float)pos * inv_freq;
-                float c = cos(ang);
-                float s = sin(ang);
+                float c, s;
+                if (rope_tab) {
+                    const float2 cs = rope_tab[(long)pos * rope_angles + i];
+                    c = cs.x;
+                    s = cs.y;
+                } else {
+                    float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
+                    float ang = (float)pos * inv_freq;
+                    c = cos(ang);
+                    s = sin(ang);
+                }
                 dst[i]          = f32_to_bf16(x0 * c - x1 * s);
                 dst[i + half_d] = f32_to_bf16(x1 * c + x0 * s);
             } else {
@@ -281,10 +288,17 @@ kernel void gemma4_qkv_norm_rope_store_bf16(
             float x0 = buf[i];
             float x1 = buf[i + half_d];
             if (i < rope_angles) {
-                float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
-                float ang = (float)pos * inv_freq;
-                float c = cos(ang);
-                float s = sin(ang);
+                float c, s;
+                if (rope_tab) {
+                    const float2 cs = rope_tab[(long)pos * rope_angles + i];
+                    c = cs.x;
+                    s = cs.y;
+                } else {
+                    float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
+                    float ang = (float)pos * inv_freq;
+                    c = cos(ang);
+                    s = sin(ang);
+                }
                 k_dst[i]          = f32_to_bf16(x0 * c - x1 * s);
                 k_dst[i + half_d] = f32_to_bf16(x1 * c + x0 * s);
             } else {
@@ -315,6 +329,69 @@ kernel void gemma4_qkv_norm_rope_store_bf16(
             }
         }
     }
+}
+
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void gemma4_qkv_norm_rope_store_bf16(
+    global const ushort* restrict qkv,
+    global const ushort* restrict q_norm_w,
+    global const ushort* restrict k_norm_w,
+    global const int* restrict positions,
+    global ushort* restrict q_out,
+    global ushort* restrict k_cache,
+    global ushort* restrict v_cache,
+    const int Hq,
+    const int Hkv,
+    const int D,
+    const int k_eq_v,
+    const int rope_angles,
+    const float rope_theta,
+    const float eps,
+    const int ring_cap
+) {
+    local float sg_sums[16];
+    local float buf[512];
+    gemma4_qkv_norm_rope_store_body(qkv, q_norm_w, k_norm_w, positions, q_out, k_cache, v_cache, Hq, Hkv, D, k_eq_v, rope_angles, rope_theta, eps, ring_cap, 0, sg_sums, buf);
+}
+
+// Same as gemma4_qkv_norm_rope_store_bf16 with (cos, sin) read from a table that gemma4_rope_table_f32
+// filled with the same expressions (bit-identical rotation, no per-token pow/sin/cos). Prefill only.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void gemma4_qkv_norm_rope_store_tab_bf16(
+    global const ushort* restrict qkv,
+    global const ushort* restrict q_norm_w,
+    global const ushort* restrict k_norm_w,
+    global const int* restrict positions,
+    global ushort* restrict q_out,
+    global ushort* restrict k_cache,
+    global ushort* restrict v_cache,
+    const int Hq,
+    const int Hkv,
+    const int D,
+    const int k_eq_v,
+    const int rope_angles,
+    const float rope_theta,
+    const float eps,
+    const int ring_cap,
+    global const float2* restrict rope_tab
+) {
+    local float sg_sums[16];
+    local float buf[512];
+    gemma4_qkv_norm_rope_store_body(qkv, q_norm_w, k_norm_w, positions, q_out, k_cache, v_cache, Hq, Hkv, D, k_eq_v, rope_angles, rope_theta, eps, ring_cap, rope_tab, sg_sums, buf);
+}
+
+// (cos, sin) of the NeoX RoPE angle of every position and rotated pair, as gemma4_qkv_norm_rope_store_bf16
+// computes them. Grid: (ceil(rope_angles / 64), max_pos), Local: (64, 1, 1).
+kernel void gemma4_rope_table_f32(
+    global float2* restrict rope_tab, const int rope_angles, const float rope_theta, const int D
+) {
+    const int i = (int)get_global_id(0);
+    const int pos = (int)get_group_id(1);
+    if (i >= rope_angles) return;
+    float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
+    float ang = (float)pos * inv_freq;
+    rope_tab[(long)pos * rope_angles + i] = (float2)(cos(ang), sin(ang));
 }
 
 // 5. FAST ZERO-BARRIER Compile-Time-Unrolled GQA BF16 Attention Stage 1 (D=256 and D=512)!
@@ -1488,6 +1565,55 @@ kernel void gemma4_router_gemv_bf16(
     if (e >= E) return;
     float tot = gemma4_bf16_dot(r_in + (long)m * H, router_proj + (long)e * H, H, lane);
     if (lane == 0) router_logits[(long)m * E + e] = tot;
+}
+
+// 8b. Prefill router: one expert per subgroup, 8 experts x 8 rows per work group. Each row keeps the
+// gemma4_bf16_dot lane order (same FMA chain and subgroup reduction), so its logits equal
+// gemma4_router_gemv_bf16 bit for bit while the expert row is read once for 8 tokens.
+// Grid: (ceil(E / 8), ceil(M / 8)), Local: (128, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void gemma4_router_rows8_bf16(
+    global const ushort* restrict r_in, global const ushort* restrict router_proj,
+    global float* restrict router_logits, const int H, const int E, const int M
+) {
+    const int e = (int)get_group_id(0) * 8 + (int)get_sub_group_id();
+    const int m0 = (int)get_group_id(1) * 8;
+    const int lane = (int)get_sub_group_local_id();
+    if (e >= E) return;
+    const int rows = min(8, M - m0);
+    global const uint4* wp = (global const uint4*)(router_proj + (long)e * H);
+    global const uint4* xp = (global const uint4*)(r_in + (long)m0 * H);
+    const int chunks = H >> 3;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int c = lane; c < chunks; c += 16) {
+        const uint4 wpk = wp[c];
+        const float w0 = as_float((wpk.x & 0xFFFFu) << 16), w1 = as_float(wpk.x & 0xFFFF0000u);
+        const float w2 = as_float((wpk.y & 0xFFFFu) << 16), w3 = as_float(wpk.y & 0xFFFF0000u);
+        const float w4 = as_float((wpk.z & 0xFFFFu) << 16), w5 = as_float(wpk.z & 0xFFFF0000u);
+        const float w6 = as_float((wpk.w & 0xFFFFu) << 16), w7 = as_float(wpk.w & 0xFFFF0000u);
+        uint4 xr[8];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) xr[r] = xp[(long)min(r, rows - 1) * chunks + c];   // rows past M: discarded
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const uint4 xpk = xr[r];
+            float a = acc[r];
+            a = fma(as_float((xpk.x & 0xFFFFu) << 16), w0, a);
+            a = fma(as_float(xpk.x & 0xFFFF0000u),      w1, a);
+            a = fma(as_float((xpk.y & 0xFFFFu) << 16), w2, a);
+            a = fma(as_float(xpk.y & 0xFFFF0000u),      w3, a);
+            a = fma(as_float((xpk.z & 0xFFFFu) << 16), w4, a);
+            a = fma(as_float(xpk.z & 0xFFFF0000u),      w5, a);
+            a = fma(as_float((xpk.w & 0xFFFFu) << 16), w6, a);
+            a = fma(as_float(xpk.w & 0xFFFF0000u),      w7, a);
+            acc[r] = a;
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const float tot = sub_group_reduce_add(acc[r]);
+        if (r < rows && lane == 0) router_logits[(long)(m0 + r) * E + e] = tot;
+    }
 }
 
 __attribute__((intel_reqd_sub_group_size(16)))
