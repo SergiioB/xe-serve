@@ -495,6 +495,8 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
     } else if (cfg_.enable_moe) {
         // 26B-A4B Assistant MTP drafter: BF16 XMX projections.
         k_ple_project_xmx_ = l0_.get_kernel(mod_ops_, "gemma4_ple_project_xmx_bf16");
+        k_router_rows8_ = l0_.get_kernel(mod_ops_, "gemma4_router_rows8_bf16");
+        k_qkv_rope_tab_ = l0_.get_kernel(mod_ops_, "gemma4_qkv_norm_rope_store_tab_bf16");
     }
     if (moe_opt_.enabled && !cfg_.enable_moe) {
         throw std::runtime_error("Fail-closed: --moe-cache-slots / --moe-host-gb need Gemma-4 MoE; " +
@@ -720,6 +722,27 @@ void Gemma4Engine::alloc_scratch_and_kv() {
         }
         d_full_inv_freq_ = l0_.alloc_device(64 * sizeof(float), 64);
         l0_.h2d(d_full_inv_freq_, inv_f.data(), 64 * sizeof(float));
+        l0_.sync();
+    }
+    // 26B-A4B prefill RoPE tables (BF16 KV path only): filled on the GPU with the M = 1 kernel's expressions.
+    if (k_qkv_rope_tab_ && kv_dtype_ == KvDtype::BF16) {
+        ze_kernel_handle_t k_tab = l0_.get_kernel(mod_ops_, "gemma4_rope_table_f32");
+        for (int type = 0; type < 2; ++type) {
+            const Gemma4LayerWeights* ref = nullptr;
+            for (const auto& lw : layers_) {
+                if (lw.is_sliding == (type == 0)) { ref = &lw; break; }
+            }
+            if (!ref || ref->rope_angles <= 0) continue;
+            for (const auto& lw : layers_) {
+                if (lw.is_sliding == ref->is_sliding &&
+                    (lw.rope_angles != ref->rope_angles || lw.rope_theta != ref->rope_theta || lw.head_dim != ref->head_dim)) {
+                    throw std::runtime_error("Gemma-4 26B-A4B: RoPE differs between layers of one type");
+                }
+            }
+            d_rope_tab_[type] = l0_.alloc_device((size_t)max_seq_ * ref->rope_angles * 2 * sizeof(float), 64);
+            l0_.launch(k_tab, (uint32_t)((ref->rope_angles + 63) / 64), (uint32_t)max_seq_, 1, 64, 1, 1,
+                       d_rope_tab_[type], ref->rope_angles, ref->rope_theta, ref->head_dim);
+        }
         l0_.sync();
     }
 
@@ -1429,10 +1452,18 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
             int k_eq_v_i = lw.k_eq_v ? 1 : 0;
             // KV-sharing layers project and rotate only Q; attention reads the owner's cache.
             const int projected_kv_heads = cfg_.kv_source[l] == l ? lw.num_kv_heads : 0;
+            void* rope_tab = (M > max_decode_batch_ && k_qkv_rope_tab_) ? d_rope_tab_[lw.is_sliding ? 0 : 1] : nullptr;
+            if (rope_tab) {
+                l0_.launch(k_qkv_rope_tab_, (uint32_t)(cfg_.num_heads + projected_kv_heads), (uint32_t)M, 1, 256, 1, 1,
+                           d_qkv_, lw.q_norm, projected_kv_heads ? lw.k_norm : lw.q_norm, d_positions_, d_q_, lw.k_cache, lw.v_cache,
+                           cfg_.num_heads, projected_kv_heads, lw.head_dim, k_eq_v_i,
+                           lw.rope_angles, lw.rope_theta, cfg_.rms_norm_eps, lw.ring_cap, rope_tab);
+            } else {
             l0_.launch(k_qkv_rope_, (uint32_t)(cfg_.num_heads + projected_kv_heads), (uint32_t)M, 1, 256, 1, 1,
                        d_qkv_, lw.q_norm, projected_kv_heads ? lw.k_norm : lw.q_norm, d_positions_, d_q_, lw.k_cache, lw.v_cache,
                        cfg_.num_heads, projected_kv_heads, lw.head_dim, k_eq_v_i,
                        lw.rope_angles, lw.rope_theta, cfg_.rms_norm_eps, lw.ring_cap);
+            }
             int sw = lw.is_sliding ? cfg_.sliding_window : 0;
             if (gemma4_use_xmx_prefill_full(cfg_, attn_pre_xmx_, M, max_decode_batch_, lw.head_dim, lw.is_sliding,
                                             lw.ring_cap, lw.k_eq_v, lw.v_cache != nullptr)) {
@@ -1543,7 +1574,12 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
                    d_mlp_gu_, d_mlp_act_, cfg_.intermediate_size);
         launch_dense_linear(lw.mlp_down, d_mlp_act_, d_mlp_out_, M, force_w4a8, m_inv);
 
-        if (!cache_decode) {
+        if (!cache_decode && M > max_decode_batch_ && k_router_rows8_) {
+            l0_.launch(k_router_rows8_, (uint32_t)((cfg_.num_experts + 7) / 8), (uint32_t)((M + 7) / 8), 1, 128, 1, 1,
+                       d_router_in_, lw.router_proj, d_router_logits_, H, cfg_.num_experts, M);
+            l0_.launch(k_router_topk_, (uint32_t)M, 1, 1, 128, 1, 1,
+                       d_router_logits_, lw.router_per_expert_scale, d_topk_ids_, d_topk_w_, cfg_.num_experts, cfg_.top_k);
+        } else if (!cache_decode) {
             l0_.launch(k_router_gemv_, (uint32_t)((cfg_.num_experts + 7) / 8), (uint32_t)M, 1, 128, 1, 1,
                        d_router_in_, lw.router_proj, d_router_logits_, H, cfg_.num_experts);
             l0_.launch(k_router_topk_, (uint32_t)M, 1, 1, 128, 1, 1,

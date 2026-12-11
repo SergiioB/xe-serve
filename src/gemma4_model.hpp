@@ -116,6 +116,10 @@ public:
     ze_kernel_handle_t k_gelu_mul_ = nullptr;
     ze_kernel_handle_t k_pre_ffn_triple_ = nullptr;
     ze_kernel_handle_t k_router_gemv_ = nullptr;
+    // 26B-A4B prefill (M > max_decode_batch_): 8-row router and table RoPE, bit-identical to the M = 1 kernels.
+    ze_kernel_handle_t k_router_rows8_ = nullptr;
+    ze_kernel_handle_t k_qkv_rope_tab_ = nullptr;
+    void* d_rope_tab_[2] = {};   // (cos, sin) [max_seq, rope_angles] for sliding [0] and full [1] layers
     ze_kernel_handle_t k_router_topk_ = nullptr;
     ze_kernel_handle_t k_moe_reduce_ = nullptr;
     ze_kernel_handle_t k_post_ffn_ = nullptr;
