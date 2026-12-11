@@ -3242,18 +3242,26 @@ __kernel void ink2_moe_sort_xmx(
     }
 }
 
-// Xg[i] = X[sorted[i] / 8]  (K = 2304 BF16 = 288 uint4 per row). Grid: (n_routes) WGs of 32 threads.
+// Xg[i] = X[sorted[i] / 8]  (K = 2304 BF16 = 288 uint4 per row), BF16 or converted to FP16 (to_f16, NVFP4
+// layers: RMS-normed inputs, far inside the FP16 range). Grid: (n_routes) WGs of 32 threads.
 __kernel void ink2_moe_gather_rows(
     __global const uint4* X,
     __global const int*   sorted,
     __global uint4*       Xg,
-    const int K
+    const int K,
+    const int to_f16
 ) {
     int i = get_group_id(0);
     int tok = sorted[i] >> 3;
     int nu = K >> 3;
-    for (int u = get_local_id(0); u < nu; u += get_local_size(0))
-        Xg[(long)i * nu + u] = X[(long)tok * nu + u];
+    for (int u = get_local_id(0); u < nu; u += get_local_size(0)) {
+        uint4 v = X[(long)tok * nu + u];
+        if (to_f16) {   // FP16, logical K order of ink2_nvfp4_b16_f16: (k0, k4, k1, k5, k2, k6, k3, k7)
+            ushort8 h = as_ushort8(convert_half8_rte(unpack_bf16_8(v)));
+            v = as_uint4((ushort8)(h.s0, h.s4, h.s1, h.s5, h.s2, h.s6, h.s3, h.s7));
+        }
+        Xg[(long)i * nu + u] = v;
+    }
 }
 
 // 16 NVFP4 weights (8 bytes, one E4M3 scale) -> DPAS B operand (16 BF16, K pairs per int).
@@ -3264,6 +3272,29 @@ inline int8 ink2_nvfp4_b16(uint2 w, uint s_code) {
     float8 lo = unpack_e2m1_8(w.x) * s;
     float8 hi = unpack_e2m1_8(w.y) * s;
     return as_int8((ushort16)(convert_ushort8(as_uint8(lo) >> 16), convert_ushort8(as_uint8(hi) >> 16)));
+}
+
+// FP16 variant (prompt-chunk NVFP4 GEMMs). Each 32-bit op decodes two nibbles straight into FP16 bits
+// (e2m1 -> half bits = value * 2^-14), so DPAS pair i of an 8-nibble word holds physical k (i, i + 4):
+// logical K position l <-> physical k = (l >> 1) + 4 * (l & 1) inside every group of 8. The A operands are
+// stored in that logical order (ink2_moe_gather_rows with to_f16, the NVFP4 W13 epilogue; ink2_nv_kperm).
+// B = e2m1_h * (e4m3_h * 2^14) = weight * 2^-8, exact in FP16 (|B| <= 10.5, lowest bit >= 2^-21). The GEMV
+// path works with weight * 2^-22 and outer_scale holds the 2^22, so the NVFP4 epilogues multiply the
+// accumulator by INK2_NV_F16_UNSCALE = 2^-14 first (exact).
+#define INK2_NV_F16_UNSCALE 6.103515625e-05f   /* 2^-14 */
+inline int ink2_nv_kperm(int j) { return (j & ~7) | ((j & 3) << 1) | ((j >> 2) & 1); }   // physical -> logical
+inline uint4 ink2_e2m1_pairs(uint x) {
+    return (uint4)(((x << 9) & 0x0E000E00u) | ((x << 12) & 0x80008000u),
+                   ((x << 5) & 0x0E000E00u) | ((x << 8) & 0x80008000u),
+                   ((x << 1) & 0x0E000E00u) | ((x << 4) & 0x80008000u),
+                   ((x >> 3) & 0x0E000E00u) | ( x       & 0x80008000u));
+}
+inline int8 ink2_nvfp4_b16_f16(uint2 w, uint s_code) {
+    half s = as_half((ushort)(((s_code & 0x7Fu) << 7) | ((s_code & 0x80u) << 8))) * (half)16384.0f;
+    half2 s2 = (half2)(s);
+    uint4 p0 = ink2_e2m1_pairs(w.x), p1 = ink2_e2m1_pairs(w.y);
+    return (int8)(as_int(as_half2(p0.x) * s2), as_int(as_half2(p0.y) * s2), as_int(as_half2(p0.z) * s2), as_int(as_half2(p0.w) * s2),
+                  as_int(as_half2(p1.x) * s2), as_int(as_half2(p1.y) * s2), as_int(as_half2(p1.z) * s2), as_int(as_half2(p1.w) * s2));
 }
 
 // 16 MXFP8 weights (16 bytes) with their E8M0 scale -> DPAS B operand (exact: 4 significant bits).
@@ -3277,7 +3308,7 @@ inline int8 ink2_mxfp8_b16(uint4 w, uint s_code) {
 // C tile [32 routes x 32 weight rows] of one expert: A = gathered rows A_g [n_routes, K] (BF16, row-major),
 // B = 32 rows of the expert's weight. acc[nb][i]: element r = route row0 + 8i + r, lane = weight row
 // wrow0 + nb * wrow_nb + lane * wrow_lane (W13: lane = j, nb = gate / up; W2: 16 consecutive rows per nb).
-#define INK2_XMX_TILE_LOOP(FMT)                                                                              \
+#define INK2_XMX_TILE_LOOP(FMT, DPAS)                                                                            \
     for (int k0 = 0; k0 < K; k0 += 32) {                                                                     \
         int8 b[2][2];                                                                                        \
         _Pragma("unroll") for (int nb = 0; nb < 2; ++nb) {                                                   \
@@ -3290,8 +3321,8 @@ inline int8 ink2_mxfp8_b16(uint4 w, uint s_code) {
                                                       (int2)(k0, row0 + 8 * i), a);                          \
             short8 a0 = as_short8(vload8(0, a)), a1 = as_short8(vload8(1, a));                               \
             _Pragma("unroll") for (int nb = 0; nb < 2; ++nb) {                                               \
-                acc[nb][i] = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b[nb][0], acc[nb][i]);             \
-                acc[nb][i] = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b[nb][1], acc[nb][i]);             \
+                acc[nb][i] = DPAS(a0, b[nb][0], acc[nb][i]);                                                 \
+                acc[nb][i] = DPAS(a1, b[nb][1], acc[nb][i]);                                                 \
             }                                                                                                \
         }                                                                                                    \
     }
@@ -3299,7 +3330,7 @@ inline int8 ink2_mxfp8_b16(uint4 w, uint s_code) {
 #define INK2_NVFP4_B                                                                                         \
     { uint4 w = vload4(0, (__global const uint*)(W + row * (K >> 1) + (k0 >> 1)));                           \
       uchar2 s2 = vload2(0, S + row * (K >> 4) + (k0 >> 4));                                                 \
-      b[nb][0] = ink2_nvfp4_b16(w.lo, s2.s0); b[nb][1] = ink2_nvfp4_b16(w.hi, s2.s1); }
+      b[nb][0] = ink2_nvfp4_b16_f16(w.lo, s2.s0); b[nb][1] = ink2_nvfp4_b16_f16(w.hi, s2.s1); }
 
 #define INK2_MXFP8_B                                                                                         \
     { uint8 w = vload8(0, (__global const uint*)(W + row * K + k0));                                         \
@@ -3309,7 +3340,7 @@ inline int8 ink2_mxfp8_b16(uint4 w, uint s_code) {
 // W13 (gate/up rows interleaved) + softcapped SwiGLU -> Act_g [n_routes, inter] in sorted order.
 // Lane = output column j (16 per SG), B tile 0 = gate rows 2j, tile 1 = up rows 2j + 1.
 // Grid: (inter / 64 = 18, max_tiles) WGs of 64 threads (4 SGs).
-#define INK2_W13_XMX(NAME, FMT, IS_NV)                                                                       \
+#define INK2_W13_XMX(NAME, FMT, IS_NV, DPAS)                                                                \
 __attribute__((intel_reqd_sub_group_size(16)))                                                               \
 __kernel void NAME(                                                                                          \
     __global const ushort* A_g, __global const int4* tiles, __global const int* n_tiles,                     \
@@ -3329,15 +3360,17 @@ __kernel void NAME(                                                             
     float8 acc[2][4];                                                                                        \
     _Pragma("unroll") for (int nb = 0; nb < 2; ++nb)                                                         \
         _Pragma("unroll") for (int i = 0; i < 4; ++i) acc[nb][i] = (float8)(0.0f);                           \
-    INK2_XMX_TILE_LOOP(FMT)                                                                                  \
+    INK2_XMX_TILE_LOOP(FMT, DPAS)                                                                            \
     float outer = IS_NV ? outer_scale[expert] : 1.0f;                                                        \
     _Pragma("unroll") for (int i = 0; i < 4; ++i) {                                                          \
         _Pragma("unroll") for (int r = 0; r < 8; ++r) {                                                      \
             int rr = 8 * i + r;                                                                              \
             if (rr < cnt) {                                                                                  \
-                float gv = bf16_round(IS_NV ? acc[0][i][r] * outer : acc[0][i][r]);                          \
-                float uv = bf16_round(IS_NV ? acc[1][i][r] * outer : acc[1][i][r]);                          \
-                Act_g[(long)(row0 + rr) * inter_size + j] = f32_to_bf16(swiglu_softcap(gv, uv, gate_cap, up_cap)); \
+                float gv = bf16_round(IS_NV ? (acc[0][i][r] * INK2_NV_F16_UNSCALE) * outer : acc[0][i][r]);                          \
+                float uv = bf16_round(IS_NV ? (acc[1][i][r] * INK2_NV_F16_UNSCALE) * outer : acc[1][i][r]);                          \
+                float act = bf16_round(swiglu_softcap(gv, uv, gate_cap, up_cap));                            \
+                if (IS_NV) Act_g[(long)(row0 + rr) * inter_size + ink2_nv_kperm(j)] = as_ushort(convert_half_rte(act)); \
+                else       Act_g[(long)(row0 + rr) * inter_size + j] = f32_to_bf16(act);                     \
             }                                                                                                \
         }                                                                                                    \
     }                                                                                                        \
@@ -3345,7 +3378,7 @@ __kernel void NAME(                                                             
 
 // W2: Part[sorted[row]] = bf16(acc * outer) (NVFP4) or bf16(acc) (MXFP8), the layout ink2_moe_reduce_sconv reads.
 // Grid: (N / 128 = 18, max_tiles) WGs of 64 threads (4 SGs).
-#define INK2_W2_XMX(NAME, FMT, IS_NV)                                                                        \
+#define INK2_W2_XMX(NAME, FMT, IS_NV, DPAS)                                                                 \
 __attribute__((intel_reqd_sub_group_size(16)))                                                               \
 __kernel void NAME(                                                                                          \
     __global const ushort* A_g, __global const int4* tiles, __global const int* n_tiles,                     \
@@ -3363,7 +3396,7 @@ __kernel void NAME(                                                             
     float8 acc[2][4];                                                                                        \
     _Pragma("unroll") for (int nb = 0; nb < 2; ++nb)                                                         \
         _Pragma("unroll") for (int i = 0; i < 4; ++i) acc[nb][i] = (float8)(0.0f);                           \
-    INK2_XMX_TILE_LOOP(FMT)                                                                                  \
+    INK2_XMX_TILE_LOOP(FMT, DPAS)                                                                            \
     float outer = IS_NV ? outer_scale[expert] : 1.0f;                                                        \
     _Pragma("unroll") for (int i = 0; i < 4; ++i) {                                                          \
         _Pragma("unroll") for (int r = 0; r < 8; ++r) {                                                      \
@@ -3372,17 +3405,20 @@ __kernel void NAME(                                                             
                 long route = sorted[row0 + rr];                                                              \
                 _Pragma("unroll") for (int nb = 0; nb < 2; ++nb) {                                           \
                     float v = acc[nb][i][r];                                                                 \
-                    Part[route * N + n0 + nb * 16 + lane] = f32_to_bf16(IS_NV ? v * outer : v);              \
+                    Part[route * N + n0 + nb * 16 + lane] = f32_to_bf16(IS_NV ? (v * INK2_NV_F16_UNSCALE) * outer : v);\
                 }                                                                                            \
             }                                                                                                \
         }                                                                                                    \
     }                                                                                                        \
 }
 
-INK2_W13_XMX(ink2_nvfp4_moe_w13_xmx, INK2_NVFP4_B, 1)
-INK2_W13_XMX(ink2_mxfp8_moe_w13_xmx, INK2_MXFP8_B, 0)
-INK2_W2_XMX(ink2_nvfp4_moe_w2_xmx, INK2_NVFP4_B, 1)
-INK2_W2_XMX(ink2_mxfp8_moe_w2_xmx, INK2_MXFP8_B, 0)
+// NVFP4: FP16 operands (A converted by ink2_moe_gather_rows / the W13 epilogue, B exact in FP16); MXFP8: BF16.
+inline float8 ink2_dpas_f16(short8 a, int8 b, float8 c) { return intel_sub_group_f16_f16_matrix_mad_k16(a, b, c); }
+inline float8 ink2_dpas_bf16(short8 a, int8 b, float8 c) { return intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, c); }
+INK2_W13_XMX(ink2_nvfp4_moe_w13_xmx, INK2_NVFP4_B, 1, ink2_dpas_f16)
+INK2_W13_XMX(ink2_mxfp8_moe_w13_xmx, INK2_MXFP8_B, 0, ink2_dpas_bf16)
+INK2_W2_XMX(ink2_nvfp4_moe_w2_xmx, INK2_NVFP4_B, 1, ink2_dpas_f16)
+INK2_W2_XMX(ink2_mxfp8_moe_w2_xmx, INK2_MXFP8_B, 0, ink2_dpas_bf16)
 
 // ============================================================================
 // 37. Prompt-chunk XMX flash attention (M > 16), local (1024-key window on the ring) and global layers.
