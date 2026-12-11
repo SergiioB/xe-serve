@@ -276,58 +276,67 @@ __kernel void ink2_attn_res(
 
     int n_src = n_stack + 1;
     long row_off = (long)m * D;
+    __local float s_arx_sq[6][16];
+    __local float s_arx_dot[6][16];
 
-    for (int n = 0; n < n_src; ++n) {
-        float sq = 0.0f;
-        float dt = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 9; ++i) {
-            int idx = lid + i * 256;
-            float x = 0.0f;
-            if (idx < D) {
-                if (n < n_stack) {
-                    x = bf16_to_f32(stack[(long)n * stack_stride_s + row_off + idx]);
-                } else {
-                    x = bf16_to_f32(last_src[row_off + idx]);
-                    if (has_addend) x += bf16_to_f32(addend[row_off + idx]);
+    // All sources (n_src <= 6) are loaded once into registers and reduced behind one barrier (the former
+    // per-source loop waited on two barriers and reloaded each row for the mix). Same arithmetic order.
+    float xs[6][9];
+    #pragma unroll
+    for (int n = 0; n < 6; ++n) {
+        if (n < n_src) {
+            float sq = 0.0f;
+            float dt = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 9; ++i) {
+                int idx = lid + i * 256;
+                float x = 0.0f;
+                if (idx < D) {
+                    if (n < n_stack) {
+                        x = bf16_to_f32(stack[(long)n * stack_stride_s + row_off + idx]);
+                    } else {
+                        x = bf16_to_f32(last_src[row_off + idx]);
+                        if (has_addend) x += bf16_to_f32(addend[row_off + idx]);
+                    }
                 }
+                xs[n][i] = x;
+                sq = fma(x, x, sq);
+                dt = fma(qv[i], x, dt);
             }
-            sq = fma(x, x, sq);
-            dt = fma(qv[i], x, dt);
+            sq = sub_group_reduce_add(sq);
+            dt = sub_group_reduce_add(dt);
+            if (lane == 0) {
+                s_arx_sq[n][sg] = sq;
+                s_arx_dot[n][sg] = dt;
+            }
         }
-        sq = sub_group_reduce_add(sq);
-        dt = sub_group_reduce_add(dt);
-        if (lane == 0) {
-            s_sq[sg] = sq;
-            s_dot[sg] = dt;
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (sg == 0) {
-            float t_sq = sub_group_reduce_add(s_sq[lane]);
-            float t_dt = sub_group_reduce_add(s_dot[lane]);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        for (int n = 0; n < n_src; ++n) {
+            float t_sq = sub_group_reduce_add(s_arx_sq[n][lane]);
+            float t_dt = sub_group_reduce_add(s_arx_dot[n][lane]);
             if (lane == 0) {
                 float rstd = rsqrt(fma(t_sq, 1.0f / (float)D, eps));
                 s_inv_rms[n] = rstd;
                 s_logits[n] = t_dt * rstd;
             }
         }
-        barrier(CLK_LOCAL_MEM_FENCE);
-    }
-
-    if (lid == 0) {
-        float mx = s_logits[0];
-        for (int n = 1; n < n_src; ++n) mx = fmax(mx, s_logits[n]);
-        float psum = 0.0f;
-        for (int n = 0; n < n_src; ++n) {
-            float p = exp(s_logits[n] - mx);
-            s_probs[n] = p;
-            psum += p;
-        }
-        float inv_sum = 1.0f / psum;
-        for (int n = 0; n < n_src; ++n) {
-            float w = s_probs[n] * inv_sum;
-            if (normalize_values) w *= s_inv_rms[n];
-            s_probs[n] = w;
+        if (lane == 0) {
+            float mx = s_logits[0];
+            for (int n = 1; n < n_src; ++n) mx = fmax(mx, s_logits[n]);
+            float psum = 0.0f;
+            for (int n = 0; n < n_src; ++n) {
+                float p = exp(s_logits[n] - mx);
+                s_probs[n] = p;
+                psum += p;
+            }
+            float inv_sum = 1.0f / psum;
+            for (int n = 0; n < n_src; ++n) {
+                float w = s_probs[n] * inv_sum;
+                if (normalize_values) w *= s_inv_rms[n];
+                s_probs[n] = w;
+            }
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -335,21 +344,14 @@ __kernel void ink2_attn_res(
     float acc[9];
     #pragma unroll
     for (int i = 0; i < 9; ++i) acc[i] = 0.0f;
-
-    for (int n = 0; n < n_src; ++n) {
-        float w = s_probs[n];
-        #pragma unroll
-        for (int i = 0; i < 9; ++i) {
-            int idx = lid + i * 256;
-            if (idx < D) {
-                float x;
-                if (n < n_stack) {
-                    x = bf16_to_f32(stack[(long)n * stack_stride_s + row_off + idx]);
-                } else {
-                    x = bf16_to_f32(last_src[row_off + idx]);
-                    if (has_addend) x += bf16_to_f32(addend[row_off + idx]);
-                }
-                acc[i] = fma(w, x, acc[i]);
+    #pragma unroll
+    for (int n = 0; n < 6; ++n) {
+        if (n < n_src) {
+            float w = s_probs[n];
+            #pragma unroll
+            for (int i = 0; i < 9; ++i) {
+                int idx = lid + i * 256;
+                if (idx < D) acc[i] = fma(w, xs[n][i], acc[i]);
             }
         }
     }
