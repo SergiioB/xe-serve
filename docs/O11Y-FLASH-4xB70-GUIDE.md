@@ -38,9 +38,24 @@ This guide documents the end-to-end conversion and deployment pipeline for runni
 
 ---
 
-## 3. Quick Start (Build, Download, Convert & Verify)
+## 3. Quick Start (Preconverted Download or Self-Conversion)
 
-### Prerequisites
+### Fast Path: Preconverted `XeBit8.6` Checkpoint (Zero Python / PyTorch Required)
+A ready-to-run, SHA-256-manifested `XeBit8.6` checkpoint is published at [`SebaKremer/o11y-1-flash-XeBit8.6`](https://huggingface.co/SebaKremer/o11y-1-flash-XeBit8.6):
+
+```bash
+./install.sh
+
+hf download SebaKremer/o11y-1-flash-XeBit8.6 \
+  --revision b13259bc890033ce7bf325eb98cf7d1075687952 \
+  --local-dir /path/to/models/o11y-1-flash-XeBit8.6
+
+./build/xe-serve inspect /path/to/models/o11y-1-flash-XeBit8.6 --verify-sha256
+```
+
+### Self-Conversion Path (From Upstream `grafanalabs/o11y-1-flash` BF16)
+
+#### Prerequisites
 - Ubuntu 24.04+ / Linux kernel 6.12+ with Intel Xe KMD, Intel Compute Runtime (`libze1`, `libze-dev`, `intel-opencl-icd`, `libze-intel-gpu1`), `cmake`, `g++` (C++20).
 - Python 3.10+ (for the one-time offline conversion only — no GPU required during conversion; `xe-serve` itself is a pure C++20 binary):
   ```bash
@@ -49,7 +64,7 @@ This guide documents the end-to-end conversion and deployment pipeline for runni
   pip install --upgrade pip torch numpy safetensors huggingface_hub
   ```
 
-### Step-by-Step Conversion & Verification
+#### Step-by-Step Conversion & Verification
 
 1. **Build `xe-serve` (automatically fetches & verifies the prebuilt 78-file `bmg_g31` kernel pack — no `ocloc` required):**
    ```bash
