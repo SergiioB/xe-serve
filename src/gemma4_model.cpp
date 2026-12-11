@@ -492,6 +492,9 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
         k_ple_inputs_ = l0_.get_kernel(mod_ops_, "gemma4_ple_inputs_bf16");
         k_ple_gate_ = l0_.get_kernel(mod_ops_, "gemma4_ple_gate_bf16");
         k_ple_project_xmx_ = l0_.get_kernel(mod_ops_, "gemma4_ple_project_xmx_bf16");
+    } else if (cfg_.enable_moe) {
+        // 26B-A4B Assistant MTP drafter: BF16 XMX projections.
+        k_ple_project_xmx_ = l0_.get_kernel(mod_ops_, "gemma4_ple_project_xmx_bf16");
     }
     if (moe_opt_.enabled && !cfg_.enable_moe) {
         throw std::runtime_error("Fail-closed: --moe-cache-slots / --moe-host-gb need Gemma-4 MoE; " +

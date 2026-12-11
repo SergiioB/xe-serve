@@ -82,12 +82,12 @@ inline bool gemma4_use_xmx_prefill_swa(const Gemma4Config& cfg, bool enabled, in
 
 inline bool gemma4_use_xmx_decode_full(const Gemma4Config& cfg, bool enabled, int M, int max_decode_batch,
                                        int head_dim, bool is_sliding, int ring_cap, bool k_eq_v, bool has_v_cache) {
-    return enabled && gemma4_is_e4b(cfg) && M >= 1 && M <= max_decode_batch && head_dim == 512 && !is_sliding &&
-           ring_cap == 0 && !k_eq_v && has_v_cache;
+    return enabled && M >= 1 && M <= max_decode_batch && head_dim == 512 && !is_sliding && ring_cap == 0 &&
+           has_v_cache && ((gemma4_is_e4b(cfg) && !k_eq_v) || cfg.enable_moe);
 }
 
 inline bool gemma4_use_xmx_lm_head(const Gemma4Config& cfg, bool decode_xmx, bool default_logits) {
-    return decode_xmx && gemma4_is_dense(cfg) && default_logits;
+    return decode_xmx && (gemma4_is_dense(cfg) || cfg.enable_moe) && default_logits;
 }
 
 inline bool gemma4_use_xmx_ple(const Gemma4Config& cfg, bool prefill_xmx, bool decode_xmx,
