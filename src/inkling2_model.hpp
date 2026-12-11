@@ -160,6 +160,10 @@ public:
     ze_kernel_handle_t k_mxfp8_w13_xmx_ = nullptr;
     ze_kernel_handle_t k_mxfp8_w2_xmx_ = nullptr;
     ze_kernel_handle_t k_prefill_attn_xmx_ = nullptr;  // prompt-chunk XMX flash attention (M > 16)
+    ze_kernel_handle_t k_xmx_gemm_nt_ = nullptr;       // prompt-chunk router / loop-controller GEMMs (M > 16)
+    ze_kernel_handle_t k_sconv_par_ = nullptr;         // prompt-chunk short convs in 16-row blocks (M > 16)
+    ze_kernel_handle_t k_ring_commit_ = nullptr;
+    ze_kernel_handle_t k_prologue_kv_par_ = nullptr;
     ze_kernel_handle_t k_router_topk_ = nullptr;
     ze_kernel_handle_t k_nvfp4_w13_ = nullptr;
     ze_kernel_handle_t k_mxfp8_w13_ = nullptr;

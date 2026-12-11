@@ -191,6 +191,10 @@ void Inkling2Engine::load_kernels(const std::string& kernel_dir) {
     k_mxfp8_w13_xmx_    = l0_.get_kernel(mod_, "ink2_mxfp8_moe_w13_xmx");
     k_mxfp8_w2_xmx_     = l0_.get_kernel(mod_, "ink2_mxfp8_moe_w2_xmx");
     k_prefill_attn_xmx_ = l0_.get_kernel(mod_, "ink2_prefill_attn_xmx");
+    k_xmx_gemm_nt_      = l0_.get_kernel(mod_, "ink2_xmx_gemm_nt");
+    k_sconv_par_        = l0_.get_kernel(mod_, "ink2_sconv_par");
+    k_ring_commit_      = l0_.get_kernel(mod_, "ink2_ring_commit");
+    k_prologue_kv_par_  = l0_.get_kernel(mod_, "ink2_prologue_kv_par");
     k_router_topk_    = l0_.get_kernel(mod_, "ink2_router_topk");
     k_nvfp4_w13_      = l0_.get_kernel(mod_, "ink2_nvfp4_moe_w13_swiglu");
     k_mxfp8_w13_      = l0_.get_kernel(mod_, "ink2_mxfp8_moe_w13_swiglu");
@@ -609,6 +613,7 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
     const size_t slot_bytes = (size_t)M * D * 2;
     const uint32_t m_tiles = (uint32_t)((M + 7) / 8);
     const uint32_t m_xmx   = (uint32_t)((M + 15) / 16);
+    const uint32_t m32     = (uint32_t)((M + 31) / 32);   // ink2_xmx_gemm_nt row tiles (M > 16)
     const auto kd = [&](ze_kernel_handle_t k256, ze_kernel_handle_t k128) -> ze_kernel_handle_t {
         return (M == 1 && use_dec128_ && k128 != nullptr) ? k128 : k256;
     };
@@ -680,10 +685,17 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
                        bank_buf_, message_queries_[i - cfg_.core_start],
                        cur_inputs_ptr, messages_fp32_, pair_bf16_,
                        dest_stride_s, M, D, eps);
-            l0_.launch(kd(k_ctrl_down_bf16_, k_ctrl_down_bf16_128_), 64 / 4, m_tiles, 3, 64, 1, 1,
-                       pair_bf16_, lw.ctrl_down, ctrl_hid_, M, 64, 2 * D);
-            l0_.launch(kd(k_ctrl_up_f32_, k_ctrl_up_f32_128_), (2 * D) / 4, m_tiles, 3, 64, 1, 1,
-                       ctrl_hid_, lw.ctrl_gf, ctrl_gf_out_, M, 2 * D, 64);
+            if (M > 16) {
+                l0_.launch(k_xmx_gemm_nt_, 64 / 32, m32, 3, 16, 1, 1,
+                           pair_bf16_, lw.ctrl_down, ctrl_hid_, M, 64, 2 * D, 0);
+                l0_.launch(k_xmx_gemm_nt_, (2 * D) / 32, m32, 3, 16, 1, 1,
+                           ctrl_hid_, lw.ctrl_gf, ctrl_gf_out_, M, 2 * D, 64, 1);
+            } else {
+                l0_.launch(kd(k_ctrl_down_bf16_, k_ctrl_down_bf16_128_), 64 / 4, m_tiles, 3, 64, 1, 1,
+                           pair_bf16_, lw.ctrl_down, ctrl_hid_, M, 64, 2 * D);
+                l0_.launch(kd(k_ctrl_up_f32_, k_ctrl_up_f32_128_), (2 * D) / 4, m_tiles, 3, 64, 1, 1,
+                           ctrl_hid_, lw.ctrl_gf, ctrl_gf_out_, M, 2 * D, 64);
+            }
             l0_.launch(kd(k_blend_rms_norm_, k_blend_rms_norm_128_), 3, (uint32_t)M, 1, 256, 1, 1,
                        cur_inputs_ptr, messages_fp32_, ctrl_gf_out_,
                        lw.attn_norm_w, inputs_bf16_,
@@ -703,7 +715,21 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
 
         // FUSION #2: Single launch for KV conv/clip/norm/cache + Q clip + R clip + rel_bias!
         int is_local_i = lw.is_local ? 1 : 0;
-        l0_.launch(kd(k_prologue_all_, k_prologue_all_128_), (uint32_t)(16 + 48 * M), 1, 1, 128, 1, 1,
+        // Prompt chunks: K/V branch in blocks of 16 rows (+ ring refresh), Q/R branches in the same kernel.
+        const int kv_wgs = (M > 16) ? 0 : 16;
+        if (M > 16) {
+            l0_.launch(k_prologue_kv_par_, 16, (uint32_t)((M + 15) / 16), 1, 128, 1, 1,
+                       k_buf_, v_buf_, lw.k_sconv_w, lw.v_sconv_w,
+                       lw.is_local ? dummy_dev_ : dk_buf_,
+                       lw.is_local ? dummy_dev_ : dv_buf_,
+                       v.k_ring, v.v_ring, v.k_cache, v.v_cache,
+                       pos_dev_, M, v.kv_cap, is_local_i);
+            l0_.launch(k_ring_commit_, 1024 / 256, 1, 1, 256, 1, 1,
+                       k_buf_, dummy_dev_, dummy_dev_, v.k_ring, pos_dev_, M, 1024, 0);
+            l0_.launch(k_ring_commit_, 1024 / 256, 1, 1, 256, 1, 1,
+                       v_buf_, dummy_dev_, dummy_dev_, v.v_ring, pos_dev_, M, 1024, 0);
+        }
+        l0_.launch(kd(k_prologue_all_, k_prologue_all_128_), (uint32_t)(kv_wgs + 48 * M), 1, 1, 128, 1, 1,
                    qside_buf_, k_buf_, v_buf_,
                    lw.k_sconv_w, lw.v_sconv_w,
                    lw.is_local ? dummy_dev_ : dk_buf_,
@@ -711,7 +737,7 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
                    lw.q_scale, lw.r_scale, lw.rel_proj,
                    v.k_ring, v.v_ring, v.k_cache, v.v_cache,
                    q_clip_buf_, rel_bias_buf_, pos_dev_,
-                   M, v.kv_cap, is_local_i);
+                   M, v.kv_cap, is_local_i, kv_wgs);
 
         // FUSION #5: Single-launch 1-pass local SWA attention + gate/sink; split-KV for global!
         // Prompt chunks (M > 16): XMX flash attention for both, gate and sink fused.
@@ -748,9 +774,17 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
                        mlp_in_bf16_, mlp_in_fp32_, pos_dev_,
                        D, mlp_n_stack, first ? 1 : 0, mlp_apply_norm, eps);
         } else {
-            l0_.launch(kd(k_sconv_static_, k_sconv_static_128_), (uint32_t)((D + 255) / 256), 1, 1, 256, 1, 1,
-                       attn_partial_buf_, lw.attn_sconv_w, v.attn_ring, attn_out_buf_,
-                       dummy_dev_, dummy_dev_, pos_dev_, M, D, 0, 0);
+            if (M > 16) {
+                l0_.launch(k_sconv_par_, (uint32_t)((D + 255) / 256), (uint32_t)((M + 15) / 16), 1, 256, 1, 1,
+                           attn_partial_buf_, dummy_dev_, dummy_dev_, lw.attn_sconv_w, v.attn_ring, attn_out_buf_,
+                           dummy_dev_, dummy_dev_, pos_dev_, M, D, 0, 0, 0);
+                l0_.launch(k_ring_commit_, (uint32_t)((D + 255) / 256), 1, 1, 256, 1, 1,
+                           attn_partial_buf_, dummy_dev_, dummy_dev_, v.attn_ring, pos_dev_, M, D, 0);
+            } else {
+                l0_.launch(kd(k_sconv_static_, k_sconv_static_128_), (uint32_t)((D + 255) / 256), 1, 1, 256, 1, 1,
+                           attn_partial_buf_, lw.attn_sconv_w, v.attn_ring, attn_out_buf_,
+                           dummy_dev_, dummy_dev_, pos_dev_, M, D, 0, 0);
+            }
             void* mlp_last = first ? attn_out_buf_ : partial;
             void* mlp_addend = first ? dummy_dev_ : attn_out_buf_;
             l0_.launch(kd(k_attn_res_, k_attn_res_128_), 1, (uint32_t)M, 1, 256, 1, 1,
@@ -768,18 +802,30 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
             int64_t zero_s = 0;
             l0_.launch(kd(k_pair_rms_norm_, k_pair_rms_norm_128_), 1, (uint32_t)M, 1, 256, 1, 1,
                        mlp_in_fp32_, msg_mlp, pair_bf16_, zero_s, M, D, eps);
-            l0_.launch(kd(k_ctrl_down_bf16_, k_ctrl_down_bf16_128_), 64 / 4, m_tiles, 1, 64, 1, 1,
-                       pair_bf16_, down_mlp, ctrl_hid_, M, 64, 2 * D);
-            l0_.launch(kd(k_ctrl_up_f32_, k_ctrl_up_f32_128_), (2 * D) / 4, m_tiles, 1, 64, 1, 1,
-                       ctrl_hid_, gf_mlp, ctrl_gf_out_, M, 2 * D, 64);
+            if (M > 16) {
+                l0_.launch(k_xmx_gemm_nt_, 64 / 32, m32, 1, 16, 1, 1,
+                           pair_bf16_, down_mlp, ctrl_hid_, M, 64, 2 * D, 0);
+                l0_.launch(k_xmx_gemm_nt_, (2 * D) / 32, m32, 1, 16, 1, 1,
+                           ctrl_hid_, gf_mlp, ctrl_gf_out_, M, 2 * D, 64, 1);
+            } else {
+                l0_.launch(kd(k_ctrl_down_bf16_, k_ctrl_down_bf16_128_), 64 / 4, m_tiles, 1, 64, 1, 1,
+                           pair_bf16_, down_mlp, ctrl_hid_, M, 64, 2 * D);
+                l0_.launch(kd(k_ctrl_up_f32_, k_ctrl_up_f32_128_), (2 * D) / 4, m_tiles, 1, 64, 1, 1,
+                           ctrl_hid_, gf_mlp, ctrl_gf_out_, M, 2 * D, 64);
+            }
             l0_.launch(kd(k_blend_rms_norm_, k_blend_rms_norm_128_), 1, (uint32_t)M, 1, 256, 1, 1,
                        mlp_in_fp32_, msg_mlp, ctrl_gf_out_,
                        lw.mlp_norm_w, mlp_in_bf16_, zero_s, zero_s, M, D, eps);
         }
 
         // MoE Router (32 WGs of 64 threads -> 100% Xe2 core fill; 128-row XMX would be 1 WG!)
-        l0_.launch(kd(k_bf16_gemv_f32_, k_bf16_gemv_f32_128_), 128 / 4, m_tiles, 1, 64, 1, 1,
-                   mlp_in_bf16_, lw.gate_w, router_logits_, M, 128, D, 0.0f);
+        if (M > 16) {
+            l0_.launch(k_xmx_gemm_nt_, 128 / 32, m32, 1, 16, 1, 1,
+                       mlp_in_bf16_, lw.gate_w, router_logits_, M, 128, D, 1);
+        } else {
+            l0_.launch(kd(k_bf16_gemv_f32_, k_bf16_gemv_f32_128_), 128 / 4, m_tiles, 1, 64, 1, 1,
+                       mlp_in_bf16_, lw.gate_w, router_logits_, M, 128, D, 0.0f);
+        }
         l0_.launch(kd(k_router_topk_, k_router_topk_128_), (uint32_t)M, 1, 1, 128, 1, 1,
                    router_logits_, lw.gate_bias, router_ids_, router_w_, cfg_.route_scale);
 
@@ -822,17 +868,19 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
                        router_ids_, moe_xmx_sorted_, moe_xmx_tiles_, moe_xmx_ntiles_, n_routes);
             l0_.launch(k_moe_gather_rows_, (uint32_t)n_routes, 1, 1, 32, 1, 1,
                        mlp_in_bf16_, moe_xmx_sorted_, moe_xmx_xg_, D);
-            l0_.launch(nv ? k_nvfp4_w13_xmx_ : k_mxfp8_w13_xmx_, (uint32_t)(2 * 1152 / 32), max_tiles, 1, 16, 1, 1,
+            l0_.launch(nv ? k_nvfp4_w13_xmx_ : k_mxfp8_w13_xmx_, (uint32_t)(1152 / 64), max_tiles, 1, 64, 1, 1,
                        moe_xmx_xg_, moe_xmx_tiles_, moe_xmx_ntiles_,
                        lw.w13_w, lw.w13_s, nv ? lw.w13_outer : dummy_dev_, moe_xmx_act_,
                        n_routes, 1152, D, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap);
-            l0_.launch(nv ? k_nvfp4_w2_xmx_ : k_mxfp8_w2_xmx_, (uint32_t)(D / 32), max_tiles, 1, 16, 1, 1,
+            l0_.launch(nv ? k_nvfp4_w2_xmx_ : k_mxfp8_w2_xmx_, (uint32_t)(D / 128), max_tiles, 1, 64, 1, 1,
                        moe_xmx_act_, moe_xmx_tiles_, moe_xmx_ntiles_, moe_xmx_sorted_,
                        lw.w2_w, lw.w2_s, nv ? lw.w2_outer : dummy_dev_, moe_w2_part_,
                        n_routes, D, 1152);
-            l0_.launch(kd(k_moe_reduce_sconv_, k_moe_reduce_sconv_128_), (uint32_t)((D + 255) / 256), 1, 1, 256, 1, 1,
-                       moe_w2_part_, router_w_, lw.mlp_sconv_w, v.mlp_ring, next_partial,
-                       attn_out_buf_, residual_ptr, pos_dev_, M, D, has_res);
+            l0_.launch(k_sconv_par_, (uint32_t)((D + 255) / 256), (uint32_t)((M + 15) / 16), 1, 256, 1, 1,
+                       dummy_dev_, moe_w2_part_, router_w_, lw.mlp_sconv_w, v.mlp_ring, next_partial,
+                       attn_out_buf_, residual_ptr, pos_dev_, M, D, 1, has_res, 1);
+            l0_.launch(k_ring_commit_, (uint32_t)((D + 255) / 256), 1, 1, 256, 1, 1,
+                       dummy_dev_, moe_w2_part_, router_w_, v.mlp_ring, pos_dev_, M, D, 1);
             if (!next_restarts) {
                 l0_.launch(kd(k_attn_res_, k_attn_res_128_), (uint32_t)next_q, (uint32_t)M, 1, 256, 1, 1,
                            stack_buf_, next_partial, dummy_dev_,
