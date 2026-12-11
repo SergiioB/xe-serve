@@ -139,6 +139,8 @@ public:
     ze_kernel_handle_t k_moe_reduce_sconv_ = nullptr;
     ze_kernel_handle_t k_prologue_all_ = nullptr;
     ze_kernel_handle_t k_attn_local_1pass_ = nullptr;
+    ze_kernel_handle_t k_local_attn_dec_ = nullptr;   // decode / verify local SWA (M <= 16)
+    ze_kernel_handle_t k_global_attn_dec_split_ = nullptr;   // decode / verify global split-KV (M <= 16)
     ze_kernel_handle_t k_sconv_attn_res_m1_ = nullptr;
     ze_kernel_handle_t k_moe_red_sconv_ar_m1_ = nullptr;
     ze_kernel_handle_t k_msg_pair_rms_ = nullptr;

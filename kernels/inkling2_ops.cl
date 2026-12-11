@@ -47,6 +47,43 @@ inline float8 unpack_e2m1_8(uint w) {
     return convert_float8(as_half8(bits));
 }
 
+// 8 e2m1 nibbles -> 4 half2 bit pairs (value * 2^-14, as f16_e2m1), two nibbles per 32-bit op.
+// Pair i holds nibbles (i, i + 4) of x.
+inline uint4 ink2_e2m1_pairs(uint x) {
+    return (uint4)(((x << 9) & 0x0E000E00u) | ((x << 12) & 0x80008000u),
+                   ((x << 5) & 0x0E000E00u) | ((x << 8) & 0x80008000u),
+                   ((x << 1) & 0x0E000E00u) | ((x << 4) & 0x80008000u),
+                   ((x >> 3) & 0x0E000E00u) | ( x       & 0x80008000u));
+}
+
+// 16 e2m1 weights (uint2) -> floats in pair order: w.s(2p) / w.s(2p+1) = nibbles (p, p + 4) of pk.x for
+// p < 4, of pk.y for p >= 4 (value * 2^-14, as f16_e2m1).
+inline float16 ink2_e2m1_dec16(uint2 pk) {
+    uint4 p0 = ink2_e2m1_pairs(pk.x), p1 = ink2_e2m1_pairs(pk.y);
+    return (float16)(convert_float2(as_half2(p0.x)), convert_float2(as_half2(p0.y)),
+                     convert_float2(as_half2(p0.z)), convert_float2(as_half2(p0.w)),
+                     convert_float2(as_half2(p1.x)), convert_float2(as_half2(p1.y)),
+                     convert_float2(as_half2(p1.z)), convert_float2(as_half2(p1.w)));
+}
+
+// sum_k w[k] * x[k] over 16 weights from ink2_e2m1_dec16 (xa = k 0..7, xb = k 8..15). One fixed order:
+// every decode / verify NVFP4 GEMV (M = 1 and the grouped M = 2..16 kernels) uses it (ADR-005).
+inline float ink2_dot16w(float16 w, float8 xa, float8 xb) {
+    float d0 = w.s0 * xa.s0, d1 = w.s1 * xa.s4;
+    d0 = fma(w.s2, xa.s1, d0); d1 = fma(w.s3, xa.s5, d1);
+    d0 = fma(w.s4, xa.s2, d0); d1 = fma(w.s5, xa.s6, d1);
+    d0 = fma(w.s6, xa.s3, d0); d1 = fma(w.s7, xa.s7, d1);
+    d0 = fma(w.s8, xb.s0, d0); d1 = fma(w.s9, xb.s4, d1);
+    d0 = fma(w.sa, xb.s1, d0); d1 = fma(w.sb, xb.s5, d1);
+    d0 = fma(w.sc, xb.s2, d0); d1 = fma(w.sd, xb.s6, d1);
+    d0 = fma(w.se, xb.s3, d0); d1 = fma(w.sf, xb.s7, d1);
+    return d0 + d1;
+}
+
+inline float ink2_e2m1_dot16(uint2 pk, float8 xa, float8 xb) {
+    return ink2_dot16w(ink2_e2m1_dec16(pk), xa, xb);
+}
+
 inline float8 unpack_e4m3_8(uint2 w) {
     ushort8 b = (ushort8)(
         (ushort)((( w.x        & 0x7Fu) << 7) | (( w.x        & 0x80u) << 8)),
@@ -828,20 +865,15 @@ __kernel void ink2_nvfp4_moe_w13_swiglu(
     float acc_g = 0.0f;
     float acc_u = 0.0f;
 
+    #pragma unroll 3
     for (int g0 = 0; g0 < n_grp; g0 += 16) {
         int g = g0 + lane;
+        uint2 pg = wg_ptr[g], pu = wu_ptr[g];
+        uint scg = (uint)sg_ptr[g], scu = (uint)su_ptr[g];
         float8 xa = unpack_bf16_8(x_ptr[g * 2]);
         float8 xb = unpack_bf16_8(x_ptr[g * 2 + 1]);
-
-        uint2 pk = wg_ptr[g];
-        float s = f16_e4m3((uint)sg_ptr[g]);
-        float dg = dot8(unpack_e2m1_8(pk.x), xa) + dot8(unpack_e2m1_8(pk.y), xb);
-        acc_g = fma(dg, s, acc_g);
-
-        pk = wu_ptr[g];
-        s = f16_e4m3((uint)su_ptr[g]);
-        float du = dot8(unpack_e2m1_8(pk.x), xa) + dot8(unpack_e2m1_8(pk.y), xb);
-        acc_u = fma(du, s, acc_u);
+        acc_g = fma(ink2_e2m1_dot16(pg, xa, xb), f16_e4m3(scg), acc_g);
+        acc_u = fma(ink2_e2m1_dot16(pu, xa, xb), f16_e4m3(scu), acc_u);
     }
 
     float outer = outer_scale[expert];
@@ -1572,14 +1604,14 @@ __kernel void ink2_nvfp4_moe_w2_expert(
     __global const uint4* a_ptr = (__global const uint4*)(Act + (long)route * K);
 
     float acc = 0.0f;
+    #pragma unroll 3
     for (int g0 = 0; g0 < n_grp; g0 += 8) {
         int g = g0 + lane8;
         uint2 pk = w_ptr[g];
-        float s = f16_e4m3((uint)s_ptr[g]);
+        uint sc = (uint)s_ptr[g];
         float8 xa = unpack_bf16_8(a_ptr[g * 2]);
         float8 xb = unpack_bf16_8(a_ptr[g * 2 + 1]);
-        float d = dot8(unpack_e2m1_8(pk.x), xa) + dot8(unpack_e2m1_8(pk.y), xb);
-        acc = fma(d, s, acc);
+        acc = fma(ink2_e2m1_dot16(pk, xa, xb), f16_e4m3(sc), acc);
     }
     acc += intel_sub_group_shuffle_xor(acc, 4);
     acc += intel_sub_group_shuffle_xor(acc, 2);
@@ -1974,6 +2006,8 @@ __kernel void ink2_rel_attn_local_1pass(
     out[((long)m * 24 + hq) * 128 + lid] = f32_to_bf16((o * sigmoid_f32(g)) * sigmoid_f32(lse - sk));
 }
 
+#define INK2_AR_MAX_SRC 6
+
 // ============================================================================
 // 25. FUSION #3A: Attn Short Conv + MLP AttnRes Mix (M=1 fast single-WG fusion!)
 // Grid: (1) WG of 256 threads (9 elems/thread = 2304 exact, keeps attn_out in registers!)
@@ -2003,8 +2037,11 @@ __kernel void ink2_sconv_attn_res_m1(
     int pos0 = pos_ptr[0];
     const float scale = 0.4472135955f;
 
+    // Loads only in the first loops, stores after them: a store in between keeps the compiler from issuing
+    // the next element's loads early (possible aliasing) and serializes 9 memory round trips.
     float yv[9];
     float qv[9];
+    ushort cur_bv[9], yb_v[9];
     #pragma unroll
     for (int i = 0; i < 9; ++i) {
         int c = lid + i * 256;
@@ -2014,44 +2051,61 @@ __kernel void ink2_sconv_attn_res_m1(
         float p3 = (pos0 >= 3) ? bf16_to_f32(ring[(long)((pos0 - 3) & 15) * D + c]) : 0.0f;
         float p2 = (pos0 >= 2) ? bf16_to_f32(ring[(long)((pos0 - 2) & 15) * D + c]) : 0.0f;
         float p1 = (pos0 >= 1) ? bf16_to_f32(ring[(long)((pos0 - 1) & 15) * D + c]) : 0.0f;
-        ring[(long)(pos0 & 15) * D + c] = cur_b;
         float acc = bf16_to_f32(conv_w[(long)c * 4 + 0]) * p3;
         acc = fma(bf16_to_f32(conv_w[(long)c * 4 + 1]), p2, acc);
         acc = fma(bf16_to_f32(conv_w[(long)c * 4 + 2]), p1, acc);
         acc = fma(bf16_to_f32(conv_w[(long)c * 4 + 3]), cur, acc);
         ushort yb = f32_to_bf16((acc + cur) * scale);
-        conv_out[c] = yb;
+        cur_bv[i] = cur_b;
+        yb_v[i] = yb;
         yv[i] = bf16_to_f32(yb);
     }
-
-    __local float s_sq[16], s_dot[16], s_logits[8], s_inv_rms[8], s_probs[8];
-    int n_src = n_stack + 1;
-    for (int n = 0; n < n_src; ++n) {
-        float sq = 0.0f, dt = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 9; ++i) {
-            int c = lid + i * 256;
-            float x;
-            if (n < n_stack) x = bf16_to_f32(stack[(long)n * D + c]);
-            else x = is_first ? yv[i] : (bf16_to_f32(partial[c]) + yv[i]);
-            sq = fma(x, x, sq);
-            dt = fma(qv[i], x, dt);
-        }
-        sq = sub_group_reduce_add(sq);
-        dt = sub_group_reduce_add(dt);
-        if (lane == 0) { s_sq[sg] = sq; s_dot[sg] = dt; }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (sg == 0) {
-            float tsq = sub_group_reduce_add(s_sq[lane]);
-            float tdt = sub_group_reduce_add(s_dot[lane]);
-            if (lane == 0) {
-                float rstd = rsqrt(fma(tsq, 1.0f / (float)D, eps));
-                s_inv_rms[n] = rstd;
-                s_logits[n] = tdt * rstd;
-            }
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
+    float lastv[9];   // AttnRes source n_stack: y (first) or partial + y
+    ushort nwv[9];
+    #pragma unroll
+    for (int i = 0; i < 9; ++i) {
+        int c = lid + i * 256;
+        lastv[i] = is_first ? yv[i] : (bf16_to_f32(partial[c]) + yv[i]);
+        nwv[i] = apply_norm ? norm_w[c] : (ushort)0;
     }
+    #pragma unroll
+    for (int i = 0; i < 9; ++i) {
+        int c = lid + i * 256;
+        ring[(long)(pos0 & 15) * D + c] = cur_bv[i];
+        conv_out[c] = yb_v[i];
+    }
+
+    // All sources in one pass (no barrier per source; their loads overlap), then SG n reduces source n:
+    // same reduction order as a per-source loop. n_src <= INK2_AR_MAX_SRC (stack_buf_ holds 5 slots).
+    __local float s_sq[16], s_ar_sq[INK2_AR_MAX_SRC][16], s_ar_dot[INK2_AR_MAX_SRC][16], s_logits[8], s_inv_rms[8], s_probs[8];
+    int n_src = n_stack + 1;
+    #pragma unroll
+    for (int n = 0; n < INK2_AR_MAX_SRC; ++n) {
+        if (n < n_src) {
+            float sq = 0.0f, dt = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 9; ++i) {
+                int c = lid + i * 256;
+                float x = (n < n_stack) ? bf16_to_f32(stack[(long)n * D + c]) : lastv[i];
+                sq = fma(x, x, sq);
+                dt = fma(qv[i], x, dt);
+            }
+            sq = sub_group_reduce_add(sq);
+            dt = sub_group_reduce_add(dt);
+            if (lane == 0) { s_ar_sq[n][sg] = sq; s_ar_dot[n][sg] = dt; }
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg < n_src) {
+        float tsq = sub_group_reduce_add(s_ar_sq[sg][lane]);
+        float tdt = sub_group_reduce_add(s_ar_dot[sg][lane]);
+        if (lane == 0) {
+            float rstd = rsqrt(fma(tsq, 1.0f / (float)D, eps));
+            s_inv_rms[sg] = rstd;
+            s_logits[sg] = tdt * rstd;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
     if (lid == 0) {
         float mx = s_logits[0];
         for (int n = 1; n < n_src; ++n) mx = fmax(mx, s_logits[n]);
@@ -2068,8 +2122,7 @@ __kernel void ink2_sconv_attn_res_m1(
         #pragma unroll
         for (int i = 0; i < 9; ++i) {
             int c = lid + i * 256;
-            float x = (n < n_stack) ? bf16_to_f32(stack[(long)n * D + c])
-                                    : (is_first ? yv[i] : (bf16_to_f32(partial[c]) + yv[i]));
+            float x = (n < n_stack) ? bf16_to_f32(stack[(long)n * D + c]) : lastv[i];
             acc[i] = fma(w, x, acc[i]);
         }
     }
@@ -2089,7 +2142,7 @@ __kernel void ink2_sconv_attn_res_m1(
         #pragma unroll
         for (int i = 0; i < 9; ++i) {
             int c = lid + i * 256;
-            out_bf16[c] = f32_to_bf16((acc[i] * rstd) * bf16_to_f32(norm_w[c]));
+            out_bf16[c] = f32_to_bf16((acc[i] * rstd) * bf16_to_f32(nwv[i]));
         }
     } else {
         #pragma unroll
@@ -2134,6 +2187,7 @@ __kernel void ink2_moe_reduce_sconv_attnres_m1(
     for (int s = 0; s < 8; ++s) w_r[s] = weights[s];
 
     float npv[9];
+    ushort cur_bv[9], npb_v[9];
     #pragma unroll
     for (int i = 0; i < 9; ++i) {
         int c = lid + i * 256;
@@ -2145,7 +2199,6 @@ __kernel void ink2_moe_reduce_sconv_attnres_m1(
         float p3 = (pos0 >= 3) ? bf16_to_f32(ring[(long)((pos0 - 3) & 15) * D + c]) : 0.0f;
         float p2 = (pos0 >= 2) ? bf16_to_f32(ring[(long)((pos0 - 2) & 15) * D + c]) : 0.0f;
         float p1 = (pos0 >= 1) ? bf16_to_f32(ring[(long)((pos0 - 1) & 15) * D + c]) : 0.0f;
-        if (q_idx == 0) ring[(long)(pos0 & 15) * D + c] = cur_b;
         float acc = bf16_to_f32(conv_w[(long)c * 4 + 0]) * p3;
         acc = fma(bf16_to_f32(conv_w[(long)c * 4 + 1]), p2, acc);
         acc = fma(bf16_to_f32(conv_w[(long)c * 4 + 2]), p1, acc);
@@ -2154,8 +2207,18 @@ __kernel void ink2_moe_reduce_sconv_attnres_m1(
         float a = bf16_to_f32(attn_out[c]);
         if (has_res) a = bf16_to_f32(residual[c]) + a;
         ushort npb = f32_to_bf16(a + y);
-        if (q_idx == 0) stack[(long)num_blocks * D + c] = npb;
+        cur_bv[i] = cur_b;
+        npb_v[i] = npb;
         npv[i] = bf16_to_f32(npb);
+    }
+    // Stores after all loads (see ink2_sconv_attn_res_m1).
+    if (q_idx == 0) {
+        #pragma unroll
+        for (int i = 0; i < 9; ++i) {
+            int c = lid + i * 256;
+            ring[(long)(pos0 & 15) * D + c] = cur_bv[i];
+            stack[(long)num_blocks * D + c] = npb_v[i];
+        }
     }
     if (!do_attn_res) return;
 
@@ -2164,32 +2227,37 @@ __kernel void ink2_moe_reduce_sconv_attnres_m1(
     #pragma unroll
     for (int i = 0; i < 9; ++i) qv[i] = q_ptr[lid + i * 256];
 
-    __local float s_sq[16], s_dot[16], s_logits[8], s_inv_rms[8], s_probs[8];
+    // All sources in one pass (no barrier per source; their loads overlap), then SG n reduces source n:
+    // same reduction order as a per-source loop. n_src <= INK2_AR_MAX_SRC (stack_buf_ holds 5 slots).
+    __local float s_sq[16], s_ar_sq[INK2_AR_MAX_SRC][16], s_ar_dot[INK2_AR_MAX_SRC][16], s_logits[8], s_inv_rms[8], s_probs[8];
     int n_src = num_blocks + 1;
-    for (int n = 0; n < n_src; ++n) {
-        float sq = 0.0f, dt = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 9; ++i) {
-            int c = lid + i * 256;
-            float x = (n < num_blocks) ? bf16_to_f32(stack[(long)n * D + c]) : npv[i];
-            sq = fma(x, x, sq);
-            dt = fma(qv[i], x, dt);
-        }
-        sq = sub_group_reduce_add(sq);
-        dt = sub_group_reduce_add(dt);
-        if (lane == 0) { s_sq[sg] = sq; s_dot[sg] = dt; }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (sg == 0) {
-            float tsq = sub_group_reduce_add(s_sq[lane]);
-            float tdt = sub_group_reduce_add(s_dot[lane]);
-            if (lane == 0) {
-                float rstd = rsqrt(fma(tsq, 1.0f / (float)D, eps));
-                s_inv_rms[n] = rstd;
-                s_logits[n] = tdt * rstd;
+    #pragma unroll
+    for (int n = 0; n < INK2_AR_MAX_SRC; ++n) {
+        if (n < n_src) {
+            float sq = 0.0f, dt = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 9; ++i) {
+                int c = lid + i * 256;
+                float x = (n < num_blocks) ? bf16_to_f32(stack[(long)n * D + c]) : npv[i];
+                sq = fma(x, x, sq);
+                dt = fma(qv[i], x, dt);
             }
+            sq = sub_group_reduce_add(sq);
+            dt = sub_group_reduce_add(dt);
+            if (lane == 0) { s_ar_sq[n][sg] = sq; s_ar_dot[n][sg] = dt; }
         }
-        barrier(CLK_LOCAL_MEM_FENCE);
     }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg < n_src) {
+        float tsq = sub_group_reduce_add(s_ar_sq[sg][lane]);
+        float tdt = sub_group_reduce_add(s_ar_dot[sg][lane]);
+        if (lane == 0) {
+            float rstd = rsqrt(fma(tsq, 1.0f / (float)D, eps));
+            s_inv_rms[sg] = rstd;
+            s_logits[sg] = tdt * rstd;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
     if (lid == 0) {
         float mx = s_logits[0];
         for (int n = 1; n < n_src; ++n) mx = fmax(mx, s_logits[n]);
@@ -2211,6 +2279,9 @@ __kernel void ink2_moe_reduce_sconv_attnres_m1(
         }
     }
     long out_off = (long)q_idx * D;
+    ushort nwv[9];
+    #pragma unroll
+    for (int i = 0; i < 9; ++i) nwv[i] = apply_norm ? norm_w[out_off + lid + i * 256] : (ushort)0;
     if (apply_norm) {
         float sq = 0.0f;
         #pragma unroll
@@ -2224,12 +2295,11 @@ __kernel void ink2_moe_reduce_sconv_attnres_m1(
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         float rstd = s_sq[0];
-        __global const ushort* nw = norm_w + out_off;
         __global ushort* dst = out_bf16 + out_off;
         #pragma unroll
         for (int i = 0; i < 9; ++i) {
             int c = lid + i * 256;
-            dst[c] = f32_to_bf16((acc[i] * rstd) * bf16_to_f32(nw[c]));
+            dst[c] = f32_to_bf16((acc[i] * rstd) * bf16_to_f32(nwv[i]));
         }
     } else {
         __global float* dst = out_fp32 + out_off;
@@ -2473,9 +2543,9 @@ __kernel void ink2_nvfp4_moe_w13_grouped(
             float8 xa = unpack_bf16_8(x_ptr[g * 2]);
             float8 xb = unpack_bf16_8(x_ptr[g * 2 + 1]);
             uint2 pk = wg_ptr[g]; float s = f16_e4m3((uint)sg_ptr[g]);
-            acc_g = fma(dot8(unpack_e2m1_8(pk.x), xa) + dot8(unpack_e2m1_8(pk.y), xb), s, acc_g);
+            acc_g = fma(ink2_e2m1_dot16(pk, xa, xb), s, acc_g);
             pk = wu_ptr[g]; s = f16_e4m3((uint)su_ptr[g]);
-            acc_u = fma(dot8(unpack_e2m1_8(pk.x), xa) + dot8(unpack_e2m1_8(pk.y), xb), s, acc_u);
+            acc_u = fma(ink2_e2m1_dot16(pk, xa, xb), s, acc_u);
         }
         float gv = bf16_round(sub_group_reduce_add(acc_g) * outer);
         float uv = bf16_round(sub_group_reduce_add(acc_u) * outer);
@@ -2491,15 +2561,15 @@ __kernel void ink2_nvfp4_moe_w13_grouped(
         for (int g0 = 0; g0 < n_grp; g0 += 16) {
             int g = g0 + lane;
             uint2 pkg = wg_ptr[g]; float sgv = f16_e4m3((uint)sg_ptr[g]);
-            float8 wga = unpack_e2m1_8(pkg.x), wgb = unpack_e2m1_8(pkg.y);
+            float16 wg16 = ink2_e2m1_dec16(pkg);
             uint2 pku = wu_ptr[g]; float suv = f16_e4m3((uint)su_ptr[g]);
-            float8 wua = unpack_e2m1_8(pku.x), wub = unpack_e2m1_8(pku.y);
+            float16 wu16 = ink2_e2m1_dec16(pku);
             float8 xa = unpack_bf16_8(xp0[g*2]), xb = unpack_bf16_8(xp0[g*2+1]);
-            g_0 = fma(dot8(wga, xa) + dot8(wgb, xb), sgv, g_0);
-            u_0 = fma(dot8(wua, xa) + dot8(wub, xb), suv, u_0);
+            g_0 = fma(ink2_dot16w(wg16, xa, xb), sgv, g_0);
+            u_0 = fma(ink2_dot16w(wu16, xa, xb), suv, u_0);
             xa = unpack_bf16_8(xp1[g*2]); xb = unpack_bf16_8(xp1[g*2+1]);
-            g_1 = fma(dot8(wga, xa) + dot8(wgb, xb), sgv, g_1);
-            u_1 = fma(dot8(wua, xa) + dot8(wub, xb), suv, u_1);
+            g_1 = fma(ink2_dot16w(wg16, xa, xb), sgv, g_1);
+            u_1 = fma(ink2_dot16w(wu16, xa, xb), suv, u_1);
         }
         float gv0 = bf16_round(sub_group_reduce_add(g_0) * outer), uv0 = bf16_round(sub_group_reduce_add(u_0) * outer);
         float gv1 = bf16_round(sub_group_reduce_add(g_1) * outer), uv1 = bf16_round(sub_group_reduce_add(u_1) * outer);
@@ -2519,18 +2589,18 @@ __kernel void ink2_nvfp4_moe_w13_grouped(
         for (int g0 = 0; g0 < n_grp; g0 += 16) {
             int g = g0 + lane;
             uint2 pkg = wg_ptr[g]; float sgv = f16_e4m3((uint)sg_ptr[g]);
-            float8 wga = unpack_e2m1_8(pkg.x), wgb = unpack_e2m1_8(pkg.y);
+            float16 wg16 = ink2_e2m1_dec16(pkg);
             uint2 pku = wu_ptr[g]; float suv = f16_e4m3((uint)su_ptr[g]);
-            float8 wua = unpack_e2m1_8(pku.x), wub = unpack_e2m1_8(pku.y);
+            float16 wu16 = ink2_e2m1_dec16(pku);
             float8 xa = unpack_bf16_8(xp0[g*2]), xb = unpack_bf16_8(xp0[g*2+1]);
-            g_0 = fma(dot8(wga, xa) + dot8(wgb, xb), sgv, g_0);
-            u_0 = fma(dot8(wua, xa) + dot8(wub, xb), suv, u_0);
+            g_0 = fma(ink2_dot16w(wg16, xa, xb), sgv, g_0);
+            u_0 = fma(ink2_dot16w(wu16, xa, xb), suv, u_0);
             xa = unpack_bf16_8(xp1[g*2]); xb = unpack_bf16_8(xp1[g*2+1]);
-            g_1 = fma(dot8(wga, xa) + dot8(wgb, xb), sgv, g_1);
-            u_1 = fma(dot8(wua, xa) + dot8(wub, xb), suv, u_1);
+            g_1 = fma(ink2_dot16w(wg16, xa, xb), sgv, g_1);
+            u_1 = fma(ink2_dot16w(wu16, xa, xb), suv, u_1);
             xa = unpack_bf16_8(xp2[g*2]); xb = unpack_bf16_8(xp2[g*2+1]);
-            g_2 = fma(dot8(wga, xa) + dot8(wgb, xb), sgv, g_2);
-            u_2 = fma(dot8(wua, xa) + dot8(wub, xb), suv, u_2);
+            g_2 = fma(ink2_dot16w(wg16, xa, xb), sgv, g_2);
+            u_2 = fma(ink2_dot16w(wu16, xa, xb), suv, u_2);
         }
         float gv0 = bf16_round(sub_group_reduce_add(g_0) * outer), uv0 = bf16_round(sub_group_reduce_add(u_0) * outer);
         float gv1 = bf16_round(sub_group_reduce_add(g_1) * outer), uv1 = bf16_round(sub_group_reduce_add(u_1) * outer);
@@ -2558,21 +2628,21 @@ __kernel void ink2_nvfp4_moe_w13_grouped(
         for (int g0 = 0; g0 < n_grp; g0 += 16) {
             int g = g0 + lane;
             uint2 pkg = wg_ptr[g]; float sgv = f16_e4m3((uint)sg_ptr[g]);
-            float8 wga = unpack_e2m1_8(pkg.x), wgb = unpack_e2m1_8(pkg.y);
+            float16 wg16 = ink2_e2m1_dec16(pkg);
             uint2 pku = wu_ptr[g]; float suv = f16_e4m3((uint)su_ptr[g]);
-            float8 wua = unpack_e2m1_8(pku.x), wub = unpack_e2m1_8(pku.y);
+            float16 wu16 = ink2_e2m1_dec16(pku);
             float8 xa = unpack_bf16_8(xp0[g*2]), xb = unpack_bf16_8(xp0[g*2+1]);
-            g_0 = fma(dot8(wga, xa) + dot8(wgb, xb), sgv, g_0);
-            u_0 = fma(dot8(wua, xa) + dot8(wub, xb), suv, u_0);
+            g_0 = fma(ink2_dot16w(wg16, xa, xb), sgv, g_0);
+            u_0 = fma(ink2_dot16w(wu16, xa, xb), suv, u_0);
             xa = unpack_bf16_8(xp1[g*2]); xb = unpack_bf16_8(xp1[g*2+1]);
-            g_1 = fma(dot8(wga, xa) + dot8(wgb, xb), sgv, g_1);
-            u_1 = fma(dot8(wua, xa) + dot8(wub, xb), suv, u_1);
+            g_1 = fma(ink2_dot16w(wg16, xa, xb), sgv, g_1);
+            u_1 = fma(ink2_dot16w(wu16, xa, xb), suv, u_1);
             xa = unpack_bf16_8(xp2[g*2]); xb = unpack_bf16_8(xp2[g*2+1]);
-            g_2 = fma(dot8(wga, xa) + dot8(wgb, xb), sgv, g_2);
-            u_2 = fma(dot8(wua, xa) + dot8(wub, xb), suv, u_2);
+            g_2 = fma(ink2_dot16w(wg16, xa, xb), sgv, g_2);
+            u_2 = fma(ink2_dot16w(wu16, xa, xb), suv, u_2);
             xa = unpack_bf16_8(xp3[g*2]); xb = unpack_bf16_8(xp3[g*2+1]);
-            g_3 = fma(dot8(wga, xa) + dot8(wgb, xb), sgv, g_3);
-            u_3 = fma(dot8(wua, xa) + dot8(wub, xb), suv, u_3);
+            g_3 = fma(ink2_dot16w(wg16, xa, xb), sgv, g_3);
+            u_3 = fma(ink2_dot16w(wu16, xa, xb), suv, u_3);
         }
         float gv0 = bf16_round(sub_group_reduce_add(g_0) * outer), uv0 = bf16_round(sub_group_reduce_add(u_0) * outer);
         if (lane == 0) Act[(long)r_0 * inter_size + j] = f32_to_bf16(swiglu_softcap(gv0, uv0, gate_cap, up_cap));
@@ -2639,8 +2709,7 @@ __kernel void ink2_nvfp4_moe_w2_grouped(
         for (int g0 = 0; g0 < n_grp; g0 += 8) {
             int g = g0 + lane8;
             uint2 pk = w_ptr[g]; float s = f16_e4m3((uint)s_ptr[g]);
-            acc = fma(dot8(unpack_e2m1_8(pk.x), unpack_bf16_8(a_ptr[g*2]))
-                    + dot8(unpack_e2m1_8(pk.y), unpack_bf16_8(a_ptr[g*2+1])), s, acc);
+            acc = fma(ink2_e2m1_dot16(pk, unpack_bf16_8(a_ptr[g*2]), unpack_bf16_8(a_ptr[g*2+1])), s, acc);
         }
         acc += intel_sub_group_shuffle_xor(acc, 4); acc += intel_sub_group_shuffle_xor(acc, 2); acc += intel_sub_group_shuffle_xor(acc, 1);
         if (lane8 == 0) Part[(long)route * N + n] = f32_to_bf16(acc * outer);
@@ -2655,9 +2724,9 @@ __kernel void ink2_nvfp4_moe_w2_grouped(
         for (int g0 = 0; g0 < n_grp; g0 += 8) {
             int g = g0 + lane8;
             uint2 pk = w_ptr[g]; float sc = f16_e4m3((uint)s_ptr[g]);
-            float8 wa = unpack_e2m1_8(pk.x), wb = unpack_e2m1_8(pk.y);
-            a0 = fma(dot8(wa, unpack_bf16_8(ap0[g*2])) + dot8(wb, unpack_bf16_8(ap0[g*2+1])), sc, a0);
-            a1 = fma(dot8(wa, unpack_bf16_8(ap1[g*2])) + dot8(wb, unpack_bf16_8(ap1[g*2+1])), sc, a1);
+            float16 w16 = ink2_e2m1_dec16(pk);
+            a0 = fma(ink2_dot16w(w16, unpack_bf16_8(ap0[g*2]), unpack_bf16_8(ap0[g*2+1])), sc, a0);
+            a1 = fma(ink2_dot16w(w16, unpack_bf16_8(ap1[g*2]), unpack_bf16_8(ap1[g*2+1])), sc, a1);
         }
         a0 += intel_sub_group_shuffle_xor(a0, 4); a0 += intel_sub_group_shuffle_xor(a0, 2); a0 += intel_sub_group_shuffle_xor(a0, 1);
         a1 += intel_sub_group_shuffle_xor(a1, 4); a1 += intel_sub_group_shuffle_xor(a1, 2); a1 += intel_sub_group_shuffle_xor(a1, 1);
@@ -2677,10 +2746,10 @@ __kernel void ink2_nvfp4_moe_w2_grouped(
         for (int g0 = 0; g0 < n_grp; g0 += 8) {
             int g = g0 + lane8;
             uint2 pk = w_ptr[g]; float sc = f16_e4m3((uint)s_ptr[g]);
-            float8 wa = unpack_e2m1_8(pk.x), wb = unpack_e2m1_8(pk.y);
-            a0 = fma(dot8(wa, unpack_bf16_8(ap0[g*2])) + dot8(wb, unpack_bf16_8(ap0[g*2+1])), sc, a0);
-            a1 = fma(dot8(wa, unpack_bf16_8(ap1[g*2])) + dot8(wb, unpack_bf16_8(ap1[g*2+1])), sc, a1);
-            a2 = fma(dot8(wa, unpack_bf16_8(ap2[g*2])) + dot8(wb, unpack_bf16_8(ap2[g*2+1])), sc, a2);
+            float16 w16 = ink2_e2m1_dec16(pk);
+            a0 = fma(ink2_dot16w(w16, unpack_bf16_8(ap0[g*2]), unpack_bf16_8(ap0[g*2+1])), sc, a0);
+            a1 = fma(ink2_dot16w(w16, unpack_bf16_8(ap1[g*2]), unpack_bf16_8(ap1[g*2+1])), sc, a1);
+            a2 = fma(ink2_dot16w(w16, unpack_bf16_8(ap2[g*2]), unpack_bf16_8(ap2[g*2+1])), sc, a2);
         }
         a0 += intel_sub_group_shuffle_xor(a0, 4); a0 += intel_sub_group_shuffle_xor(a0, 2); a0 += intel_sub_group_shuffle_xor(a0, 1);
         a1 += intel_sub_group_shuffle_xor(a1, 4); a1 += intel_sub_group_shuffle_xor(a1, 2); a1 += intel_sub_group_shuffle_xor(a1, 1);
@@ -2707,11 +2776,11 @@ __kernel void ink2_nvfp4_moe_w2_grouped(
         for (int g0 = 0; g0 < n_grp; g0 += 8) {
             int g = g0 + lane8;
             uint2 pk = w_ptr[g]; float sc = f16_e4m3((uint)s_ptr[g]);
-            float8 wa = unpack_e2m1_8(pk.x), wb = unpack_e2m1_8(pk.y);
-            a0 = fma(dot8(wa, unpack_bf16_8(ap0[g*2])) + dot8(wb, unpack_bf16_8(ap0[g*2+1])), sc, a0);
-            a1 = fma(dot8(wa, unpack_bf16_8(ap1[g*2])) + dot8(wb, unpack_bf16_8(ap1[g*2+1])), sc, a1);
-            a2 = fma(dot8(wa, unpack_bf16_8(ap2[g*2])) + dot8(wb, unpack_bf16_8(ap2[g*2+1])), sc, a2);
-            a3 = fma(dot8(wa, unpack_bf16_8(ap3[g*2])) + dot8(wb, unpack_bf16_8(ap3[g*2+1])), sc, a3);
+            float16 w16 = ink2_e2m1_dec16(pk);
+            a0 = fma(ink2_dot16w(w16, unpack_bf16_8(ap0[g*2]), unpack_bf16_8(ap0[g*2+1])), sc, a0);
+            a1 = fma(ink2_dot16w(w16, unpack_bf16_8(ap1[g*2]), unpack_bf16_8(ap1[g*2+1])), sc, a1);
+            a2 = fma(ink2_dot16w(w16, unpack_bf16_8(ap2[g*2]), unpack_bf16_8(ap2[g*2+1])), sc, a2);
+            a3 = fma(ink2_dot16w(w16, unpack_bf16_8(ap3[g*2]), unpack_bf16_8(ap3[g*2+1])), sc, a3);
         }
         a0 += intel_sub_group_shuffle_xor(a0, 4); a0 += intel_sub_group_shuffle_xor(a0, 2); a0 += intel_sub_group_shuffle_xor(a0, 1);
         if (lane8 == 0) Part[(long)r_0 * N + n] = f32_to_bf16(a0 * outer);
@@ -3283,12 +3352,6 @@ inline int8 ink2_nvfp4_b16(uint2 w, uint s_code) {
 // accumulator by INK2_NV_F16_UNSCALE = 2^-14 first (exact).
 #define INK2_NV_F16_UNSCALE 6.103515625e-05f   /* 2^-14 */
 inline int ink2_nv_kperm(int j) { return (j & ~7) | ((j & 3) << 1) | ((j >> 2) & 1); }   // physical -> logical
-inline uint4 ink2_e2m1_pairs(uint x) {
-    return (uint4)(((x << 9) & 0x0E000E00u) | ((x << 12) & 0x80008000u),
-                   ((x << 5) & 0x0E000E00u) | ((x << 8) & 0x80008000u),
-                   ((x << 1) & 0x0E000E00u) | ((x << 4) & 0x80008000u),
-                   ((x >> 3) & 0x0E000E00u) | ( x       & 0x80008000u));
-}
 inline int8 ink2_nvfp4_b16_f16(uint2 w, uint s_code) {
     half s = as_half((ushort)(((s_code & 0x7Fu) << 7) | ((s_code & 0x80u) << 8))) * (half)16384.0f;
     half2 s2 = (half2)(s);
@@ -3779,4 +3842,164 @@ __kernel void ink2_prologue_kv_par(
         cache[((long)h * kv_cap + slot) * 128 + d] = f32_to_bf16(y * mult);
         p3 = p2; p2 = p1; p1 = cur;
     }
+}
+
+// ============================================================================
+// 40. Decode / verify (M <= 16) attention. One WG per (KV head, [split,] query row): the 3 GQA query heads
+// share every K/V load; 16 SGs split the key range and walk it 8 keys at a time with all loads issued up
+// front (the per-key dependent chains of ink2_rel_attn_local_1pass / ink2_rel_attn_splitkv were latency
+// bound). Merge over SGs in the exp2 domain. Row m depends only on row m (M-invariant, ADR-005).
+// 256-GRF module only (occupancy is not the limit; the 8-key batch spills at 128 GRF).
+// ============================================================================
+#define INK2_LD_SG 16
+#define INK2_LD_KB 8
+
+// Keys [ks, ke) of KV head hkv for query row m (3 heads): online softmax state in the exp2 domain.
+// Relative bias for dist < 1024. slot = kp % kv_cap (local ring) or kp (global cache).
+inline void ink2_attn_dec_walk(
+    __global const ushort* q_in, __global const ushort* k_cache, __global const ushort* v_cache,
+    __global const ushort* rel_bias, int m, int hkv, int q_pos, int ks, int ke, int kv_cap, int is_local,
+    float* m_i, float* l_i, float8* acc
+) {
+    const int lane = get_sub_group_local_id();
+    const float qk_scale_log2 = 0.08838834764831845f * 1.4426950408889634f;
+    const float LOG2E = 1.4426950408889634f;
+    float8 qv[3];
+    #pragma unroll
+    for (int g = 0; g < 3; ++g) {
+        qv[g] = unpack_bf16_8(((__global const uint4*)(q_in + ((long)m * 24 + hkv * 3 + g) * 128))[lane]) * qk_scale_log2;
+        m_i[g] = -INFINITY; l_i[g] = 0.0f; acc[g] = (float8)(0.0f);
+    }
+    __global const ushort* rb = rel_bias + ((long)m * 24 + hkv * 3) * 1024;
+    __global const uint4* kbase = (__global const uint4*)(k_cache + (long)hkv * kv_cap * 128);
+    __global const uint4* vbase = (__global const uint4*)(v_cache + (long)hkv * kv_cap * 128);
+    for (int k0 = ks; k0 < ke; k0 += INK2_LD_KB) {
+        uint4 kr[INK2_LD_KB], vr[INK2_LD_KB];
+        #pragma unroll
+        for (int j = 0; j < INK2_LD_KB; ++j) {
+            int kp = min(k0 + j, ke - 1);
+            long row = (long)(is_local ? kp % kv_cap : kp) * 16 + lane;
+            kr[j] = kbase[row];
+            vr[j] = vbase[row];
+        }
+        #pragma unroll
+        for (int g = 0; g < 3; ++g) {
+            float s[INK2_LD_KB];
+            float bmax = -INFINITY;
+            #pragma unroll
+            for (int j = 0; j < INK2_LD_KB; ++j) {
+                int kp = k0 + j;
+                int dist = q_pos - kp;
+                float d = sub_group_reduce_add(dot8(qv[g], unpack_bf16_8(kr[j])));
+                if (dist < 1024) d += bf16_to_f32(rb[g * 1024 + max(dist, 0)]) * LOG2E;
+                s[j] = (kp < ke) ? d : -INFINITY;
+                bmax = fmax(bmax, s[j]);
+            }
+            float m_new = fmax(m_i[g], bmax);
+            float alpha = native_exp2(m_i[g] - m_new);
+            float8 a = acc[g] * alpha;
+            float l = l_i[g] * alpha;
+            #pragma unroll
+            for (int j = 0; j < INK2_LD_KB; ++j) {
+                float p = native_exp2(s[j] - m_new);
+                l += p;
+                a = fma(unpack_bf16_8(vr[j]), (float8)(p), a);
+            }
+            acc[g] = a; l_i[g] = l; m_i[g] = m_new;
+        }
+    }
+}
+
+// Merges the 16 SG states of the WG; thread t < 384 gets head g = t / 128, dim d = t % 128:
+// *o = normalized output, *lse = natural-log LSE (-inf when the WG saw no key).
+#define INK2_ATTN_DEC_MERGE(BODY)                                                                            \
+    __local float s_acc[INK2_LD_SG][3][128];                                                                 \
+    __local float s_m[INK2_LD_SG][3];                                                                        \
+    __local float s_l[INK2_LD_SG][3];                                                                        \
+    {                                                                                                        \
+        int sg_ = get_sub_group_id(), lane_ = get_sub_group_local_id();                                      \
+        _Pragma("unroll") for (int g = 0; g < 3; ++g) {                                                      \
+            vstore8(acc[g], 0, &s_acc[sg_][g][lane_ * 8]);                                                   \
+            if (lane_ == 0) { s_m[sg_][g] = m_i[g]; s_l[sg_][g] = l_i[g]; }                                  \
+        }                                                                                                    \
+    }                                                                                                        \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                                            \
+    for (int t = get_local_id(0); t < 3 * 128; t += 256) {                                                   \
+        int g = t >> 7, d = t & 127;                                                                         \
+        float mx = -INFINITY;                                                                                \
+        _Pragma("unroll") for (int s = 0; s < INK2_LD_SG; ++s) mx = fmax(mx, s_m[s][g]);                     \
+        float L = 0.0f, o = 0.0f;                                                                            \
+        _Pragma("unroll") for (int s = 0; s < INK2_LD_SG; ++s) {                                             \
+            if (s_m[s][g] > -INFINITY) {                                                                     \
+                float w = native_exp2(s_m[s][g] - mx);                                                       \
+                L = fma(s_l[s][g], w, L);                                                                    \
+                o = fma(s_acc[s][g][d], w, o);                                                               \
+            }                                                                                                \
+        }                                                                                                    \
+        o = (L > 0.0f) ? o / L : 0.0f;                                                                       \
+        float lse = (L > 0.0f) ? (mx + native_log2(L)) * 0.6931471805599453f : -INFINITY;                   \
+        BODY                                                                                                 \
+    }
+
+// Local SWA (<= 1024 keys on the ring) + output gate + sink. Grid: (8, M) WGs of 256 threads.
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void ink2_local_attn_dec(
+    __global const ushort* q_in,      // [M, 24, 128]
+    __global const ushort* k_cache,   // [8, kv_cap, 128]
+    __global const ushort* v_cache,
+    __global const ushort* rel_bias,  // [M, 24, 1024]
+    __global const ushort* qside_in,  // [M, 6552]
+    __global ushort*       out,       // [M, 24 * 128]
+    __global const int*    pos_ptr,
+    const int kv_cap
+) {
+    const int hkv = get_group_id(0);
+    const int m = get_group_id(1);
+    const int q_pos = pos_ptr[0] + m;
+    const int k_min = max(0, q_pos - 1023);
+    const int ks = k_min + get_sub_group_id() * 64;
+    const int ke = min(q_pos + 1, ks + 64);
+    float m_i[3], l_i[3];
+    float8 acc[3];
+    ink2_attn_dec_walk(q_in, k_cache, v_cache, rel_bias, m, hkv, q_pos, ks, ke, kv_cap, 1, m_i, l_i, acc);
+    INK2_ATTN_DEC_MERGE({
+        int hq = hkv * 3 + g;
+        float gt = bf16_to_f32(qside_in[(long)m * 6552 + 3456 + (long)hq * 128 + d]);
+        float sk = bf16_to_f32(qside_in[(long)m * 6552 + 6528 + hq]);
+        out[((long)m * 24 + hq) * 128 + d] = f32_to_bf16((o * sigmoid_f32(gt)) * sigmoid_f32(lse - sk));
+    })
+}
+
+// Global split-KV partials for ink2_rel_attn_combine_gate_sink (same o_part / lse_part layout as
+// ink2_rel_attn_splitkv). Grid: (8, num_splits, M) WGs of 256 threads.
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void ink2_global_attn_dec_split(
+    __global const ushort* q_in,      // [M, 24, 128]
+    __global const ushort* k_cache,   // [8, kv_cap, 128]
+    __global const ushort* v_cache,
+    __global const ushort* rel_bias,  // [M, 24, 1024]
+    __global float*        o_part,    // [M, num_splits, 24, 128]
+    __global float*        lse_part,  // [M, num_splits, 24]
+    __global const int*    pos_ptr,
+    const int num_splits,
+    const int kv_cap
+) {
+    const int hkv = get_group_id(0);
+    const int sp = get_group_id(1);
+    const int m = get_group_id(2);
+    const int q_pos = pos_ptr[0] + m;
+    const int chunk = (q_pos + num_splits) / num_splits;       // ceil((q_pos + 1) / num_splits)
+    const int sg_chunk = (chunk + INK2_LD_SG - 1) / INK2_LD_SG;
+    const int ws = sp * chunk;
+    const int we = min(q_pos + 1, ws + chunk);
+    const int ks = ws + get_sub_group_id() * sg_chunk;
+    const int ke = min(we, ks + sg_chunk);
+    float m_i[3], l_i[3];
+    float8 acc[3];
+    ink2_attn_dec_walk(q_in, k_cache, v_cache, rel_bias, m, hkv, q_pos, ks, ke, kv_cap, 0, m_i, l_i, acc);
+    INK2_ATTN_DEC_MERGE({
+        long p_idx = ((long)m * num_splits + sp) * 24 + hkv * 3 + g;
+        o_part[p_idx * 128 + d] = o;
+        if (d == 0) lse_part[p_idx] = lse;
+    })
 }
