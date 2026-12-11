@@ -3079,15 +3079,34 @@ private:
         }
     }
 
+    // Engine helpers that also work on the TP2 group (sum / sync over both ranks).
+    uint64_t graph_records_any_() const {
+        if constexpr (std::is_same_v<EngineT, xe2::Qwen4TPGroup>) {
+            uint64_t n = 0;
+            for (const auto& l : engine_.l0s_) n += l->records_;
+            return n;
+        } else {
+            return engine_.graph_records();
+        }
+    }
+    void sync_replay_queue_any_() {
+        if constexpr (std::is_same_v<EngineT, xe2::Qwen4TPGroup>) {
+            for (auto& l : engine_.l0s_) l->sync_queue();
+        } else {
+            engine_.sync_replay_queue();
+        }
+    }
+
     bool run_dflash_round(std::vector<std::shared_ptr<Job>>& active, const std::vector<size_t>& indices,
-                          std::vector<int>& free_slots) requires std::is_same_v<EngineT, xe2::Qwen4Engine> {
+                          std::vector<int>& free_slots)
+        requires (std::is_same_v<EngineT, xe2::Qwen4Engine> || std::is_same_v<EngineT, xe2::Qwen4TPGroup>) {
         const int slots = (int)indices.size();
         if (slots < 1 || slots > xe2::kSwarmMaxSlots) return false;
         const int drafting_slots = (int)std::count_if(indices.begin(), indices.end(),
                                                       [&](size_t i) { return active[i]->dflash != nullptr; });
         if (!drafting_slots) return false;
 
-        const uint64_t rec0 = engine_.graph_records();
+        const uint64_t rec0 = graph_records_any_();
         const auto t_round0 = std::chrono::steady_clock::now();
 
         constexpr int max_rows = xe2::kMaxMultiSlotVerifyM;
@@ -3143,7 +3162,7 @@ private:
         }
         if (any_async_propose) {
             // Completing all submitted propose graphs also completes any deferred commit/ingest ahead of them.
-            engine_.sync_replay_queue();
+            sync_replay_queue_any_();
         } else if (!any_propose_ran) {
             // No propose ran on the replay queue: drain any deferred commit/ingest before target verify.
             engine_.drain_deferred();
@@ -3281,7 +3300,7 @@ private:
             const double verify_ms = std::chrono::duration<double, std::milli>(t_ver1 - t_ver0).count();
             const double fixed_ms = std::chrono::duration<double, std::milli>((t_ver0 - t_round0) + (t_round1 - t_ver1)).count();
             // A step that recorded a command list is not a timing sample.
-            if (engine_.graph_records() == rec0) active[indices[0]]->dflash->verify_cost().observe(rows, verify_ms, fixed_ms);
+            if (graph_records_any_() == rec0) active[indices[0]]->dflash->verify_cost().observe(rows, verify_ms, fixed_ms);
         }
         // Deferred commits/ingests stay pipelined on the replay queue into the next round's propose_submit();
         // finish_job / admission / prefill / non-DFlash fallback drain explicitly when leaving DFlash rounds.
@@ -4097,7 +4116,7 @@ private:
                     continue;
                 }
             }
-            if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+            if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine> || std::is_same_v<EngineT, xe2::Qwen4TPGroup>) {
                 if (drafters_[0] && run_dflash_round(active, dec_indices, free_slots)) continue;
             }
             engine_.drain_deferred();
