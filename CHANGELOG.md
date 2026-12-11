@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Changed
+- **Inkling-2-Mini prefill and decode speed (`inkling2_loop`).** Prompt chunks (M > 16) run on XMX: grouped MoE GEMMs (NVFP4 through FP16 DPAS with exact dequantized weights, MXFP8 through BF16 DPAS), flash attention, and the QKV, output, router and loop-controller projections; prompt chunks default to 2048 rows (`--prefill-chunk` up to 2048). Decode and DSpark verify (M <= 16) get new attention, NVFP4 GEMV, AttnRes, controller, router and argmax kernels, each row independent of M (ADR-005: greedy `--dspark 5` output equals serial). Arc Pro B65, 32k real prompt, `--dspark 5`, model-card sampling: prefill 84.5 -> 1763.7 tok/s, decode 28.9 -> 52.4 tok/s. `inkling2_ops` goes from 41 to 63 kernels (0 spills), so this needs a rebuilt `inkling2_ops` / `inkling2_ops_decode128` module.
+
+---
+
 ## [0.14.1] - 2026-12-11
 
 > **Binary-only stability & bugfix release — zero kernel pack rebuild required:** reuses the verified `v0.14.0` 78-file AOT kernel pack (`xe-serve-kernels-v0.14.0.tar.gz`, SHA-256 `bf2708b37bb85fe5dec639e72528fc4a7d181d0c701989f335736b4847f13133`). Existing `v0.14.0` users only need to rebuild or update the `xe-serve` binary (`./install.sh --install-bin`).
