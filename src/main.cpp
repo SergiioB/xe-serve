@@ -3263,7 +3263,22 @@ private:
 
             if (!j.req.structured) j.thinking_budget.apply_verify(tokens.data() + draft.row + 1, accepted, bonus);
             auto& live = slot_live_[j.slot_id];
-            const int n_commit = 1 + accepted;
+            int n_commit = 1 + accepted;
+            {
+                // XE_DFLASH_COMMIT_TO_STOP=0 restores the old behaviour (commit the whole accepted span).
+                static const bool commit_to_stop = [] {
+                    const char* e = std::getenv("XE_DFLASH_COMMIT_TO_STOP");
+                    return !(e && std::string(e) == "0");
+                }();
+                if (commit_to_stop) {
+                    for (int d = 0; d < accepted; ++d) {
+                        const int token = tokens[draft.row + d + 1];
+                        const bool eos = j.req.stop_on_eos && eos_ids_.count(token) > 0;
+                        const bool length = j.completion_tokens + d + 1 >= j.req.max_tokens;
+                        if (eos || length) { n_commit = d + 1; break; }
+                    }
+                }
+            }
             engine_.select_slot(j.slot_id);
             const bool defer = j.dflash && j.dflash->async_commit();
             engine_.commit_verify(tokens.data() + draft.row, j.cur_pos, n_commit, defer, draft.row);
@@ -3288,7 +3303,9 @@ private:
                                     (d == accepted && j.cur_pos >= engine_.max_seq_);
                 if (eos || !keep || length) {
                     // A client may stop in the middle of a verified span. Never reuse its undelivered suffix.
-                    if (d < accepted || (!keep && !eos)) live.invalidate();
+                    // Committed (fed) tokens are the emitted ones before index n_commit - 1; reuse is safe when
+                    // nothing past the final emitted token was fed.
+                    if (n_commit > d + 1 || (!keep && !eos)) live.invalidate();
                     j.finish_reason = !eos && length ? "length" : "stop";
                     finished[i] = true;
                     break;
