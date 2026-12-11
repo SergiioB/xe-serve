@@ -30,12 +30,13 @@ TARGETS = [
     ("xe2_ops", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      64, True, None),
+    # 47 = 41 + 6 prefill MoE kernels (ink2_moe_sort_xmx, ink2_moe_gather_rows, NVFP4/MXFP8 W13/W2 XMX GEMMs).
     ("inkling2_ops", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     41, True, None),
+     47, True, None),
     ("inkling2_ops_decode128", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     41, False, (
+     47, False, (
          "ink2_embed_norm", "ink2_rms_norm", "ink2_pair_rms_norm", "ink2_blend_rms_norm", "ink2_msg_pair_rms",
          "ink2_attn_res", "ink2_attn_prologue_all", "ink2_rel_attn_", "ink2_sconv_", "ink2_moe_reduce_sconv",
          "ink2_bf16_gemv_f32", "ink2_ctrl_down_bf16", "ink2_ctrl_up_f32", "ink2_router_topk",

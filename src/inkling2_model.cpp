@@ -4,6 +4,7 @@
 #include "inkling2_model.hpp"
 #include "json_mini.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -183,6 +184,12 @@ void Inkling2Engine::load_kernels(const std::string& kernel_dir) {
     k_bf16_xmx_f32_     = l0_.get_kernel(mod_, "ink2_bf16_xmx_f32");
     k_qkv_xmx_fused_    = l0_.get_kernel(mod_, "ink2_qkv_xmx_fused");
     k_copy_tap_         = l0_.get_kernel(mod_, "ink2_copy_tap");
+    k_moe_sort_xmx_     = l0_.get_kernel(mod_, "ink2_moe_sort_xmx");
+    k_moe_gather_rows_  = l0_.get_kernel(mod_, "ink2_moe_gather_rows");
+    k_nvfp4_w13_xmx_    = l0_.get_kernel(mod_, "ink2_nvfp4_moe_w13_xmx");
+    k_nvfp4_w2_xmx_     = l0_.get_kernel(mod_, "ink2_nvfp4_moe_w2_xmx");
+    k_mxfp8_w13_xmx_    = l0_.get_kernel(mod_, "ink2_mxfp8_moe_w13_xmx");
+    k_mxfp8_w2_xmx_     = l0_.get_kernel(mod_, "ink2_mxfp8_moe_w2_xmx");
     k_router_topk_    = l0_.get_kernel(mod_, "ink2_router_topk");
     k_nvfp4_w13_      = l0_.get_kernel(mod_, "ink2_nvfp4_moe_w13_swiglu");
     k_mxfp8_w13_      = l0_.get_kernel(mod_, "ink2_mxfp8_moe_w13_swiglu");
@@ -571,6 +578,11 @@ void Inkling2Engine::alloc_state_and_scratch() {
     moe_act_       = l0_.alloc_device((size_t)max_m_ * 8 * 1152 * 2);
     moe_w2_part_   = l0_.alloc_device((size_t)max_m_ * 8 * D * 2);
     moe_out_       = l0_.alloc_device((size_t)max_m_ * D * 2);
+    moe_xmx_sorted_ = l0_.alloc_device((size_t)max_m_ * 8 * sizeof(int));
+    moe_xmx_tiles_  = l0_.alloc_device((size_t)(max_m_ * 8 / 32 + 128) * 4 * sizeof(int));
+    moe_xmx_ntiles_ = l0_.alloc_device(sizeof(int));
+    moe_xmx_xg_     = l0_.alloc_device((size_t)max_m_ * 8 * D * 2);
+    moe_xmx_act_    = l0_.alloc_device((size_t)max_m_ * 8 * 1152 * 2);
     logits_buf_      = l0_.alloc_device((size_t)16 * cfg_.unpadded_vocab_size * 4);
     target_taps_buf_ = l0_.alloc_device((size_t)max_m_ * 4 * D * 2);
 }
@@ -792,7 +804,40 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
                        moe_sorted_routes_, moe_num_unique_, M * 8);
         }
 
-        if (!lw.is_mxfp8) {
+        if (M > 16) {
+            // Prompt chunk: routes sorted by expert, XMX grouped GEMMs (each expert read once per 32-route tile).
+            const int n_routes = M * 8;
+            const uint32_t max_tiles = (uint32_t)(n_routes / 32 + 128);
+            const bool nv = !lw.is_mxfp8;
+            l0_.launch(k_moe_sort_xmx_, 1, 1, 1, 512, 1, 1,
+                       router_ids_, moe_xmx_sorted_, moe_xmx_tiles_, moe_xmx_ntiles_, n_routes);
+            l0_.launch(k_moe_gather_rows_, (uint32_t)n_routes, 1, 1, 32, 1, 1,
+                       mlp_in_bf16_, moe_xmx_sorted_, moe_xmx_xg_, D);
+            l0_.launch(nv ? k_nvfp4_w13_xmx_ : k_mxfp8_w13_xmx_, (uint32_t)(2 * 1152 / 32), max_tiles, 1, 16, 1, 1,
+                       moe_xmx_xg_, moe_xmx_tiles_, moe_xmx_ntiles_,
+                       lw.w13_w, lw.w13_s, nv ? lw.w13_outer : dummy_dev_, moe_xmx_act_,
+                       n_routes, 1152, D, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap);
+            l0_.launch(nv ? k_nvfp4_w2_xmx_ : k_mxfp8_w2_xmx_, (uint32_t)(D / 32), max_tiles, 1, 16, 1, 1,
+                       moe_xmx_act_, moe_xmx_tiles_, moe_xmx_ntiles_, moe_xmx_sorted_,
+                       lw.w2_w, lw.w2_s, nv ? lw.w2_outer : dummy_dev_, moe_w2_part_,
+                       n_routes, D, 1152);
+            l0_.launch(kd(k_moe_reduce_sconv_, k_moe_reduce_sconv_128_), (uint32_t)((D + 255) / 256), 1, 1, 256, 1, 1,
+                       moe_w2_part_, router_w_, lw.mlp_sconv_w, v.mlp_ring, next_partial,
+                       attn_out_buf_, residual_ptr, pos_dev_, M, D, has_res);
+            if (!next_restarts) {
+                l0_.launch(kd(k_attn_res_, k_attn_res_128_), (uint32_t)next_q, (uint32_t)M, 1, 256, 1, 1,
+                           stack_buf_, next_partial, dummy_dev_,
+                           next_query_ptr, next_norm_ptr,
+                           inputs_bf16_, inputs_fp32_,
+                           stack_stride_elems, M, D,
+                           num_blocks, 0, 1, next_apply_norm, eps);
+                if (!is_last_visit) {
+                    inputs_is_fp32 = (next_apply_norm == 0);
+                    cur_inputs_ptr = inputs_is_fp32 ? inputs_fp32_ : inputs_bf16_;
+                    inputs_valid = true;
+                }
+            }
+        } else if (!lw.is_mxfp8) {
             if (use_grouped) {
                 l0_.launch(k_nvfp4_w13_grp_, 1152 / 4, max_u, 1, 64, 1, 1,
                            mlp_in_bf16_, moe_unique_exp_, moe_exp_start_, moe_exp_len_,
@@ -928,7 +973,15 @@ void Inkling2Engine::forward_batch(const int* tok_ids, const int* positions, int
     l0_.h2d(pos_dev_, &pos, sizeof(int));
 
     int graph_key = (M << 2) | (all_logits ? 2 : 0) | (capture_taps ? 1 : 0);
-    if (use_graph_replay_ && M <= 16) {
+    if (l0_.ts_enabled_) {  // XE_SERVE_TS_PROFILE=1: per-kernel GPU times, eager (no graph replay)
+        l0_.sync();
+        l0_.ts_begin();
+        auto t0 = std::chrono::steady_clock::now();
+        encode_forward(M, all_logits, capture_taps);
+        l0_.sync();
+        std::string tag = "inkling2 M=" + std::to_string(M) + " pos=" + std::to_string(pos);
+        l0_.ts_dump(tag.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    } else if (use_graph_replay_ && M <= 16) {
         l0_.sync();
         auto it = replay_graphs_.find(graph_key);
         if (it == replay_graphs_.end()) {

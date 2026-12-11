@@ -3186,3 +3186,199 @@ __kernel void ink2_copy_tap(
         dp[c] = sp[c];
     }
 }
+
+// ============================================================================
+// 36. Prefill MoE (M > 16): routes sorted by expert, gathered rows, XMX grouped GEMMs.
+// The M <= 16 decode/verify kernels above are untouched (M-invariant, ADR-005); these run only
+// for prompt chunks, where each expert's weights are read once per 32-route tile.
+// ============================================================================
+
+#define INK2_XT 32   // routes per tile (4 x 8-row DPAS A tiles)
+
+// One WG of 512 threads (the 256-GRF limit). sorted[i] = original route (m * 8 + slot); tiles[t] = (expert, row0, count).
+// Order inside one expert depends on atomics; every output element is computed independently, so
+// the values do not depend on it.
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void ink2_moe_sort_xmx(
+    __global const int* router_ids,   // [n_routes]
+    __global int*       sorted,       // [n_routes]
+    __global int4*      tiles,        // [n_routes / 32 + 128]
+    __global int*       n_tiles,      // [1]
+    const int n_routes
+) {
+    int lid = get_local_id(0);
+    __local int s_cnt[128];
+    __local int s_off[128];
+    __local int s_toff[128];
+    if (lid < 128) s_cnt[lid] = 0;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int r = lid; r < n_routes; r += 512) atomic_inc(&s_cnt[router_ids[r]]);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid == 0) {
+        int off = 0, toff = 0;
+        for (int e = 0; e < 128; ++e) {
+            int c = s_cnt[e];
+            s_off[e] = off;
+            s_toff[e] = toff;
+            off += c;
+            toff += (c + INK2_XT - 1) / INK2_XT;
+        }
+        n_tiles[0] = toff;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 128) {
+        int c = s_cnt[lid];
+        int base = s_off[lid];
+        int t0 = s_toff[lid];
+        for (int t = 0; t * INK2_XT < c; ++t) {
+            tiles[t0 + t] = (int4)(lid, base + t * INK2_XT, min(INK2_XT, c - t * INK2_XT), 0);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int r = lid; r < n_routes; r += 512) {
+        int pos = atomic_inc(&s_off[router_ids[r]]);
+        sorted[pos] = r;
+    }
+}
+
+// Xg[i] = X[sorted[i] / 8]  (K = 2304 BF16 = 288 uint4 per row). Grid: (n_routes) WGs of 32 threads.
+__kernel void ink2_moe_gather_rows(
+    __global const uint4* X,
+    __global const int*   sorted,
+    __global uint4*       Xg,
+    const int K
+) {
+    int i = get_group_id(0);
+    int tok = sorted[i] >> 3;
+    int nu = K >> 3;
+    for (int u = get_local_id(0); u < nu; u += get_local_size(0))
+        Xg[(long)i * nu + u] = X[(long)tok * nu + u];
+}
+
+// 16 NVFP4 weights (8 bytes, one E4M3 scale) -> DPAS B operand (16 BF16, K pairs per int).
+// e2m1 * e4m3 has at most 6 significant bits, so the BF16 value is exact (truncation = rounding); outer_scale (with 2^22)
+// is applied to the accumulator, as in the M-invariant kernels.
+inline int8 ink2_nvfp4_b16(uint2 w, uint s_code) {
+    float s = f16_e4m3(s_code);
+    float8 lo = unpack_e2m1_8(w.x) * s;
+    float8 hi = unpack_e2m1_8(w.y) * s;
+    return as_int8((ushort16)(convert_ushort8(as_uint8(lo) >> 16), convert_ushort8(as_uint8(hi) >> 16)));
+}
+
+// 16 MXFP8 weights (16 bytes) with their E8M0 scale -> DPAS B operand (exact: 4 significant bits).
+inline int8 ink2_mxfp8_b16(uint4 w, uint s_code) {
+    float s = mxfp8_scale(s_code);
+    float8 lo = unpack_e4m3_8(w.lo) * s;
+    float8 hi = unpack_e4m3_8(w.hi) * s;
+    return as_int8((ushort16)(convert_ushort8(as_uint8(lo) >> 16), convert_ushort8(as_uint8(hi) >> 16)));
+}
+
+// C tile [32 routes x 32 weight rows] of one expert: A = gathered rows A_g [n_routes, K] (BF16, row-major),
+// B = 32 rows of the expert's weight. acc[nb][i]: element r = route row0 + 8i + r, lane = weight row n0 + 16nb + lane.
+#define INK2_XMX_TILE_LOOP(FMT)                                                                              \
+    for (int k0 = 0; k0 < K; k0 += 32) {                                                                     \
+        int8 b[2][2];                                                                                        \
+        _Pragma("unroll") for (int nb = 0; nb < 2; ++nb) {                                                   \
+            long row = wrow0 + nb * 16 + lane;                                                               \
+            FMT                                                                                              \
+        }                                                                                                    \
+        _Pragma("unroll") for (int i = 0; i < 4; ++i) {                                                      \
+            ushort a[16];                                                                                    \
+            intel_sub_group_2d_block_read_16b_8r16x2c((__global void*)A_g, K * 2, n_routes, K * 2,           \
+                                                      (int2)(k0, row0 + 8 * i), a);                          \
+            short8 a0 = as_short8(vload8(0, a)), a1 = as_short8(vload8(1, a));                               \
+            _Pragma("unroll") for (int nb = 0; nb < 2; ++nb) {                                               \
+                acc[nb][i] = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b[nb][0], acc[nb][i]);             \
+                acc[nb][i] = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b[nb][1], acc[nb][i]);             \
+            }                                                                                                \
+        }                                                                                                    \
+    }
+
+#define INK2_NVFP4_B                                                                                         \
+    { uint4 w = vload4(0, (__global const uint*)(W + row * (K >> 1) + (k0 >> 1)));                           \
+      uchar2 s2 = vload2(0, S + row * (K >> 4) + (k0 >> 4));                                                 \
+      b[nb][0] = ink2_nvfp4_b16(w.lo, s2.s0); b[nb][1] = ink2_nvfp4_b16(w.hi, s2.s1); }
+
+#define INK2_MXFP8_B                                                                                         \
+    { uint8 w = vload8(0, (__global const uint*)(W + row * K + k0));                                         \
+      uint s = (uint)S[row * (K >> 5) + (k0 >> 5)];                                                          \
+      b[nb][0] = ink2_mxfp8_b16(w.lo, s); b[nb][1] = ink2_mxfp8_b16(w.hi, s); }
+
+// W13 (gate/up rows interleaved) + softcapped SwiGLU -> Act_g [n_routes, inter] in sorted order.
+// Grid: (2 * inter / 32 = 72, max_tiles) WGs of 16 threads.
+#define INK2_W13_XMX(NAME, FMT, IS_NV)                                                                       \
+__attribute__((intel_reqd_sub_group_size(16)))                                                               \
+__kernel void NAME(                                                                                          \
+    __global const ushort* A_g, __global const int4* tiles, __global const int* n_tiles,                     \
+    __global const uchar* W, __global const uchar* S, __global const float* outer_scale,                     \
+    __global ushort* Act_g, const int n_routes, const int inter_size, const int K,                           \
+    const float gate_cap, const float up_cap                                                                 \
+) {                                                                                                          \
+    int t = get_group_id(1);                                                                                 \
+    if (t >= n_tiles[0]) return;                                                                             \
+    int4 tl = tiles[t];                                                                                      \
+    int expert = tl.x, row0 = tl.y, cnt = tl.z;                                                              \
+    int lane = get_sub_group_local_id();                                                                     \
+    int n0 = get_group_id(0) * 32;                                                                           \
+    long wrow0 = (long)expert * (2 * inter_size) + n0;                                                       \
+    float8 acc[2][4];                                                                                        \
+    _Pragma("unroll") for (int nb = 0; nb < 2; ++nb)                                                         \
+        _Pragma("unroll") for (int i = 0; i < 4; ++i) acc[nb][i] = (float8)(0.0f);                           \
+    INK2_XMX_TILE_LOOP(FMT)                                                                                  \
+    float outer = IS_NV ? outer_scale[expert] : 1.0f;                                                        \
+    _Pragma("unroll") for (int nb = 0; nb < 2; ++nb) {                                                       \
+        int j = (n0 + nb * 16 + lane) >> 1;                                                                  \
+        _Pragma("unroll") for (int i = 0; i < 4; ++i) {                                                      \
+            _Pragma("unroll") for (int r = 0; r < 8; ++r) {                                                  \
+                float g = acc[nb][i][r];                                                                     \
+                float u = intel_sub_group_shuffle(g, (uint)(lane | 1));                                      \
+                int rr = 8 * i + r;                                                                          \
+                if (!(lane & 1) && rr < cnt) {                                                               \
+                    float gv = bf16_round(IS_NV ? g * outer : g);                                            \
+                    float uv = bf16_round(IS_NV ? u * outer : u);                                            \
+                    Act_g[(long)(row0 + rr) * inter_size + j] = f32_to_bf16(swiglu_softcap(gv, uv, gate_cap, up_cap)); \
+                }                                                                                            \
+            }                                                                                                \
+        }                                                                                                    \
+    }                                                                                                        \
+}
+
+// W2: Part[sorted[row]] = bf16(acc * outer) (NVFP4) or bf16(acc) (MXFP8), the layout ink2_moe_reduce_sconv reads.
+// Grid: (N / 32 = 72, max_tiles) WGs of 16 threads.
+#define INK2_W2_XMX(NAME, FMT, IS_NV)                                                                        \
+__attribute__((intel_reqd_sub_group_size(16)))                                                               \
+__kernel void NAME(                                                                                          \
+    __global const ushort* A_g, __global const int4* tiles, __global const int* n_tiles,                     \
+    __global const int* sorted, __global const uchar* W, __global const uchar* S,                            \
+    __global const float* outer_scale, __global ushort* Part, const int n_routes, const int N, const int K    \
+) {                                                                                                          \
+    int t = get_group_id(1);                                                                                 \
+    if (t >= n_tiles[0]) return;                                                                             \
+    int4 tl = tiles[t];                                                                                      \
+    int expert = tl.x, row0 = tl.y, cnt = tl.z;                                                              \
+    int lane = get_sub_group_local_id();                                                                     \
+    int n0 = get_group_id(0) * 32;                                                                           \
+    long wrow0 = (long)expert * N + n0;                                                                      \
+    float8 acc[2][4];                                                                                        \
+    _Pragma("unroll") for (int nb = 0; nb < 2; ++nb)                                                         \
+        _Pragma("unroll") for (int i = 0; i < 4; ++i) acc[nb][i] = (float8)(0.0f);                           \
+    INK2_XMX_TILE_LOOP(FMT)                                                                                  \
+    float outer = IS_NV ? outer_scale[expert] : 1.0f;                                                        \
+    _Pragma("unroll") for (int i = 0; i < 4; ++i) {                                                          \
+        _Pragma("unroll") for (int r = 0; r < 8; ++r) {                                                      \
+            int rr = 8 * i + r;                                                                              \
+            if (rr < cnt) {                                                                                  \
+                long route = sorted[row0 + rr];                                                              \
+                _Pragma("unroll") for (int nb = 0; nb < 2; ++nb) {                                           \
+                    float v = acc[nb][i][r];                                                                 \
+                    Part[route * N + n0 + nb * 16 + lane] = f32_to_bf16(IS_NV ? v * outer : v);              \
+                }                                                                                            \
+            }                                                                                                \
+        }                                                                                                    \
+    }                                                                                                        \
+}
+
+INK2_W13_XMX(ink2_nvfp4_moe_w13_xmx, INK2_NVFP4_B, 1)
+INK2_W13_XMX(ink2_mxfp8_moe_w13_xmx, INK2_MXFP8_B, 0)
+INK2_W2_XMX(ink2_nvfp4_moe_w2_xmx, INK2_NVFP4_B, 1)
+INK2_W2_XMX(ink2_mxfp8_moe_w2_xmx, INK2_MXFP8_B, 0)
