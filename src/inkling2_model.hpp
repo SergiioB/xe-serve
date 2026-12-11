@@ -144,6 +144,10 @@ public:
     ze_kernel_handle_t k_ar_stats_ = nullptr;   // decode / verify block AttnRes (M <= 16)
     ze_kernel_handle_t k_ar_mix_ = nullptr;
     ze_kernel_handle_t k_ar_norm_ = nullptr;
+    ze_kernel_handle_t k_gemv_splitk_ = nullptr;    // decode / verify ctrl down + router
+    ze_kernel_handle_t k_blend_part_ = nullptr;
+    ze_kernel_handle_t k_argmax_part_ = nullptr;
+    ze_kernel_handle_t k_argmax_final_ = nullptr;
     ze_kernel_handle_t k_sconv_attn_res_m1_ = nullptr;
     ze_kernel_handle_t k_moe_red_sconv_ar_m1_ = nullptr;
     ze_kernel_handle_t k_msg_pair_rms_ = nullptr;
@@ -198,6 +202,8 @@ public:
 
     void* ar_part_ = nullptr;            // F32 [3, 16, 6, 9, 2] ink2_ar_stats slice sums
     void* ar_norm_part_ = nullptr;       // F32 [3, 16, 9]
+    void* argmax_pv_ = nullptr;          // F32 [max_m, 64] argmax stage 1
+    void* argmax_pi_ = nullptr;
     void* ar_mix_ = nullptr;             // F32 [3, 16, 2304]
     void* stack_buf_ = nullptr;          // BF16 [5, max_m, 2304]
     void* prelude_partial_ = nullptr;    // BF16 [max_m, 2304]

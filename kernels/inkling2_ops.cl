@@ -4014,7 +4014,7 @@ __kernel void ink2_attn_dec_split(
 //   ink2_ar_stats: per-slice sum(x^2) and sum(q * x) of every source -> part
 //   ink2_ar_mix:   softmax over sources from the slice sums (fixed order), mix; out_fp32, or the mix and
 //                  its per-slice sum of squares for ink2_ar_norm
-//   ink2_ar_norm:  RMSNorm * norm_w -> out_bf16
+//   ink2_ar_norm:  RMSNorm * norm_w -> out_bf16 (also after ink2_blend_part)
 // Grid: (INK2_AR_SLICES, M, Q) WGs of 256 threads; element c = slice * 256 + lid (D = 2304 = 9 * 256).
 // ============================================================================
 #define INK2_AR_SLICES 9
@@ -4123,9 +4123,9 @@ __kernel void ink2_ar_mix(
 __kernel void ink2_ar_norm(
     __global const float* mixed,     // [Q, M, D]
     __global const float* norm_part, // [Q, M, INK2_AR_SLICES]
-    __global const ushort* norm_w,   // [Q, D]
+    __global const ushort* norm_w,   // [Q, norm_stride] (norm_stride 0: one row for every q)
     __global ushort* out_bf16,       // [Q, M, D]
-    const int M, const int D, const float eps
+    const int M, const int D, const long norm_stride, const float eps
 ) {
     const int sl = get_group_id(0), m = get_group_id(1), q = get_group_id(2);
     const int c = sl * 256 + get_local_id(0);
@@ -4134,5 +4134,113 @@ __kernel void ink2_ar_norm(
     for (int s = 0; s < INK2_AR_SLICES; ++s) tot += np[s];
     float rstd = rsqrt(tot / (float)D + eps);
     long off = ((long)q * M + m) * D + c;
-    out_bf16[off] = f32_to_bf16((mixed[off] * rstd) * bf16_to_f32(norm_w[(long)q * D + c]));
+    out_bf16[off] = f32_to_bf16((mixed[off] * rstd) * bf16_to_f32(norm_w[(long)q * norm_stride + c]));
+}
+
+// ============================================================================
+// 42. Decode / verify (M <= 16) small kernels spread over more Xe cores, one arithmetic for every M:
+// ink2_gemv_splitk (loop-controller down projection, MoE router), ink2_blend_part (+ ink2_ar_norm),
+// two-stage argmax.
+// ============================================================================
+// Y[s, m, n] = X[s, m, :] . W[s, n, :] (BF16), K a multiple of 128; 4 SGs take the 128-element steps
+// st = sg, sg + 4, ... and are summed in SG order. Grid: (N, M, S) WGs of 64 threads.
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void ink2_gemv_splitk(
+    __global const ushort* X,   // [S, M, K]
+    __global const ushort* W,   // [S, N, K]
+    __global void*         Y,   // [S, M, N] F32 (out_f32) or BF16
+    const int M, const int N, const int K, const int out_f32
+) {
+    const int n = get_group_id(0), m = get_group_id(1), s = get_group_id(2);
+    const int lid = get_local_id(0), sg = lid >> 4, lane = lid & 15;
+    __global const uint4* xr = (__global const uint4*)(X + ((long)s * M + m) * K);
+    __global const uint4* wr = (__global const uint4*)(W + ((long)s * N + n) * K);
+    float acc = 0.0f;
+    #pragma unroll 3
+    for (int st = sg; st < (K >> 7); st += 4) {
+        int vi = st * 16 + lane;
+        acc += dot8(unpack_bf16_8(xr[vi]), unpack_bf16_8(wr[vi]));
+    }
+    acc = sub_group_reduce_add(acc);
+    __local float s_p[4];
+    if (lane == 0) s_p[sg] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid == 0) {
+        float tot = ((s_p[0] + s_p[1]) + s_p[2]) + s_p[3];
+        long off = ((long)s * M + m) * N + n;
+        if (out_f32) ((__global float*)Y)[off] = tot;
+        else ((__global ushort*)Y)[off] = f32_to_bf16(tot);
+    }
+}
+
+// Loop-controller blend x = (1 - tanh(f)) * dest + tanh(g) * msg (as ink2_blend_rms_norm) -> mixed, plus
+// per-slice sum(x^2) for ink2_ar_norm. Grid: (INK2_AR_SLICES, M, S) WGs of 256 threads.
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void ink2_blend_part(
+    __global const float* dest, __global const float* msg, __global const float* gain_forget,
+    __global float* mixed,           // [S, M, D]
+    __global float* norm_part,       // [S, M, INK2_AR_SLICES]
+    const long dest_stride_s, const int M, const int D
+) {
+    const int sl = get_group_id(0), m = get_group_id(1), s = get_group_id(2);
+    const int lid = get_local_id(0), sg = lid >> 4, lane = lid & 15;
+    const int c = sl * 256 + lid;
+    const long row = (long)s * M + m;
+    float d = dest[(long)s * dest_stride_s + (long)m * D + c];
+    float g = msg[row * D + c];
+    float gain = tanh(gain_forget[row * (2 * D) + c]);
+    float forg = tanh(gain_forget[row * (2 * D) + D + c]);
+    float x = (1.0f - forg) * d + gain * g;
+    mixed[row * D + c] = x;
+    float sq = sub_group_reduce_add(x * x);
+    __local float s_sq[16];
+    if (lane == 0) s_sq[sg] = sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        float tot = sub_group_reduce_add(s_sq[lane]);
+        if (lane == 0) norm_part[row * INK2_AR_SLICES + sl] = tot;
+    }
+}
+
+// Argmax in two stages (exact; ties -> lowest index, as ink2_argmax). Stage 1: grid (INK2_AM_PARTS, M) WGs
+// of 256 threads over contiguous chunks; stage 2: grid (M) WGs of INK2_AM_PARTS threads.
+#define INK2_AM_PARTS 64
+inline void ink2_am_tree(__local float* sv, __local int* si, int lid, int n) {
+    for (int stride = n >> 1; stride > 0; stride >>= 1) {
+        if (lid < stride) {
+            float v2 = sv[lid + stride];
+            int i2 = si[lid + stride];
+            if (v2 > sv[lid] || (v2 == sv[lid] && i2 < si[lid])) { sv[lid] = v2; si[lid] = i2; }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
+__kernel void ink2_argmax_part(__global const float* logits, __global float* pv, __global int* pi, const int V) {
+    const int p = get_group_id(0), m = get_group_id(1), lid = get_local_id(0);
+    const int chunk = (V + INK2_AM_PARTS - 1) / INK2_AM_PARTS;
+    const int i0 = p * chunk, i1 = min(V, i0 + chunk);
+    __global const float* row = logits + (long)m * V;
+    float best_v = -INFINITY;
+    int best_i = V;
+    for (int i = i0 + lid; i < i1; i += 256) {
+        float v = row[i];
+        if (v > best_v || (v == best_v && i < best_i)) { best_v = v; best_i = i; }
+    }
+    __local float sv[256];
+    __local int si[256];
+    sv[lid] = best_v; si[lid] = best_i;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    ink2_am_tree(sv, si, lid, 256);
+    if (lid == 0) { pv[m * INK2_AM_PARTS + p] = sv[0]; pi[m * INK2_AM_PARTS + p] = si[0]; }
+}
+
+__kernel void ink2_argmax_final(__global const float* pv, __global const int* pi, __global int* out_tok) {
+    const int m = get_group_id(0), lid = get_local_id(0);
+    __local float sv[INK2_AM_PARTS];
+    __local int si[INK2_AM_PARTS];
+    sv[lid] = pv[m * INK2_AM_PARTS + lid]; si[lid] = pi[m * INK2_AM_PARTS + lid];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    ink2_am_tree(sv, si, lid, INK2_AM_PARTS);
+    if (lid == 0) out_tok[m] = (sv[0] == -INFINITY) ? 0 : si[0];   // all -inf: 0, as ink2_argmax
 }
