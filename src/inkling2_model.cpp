@@ -628,7 +628,8 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
     const int64_t stack_stride_elems = (int64_t)M * D;
     const size_t slot_bytes = (size_t)M * D * 2;
     const uint32_t m_xmx   = (uint32_t)((M + 15) / 16);
-    const uint32_t m32     = (uint32_t)((M + 31) / 32);   // ink2_xmx_gemm_nt row tiles (M > 16)
+    const uint32_t m64     = (uint32_t)((M + 63) / 64);   // ink2_xmx_gemm_nt row tiles (M > 16)
+    const auto gemm_gx = [](uint32_t n32) { return (n32 + 3) / 4; };   // 4 SGs x 32 columns per WG
     const auto kd = [&](ze_kernel_handle_t k256, ze_kernel_handle_t k128) -> ze_kernel_handle_t {
         return (M == 1 && use_dec128_ && k128 != nullptr) ? k128 : k256;
     };
@@ -730,9 +731,9 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
                        cur_inputs_ptr, messages_fp32_, pair_bf16_,
                        dest_stride_s, M, D, eps);
             if (M > 16) {
-                l0_.launch(k_xmx_gemm_nt_, 64 / 32, m32, 3, 16, 1, 1,
+                l0_.launch(k_xmx_gemm_nt_, gemm_gx(64 / 32), m64, 3, 64, 1, 1,
                            pair_bf16_, lw.ctrl_down, ctrl_hid_, M, 64, 2 * D, 0);
-                l0_.launch(k_xmx_gemm_nt_, (2 * D) / 32, m32, 3, 16, 1, 1,
+                l0_.launch(k_xmx_gemm_nt_, gemm_gx((2 * D) / 32), m64, 3, 64, 1, 1,
                            ctrl_hid_, lw.ctrl_gf, ctrl_gf_out_, M, 2 * D, 64, 1);
             } else {
                 l0_.launch(k_gemv_splitk_, 64, (uint32_t)M, 3, 64, 1, 1,
@@ -752,15 +753,15 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
         if (M > 16) {
             auto wrows = [&](int r0) { return static_cast<void*>(static_cast<uint8_t*>(lw.w_all_qkv) + (size_t)r0 * D * 2); };
             auto stream = [&](int st) { return static_cast<void*>(static_cast<uint8_t*>(inputs_bf16_) + (size_t)(is_3in ? st : 0) * M * D * 2); };
-            l0_.launch(k_xmx_gemm_nt_, (uint32_t)((QSIDE_N + 31) / 32), m32, 1, 16, 1, 1,
+            l0_.launch(k_xmx_gemm_nt_, gemm_gx((uint32_t)((QSIDE_N + 31) / 32)), m64, 1, 64, 1, 1,
                        stream(0), wrows(0), qside_buf_, M, QSIDE_N, D, 0);
-            l0_.launch(k_xmx_gemm_nt_, 1024 / 32, m32, 1, 16, 1, 1,
+            l0_.launch(k_xmx_gemm_nt_, gemm_gx(1024 / 32), m64, 1, 64, 1, 1,
                        stream(1), wrows(6560), k_buf_, M, 1024, D, 0);
-            l0_.launch(k_xmx_gemm_nt_, 1024 / 32, m32, 1, 16, 1, 1,
+            l0_.launch(k_xmx_gemm_nt_, gemm_gx(1024 / 32), m64, 1, 64, 1, 1,
                        stream(2), wrows(7584), v_buf_, M, 1024, D, 0);
             if (!lw.is_local) {
-                l0_.launch(k_xmx_gemm_nt_, 1, m32, 1, 16, 1, 1, stream(1), wrows(8608), dk_buf_, M, 32, D, 0);
-                l0_.launch(k_xmx_gemm_nt_, 1, m32, 1, 16, 1, 1, stream(2), wrows(8640), dv_buf_, M, 32, D, 0);
+                l0_.launch(k_xmx_gemm_nt_, gemm_gx(1), m64, 1, 64, 1, 1, stream(1), wrows(8608), dk_buf_, M, 32, D, 0);
+                l0_.launch(k_xmx_gemm_nt_, gemm_gx(1), m64, 1, 64, 1, 1, stream(2), wrows(8640), dv_buf_, M, 32, D, 0);
             }
         } else {
             l0_.launch(k_qkv_xmx_fused_, (uint32_t)((lw.n_all_qkv + 127) / 128), m_xmx, 1, 64, 1, 1,
@@ -824,7 +825,7 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
 
         // wo_ud (1-subgroup XMX W*A^T -> 72 WGs across 32 Xe2 cores!)
         if (M > 16) {
-            l0_.launch(k_xmx_gemm_nt_, (uint32_t)(D / 32), m32, 1, 16, 1, 1,
+            l0_.launch(k_xmx_gemm_nt_, gemm_gx((uint32_t)(D / 32)), m64, 1, 64, 1, 1,
                        attn_gated_buf_, lw.wo_ud, attn_partial_buf_, M, D, 3072, 0);
         } else {
             l0_.launch(k_wo_xmx_k4_, (uint32_t)((D + 31) / 32), m_xmx, 1, 64, 1, 1,
@@ -858,9 +859,9 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
             l0_.launch(kd(k_pair_rms_norm_, k_pair_rms_norm_128_), 1, (uint32_t)M, 1, 256, 1, 1,
                        mlp_in_fp32_, msg_mlp, pair_bf16_, zero_s, M, D, eps);
             if (M > 16) {
-                l0_.launch(k_xmx_gemm_nt_, 64 / 32, m32, 1, 16, 1, 1,
+                l0_.launch(k_xmx_gemm_nt_, gemm_gx(64 / 32), m64, 1, 64, 1, 1,
                            pair_bf16_, down_mlp, ctrl_hid_, M, 64, 2 * D, 0);
-                l0_.launch(k_xmx_gemm_nt_, (2 * D) / 32, m32, 1, 16, 1, 1,
+                l0_.launch(k_xmx_gemm_nt_, gemm_gx((2 * D) / 32), m64, 1, 64, 1, 1,
                            ctrl_hid_, gf_mlp, ctrl_gf_out_, M, 2 * D, 64, 1);
             } else {
                 l0_.launch(k_gemv_splitk_, 64, (uint32_t)M, 1, 64, 1, 1,
@@ -873,7 +874,7 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
 
         // MoE Router (32 WGs of 64 threads -> 100% Xe2 core fill; 128-row XMX would be 1 WG!)
         if (M > 16) {
-            l0_.launch(k_xmx_gemm_nt_, 128 / 32, m32, 1, 16, 1, 1,
+            l0_.launch(k_xmx_gemm_nt_, gemm_gx(128 / 32), m64, 1, 64, 1, 1,
                        mlp_in_bf16_, lw.gate_w, router_logits_, M, 128, D, 1);
         } else {
             l0_.launch(k_gemv_splitk_, 128, (uint32_t)M, 1, 64, 1, 1,

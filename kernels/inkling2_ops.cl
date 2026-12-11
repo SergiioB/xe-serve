@@ -3633,7 +3633,7 @@ __kernel void ink2_prefill_attn_xmx(
 // ============================================================================
 // 38. Prompt-chunk XMX GEMM Y[s] = X[s] * W[s]^T (BF16 in, F32 or BF16 out), M > 16 only:
 // MoE router (N = 128), loop-controller down (N = 64, K = 4608) and up (N = 4608, K = 64).
-// SG tile: 32 rows of X x 32 rows of W. Grid: (ceil(N / 32), ceil(M / 32), S) WGs of 16 threads.
+// SG tile: 64 rows of X x 32 rows of W. Grid: (ceil(N / 128), ceil(M / 64), S) WGs of 64 threads (4 SGs).
 // ============================================================================
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void ink2_xmx_gemm_nt(
@@ -3645,15 +3645,16 @@ __kernel void ink2_xmx_gemm_nt(
 ) {
     const int s = get_group_id(2);
     const int lane = get_sub_group_local_id();
-    const int n0 = get_group_id(0) * 32;
-    const int m0 = get_group_id(1) * 32;
+    const int n0 = (get_group_id(0) * 4 + get_sub_group_id()) * 32;   // 4 SGs per WG share the A tile
+    const int m0 = get_group_id(1) * 64;
+    if (n0 >= N) return;
     __global const ushort* Xs = X + (long)s * M * K;
     __global const ushort* Ws = W + (long)s * N * K;
-    float8 acc[2][4];
+    float8 acc[2][8];
     #pragma unroll
     for (int nb = 0; nb < 2; ++nb)
         #pragma unroll
-        for (int i = 0; i < 4; ++i) acc[nb][i] = (float8)(0.0f);
+        for (int i = 0; i < 8; ++i) acc[nb][i] = (float8)(0.0f);
     for (int k0 = 0; k0 < K; k0 += 32) {
         int8 b[2][2];
         #pragma unroll
@@ -3664,7 +3665,7 @@ __kernel void ink2_xmx_gemm_nt(
             b[nb][1] = as_int8(w.hi);
         }
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 8; ++i) {
             ushort a[16];
             intel_sub_group_2d_block_read_16b_8r16x2c((__global void*)Xs, K * 2, M, K * 2, (int2)(k0, m0 + 8 * i), a);
             short8 a0 = as_short8(vload8(0, a)), a1 = as_short8(vload8(1, a));
@@ -3676,7 +3677,7 @@ __kernel void ink2_xmx_gemm_nt(
         }
     }
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 8; ++i) {
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
             int m = m0 + 8 * i + r;
