@@ -3079,15 +3079,34 @@ private:
         }
     }
 
+    // Engine helpers that also work on the TP2 group (sum / sync over both ranks).
+    uint64_t graph_records_any_() const {
+        if constexpr (std::is_same_v<EngineT, xe2::Qwen4TPGroup>) {
+            uint64_t n = 0;
+            for (const auto& l : engine_.l0s_) n += l->records_;
+            return n;
+        } else {
+            return engine_.graph_records();
+        }
+    }
+    void sync_replay_queue_any_() {
+        if constexpr (std::is_same_v<EngineT, xe2::Qwen4TPGroup>) {
+            for (auto& l : engine_.l0s_) l->sync_queue();
+        } else {
+            engine_.sync_replay_queue();
+        }
+    }
+
     bool run_dflash_round(std::vector<std::shared_ptr<Job>>& active, const std::vector<size_t>& indices,
-                          std::vector<int>& free_slots) requires std::is_same_v<EngineT, xe2::Qwen4Engine> {
+                          std::vector<int>& free_slots)
+        requires (std::is_same_v<EngineT, xe2::Qwen4Engine> || std::is_same_v<EngineT, xe2::Qwen4TPGroup>) {
         const int slots = (int)indices.size();
         if (slots < 1 || slots > xe2::kSwarmMaxSlots) return false;
         const int drafting_slots = (int)std::count_if(indices.begin(), indices.end(),
                                                       [&](size_t i) { return active[i]->dflash != nullptr; });
         if (!drafting_slots) return false;
 
-        const uint64_t rec0 = engine_.graph_records();
+        const uint64_t rec0 = graph_records_any_();
         const auto t_round0 = std::chrono::steady_clock::now();
 
         constexpr int max_rows = xe2::kMaxMultiSlotVerifyM;
@@ -3143,7 +3162,7 @@ private:
         }
         if (any_async_propose) {
             // Completing all submitted propose graphs also completes any deferred commit/ingest ahead of them.
-            engine_.sync_replay_queue();
+            sync_replay_queue_any_();
         } else if (!any_propose_ran) {
             // No propose ran on the replay queue: drain any deferred commit/ingest before target verify.
             engine_.drain_deferred();
@@ -3244,7 +3263,22 @@ private:
 
             if (!j.req.structured) j.thinking_budget.apply_verify(tokens.data() + draft.row + 1, accepted, bonus);
             auto& live = slot_live_[j.slot_id];
-            const int n_commit = 1 + accepted;
+            int n_commit = 1 + accepted;
+            {
+                // XE_DFLASH_COMMIT_TO_STOP=0 restores the old behaviour (commit the whole accepted span).
+                static const bool commit_to_stop = [] {
+                    const char* e = std::getenv("XE_DFLASH_COMMIT_TO_STOP");
+                    return !(e && std::string(e) == "0");
+                }();
+                if (commit_to_stop) {
+                    for (int d = 0; d < accepted; ++d) {
+                        const int token = tokens[draft.row + d + 1];
+                        const bool eos = j.req.stop_on_eos && eos_ids_.count(token) > 0;
+                        const bool length = j.completion_tokens + d + 1 >= j.req.max_tokens;
+                        if (eos || length) { n_commit = d + 1; break; }
+                    }
+                }
+            }
             engine_.select_slot(j.slot_id);
             const bool defer = j.dflash && j.dflash->async_commit();
             engine_.commit_verify(tokens.data() + draft.row, j.cur_pos, n_commit, defer, draft.row);
@@ -3269,7 +3303,9 @@ private:
                                     (d == accepted && j.cur_pos >= engine_.max_seq_);
                 if (eos || !keep || length) {
                     // A client may stop in the middle of a verified span. Never reuse its undelivered suffix.
-                    if (d < accepted || (!keep && !eos)) live.invalidate();
+                    // Committed (fed) tokens are the emitted ones before index n_commit - 1; reuse is safe when
+                    // nothing past the final emitted token was fed.
+                    if (n_commit > d + 1 || (!keep && !eos)) live.invalidate();
                     j.finish_reason = !eos && length ? "length" : "stop";
                     finished[i] = true;
                     break;
@@ -3281,7 +3317,7 @@ private:
             const double verify_ms = std::chrono::duration<double, std::milli>(t_ver1 - t_ver0).count();
             const double fixed_ms = std::chrono::duration<double, std::milli>((t_ver0 - t_round0) + (t_round1 - t_ver1)).count();
             // A step that recorded a command list is not a timing sample.
-            if (engine_.graph_records() == rec0) active[indices[0]]->dflash->verify_cost().observe(rows, verify_ms, fixed_ms);
+            if (graph_records_any_() == rec0) active[indices[0]]->dflash->verify_cost().observe(rows, verify_ms, fixed_ms);
         }
         // Deferred commits/ingests stay pipelined on the replay queue into the next round's propose_submit();
         // finish_job / admission / prefill / non-DFlash fallback drain explicitly when leaving DFlash rounds.
@@ -4097,7 +4133,7 @@ private:
                     continue;
                 }
             }
-            if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+            if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine> || std::is_same_v<EngineT, xe2::Qwen4TPGroup>) {
                 if (drafters_[0] && run_dflash_round(active, dec_indices, free_slots)) continue;
             }
             engine_.drain_deferred();
@@ -6883,7 +6919,7 @@ static int run_main(int argc, char** original_argv) {
             return 1;
         }
         if (serve_mode && max_concurrent > 1 &&
-            (max_concurrent > (moe_cache.enabled ? 2 : xe2::kSwarmMaxSlots) || tp_size != 1 || pp_size != 1 || !loop_dir.empty())) {
+            (max_concurrent > (moe_cache.enabled ? 2 : xe2::kSwarmMaxSlots) || (tp_size != 1 && !(tp_size == 2 && std::getenv("XE_EXPERIMENTAL_TP2_SWARM") && std::string(std::getenv("XE_EXPERIMENTAL_TP2_SWARM")) == "1")) || pp_size != 1 || !loop_dir.empty())) {
             std::fprintf(stderr, "Error: batched --dflash requires 2..%d slots on one GPU without --loop\n",
                          moe_cache.enabled ? 2 : xe2::kSwarmMaxSlots);
             return 1;
@@ -7333,8 +7369,28 @@ static int run_main(int argc, char** original_argv) {
                             : (prefix_cache.enabled() ? " only, host LRU=0 MiB" : ""),
                         t3_note.c_str());
             if (max_concurrent > 1) {
+                // Experimental: batched DFlash-2 on --tp 2 (XE_EXPERIMENTAL_TP2_SWARM=1). One drafter per
+                // slot sharing the first drafter's weights, as in the single-GPU path; the scheduler is unchanged.
+                std::vector<std::unique_ptr<xe2::Qwen4DFlash2Drafter>> tp_extra_dflash;
+                std::array<xe2::Qwen4DFlash2Drafter*, xe2::kSwarmMaxSlots> tp_drafter_ptrs{};
+                int tp_swarm_k = 0;
+                if constexpr (std::is_same_v<GroupT, xe2::Qwen4TPGroup>) {
+                    const char* sw = std::getenv("XE_EXPERIMENTAL_TP2_SWARM");
+                    if (dflash && sw && std::string(sw) == "1") {
+                        tp_drafter_ptrs[0] = dflash.get();
+                        const int n_df = std::min(max_concurrent, xe2::kSwarmMaxSlots);
+                        for (int s = 1; s < n_df; ++s) {
+                            tp_extra_dflash.push_back(std::make_unique<xe2::Qwen4DFlash2Drafter>(
+                                tp_engine, kernel_dir, dflash_dir, model_dir, dflash_vocab_map, dflash.get(), q4_enable_chain));
+                            tp_drafter_ptrs[(size_t)s] = tp_extra_dflash.back().get();
+                        }
+                        tp_swarm_k = std::min(dflash_k, 7);
+                        std::printf("[dflash] TP2 swarm: %d DFlash-2 drafters, k=%d (experimental, XE_EXPERIMENTAL_TP2_SWARM=1)\n", n_df, tp_swarm_k);
+                    }
+                }
                 Qwen4BatchScheduler<GroupT> sched(tp_engine, max_concurrent, chunk, mtp_k, eos_ids,
-                                                  &prefix_cache, vision_enc.get(), decode_steps_per_prefill);
+                                                  &prefix_cache, vision_enc.get(), decode_steps_per_prefill,
+                                                  tp_drafter_ptrs, tp_swarm_k);
                 hcfg.kv_pool_exhausted = [&sched] { return sched.kv_pool_exhausted(); };
                 emit_group_mem_summary(prefix_cache.enabled() ? (uint64_t)prefix_cache.max_bytes() : 0ULL,
                                        nvme_store ? nvme_prefix_cli.max_bytes() : 0ULL);
