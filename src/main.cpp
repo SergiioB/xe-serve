@@ -6883,7 +6883,7 @@ static int run_main(int argc, char** original_argv) {
             return 1;
         }
         if (serve_mode && max_concurrent > 1 &&
-            (max_concurrent > (moe_cache.enabled ? 2 : xe2::kSwarmMaxSlots) || tp_size != 1 || pp_size != 1 || !loop_dir.empty())) {
+            (max_concurrent > (moe_cache.enabled ? 2 : xe2::kSwarmMaxSlots) || (tp_size != 1 && !(tp_size == 2 && std::getenv("XE_EXPERIMENTAL_TP2_SWARM") && std::string(std::getenv("XE_EXPERIMENTAL_TP2_SWARM")) == "1")) || pp_size != 1 || !loop_dir.empty())) {
             std::fprintf(stderr, "Error: batched --dflash requires 2..%d slots on one GPU without --loop\n",
                          moe_cache.enabled ? 2 : xe2::kSwarmMaxSlots);
             return 1;
