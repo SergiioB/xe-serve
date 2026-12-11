@@ -4244,3 +4244,27 @@ __kernel void ink2_argmax_final(__global const float* pv, __global const int* pi
     ink2_am_tree(sv, si, lid, INK2_AM_PARTS);
     if (lid == 0) out_tok[m] = (sv[0] == -INFINITY) ? 0 : si[0];   // all -inf: 0, as ink2_argmax
 }
+
+// Loop-controller up projection for M <= 16: Y[s, m, n] = X[s, m, 0:64] . W[s, n, 0:64], one output per
+// work-item (64 sequential FMAs; the X row is a broadcast load). Grid: (N / 64, M, S) WGs of 64 threads.
+__kernel void ink2_ctrl_up_lane(
+    __global const ushort* X,   // [S, M, 64]
+    __global const ushort* W,   // [S, N, 64]
+    __global float*        Y,   // [S, M, N]
+    const int M, const int N
+) {
+    const int n = get_global_id(0), m = get_group_id(1), s = get_group_id(2);
+    __global const uint4* xr = (__global const uint4*)(X + ((long)s * M + m) * 64);
+    __global const uint4* wr = (__global const uint4*)(W + ((long)s * N + n) * 64);
+    float acc = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float8 x = unpack_bf16_8(xr[i]);
+        float8 w = unpack_bf16_8(wr[i]);
+        acc = fma(x.s0, w.s0, acc); acc = fma(x.s1, w.s1, acc);
+        acc = fma(x.s2, w.s2, acc); acc = fma(x.s3, w.s3, acc);
+        acc = fma(x.s4, w.s4, acc); acc = fma(x.s5, w.s5, acc);
+        acc = fma(x.s6, w.s6, acc); acc = fma(x.s7, w.s7, acc);
+    }
+    Y[((long)s * M + m) * N + n] = acc;
+}

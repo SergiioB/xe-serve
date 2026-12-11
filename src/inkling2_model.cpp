@@ -180,6 +180,7 @@ void Inkling2Engine::load_kernels(const std::string& kernel_dir) {
     k_blend_part_    = l0_.get_kernel(mod_, "ink2_blend_part");
     k_argmax_part_   = l0_.get_kernel(mod_, "ink2_argmax_part");
     k_argmax_final_  = l0_.get_kernel(mod_, "ink2_argmax_final");
+    k_ctrl_up_lane_  = l0_.get_kernel(mod_, "ink2_ctrl_up_lane");
     k_sconv_attn_res_m1_= l0_.get_kernel(mod_, "ink2_sconv_attn_res_m1");
     k_moe_red_sconv_ar_m1_ = l0_.get_kernel(mod_, "ink2_moe_reduce_sconv_attnres_m1");
     k_msg_pair_rms_     = l0_.get_kernel(mod_, "ink2_msg_pair_rms");
@@ -625,7 +626,6 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
     const float eps = cfg_.rms_norm_eps;
     const int64_t stack_stride_elems = (int64_t)M * D;
     const size_t slot_bytes = (size_t)M * D * 2;
-    const uint32_t m_tiles = (uint32_t)((M + 7) / 8);
     const uint32_t m_xmx   = (uint32_t)((M + 15) / 16);
     const uint32_t m32     = (uint32_t)((M + 31) / 32);   // ink2_xmx_gemm_nt row tiles (M > 16)
     const auto kd = [&](ze_kernel_handle_t k256, ze_kernel_handle_t k128) -> ze_kernel_handle_t {
@@ -736,8 +736,8 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
             } else {
                 l0_.launch(k_gemv_splitk_, 64, (uint32_t)M, 3, 64, 1, 1,
                            pair_bf16_, lw.ctrl_down, ctrl_hid_, M, 64, 2 * D, 0);
-                l0_.launch(kd(k_ctrl_up_f32_, k_ctrl_up_f32_128_), (2 * D) / 4, m_tiles, 3, 64, 1, 1,
-                           ctrl_hid_, lw.ctrl_gf, ctrl_gf_out_, M, 2 * D, 64);
+                l0_.launch(k_ctrl_up_lane_, (2 * D) / 64, (uint32_t)M, 3, 64, 1, 1,
+                           ctrl_hid_, lw.ctrl_gf, ctrl_gf_out_, M, 2 * D);
             }
             blend_rms_norm(3, cur_inputs_ptr, messages_fp32_, lw.attn_norm_w, inputs_bf16_,
                            dest_stride_s, norm_stride_s);
@@ -864,8 +864,8 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
             } else {
                 l0_.launch(k_gemv_splitk_, 64, (uint32_t)M, 1, 64, 1, 1,
                            pair_bf16_, down_mlp, ctrl_hid_, M, 64, 2 * D, 0);
-                l0_.launch(kd(k_ctrl_up_f32_, k_ctrl_up_f32_128_), (2 * D) / 4, m_tiles, 1, 64, 1, 1,
-                           ctrl_hid_, gf_mlp, ctrl_gf_out_, M, 2 * D, 64);
+                l0_.launch(k_ctrl_up_lane_, (2 * D) / 64, (uint32_t)M, 1, 64, 1, 1,
+                           ctrl_hid_, gf_mlp, ctrl_gf_out_, M, 2 * D);
             }
             blend_rms_norm(1, mlp_in_fp32_, msg_mlp, lw.mlp_norm_w, mlp_in_bf16_, zero_s, zero_s);
         }

@@ -148,6 +148,7 @@ public:
     ze_kernel_handle_t k_blend_part_ = nullptr;
     ze_kernel_handle_t k_argmax_part_ = nullptr;
     ze_kernel_handle_t k_argmax_final_ = nullptr;
+    ze_kernel_handle_t k_ctrl_up_lane_ = nullptr;   // decode / verify ctrl up (M <= 16)
     ze_kernel_handle_t k_sconv_attn_res_m1_ = nullptr;
     ze_kernel_handle_t k_moe_red_sconv_ar_m1_ = nullptr;
     ze_kernel_handle_t k_msg_pair_rms_ = nullptr;
