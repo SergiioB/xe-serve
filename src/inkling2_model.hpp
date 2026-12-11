@@ -96,8 +96,8 @@ public:
     int max_seq_ = 32768;
     // max_m_: largest forward_batch (prompt chunk). Local KV rings keep the 1024-key window plus one chunk
     // (and DSpark slack), so ring_cap_ follows it: 1152 + max_m_ (1216 at the former max_m_ = 64).
-    int max_m_ = 512;
-    int ring_cap_ = 1152 + 512;
+    int max_m_ = 2048;
+    int ring_cap_ = 1152 + 2048;
     bool use_graph_replay_ = true;
 
     // Kernels

@@ -6761,8 +6761,8 @@ static int run_main(int argc, char** original_argv) {
         // serve renders every chat request with the C++ copy of the checkpoint's template: refuse a different one.
         if (serve_mode || !chat_text.empty()) xe2::nemotron_h_check_chat_template(model_dir);
     }
-    if (model_type == "inkling2_loop" && prefill_chunk > 512) {
-        throw std::runtime_error("--prefill-chunk > 512 is not supported on inkling2_loop (engine max_m = 512)");
+    if (model_type == "inkling2_loop" && prefill_chunk > 2048) {
+        throw std::runtime_error("--prefill-chunk > 2048 is not supported on inkling2_loop (engine max_m = 2048)");
     }
     if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && model_type != "nemotron_h" &&
         model_type != "inkling2_loop" && prefill_chunk > 128) {
@@ -7621,7 +7621,7 @@ static int run_main(int argc, char** original_argv) {
             return 1;
         }
         // Prompt chunks of 512 rows: the prefill MoE reads each expert once per 32-route tile (M > 16 path).
-        int chunk = (prefill_chunk > 0) ? prefill_chunk : 512;
+        int chunk = (prefill_chunk > 0) ? prefill_chunk : 2048;
         xe2::Inkling2Engine engine(l0, kernel_dir, model_dir, max_seq);
         if (no_graph) engine.use_graph_replay_ = false;
 
