@@ -31,6 +31,13 @@ inline bool gemma4_is_dense(const Gemma4Config& cfg) {
     return !cfg.enable_moe;
 }
 
+// Gemma-4 26B-A4B MoE: XMX attention prefill and large prefill chunks, like E4B. Its full-attention layers
+// are K=V (attention_k_eq_v); in BF16 KV mode they still hold separate post-norm K and V caches, which is the
+// layout the XMX kernels read. The shared-u KV modes (v_cache == nullptr) keep the scalar kernels.
+inline bool gemma4_xmx_attn_family(const Gemma4Config& cfg) {
+    return gemma4_is_e4b(cfg) || cfg.enable_moe;
+}
+
 // Default W4A16 16-bit digit-split XMX DPAS decode/verify path: enabled by default on dense non-E4B
 // Gemma-4 (e.g. 12B Dense) so M = 1 serial decode and M = 2..8 speculative verify run the exact same
 // integer-accumulated XMX DPAS path (bit-identical ndiff = 0, flat V(8)/V(1) scaling). E4B keeps its
@@ -46,30 +53,30 @@ inline bool gemma4_use_sk8_wgn1(int N, int K) {
 }
 
 inline int gemma4_prefill_max_batch(const Gemma4Config& cfg, int requested, int base_max_batch = 128) {
-    if (gemma4_is_e4b(cfg)) {
+    if (gemma4_xmx_attn_family(cfg)) {
         constexpr int kDefaultChunk = 1024;
         const int chunk = requested > 0 ? requested : kDefaultChunk;
         if (chunk < 16 || chunk > 4096 || chunk % 16 != 0) {
-            throw std::runtime_error("Gemma-4 E4B --prefill-chunk must be a multiple of 16 in [16, 4096]");
+            throw std::runtime_error("Gemma-4 E4B / 26B-A4B --prefill-chunk must be a multiple of 16 in [16, 4096]");
         }
         return chunk;
     }
     if (requested > base_max_batch) {
         throw std::runtime_error("--prefill-chunk > " + std::to_string(base_max_batch) +
-                                 " needs Gemma-4 E4B (got " + gemma4_model_label(cfg) + ")");
+                                 " needs Gemma-4 E4B or 26B-A4B (got " + gemma4_model_label(cfg) + ")");
     }
     return base_max_batch;
 }
 
 inline bool gemma4_use_xmx_prefill_full(const Gemma4Config& cfg, bool enabled, int M, int max_decode_batch,
                                         int head_dim, bool is_sliding, int ring_cap, bool k_eq_v, bool has_v_cache) {
-    return enabled && gemma4_is_e4b(cfg) && M > max_decode_batch && head_dim == 512 && !is_sliding &&
-           ring_cap == 0 && !k_eq_v && has_v_cache;
+    return enabled && M > max_decode_batch && head_dim == 512 && !is_sliding && ring_cap == 0 && has_v_cache &&
+           ((gemma4_is_e4b(cfg) && !k_eq_v) || cfg.enable_moe);
 }
 
 inline bool gemma4_use_xmx_prefill_swa(const Gemma4Config& cfg, bool enabled, int M, int max_decode_batch,
                                        int head_dim, bool is_sliding, int ring_cap, bool k_eq_v, bool has_v_cache) {
-    return enabled && gemma4_is_e4b(cfg) && M > max_decode_batch && head_dim == 256 && is_sliding &&
+    return enabled && gemma4_xmx_attn_family(cfg) && M > max_decode_batch && head_dim == 256 && is_sliding &&
            ring_cap > 0 && !k_eq_v && has_v_cache;
 }
 
