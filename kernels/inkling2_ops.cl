@@ -3970,10 +3970,11 @@ __kernel void ink2_local_attn_dec(
     })
 }
 
-// Global split-KV partials for ink2_rel_attn_combine_gate_sink (same o_part / lse_part layout as
-// ink2_rel_attn_splitkv). Grid: (8, num_splits, M) WGs of 256 threads.
+// Split-KV partials for ink2_rel_attn_combine_gate_sink (same o_part / lse_part layout as
+// ink2_rel_attn_splitkv): global layers (all keys) or local layers (the 1024-key window on the ring).
+// Grid: (8, num_splits, M) WGs of 256 threads.
 __attribute__((intel_reqd_sub_group_size(16)))
-__kernel void ink2_global_attn_dec_split(
+__kernel void ink2_attn_dec_split(
     __global const ushort* q_in,      // [M, 24, 128]
     __global const ushort* k_cache,   // [8, kv_cap, 128]
     __global const ushort* v_cache,
@@ -3982,21 +3983,23 @@ __kernel void ink2_global_attn_dec_split(
     __global float*        lse_part,  // [M, num_splits, 24]
     __global const int*    pos_ptr,
     const int num_splits,
-    const int kv_cap
+    const int kv_cap,
+    const int is_local
 ) {
     const int hkv = get_group_id(0);
     const int sp = get_group_id(1);
     const int m = get_group_id(2);
     const int q_pos = pos_ptr[0] + m;
-    const int chunk = (q_pos + num_splits) / num_splits;       // ceil((q_pos + 1) / num_splits)
+    const int k_lo = is_local ? max(0, q_pos - 1023) : 0;
+    const int chunk = (q_pos - k_lo + num_splits) / num_splits;   // ceil(keys / num_splits)
     const int sg_chunk = (chunk + INK2_LD_SG - 1) / INK2_LD_SG;
-    const int ws = sp * chunk;
+    const int ws = k_lo + sp * chunk;
     const int we = min(q_pos + 1, ws + chunk);
     const int ks = ws + get_sub_group_id() * sg_chunk;
     const int ke = min(we, ks + sg_chunk);
     float m_i[3], l_i[3];
     float8 acc[3];
-    ink2_attn_dec_walk(q_in, k_cache, v_cache, rel_bias, m, hkv, q_pos, ks, ke, kv_cap, 0, m_i, l_i, acc);
+    ink2_attn_dec_walk(q_in, k_cache, v_cache, rel_bias, m, hkv, q_pos, ks, ke, kv_cap, is_local, m_i, l_i, acc);
     INK2_ATTN_DEC_MERGE({
         long p_idx = ((long)m * num_splits + sp) * 24 + hkv * 3 + g;
         o_part[p_idx * 128 + d] = o;

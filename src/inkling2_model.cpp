@@ -172,7 +172,7 @@ void Inkling2Engine::load_kernels(const std::string& kernel_dir) {
     k_prologue_all_     = l0_.get_kernel(mod_, "ink2_attn_prologue_all");
     k_attn_local_1pass_ = l0_.get_kernel(mod_, "ink2_rel_attn_local_1pass");
     k_local_attn_dec_   = l0_.get_kernel(mod_, "ink2_local_attn_dec");
-    k_global_attn_dec_split_ = l0_.get_kernel(mod_, "ink2_global_attn_dec_split");
+    k_attn_dec_split_   = l0_.get_kernel(mod_, "ink2_attn_dec_split");
     k_ar_stats_ = l0_.get_kernel(mod_, "ink2_ar_stats");
     k_ar_mix_   = l0_.get_kernel(mod_, "ink2_ar_mix");
     k_ar_norm_  = l0_.get_kernel(mod_, "ink2_ar_norm");
@@ -786,14 +786,19 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
                        q_clip_buf_, v.k_cache, v.v_cache, rel_bias_buf_,
                        qside_buf_, attn_gated_buf_, pos_dev_, M, v.kv_cap, is_local_i);
         } else if (lw.is_local) {
-            l0_.launch(k_local_attn_dec_, 8, (uint32_t)M, 1, 256, 1, 1,
+            // 4 splits of the 1024-key window: 32 WGs (one WG per KV head used only 8 Xe cores; 8 splits is slower).
+            const int n_splits = 4;
+            l0_.launch(k_attn_dec_split_, 8, (uint32_t)n_splits, (uint32_t)M, 256, 1, 1,
                        q_clip_buf_, v.k_cache, v.v_cache, rel_bias_buf_,
-                       qside_buf_, attn_gated_buf_, pos_dev_, v.kv_cap);
+                       o_part_buf_, lse_part_buf_, pos_dev_, n_splits, v.kv_cap, 1);
+            l0_.launch(kd(k_attn_combine_, k_attn_combine_128_), 24, (uint32_t)M, 1, 128, 1, 1,
+                       o_part_buf_, lse_part_buf_, qside_buf_, attn_gated_buf_,
+                       n_splits, QSIDE_N, QSIDE_G_OFF, QSIDE_S_OFF);
         } else {
             const int n_splits = 32;
-            l0_.launch(k_global_attn_dec_split_, 8, (uint32_t)n_splits, (uint32_t)M, 256, 1, 1,
+            l0_.launch(k_attn_dec_split_, 8, (uint32_t)n_splits, (uint32_t)M, 256, 1, 1,
                        q_clip_buf_, v.k_cache, v.v_cache, rel_bias_buf_,
-                       o_part_buf_, lse_part_buf_, pos_dev_, n_splits, v.kv_cap);
+                       o_part_buf_, lse_part_buf_, pos_dev_, n_splits, v.kv_cap, 0);
             l0_.launch(kd(k_attn_combine_, k_attn_combine_128_), 24, (uint32_t)M, 1, 128, 1, 1,
                        o_part_buf_, lse_part_buf_, qside_buf_, attn_gated_buf_,
                        n_splits, QSIDE_N, QSIDE_G_OFF, QSIDE_S_OFF);

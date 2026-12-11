@@ -140,7 +140,7 @@ public:
     ze_kernel_handle_t k_prologue_all_ = nullptr;
     ze_kernel_handle_t k_attn_local_1pass_ = nullptr;
     ze_kernel_handle_t k_local_attn_dec_ = nullptr;   // decode / verify local SWA (M <= 16)
-    ze_kernel_handle_t k_global_attn_dec_split_ = nullptr;   // decode / verify global split-KV (M <= 16)
+    ze_kernel_handle_t k_attn_dec_split_ = nullptr;   // decode / verify split-KV attention (M <= 16)
     ze_kernel_handle_t k_ar_stats_ = nullptr;   // decode / verify block AttnRes (M <= 16)
     ze_kernel_handle_t k_ar_mix_ = nullptr;
     ze_kernel_handle_t k_ar_norm_ = nullptr;

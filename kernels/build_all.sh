@@ -32,7 +32,7 @@ TARGETS = [
      64, True, None),
     # 57 = 41 + 6 prefill MoE kernels (ink2_moe_sort_xmx, ink2_moe_gather_rows, NVFP4/MXFP8 W13/W2 XMX GEMMs)
     # + ink2_prefill_attn_xmx + ink2_xmx_gemm_nt + ink2_sconv_par + ink2_ring_commit + ink2_prologue_kv_par
-    # + ink2_local_attn_dec + ink2_global_attn_dec_split + ink2_ar_stats + ink2_ar_mix + ink2_ar_norm.
+    # + ink2_local_attn_dec + ink2_attn_dec_split + ink2_ar_stats + ink2_ar_mix + ink2_ar_norm.
     ("inkling2_ops", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      57, True, None),
