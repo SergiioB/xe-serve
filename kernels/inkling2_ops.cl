@@ -4268,3 +4268,53 @@ __kernel void ink2_ctrl_up_lane(
     }
     Y[((long)s * M + m) * N + n] = acc;
 }
+
+// Attention output projection for M <= 16 (K = 3072): ink2_bf16_xmx_bf16_32 with K split over the 4 SGs of a
+// WG (quarters summed in SG order): 288 SGs instead of 72. Grid: (ceil(N / 32), ceil(M / 16)) WGs of 64.
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void ink2_bf16_xmx_bf16_32_k4(
+    __global const ushort* A, // [M, K]
+    __global const ushort* W, // [N, K]
+    __global ushort*       C, // [M, N]
+    const int M, const int N, const int K
+) {
+    const int lane = get_sub_group_local_id(), sg = get_sub_group_id();
+    const int n0 = get_group_id(0) * 32;
+    const int m0 = get_group_id(1) * 16;
+    const int m = m0 + lane;
+    const bool m_valid = (m < M);
+    const int kq = K >> 2;
+    float8 acc[4] = {(float8)(0.0f), (float8)(0.0f), (float8)(0.0f), (float8)(0.0f)};
+    for (int k0 = sg * kq; k0 < (sg + 1) * kq; k0 += 32) {
+        ushort wb[64];
+        intel_sub_group_2d_block_read_16b_32r16x2c((__global void*)W, K * 2, N, K * 2, (int2)(k0, n0), wb);
+        int8 a0 = (int8)(0), a1 = (int8)(0);
+        if (m_valid) {
+            __global const uint4* ap = (__global const uint4*)(A + (long)m * K + k0);
+            a0 = as_int8((uint8)(ap[0], ap[1]));
+            a1 = as_int8((uint8)(ap[2], ap[3]));
+        }
+        #pragma unroll
+        for (int x = 0; x < 4; ++x) {
+            acc[x] = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[8 * x])), a0, acc[x]);
+            acc[x] = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, &wb[32 + 8 * x])), a1, acc[x]);
+        }
+    }
+    __local float s_acc[4][32][16];
+    #pragma unroll
+    for (int x = 0; x < 4; ++x)
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) s_acc[sg][8 * x + r][lane] = acc[x][r];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    // 64 threads: row pair (2 rows of 32 per thread x 16 columns)
+    const int lid = get_local_id(0);
+    const int col = lid & 15;
+    if (m0 + col < M) {
+        for (int row = lid >> 4; row < 32; row += 4) {
+            if (n0 + row < N) {
+                float v = ((s_acc[0][row][col] + s_acc[1][row][col]) + s_acc[2][row][col]) + s_acc[3][row][col];
+                C[(long)(m0 + col) * N + n0 + row] = intel_convert_bfloat16_as_ushort(v);
+            }
+        }
+    }
+}

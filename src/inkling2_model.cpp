@@ -181,6 +181,7 @@ void Inkling2Engine::load_kernels(const std::string& kernel_dir) {
     k_argmax_part_   = l0_.get_kernel(mod_, "ink2_argmax_part");
     k_argmax_final_  = l0_.get_kernel(mod_, "ink2_argmax_final");
     k_ctrl_up_lane_  = l0_.get_kernel(mod_, "ink2_ctrl_up_lane");
+    k_wo_xmx_k4_     = l0_.get_kernel(mod_, "ink2_bf16_xmx_bf16_32_k4");
     k_sconv_attn_res_m1_= l0_.get_kernel(mod_, "ink2_sconv_attn_res_m1");
     k_moe_red_sconv_ar_m1_ = l0_.get_kernel(mod_, "ink2_moe_reduce_sconv_attnres_m1");
     k_msg_pair_rms_     = l0_.get_kernel(mod_, "ink2_msg_pair_rms");
@@ -826,7 +827,7 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
             l0_.launch(k_xmx_gemm_nt_, (uint32_t)(D / 32), m32, 1, 16, 1, 1,
                        attn_gated_buf_, lw.wo_ud, attn_partial_buf_, M, D, 3072, 0);
         } else {
-            l0_.launch(k_bf16_xmx_bf16_32_, (uint32_t)((D + 31) / 32), m_xmx, 1, 16, 1, 1,
+            l0_.launch(k_wo_xmx_k4_, (uint32_t)((D + 31) / 32), m_xmx, 1, 64, 1, 1,
                        attn_gated_buf_, lw.wo_ud, attn_partial_buf_, M, D, 3072);
         }
 
