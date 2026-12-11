@@ -190,6 +190,7 @@ void Inkling2Engine::load_kernels(const std::string& kernel_dir) {
     k_nvfp4_w2_xmx_     = l0_.get_kernel(mod_, "ink2_nvfp4_moe_w2_xmx");
     k_mxfp8_w13_xmx_    = l0_.get_kernel(mod_, "ink2_mxfp8_moe_w13_xmx");
     k_mxfp8_w2_xmx_     = l0_.get_kernel(mod_, "ink2_mxfp8_moe_w2_xmx");
+    k_prefill_attn_xmx_ = l0_.get_kernel(mod_, "ink2_prefill_attn_xmx");
     k_router_topk_    = l0_.get_kernel(mod_, "ink2_router_topk");
     k_nvfp4_w13_      = l0_.get_kernel(mod_, "ink2_nvfp4_moe_w13_swiglu");
     k_mxfp8_w13_      = l0_.get_kernel(mod_, "ink2_mxfp8_moe_w13_swiglu");
@@ -530,6 +531,9 @@ void Inkling2Engine::alloc_state_and_scratch() {
         size_t kv_bytes = (size_t)v.kv_cap * 8 * 128 * 2;
         v.k_cache = l0_.alloc_device(kv_bytes);
         v.v_cache = l0_.alloc_device(kv_bytes);
+        // Zeroed once: the prompt-chunk attention reads whole 16-key V tiles (unwritten keys get P = 0).
+        l0_.memset_zero(v.k_cache, kv_bytes);
+        l0_.memset_zero(v.v_cache, kv_bytes);
         v.k_ring    = l0_.alloc_device((size_t)16 * 1024 * 2);
         v.v_ring    = l0_.alloc_device((size_t)16 * 1024 * 2);
         v.attn_ring = l0_.alloc_device((size_t)16 * D * 2);
@@ -710,7 +714,12 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
                    M, v.kv_cap, is_local_i);
 
         // FUSION #5: Single-launch 1-pass local SWA attention + gate/sink; split-KV for global!
-        if (lw.is_local) {
+        // Prompt chunks (M > 16): XMX flash attention for both, gate and sink fused.
+        if (M > 16) {
+            l0_.launch(k_prefill_attn_xmx_, (uint32_t)((M + 31) / 32), 8, 1, 192, 1, 1,
+                       q_clip_buf_, v.k_cache, v.v_cache, rel_bias_buf_,
+                       qside_buf_, attn_gated_buf_, pos_dev_, M, v.kv_cap, is_local_i);
+        } else if (lw.is_local) {
             l0_.launch(kd(k_attn_local_1pass_, k_attn_local_1pass_128_), 24, (uint32_t)M, 1, 128, 1, 1,
                        q_clip_buf_, v.k_cache, v.v_cache, rel_bias_buf_,
                        qside_buf_, attn_gated_buf_, pos_dev_, v.kv_cap);

@@ -159,6 +159,7 @@ public:
     ze_kernel_handle_t k_nvfp4_w2_xmx_ = nullptr;
     ze_kernel_handle_t k_mxfp8_w13_xmx_ = nullptr;
     ze_kernel_handle_t k_mxfp8_w2_xmx_ = nullptr;
+    ze_kernel_handle_t k_prefill_attn_xmx_ = nullptr;  // prompt-chunk XMX flash attention (M > 16)
     ze_kernel_handle_t k_router_topk_ = nullptr;
     ze_kernel_handle_t k_nvfp4_w13_ = nullptr;
     ze_kernel_handle_t k_mxfp8_w13_ = nullptr;

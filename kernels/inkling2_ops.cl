@@ -3382,3 +3382,137 @@ INK2_W13_XMX(ink2_nvfp4_moe_w13_xmx, INK2_NVFP4_B, 1)
 INK2_W13_XMX(ink2_mxfp8_moe_w13_xmx, INK2_MXFP8_B, 0)
 INK2_W2_XMX(ink2_nvfp4_moe_w2_xmx, INK2_NVFP4_B, 1)
 INK2_W2_XMX(ink2_mxfp8_moe_w2_xmx, INK2_MXFP8_B, 0)
+
+// ============================================================================
+// 37. Prompt-chunk XMX flash attention (M > 16), local (1024-key window on the ring) and global layers.
+// Same math as ink2_rel_attn_local_1pass / splitkv + combine_gate_sink: scores in the exp2 domain with
+// the relative bias for dist < 1024, causal, then out = o * sigmoid(gate) * sigmoid(lse - sink).
+// WG = 12 subgroups: 3 GQA heads x 4 blocks of 8 queries (32 queries of one KV head). Each SG walks its
+// own 16-key tiles; K/V come from L1/L2 (the WG's SGs share them).
+// Q (8 rows x 128) as 8 DPAS A operands; S = 8 x 16 keys; P as BF16 hi + lo (as attn_prefill_gqa_xmx_d128);
+// V tiles via the VNNI transform read. Ring slots: kv_cap and tile starts are multiples of 16.
+// Grid: (ceil(M / 32), Hkv = 8) WGs of 192 threads.
+// ============================================================================
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void ink2_prefill_attn_xmx(
+    __global const ushort* q_in,      // [M, 24, 128] (clipped, tau applied on global layers)
+    __global const ushort* k_cache,   // [8, kv_cap, 128]
+    __global const ushort* v_cache,   // [8, kv_cap, 128]
+    __global const ushort* rel_bias,  // [M, 24, 1024]
+    __global const ushort* qside_in,  // [M, 6552]
+    __global ushort*       out,       // [M, 24 * 128]
+    __global const int*    pos_ptr,
+    const int M,
+    const int kv_cap,
+    const int is_local
+) {
+    const int sg = get_sub_group_id();          // 0..11
+    const int lane = get_sub_group_local_id();
+    const int g = sg >> 2;                       // GQA head within the KV group
+    const int qb = sg & 3;
+    const int hk = get_group_id(1);
+    const int hq = hk * 3 + g;
+    const int m0 = get_group_id(0) * 32 + qb * 8;
+    if (m0 >= M) return;
+    const int q_cnt = min(8, M - m0);
+    const int pos0 = pos_ptr[0];
+    const int p_first = pos0 + m0;
+    const int p_last = p_first + q_cnt - 1;
+
+    const float qk_scale_log2 = 0.08838834764831845f * 1.4426950408889634f;
+    const float LOG2E = 1.4426950408889634f;
+    const float LN2   = 0.6931471805599453f;
+
+    // Q A operands: qa[kk].sR = Q[m0 + R][16 kk + lane]; rows past M read as 0 (never stored).
+    short8 qa[8];
+    {
+        __global const ushort* qbase = q_in + (long)hq * 128;
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            ushort a[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((__global void*)qbase, 128 * 2, M, 24 * 128 * 2,
+                                                      (int2)(32 * c, m0), a);
+            qa[2 * c]     = as_short8(vload8(0, a));
+            qa[2 * c + 1] = as_short8(vload8(1, a));
+        }
+    }
+
+    const long head_off = (long)hk * kv_cap * 128;
+    __global const ushort* Kh = k_cache + head_off;
+    __global const ushort* Vh = v_cache + head_off;
+    __global const ushort* rb = rel_bias + (long)hq * 1024;
+
+    const int k_lo = is_local ? max(0, p_first - 1023) : 0;
+    const int t_begin = k_lo & ~15;
+
+    float8 o[8];
+    #pragma unroll
+    for (int n = 0; n < 8; ++n) o[n] = (float8)(0.0f);
+    float8 lp = (float8)(0.0f);
+    float8 m_max = (float8)(-1e29f);
+
+    for (int kt = t_begin; kt <= p_last; kt += 16) {
+        const int kp = kt + lane;
+        const int kp_c = clamp(kp, k_lo, p_last);              // loads stay on written keys
+        const int slot_c = is_local ? (kp_c % kv_cap) : kp_c;
+        float8 sc = (float8)(0.0f);
+        __global const uint* krow = (__global const uint*)(Kh + (long)slot_c * 128);
+        #pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            int8 kb = as_int8(vload8(kk, krow));
+            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(qa[kk], kb, sc);
+        }
+        sc *= qk_scale_log2;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            int dist = p_first + r - kp;
+            bool ok = (r < q_cnt) && dist >= 0 && (!is_local || dist < 1024) && kp >= k_lo;
+            float s = sc[r];
+            if (ok && dist < 1024) s += bf16_to_f32(rb[(long)(m0 + r) * 24 * 1024 + dist]) * LOG2E;
+            sc[r] = ok ? s : -1e30f;
+        }
+        float8 nm;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) nm[r] = fmax(m_max[r], sub_group_reduce_max(sc[r]));
+        const float8 al = native_exp2(m_max - nm);
+        m_max = nm;
+        #pragma unroll
+        for (int n = 0; n < 8; ++n) o[n] *= al;
+        lp *= al;
+        const float8 p = native_exp2(sc - m_max);
+        lp += p;
+        const ushort8 ph = intel_convert_bfloat168_as_ushort8(p);                   // RNE hi + lo: unbiased
+        const short8 pb = as_short8(ph);
+        const short8 pl = as_short8(intel_convert_bfloat168_as_ushort8(p - as_float8(convert_uint8(ph) << 16)));
+        const int slot0 = is_local ? (kt % kv_cap) : kt;
+        #pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            uint vb[8];
+            intel_sub_group_2d_block_read_transform_16b_16r16x1c((__global void*)Vh, 128 * 2, kv_cap, 128 * 2,
+                                                                 (int2)(16 * n, slot0), vb);
+            int8 vv = as_int8(vload8(0, vb));
+            o[n] = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, vv, o[n]);
+            o[n] = intel_sub_group_bf16_bf16_matrix_mad_k16(pl, vv, o[n]);
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        if (r < q_cnt) {
+            const int m = m0 + r;
+            const float l = sub_group_reduce_add(lp[r]);
+            const float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+            const float lse = (l > 0.0f) ? ((m_max[r] + native_log2(l)) * LN2) : -INFINITY;
+            const float sk = bf16_to_f32(qside_in[(long)m * 6552 + 6528 + hq]);
+            const float sink = sigmoid_f32(lse - sk);
+            __global const ushort* gate = qside_in + (long)m * 6552 + 3456 + (long)hq * 128;
+            __global ushort* dst = out + ((long)m * 24 + hq) * 128;
+            #pragma unroll
+            for (int n = 0; n < 8; ++n) {
+                int d = 16 * n + lane;
+                float gv = bf16_to_f32(gate[d]);
+                dst[d] = f32_to_bf16((o[n][r] * inv * sigmoid_f32(gv)) * sink);
+            }
+        }
+    }
+}
