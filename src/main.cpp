@@ -45,6 +45,7 @@
 #include "qwen4_tp_int8.hpp"
 #include "qwen4_tp_ratio.hpp"
 #include "qwen4_verify_rows.hpp"
+#include "qwen4_live_slot_mtp.hpp"
 #include <cmath>
 #include <optional>
 #include "tokenizer.hpp"
@@ -3304,7 +3305,7 @@ private:
         } else {
         if (mtp_k_ <= 0 || !engine_.cfg_.has_mtp) return false;
         const int slots = (int)indices.size();
-        const int max_mtp_slots = std::min(engine_.max_decode_batch_, xe2::kQ4ExactVerifyRows) / 2;
+        const int max_mtp_slots = xe2::q4_max_mtp_slots(engine_.max_decode_batch_);
         if (slots < 1 || slots > max_mtp_slots) return false;
         int mtp_slots = 0, primed_slots = 0;
         for (size_t idx : indices) {
@@ -3631,19 +3632,18 @@ private:
                         continue;
                     }
 
-                    int best_live_idx = -1;
-                    int best_live_len = 0;
+                    // Live (Tier-1) slot. Once more jobs are active than one MTP round can cover, a slot whose MTP
+                    // state went stale in plain batched decode is still an exact prefix: reuse it and start the job
+                    // without MTP (src/qwen4_live_slot_mtp.hpp).
+                    xe2::Q4LiveChoice live_choice;
                     if (pc_on) {
-                        for (size_t fi = 0; fi < free_slots.size(); ++fi) {
-                            int sid = free_slots[fi];
-                            int mlen = slot_live_[(size_t)sid].match_strict_prefix(
-                                job->req.prompt_ids, want_mtp, want_dflash, job->vision.keys, engine_.gdn_state_dtype());
-                            if (mlen > best_live_len) {
-                                best_live_len = mlen;
-                                best_live_idx = (int)fi;
-                            }
-                        }
+                        live_choice = xe2::q4_choose_live_slot(
+                            free_slots, slot_live_, job->req.prompt_ids, want_mtp, want_dflash, job->vision.keys,
+                            engine_.gdn_state_dtype(),
+                            xe2::q4_live_match_may_skip_mtp((int)active.size(), engine_.max_decode_batch_));
                     }
+                    const int best_live_idx = live_choice.index;
+                    const int best_live_len = live_choice.len;
 
                     std::shared_ptr<const xe2::Q4PrefixEntry> snap;
                     int snap_len = 0;
@@ -3737,7 +3737,7 @@ private:
                         continue;
                     }
                     if (job->req.on_start) job->req.on_start();
-                    job->mtp_ready = want_mtp;
+                    job->mtp_ready = xe2::q4_job_mtp_ready(want_mtp, use_live, live_choice.mtp_in_sync);
                     job->tier2 = xe2::Tier2CheckpointPlan::make(
                         pc_on ? prefix_cache_ : nullptr, (int)job->req.prompt_ids.size(), job->cached_tokens,
                         job->req.system_prefix_tokens,

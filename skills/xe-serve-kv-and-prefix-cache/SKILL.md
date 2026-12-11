@@ -55,7 +55,7 @@ A chunk-boundary, depth-bucket, or stride change can invalidate recorded command
 
 ## Tier-1 and Tier-2 prefix reuse
 
-Tier-1 reuse is the exact committed token state already resident in a live slot. `Q4LiveSlotState::match_strict_prefix` requires a strict prefix, matching MTP/DFlash modes, and matching image boundaries. It never reuses a prefix equal to the full prompt because at least one fresh token must run to produce logits.
+Tier-1 reuse is the exact committed token state already resident in a live slot. `Q4LiveSlotState::match_strict_prefix` requires a strict prefix, matching MTP/DFlash modes, and matching image boundaries. It never reuses a prefix equal to the full prompt because at least one fresh token must run to produce logits. In the multi-slot admission loop the MTP requirement is relaxed only once more jobs are active than one MTP round can cover (`q4_live_match_may_skip_mtp`, `src/qwen4_live_slot_mtp.hpp`): plain batched decode above `q4_max_mtp_slots()` decoding slots marks every decoding slot's MTP KV stale (`has_mtp = false`) while its KV / GDN prefix stays exact, and a job that reuses such a slot only through the relaxed match starts without MTP (`q4_job_mtp_ready`) instead of losing the Tier-1 hit. Below that load the full rule applies. A job admitted through the relaxed match runs without MTP, takes no mid-prompt Tier-2 checkpoint from a non-natural start, stores only entries without MTP state (which an MTP request cannot restore) and leaves its slot without MTP state, so a later turn at low load can find neither the live slot nor a snapshot.
 
 Tier-2 is much stronger than a text cache. `Q4RankSnapshot` captures:
 
