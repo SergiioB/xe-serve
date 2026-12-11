@@ -173,6 +173,9 @@ void Inkling2Engine::load_kernels(const std::string& kernel_dir) {
     k_attn_local_1pass_ = l0_.get_kernel(mod_, "ink2_rel_attn_local_1pass");
     k_local_attn_dec_   = l0_.get_kernel(mod_, "ink2_local_attn_dec");
     k_global_attn_dec_split_ = l0_.get_kernel(mod_, "ink2_global_attn_dec_split");
+    k_ar_stats_ = l0_.get_kernel(mod_, "ink2_ar_stats");
+    k_ar_mix_   = l0_.get_kernel(mod_, "ink2_ar_mix");
+    k_ar_norm_  = l0_.get_kernel(mod_, "ink2_ar_norm");
     k_sconv_attn_res_m1_= l0_.get_kernel(mod_, "ink2_sconv_attn_res_m1");
     k_moe_red_sconv_ar_m1_ = l0_.get_kernel(mod_, "ink2_moe_reduce_sconv_attnres_m1");
     k_msg_pair_rms_     = l0_.get_kernel(mod_, "ink2_msg_pair_rms");
@@ -577,6 +580,9 @@ void Inkling2Engine::alloc_state_and_scratch() {
 
     mlp_in_bf16_   = l0_.alloc_device((size_t)max_m_ * D * 2);
     mlp_in_fp32_   = l0_.alloc_device((size_t)max_m_ * D * 4);
+    ar_part_       = l0_.alloc_device((size_t)3 * 16 * 6 * 9 * 2 * 4);   // ink2_ar_* (Q <= 3, M <= 16)
+    ar_norm_part_  = l0_.alloc_device((size_t)3 * 16 * 9 * 4);
+    ar_mix_        = l0_.alloc_device((size_t)3 * 16 * D * 4);
     router_logits_ = l0_.alloc_device((size_t)max_m_ * 128 * 4);
     router_ids_    = l0_.alloc_device((size_t)max_m_ * 8 * sizeof(int));
     router_w_      = l0_.alloc_device((size_t)max_m_ * 8 * 4);
@@ -619,6 +625,26 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
     const auto kd = [&](ze_kernel_handle_t k256, ze_kernel_handle_t k128) -> ze_kernel_handle_t {
         return (M == 1 && use_dec128_ && k128 != nullptr) ? k128 : k256;
     };
+    // Block AttnRes. M <= 16 (decode and every verify bucket): multi-WG ink2_ar_* path, 256-GRF module for
+    // all M so a row's result does not depend on M (ADR-005). M > 16: ink2_attn_res (one WG per row).
+    const auto attn_res = [&](uint32_t Q, void* last, void* addend, void* queries, void* norm_w,
+                              void* out_bf16, void* out_fp32, int n_stack, int has_addend, int apply_norm) {
+        if (M > 16) {
+            l0_.launch(kd(k_attn_res_, k_attn_res_128_), Q, (uint32_t)M, 1, 256, 1, 1,
+                       stack_buf_, last, addend, queries, norm_w, out_bf16, out_fp32,
+                       stack_stride_elems, M, D, n_stack, has_addend, 1, apply_norm, eps);
+            return;
+        }
+        l0_.launch(k_ar_stats_, 9, (uint32_t)M, Q, 256, 1, 1,
+                   stack_buf_, last, addend, queries, ar_part_, stack_stride_elems, M, D, n_stack, has_addend);
+        l0_.launch(k_ar_mix_, 9, (uint32_t)M, Q, 256, 1, 1,
+                   stack_buf_, last, addend, ar_part_, apply_norm ? ar_mix_ : out_fp32, ar_norm_part_,
+                   stack_stride_elems, M, D, n_stack, has_addend, 1, apply_norm, eps);
+        if (apply_norm) {
+            l0_.launch(k_ar_norm_, 9, (uint32_t)M, Q, 256, 1, 1,
+                       ar_mix_, ar_norm_part_, norm_w, out_bf16, M, D, eps);
+        }
+    };
 
     auto stack_ptr = [&](int b) -> void* {
         return static_cast<uint8_t*>(stack_buf_) + (size_t)b * slot_bytes;
@@ -653,12 +679,8 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
             num_blocks = prelude_blocks;
             l0_.d2d(stack_ptr(num_blocks), prelude_partial_, slot_bytes);
             if (!has_prelude_dests) {
-                l0_.launch(kd(k_attn_res_, k_attn_res_128_), 1, (uint32_t)M, 1, 256, 1, 1,
-                           stack_buf_, prelude_partial_, dummy_dev_,
-                           attn_queries_[i - 1], dummy_dev_,
-                           dummy_dev_, prelude_dests_,
-                           stack_stride_elems, M, D,
-                           num_blocks, 0, 1, 0, eps);
+                attn_res(1, prelude_partial_, dummy_dev_, attn_queries_[i - 1], dummy_dev_,
+                         dummy_dev_, prelude_dests_, num_blocks, 0, 0);
                 has_prelude_dests = true;
             }
             cur_inputs_ptr = prelude_dests_;
@@ -786,37 +808,24 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
                        attn_gated_buf_, lw.wo_ud, attn_partial_buf_, M, D, 3072);
         }
 
-        // FUSION #3A: attn_sconv + MLP AttnRes mix in 1 launch (M=1 fast path)
+        // Attention short conv, then the MLP AttnRes mix.
         bool first = (i % cfg_.n_layers_per_block == 0);
         int mlp_n_stack = num_blocks + (first ? 1 : 0);
         int mlp_apply_norm = looped ? 0 : 1;
-        if (M == 1) {
-            l0_.launch(kd(k_sconv_attn_res_m1_, k_sconv_attn_res_m1_128_), 1, 1, 1, 256, 1, 1,
-                       attn_partial_buf_, lw.attn_sconv_w, v.attn_ring, attn_out_buf_,
-                       stack_buf_, partial, mlp_queries_[i], lw.mlp_norm_w,
-                       mlp_in_bf16_, mlp_in_fp32_, pos_dev_,
-                       D, mlp_n_stack, first ? 1 : 0, mlp_apply_norm, eps);
+        if (M > 16) {
+            l0_.launch(k_sconv_par_, (uint32_t)((D + 255) / 256), (uint32_t)((M + 15) / 16), 1, 256, 1, 1,
+                       attn_partial_buf_, dummy_dev_, dummy_dev_, lw.attn_sconv_w, v.attn_ring, attn_out_buf_,
+                       dummy_dev_, dummy_dev_, pos_dev_, M, D, 0, 0, 0);
+            l0_.launch(k_ring_commit_, (uint32_t)((D + 255) / 256), 1, 1, 256, 1, 1,
+                       attn_partial_buf_, dummy_dev_, dummy_dev_, v.attn_ring, pos_dev_, M, D, 0);
         } else {
-            if (M > 16) {
-                l0_.launch(k_sconv_par_, (uint32_t)((D + 255) / 256), (uint32_t)((M + 15) / 16), 1, 256, 1, 1,
-                           attn_partial_buf_, dummy_dev_, dummy_dev_, lw.attn_sconv_w, v.attn_ring, attn_out_buf_,
-                           dummy_dev_, dummy_dev_, pos_dev_, M, D, 0, 0, 0);
-                l0_.launch(k_ring_commit_, (uint32_t)((D + 255) / 256), 1, 1, 256, 1, 1,
-                           attn_partial_buf_, dummy_dev_, dummy_dev_, v.attn_ring, pos_dev_, M, D, 0);
-            } else {
-                l0_.launch(kd(k_sconv_static_, k_sconv_static_128_), (uint32_t)((D + 255) / 256), 1, 1, 256, 1, 1,
-                           attn_partial_buf_, lw.attn_sconv_w, v.attn_ring, attn_out_buf_,
-                           dummy_dev_, dummy_dev_, pos_dev_, M, D, 0, 0);
-            }
-            void* mlp_last = first ? attn_out_buf_ : partial;
-            void* mlp_addend = first ? dummy_dev_ : attn_out_buf_;
-            l0_.launch(kd(k_attn_res_, k_attn_res_128_), 1, (uint32_t)M, 1, 256, 1, 1,
-                       stack_buf_, mlp_last, mlp_addend,
-                       mlp_queries_[i], lw.mlp_norm_w,
-                       mlp_in_bf16_, mlp_in_fp32_,
-                       stack_stride_elems, M, D,
-                       mlp_n_stack, first ? 0 : 1, 1, mlp_apply_norm, eps);
+            l0_.launch(kd(k_sconv_static_, k_sconv_static_128_), (uint32_t)((D + 255) / 256), 1, 1, 256, 1, 1,
+                       attn_partial_buf_, lw.attn_sconv_w, v.attn_ring, attn_out_buf_,
+                       dummy_dev_, dummy_dev_, pos_dev_, M, D, 0, 0);
         }
+        attn_res(1, first ? attn_out_buf_ : partial, first ? dummy_dev_ : attn_out_buf_,
+                 mlp_queries_[i], lw.mlp_norm_w, mlp_in_bf16_, mlp_in_fp32_,
+                 mlp_n_stack, first ? 0 : 1, mlp_apply_norm);
 
         if (looped) {
             void* msg_mlp = fp32_slice(messages_fp32_, 3);
@@ -905,12 +914,8 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
             l0_.launch(k_ring_commit_, (uint32_t)((D + 255) / 256), 1, 1, 256, 1, 1,
                        dummy_dev_, moe_w2_part_, router_w_, v.mlp_ring, pos_dev_, M, D, 1);
             if (!next_restarts) {
-                l0_.launch(kd(k_attn_res_, k_attn_res_128_), (uint32_t)next_q, (uint32_t)M, 1, 256, 1, 1,
-                           stack_buf_, next_partial, dummy_dev_,
-                           next_query_ptr, next_norm_ptr,
-                           inputs_bf16_, inputs_fp32_,
-                           stack_stride_elems, M, D,
-                           num_blocks, 0, 1, next_apply_norm, eps);
+                attn_res((uint32_t)next_q, next_partial, dummy_dev_, next_query_ptr, next_norm_ptr,
+                         inputs_bf16_, inputs_fp32_, num_blocks, 0, next_apply_norm);
                 if (!is_last_visit) {
                     inputs_is_fp32 = (next_apply_norm == 0);
                     cur_inputs_ptr = inputs_is_fp32 ? inputs_fp32_ : inputs_bf16_;
@@ -937,34 +942,16 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
                            moe_act_, router_ids_, lw.w2_w, lw.w2_s,
                            lw.w2_outer, moe_w2_part_, D, 1152);
             }
-            if (M == 1 && (next_restarts || next_q == 1)) {
-                int do_ar = next_restarts ? 0 : 1;
-                l0_.launch(kd(k_moe_red_sconv_ar_m1_, k_moe_red_sconv_ar_m1_128_), (uint32_t)(do_ar ? next_q : 1), 1, 1, 256, 1, 1,
-                           moe_w2_part_, router_w_, lw.mlp_sconv_w, v.mlp_ring, stack_buf_,
-                           attn_out_buf_, residual_ptr, next_query_ptr, next_norm_ptr,
-                           inputs_bf16_, inputs_fp32_, pos_dev_,
-                           D, num_blocks, has_res, do_ar, next_apply_norm, eps);
-                if (!is_last_visit && !next_restarts) {
+            l0_.launch(kd(k_moe_reduce_sconv_, k_moe_reduce_sconv_128_), (uint32_t)((D + 255) / 256), 1, 1, 256, 1, 1,
+                       moe_w2_part_, router_w_, lw.mlp_sconv_w, v.mlp_ring, next_partial,
+                       attn_out_buf_, residual_ptr, pos_dev_, M, D, has_res);
+            if (!next_restarts) {
+                attn_res((uint32_t)next_q, next_partial, dummy_dev_, next_query_ptr, next_norm_ptr,
+                         inputs_bf16_, inputs_fp32_, num_blocks, 0, next_apply_norm);
+                if (!is_last_visit) {
                     inputs_is_fp32 = (next_apply_norm == 0);
                     cur_inputs_ptr = inputs_is_fp32 ? inputs_fp32_ : inputs_bf16_;
                     inputs_valid = true;
-                }
-            } else {
-                l0_.launch(kd(k_moe_reduce_sconv_, k_moe_reduce_sconv_128_), (uint32_t)((D + 255) / 256), 1, 1, 256, 1, 1,
-                           moe_w2_part_, router_w_, lw.mlp_sconv_w, v.mlp_ring, next_partial,
-                           attn_out_buf_, residual_ptr, pos_dev_, M, D, has_res);
-                if (!next_restarts) {
-                    l0_.launch(kd(k_attn_res_, k_attn_res_128_), (uint32_t)next_q, (uint32_t)M, 1, 256, 1, 1,
-                               stack_buf_, next_partial, dummy_dev_,
-                               next_query_ptr, next_norm_ptr,
-                               inputs_bf16_, inputs_fp32_,
-                               stack_stride_elems, M, D,
-                               num_blocks, 0, 1, next_apply_norm, eps);
-                    if (!is_last_visit) {
-                        inputs_is_fp32 = (next_apply_norm == 0);
-                        cur_inputs_ptr = inputs_is_fp32 ? inputs_fp32_ : inputs_bf16_;
-                        inputs_valid = true;
-                    }
                 }
             }
         } else {
@@ -993,12 +980,8 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
                            attn_out_buf_, residual_ptr, pos_dev_, M, D, 1, has_res);
             }
             if (!next_restarts) {
-                l0_.launch(kd(k_attn_res_, k_attn_res_128_), (uint32_t)next_q, (uint32_t)M, 1, 256, 1, 1,
-                           stack_buf_, next_partial, dummy_dev_,
-                           next_query_ptr, next_norm_ptr,
-                           inputs_bf16_, inputs_fp32_,
-                           stack_stride_elems, M, D,
-                           num_blocks, 0, 1, next_apply_norm, eps);
+                attn_res((uint32_t)next_q, next_partial, dummy_dev_, next_query_ptr, next_norm_ptr,
+                         inputs_bf16_, inputs_fp32_, num_blocks, 0, next_apply_norm);
                 if (!is_last_visit) {
                     inputs_is_fp32 = (next_apply_norm == 0);
                     cur_inputs_ptr = inputs_is_fp32 ? inputs_fp32_ : inputs_bf16_;

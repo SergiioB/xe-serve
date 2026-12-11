@@ -141,6 +141,9 @@ public:
     ze_kernel_handle_t k_attn_local_1pass_ = nullptr;
     ze_kernel_handle_t k_local_attn_dec_ = nullptr;   // decode / verify local SWA (M <= 16)
     ze_kernel_handle_t k_global_attn_dec_split_ = nullptr;   // decode / verify global split-KV (M <= 16)
+    ze_kernel_handle_t k_ar_stats_ = nullptr;   // decode / verify block AttnRes (M <= 16)
+    ze_kernel_handle_t k_ar_mix_ = nullptr;
+    ze_kernel_handle_t k_ar_norm_ = nullptr;
     ze_kernel_handle_t k_sconv_attn_res_m1_ = nullptr;
     ze_kernel_handle_t k_moe_red_sconv_ar_m1_ = nullptr;
     ze_kernel_handle_t k_msg_pair_rms_ = nullptr;
@@ -193,6 +196,9 @@ public:
     void* out_tok_dev_ = nullptr;
     void* dummy_dev_ = nullptr;
 
+    void* ar_part_ = nullptr;            // F32 [3, 16, 6, 9, 2] ink2_ar_stats slice sums
+    void* ar_norm_part_ = nullptr;       // F32 [3, 16, 9]
+    void* ar_mix_ = nullptr;             // F32 [3, 16, 2304]
     void* stack_buf_ = nullptr;          // BF16 [5, max_m, 2304]
     void* prelude_partial_ = nullptr;    // BF16 [max_m, 2304]
     void* bank_buf_ = nullptr;           // BF16 [2, max_m, 2304]

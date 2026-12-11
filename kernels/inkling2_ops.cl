@@ -4003,3 +4003,133 @@ __kernel void ink2_global_attn_dec_split(
         if (d == 0) lse_part[p_idx] = lse;
     })
 }
+
+// ============================================================================
+// 41. Decode / verify (M <= 16) block AttnRes over INK2_AR_SLICES WGs per (row, query) instead of one WG:
+// a single WG keeps too few loads in flight on one Xe core (~30 us per call). Same math as ink2_attn_res
+// with a different (fixed) summation order; used for every M <= 16 so row results do not depend on M.
+//   ink2_ar_stats: per-slice sum(x^2) and sum(q * x) of every source -> part
+//   ink2_ar_mix:   softmax over sources from the slice sums (fixed order), mix; out_fp32, or the mix and
+//                  its per-slice sum of squares for ink2_ar_norm
+//   ink2_ar_norm:  RMSNorm * norm_w -> out_bf16
+// Grid: (INK2_AR_SLICES, M, Q) WGs of 256 threads; element c = slice * 256 + lid (D = 2304 = 9 * 256).
+// ============================================================================
+#define INK2_AR_SLICES 9
+
+inline float ink2_ar_src(__global const ushort* stack, __global const ushort* last_src, __global const ushort* addend,
+                         long stack_stride_s, long row_off, int n, int n_stack, int has_addend, int c) {
+    if (n < n_stack) return bf16_to_f32(stack[(long)n * stack_stride_s + row_off + c]);
+    float x = bf16_to_f32(last_src[row_off + c]);
+    if (has_addend) x += bf16_to_f32(addend[row_off + c]);
+    return x;
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void ink2_ar_stats(
+    __global const ushort* stack, __global const ushort* last_src, __global const ushort* addend,
+    __global const float* queries,   // [Q, D]
+    __global float* part,            // [Q, M, INK2_AR_MAX_SRC, INK2_AR_SLICES, 2]
+    const long stack_stride_s, const int M, const int D, const int n_stack, const int has_addend
+) {
+    const int sl = get_group_id(0), m = get_group_id(1), q = get_group_id(2);
+    const int lid = get_local_id(0), sg = lid >> 4, lane = lid & 15;
+    const int c = sl * 256 + lid;
+    const long row_off = (long)m * D;
+    const int n_src = n_stack + 1;
+    const float qv = queries[(long)q * D + c];
+    __local float s_sq[INK2_AR_MAX_SRC][16], s_dt[INK2_AR_MAX_SRC][16];
+    #pragma unroll
+    for (int n = 0; n < INK2_AR_MAX_SRC; ++n) {
+        if (n < n_src) {
+            float x = ink2_ar_src(stack, last_src, addend, stack_stride_s, row_off, n, n_stack, has_addend, c);
+            float sq = sub_group_reduce_add(x * x);
+            float dt = sub_group_reduce_add(qv * x);
+            if (lane == 0) { s_sq[n][sg] = sq; s_dt[n][sg] = dt; }
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg < n_src) {
+        float tsq = sub_group_reduce_add(s_sq[sg][lane]);
+        float tdt = sub_group_reduce_add(s_dt[sg][lane]);
+        if (lane == 0) {
+            long o = ((((long)q * M + m) * INK2_AR_MAX_SRC + sg) * INK2_AR_SLICES + sl) * 2;
+            part[o] = tsq;
+            part[o + 1] = tdt;
+        }
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void ink2_ar_mix(
+    __global const ushort* stack, __global const ushort* last_src, __global const ushort* addend,
+    __global const float* part,
+    __global float* out_fp32,        // [Q, M, D]: the mix (apply_norm == 0) or its pre-norm value
+    __global float* norm_part,       // [Q, M, INK2_AR_SLICES] (apply_norm != 0)
+    const long stack_stride_s, const int M, const int D, const int n_stack, const int has_addend,
+    const int normalize_values, const int apply_norm, const float eps
+) {
+    const int sl = get_group_id(0), m = get_group_id(1), q = get_group_id(2);
+    const int lid = get_local_id(0), sg = lid >> 4, lane = lid & 15;
+    const int c = sl * 256 + lid;
+    const long row_off = (long)m * D;
+    const int n_src = n_stack + 1;
+    __local float s_w[INK2_AR_MAX_SRC];
+    __local float s_sq[16];
+    if (lid == 0) {
+        float logit[INK2_AR_MAX_SRC], inv_rms[INK2_AR_MAX_SRC];
+        __global const float* pq = part + ((long)q * M + m) * INK2_AR_MAX_SRC * INK2_AR_SLICES * 2;
+        for (int n = 0; n < n_src; ++n) {
+            float tsq = 0.0f, tdt = 0.0f;
+            for (int s = 0; s < INK2_AR_SLICES; ++s) {
+                tsq += pq[(n * INK2_AR_SLICES + s) * 2];
+                tdt += pq[(n * INK2_AR_SLICES + s) * 2 + 1];
+            }
+            float rstd = rsqrt(fma(tsq, 1.0f / (float)D, eps));
+            inv_rms[n] = rstd;
+            logit[n] = tdt * rstd;
+        }
+        float mx = logit[0];
+        for (int n = 1; n < n_src; ++n) mx = fmax(mx, logit[n]);
+        float psum = 0.0f;
+        for (int n = 0; n < n_src; ++n) { logit[n] = exp(logit[n] - mx); psum += logit[n]; }
+        float inv_sum = 1.0f / psum;
+        for (int n = 0; n < n_src; ++n) {
+            float w = logit[n] * inv_sum;
+            if (normalize_values) w *= inv_rms[n];
+            s_w[n] = w;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float acc = 0.0f;
+    #pragma unroll
+    for (int n = 0; n < INK2_AR_MAX_SRC; ++n)
+        if (n < n_src) acc = fma(s_w[n], ink2_ar_src(stack, last_src, addend, stack_stride_s, row_off, n, n_stack, has_addend, c), acc);
+    long out_off = ((long)q * M + m) * D;
+    out_fp32[out_off + c] = acc;
+    if (apply_norm) {
+        float sq = sub_group_reduce_add(acc * acc);
+        if (lane == 0) s_sq[sg] = sq;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg == 0) {
+            float tot = sub_group_reduce_add(s_sq[lane]);
+            if (lane == 0) norm_part[((long)q * M + m) * INK2_AR_SLICES + sl] = tot;
+        }
+    }
+}
+
+__kernel void ink2_ar_norm(
+    __global const float* mixed,     // [Q, M, D]
+    __global const float* norm_part, // [Q, M, INK2_AR_SLICES]
+    __global const ushort* norm_w,   // [Q, D]
+    __global ushort* out_bf16,       // [Q, M, D]
+    const int M, const int D, const float eps
+) {
+    const int sl = get_group_id(0), m = get_group_id(1), q = get_group_id(2);
+    const int c = sl * 256 + get_local_id(0);
+    __global const float* np = norm_part + ((long)q * M + m) * INK2_AR_SLICES;
+    float tot = 0.0f;
+    for (int s = 0; s < INK2_AR_SLICES; ++s) tot += np[s];
+    float rstd = rsqrt(tot / (float)D + eps);
+    long off = ((long)q * M + m) * D + c;
+    out_bf16[off] = f32_to_bf16((mixed[off] * rstd) * bf16_to_f32(norm_w[(long)q * D + c]));
+}
