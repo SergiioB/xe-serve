@@ -2538,6 +2538,7 @@ __kernel void ink2_nvfp4_moe_w13_grouped(
         int route = sorted_routes[r0];
         __global const uint4* x_ptr = (__global const uint4*)(X + (long)(route >> 3) * K);
         float acc_g = 0.0f, acc_u = 0.0f;
+        #pragma unroll 3
         for (int g0 = 0; g0 < n_grp; g0 += 16) {
             int g = g0 + lane;
             float8 xa = unpack_bf16_8(x_ptr[g * 2]);
@@ -2558,6 +2559,7 @@ __kernel void ink2_nvfp4_moe_w13_grouped(
         __global const uint4* xp0 = (__global const uint4*)(X + (long)(r_0 >> 3) * K);
         __global const uint4* xp1 = (__global const uint4*)(X + (long)(r_1 >> 3) * K);
         float g_0 = 0.f, g_1 = 0.f, u_0 = 0.f, u_1 = 0.f;
+        #pragma unroll 3
         for (int g0 = 0; g0 < n_grp; g0 += 16) {
             int g = g0 + lane;
             uint2 pkg = wg_ptr[g]; float sgv = f16_e4m3((uint)sg_ptr[g]);
@@ -2586,6 +2588,7 @@ __kernel void ink2_nvfp4_moe_w13_grouped(
         __global const uint4* xp1 = (__global const uint4*)(X + (long)(r_1 >> 3) * K);
         __global const uint4* xp2 = (__global const uint4*)(X + (long)(r_2 >> 3) * K);
         float g_0 = 0.f, g_1 = 0.f, g_2 = 0.f, u_0 = 0.f, u_1 = 0.f, u_2 = 0.f;
+        #pragma unroll 3
         for (int g0 = 0; g0 < n_grp; g0 += 16) {
             int g = g0 + lane;
             uint2 pkg = wg_ptr[g]; float sgv = f16_e4m3((uint)sg_ptr[g]);
@@ -2625,6 +2628,7 @@ __kernel void ink2_nvfp4_moe_w13_grouped(
         __global const uint4* xp3 = (__global const uint4*)(X + (long)(r_3 >> 3) * K);
         float g_0 = 0.f, g_1 = 0.f, g_2 = 0.f, g_3 = 0.f;
         float u_0 = 0.f, u_1 = 0.f, u_2 = 0.f, u_3 = 0.f;
+        #pragma unroll 3
         for (int g0 = 0; g0 < n_grp; g0 += 16) {
             int g = g0 + lane;
             uint2 pkg = wg_ptr[g]; float sgv = f16_e4m3((uint)sg_ptr[g]);
@@ -2706,6 +2710,7 @@ __kernel void ink2_nvfp4_moe_w2_grouped(
         int route = sorted_routes[r0];
         __global const uint4* a_ptr = (__global const uint4*)(Act + (long)route * K);
         float acc = 0.0f;
+        #pragma unroll 3
         for (int g0 = 0; g0 < n_grp; g0 += 8) {
             int g = g0 + lane8;
             uint2 pk = w_ptr[g]; float s = f16_e4m3((uint)s_ptr[g]);
@@ -2721,6 +2726,7 @@ __kernel void ink2_nvfp4_moe_w2_grouped(
         __global const uint4* ap0 = (__global const uint4*)(Act + (long)r_0 * K);
         __global const uint4* ap1 = (__global const uint4*)(Act + (long)r_1 * K);
         float a0 = 0.f, a1 = 0.f;
+        #pragma unroll 3
         for (int g0 = 0; g0 < n_grp; g0 += 8) {
             int g = g0 + lane8;
             uint2 pk = w_ptr[g]; float sc = f16_e4m3((uint)s_ptr[g]);
@@ -2743,6 +2749,7 @@ __kernel void ink2_nvfp4_moe_w2_grouped(
         __global const uint4* ap1 = (__global const uint4*)(Act + (long)r_1 * K);
         __global const uint4* ap2 = (__global const uint4*)(Act + (long)r_2 * K);
         float a0 = 0.f, a1 = 0.f, a2 = 0.f;
+        #pragma unroll 3
         for (int g0 = 0; g0 < n_grp; g0 += 8) {
             int g = g0 + lane8;
             uint2 pk = w_ptr[g]; float sc = f16_e4m3((uint)s_ptr[g]);
@@ -2773,6 +2780,7 @@ __kernel void ink2_nvfp4_moe_w2_grouped(
         __global const uint4* ap2 = (__global const uint4*)(Act + (long)r_2 * K);
         __global const uint4* ap3 = (__global const uint4*)(Act + (long)r_3 * K);
         float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+        #pragma unroll 3
         for (int g0 = 0; g0 < n_grp; g0 += 8) {
             int g = g0 + lane8;
             uint2 pk = w_ptr[g]; float sc = f16_e4m3((uint)s_ptr[g]);
@@ -2838,6 +2846,7 @@ __kernel void ink2_mxfp8_moe_w13_grouped(
         int route = sorted_routes[r0];
         __global const uint4* xp = (__global const uint4*)(X + (long)(route >> 3) * K);
         float g0 = 0.f, u0 = 0.f;
+        #pragma unroll 3
         for (int b0 = 0; b0 < n_u2; b0 += 16) {
             int ui = b0 + lane;
             float8 xv = unpack_bf16_8(xp[ui]);
@@ -2854,6 +2863,7 @@ __kernel void ink2_mxfp8_moe_w13_grouped(
         __global const uint4* xp0 = (__global const uint4*)(X + (long)(r_0 >> 3) * K);
         __global const uint4* xp1 = (__global const uint4*)(X + (long)(r_1 >> 3) * K);
         float g_0 = 0.f, g_1 = 0.f, u_0 = 0.f, u_1 = 0.f;
+        #pragma unroll 3
         for (int b0 = 0; b0 < n_u2; b0 += 16) {
             int ui = b0 + lane;
             float8 w = unpack_e4m3_8(wg_ptr[ui]); float sv = mxfp8_scale((uint)sg_ptr[ui >> 2]);
@@ -2884,6 +2894,7 @@ __kernel void ink2_mxfp8_moe_w13_grouped(
         __global const uint4* xp3 = (__global const uint4*)(X + (long)(r_3 >> 3) * K);
         float g_0 = 0.f, g_1 = 0.f, g_2 = 0.f, g_3 = 0.f;
         float u_0 = 0.f, u_1 = 0.f, u_2 = 0.f, u_3 = 0.f;
+        #pragma unroll 3
         for (int b0 = 0; b0 < n_u2; b0 += 16) {
             int ui = b0 + lane;
             float8 w = unpack_e4m3_8(wg_ptr[ui]); float sv = mxfp8_scale((uint)sg_ptr[ui >> 2]);
@@ -2942,6 +2953,7 @@ __kernel void ink2_mxfp8_moe_w2_grouped(
         int route = sorted_routes[r0];
         __global const uint4* ap = (__global const uint4*)(Act + (long)route * K);
         float a0 = 0.f;
+        #pragma unroll 3
         for (int b0 = 0; b0 < n_u2; b0 += 16) {
             int ui = b0 + lane;
             a0 = fma(dot8(unpack_e4m3_8(w_ptr[ui]), unpack_bf16_8(ap[ui])), mxfp8_scale((uint)s_ptr[ui >> 2]), a0);
@@ -2956,6 +2968,7 @@ __kernel void ink2_mxfp8_moe_w2_grouped(
         __global const uint4* ap0 = (__global const uint4*)(Act + (long)r_0 * K);
         __global const uint4* ap1 = (__global const uint4*)(Act + (long)r_1 * K);
         float a0 = 0.f, a1 = 0.f;
+        #pragma unroll 3
         for (int b0 = 0; b0 < n_u2; b0 += 16) {
             int ui = b0 + lane;
             float8 w = unpack_e4m3_8(w_ptr[ui]); float sv = mxfp8_scale((uint)s_ptr[ui >> 2]);
@@ -2981,6 +2994,7 @@ __kernel void ink2_mxfp8_moe_w2_grouped(
         __global const uint4* ap2 = (__global const uint4*)(Act + (long)r_2 * K);
         __global const uint4* ap3 = (__global const uint4*)(Act + (long)r_3 * K);
         float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+        #pragma unroll 3
         for (int b0 = 0; b0 < n_u2; b0 += 16) {
             int ui = b0 + lane;
             float8 w = unpack_e4m3_8(w_ptr[ui]); float sv = mxfp8_scale((uint)s_ptr[ui >> 2]);
