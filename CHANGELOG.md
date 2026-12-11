@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+> **Kernel pack:** `xe2_ops` gains 3 kernels (`64 -> 67`, `0 B` spills on `bmg_g21` and `bmg_g31` + SPIR-V), so this change needs a rebuilt `xe2_ops` module (`ONLY_STEMS=xe2_ops ./kernels/build_all.sh`).
+
+### Added
+- **Gemma-4 26B-A4B Assistant MTP (`--mtp-model <gemma-4-26B-A4B-it-assistant> --mtp-k 1..7`, `src/gemma4_mtp.*`):** the official BF16 26B-A4B Assistant (4 layers, `H = 1024`, 16 query heads, full 262144-token tied head) now drafts for the 26B-A4B MoE target, next to the E4B Assistant. Its layers read the target's KV cache (last sliding and last full layer), its projections run on the BF16 XMX projection kernel, and its head on the XMX LM head. Greedy MTP matches serial greedy token for token (`ndiff = 0`, `K = 1..7`, short and 32K context). 1× Arc Pro B65, 32K real prompt, `T=1.0, P=0.95, K=64`, median of 5: **`50.32 -> 115.19 tok/s`** decode (`--mtp-k 3`, acceptance 83.2%).
+
+### Changed
+- **Gemma-4 26B-A4B prefill and decode speed (`src/gemma4_xmx_policy.hpp`, `src/gemma4_model.*`, `kernels/xe2_ops.cl`):** the E4B XMX full-attention and sliding-window prefill kernels, the XMX split-K full-attention decode kernel and the XMX LM head now also run on 26B-A4B (its K=V full layers keep separate BF16 K/V in the default KV mode; the shared-u KV modes keep the scalar kernels). Prefill chunks default to 1024 rows (`--prefill-chunk 16..4096`, as on E4B). Two new prefill kernels give the same bits as the M = 1 kernels: `gemma4_router_rows8_bf16` (one expert row read for 8 tokens) and `gemma4_qkv_norm_rope_store_tab_bf16` with `gemma4_rope_table_f32` ((cos, sin) table filled with the same expressions). 1× Arc Pro B65, 32K real prompt, median of 5: prefill **`571 -> 2,343 tok/s` (`4.1x`)**; output tokens unchanged by the prefill kernels.
+
 ## [0.14.1] - 2026-12-11
 
 > **Binary-only stability & bugfix release — zero kernel pack rebuild required:** reuses the verified `v0.14.0` 78-file AOT kernel pack (`xe-serve-kernels-v0.14.0.tar.gz`, SHA-256 `bf2708b37bb85fe5dec639e72528fc4a7d181d0c701989f335736b4847f13133`). Existing `v0.14.0` users only need to rebuild or update the `xe-serve` binary (`./install.sh --install-bin`).
