@@ -139,6 +139,8 @@ SUITES = [
     cpp("test_tool_vision_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_inspect_and_templates", srcs=["src/checkpoint_inspect.cpp", "src/safetensors.cpp"] + HTTP_SRC,
         flags=CPU_ONLY + GC + PTHREAD),
+    cpp("test_qwen3_i8_and_o11y_cpu", srcs=["src/checkpoint_inspect.cpp", "src/safetensors.cpp"] + HTTP_SRC,
+        flags=CPU_ONLY + GC + PTHREAD),
     # Level Zero is fault-injected inside these tests; they link l0_runtime.cpp but never open a device.
     cpp("test_kv_pool_concurrency_cpu", srcs=["src/l0_runtime.cpp"], opt=["-O1", "-g", "-fsanitize=thread"],
         flags=GC + PTHREAD),
@@ -184,6 +186,7 @@ SUITES = [
     py("test_quantize_gemma4_12b_cpu", "py-torch"),
     py("test_quantize_qwen38_flashnext_cpu", "py-torch"),
     py("test_xedraft_trainer_cpu", "py-torch"),  # tools/xedraft drafter, trainer and exporter
+    py("test_quantize_o11y_flash_cpu", "py-torch"),
 ]
 
 # Suites that are in tests/ but are not run here, each with the reason. A reason that starts with KNOWN FAILING

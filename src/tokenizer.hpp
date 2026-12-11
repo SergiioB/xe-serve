@@ -87,7 +87,9 @@ struct ChatTemplateOptions {
     bool add_generation_prompt = true;
     bool enable_thinking = true;
     ThinkEffort effort = ThinkEffort::High; // only meaningful while enable_thinking is true
-    bool preserve_thinking = true;          // Qwen4: keep the reasoning of every assistant turn
+    bool effort_explicit = false;           // true when request/CLI explicitly set reasoning_effort
+    bool is_medium_effort = false;          // true when explicit reasoning_effort was "medium"
+    bool preserve_thinking = true;          // Qwen4 / O11y-1 Flash: keep reasoning of every assistant turn
     std::vector<std::string> tools_json;    // canonical compact JSON strings for each OpenAI tool spec
     std::string tool_choice_mode;           // "", "auto", "none", "required", "function"
     std::string tool_choice_name;           // required when tool_choice_mode == "function"
@@ -106,6 +108,8 @@ public:
     bool is_loaded() const { return loaded_; }
     size_t vocab_size() const { return id_to_token_.size(); }
     Mode mode() const { return mode_; }
+    bool is_o11y_flash_template() const { return is_o11y_flash_; }
+    void set_o11y_flash_template(bool v) { is_o11y_flash_ = v; }
 
     // Message roles a request may carry. Anything else is refused by the HTTP layer before it can
     // reach a template: the role name is spliced into control-token scaffolding.
@@ -212,6 +216,7 @@ private:
     bool byte_fallback_ = false;
     bool strip_leading_space_ = false;
     bool gemma4_native_thinking_ = false;
+    bool is_o11y_flash_ = false;
     int32_t bos_id_ = -1;
 
     std::vector<std::string> id_to_token_;

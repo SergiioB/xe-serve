@@ -883,7 +883,24 @@ bool parse_message_tool_calls(const JsonVal& jtc_arr, std::vector<ChatToolCall>&
                     err = "tool_calls[" + std::to_string(i) + "].function.arguments must be a valid JSON object string";
                     return false;
                 }
-                tc.arguments_json = json_stringify(parsed);
+                // Compact whitespace outside strings while preserving the client's top-level key order.
+                std::string compact;
+                compact.reserve(astr.size());
+                bool in_s = false, esc = false;
+                for (char ch : astr) {
+                    if (in_s) {
+                        compact.push_back(ch);
+                        if (esc) esc = false;
+                        else if (ch == '\\') esc = true;
+                        else if (ch == '"') in_s = false;
+                    } else if (ch == '"') {
+                        compact.push_back(ch);
+                        in_s = true;
+                    } else if (ch != ' ' && ch != '\n' && ch != '\r' && ch != '\t') {
+                        compact.push_back(ch);
+                    }
+                }
+                tc.arguments_json = std::move(compact);
             }
         } else {
             err = "tool_calls[" + std::to_string(i) + "].function.arguments must be a JSON string or object";
@@ -1006,7 +1023,8 @@ bool check_optional_number(const JsonVal& obj, const char* key, std::string& err
 //   effort source : reasoning_effort > reasoning.effort (OpenRouter style) > chat_template_kwargs.reasoning_effort
 //   switch source : enable_thinking > chat_template_kwargs.enable_thinking (JSON booleans only)
 bool parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEffort default_effort,
-                            ChatTemplateOptions& opt, std::string& err) {
+                            ChatTemplateOptions& opt, std::string& err,
+                            bool default_effort_explicit = false, bool default_effort_medium = false) {
     if (body.has("chat_template_kwargs") && body.at("chat_template_kwargs").type != JsonVal::Null &&
         body.at("chat_template_kwargs").type != JsonVal::Object) {
         err = "chat_template_kwargs must be an object";
@@ -1026,6 +1044,8 @@ bool parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEff
 
     bool eff_off = false;
     bool eff_on = false;
+    bool is_explicit = default_effort_explicit;
+    bool is_medium = default_effort_medium;
     ThinkEffort level = (default_effort == ThinkEffort::Off) ? ThinkEffort::High : default_effort;
     if (eff) {
         if (eff->type == JsonVal::Bool) {
@@ -1036,10 +1056,11 @@ bool parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEff
             std::string k = to_lower_ascii(eff->str);
             size_t a = k.find_first_not_of(" \t\r\n"), b = k.find_last_not_of(" \t\r\n");
             k = (a == std::string::npos) ? "" : k.substr(a, b - a + 1);
-            if (k == "off" || k == "none" || k == "false" || k == "0" || k == "disabled") eff_off = true;
-            else if (k == "minimal" || k == "low") { eff_on = true; level = ThinkEffort::Low; }
-            else if (k == "medium" || k == "high") { eff_on = true; level = ThinkEffort::High; }
-            else if (k == "xhigh" || k == "max" || k == "ultra") { eff_on = true; level = ThinkEffort::XHigh; }
+            if (k == "off" || k == "none" || k == "false" || k == "0" || k == "disabled") { eff_off = true; is_explicit = true; is_medium = false; }
+            else if (k == "minimal" || k == "low") { eff_on = true; level = ThinkEffort::Low; is_explicit = true; is_medium = false; }
+            else if (k == "medium") { eff_on = true; level = ThinkEffort::High; is_explicit = true; is_medium = true; }
+            else if (k == "high") { eff_on = true; level = ThinkEffort::High; is_explicit = true; is_medium = false; }
+            else if (k == "xhigh" || k == "max" || k == "ultra") { eff_on = true; level = ThinkEffort::XHigh; is_explicit = true; is_medium = false; }
             // anything else ("auto", "default", unknown) carries no signal: the switch decides
         }
     }
@@ -1058,6 +1079,8 @@ bool parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEff
 
     opt.enable_thinking = thinking;
     opt.effort = thinking ? level : ThinkEffort::Off;
+    opt.effort_explicit = thinking && is_explicit;
+    opt.is_medium_effort = thinking && is_medium;
     if (ctk) {
         bool preserve = false, have_preserve = false;
         if (!read_optional_bool(*ctk, "preserve_thinking", preserve, have_preserve, err)) return false;
@@ -1418,7 +1441,8 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
     }
 
     p.chat_opt.add_generation_prompt = true;
-    if (!parse_thinking_options(jbody, cfg.default_thinking, cfg.default_reasoning_effort, p.chat_opt, e.message)) return false;
+    if (!parse_thinking_options(jbody, cfg.default_thinking, cfg.default_reasoning_effort, p.chat_opt, e.message,
+                                cfg.default_effort_explicit, cfg.default_effort_medium)) return false;
     int req_think_budget = -1;
     if (!xe2::parse_thinking_token_budget(jbody, cfg.default_thinking_token_budget, req_think_budget, e.message)) {
         return false;

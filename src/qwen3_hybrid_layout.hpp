@@ -209,7 +209,8 @@ inline Q3QuantHeader q3_validate_quant_config(const JsonVal& root) {
             "', missing required 'layout' key — fail-closed). "
             "This appears to be a non-XeBit checkpoint (e.g. upstream FP8 / AWQ / GPTQ / compressed-tensors). "
             "xe-serve Qwen3Hybrid requires an XeBit4 (layout='xe2_dpas_native_v1'), "
-            "XeBit3 (layout='xebit3_g16_v1'), or XeBitMixed (layout='xebit_mixed_v1') checkpoint; "
+            "XeBit3 (layout='xebit3_g16_v1'), XeBitMixed (layout='xebit_mixed_v1'), "
+            "or XeBit8.6 (layout='int8_had128_v1') checkpoint; "
             "quantize to XeBit first or use vLLM / llama.cpp.");
     }
     const std::string layout = qc.at("layout").as_str();
@@ -229,14 +230,21 @@ inline Q3QuantHeader q3_validate_quant_config(const JsonVal& root) {
         out.xebit_tier = qc.has("xebit_tier") ? qc.at("xebit_tier").as_str() : "XeBit3";
         out.require_sign_sha = true;
     } else if (layout == "xebit_mixed_v1" && qm == "xebit") {
-        out.default_bits = 0; // must come from quantized_modules[mod].bits
+        out.default_bits = 0; // must come from quantized_modules[mod].bits (3, 4, or 8)
         out.xebit_tier = qc.has("xebit_tier") ? qc.at("xebit_tier").as_str() : "XeBitMixed";
+        out.require_sign_sha = true;
+    } else if (layout == "int8_had128_v1" && (qm == "int8_had128" || qm == "xebit")) {
+        out.default_bits = 8;
+        out.xebit_tier = qc.has("xebit_tier") ? qc.at("xebit_tier").as_str() : "XeBit8.6";
         out.require_sign_sha = true;
     } else {
         throw std::runtime_error("Unsupported quant_method/layout (fail-closed): " + qm + " / " + layout);
     }
-    if (!qc.has("group_size") || qc.at("group_size").type != JsonVal::Number || qc.at("group_size").as_int() != 16) {
-        throw std::runtime_error("Unsupported or missing group_size in quantization_config (require 16)");
+    const bool has_gs = qc.has("group_size") && qc.at("group_size").type == JsonVal::Number;
+    const int64_t qc_gs = has_gs ? qc.at("group_size").as_int() : -1;
+    if (!has_gs || (qc_gs != 16 && !(out.default_bits == 8 && qc_gs == 0))) {
+        throw std::runtime_error(
+            "Unsupported or missing group_size in quantization_config (require 16, or 0 for int8_had128_v1)");
     }
     if (!qc.has("rotation") || qc.at("rotation").type != JsonVal::String) {
         throw std::runtime_error("Missing rotation in quantization_config (require Had128NoPerm or HadAutoNoPerm)");
