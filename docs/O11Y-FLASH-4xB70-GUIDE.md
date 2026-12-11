@@ -32,9 +32,10 @@ This guide documents the end-to-end conversion and deployment pipeline for runni
 *(Rank-0 VRAM includes the full-vocab INT8 MTP draft head + `mtp.layers.0` + 262K MTP KV cache; both ranks include 48-layer FP32 GDN state, 8.0 GiB/GPU 262K BF16 KV cache, and prefill/verify scratch.)*
 
 ### Verified Native Hardware Throughput (`2× Intel Arc Pro B70`, `bmg_g31`, real model-card sampling `T=1.0, P=0.95, K=20`)
-- **CLI Diagnostic Generation (`--max-seq 262144 --kv-quant bf16 --mtp-k 3`, `seed=42`, `384` tok):** **`1,111.4 tok/s`** prefill (`301` tok in `270.8 ms`), **`68.22 tok/s`** decode (`61.7%` MTP-K3 acceptance, `2.84 tok/step`, `d0=85%, d1=68%, d2=72%`).
-- **Live HTTP `/v1/chat/completions` Parallel XML Tool-Call Request (`578` prompt tok, `449` completion tok):** **`1,771.0 tok/s`** prefill (`326.4 ms`), **`65.97 tok/s`** decode (`59.4%` MTP-K3 acceptance).
-- **Exactness (`ndiff`):** `ndiff = 0` greedy parity verified between `--mtp-k 0` and `--mtp-k 3`.
+- **`DFlash-2 K=7` Block Drafter (`--no-mtp --dflash2 ... --dflash2-lmhead ...`, `--max-seq 262144 --kv-quant bf16`, `seed=42`, `384` tok):** **`80.48 tok/s`** decode (`2.90 tok/step`, `3.96 ms` 7-token block draft, **`25.01 GiB` Rank 0 / `23.39 GiB` Rank 1** VRAM — `1.28 GiB` less Rank-0 VRAM than MTP).
+- **Embedded `MTP-K3` Drafter (`--max-seq 262144 --kv-quant bf16 --mtp-k 3`, `seed=42`, `384` tok):** **`1,111.4 tok/s`** prefill (`301` tok in `270.8 ms`), **`68.22 tok/s`** decode (`61.7%` MTP-K3 acceptance, `2.84 tok/step`, `d0=85%, d1=68%, d2=72%`).
+- **Live HTTP `/v1/chat/completions` Parallel XML Tool-Call Request (`578` prompt tok, `449` completion tok, `MTP-K3`):** **`1,771.0 tok/s`** prefill (`326.4 ms`), **`65.97 tok/s`** decode (`59.4%` MTP-K3 acceptance).
+- **Exactness (`ndiff`):** `ndiff = 0` greedy parity verified across `--mtp-k 0`, `--mtp-k 3`, and `--dflash2` (`109.09 tok/s` exactness-only PromQL greedy parity check).
 
 ---
 
@@ -51,6 +52,10 @@ hf download SebaKremer/o11y-1-flash-XeBit8.6 \
   --local-dir /path/to/models/o11y-1-flash-XeBit8.6
 
 ./build/xe-serve inspect /path/to/models/o11y-1-flash-XeBit8.6 --verify-sha256
+
+# Optional DFlash-2 K=7 block drafter (+18% sampled decode speed, 1.28 GiB lower Rank-0 VRAM):
+hf download SebaKremer/o11y-1-flash-DFlash2-XeBit4 \
+  --local-dir /path/to/models/o11y-1-flash-DFlash2-XeBit4
 ```
 
 ### Self-Conversion Path (From Upstream `grafanalabs/o11y-1-flash` BF16)
@@ -93,11 +98,39 @@ hf download SebaKremer/o11y-1-flash-XeBit8.6 \
    ./build/xe-serve inspect /path/to/models/o11y-1-flash-XeBit8.6 --verify-sha256
    ```
 
+5. **Optional — Convert 5-Layer `DFlash-2` Block Drafter (`incoai/Qwen3.8-27B-DFlash2` + 64K `o11y-1-flash` compact `lm_head`):**
+   ```bash
+   hf download incoai/Qwen3.8-27B-DFlash2 \
+     --revision 015e795645c74b1a0eeef3b570031fb62e769bc5 \
+     --local-dir /path/to/models/Qwen3.8-27B-DFlash2-bf16
+
+   python3 tools/quantize_o11y_dflash2_xebit4.py \
+     --drafter-src /path/to/models/Qwen3.8-27B-DFlash2-bf16 \
+     --target-model /path/to/models/o11y-1-flash-XeBit8.6 \
+     --dst /path/to/models/o11y-1-flash-DFlash2-XeBit4 \
+     --compact-vocab 65536
+   ```
+
 ---
 
 ## 4. Production Serving on 2× (or 4×) Arc Pro B70
 
-### Primary Instance (`--tp 2` on GPUs `0,1`, port `8000`)
+### Recommended: `DFlash-2 K=7` Block Drafter (`--tp 2` on GPUs `0,1`, port `8000`)
+```bash
+./build/xe-serve serve \
+  --model /path/to/models/o11y-1-flash-XeBit8.6 \
+  --tp 2 --devices 0,1 \
+  --max-seq 262144 \
+  --kv-quant bf16 \
+  --no-mtp \
+  --dflash2 /path/to/models/o11y-1-flash-DFlash2-XeBit4 \
+  --dflash2-lmhead /path/to/models/o11y-1-flash-DFlash2-XeBit4/o11y_c_lmhead_64k.safetensors \
+  --default-max-tokens 16384 \
+  --served-model-name grafanalabs/o11y-1-flash \
+  --host 0.0.0.0 --port 8000
+```
+
+### Self-Contained Alternative: Embedded `MTP-K3` (`--tp 2` on GPUs `0,1`, port `8000`)
 ```bash
 ./build/xe-serve serve \
   --model /path/to/models/o11y-1-flash-XeBit8.6 \

@@ -251,6 +251,97 @@ class TestQuantizeO11yFlash(unittest.TestCase):
             self.assertEqual(qtool.main(["--build-o11y-calibration-jsonl", str(cal_jsonl)]), 0)
             self.assertEqual(len(cal_jsonl.read_text(encoding="utf-8").splitlines()), 128)
 
+            # 5. DFlash-2 XeBit4 + compact target lm_head converter (tools/quantize_o11y_dflash2_xebit4.py)
+            import quantize_o11y_dflash2_xebit4 as qdf2
+            from safetensors.torch import save_file
+
+            df_src = root / "df_src"
+            df_dst = root / "df_dst"
+            df_src.mkdir()
+            h_dim, i_dim, v_dim = 128, 256, 512
+            (df_src / "config.json").write_text(
+                json.dumps(
+                    {
+                        "architectures": ["DFlash2DraftModel"],
+                        "hidden_size": h_dim,
+                        "intermediate_size": i_dim,
+                        "num_hidden_layers": 1,
+                        "num_attention_heads": 2,
+                        "num_key_value_heads": 1,
+                        "head_dim": 128,
+                        "vocab_size": v_dim,
+                        "num_target_layers": 2,
+                        "rms_norm_eps": 1e-6,
+                        "rope_parameters": {"rope_theta": 10000000},
+                        "dflash_config": {
+                            "block_size": 8,
+                            "conv_group_size": 16,
+                            "conv_kernel_size": 2,
+                            "mask_token_id": 1,
+                            "selector_rank": 256,
+                            "selector_top_k": 16,
+                            "target_layer_ids": [0, 1],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            save_file(
+                {
+                    "fc.weight": torch.randn(h_dim, 2 * h_dim, dtype=torch.bfloat16),
+                    "hidden_norm.weight": torch.ones(h_dim, dtype=torch.bfloat16),
+                    "norm.weight": torch.ones(h_dim, dtype=torch.bfloat16),
+                    "candidate_selector.hidden_projection.weight": torch.randn(256, h_dim, dtype=torch.bfloat16),
+                    "candidate_selector.predecessor_codebook": torch.randn(v_dim, 256, dtype=torch.bfloat16),
+                    "candidate_selector.successor_codebook": torch.randn(v_dim, 256, dtype=torch.bfloat16),
+                    "layers.0.input_layernorm.weight": torch.ones(h_dim, dtype=torch.bfloat16),
+                    "layers.0.post_attention_layernorm.weight": torch.ones(h_dim, dtype=torch.bfloat16),
+                    "layers.0.self_attn.q_norm.weight": torch.ones(128, dtype=torch.bfloat16),
+                    "layers.0.self_attn.k_norm.weight": torch.ones(128, dtype=torch.bfloat16),
+                    "layers.0.attention_conv.base_kernel": torch.randn(2, 2, h_dim, dtype=torch.bfloat16),
+                    "layers.0.mlp_conv.base_kernel": torch.randn(2, 2, h_dim, dtype=torch.bfloat16),
+                    "layers.0.attention_conv.kernel_projection.weight": torch.randn(32, h_dim, dtype=torch.bfloat16),
+                    "layers.0.mlp_conv.kernel_projection.weight": torch.randn(32, h_dim, dtype=torch.bfloat16),
+                    "layers.0.self_attn.q_proj.weight": torch.randn(256, h_dim, dtype=torch.bfloat16),
+                    "layers.0.self_attn.k_proj.weight": torch.randn(128, h_dim, dtype=torch.bfloat16),
+                    "layers.0.self_attn.v_proj.weight": torch.randn(128, h_dim, dtype=torch.bfloat16),
+                    "layers.0.self_attn.o_proj.weight": torch.randn(h_dim, 256, dtype=torch.bfloat16),
+                    "layers.0.mlp.gate_proj.weight": torch.randn(i_dim, h_dim, dtype=torch.bfloat16),
+                    "layers.0.mlp.up_proj.weight": torch.randn(i_dim, h_dim, dtype=torch.bfloat16),
+                    "layers.0.mlp.down_proj.weight": torch.randn(h_dim, i_dim, dtype=torch.bfloat16),
+                },
+                str(df_src / "model.safetensors"),
+            )
+            (dst_86 / "tokenizer.json").write_text(
+                json.dumps(
+                    {
+                        "model": {"type": "BPE", "vocab": {f"tok{i}": i for i in range(v_dim)}, "merges": []},
+                        "added_tokens": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                qdf2.main(
+                    [
+                        "--drafter-src",
+                        str(df_src),
+                        "--target-model",
+                        str(dst_86),
+                        "--dst",
+                        str(df_dst),
+                        "--compact-vocab",
+                        "256",
+                    ]
+                ),
+                0,
+            )
+            df_hdr = _read_safetensors_headers(df_dst)
+            self.assertEqual(df_hdr["layers.0.self_attn.q_proj.q_pack"]["dtype"], "I32")
+            self.assertEqual(df_hdr["layers.0.self_attn.q_proj.u_pack"]["dtype"], "I16")
+            self.assertEqual(df_hdr["lm_head.id_map"]["dtype"], "I64")
+            self.assertEqual(df_hdr["lm_head.u_pack"]["dtype"], "I16")
+
 
 if __name__ == "__main__":
     unittest.main()
