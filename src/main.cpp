@@ -7333,8 +7333,28 @@ static int run_main(int argc, char** original_argv) {
                             : (prefix_cache.enabled() ? " only, host LRU=0 MiB" : ""),
                         t3_note.c_str());
             if (max_concurrent > 1) {
+                // Experimental: batched DFlash-2 on --tp 2 (XE_EXPERIMENTAL_TP2_SWARM=1). One drafter per
+                // slot sharing the first drafter's weights, as in the single-GPU path; the scheduler is unchanged.
+                std::vector<std::unique_ptr<xe2::Qwen4DFlash2Drafter>> tp_extra_dflash;
+                std::array<xe2::Qwen4DFlash2Drafter*, xe2::kSwarmMaxSlots> tp_drafter_ptrs{};
+                int tp_swarm_k = 0;
+                if constexpr (std::is_same_v<GroupT, xe2::Qwen4TPGroup>) {
+                    const char* sw = std::getenv("XE_EXPERIMENTAL_TP2_SWARM");
+                    if (dflash && sw && std::string(sw) == "1") {
+                        tp_drafter_ptrs[0] = dflash.get();
+                        const int n_df = std::min(max_concurrent, xe2::kSwarmMaxSlots);
+                        for (int s = 1; s < n_df; ++s) {
+                            tp_extra_dflash.push_back(std::make_unique<xe2::Qwen4DFlash2Drafter>(
+                                tp_engine, kernel_dir, dflash_dir, model_dir, dflash_vocab_map, dflash.get(), q4_enable_chain));
+                            tp_drafter_ptrs[(size_t)s] = tp_extra_dflash.back().get();
+                        }
+                        tp_swarm_k = std::min(dflash_k, 7);
+                        std::printf("[dflash] TP2 swarm: %d DFlash-2 drafters, k=%d (experimental, XE_EXPERIMENTAL_TP2_SWARM=1)\n", n_df, tp_swarm_k);
+                    }
+                }
                 Qwen4BatchScheduler<GroupT> sched(tp_engine, max_concurrent, chunk, mtp_k, eos_ids,
-                                                  &prefix_cache, vision_enc.get(), decode_steps_per_prefill);
+                                                  &prefix_cache, vision_enc.get(), decode_steps_per_prefill,
+                                                  tp_drafter_ptrs, tp_swarm_k);
                 hcfg.kv_pool_exhausted = [&sched] { return sched.kv_pool_exhausted(); };
                 emit_group_mem_summary(prefix_cache.enabled() ? (uint64_t)prefix_cache.max_bytes() : 0ULL,
                                        nvme_store ? nvme_prefix_cli.max_bytes() : 0ULL);
