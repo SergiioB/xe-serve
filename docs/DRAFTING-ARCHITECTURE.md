@@ -59,6 +59,51 @@ From our multi-model hardware, math, and training audits (`v0.14.0`):
 
 ---
 
+## Qwen3.5-4B single-request native MTP
+
+### Sampled long-context decode
+
+Try K=2 first on long prompts. On one Arc Pro B70 at 180 W, the combined settings below improved sampled decode for both text and code at 32,768 tokens. At K=2 the defaults were faster on 256- and 4,096-token prompts. Results at intermediate lengths varied by prompt and draft depth. The engine keeps the defaults unless you opt in.
+
+Use a native Qwen3.5-4B XeBit4 checkpoint (4-bit projections, tied BF16 embedding and target head, about 6.04 effective bits per weight) and the official one-layer MTP sidecar. Use a fresh Bash shell and a complete local kernel directory with matching sources. From the repository root, rebuild the four modules below. For `--prompt-file`, supply comma-separated token IDs without a trailing newline. For a synthetic smoke test, replace `--prompt-file ./prompt-32768.csv` with `--prompt "Explain binary search." --bench-depth 32768` to repeat the input.
+
+```bash
+ONLY_STEMS=qwen3_gdn,qwen3_verify_shared_kv,hf_int4_kernels,hf_int4_kernels_decode128 \
+    ./kernels/build_all.sh
+
+q35=(./build/xe-serve --kernels ./kernels --model ./qwen35-xebit4
+     --mtp-weights ./qwen35-mtp.safetensors --kv-quant bf16 --prefill-chunk 1024
+     --max-seq 262144 --max-tokens 128 --prompt-file ./prompt-32768.csv)
+q35_long=(XE_Q3_VERIFY_EXACT=1 XE_Q3_VERIFY_PREROT_MIN_COLS=1
+          XE_Q3_VERIFY_FUSE_NORM_ROT=1 XE_Q3_VERIFY_M3_SAVED_SUMS=1
+          XE_Q3_VERIFY_M4_NARROW=1 XE_Q3_VERIFY_SHARED_KV_2X2=1
+          XE_Q3_MTP_PRUNE_CATCHUP=1)
+text=(--mtp-k 2 --temp 1 --top-p 0.95 --top-k 20 --presence-penalty 1.5 --seed 42)
+
+"${q35[@]}" "${text[@]}"                       # control
+env "${q35_long[@]}" "${q35[@]}" "${text[@]}"   # one invocation only
+```
+
+For code use `--temp 0.6 --presence-penalty 0` with the same top-p, top-k and seed. The text penalty makes draft proposals greedy while the target still samples. Code samples both proposals and target tokens. Compare the same input IDs and target head at each depth. The B70 comparison used warm runs against stock v0.14.1. The commands above compare switches on one build. The combined result does not isolate individual kernel gains.
+
+- **Verify.** K=2 gives three rows in a full round and K=3 gives four. Exact Verify keeps the serial FP32 dot-product order. Pre-rotation reuses Hadamard activations on eligible W4 projections. Fused normalization, saved three-row sums and narrow four-row tiles all require exact Verify and a positive column threshold. The narrow kernel needs a threshold of 2,560 or less.
+- **Attention.** `XE_Q3_VERIFY_SHARED_KV_2X2=1` enables shared BF16 K/V reads on one GPU for two to four rows. The paired-head variant starts at 64 splits (the bucket beginning at position 32,768). Shorter buckets use the regular shared-KV kernel.
+- **Catchup.** The official sidecar uses runtime INT8 output and MLP projections. Pruning keeps every row's K/V write and completes the draft layer only for the final row in eligible catchup batches. Leave pruning off with a W4 drafter.
+
+### Greedy parity checks
+
+The B70 sampling runs set `XE_Q3_GPU_MTP_COMMIT=1`, but only unstructured greedy decoding can enter that chain. The draft vocabulary limit was unset for sampling. Neither greedy feature explains the sampled speedup. To compare token IDs against serial decoding with the same input, run the following in the same shell.
+
+```bash
+"${q35[@]}" --mtp-k 0 --greedy --print-tokens
+env "${q35_long[@]}" XE_Q3_GPU_MTP_COMMIT=1 XE_Q3_MTP_DRAFT_VOCAB=65536 \
+    "${q35[@]}" --mtp-k 2 --greedy --print-tokens
+```
+
+GPU commit requires native MTP and uses graph replay for eligible rounds. The vocabulary prefix requires an INT8 draft head and a multiple of 128 within the vocabulary. It limits greedy proposals only. The target still verifies against the full vocabulary.
+
+---
+
 ## 3. Core `v0.14.0` Architectural Primitives (Where Each Shines)
 
 Every major primitive landed in `v0.14.0` solves a specific Xe2 hardware bottleneck and generalizes cleanly across model families:

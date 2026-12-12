@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Performance
+- **[Qwen3.5-4B XeBit4 long-context MTP](docs/DRAFTING-ARCHITECTURE.md#qwen35-4b-single-request-native-mtp).** Sampled and greedy decode can prune catchup work with the native INT8 draft layer. Greedy decode can also keep Verify, acceptance and commit on the GPU and limit the draft vocabulary. Target verification always uses the full vocabulary. Startup rejects missing pre-rotation and MTP prerequisites.
+- **Serial-exact Qwen3.5-4B XeBit4 Verify.** `XE_Q3_VERIFY_EXACT=1` keeps the serial FP32 dot-product order, with optional FP32 Hadamard activation reuse and three-/four-row W4 tiles.
+- **Paired BF16 K/V reads during 4B Verify.** The optional shared-KV module supports Qwen3.5-4B with 16 query heads, 4 KV heads and head dimension 256 for 2–4 Verify rows.
+
 ## [0.14.1] - 2026-12-11
 
 > **Binary-only stability & bugfix release — zero kernel pack rebuild required:** reuses the verified `v0.14.0` 78-file AOT kernel pack (`xe-serve-kernels-v0.14.0.tar.gz`, SHA-256 `bf2708b37bb85fe5dec639e72528fc4a7d181d0c701989f335736b4847f13133`). Existing `v0.14.0` users only need to rebuild or update the `xe-serve` binary (`./install.sh --install-bin`).
