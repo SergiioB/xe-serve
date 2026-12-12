@@ -3679,6 +3679,9 @@ private:
                     std::swap(free_slots[(size_t)chosen_fi], free_slots.back());
                     job->slot_id = free_slots.back();
                     free_slots.pop_back();
+                    if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+                        if (!engine_.test_prefill_paths_.empty()) engine_.test_prefill_paths_[job->slot_id] = {};
+                    }
                     if (want_dflash) job->dflash = (job->slot_id >= 0 && job->slot_id < (int)drafters_.size()) ? drafters_[job->slot_id] : nullptr;
                     job->t_start = std::chrono::steady_clock::now();
                     try {
@@ -3884,6 +3887,20 @@ private:
                     }
                     is_last = (j->prefill_pos + ch == n_prompt);
                     for (int k = 0; k < ch; ++k) pos_buf[k] = j->prefill_pos + k;
+                    if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+                        // Only issue a hint when this text prompt is the sole active job.
+                        // The normal chunk plan remains authoritative on the next iteration.
+                        if (engine_.scheduler_ple_hint_ && active.size() == 1 && !is_last &&
+                            ch > engine_.max_decode_batch_ && !j->dflash && !j->vision.context.active() &&
+                            j->vision.keys.empty() && engine_.moe_slots_ == 0 && !engine_.has_loop_adapter()) {
+                            const int next_pos = j->prefill_pos + ch;
+                            const int next_m = j->tier2.system_len > 0
+                                ? j->tier2.clamp_chunk_end(next_pos, std::min(eff_chunk, n_prompt - next_pos))
+                                : checkpoint.chunk_size(next_pos, eff_chunk);
+                            if (next_m > engine_.max_decode_batch_)
+                                engine_.set_next_prefill_hint(j->req.prompt_ids.data(), n_prompt, next_pos, next_m);
+                        }
+                    }
                     engine_.forward_batch(&j->req.prompt_ids[j->prefill_pos], pos_buf.data(), ch,
                                           is_last ? &out_tok : nullptr, is_last, nullptr, false);
                 }
@@ -3935,6 +3952,13 @@ private:
                     j->cur_tok = first_tok;
                     j->cur_pos = n_prompt;
                     j->prefilling = false;
+                    if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+                        if (!engine_.test_prefill_paths_.empty()) {
+                            const auto& c = engine_.test_prefill_paths_[j->slot_id];
+                            std::fprintf(stderr, "[prefill-test] prepared=%d reused=%d mtp_only=%d\n",
+                                         c.prepared, c.reused, c.mtp_only);
+                        }
+                    }
                     j->record_generated_token();
                     bool eos = (j->req.stop_on_eos && eos_ids_.count(first_tok) > 0);
                     bool keep = !eos && j->enqueue_token(first_tok);
@@ -4625,12 +4649,8 @@ static int run_qwen4_session(EngineT& engine,
         } catch (...) {}
     }
 
-    // For MTP step 0 right after prefill: we already fed prompt[n_prompt-1] + first_tok into MTP
-    // above, and saved d_mtp_h_! Actually to predict draft[0] for pos=n_prompt from prefill's
-    // target_h[n_prompt-1], we simply run lm_head or re-run 1-token MTP on the first decode step.
-    // Simpler & exact: during decode loop, whenever we have accepted (1 + n_acc) tokens at
-    // [prev_pos .. prev_pos + n_acc], we feed them to MTP on the next draft step.
-    // Right after prefill, d_mtp_h_ holds the MTP post-layer hidden at (n_prompt - 1)!
+    // Prompt ingestion may populate only the MTP caches. Prime the first draft from
+    // the target before chaining any steps that read d_mtp_h_.
     bool have_prefill_mtp_h = use_mtp;
     std::vector<int> last_accepted_toks;
     std::vector<int> last_accepted_pos;
@@ -4696,16 +4716,8 @@ static int run_qwen4_session(EngineT& engine,
             std::vector<std::vector<int>> q_ids(k_want);
             std::vector<std::vector<float>> q_probs(k_want);
 
-            // Draft step 0: if coming straight from prefill, d_mtp_h_ was just updated at (n_prompt - 1)
-            // -> run MTP final mixer on d_mtp_h_ via 1-token draft or feed last_accepted_toks!
-            // Actually, feeding (last_accepted_toks, last_accepted_pos) with from_target_h=true
-            // produces draft_toks[0] directly! Right after prefill, target_h at (n_prompt-1) is at
-            // d_h_pre_mixer_[last_chunk - 1], so handle prefill cleanly by skipping MTP on step 0
-            // (1 serial step) OR even cleaner: always feed the last prompt token + first_tok!
             if (have_prefill_mtp_h) {
-                // Step 0 after prefill: d_mtp_h_ is already at (n_prompt-1) -> predict draft_toks[0]
-                // by running a 1-step serial target first? Wait: even faster — just use 1 serial step
-                // to prime d_h_pre_mixer_[0] (costs 1 step out of 128+ and keeps MTP 100% uniform!).
+                // A serial target step puts the first generated token's state in row zero.
                 have_prefill_mtp_h = false;
                 int next_tok = 0;
                 engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,

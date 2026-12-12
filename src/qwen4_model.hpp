@@ -1032,6 +1032,11 @@ public:
     int       prefetch_pos0_ = 0;
     int       prefetch_M_ = 0;
     uint64_t  prefetch_hash_ = 0;
+    bool scheduler_ple_hint_ = false;
+    // Test-only counts, indexed by the scheduler slot. Empty during normal serving.
+    struct PrefillPathCounts { int prepared = 0, reused = 0, mtp_only = 0; };
+    std::vector<PrefillPathCounts> test_prefill_paths_;
+    std::vector<int> prefetch_inputs_;  // preceding two tokens + the chunk for an exact scheduler hit
     struct PrefillPrefetchHint {
         const int* full_prompt = nullptr;
         int full_prompt_len = 0;
@@ -1635,7 +1640,8 @@ private:
     void launch_gdn_wy(void* S_state, int M, int Hk, int Hv, int commit_flag);
     void launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk, int Hv, int c_qkv, int in_stride, int z_off, int ab_stride, int commit_flag, void* out_buf, int row0 = 0);
     void launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot = nullptr,
-                    const Q4QsaChunkShape& chunk = {}, bool exact_m1 = false, int row0 = 0);
+                    const Q4QsaChunkShape& chunk = {}, bool exact_m1 = false, int row0 = 0,
+                    bool cache_only = false);
     // Runtime PEFT LoRA (--lora): y += scale * B @ (A @ x), FP32 exact. x is always the un-rotated
     // BF16 activation of the projection; helpers no-op when their projection rank is 0.
     void launch_lora_apply(const Q4LoraDevProj& proj, const void* x, void* dst, int M,
