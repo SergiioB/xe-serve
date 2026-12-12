@@ -2799,6 +2799,7 @@ public:
     int prefill_chunk_;
     int prefill_layer_slice_ = 0;
     int mtp_k_;
+    bool adaptive_mtp_k_ = false;
     xe2::Qwen4InterleavePolicy interleave_;
     xe2::PrefillSliceState active_slice_;
     std::shared_ptr<Job> sliced_job_;
@@ -2853,6 +2854,9 @@ public:
             throw std::runtime_error("Fail-closed: batched --dflash needs " + std::to_string(max_slots_) +
                                      " slot(s) <= " + std::to_string(xe2::kSwarmMaxSlots) + " and <= the decode batch (" +
                                      std::to_string(engine_.max_decode_batch_) + ")");
+        }
+        if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+            adaptive_mtp_k_ = mtp_k_ == 3 && xe2::env_flag_on("XE_MTP_ADAPTIVE_K");
         }
         engine_.init_slot_pool(max_slots_);
         worker_ = std::thread([this]() { run_loop(); });
@@ -3331,6 +3335,22 @@ private:
         const int vocab = engine_.cfg_.vocab_size;
         std::vector<float> draft_full_logits;
         const int cap = xe2::q4_spec_draft_cap(engine_.max_decode_batch_, slots, primed_slots);
+        const auto draft_limit = [&](const Job& j) {
+            if (j.thinking_budget.must_force_close() || j.req.sampling.reports_logprobs()) return 0;
+            const int remaining = j.req.max_tokens - j.completion_tokens;
+            return std::min({cap, mtp_k_, max_draft_k, remaining - 1, engine_.max_seq_ - j.cur_pos - 2});
+        };
+        int round_k = mtp_k_;
+        if (adaptive_mtp_k_ && slots == 2 && primed_slots == 2) {
+            // Inspect both original spans before either job advances.
+            const int sparse = engine_.cfg_.qsa_index().first_sparse_pos();
+            int dense_drafters = 0;
+            for (size_t idx : indices) {
+                const auto& j = *active[idx];
+                if (xe2::q4_mtp_dense_draft(j.cur_pos, draft_limit(j), sparse)) ++dense_drafters;
+            }
+            round_k = xe2::q4_mtp_round_k(mtp_k_, slots, dense_drafters, adaptive_mtp_k_);
+        }
         int rows = 0;
         bool need_topk = false, need_full_vocab = false;
 
@@ -3341,9 +3361,7 @@ private:
             tokens[rows] = j.cur_tok;
             const bool do_sample = j.req.sampling.needs_cpu_selection();
             if (j.mtp_ready && j.mtp_primed) {
-                const int remaining = j.req.max_tokens - j.completion_tokens;
-                const int k_want = (j.thinking_budget.must_force_close() || j.req.sampling.reports_logprobs())
-                                   ? 0 : std::min({cap, mtp_k_, max_draft_k, remaining - 1, engine_.max_seq_ - j.cur_pos - 2});
+                const int k_want = std::min(draft_limit(j), round_k);
                 engine_.select_slot(j.slot_id);
                 engine_.copy_slot_mtp_h(j.slot_id, (int)j.mtp_last_toks.size());
                 if (k_want > 0) {

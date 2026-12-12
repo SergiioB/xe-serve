@@ -67,6 +67,41 @@ int main() {
     check("no drafting slot: cap 0", q4_spec_draft_cap(16, 2, 0) == 0);
     check("no room left: cap 0", q4_spec_draft_cap(4, 4, 4) == 0);
 
+    check("MTP adaptive K: solo, two drafters, solo again",
+          q4_mtp_round_k(3, 1, 1, true) == 3 && q4_mtp_round_k(3, 2, 2, true) == 2 &&
+          q4_mtp_round_k(3, 1, 1, true) == 3);
+    check("a priming, finishing or sparse peer leaves the remaining draft at K=3",
+          q4_mtp_round_k(3, 2, 1, true) == 3);
+    check("only active drafts ending before the first sparse row qualify",
+          !q4_mtp_dense_draft(128, 0, 2051) && q4_mtp_dense_draft(2047, 3, 2051) &&
+          !q4_mtp_dense_draft(2048, 3, 2051) && !q4_mtp_dense_draft(4096, 2, 2051) &&
+          q4_mtp_dense_draft(250, 1, 252) && !q4_mtp_dense_draft(251, 1, 252));
+    bool pair_limits = true;
+    for (int a = 0; a <= 3; ++a) {
+        for (int b = 0; b <= 3; ++b) {
+            for (int pos : {2047, 2048, 2049, 2050, 2051}) {
+                const int dense = int(q4_mtp_dense_draft(pos, a, 2051)) + int(q4_mtp_dense_draft(128, b, 2051));
+                const int k = q4_mtp_round_k(3, 2, dense, true);
+                const bool cap_pair = a > 0 && b > 0 && pos + a < 2051;
+                pair_limits &= std::min(a, k) == (cap_pair && a == 3 ? 2 : a);
+                pair_limits &= std::min(b, k) == (cap_pair && b == 3 ? 2 : b);
+            }
+        }
+    }
+    check("both drafts respect partial budgets and the original sparse boundary", pair_limits);
+    bool adaptive_scope = true;
+    for (int k = 0; k <= 7; ++k) {
+        for (int slots = 1; slots <= 8; ++slots) {
+            for (int proposing = 0; proposing <= slots; ++proposing) {
+                adaptive_scope &= q4_mtp_round_k(k, slots, proposing, false) == k;
+                const int depth = q4_mtp_round_k(k, slots, proposing, true);
+                if (k != 3 || slots != 2 || proposing != 2) adaptive_scope &= depth == k;
+                adaptive_scope &= depth <= k;
+            }
+        }
+    }
+    check("adaptive K preserves every other configuration and never raises the requested K", adaptive_scope);
+
     bool within = true, maximal = true;
     for (int buffer : {8, 12, 16, 24, 32}) {
         for (int slots = 1; slots <= 4; ++slots) {
