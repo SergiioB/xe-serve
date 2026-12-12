@@ -1113,6 +1113,15 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
         throw std::runtime_error("Fail-closed: --kv-quant " + q4_kv_layout_name(kv_layout_) + " kernels require head_dim 256 (got " + std::to_string(cfg_.head_dim) + ")");
     }
     if (i8_tiers_needed_) load_i8_tier_kernels();
+    // Keep an explicit 0 or 1 authoritative. Only the tested B70 AOT profile
+    // opts into fusion automatically, and only for the verify widths below.
+    force_gdn_fused_m8_ = env_switch("XE_GDN_FUSED_M8", false);
+    auto_gdn_verify_ = std::getenv("XE_GDN_FUSED_M8") == nullptr &&
+        l0_.device_id_ == 0xe223 && l0_.arch_tag_ == "bmg_g31" && !l0_.force_spirv_ && !l0_.spirv_notified_ &&
+        tp_size_ == 1 && !pp_stage() && !moe_opt_.enabled && cfg_.has_mtp &&
+        kv_sym(Q4KvQuant::Int8) && gdn_state_dtype_ == GdnStateDtype::F32 &&
+        cfg_.num_layers == 40 && cfg_.hidden_size == 2048 &&
+        gdn_hk_local_ == 16 && gdn_hv_local_ == 32 && cfg_.gdn_k_head_dim == 128 && cfg_.gdn_v_head_dim == 128;
     alloc_scratch_and_kv();
     init_moe_cache();
     profile_enabled_ = env_flag_on("XE_SERVE_PROFILE");
@@ -8750,7 +8759,8 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
                 else           launch_linear(lw.gdn_out_proj, d_gdn_y_, out, 1);
             } else if (use_gdn_fast_m8_ && M >= 1 && M <= 8 && !has_gdn_out_lora && !disable_gdn_fused_m1 && !disable_bf16_fast_gdn &&
                        k_gdn_core_m8_ != nullptr && (H & 127) == 0 && H >= 2048 && ab_stride <= 128 &&
-                       env_switch("XE_GDN_FUSED_M8", false)) {
+                       (force_gdn_fused_m8_ || (auto_gdn_verify_ && is_verify && (M == 3 || M == 4) &&
+                                                !has_lora_ && !loop_.enabled && !mrope_step_active_))) {
                 const bool g_is_i8_had = q4_is_i8_tier(lw.gdn_out_proj) && lw.gdn_out_proj.had_block == 128;
                 const bool g_use_had = (g_is_i8_had || ((!use_dpas_m1_ || use_xmx_dense_) && lw.gdn_out_proj.bits == 4)) &&
                                        (Hv * 128) == lw.gdn_out_proj.K && !env_flag_on("XE_NO_D1B");

@@ -353,6 +353,8 @@ static void run_gdn_fused_kernel_sim(
         ab_save.assign((size_t)M * g.ab_stride, 0);
     }
     const int ring_write_start = (M > 3) ? (M - 3) : 0;
+    // Verification advances the recurrence locally. Only a commit writes it back.
+    auto state = S_state;
 
     for (int hv = 0; hv < g.Hv; ++hv) {
         const int hk = hv / gqa;
@@ -451,7 +453,7 @@ static void run_gdn_fused_kernel_sim(
             const float bet = 1.0f / (1.0f + std::exp(-b_val));
 
             for (int row = 0; row < 128; ++row) {
-                float* sr = &S_state[((size_t)hv * 128 + row) * 128];
+                float* sr = &state[((size_t)hv * 128 + row) * 128];
                 float m_lane[16] = {};
                 for (int lane = 0; lane < 16; ++lane) {
                     float d = 0.0f;
@@ -505,9 +507,34 @@ static void run_gdn_fused_kernel_sim(
             }
         }
     }
+    if (commit_state) S_state = std::move(state);
+}
+
+static void test_gdn_verify(std::mt19937 rng) {
+    for (int M = 2; M <= 8; ++M) {
+        for (int pos0 : {1, 15}) {
+            const auto g = make_gdn_inputs(rng, M, pos0);
+            std::vector<int> pos(M);
+            for (int t = 0; t < M; ++t) pos[t] = pos0 + t;
+            for (bool signs : {false, true}) {
+                auto cr_ref = g.conv_ring_init, cr_fus = g.conv_ring_init;
+                auto S_ref = g.S_init, S_fus = g.S_init;
+                std::vector<uint16_t> y_ref, y_fus, raw_ref, raw_fus, ab_ref, ab_fus;
+                // Commit only to private reference copies so each serial row sees its predecessors.
+                run_gdn_unfused(g, pos, M, signs, true, true, 1e-6f, cr_ref, S_ref, y_ref, raw_ref, ab_ref);
+                run_gdn_fused_kernel_sim(g, pos, M, signs, true, false, 1e-6f, cr_fus, S_fus, y_fus, raw_fus, ab_fus);
+                check(y_ref == y_fus && raw_ref == raw_fus && ab_ref == ab_fus &&
+                      cr_fus == g.conv_ring_init &&
+                      std::memcmp(S_fus.data(), g.S_init.data(), g.S_init.size() * sizeof(float)) == 0,
+                      "qwen4_gdn_core_m8 verify without commit M=" + std::to_string(M) +
+                      " pos0=" + std::to_string(pos0) + " signs=" + std::to_string(signs));
+            }
+        }
+    }
 }
 
 static void test_gdn_core_m8(std::mt19937& rng) {
+    test_gdn_verify(rng);
     for (int M : {1, 2, 4, 8}) {
         for (int pos0 : {1, 15}) {
             for (int use_signs : {0, 1}) {
