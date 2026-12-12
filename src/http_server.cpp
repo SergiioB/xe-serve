@@ -473,27 +473,27 @@ struct ToolParseOut {
     std::vector<ParsedToolCall> calls;
 };
 
-std::string ascii_trim(const std::string& in) {
+std::string ascii_trim(std::string_view in) {
     size_t a = 0, b = in.size();
     while (a < b && (in[a] == ' ' || in[a] == '\t' || in[a] == '\r' || in[a] == '\n')) ++a;
     while (b > a && (in[b - 1] == ' ' || in[b - 1] == '\t' || in[b - 1] == '\r' || in[b - 1] == '\n')) --b;
-    return in.substr(a, b - a);
+    return std::string(in.substr(a, b - a));
 }
 
-bool is_all_ascii_ws(const std::string& in) {
+bool is_all_ascii_ws(std::string_view in) {
     for (char c : in) {
         if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return false;
     }
     return true;
 }
 
-std::string strip_one_outer_newline(const std::string& in) {
+std::string strip_one_outer_newline(std::string_view in) {
     size_t a = 0, b = in.size();
     if (a < b && in[a] == '\r') ++a;
     if (a < b && in[a] == '\n') ++a;
     if (b > a && in[b - 1] == '\n') --b;
     if (b > a && in[b - 1] == '\r') --b;
-    return in.substr(a, b - a);
+    return std::string(in.substr(a, b - a));
 }
 
 std::string schema_type_of_prop(const JsonVal& prop) {
@@ -558,59 +558,63 @@ JsonVal coerce_tool_param_value(const std::string& raw, const std::string& decla
     return str_val;
 }
 
+// Qwen4 XML. Consume the entire body so a truncated parameter cannot turn into a zero-argument call.
+bool parse_xml_tool_call(std::string_view body,
+                         const std::unordered_map<std::string, ToolParamSchema>& schemas,
+                         ParsedToolCall& out) {
+    constexpr std::string_view fn_open = "<function=", fn_close = "</function>";
+    constexpr std::string_view param_open = "<parameter=", param_close = "</parameter>";
+    if (!body.starts_with(fn_open) || !body.ends_with(fn_close)) return false;
+    body.remove_prefix(fn_open.size());
+    body.remove_suffix(fn_close.size());
+    const size_t gt = body.find('>');
+    if (gt == std::string_view::npos) return false;
+    const auto name = ascii_trim(body.substr(0, gt));
+    const auto schema = schemas.find(name);
+    if (schema == schemas.end()) return false;
+    body.remove_prefix(gt + 1);
+
+    JsonVal args;
+    args.type = JsonVal::Object;
+    while (true) {
+        const size_t start = body.find_first_not_of(" \t\r\n");
+        if (start == std::string_view::npos) break;
+        body.remove_prefix(start);
+        if (!body.starts_with(param_open)) return false;
+        body.remove_prefix(param_open.size());
+        const size_t param_gt = body.find('>');
+        if (param_gt == std::string_view::npos) return false;
+        const auto key = ascii_trim(body.substr(0, param_gt));
+        if (key.empty() || key.find('<') != std::string::npos || args.obj.contains(key)) return false;
+        body.remove_prefix(param_gt + 1);
+        // Qwen4 has no control ID for </parameter>. Limit the search to this
+        // field, then prefer a final closing line over literal tags in its value.
+        // Keep inline syntax strict, including duplicate inline closing tags.
+        const auto field = body.substr(0, body.find(param_open));
+        const size_t end = field.rfind(param_close);
+        if (end == field.npos) return false;
+        if (field.find(param_close) != end &&
+            (!(field.starts_with('\n') || field.starts_with("\r\n")) || field[end - 1] != '\n')) return false;
+        const auto value = strip_one_outer_newline(body.substr(0, end));
+        const auto& types = schema->second.param_types;
+        const auto type = types.find(key);
+        args.obj[key] = coerce_tool_param_value(value, type == types.end() ? "" : type->second);
+        body.remove_prefix(end + param_close.size());
+    }
+    out.name = name;
+    out.arguments_json = json_stringify(args);
+    return true;
+}
+
 bool parse_tool_call_body(const std::string& body,
                           const std::unordered_map<std::string, ToolParamSchema>& schemas,
                           ParsedToolCall& out) {
-    // Format 1: Qwen4 XML (<function=name><parameter=k>v</parameter></function>)
-    size_t fn_pos = body.find("<function=");
-    if (fn_pos != std::string::npos) {
-        size_t fn_gt = body.find('>', fn_pos + 10);
-        if (fn_gt == std::string::npos) return false;
-        std::string fn_name = ascii_trim(body.substr(fn_pos + 10, fn_gt - (fn_pos + 10)));
-        if (fn_name.empty()) return false;
-
-        size_t fn_end = body.find("</function>", fn_gt + 1);
-        std::string inner = (fn_end == std::string::npos)
-                                ? body.substr(fn_gt + 1)
-                                : body.substr(fn_gt + 1, fn_end - (fn_gt + 1));
-
-        const ToolParamSchema* schema = nullptr;
-        auto sit = schemas.find(fn_name);
-        if (sit != schemas.end()) schema = &sit->second;
-
-        JsonVal args_obj;
-        args_obj.type = JsonVal::Object;
-        size_t cur = 0;
-        while (true) {
-            size_t p_pos = inner.find("<parameter=", cur);
-            if (p_pos == std::string::npos) break;
-            size_t p_gt = inner.find('>', p_pos + 11);
-            if (p_gt == std::string::npos) break;
-            std::string pname = ascii_trim(inner.substr(p_pos + 11, p_gt - (p_pos + 11)));
-            size_t p_end = inner.find("</parameter>", p_gt + 1);
-            if (p_end == std::string::npos) break;
-            std::string raw_val = strip_one_outer_newline(inner.substr(p_gt + 1, p_end - (p_gt + 1)));
-            std::string declared;
-            if (schema) {
-                auto pit = schema->param_types.find(pname);
-                if (pit != schema->param_types.end()) declared = pit->second;
-            }
-            if (!pname.empty()) {
-                args_obj.obj[pname] = coerce_tool_param_value(raw_val, declared);
-            }
-            cur = p_end + 12;
-        }
-        out.name = std::move(fn_name);
-        out.arguments_json = json_stringify(args_obj);
-        return true;
-    }
-
-    // Format 2: Qwen3 / Hermes JSON ({"name": "...", "arguments": {...}})
-    std::string trimmed = ascii_trim(body);
+    // Qwen3 / Hermes JSON arguments may contain literal Qwen4 markup.
+    const std::string trimmed = ascii_trim(body);
     if (!trimmed.empty() && trimmed[0] == '{') {
         JsonVal jv;
-        if (!JsonParser::try_parse_strict(trimmed, jv) || jv.type != JsonVal::Object) return false;
-        if (!jv.has("name") || jv.at("name").type != JsonVal::String || jv.at("name").str.empty()) return false;
+        if (!JsonParser::try_parse_strict(trimmed, jv, /*unique_fields=*/true) || jv.type != JsonVal::Object) return false;
+        if (!jv.has("name") || jv.at("name").type != JsonVal::String || !schemas.contains(jv.at("name").str)) return false;
         out.name = jv.at("name").str;
         if (!jv.has("arguments") || jv.at("arguments").type == JsonVal::Null) {
             out.arguments_json = "{}";
@@ -621,17 +625,17 @@ bool parse_tool_call_body(const std::string& body,
             JsonVal parsed_args;
             if (astr.empty()) {
                 out.arguments_json = "{}";
-            } else if (JsonParser::try_parse_strict(astr, parsed_args) && parsed_args.type == JsonVal::Object) {
+            } else if (JsonParser::try_parse_strict(astr, parsed_args, /*unique_fields=*/true) && parsed_args.type == JsonVal::Object) {
                 out.arguments_json = json_stringify(parsed_args);
             } else {
-                out.arguments_json = jv.at("arguments").str;
+                return false;
             }
         } else {
-            out.arguments_json = json_stringify(jv.at("arguments"));
+            return false;
         }
         return true;
     }
-    return false;
+    return parse_xml_tool_call(trimmed, schemas, out);
 }
 
 class ToolCallStreamParser {
@@ -642,14 +646,39 @@ public:
           open_(gemma ? (legacy_gemma ? "<|call>" : "<|tool_call>") : "<tool_call>"),
           close_(gemma ? (legacy_gemma ? "<call|>" : "<tool_call|>") : "</tool_call>") {}
 
+    // Enable after consuming the template's synthetic tool_choice prefix. Only
+    // generated control tokens can frame a call from here on.
+    void use_qwen_controls(const Tokenizer& tok) {
+        const auto open = tok.token_to_id(open_), close = tok.token_to_id(close_);
+        if (open < 0 || close < 0 || !tok.is_special_token(open) || !tok.is_special_token(close)) return;
+        open_id_ = open;
+        close_id_ = close;
+        visible_bytes_ = received_bytes_;
+    }
+
+    // Stop strings can delay or split a tag. Mark its end in visible UTF-8 bytes
+    // before filtering and consume it only once all its bytes cleared the filter.
+    void note_visible_token(int32_t id, std::string_view piece) {
+        if (open_id_ < 0) return;
+        visible_bytes_ += piece.size();
+        if ((id == open_id_ && piece.ends_with(open_)) || (id == close_id_ && piece.ends_with(close_))) {
+            if (next_control_ == control_ends_.size()) {
+                control_ends_.clear();
+                next_control_ = 0;
+            }
+            control_ends_.push_back(visible_bytes_);
+        }
+    }
+
     ToolParseOut push(const std::string& text) {
         ToolParseOut out;
         if (text.empty()) return out;
         hold_ += text;
+        received_bytes_ += text.size();
 
         while (true) {
             if (!in_call_) {
-                size_t pos = hold_.find(open_);
+                size_t pos = open_id_ >= 0 ? find_control(open_) : hold_.find(open_);
                 if (pos != std::string::npos) {
                     std::string pre = hold_.substr(0, pos);
                     if (!pre.empty() && !(next_index_ > 0 && is_all_ascii_ws(pre))) {
@@ -659,22 +688,21 @@ public:
                     in_call_ = true;
                     continue;
                 }
-                // If we already emitted a tool call and only whitespace has arrived since,
-                // buffer it briefly so `</tool_call>\n<tool_call>` does not leak "\n" into content.
-                if (next_index_ > 0 && is_all_ascii_ws(hold_)) {
-                    break;
-                }
                 size_t keep = 0;
                 for (size_t k = std::min(hold_.size(), open_.size() - 1); k > 0; --k) {
                     if (hold_.compare(hold_.size() - k, k, open_, 0, k) == 0) { keep = k; break; }
                 }
+                // Also hold whitespace before a partial second opener. A stop
+                // filter can split the tag even if it was a single control ID.
+                if (next_index_ > 0 && is_all_ascii_ws(std::string_view(hold_).substr(0, hold_.size() - keep))) break;
                 if (hold_.size() > keep) {
                     out.content += hold_.substr(0, hold_.size() - keep);
                     hold_.erase(0, hold_.size() - keep);
                 }
                 break;
             } else {
-                size_t pos = gemma_ ? xe2::find_gemma_call_end(hold_, close_) : hold_.find(close_);
+                size_t pos = gemma_ ? xe2::find_gemma_call_end(hold_, close_)
+                           : open_id_ >= 0 ? find_control(close_) : find_text_close();
                 if (pos != std::string::npos) {
                     std::string body = hold_.substr(0, pos);
                     hold_.erase(0, pos + close_.size());
@@ -702,7 +730,8 @@ public:
         ToolParseOut out;
         if (in_call_) {
             ParsedToolCall tc;
-            if (!gemma_ && hold_.find("</function>") != std::string::npos && parse_tool_call_body(hold_, schemas_, tc)) {
+            // Recover only a complete XML function when the model omitted the outer closing tag.
+            if (!gemma_ && parse_xml_tool_call(ascii_trim(hold_), schemas_, tc)) {
                 tc.index = next_index_++;
                 tc.id = make_tool_call_id();
                 out.calls.push_back(std::move(tc));
@@ -721,6 +750,54 @@ public:
     }
 
 private:
+    size_t find_control(std::string_view tag) {
+        while (next_control_ < control_ends_.size() && control_ends_[next_control_] <= received_bytes_) {
+            const size_t end = control_ends_[next_control_++];
+            const size_t base = received_bytes_ - hold_.size();
+            if (end >= base + tag.size() && std::string_view(hold_).substr(0, end - base).ends_with(tag))
+                return end - base - tag.size();
+        }
+        return std::string::npos;
+    }
+
+    // Text-only tokenizers and direct parser users have no control IDs. Ignore
+    // close spellings inside quoted JSON strings or an unfinished XML parameter.
+    size_t find_text_close() const {
+        const std::string_view text = hold_;
+        size_t pos = text.find(close_);
+        if (pos == text.npos) return pos;
+        const size_t start = text.find_first_not_of(" \t\r\n");
+        if (text.substr(start).starts_with('{')) {
+            bool quoted = false;
+            for (size_t i = start; i < text.size(); ++i) {
+                if (quoted && text[i] == '\\') ++i;
+                else if (quoted && (text[i] == '\r' || text[i] == '\n')) return pos; // malformed string
+                else if (text[i] == '"') {
+                    quoted = !quoted;
+                    // A broken string can run into the first key of the next
+                    // call. A real end quote must be followed by JSON punctuation.
+                    if (!quoted && i > pos) {
+                        const size_t next = text.find_first_not_of(" \t\r\n", i + 1);
+                        if (next != text.npos && std::string_view(":,]}").find(text[next]) == text.npos) return pos;
+                    }
+                } else if (!quoted && text.substr(i).starts_with(close_)) return i;
+            }
+            return text.npos;
+        }
+        if (!text.substr(start).starts_with("<function=")) return pos;
+        while (pos != text.npos) {
+            const size_t param = text.rfind("<parameter=", pos);
+            if (param == text.npos || text.substr(param, pos - param).find("</parameter>") != text.npos) break;
+            const size_t next = text.find(close_, pos + close_.size());
+            if (text.find(open_, pos + close_.size()) < next) break; // next call after a truncated parameter
+            pos = next;
+        }
+        return pos;
+    }
+
+    int32_t open_id_ = -1, close_id_ = -1;
+    size_t visible_bytes_ = 0, received_bytes_ = 0, next_control_ = 0;
+    std::vector<size_t> control_ends_;
     const std::unordered_map<std::string, ToolParamSchema>& schemas_;
     bool gemma_;
     std::string open_, close_;
@@ -1641,6 +1718,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     if (tools_enabled) {
         const std::string tc_prefill = tok.chat_tool_choice_prefill(cfg.model_family, p.chat_opt);
         if (!tc_prefill.empty()) tool_parser.push(tc_prefill);
+        if (cfg.model_family.starts_with("qwen4")) tool_parser.use_qwen_controls(tok);
     }
 
     auto emit_delta = [&](const ReasoningDelta& d) -> bool {
@@ -1688,6 +1766,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
             if (!emit_delta(ReasoningDelta{d.reasoning, ""})) return false;
         }
         if (!d.content.empty()) {
+            if (tools_enabled) tool_parser.note_visible_token(tid, d.content);
             std::string safe = stop_filter.push(d.content);
             if (!safe.empty()) {
                 if (!emit_safe_content(safe)) return false;
