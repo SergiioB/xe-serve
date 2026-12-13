@@ -5,8 +5,11 @@
 # Build ALL xe-serve OpenCL kernels for:
 #   - bmg_g21 (Intel Arc Pro B50 / B60 / Arc B580 / B570)
 #   - bmg_g31 (Intel Arc Pro B65 / B70)
-#   - Portable SPIR-V (.spv) fallback for any other Intel Xe2/Xe3 GPU
-# Enforces hard 0-spill + exact kernel count gate via .ze_info on BOTH bmg_g21 and bmg_g31!
+#   - acm_g10 (Intel Arc A770 / A750 / A580 / A770M — DG2/Xe1, DG2 fork)
+#   - Portable SPIR-V (.spv) fallback for any other Intel Xe GPU
+# Enforces hard 0-spill + exact kernel count gate via .ze_info on the Xe2 targets.
+# With KERNEL_DEVS=...,acm_g10 the DG2 target is built too; GATE_FREE_DEVS and
+# ALLOW_MISSING_KERNELS relax the gates for bring-up (see docs/DG2.md).
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p build
@@ -273,6 +276,10 @@ import concurrent.futures
 
 ocloc_bin = os.environ.get("OCLOC", "ocloc")
 only = {x.strip() for x in os.environ.get("ONLY_STEMS", "").split(",") if x.strip()}
+DEVS = [d.strip() for d in os.environ.get("KERNEL_DEVS", "bmg_g21,bmg_g31").split(",") if d.strip()]
+GATE_FREE = {d.strip() for d in os.environ.get("KERNEL_GATE_FREE_DEVS", "").split(",") if d.strip()}
+ALLOW_MISSING = os.environ.get("ALLOW_MISSING_KERNELS", "") not in ("", "0")
+missing = []
 unknown = only - {t[0] for t in TARGETS}
 if unknown:
     raise SystemExit(f"Unknown ONLY_STEMS: {sorted(unknown)}")
@@ -288,16 +295,27 @@ def compile_one(task):
     r = subprocess.run(
         [ocloc_bin, "compile", "-file", cl_file, "-device", dev, "-64",
          "--format", "zebin", "-output", out_name, "-output_no_suffix",
-         "-out_dir", str(task_dir), "-options", opts],
+         "-out_dir", str(task_dir), "-options",
+         opts + (" -DXE_TARGET_DG2" if dev == "acm_g10" else "")],
         capture_output=True, text=True
     )
     if r.returncode != 0:
+        if ALLOW_MISSING:
+            lines = (r.stderr or r.stdout or "").splitlines()
+            errs  = [ln for ln in lines if "error" in ln.lower()] or lines
+            first = " ".join(errs[:1])[:170]
+            missing.append((stem, dev, first))
+            print(f"  [SKIP] {stem:26s} | {dev} | {first}")
+            return None
         raise RuntimeError(f"ocloc FAILED for {stem} on {dev}:\n{r.stdout}\n{r.stderr}")
     bin_path = task_dir / f"{out_name}.bin"
     spv_path = task_dir / f"{out_name}.spv"
     stats = parse_stats(ze_info_text(bin_path.read_bytes()))
     if len(stats) != expected_n:
-        raise RuntimeError(f"KERNEL COUNT GATE FAILED on {stem} ({dev}): got {len(stats)}, expected {expected_n}")
+        if ALLOW_MISSING and dev in GATE_FREE:
+            print(f"  [WARN] {stem:26s} | {dev} | kernel count {len(stats)} != {expected_n} (gate relaxed)")
+        else:
+            raise RuntimeError(f"KERNEL COUNT GATE FAILED on {stem} ({dev}): got {len(stats)}, expected {expected_n}")
     if check_all:
         checked = len(stats)
         spills = {k: sp for k, (_, sp) in stats.items() if sp != 0}
@@ -309,20 +327,30 @@ def compile_one(task):
         spills = {k: sp for k, (g, sp) in stats.items()
                   if k.startswith(dec_prefixes) and (g != 128 or sp != 0)}
     if spills:
-        raise RuntimeError(f"HARD 0-SPILL GATE FAILED on {stem} ({dev}): {spills}")
+        if ALLOW_MISSING and dev in GATE_FREE:
+            worst = max(spills.values())
+            print(f"  [SPILL] {stem:26s} | {dev} | {len(spills)}/{checked} kernels spill, worst {worst} B (gate relaxed)")
+        else:
+            raise RuntimeError(f"HARD 0-SPILL GATE FAILED on {stem} ({dev}): {spills}")
     return (stem, dev, bin_path, spv_path, checked, len(stats), bin_path.stat().st_size // 1024)
 
-tasks = [(*t, dev) for t in selected for dev in ("bmg_g21", "bmg_g31")]
+tasks = [(*t, dev) for t in selected for dev in DEVS]
 results_by_stem = {}
 with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_jobs)) as ex:
     futs = [ex.submit(compile_one, t) for t in tasks]
     for fut in futs:
         res = fut.result()
+        if res is None:
+            continue
         results_by_stem.setdefault(res[0], {})[res[1]] = res
 
 for stem, *_ in selected:
+    if stem not in results_by_stem:
+        continue
     spv_saved = False
-    for dev in ("bmg_g21", "bmg_g31"):
+    for dev in DEVS:
+        if dev not in results_by_stem[stem]:
+            continue
         _, _, bin_path, spv_path, checked, total_k, bin_kb = results_by_stem[stem][dev]
         shutil.copy2(bin_path, root / f"{stem}_{dev}.bin")
         if spv_path.exists() and not spv_saved:
@@ -333,5 +361,7 @@ for stem, *_ in selected:
     spv_kb = (root / (stem + ".spv")).stat().st_size // 1024
     print(f"  [SPV ] {stem}.spv ({spv_kb} KiB)")
 
-print(f"\n{len(selected)} KERNEL MODULE(S) BUILT IN PARALLEL ({max_jobs} jobs) & DISPATCHED-KERNEL 0-SPILL VERIFIED FOR bmg_g21 + bmg_g31 + SPIR-V!")
+print(f"\n{len(selected)} KERNEL MODULE(S) BUILT IN PARALLEL ({max_jobs} jobs) FOR {', '.join(DEVS)} + SPIR-V")
+if missing:
+    print(f"UNPORTED: {len(missing)} module/target pairs failed to compile (see [SKIP] above)")
 INNER_PY
