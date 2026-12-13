@@ -356,6 +356,11 @@ public:
                         bool enable_chain = false);
     ~Qwen4DFlash2Drafter();
 
+    // 1-fork tree proposal populated by propose_finish() (<0.3 us CPU)
+    int   tree_d0_r2_     = -1;
+    int   tree_d1_cond_   = -1;
+    float tree_d0_margin_ = 1.0f;
+
     const Q4DFlash2Config& cfg() const { return cfg_; }
     int max_draft() const { return q4_dflash2_effective_max_draft(cfg_.block_size, target_.max_decode_batch_); }
     bool adaptive_k() const { return adaptive_k_; }     // XE_DFLASH_ADAPTIVE_K (default 1; =0 disables): confidence-calibrated adaptive K stopping rule.

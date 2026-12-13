@@ -522,6 +522,14 @@ public:
     ze_kernel_handle_t k_hc_up_vnni_pre_      = nullptr;
     ze_kernel_handle_t k_hc_down_vnni_dec_    = nullptr;
     ze_kernel_handle_t k_hc_up_vnni_dec_      = nullptr;
+    // Optional DFlash-2 1-fork tree verification kernels (qwen4_tree module).
+    ze_module_handle_t mod_qwen4_tree_        = nullptr;
+    ze_kernel_handle_t k_tree_ple_conv_       = nullptr;
+    ze_kernel_handle_t k_tree_gdn_conv_       = nullptr;
+    ze_kernel_handle_t k_tree_gdn_step_       = nullptr;
+    ze_kernel_handle_t k_tree_qkv_rope_       = nullptr;
+    ze_kernel_handle_t k_tree_attn_s1_        = nullptr;
+    bool               tree_verify_active_    = false;
     // XE_HC_FAST=1: split-K hc_down + early-load hc_up that also writes the FWHT-128 of its output for
     // the next XeBit4 consumer. XE_ATTN_PF=1: decode attention with a K/V prefetch ring.
     // XE_TOPK_FAST=1: per-lane top-5 chunk scan with an exact witness check. XE_ATTN_PF and XE_TOPK_FAST default on (=0 disables); XE_HC_FAST defaults off.
@@ -1054,6 +1062,7 @@ public:
     static constexpr int kMaxSingleVerifyM = kQ4ExactVerifyRows;
     ze_command_list_handle_t graph_m1_[kGraphSlots][6][2]{};
     ze_command_list_handle_t graph_verify_[kGraphSlots][kMaxSingleVerifyM + 1][6][2]{};
+    ze_command_list_handle_t graph_verify_tree_[kGraphSlots][kMaxSingleVerifyM + 1][6][2]{};
     ze_command_list_handle_t graph_commit_[kGraphSlots][32][kMaxSingleVerifyM + 1]{}; // slot, first verify row (0..31), committed rows (1..16)
     ze_command_list_handle_t graph_mtp1_[kGraphSlots][6][2]{};
     ze_command_list_handle_t graph_mtp0_[kGraphSlots][9][6][2]{};
@@ -1340,6 +1349,13 @@ public:
     // Forward a batch of M tokens starting at positions[0] (must be contiguous!).
     // Updates token_history_ automatically when !is_verify; for verify, caller commits via commit_accepted().
     // compute_topk=false skips the GPU top-64 (greedy callers); read_topk_logits then recomputes it.
+    bool has_tree_verify() const {
+        return k_tree_ple_conv_ != nullptr && k_tree_gdn_conv_ != nullptr &&
+               k_tree_gdn_step_ != nullptr && k_tree_qkv_rope_ != nullptr &&
+               k_tree_attn_s1_ != nullptr && !mrope_step_active_ && kv_sym(Q4KvQuant::Bf16);
+    }
+    void set_tree_verify(bool on) { tree_verify_active_ = on && has_tree_verify(); }
+    void promote_tree_fork(int pos0, int fork_idx, int n_fork_acc);
     void forward_batch(const int* tok_ids, const int* positions, int M,
                        int* out_next_tokens, bool compute_lm_head = true,
                        float* dump_last_logits = nullptr, bool is_verify = false,
@@ -1794,6 +1810,9 @@ public:
     int last_unique_experts_layers() const { return ranks_.empty() ? 0 : ranks_[0]->last_unique_experts_layers(); }
     void forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
                              int* out_next_tokens, bool compute_topk = true, bool verify = false);
+    bool has_tree_verify() const { return false; }
+    void set_tree_verify(bool) {}
+    void promote_tree_fork(int, int, int) {}
     void forward_batch(const int* tok_ids, const int* positions, int M,
                        int* out_next_tokens, bool compute_lm_head = true,
                        float* dump_last_logits = nullptr, bool is_verify = false,
@@ -1930,6 +1949,9 @@ public:
     void copy_slot_mtp_h(int, int) {}
     void forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
                              int* out_next_tokens, bool compute_topk = true, bool verify = false);
+    bool has_tree_verify() const { return false; }
+    void set_tree_verify(bool) {}
+    void promote_tree_fork(int, int, int) {}
     void forward_batch(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
                        bool compute_lm_head = true, float* dump_last_logits = nullptr, bool is_verify = false,
                        bool compute_topk = true);

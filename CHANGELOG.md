@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Added
+- **Optional DFlash-2 1-fork tree verification for Qwen4 (`kernels/qwen4_tree_kernels.cl`, `src/qwen4_model.{hpp,cpp}`, `src/qwen4_dflash2.{hpp,cpp}`, `src/main.cpp`):** adds 5 `128-GRF` `0 B`-spill OpenCL kernels (`qwen4_ple_dilated_conv_add_tree_bf16`, `qwen4_gdn_conv_silu_tree_m8_bf16`, `qwen4_gdn_step_tree_m8_f32`, `qwen3_qkv_gate_norm_rope_store_tree_bf16`, `attn_gqa_bf16_d256_tree_pf`) as an optional `qwen4_tree` module (listed in `OPTIONAL_KERNEL_STEMS`), plus `promote_tree_fork()` and pre-recorded `graph_verify_tree_` replay. On low-margin (`< 0.25`) greedy BF16-KV DFlash-2 steps, replaces the final two tail slots with a conditioned 2-token `rank-2` fork (`d0_r2 -> d1_cond`) at zero extra `M` budget (`ndiff = 0` greedy parity vs serial `M=1`). Cleanly falls back to flat verification when `qwen4_tree` is not present in the kernel pack.
+- **Explicit `RLIMIT_MEMLOCK` warning for Qwen4 PLE table (`src/qwen4_ngram.hpp`):** prints a clear stderr warning with `ulimit -l unlimited` remediation when `mlock()` fails on the PLE table and falls back to unpinned `mmap`.
+
+---
+
 ## [0.14.1] - 2026-12-11
 
 > **Binary-only stability & bugfix release — zero kernel pack rebuild required:** reuses the verified `v0.14.0` 78-file AOT kernel pack (`xe-serve-kernels-v0.14.0.tar.gz`, SHA-256 `bf2708b37bb85fe5dec639e72528fc4a7d181d0c701989f335736b4847f13133`). Existing `v0.14.0` users only need to rebuild or update the `xe-serve` binary (`./install.sh --install-bin`).

@@ -5478,15 +5478,35 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         draft_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
 
         const uint64_t rec0 = adaptive ? graph_records(engine) : 0;
+        constexpr float kTreeMarginTh = 0.25f;
+        const bool use_tree_step = engine.has_tree_verify() && !do_sample && !io.structured &&
+                                   !used_suffix_first_step && !used_chain_step &&
+                                   k >= 3 && k <= 7 &&
+                                   df.tree_d0_r2_ >= 0 && df.tree_d1_cond_ >= 0 &&
+                                   df.tree_d0_margin_ < kTreeMarginTh;
         const int m_ver = 1 + k;
+        const int fork_idx = use_tree_step ? (m_ver - 2) : -1;
         v_toks[0] = cur_tok;
         v_pos[0] = pos;
-        for (int d = 0; d < k; ++d) {
-            v_toks[1 + d] = draft_toks[d];
-            v_pos[1 + d] = pos + 1 + d;
+        if (use_tree_step) {
+            for (int d = 0; d < fork_idx - 1; ++d) {
+                v_toks[1 + d] = draft_toks[d];
+                v_pos[1 + d] = pos + 1 + d;
+            }
+            v_toks[fork_idx]     = df.tree_d0_r2_;
+            v_pos[fork_idx]      = pos + 1;
+            v_toks[fork_idx + 1] = df.tree_d1_cond_;
+            v_pos[fork_idx + 1]  = pos + 2;
+        } else {
+            for (int d = 0; d < k; ++d) {
+                v_toks[1 + d] = draft_toks[d];
+                v_pos[1 + d] = pos + 1 + d;
+            }
         }
+        engine.set_tree_verify(use_tree_step);
         engine.forward_batch(v_toks.data(), v_pos.data(), m_ver, next_toks.data(),
                              /*compute_lm_head=*/true, nullptr, /*is_verify=*/true, /*compute_topk=*/use_gpu_topk);
+        engine.set_tree_verify(false);
         std::optional<xe2::HostScope> accept_phase(std::in_place, xe2::HostPhase::Accept);
         int n_acc = 0;
         int bonus = 0;
@@ -5497,8 +5517,31 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             n_acc = verdict.accepted;
             bonus = verdict.bonus;
         } else if (!do_sample) {
-            while (n_acc < k && next_toks[n_acc] == draft_toks[n_acc]) ++n_acc;
-            bonus = next_toks[n_acc];
+            if (use_tree_step) {
+                const int spine_k = fork_idx - 1;
+                if (next_toks[0] == draft_toks[0]) {
+                    while (n_acc < spine_k && next_toks[n_acc] == draft_toks[n_acc]) ++n_acc;
+                    bonus = next_toks[n_acc];
+                } else if (next_toks[0] == df.tree_d0_r2_) {
+                    draft_toks[0] = df.tree_d0_r2_;
+                    v_toks[1] = df.tree_d0_r2_;
+                    n_acc = 1;
+                    bonus = next_toks[fork_idx];
+                    if (next_toks[fork_idx] == df.tree_d1_cond_) {
+                        draft_toks[1] = df.tree_d1_cond_;
+                        v_toks[2] = df.tree_d1_cond_;
+                        n_acc = 2;
+                        bonus = next_toks[fork_idx + 1];
+                    }
+                    engine.promote_tree_fork(pos, fork_idx, n_acc);
+                } else {
+                    n_acc = 0;
+                    bonus = next_toks[0];
+                }
+            } else {
+                while (n_acc < k && next_toks[n_acc] == draft_toks[n_acc]) ++n_acc;
+                bonus = next_toks[n_acc];
+            }
         } else {
             if (use_gpu_topk) engine.read_topk_logits(m_ver, 64, topk_vals.data(), topk_idxs.data());
             else engine.read_all_logits(logits_host.data(), m_ver);

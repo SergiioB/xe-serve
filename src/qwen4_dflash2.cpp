@@ -2001,6 +2001,29 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
         if (conf_out) conf_out[step] = top_prob_t1(row, top_k);
         float* p_dst = q_probs_out ? (q_probs_out + (size_t)step * top_k) : local_probs;
         const int chosen = sampler.sample_small_logits(row, top_k, sp.temperature, p_dst);
+        if (step == 0) {
+            tree_d0_r2_ = -1;
+            tree_d1_cond_ = -1;
+            tree_d0_margin_ = 1.0f;
+            if (!sharded && K >= 2 && top_k >= 2) {
+                int best2 = (chosen == 0) ? 1 : 0;
+                float mx = row[0];
+                for (int j = 1; j < top_k; ++j) if (row[j] > mx) mx = row[j];
+                float sum_e = 0.0f;
+                for (int j = 0; j < top_k; ++j) {
+                    sum_e += std::exp(row[j] - mx);
+                    if (j != chosen && row[j] > row[best2]) best2 = j;
+                }
+                const float p1 = std::exp(row[chosen] - mx) / sum_e;
+                const float p2 = std::exp(row[best2]  - mx) / sum_e;
+                tree_d0_margin_ = p1 - p2;
+                tree_d0_r2_ = ids[best2];
+                const float* row1 = root.h_edge_scores_ + ((size_t)1 * top_k + best2) * top_k;
+                int b1j = 0;
+                for (int j = 1; j < top_k; ++j) if (row1[j] > row1[b1j]) b1j = j;
+                tree_d1_cond_ = cand_ids[top_k + b1j];
+            }
+        }
         draft_out[step] = ids[chosen];
         if (q_ids_out) std::memcpy(q_ids_out + (size_t)step * top_k, ids, (size_t)top_k * sizeof(int));
         prev_idx = chosen;

@@ -176,6 +176,10 @@ TARGETS = [
     ("qwen4_multislot", "qwen4_multislot.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
      14, True, None),
+    # Optional DFlash-2 1-fork tree verification kernels (kernels/qwen4_tree_kernels.cl): pure 128-GRF, 0-spill gated.
+    ("qwen4_tree", "qwen4_tree_kernels.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     5, True, None),
 ]
 
 def ze_info_text(payload: bytes) -> str:
