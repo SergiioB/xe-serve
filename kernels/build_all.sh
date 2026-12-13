@@ -131,16 +131,17 @@ TARGETS = [
          "qwen4_qkv_gate_norm_rope_store_i4", "qwen4_qkv_gate_norm_mrope_store_i4",
          "qwen4_attn_gqa_i4_d256", "qwen4_qsa_sparse_attn_stage1_i4",
      )),
-    # ManifoldKV QSA KV cache (--kv-quant manifold_{2b,3b,4b,5b}): XMX prefill from 256-GRF, store/decode/FWHT from 128-GRF.
-    # 27 = 21 symmetric + 5 asymmetric K=INT8 / V=Manifold4b (*_ki8_vmf4, incl. the gqa = 12 single-pass _g12) source kernels + 1 entry ocloc adds to .ze_info.
+    # ManifoldKV QSA KV cache (--kv-quant manifold_{2b,3b,4b,5b}): XMX prefill from 256-GRF, store/decode/multislot/FWHT from 128-GRF.
+    # 40 = 21 symmetric + 5 asymmetric K=INT8 / V=Manifold4b (*_ki8_vmf4, incl. gqa=12 _g12) + 1 stage2_mf + 12 multislot (*_ms_*_m{2..5}) + 1 ocloc .ze_info entry.
     ("qwen4_kv_manifold", "qwen4_kv_manifold.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     27, True, None),
+     40, True, None),
     ("qwen4_kv_manifold_decode128", "qwen4_kv_manifold.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     27, False, (
+     40, False, (
          "qwen4_qkv_gate_norm_rope_store_m", "qwen4_qkv_gate_norm_mrope_store_m",
-         "qwen4_attn_gqa_m", "qwen4_qsa_sparse_attn_stage1_m", "qwen4_fwht256_bf16_inplace",
+         "qwen4_attn_gqa_m", "qwen4_attn_gqa_stage2_mf", "qwen4_qsa_sparse_attn_stage1_m", "qwen4_fwht256_bf16_inplace",
+         "qwen4_ms_qkv_gate_rope_store_m", "qwen4_ms_attn_gqa_m", "qwen4_ms_qsa_sparse_s1_m",
          "qwen4_qkv_gate_rope_ki8_vmf4", "qwen4_attn_gqa_ki8_vmf4_d256", "qwen4_qsa_sparse_s1_ki8_vmf4",
      )),
     # 88 = 84 (v0.14.0 Wave 5B fused XeBit3 I=512/640 + v3 W4A8) + 4 (v0.13.1 NemotronH nh_moe/nh_pf_moe kernels).

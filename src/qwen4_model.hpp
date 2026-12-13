@@ -434,6 +434,7 @@ public:
     ze_kernel_handle_t k_qkv_gate_rope_mf_  = nullptr;
     ze_kernel_handle_t k_qkv_gate_mrope_mf_ = nullptr;
     ze_kernel_handle_t k_attn_dec_s1_mf_    = nullptr;
+    ze_kernel_handle_t k_attn_dec_s2_mf_    = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_mf_  = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_mf_ = nullptr;
     // Asymmetric K = INT8 / V = Manifold4b (qwen4_kv_manifold / qwen4_kv_manifold_decode128), loaded only for --kv-quant k8v4.
@@ -444,6 +445,9 @@ public:
     // gqa = 12 single-pass variant (24 subgroups); nullptr with XE_QSA_G12_SINGLE_PASS=0.
     ze_kernel_handle_t k_qsa_xmx_pre_v2_asym_g12_ = nullptr;
     bool k8v4_xmx_prefill_ = true;
+    ze_kernel_handle_t k_ms_qkv_rope_mf_    = nullptr;
+    ze_kernel_handle_t k_ms_attn_s1_mf_     = nullptr;
+    ze_kernel_handle_t k_ms_sparse_s1_mf_   = nullptr;
 
     // W8A16 INT8 tiers (qwen4_i8_tiers.cl). Both modules load lazily, only when a checkpoint actually
     // ships an i8_weight tensor (load_i8_tier_kernels): XeBit3 / XeBit3.6m / XeBit4 never pay for them.
