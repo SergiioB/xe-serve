@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Performance
+- **Hardware Xe2 FP32→BF16 RTNE conversion across OpenCL kernel modules:** replaced software 5-op integer `f32_to_bf16` / `gdn_bf16x8` / `q4_hc_pack8` helpers (`(u + 0x7FFFu + ((u >> 16) & 1u)) >> 16`) with Intel Xe2's native hardware builtins (`intel_convert_bfloat16_as_ushort` / `intel_convert_bfloat168_as_ushort8`) across 15 kernel files (`qwen4_ops.cl`, `qwen4_i8_tiers.cl`, `qwen4_moe_kernels.cl`, `qwen4_multislot.cl`, `qwen4_kv_int4.cl`, `qwen4_loop.cl`, `qwen4_vision.cl`, `qwen4_dflash2.cl`, `dflash_xmx.cl`, `qwen3_gdn.cl`, `qwen3_dflash2.cl`, `qwen3_verify_shared_kv.cl`, `inkling2_ops.cl`, `inkling2_dspark.cl`, `xe2_ops.cl`). Measured on `1x Intel Arc Pro B70` (`bmg_g31`, uncontended), `Qwen4-35B-A3B` (`qwen4_moe`, `XeBit4.9`, `effective_bpw = 4.8829`), `--kv-quant int8 --no-vision --no-mtp --no-prefix-cache`, 4 interleaved AB/BA pairs: 8K prefill (`2x4096` chunks) `701.17 -> 692.08 ms` (`-9.09 ms`, `+1.30%`, non-overlapping ranges `700.39..702.53` vs `691.71..692.78`), led by `qwen4_gdn_wy_prep_c64` `41.10 -> 36.73 ms` (`-4.37 ms`, `+10.62%`) and `qwen4_hc_comb_norm_inj_bf16` `52.27 -> 51.86 ms` (`-0.41 ms`, `+0.78%`); M=1 decode greedy parity `ndiff = 0` (`128/128` tokens identical). All 26 kernel modules pass the `0 B` spill gate on both `bmg_g21` and `bmg_g31` (`qwen4_ops` `-67 KiB`, `qwen4_i8_tiers` `-61 KiB`, `qwen4_moe_kernels` `-15 KiB`). **Requires a rebuilt kernel pack.**
+- **Conflict-free `U_blk[8 * 128]` SLM layout and vectorized hardware BF16 packing in `qwen4_gdn_wy_recur_c64` (`kernels/qwen4_ops.cl`):** replaced the strided `U_pk[32][40]` SLM array and per-lane `vload8` gathers with a 4 KiB (`-1 KiB` SLM) DPAS-B-ordered `U_blk[8 * 128]` layout (`intel_sub_group_block_write4` / `intel_sub_group_block_read8`) and `as_uint4(intel_convert_bfloat168_as_ushort8(...))` packing for `S_blk`. Measured on `1x Intel Arc Pro B70` (`bmg_g31`), `Qwen4-35B-A3B` (`XeBit4.9`), `13.8k` prefill: `qwen4_gdn_wy_recur_c64` `13.56 -> 12.60 ms/chunk` (`-7.1%`), end-to-end TTFT `-44.7 ms` (`11,001 -> 11,406 tok/s`), `0 B` spills on both `bmg_g21` and `bmg_g31`, exact first-token and decode parity. Updated `tests/test_gdn_wy_recur_slm_cpu.cpp` to verify the vectorized hardware BF16 pack pattern. **Requires a rebuilt kernel pack.**
+
+---
+
 ## [0.14.1] - 2026-12-11
 
 > **Binary-only stability & bugfix release — zero kernel pack rebuild required:** reuses the verified `v0.14.0` 78-file AOT kernel pack (`xe-serve-kernels-v0.14.0.tar.gz`, SHA-256 `bf2708b37bb85fe5dec639e72528fc4a7d181d0c701989f335736b4847f13133`). Existing `v0.14.0` users only need to rebuild or update the `xe-serve` binary (`./install.sh --install-bin`).

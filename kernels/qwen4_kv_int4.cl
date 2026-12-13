@@ -19,9 +19,7 @@ inline float bf16_to_f32(ushort b) {
     return as_float(((uint)b) << 16);
 }
 inline ushort f32_to_bf16(float f) {
-    uint u = as_uint(f);
-    uint lsb = (u >> 16) & 1u;
-    return (ushort)((u + 0x7FFFu + lsb) >> 16);
+    return intel_convert_bfloat16_as_ushort(f);
 }
 
 // 8 consecutive dims of a packed row (one dword) as unscaled values.

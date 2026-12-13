@@ -9,10 +9,7 @@ inline float bf16_to_f32(ushort h) {
 }
 
 inline ushort f32_to_bf16(float x) {
-    uint u = as_uint(x);
-    uint lsb = (u >> 16) & 1u;
-    u += 0x7FFFu + lsb;
-    return (ushort)(u >> 16);
+    return intel_convert_bfloat16_as_ushort(x);
 }
 
 inline float gelu_tanh_f32(float x) {

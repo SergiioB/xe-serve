@@ -13,9 +13,7 @@ inline float bf16_to_f32(ushort b) {
     return as_float(((uint)b) << 16);
 }
 inline ushort f32_to_bf16(float f) {
-    uint u = as_uint(f);
-    uint lsb = (u >> 16) & 1u;
-    return (ushort)((u + 0x7FFFu + lsb) >> 16);
+    return intel_convert_bfloat16_as_ushort(f);
 }
 
 // 1. Broadcast [M, H] BF16 embeddings -> [M, 4*H] BF16 (4 identical HC streams)
@@ -2479,9 +2477,8 @@ inline void q4_hc_unpack8(const uint4 u, float* v) {
     v[6] = as_float((u.w & 0xFFFFu) << 16); v[7] = as_float(u.w & 0xFFFF0000u);
 }
 inline uint4 q4_hc_pack8(const float* v) {
-    return (uint4)(
-        (uint)f32_to_bf16(v[0]) | ((uint)f32_to_bf16(v[1]) << 16), (uint)f32_to_bf16(v[2]) | ((uint)f32_to_bf16(v[3]) << 16),
-        (uint)f32_to_bf16(v[4]) | ((uint)f32_to_bf16(v[5]) << 16), (uint)f32_to_bf16(v[6]) | ((uint)f32_to_bf16(v[7]) << 16));
+    return as_uint4(intel_convert_bfloat168_as_ushort8(
+        (float8)(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7])));
 }
 
 // Fast path of qwen4_hc_comb_norm_inj_bf16 for H = 8 * threads: thread lid owns uint4 lid (8 BF16) of NT consecutive
@@ -6915,9 +6912,7 @@ inline int gdn_slot(int bi, int jb) {
 
 // f32_to_bf16 over 8 values.
 inline short8 gdn_bf16x8(float8 f) {
-    uint8 u = as_uint8(f);
-    uint8 lsb = (u >> 16) & 1u;
-    return as_short8(as_ushort16(u + 0x7FFFu + lsb).odd);
+    return as_short8(intel_convert_bfloat168_as_ushort8(f));
 }
 
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -7252,8 +7247,9 @@ kernel void qwen4_gdn_wy_recur_c64(
     // 8 KiB, S as DPAS B operands: block (k_pair / 8) * 2 + v / 16 holds 128 uints, element [k_pair % 8][v % 16]
     // (= int8 component, lane), so one sub-group block read is one operand.
     local uint   S_blk[16 * 128] __attribute__((aligned(64)));
-    // [v][t/2], stride 40 keeps every row and every 8-uint slice 32-byte aligned.
-    local uint   U_pk[32][40] __attribute__((aligned(64)));
+    // 4 KiB, U as DPAS B operands: block (t_pair / 8) * 2 + v / 16 holds 128 uints, element [t_pair % 8][v % 16],
+    // so LOAD_BU is a single conflict-free intel_sub_group_block_read8.
+    local uint   U_blk[8 * 128] __attribute__((aligned(64)));
 
     int i0 = sg * 8;
 
@@ -7276,32 +7272,19 @@ kernel void qwen4_gdn_wy_recur_c64(
             intel_sub_group_2d_block_prefetch_16b_16r16x2c((global void*)(wy_kd + n128), 64 * 2, 128, 64 * 2, (int2)(0, sg * 16));
         }
 
-        // 1. Pack exact FP32 (sA, sB) -> S_blk: this sub-group's k_pairs kp0..kp0+7 are blocks (sg, v 0..15) and
-        //    (sg, v 16..31), element [k_pair - kp0][lane]. Two block writes.
+        // 1. Pack exact FP32 (sA, sB) -> S_blk via hardware BF16 conversion: two block writes.
         intel_sub_group_block_write8(S_blk + (sg * 2 + 0) * 128, (uint8)(
-            (uint)f32_to_bf16(sA0.s0) | ((uint)f32_to_bf16(sA0.s1) << 16),
-            (uint)f32_to_bf16(sA0.s2) | ((uint)f32_to_bf16(sA0.s3) << 16),
-            (uint)f32_to_bf16(sA0.s4) | ((uint)f32_to_bf16(sA0.s5) << 16),
-            (uint)f32_to_bf16(sA0.s6) | ((uint)f32_to_bf16(sA0.s7) << 16),
-            (uint)f32_to_bf16(sA1.s0) | ((uint)f32_to_bf16(sA1.s1) << 16),
-            (uint)f32_to_bf16(sA1.s2) | ((uint)f32_to_bf16(sA1.s3) << 16),
-            (uint)f32_to_bf16(sA1.s4) | ((uint)f32_to_bf16(sA1.s5) << 16),
-            (uint)f32_to_bf16(sA1.s6) | ((uint)f32_to_bf16(sA1.s7) << 16)));
+            as_uint4(intel_convert_bfloat168_as_ushort8(sA0)),
+            as_uint4(intel_convert_bfloat168_as_ushort8(sA1))));
         intel_sub_group_block_write8(S_blk + (sg * 2 + 1) * 128, (uint8)(
-            (uint)f32_to_bf16(sB0.s0) | ((uint)f32_to_bf16(sB0.s1) << 16),
-            (uint)f32_to_bf16(sB0.s2) | ((uint)f32_to_bf16(sB0.s3) << 16),
-            (uint)f32_to_bf16(sB0.s4) | ((uint)f32_to_bf16(sB0.s5) << 16),
-            (uint)f32_to_bf16(sB0.s6) | ((uint)f32_to_bf16(sB0.s7) << 16),
-            (uint)f32_to_bf16(sB1.s0) | ((uint)f32_to_bf16(sB1.s1) << 16),
-            (uint)f32_to_bf16(sB1.s2) | ((uint)f32_to_bf16(sB1.s3) << 16),
-            (uint)f32_to_bf16(sB1.s4) | ((uint)f32_to_bf16(sB1.s5) << 16),
-            (uint)f32_to_bf16(sB1.s6) | ((uint)f32_to_bf16(sB1.s7) << 16)));
+            as_uint4(intel_convert_bfloat168_as_ushort8(sB0)),
+            as_uint4(intel_convert_bfloat168_as_ushort8(sB1))));
         barrier(CLK_LOCAL_MEM_FENCE);
 
         // B operand of k_pairs KP..KP+7 (KP % 8 == 0) and v = VOFF + lane: one block read (was 8 SLM gathers).
         #define LOAD_BS(KP, VOFF) as_int8(intel_sub_group_block_read8(S_blk + (((KP) >> 3) * 2 + ((VOFF) >> 4)) * 128))
-        // Even t in the low half, odd t in the high half: same pairs LOAD_BU used to build.
-        #define LOAD_BU(TOFF, VOFF) as_int8(vload8(0, &U_pk[(VOFF) + lane][(TOFF) >> 1]))
+        // B operand of t_pairs (TOFF/2)..(TOFF/2)+7 (TOFF % 16 == 0) and v = VOFF + lane: one conflict-free block read.
+        #define LOAD_BU(TOFF, VOFF) as_int8(intel_sub_group_block_read8(U_blk + (((TOFF) >> 4) * 2 + ((VOFF) >> 4)) * 128))
 
         // 2. U - W@S, and (when writing) Qd@S, from one pass over S. K order per acc is unchanged.
         float8 wsA = (float8)(0.0f), wsB = (float8)(0.0f);
@@ -7342,16 +7325,20 @@ kernel void qwen4_gdn_wy_recur_c64(
         }
         ushort ub[16];
         intel_sub_group_2d_block_read_16b_8r16x2c((global void*)(wy_u + c128), 128 * 2, 64, 128 * 2, (int2)(v0, i0), ub);
+        uint ua[4], ub_pk[4];
         #pragma unroll
-        for (int r = 0; r < 8; r += 2) {
-            int t = i0 + r;
-            ushort a_lo = (t     < L) ? f32_to_bf16(bf16_to_f32(ub[    r])     - wsA[r])     : (ushort)0;
-            ushort a_hi = (t + 1 < L) ? f32_to_bf16(bf16_to_f32(ub[    r + 1]) - wsA[r + 1]) : (ushort)0;
-            ushort b_lo = (t     < L) ? f32_to_bf16(bf16_to_f32(ub[8 + r])     - wsB[r])     : (ushort)0;
-            ushort b_hi = (t + 1 < L) ? f32_to_bf16(bf16_to_f32(ub[8 + r + 1]) - wsB[r + 1]) : (ushort)0;
-            U_pk[     lane][t >> 1] = (uint)a_lo | ((uint)a_hi << 16);
-            U_pk[16 + lane][t >> 1] = (uint)b_lo | ((uint)b_hi << 16);
+        for (int r = 0; r < 4; ++r) {
+            int t = i0 + r * 2;
+            ushort a_lo = (t     < L) ? intel_convert_bfloat16_as_ushort(bf16_to_f32(ub[    r * 2])     - wsA[r * 2])     : (ushort)0;
+            ushort a_hi = (t + 1 < L) ? intel_convert_bfloat16_as_ushort(bf16_to_f32(ub[    r * 2 + 1]) - wsA[r * 2 + 1]) : (ushort)0;
+            ushort b_lo = (t     < L) ? intel_convert_bfloat16_as_ushort(bf16_to_f32(ub[8 + r * 2])     - wsB[r * 2])     : (ushort)0;
+            ushort b_hi = (t + 1 < L) ? intel_convert_bfloat16_as_ushort(bf16_to_f32(ub[8 + r * 2 + 1]) - wsB[r * 2 + 1]) : (ushort)0;
+            ua[r]    = (uint)a_lo | ((uint)a_hi << 16);
+            ub_pk[r] = (uint)b_lo | ((uint)b_hi << 16);
         }
+        int u_off = ((sg >> 1) * 2) * 128 + (sg & 1) * 64;
+        intel_sub_group_block_write4(U_blk + u_off,       (uint4)(ua[0],    ua[1],    ua[2],    ua[3]));
+        intel_sub_group_block_write4(U_blk + u_off + 128, (uint4)(ub_pk[0], ub_pk[1], ub_pk[2], ub_pk[3]));
         barrier(CLK_LOCAL_MEM_FENCE);
 
         // 3. QK @ U added onto Qd@S, then one 2D store of the 8x16 tile (full chunk rows).
@@ -7375,23 +7362,19 @@ kernel void qwen4_gdn_wy_recur_c64(
                 }
             }
             if (i0 + 7 < L) {
-                ushort oa[8], ob[8];
-                #pragma unroll
-                for (int r = 0; r < 8; ++r) {
-                    oa[r] = f32_to_bf16(oA[r]);
-                    ob[r] = f32_to_bf16(oB[r]);
-                }
+                ushort8 oa = intel_convert_bfloat168_as_ushort8(oA);
+                ushort8 ob = intel_convert_bfloat168_as_ushort8(oB);
                 int row_b = Hv * 128 * 2;
-                intel_sub_group_2d_block_write_16b_8r16x1c((global void*)o_out, row_b, M, row_b, (int2)(hv * 128 + v0,      t0 + i0), oa);
-                intel_sub_group_2d_block_write_16b_8r16x1c((global void*)o_out, row_b, M, row_b, (int2)(hv * 128 + v0 + 16, t0 + i0), ob);
+                intel_sub_group_2d_block_write_16b_8r16x1c((global void*)o_out, row_b, M, row_b, (int2)(hv * 128 + v0,      t0 + i0), (private ushort*)&oa);
+                intel_sub_group_2d_block_write_16b_8r16x1c((global void*)o_out, row_b, M, row_b, (int2)(hv * 128 + v0 + 16, t0 + i0), (private ushort*)&ob);
             } else {
                 #pragma unroll
                 for (int r = 0; r < 8; ++r) {
                     int ii = i0 + r;
                     if (ii < L) {
                         long base_o = (long)(t0 + ii) * (Hv * 128) + hv * 128 + v0;
-                        o_out[base_o +      lane] = f32_to_bf16(oA[r]);
-                        o_out[base_o + 16 + lane] = f32_to_bf16(oB[r]);
+                        o_out[base_o +      lane] = intel_convert_bfloat16_as_ushort(oA[r]);
+                        o_out[base_o + 16 + lane] = intel_convert_bfloat16_as_ushort(oB[r]);
                     }
                 }
             }
