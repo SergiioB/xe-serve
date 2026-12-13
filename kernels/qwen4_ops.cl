@@ -2492,7 +2492,8 @@ __attribute__((always_inline))
 inline void q4_hc_comb_inj_slots(
     global ushort* hr, global const ushort* pb, global const ushort* wr, global const ushort* wj,
     global ushort* orow, global float* part, global const float* pinj, local float* sg_sq, local float* sg_inj,
-    const int NT, const int H, const int has_prev, const int has_inj, const float eps
+    const int NT, const int H, const int has_prev, const int has_inj, const float eps,
+    const int emit_q8, global char* hn_i8, global float* hn_sx, local float* sg_max
 ) {
     const int lid  = (int)get_local_id(0);
     const int sg   = lid >> 4;
@@ -2558,7 +2559,18 @@ inline void q4_hc_comb_inj_slots(
         q4_hc_unpack8(hv[t], x);
         #pragma unroll
         for (int j = 0; j < 8; ++j) nv[j] = x[j] * inv_r * (1.0f + w[j]);
-        ((global uint4*)orow)[(long)t * hs_stride + lid] = q4_hc_pack8(nv);
+        const uint4 pk = q4_hc_pack8(nv);
+        ((global uint4*)orow)[(long)t * hs_stride + lid] = pk;
+        if (emit_q8) {
+            hv[t] = pk;
+            float nb[8];
+            q4_hc_unpack8(pk, nb);
+            float lm = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) lm = fmax(lm, fabs(nb[j]));
+            lm = sub_group_reduce_max(lm);
+            if (lane == 0) sg_max[t * 32 + sg] = lm;
+        }
         if (has_inj) {
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
@@ -2572,14 +2584,32 @@ inline void q4_hc_comb_inj_slots(
             }
         }
     }
-    if (has_inj) {
+    if (has_inj || emit_q8) {
         barrier(CLK_LOCAL_MEM_FENCE);
-        #pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            if (sg < 4) {
-                float s = sub_group_reduce_add((lane < nblk) ? sg_inj[(t * 4 + sg) * 32 + lane] : 0.0f);   // blocks 0..15
-                if (nblk > 16) s += sub_group_reduce_add((16 + lane < nblk) ? sg_inj[(t * 4 + sg) * 32 + 16 + lane] : 0.0f);
-                if (lane == 0) part[t * 16 + sg] = s;
+        if (has_inj) {
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (sg < 4) {
+                    float s = sub_group_reduce_add((lane < nblk) ? sg_inj[(t * 4 + sg) * 32 + lane] : 0.0f);   // blocks 0..15
+                    if (nblk > 16) s += sub_group_reduce_add((16 + lane < nblk) ? sg_inj[(t * 4 + sg) * 32 + 16 + lane] : 0.0f);
+                    if (lane == 0) part[t * 16 + sg] = s;
+                }
+            }
+        }
+        if (emit_q8) {
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                float amax = sub_group_reduce_max((lane < nblk) ? sg_max[t * 32 + lane] : 0.0f);
+                if (nblk > 16) amax = fmax(amax, sub_group_reduce_max((16 + lane < nblk) ? sg_max[t * 32 + 16 + lane] : 0.0f));
+                amax = fmax(amax, 1e-12f);
+                if (lid == 0) hn_sx[t * 4] = amax / 127.0f;
+                const float inv_s = 127.0f / amax;
+                float nb[8];
+                q4_hc_unpack8(hv[t], nb);
+                uchar o[8];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) o[j] = (uchar)(char)(int)rint(clamp(nb[j] * inv_s, -127.0f, 127.0f));
+                ((global uint2*)hn_i8)[(long)t * hs_stride + lid] = as_uint2(vload8(0, o));
             }
         }
     }
@@ -2628,13 +2658,15 @@ kernel void qwen4_hc_comb_norm_inj_bf16(
         global const float* pinj = has_prev ? (prev_inj + (long)m * 4 + s) : (global const float*)0;
         global float* part = partial_inj + ((long)m * 4 + s) * 4;
         if (tpw == 4 && m + 4 <= n_tok) {
-            q4_hc_comb_inj_slots(hr, pb, wr, wj, orow, part, pinj, &sg_sq[0][0], &sg_inj[0][0][0], 4, H, has_prev, has_inj, eps);
+            q4_hc_comb_inj_slots(hr, pb, wr, wj, orow, part, pinj, &sg_sq[0][0], &sg_inj[0][0][0], 4, H, has_prev, has_inj, eps,
+                                 0, (global char*)0, (global float*)0, (local float*)0);
         } else {
             // One token at a time: every group when tpw == 1, the last partial group when tpw == 4.
             for (int t = 0; t < min(tpw, n_tok - m); ++t) {
                 if (t > 0) barrier(CLK_LOCAL_MEM_FENCE);   // sg_sq / sg_inj are reused
                 q4_hc_comb_inj_slots(hr + (long)t * (4 * H), pb + (long)t * H, wr, wj, orow + (long)t * (4 * H),
-                                     part + t * 16, pinj + t * 4, &sg_sq[0][0], &sg_inj[0][0][0], 1, H, has_prev, has_inj, eps);
+                                     part + t * 16, pinj + t * 4, &sg_sq[0][0], &sg_inj[0][0][0], 1, H, has_prev, has_inj, eps,
+                                     0, (global char*)0, (global float*)0, (local float*)0);
             }
         }
         return;
@@ -2694,6 +2726,58 @@ kernel void qwen4_hc_comb_norm_inj_bf16(
         if (sg < 4) {
             float t = sub_group_reduce_add(sg_inj[0][sg][lane]);
             if (lane == 0) partial_inj[((long)m * 4 + s) * 4 + sg] = t;
+        }
+    }
+}
+
+// 2c-q8. Fused HC Part 1 + per-stream INT8 activation quantization (for XE_HC_W8A8=1 prefill).
+//        Eliminates qwen4_hc_norm_actq8_pre (~23.8 ms at 4K) by quantizing the BF16-rounded norm values
+//        already in registers, bit-identical to qwen4_hc_comb_norm_inj_bf16 + qwen4_hc_norm_actq8_pre.
+//        Grid: (4, ceil(M / T), 1), Local: (H/8, 1, 1), H % 128 == 0, H <= 4096.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_hc_comb_norm_actq8_pre_bf16(
+    global ushort*       restrict hc_state,    // [M, 4*H] BF16
+    global const ushort* restrict prev_blk,    // [M, H] BF16
+    global const float*  restrict prev_inj,    // [M, 4] FP32
+    global const ushort* restrict norm_w,      // [4*H] BF16 (1+w)
+    global const ushort* restrict w_inj,       // [4, 4*H] BF16
+    global ushort*       restrict hc_normed,   // [M, 4*H] BF16
+    global char*         restrict hc_norm_i8,  // [M, 4*H] INT8
+    global float*        restrict hc_norm_sx,  // [M, 4] FP32
+    global float*        restrict partial_inj, // [M, 4, 4] FP32
+    const int H,
+    const int has_prev,
+    const int has_inj,
+    const float eps,
+    const int n_tok
+) {
+    const int s   = (int)get_group_id(0);
+    const int tpw = (n_tok > (int)get_num_groups(1)) ? 4 : 1;
+    const int m   = (int)get_group_id(1) * tpw;
+    local float sg_sq[4][32];
+    local float sg_inj[4][4][32];
+    local float sg_max[4][32];
+
+    const long off = (long)m * (4 * H) + (long)s * H;
+    global ushort*       hr    = hc_state + off;
+    global const ushort* wr    = norm_w + (long)s * H;
+    global ushort*       orow  = hc_normed + off;
+    global char*         qrow  = hc_norm_i8 + off;
+    global float*        qsx   = hc_norm_sx + (long)m * 4 + s;
+    global const ushort* wj    = w_inj + (long)s * H;
+    global const ushort* pb    = has_prev ? (prev_blk + (long)m * H) : (global const ushort*)0;
+    global const float*  pinj  = has_prev ? (prev_inj + (long)m * 4 + s) : (global const float*)0;
+    global float*        part  = partial_inj + ((long)m * 4 + s) * 4;
+
+    if (tpw == 4 && m + 4 <= n_tok) {
+        q4_hc_comb_inj_slots(hr, pb, wr, wj, orow, part, pinj, &sg_sq[0][0], &sg_inj[0][0][0], 4, H, has_prev, has_inj, eps,
+                             1, qrow, qsx, &sg_max[0][0]);
+    } else {
+        for (int t = 0; t < min(tpw, n_tok - m); ++t) {
+            if (t > 0) barrier(CLK_LOCAL_MEM_FENCE);
+            q4_hc_comb_inj_slots(hr + (long)t * (4 * H), pb + (long)t * H, wr, wj, orow + (long)t * (4 * H),
+                                 part + t * 16, pinj + t * 4, &sg_sq[0][0], &sg_inj[0][0][0], 1, H, has_prev, has_inj, eps,
+                                 1, qrow + (long)t * (4 * H), qsx + t * 4, &sg_max[0][0]);
         }
     }
 }
