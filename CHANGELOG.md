@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Performance
+- **Grouped `M=2..8` XMX `dpas.8x8` verify kernels for `XeBit3` routed MoE (`kernels/qwen4_moe_kernels.cl`, `src/qwen4_model.{hpp,cpp}`):** adds `qwen4_moe_x3_gu_silu_bf16_xmx_grp_routed` and `qwen4_moe_x3_down_bf16_xmx_grp_routed` (`128-GRF`, `0 B` spills on both `bmg_g21` and `bmg_g31`) so `M=2..8` speculative verification on `XeBit3` MoE models shares unique expert weight loads across grouped tokens instead of falling back to ungrouped per-slot passes. Lookups use `try_get_kernel` with clean fallback to the ungrouped path when running against older kernel packs. **Optional kernel pack rebuild for activation.**
+
+---
+
 ## [0.14.1] - 2026-12-11
 
 > **Binary-only stability & bugfix release — zero kernel pack rebuild required:** reuses the verified `v0.14.0` 78-file AOT kernel pack (`xe-serve-kernels-v0.14.0.tar.gz`, SHA-256 `bf2708b37bb85fe5dec639e72528fc4a7d181d0c701989f335736b4847f13133`). Existing `v0.14.0` users only need to rebuild or update the `xe-serve` binary (`./install.sh --install-bin`).
