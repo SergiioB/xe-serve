@@ -28,14 +28,15 @@ inline CliValue cli_value(std::string_view flag) {
         "port", "device", "tp", "pp", "max-concurrent", "max-seq", "max-tokens", "default-max-tokens", "suffix-draft",
         "dspark", "dflash-k", "draft-k", "ngram-cache-mb", "mtp-k", "bench-depth",
         "prefill-chunk", "prefix-cache-mb", "prefix-cache-nvme-gb", "top-k", "seed", "max-body-mb", "sse-keep-alive-interval", "loop-depth",
-        "decode-steps-per-prefill", "thinking-token-budget", "penalty-last-n"
+        "decode-steps-per-prefill", "thinking-token-budget", "penalty-last-n", "repetition-guard-window"
     };
-    constexpr std::string_view numbers[]{"temp", "top-p", "min-p", "presence-penalty", "frequency-penalty", "repetition-penalty", "vram-cap"};
+    constexpr std::string_view numbers[]{"temp", "top-p", "min-p", "presence-penalty", "frequency-penalty", "repetition-penalty", "max-generation-seconds", "vram-cap"};
     constexpr std::string_view flags[]{
         "serve", "repl", "verify-w4a8", "dpas-m1", "bf16-head", "bf16-hc", "bf16-lmh",
         "no-bf16-hc", "no-bf16-lmh", "prefix-cache", "no-prefix-cache", "update-check",
         "no-update-check", "think", "no-think", "greedy", "no-greedy", "no-graph",
-        "force-spirv", "stop-on-eos", "no-mtp", "no-vision", "print-tokens", "log-requests"
+        "force-spirv", "stop-on-eos", "no-mtp", "no-vision", "print-tokens", "log-requests",
+        "repetition-guard", "no-repetition-guard"
     };
     if (flag == "chat") return CliValue::Chat;
     if (std::ranges::find(optional_strings, flag) != std::end(optional_strings)) return CliValue::OptionalString;

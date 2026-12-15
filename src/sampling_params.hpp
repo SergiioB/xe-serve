@@ -29,6 +29,12 @@ struct SamplingParams {
     // Server-internal hard veto (not a client sampling knob): currently the reasoning close token
     // after a prompt that already closed reasoning. CPU selection must treat it as -inf.
     int suppressed_token_id = -1;
+    // Engine-side loop guards (RFC #167): abort degenerate n-gram cycles with finish_reason
+    // "repetition", and cap the wall-clock budget from admission to the last token with
+    // finish_reason "timeout" (0 = unlimited). Opt out per request or with --no-repetition-guard.
+    bool repetition_guard = true;
+    int repetition_guard_window = 64; // tokens remembered for the repetition guard (>= 16)
+    float max_generation_seconds = 0.0f;
 
     bool reports_logprobs() const { return logprob_top >= 0; }
     bool has_penalties() const {
@@ -117,6 +123,9 @@ inline const SamplingFilterOption* sampling_filter_for_flag(std::string_view fla
 inline void copy_sampling_filters(const SamplingParams& from, SamplingParams& to) {
     for (const auto& option : sampling_filter_options) to.*option.field = from.*option.field;
     to.penalty_last_n = from.penalty_last_n;
+    to.repetition_guard = from.repetition_guard;
+    to.repetition_guard_window = from.repetition_guard_window;
+    to.max_generation_seconds = from.max_generation_seconds;
 }
 
 } // namespace xe2

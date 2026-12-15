@@ -29,6 +29,38 @@ inline bool parse_sampling_filters(const JsonVal& body, SamplingParams& params, 
         }
         params.penalty_last_n = static_cast<int>(value.i64);
     }
+    if (body.has("repetition_guard")) {
+        const auto& value = body.at("repetition_guard");
+        if (value.type != JsonVal::Null) {
+            if (value.type != JsonVal::Bool) {
+                error = "repetition_guard must be a boolean";
+                return false;
+            }
+            params.repetition_guard = value.as_bool();
+        }
+    }
+    if (body.has("repetition_guard_window")) {
+        const auto& value = body.at("repetition_guard_window");
+        if (value.type != JsonVal::Null) {
+            if (value.type != JsonVal::Number || !value.is_int || value.i64 < 16 ||
+                value.i64 > std::numeric_limits<int>::max()) {
+                error = "repetition_guard_window must be an integer >= 16";
+                return false;
+            }
+            params.repetition_guard_window = static_cast<int>(value.i64);
+        }
+    }
+    if (body.has("max_generation_seconds")) {
+        const auto& value = body.at("max_generation_seconds");
+        if (value.type != JsonVal::Null) {
+            if (value.type != JsonVal::Number || !std::isfinite(value.as_double(1.0)) ||
+                value.as_double(-1.0) < 0.0) {
+                error = "max_generation_seconds must be a nonnegative finite number";
+                return false;
+            }
+            params.max_generation_seconds = static_cast<float>(value.as_double(0.0));
+        }
+    }
     return true;
 }
 

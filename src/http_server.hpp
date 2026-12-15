@@ -63,7 +63,7 @@ struct GenerateStats {
     int completion_tokens = 0;
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
-    std::string finish_reason = "stop"; // "stop" or "length"
+    std::string finish_reason = "stop"; // "stop", "length", "repetition" (n-gram loop guard), "timeout" (generation budget)
     int spec_drafted = 0;
     int spec_accepted = 0;
     int spec_batched_steps = 0; // verify passes with drafts from two independent requests
