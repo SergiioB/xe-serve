@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Changed
+- **Inkling-2-Mini prefill and decode speed (`inkling2_loop`).** Prompt chunks (M > 16) run on XMX: grouped MoE GEMMs (NVFP4 through FP16 DPAS with exact dequantized weights, MXFP8 through BF16 DPAS), flash attention, and the QKV, output, router and loop-controller projections; prompt chunks default to 2048 rows (`--prefill-chunk` up to 2048). Decode and DSpark verify (M <= 16) get new attention, NVFP4 GEMV, AttnRes, controller, router and argmax kernels, each row independent of M (ADR-005: greedy `--dspark 5` output equals serial). Arc Pro B65, 32k real prompt, `--dspark 5`, model-card sampling: prefill 84.5 -> 1763.7 tok/s, decode 28.9 -> 52.4 tok/s. `inkling2_ops` goes from 46 to 67 kernels (0 spills), so this needs a rebuilt `inkling2_ops` / `inkling2_ops_decode128` module.
+
+---
+
 ## [0.15.0] - 2026-12-15
 
 > **Native EXL3 on all seven engines (incl. DeepSeek-V4.1-Flash 748B/763B) + native DeepSeek DSML tool calling + Glimpse v1 drafter + `xe-serve launcher` Web UI + O11y-1 Flash + context compaction signals, new kernel pack required.** `v0.15.0` needs `xe-serve-kernels-v0.15.0.tar.gz`, SHA-256 `3a5bae0fa52f925b40afb34d8e6af26b38f257ddabcde42064ac0357b42819ee`: `93` required files (`31` required modules x `.spv` + `_bmg_g21.bin` + `_bmg_g31.bin`; the 32nd module `qwen3_verify_shared_kv` is optional, `96` files total in the pack). All `32` modules build with `0 B` spill on `bmg_g21` and `bmg_g31` and pass the load-time `spillMemSize == 0` gate. Upgrade steps: [`docs/AGENT-UPGRADE-v0.15.0.md`](docs/AGENT-UPGRADE-v0.15.0.md). XeBit checkpoints keep working. Every figure below uses real model-card sampling unless it says `ndiff`; `VRAM-cap sim on B70` marks capped runs.

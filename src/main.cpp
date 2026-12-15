@@ -7799,9 +7799,13 @@ static int run_main(int argc, char** original_argv) {
         // serve renders every chat request with the C++ copy of the checkpoint's template: refuse a different one.
         if (serve_mode || !chat_text.empty()) xe2::nemotron_h_check_chat_template(model_dir);
     }
-    if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && !llama_dense_type && !dsv41_type && model_type != "nemotron_h" && prefill_chunk > 128) {
+    if (model_type == "inkling2_loop" && prefill_chunk > 2048) {
+        throw std::runtime_error("--prefill-chunk > 2048 is not supported on inkling2_loop (engine max_m = 2048)");
+    }
+    if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && !llama_dense_type && !dsv41_type && model_type != "nemotron_h" &&
+        model_type != "inkling2_loop" && prefill_chunk > 128) {
         // Gemma-4 and Llama/Qwen3 validate the chunk in the engine (E4B up to 4096, Gemma-4/Llama EXL3 up to 2048).
-        throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5, nemotron_h, llama/qwen3, Gemma-4 and deepseek_v41");
+        throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5, nemotron_h, llama/qwen3, inkling2_loop, Gemma-4 and deepseek_v41");
     }
     xe2::Q4KvLayout kv_layout = xe2::q4_kv_layout_from_cli(kv_quant_str);
     const xe2::Q4KvQuant kv_quant = kv_layout.asymmetric() ? xe2::Q4KvQuant::Bf16 : kv_layout.k_quant;
@@ -8803,7 +8807,8 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "Inkling-2-Mini supports --kv-dtype bf16 only (got %s)\n", kv_dtype_str.c_str());
             return 1;
         }
-        int chunk = (prefill_chunk > 0) ? prefill_chunk : 64;
+        // Prompt chunks of 2048 rows: the prefill MoE reads each expert once per 32-route tile (M > 16 path).
+        int chunk = (prefill_chunk > 0) ? prefill_chunk : 2048;
         xe2::Inkling2Engine engine(l0, kernel_dir, model_dir, max_seq);
         if (no_graph) engine.use_graph_replay_ = false;
 

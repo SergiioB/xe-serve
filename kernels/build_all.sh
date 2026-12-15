@@ -31,13 +31,17 @@ TARGETS = [
     ("xe2_ops", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      67, True, None),
-    # 46 = 43 + 3 (ink2_moe_build_tiles32, ink2_gather_f16_rows, ink2_rel_attn_prefill_xmx).
+    # 67 = 46 + 6 prefill MoE kernels (ink2_moe_sort_xmx, ink2_moe_gather_rows, NVFP4/MXFP8 W13/W2 XMX GEMMs)
+    # + ink2_prefill_attn_xmx + ink2_xmx_gemm_nt + ink2_sconv_par + ink2_ring_commit + ink2_prologue_kv_par
+    # + ink2_attn_dec_split + ink2_ar_stats + ink2_ar_mix + ink2_ar_norm
+    # + ink2_gemv_splitk + ink2_blend_part + ink2_argmax_part + ink2_argmax_final
+    # + ink2_ctrl_up_lane + ink2_bf16_xmx_bf16_32_k4.
     ("inkling2_ops", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     46, True, None),
+     67, True, None),
     ("inkling2_ops_decode128", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     46, False, (
+     67, False, (
          "ink2_embed_norm", "ink2_rms_norm", "ink2_pair_rms_norm", "ink2_blend_rms_norm", "ink2_msg_pair_rms",
          "ink2_attn_res", "ink2_attn_prologue_all", "ink2_rel_attn_s", "ink2_rel_attn_decode", "ink2_rel_attn_prefill_s",
          "ink2_rel_attn_local_1pass", "ink2_rel_attn_combine_gate_sink", "ink2_sconv_", "ink2_moe_reduce_sconv",
