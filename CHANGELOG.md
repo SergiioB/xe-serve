@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+> **Kernel pack:** `xe2_ops` gains 3 Gemma-4 26B-A4B prefill kernels (`67 -> 70` on top of `v0.15.0`), so this change needs a rebuilt `xe2_ops` module (`ONLY_STEMS=xe2_ops ./kernels/build_all.sh`).
+
+### Added
+- **Gemma-4 26B-A4B Assistant MTP (`--mtp-model <gemma-4-26B-A4B-it-assistant> --mtp-k 1..7`, `src/gemma4_mtp.*`):** the official BF16 26B-A4B Assistant (4 layers, `H = 1024`, 16 query heads, full 262144-token tied head) now drafts for the 26B-A4B MoE target, next to the E4B Assistant. Its layers read the target's KV cache (last sliding and last full layer), its projections run on the BF16 XMX projection kernel, and its head on the XMX LM head. Greedy MTP matches serial greedy token for token (`ndiff = 0`, `K = 1..7`, short and 32K context). 1× Arc Pro B65, 32K real prompt, `T=1.0, P=0.95, K=64`, median of 5: **`50.32 -> 115.19 tok/s`** decode (`--mtp-k 3`, acceptance 83.2%).
+
+### Changed
+- **Gemma-4 26B-A4B prefill and decode speed (`src/gemma4_xmx_policy.hpp`, `src/gemma4_model.*`, `kernels/xe2_ops.cl`):** the XMX LM head now also runs on 26B-A4B beside dense Gemma-4, and its prefill chunks default to 1024 rows (`--prefill-chunk 16..4096`, as on E4B). Two new prefill kernels give the same bits as the M = 1 kernels: `gemma4_router_rows8_bf16` (one expert row read for 8 tokens) and `gemma4_qkv_norm_rope_store_tab_bf16` with `gemma4_rope_table_f32` ((cos, sin) table filled with the same expressions). 1× Arc Pro B65, 32K real prompt, median of 5: prefill **`571 -> 2,343 tok/s` (`4.1x`)**; output tokens unchanged by the prefill kernels.
+
 ## [0.15.0] - 2026-12-15
 
 > **Native EXL3 on all seven engines (incl. DeepSeek-V4.1-Flash 748B/763B) + native DeepSeek DSML tool calling + Glimpse v1 drafter + `xe-serve launcher` Web UI + O11y-1 Flash + context compaction signals, new kernel pack required.** `v0.15.0` needs `xe-serve-kernels-v0.15.0.tar.gz`, SHA-256 `3a5bae0fa52f925b40afb34d8e6af26b38f257ddabcde42064ac0357b42819ee`: `93` required files (`31` required modules x `.spv` + `_bmg_g21.bin` + `_bmg_g31.bin`; the 32nd module `qwen3_verify_shared_kv` is optional, `96` files total in the pack). All `32` modules build with `0 B` spill on `bmg_g21` and `bmg_g31` and pass the load-time `spillMemSize == 0` gate. Upgrade steps: [`docs/AGENT-UPGRADE-v0.15.0.md`](docs/AGENT-UPGRADE-v0.15.0.md). XeBit checkpoints keep working. Every figure below uses real model-card sampling unless it says `ndiff`; `VRAM-cap sim on B70` marks capped runs.

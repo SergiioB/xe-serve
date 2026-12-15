@@ -356,9 +356,11 @@ void test_xmx_policy() {
     check(throws_with([&] { (void)xe2::gemma4_prefill_max_batch(e4b, 4097); }, "[16, 4096]"),
           "E4B prefill chunk rejects 4097");
     check(xe2::gemma4_prefill_max_batch(dense, 128) == 128, "dense 12B keeps the 128-row prefill batch");
-    check(throws_with([&] { (void)xe2::gemma4_prefill_max_batch(dense, 129); }, "needs Gemma-4 E4B"),
+    check(throws_with([&] { (void)xe2::gemma4_prefill_max_batch(dense, 129); }, "needs Gemma-4 E4B or 26B-A4B"),
           "dense 12B rejects --prefill-chunk 129");
-    check(throws_with([&] { (void)xe2::gemma4_prefill_max_batch(moe, 129); }, "needs Gemma-4 E4B"),
+    check(xe2::gemma4_prefill_max_batch(moe, 0) == 1024 && xe2::gemma4_prefill_max_batch(moe, 4096) == 4096,
+          "26B-A4B prefill chunk default is 1024 and accepts the 16..4096 contract");
+    check(throws_with([&] { (void)xe2::gemma4_prefill_max_batch(moe, 129); }, "multiple of 16"),
           "26B-A4B rejects --prefill-chunk 129");
 
     check(xe2::gemma4_use_xmx_prefill_full(e4b, true, 16, 8, 512, false, 0, false, true),
@@ -371,6 +373,9 @@ void test_xmx_policy() {
     check(xe2::gemma4_use_xmx_prefill_full(moe, true, 16, 8, 512, false, 0, false, true) &&
               xe2::gemma4_use_xmx_prefill_swa(moe, true, 16, 8, 256, true, 1024, false, true),
           "26B-A4B MoE also selects XMX prefill with matching separate-KV geometry");
+    check(xe2::gemma4_use_xmx_prefill_full(moe, true, 16, 8, 512, false, 0, true, true) &&
+              !xe2::gemma4_use_xmx_prefill_full(moe, true, 16, 8, 512, false, 0, true, false),
+          "26B-A4B XMX prefill needs a separate V cache (K=V full layers keep scalar shared-u KV)");
     check(!xe2::gemma4_use_xmx_prefill_full(e4b, true, 8, 8, 512, false, 0, false, true),
           "XMX prefill remains limited to M above the decode batch");
 
@@ -379,13 +384,17 @@ void test_xmx_policy() {
     check(xe2::gemma4_use_xmx_decode_full(dense, true, 1, 8, 512, false, 0, false, true) &&
               xe2::gemma4_use_xmx_decode_full(moe, true, 1, 8, 512, false, 0, false, true),
           "dense 12B and 26B-A4B also select XMX full-attention decode with separate KV");
+    check(xe2::gemma4_use_xmx_decode_full(moe, true, 1, 8, 512, false, 0, true, true) &&
+              !xe2::gemma4_use_xmx_decode_full(moe, true, 1, 8, 512, false, 0, true, false),
+          "26B-A4B XMX decode needs a separate V cache (K=V full layers keep scalar shared-u KV)");
     check(!xe2::gemma4_use_xmx_decode_full(e4b, true, 9, 8, 512, false, 0, false, true),
           "XMX decode remains limited to the decode/verify batch");
 
     check(xe2::gemma4_use_xmx_lm_head(e4b, true, true) && xe2::gemma4_use_xmx_lm_head(dense, true, true),
           "dense Gemma-4 (E4B and 12B) XMX LM-head gate accepts decode mode and default logits");
-    check(!xe2::gemma4_use_xmx_lm_head(dense, false, true) && !xe2::gemma4_use_xmx_lm_head(moe, true, true),
-          "XE_G4_DECODE_SIMT=1 disables XMX LM head on dense 12B, and 26B-A4B MoE stays on SIMT");
+    check(!xe2::gemma4_use_xmx_lm_head(dense, false, true) && xe2::gemma4_use_xmx_lm_head(moe, true, true) &&
+              !xe2::gemma4_use_xmx_lm_head(moe, false, true),
+          "XE_G4_DECODE_SIMT=1 disables the XMX LM head; 26B-A4B uses it by default");
     check(xe2::gemma4_default_decode_w4a16_dpas(dense, true) && !xe2::gemma4_default_decode_w4a16_dpas(dense, false) &&
               !xe2::gemma4_default_decode_w4a16_dpas(e4b, true) && !xe2::gemma4_default_decode_w4a16_dpas(moe, true),
           "dense 12B enables W4A16 Digit-DPAS decode/verify by default (XE_G4_DECODE_SIMT=1 rolls back)");

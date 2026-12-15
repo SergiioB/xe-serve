@@ -27,10 +27,12 @@ TARGETS = [
     # attn_prefill_gqa_xmx_d128.
     # 64 = 59 (v0.13.1 NemotronH + logit_mass + attn_prefill_gqa_xmx_d128) + 5 (v0.14.0 attn_gqa_xmx_d256,
     # qwen4_ms_attn_gqa_xmx_d256_s1, and 3 Llama INT8 KV kernels).
-    # 67 = 64 + 3 (Gemma-4 shared-U D512 BF16/INT8 XMX prefill + Llama D256 XMX prefill).
+    # 70 = 64 + 3 (Gemma-4 shared-U D512 BF16/INT8 XMX prefill + Llama D256 XMX prefill)
+    #          + 3 Gemma-4 26B-A4B prefill kernels (gemma4_router_rows8_bf16,
+    #          gemma4_qkv_norm_rope_store_tab_bf16, gemma4_rope_table_f32).
     ("xe2_ops", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     67, True, None),
+     70, True, None),
     # 46 = 43 + 3 (ink2_moe_build_tiles32, ink2_gather_f16_rows, ink2_rel_attn_prefill_xmx).
     ("inkling2_ops", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
