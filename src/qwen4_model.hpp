@@ -1553,6 +1553,7 @@ public:
     void drain_deferred() { l0_.drain_deferred(); }
     void sync_replay_queue() { l0_.sync_queue(); }
     uint64_t graph_records() const { return l0_.records_; }
+    bool is_exl3() const { return is_exl3_; }
 
     // Native MTP step (M >= 1 for step 0 feeding accepted tokens, M=1 for chained draft steps 1..K-1)
     // Uses XeBit4 shadow lm_head for fast drafting (~0.99 ms/step) while target stays exact BF16!
@@ -2116,6 +2117,14 @@ public:
     void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false, int verify_row = 0);
     void commit_verify_batch(const Qwen4Engine::CommitSlot* items, int n_slots, bool defer = false);
     void drain_deferred() { for (auto& rk : ranks_) rk->drain_deferred(); }
+    void sync_replay_queue() { for (auto& rk : ranks_) rk->sync_replay_queue(); }
+    // Command lists recorded so far on every rank.
+    uint64_t graph_records() const {
+        uint64_t n = 0;
+        for (const auto& rk : ranks_) n += rk->graph_records();
+        return n;
+    }
+    bool is_exl3() const { return !ranks_.empty() && ranks_[0]->is_exl3(); }
     bool kv_asym() const { return ranks_[0]->kv_asym(); }
     bool mtp_batch_draft_enabled() const { return ranks_[0]->mtp_batch_draft_enabled(); }
     int mtp_batch_host_stride() const { return ranks_[0]->mtp_batch_host_stride(); }

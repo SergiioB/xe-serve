@@ -2712,6 +2712,10 @@ static void print_vision_enabled(const xe2::Qwen4VisionEncoder& enc, double weig
 template <typename EngineT>
 class Qwen4BatchScheduler {
 public:
+    // Engines that can run batched DFlash-2 rounds (Qwen4TPGroup: opt-in, XE_EXPERIMENTAL_TP2_SWARM=1).
+    static constexpr bool kBatchedDflash =
+        std::is_same_v<EngineT, xe2::Qwen4Engine> || std::is_same_v<EngineT, xe2::Qwen4TPGroup>;
+
     struct Job {
         GenerateRequest req;
         Qwen4PromptVision vision;
@@ -3161,7 +3165,7 @@ private:
     }
 
     bool run_dflash_round(std::vector<std::shared_ptr<Job>>& active, const std::vector<size_t>& indices,
-                          std::vector<int>& free_slots) requires std::is_same_v<EngineT, xe2::Qwen4Engine> {
+                          std::vector<int>& free_slots) requires kBatchedDflash {
         const int slots = (int)indices.size();
         if (slots < 1 || slots > xe2::kSwarmMaxSlots) return false;
         const int drafting_slots = (int)std::count_if(indices.begin(), indices.end(),
@@ -3204,7 +3208,7 @@ private:
             const char* e = std::getenv("XE_DFLASH_SWARM_M32");
             return e != nullptr && std::string(e) == "1";
         }();
-        if (engine_.is_exl3_ && slots >= 2 && !force_swarm_m32) {
+        if (engine_.is_exl3() && slots >= 2 && !force_swarm_m32) {
             // Keep EXL3 multi-slot speculative verify within one exact grouped M <= 16 pass (avoids 2x slice reads);
             // at C > 8 (budget 16 leaves < 1 draft/slot), fall back cleanly to pointer-table plain multi-slot.
             if (slots > 8) return false;
@@ -3436,12 +3440,9 @@ private:
                     return !(e && std::string(e) == "0");
                 }();
                 if (commit_to_stop) {
-                    for (int d = 0; d < accepted; ++d) {
-                        const int token = tokens[draft.row + d + 1];
-                        const bool eos = j.req.stop_on_eos && eos_ids_.count(token) > 0;
-                        const bool length = j.completion_tokens + d + 1 >= j.req.max_tokens;
-                        if (eos || length) { n_commit = d + 1; break; }
-                    }
+                    n_commit = xe2::q4_dflash_commit_count(
+                        tokens.data() + draft.row + 1, accepted, j.completion_tokens, j.req.max_tokens,
+                        [&](int token) { return j.req.stop_on_eos && eos_ids_.count(token) > 0; });
                 }
             }
             const bool defer = j.dflash && j.dflash->async_commit();
@@ -4473,7 +4474,7 @@ private:
                                         engine_.forward_batch(f_toks, f_pos, fm, nullptr, true, out_last_logits, /*is_verify=*/true);
                                         engine_.commit_verify(f_toks, f_pos[0], fm, /*defer=*/false);
                                     }
-                                    if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+                                    if constexpr (kBatchedDflash) {
                                         if (j->dflash) {
                                             j->dflash->ingest_context(f_pos[0], fm, 0, /*defer=*/false);
                                             j->dflash->commit_xedraft_history(f_pos[0], f_toks, fm);
@@ -4527,7 +4528,7 @@ private:
                     continue;
                 }
             }
-            if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+            if constexpr (kBatchedDflash) {
                 if (drafters_[0] && run_dflash_round(active, dec_indices, free_slots)) continue;
             }
             engine_.drain_deferred();
@@ -4841,7 +4842,7 @@ private:
                 active_slice_.abort();
                 sliced_job_.reset();
                 engine_.abort_prefill_layer_slice();
-                if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+                if constexpr (kBatchedDflash) {
                     try { engine_.drain_deferred(); } catch (...) {}
                 }
                 for (auto& aj : active) {
@@ -5476,12 +5477,8 @@ static int run_qwen4_session(EngineT& engine,
 }
 
 // Command lists recorded so far on every device the engine drives (the drafter shares rank 0's runtime).
-static uint64_t graph_records(const xe2::Qwen4Engine& e) { return e.l0_.records_; }
-static uint64_t graph_records(const xe2::Qwen4TPGroup& g) {
-    uint64_t n = 0;
-    for (const auto& l : g.l0s_) n += l->records_;
-    return n;
-}
+static uint64_t graph_records(const xe2::Qwen4Engine& e) { return e.graph_records(); }
+static uint64_t graph_records(const xe2::Qwen4TPGroup& g) { return g.graph_records(); }
 static uint64_t graph_records(const xe2::Qwen4PPGroup& g) {
     uint64_t n = 0;
     for (const auto& l : g.l0s_) n += l->records_;
@@ -7923,9 +7920,12 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "Error: --dflash and --mtp-k are mutually exclusive\n");
             return 1;
         }
+        const bool tp2_swarm = tp_size == 2 && xe2::env_flag_on("XE_EXPERIMENTAL_TP2_SWARM");
         if (serve_mode && max_concurrent > 1 &&
-            (max_concurrent > (moe_cache.enabled ? 2 : xe2::kSwarmMaxSlots) || tp_size != 1 || pp_size != 1 || !loop_dir.empty())) {
-            std::fprintf(stderr, "Error: batched --dflash requires 2..%d slots on one GPU without --loop\n",
+            (max_concurrent > (moe_cache.enabled ? 2 : xe2::kSwarmMaxSlots) || (tp_size != 1 && !tp2_swarm) ||
+             (tp2_swarm && moe_cache.enabled) || pp_size != 1 || !loop_dir.empty())) {
+            std::fprintf(stderr, "Error: batched --dflash requires 2..%d slots on one GPU, or on --tp 2 with "
+                                 "XE_EXPERIMENTAL_TP2_SWARM=1 and no expert caching, without --loop\n",
                          moe_cache.enabled ? 2 : xe2::kSwarmMaxSlots);
             return 1;
         }
@@ -8391,8 +8391,26 @@ static int run_main(int argc, char** original_argv) {
                             : (prefix_cache.enabled() ? " only, host LRU=0 MiB" : ""),
                         t3_note.c_str());
             if (max_concurrent > 1) {
+                // --tp 2 swarm (the CLI guard admits it only with XE_EXPERIMENTAL_TP2_SWARM=1): one drafter per
+                // slot sharing the first drafter's weights, as on one GPU.
+                std::vector<std::unique_ptr<xe2::Qwen4DFlash2Drafter>> extra_dflash;
+                std::array<xe2::Qwen4DFlash2Drafter*, xe2::kSwarmMaxSlots> drafter_ptrs{};
+                if constexpr (std::is_same_v<GroupT, xe2::Qwen4TPGroup>) {
+                    if (dflash) {
+                        drafter_ptrs[0] = dflash.get();
+                        const int n_df = std::min(max_concurrent, xe2::kSwarmMaxSlots);
+                        for (int s = 1; s < n_df; ++s) {
+                            extra_dflash.push_back(std::make_unique<xe2::Qwen4DFlash2Drafter>(
+                                tp_engine, kernel_dir, dflash_dir, model_dir, dflash_vocab_map, dflash.get(),
+                                q4_chain_default(tp_engine.max_decode_batch_)));
+                            drafter_ptrs[(size_t)s] = extra_dflash.back().get();
+                        }
+                        std::printf("[dflash] --tp 2 swarm: %d drafters, k=%d (experimental)\n", n_df, std::min(dflash_k, 7));
+                    }
+                }
                 Qwen4BatchScheduler<GroupT> sched(tp_engine, max_concurrent, chunk, mtp_k, eos_ids,
-                                                  &prefix_cache, vision_enc.get(), decode_steps_per_prefill);
+                                                  &prefix_cache, vision_enc.get(), decode_steps_per_prefill,
+                                                  drafter_ptrs, std::min(dflash_k, 7));
                 hcfg.kv_pool_exhausted = [&sched] { return sched.kv_pool_exhausted(); };
                 hcfg.queue_wait = sched.queue_wait_stats();
                 sched.set_request_log(log_requests);

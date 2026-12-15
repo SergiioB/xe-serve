@@ -33,6 +33,18 @@ inline int q4_exl3_mtp_cols(const char* raw, int vocab) {
     return n;
 }
 
+// Rows of a verified DFlash span (anchor + accepted drafts) to commit to KV / GDN state. The token that ends the
+// request (EOS or the max_tokens limit) is emitted but not fed, so nothing past it reaches the recurrent state and
+// the live slot stays reusable for the next turn. `drafts[d]` is accepted draft d; `completion_tokens` counts the
+// tokens emitted before this span.
+template <class IsEos>
+inline int q4_dflash_commit_count(const int* drafts, int accepted, int completion_tokens, int max_tokens, IsEos&& is_eos) {
+    for (int d = 0; d < accepted; ++d) {
+        if (is_eos(drafts[d]) || completion_tokens + d + 1 >= max_tokens) return d + 1;
+    }
+    return 1 + accepted;
+}
+
 // Leave the single-slot depth alone. Two K=3 requests fit the eight-row
 // fast path even when a lone stream is allowed a longer draft.
 inline int q4_mtp_batch_k(const char* raw, int configured) {

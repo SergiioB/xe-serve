@@ -623,6 +623,8 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
     const bool xe_auto_inplace = is_xedraft_ && xedraft_cfg_.in_place_lm_head &&
                                  ((target_.use_int8_lmh_ && target_.vocab_start_ == 0) || exl3_compact_head_);
     head_inplace_ = env_switch_default("XE_DFLASH_HEAD_INPLACE", xe_auto_inplace);
+    // init_xedraft_head may have turned it off for the first drafter (sharded head under --tp 2): take its final value.
+    if (shared_weights && is_xedraft_) head_inplace_ = shared_weights->head_inplace_;
     if (is_xedraft_) {
         xe_hash_hist_.init(static_cast<uint32_t>(xedraft_cfg_.suffix_ring_cap));
     }
