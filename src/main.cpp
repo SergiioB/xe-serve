@@ -5165,7 +5165,7 @@ static int run_qwen4_session(EngineT& engine,
     if (slab_snap_load || slab_inprocess_load) {
         if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
             if (!engine.slab_enabled_ || !engine.slab_long_context_) {
-                throw std::runtime_error("Fail-closed: Q4SL131K snapshot decode requires XE_KV_SLAB_TOKENS=32768 at --max-seq 131072");
+                throw std::runtime_error("Fail-closed: Q4SL131K snapshot decode requires XE_KV_SLAB_TOKENS=32768 at --max-seq 131072 or 262144");
             }
             const auto t_load0 = std::chrono::steady_clock::now();
             std::optional<xe2::Q4SlabSnapshot> file_snapshot;
@@ -10434,11 +10434,12 @@ static int run_main(int argc, char** original_argv) {
     }
     if (slab_inprocess_handoff) {
         auto inproc_fail = [&](const std::string& why) {
-            throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS 131K in-process handoff: " + why);
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS long-context in-process handoff: " + why);
         };
         const int slab_tok = xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS"));
         if (slab_tok != 32768) inproc_fail("requires XE_KV_SLAB_TOKENS=32768 (got " + std::to_string(slab_tok) + ")");
-        if (max_seq != 131072) inproc_fail("requires --max-seq 131072 (got " + std::to_string(max_seq) + ")");
+        if (max_seq != 131072 && max_seq != 262144)
+            inproc_fail("requires --max-seq 131072 or 262144 (got " + std::to_string(max_seq) + ")");
         if (prefix_cache_enabled) inproc_fail("requires --no-prefix-cache (in-process handoff prototype)");
         if (no_graph || xe2::env_flag_on("XE_SERVE_PROFILE"))
             inproc_fail("requires graph replay ON (do not pass --no-graph or XE_SERVE_PROFILE=1)");
@@ -10460,7 +10461,7 @@ static int run_main(int argc, char** original_argv) {
         const std::string load_path = load_env ? load_env : "";
         if (!exp_path.empty() || !load_path.empty()) {
             auto snap_fail = [&](const std::string& why) {
-                throw std::runtime_error("Fail-closed: XE_KV_SLAB_SNAPSHOT 131K handoff prototype: " + why);
+                throw std::runtime_error("Fail-closed: XE_KV_SLAB_SNAPSHOT long-context handoff prototype: " + why);
             };
             if (!exp_path.empty() && !load_path.empty())
                 snap_fail("set only one of XE_KV_SLAB_SNAPSHOT_EXPORT / XE_KV_SLAB_SNAPSHOT_LOAD");
@@ -10476,7 +10477,8 @@ static int run_main(int argc, char** original_argv) {
                 snap_fail("vision/mRoPE is not supported (pass --no-vision)");
             if (kv_unified_flag != 0) snap_fail("requires --no-kv-unified");
             if (prefix_cache_enabled) snap_fail("requires --no-prefix-cache (snapshot file carries the prefill state)");
-            if (max_seq != 131072) snap_fail("requires --max-seq 131072 (got " + std::to_string(max_seq) + ")");
+            if (max_seq != 131072 && max_seq != 262144)
+                snap_fail("requires --max-seq 131072 or 262144 (got " + std::to_string(max_seq) + ")");
             const int slab_tok = xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS"));
             if (!exp_path.empty()) {
                 if (slab_tok != 0) snap_fail("EXPORT runs the baseline prefill path and requires XE_KV_SLAB_TOKENS unset");

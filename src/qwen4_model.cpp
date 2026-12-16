@@ -7081,7 +7081,7 @@ void Qwen4Engine::slab_validate_config() {
     }
     if (kv_unified_) fail("requires --no-kv-unified (static KV / 131K snapshot handoff prototype)");
     if (max_seq_ > 8192 && (kv_layout_.has_k_sink() || kv_layout_.has_v_sink())) {
-        fail("131K snapshot handoff supports plain INT8 KV without sink tokens");
+        fail("long-context snapshot handoff supports plain INT8 KV without sink tokens");
     }
     if (k_qkv_gate_rope_i8_v2_slab_ == nullptr || k_qsa_sparse_s1_i8_slab_ == nullptr) {
         fail("loaded kernel pack lacks qwen4_qkv_gate_norm_rope_store_i8_v2_slab / "
@@ -7091,11 +7091,11 @@ void Qwen4Engine::slab_validate_config() {
     slab_enabled_ = true;
     if (slab_long_context_) {
         std::fprintf(stderr,
-                     "[kv-slab] enabled XE_KV_SLAB_TOKENS=%d: 131K snapshot-handoff prototype, packed block=%d B (Hkv=%d), "
-                     "slots/layer=%d, cold blocks/layer=%d, max_seq=%d | no linear device KV; prefill in baseline process, "
-                     "load Q4SL131K snapshot and decode with event-gated M=1 graph\n",
-                     slab_tokens_, (int)q4_slab_block_bytes(qsa_hkv_local_), qsa_hkv_local_,
-                     slab_tokens_ / kQ4SlabBlockTokens, (max_seq_ + kQ4SlabBlockTokens - 1) / kQ4SlabBlockTokens, max_seq_);
+                     "[kv-slab] enabled XE_KV_SLAB_TOKENS=%d: long-context snapshot-handoff prototype (max_seq=%d), packed block=%d B (Hkv=%d), "
+                     "slots/layer=%d, cold blocks/layer=%d | no linear device KV; prefill in baseline engine, "
+                     "restore snapshot and decode with event-gated M=1 graph\n",
+                     slab_tokens_, max_seq_, (int)q4_slab_block_bytes(qsa_hkv_local_), qsa_hkv_local_,
+                     slab_tokens_ / kQ4SlabBlockTokens, (max_seq_ + kQ4SlabBlockTokens - 1) / kQ4SlabBlockTokens);
     } else {
         std::fprintf(stderr,
                      "[kv-slab] enabled XE_KV_SLAB_TOKENS=%d: packed block=%d B (Hkv=%d), slots/layer=%d, cold blocks/layer=%d, "
@@ -7175,7 +7175,7 @@ void Qwen4Engine::slab_alloc() {
         h_slab_lin_ks_ = static_cast<float*>(l0_.alloc_host_cached(ks_bytes, 64));
         h_slab_lin_vs_ = static_cast<float*>(l0_.alloc_host_cached(vs_bytes, 64));
     } else {
-        // 131K snapshot handoff packs directly from the snapshot CPU buffers into the cold store;
+        // Long-context snapshot handoff packs directly from the snapshot CPU buffers into the cold store;
         // no multi-GiB linear staging buffers are needed.
         h_slab_lin_k_ = nullptr;
         h_slab_lin_v_ = nullptr;
@@ -7494,7 +7494,7 @@ void Qwen4Engine::slab_activate_from_full_kv(int valid_tokens) {
         throw std::runtime_error("Fail-closed: KV slab activation in invalid state");
     if (slab_long_context_) {
         throw std::runtime_error(
-            "Fail-closed: XE_KV_SLAB_TOKENS 131K snapshot-handoff prototype has no linear device KV; "
+            "Fail-closed: XE_KV_SLAB_TOKENS long-context snapshot-handoff prototype has no linear device KV; "
             "activate from a Q4SL131K snapshot via restore_rank_snapshot, not from full device KV");
     }
     if (valid_tokens <= 0 || valid_tokens > max_seq_)
@@ -7729,7 +7729,7 @@ void Qwen4Engine::slab_export_to_linear() {
     if (!slab_enabled_ || !slab_active_) return;
     if (slab_long_context_) {
         throw std::runtime_error(
-            "Fail-closed: XE_KV_SLAB_TOKENS 131K snapshot-handoff prototype has no linear device KV to export into "
+            "Fail-closed: XE_KV_SLAB_TOKENS long-context snapshot-handoff prototype has no linear device KV to export into "
             "(non-slab forward/snapshot-after-decode is unsupported)");
     }
     if (slab_valid_tokens_ <= 0) {
@@ -13902,14 +13902,14 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
         if (slab_long_context_) {
             if (!slab_decode_wanted) {
                 throw std::runtime_error(
-                    "Fail-closed: XE_KV_SLAB_TOKENS 131K snapshot-handoff prototype is decode-only (M=1 sparse plain INT8 "
+                    "Fail-closed: XE_KV_SLAB_TOKENS long-context snapshot-handoff prototype is decode-only (M=1 sparse plain INT8 "
                     "decode with pos >= " + std::to_string(cfg_.qsa_index().first_sparse_pos()) + "); got M=" +
                     std::to_string(M) + " pos0=" + std::to_string(pos0) + " verify=" + std::to_string(is_verify ? 1 : 0) +
-                    ". Run prefill in the baseline process and load its snapshot here");
+                    ". Run prefill in the baseline engine and restore its snapshot here");
             }
             if (!slab_active_) {
                 throw std::runtime_error(
-                    "Fail-closed: XE_KV_SLAB_TOKENS 131K snapshot-handoff prototype has no linear device KV; "
+                    "Fail-closed: XE_KV_SLAB_TOKENS long-context snapshot-handoff prototype has no linear device KV; "
                     "restore a Q4SL131K prefill snapshot before decode");
             }
             slab_decode_step_ = true;

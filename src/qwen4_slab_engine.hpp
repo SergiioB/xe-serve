@@ -53,9 +53,9 @@ inline int q4_slab_parse_tokens_env(const char* raw) {
 // simultaneously, so the slab needs at least 513 blocks (2052 tokens) even
 // though the block layout is valid from 4 tokens. Two modes are supported:
 //   - short context: max_seq <= 8192, full linear KV + slab coexist in VRAM;
-//   - controlled 131K snapshot handoff: exactly max_seq=131072 and
-//     slab tokens=32768 (no linear device KV; prefill in baseline process,
-//     load snapshot and decode in slab process).
+//   - controlled long-context snapshot handoff: max_seq in {131072, 262144}
+//     (131K/200K prototypes) and slab tokens=32768 exactly (no linear device
+//     KV; prefill in baseline engine, capture/load snapshot and decode).
 // Every other pair fails closed. Returns an empty string when acceptable.
 inline std::string q4_slab_validate_config(int tokens, int max_seq) {
     if (tokens <= 0) return {};
@@ -70,10 +70,10 @@ inline std::string q4_slab_validate_config(int tokens, int max_seq) {
                std::to_string(tokens) + " tokens (" + std::to_string(tokens / kQ4SlabBlockTokens) + " blocks)";
     }
     if (max_seq > 8192) {
-        if (max_seq != 131072 || tokens != 32768) {
-            return "131K snapshot-handoff prototype guard requires max_seq=131072 and XE_KV_SLAB_TOKENS=32768 "
-                   "(got max_seq=" + std::to_string(max_seq) + ", tokens=" + std::to_string(tokens) +
-                   "); short-context mode is max_seq <= 8192";
+        if ((max_seq != 131072 && max_seq != 262144) || tokens != 32768) {
+            return "long-context snapshot-handoff prototype guard requires max_seq=131072 or 262144 and "
+                   "XE_KV_SLAB_TOKENS=32768 (got max_seq=" + std::to_string(max_seq) + ", tokens=" +
+                   std::to_string(tokens) + "); short-context mode is max_seq <= 8192";
         }
         return {};
     }
