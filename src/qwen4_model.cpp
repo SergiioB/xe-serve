@@ -2111,6 +2111,7 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
 }
 
 Qwen4Engine::~Qwen4Engine() {
+    stop_snapshot_worker();
     if (l0_.dma_fault_poisoned_) return;
     if (cpu_cold_pool_) {
         cpu_cold_pool_->drain_noexcept();
@@ -4164,6 +4165,7 @@ Q4RankSnapshot Qwen4Engine::capture_rank_snapshot(int len, bool include_mtp) {
     if (len <= 0 || len > max_seq_) {
         throw std::runtime_error("capture_rank_snapshot: len out of range");
     }
+    join_snapshot();
     l0_.drain_deferred();
     l0_.sync();
     imm_dirty_ = false;
@@ -4471,6 +4473,7 @@ std::shared_ptr<Q4PrefixEntry> Qwen4Engine::capture_prefix_prefix(const std::vec
 }
 
 bool Qwen4Engine::begin_async_rank_snapshot(int len, bool include_mtp) {
+    join_snapshot();
     if (pending_snap_.active) cancel_async_rank_snapshot();
     if (snap_async_disabled_ || env_flag_on("XE_NO_ASYNC_PREFIX_CAPTURE")) return false;
     if (len <= 0 || len > max_seq_) return false;
@@ -4483,6 +4486,11 @@ bool Qwen4Engine::begin_async_rank_snapshot(int len, bool include_mtp) {
     const size_t pool_row_bytes = (size_t)cfg_.indexer_head_dim * 2;
     const size_t complete_pool_bytes = (size_t)(len / cfg_.indexer_compress_ratio) * pool_row_bytes;
     const size_t partial_pool_bytes = (len % cfg_.indexer_compress_ratio != 0) ? pool_row_bytes : 0;
+    // The first shared_blocks blocks of every QSA layer's append-only rows come from a stored sibling, not from the card.
+    const size_t shared_tok = (size_t)pending_snap_.shared_blocks * Q4CowBuf::kBlockTokens;
+    const size_t skip_k = shared_tok * qsa_hkv_local_ * k_row().data, skip_v = shared_tok * qsa_hkv_local_ * v_row().data;
+    const size_t skip_sc = shared_tok * qsa_hkv_local_ * kv_scale_row();
+    const size_t skip_pool = shared_tok / cfg_.indexer_compress_ratio * pool_row_bytes;
 
     bool has_ple = false;
     size_t mutable_bytes = 0;
@@ -4497,7 +4505,7 @@ bool Qwen4Engine::begin_async_rank_snapshot(int len, bool include_mtp) {
         } else {
             mutable_bytes += sizes.idx_ring + partial_pool_bytes + sizes.k_sink + sizes.v_sink;
             max_mutable_bytes += sizes.idx_ring + pool_row_bytes + sizes.k_sink + sizes.v_sink;
-            append_bytes += sizes.k + sizes.v + sizes.kv_scale * 2 + complete_pool_bytes;
+            append_bytes += sizes.k - skip_k + sizes.v - skip_v + (sizes.kv_scale - skip_sc) * 2 + complete_pool_bytes - skip_pool;
         }
     }
     if (has_ple) {
@@ -4590,15 +4598,18 @@ bool Qwen4Engine::begin_async_rank_snapshot(int len, bool include_mtp) {
     for (int l = 0; l < n_layers; ++l) {
         const auto& lw = state_layer(l);
         if (!lw.is_linear) {
-            l0_.d2h_bcs(h_snap_pinned_ + hoff, lw.k_cache, sizes.k, nullptr); hoff += sizes.k;
-            l0_.d2h_bcs(h_snap_pinned_ + hoff, lw.v_cache, sizes.v, nullptr); hoff += sizes.v;
+            auto down = [&](const void* src, size_t n, size_t skip) {
+                if (n <= skip) return;
+                l0_.d2h_bcs(h_snap_pinned_ + hoff, static_cast<const uint8_t*>(src) + skip, n - skip, nullptr);
+                hoff += n - skip;
+            };
+            down(lw.k_cache, sizes.k, skip_k);
+            down(lw.v_cache, sizes.v, skip_v);
             if (kv_scaled()) {
-                l0_.d2h_bcs(h_snap_pinned_ + hoff, lw.k_scale, sizes.kv_scale, nullptr); hoff += sizes.kv_scale;
-                l0_.d2h_bcs(h_snap_pinned_ + hoff, lw.v_scale, sizes.kv_scale, nullptr); hoff += sizes.kv_scale;
+                down(lw.k_scale, sizes.kv_scale, skip_sc);
+                down(lw.v_scale, sizes.kv_scale, skip_sc);
             }
-            if (complete_pool_bytes > 0) {
-                l0_.d2h_bcs(h_snap_pinned_ + hoff, lw.idx_k_pool, complete_pool_bytes, nullptr); hoff += complete_pool_bytes;
-            }
+            down(lw.idx_k_pool, complete_pool_bytes, skip_pool);
         }
     }
     if (sizes.has_mtp) {
@@ -4629,6 +4640,8 @@ Q4RankSnapshot Qwen4Engine::finish_async_rank_snapshot() {
     pending_snap_.images.clear();
 
     l0_.sync_bcs();
+    const int shared_blocks = std::exchange(pending_snap_.shared_blocks, 0);
+    const Q4RankSnapshot shared = std::exchange(pending_snap_.shared, {});
 
     const RankSnapshotSizes sizes(*this, len, has_mtp);
     const int n_layers = total_state_layers();
@@ -4694,35 +4707,49 @@ Q4RankSnapshot Qwen4Engine::finish_async_rank_snapshot() {
     const size_t blk_mtp_v   = (size_t)Q4CowBuf::kBlockTokens * cfg_.num_kv_heads * v_row().data;
     const size_t blk_mtp_sc  = (size_t)Q4CowBuf::kBlockTokens * cfg_.num_kv_heads * kv_scale_row();
 
-    auto copy_cow = [&](Q4CowBuf& dst, size_t n, size_t blk_bytes) {
-        dst.assign_flat(h_snap_pinned_ + hoff, n, blk_bytes);
-        hoff += n;
+    // sib: the same buffer of the sibling, whose shared_blocks blocks stand in front of the copied rows. A geometry mismatch throws and
+    // drops the snapshot, as any capture error does.
+    auto put_shared = [&](Q4CowBuf& dst, const Q4CowBuf& sib, size_t n, size_t blk_bytes) {
+        if (sib.block_bytes != blk_bytes || (int)sib.blocks.size() != shared_blocks)
+            throw std::runtime_error("finish_async_rank_snapshot: sibling block geometry mismatch");
+        dst.blocks.insert(dst.blocks.begin(), sib.blocks.begin(), sib.blocks.end());
+        dst.block_bytes = blk_bytes;
+        dst.total_bytes = n;
     };
-    auto copy_cow_pool = [&](Q4CowBuf& dst, const std::vector<uint8_t>& tail) {
+    auto copy_cow = [&](Q4CowBuf& dst, size_t n, size_t blk_bytes, const Q4CowBuf* sib = nullptr) {
+        const size_t fresh = n - (sib ? (size_t)shared_blocks * blk_bytes : 0);
+        dst.assign_flat(h_snap_pinned_ + hoff, fresh, blk_bytes);
+        hoff += fresh;
+        if (sib) put_shared(dst, *sib, n, blk_bytes);
+    };
+    auto copy_cow_pool = [&](Q4CowBuf& dst, const std::vector<uint8_t>& tail, const Q4CowBuf* sib = nullptr) {
+        const size_t skip = sib ? (size_t)shared_blocks * blk_pool : 0, complete = complete_pool_bytes - skip;
         if (partial_pool_bytes == 0) {
-            dst.assign_flat(h_snap_pinned_ + hoff, complete_pool_bytes, blk_pool);
-            hoff += complete_pool_bytes;
+            dst.assign_flat(h_snap_pinned_ + hoff, complete, blk_pool);
+            hoff += complete;
         } else {
-            std::vector<uint8_t> tmp(sizes.idx_pool);
-            if (complete_pool_bytes > 0) {
-                std::memcpy(tmp.data(), h_snap_pinned_ + hoff, complete_pool_bytes);
-                hoff += complete_pool_bytes;
+            std::vector<uint8_t> tmp(sizes.idx_pool - skip);
+            if (complete > 0) {
+                std::memcpy(tmp.data(), h_snap_pinned_ + hoff, complete);
+                hoff += complete;
             }
-            std::memcpy(tmp.data() + complete_pool_bytes, tail.data(), partial_pool_bytes);
+            std::memcpy(tmp.data() + complete, tail.data(), partial_pool_bytes);
             dst.assign_flat(tmp.data(), tmp.size(), blk_pool);
         }
+        if (sib) put_shared(dst, *sib, sizes.idx_pool, blk_pool);
     };
+    auto sibling = [&](const std::vector<Q4CowBuf>& v, int l) { return shared_blocks > 0 ? &v.at((size_t)l) : nullptr; };
 
     for (int l = 0; l < n_layers; ++l) {
         const auto& lw = state_layer(l);
         if (!lw.is_linear) {
-            copy_cow(snap.k_cache[l], sizes.k, blk_k);
-            copy_cow(snap.v_cache[l], sizes.v, blk_v);
+            copy_cow(snap.k_cache[l], sizes.k, blk_k, sibling(shared.k_cache, l));
+            copy_cow(snap.v_cache[l], sizes.v, blk_v, sibling(shared.v_cache, l));
             if (kv_scaled()) {
-                copy_cow(snap.k_scale[l], sizes.kv_scale, blk_sc);
-                copy_cow(snap.v_scale[l], sizes.kv_scale, blk_sc);
+                copy_cow(snap.k_scale[l], sizes.kv_scale, blk_sc, sibling(shared.k_scale, l));
+                copy_cow(snap.v_scale[l], sizes.kv_scale, blk_sc, sibling(shared.v_scale, l));
             }
-            copy_cow_pool(snap.idx_k_pool[l], partial_tails[l]);
+            copy_cow_pool(snap.idx_k_pool[l], partial_tails[l], sibling(shared.idx_k_pool, l));
         }
     }
     if (sizes.has_mtp) {
@@ -4739,6 +4766,8 @@ Q4RankSnapshot Qwen4Engine::finish_async_rank_snapshot() {
 
 void Qwen4Engine::cancel_async_rank_snapshot() noexcept {
     if (!pending_snap_.active) return;
+    pending_snap_.shared_blocks = 0;
+    pending_snap_.shared = {};
     pending_snap_.active = false;
     pending_snap_.cache = nullptr;
     pending_snap_.tokens.clear();
@@ -4753,14 +4782,20 @@ void Qwen4Engine::enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<i
     flush_async_prefix_entry();
     const int len = (int)tokens.size();
     if (len <= 0 || len > max_seq_) return;
+    pending_snap_.shared = {};
+    pending_snap_.shared_blocks = (include_mtp || !images.empty() || Q4CowBuf::kBlockTokens % cfg_.indexer_compress_ratio != 0) ? 0 :
+        cache.share_prefix_blocks(tokens, split_len, gdn_state_dtype_, (size_t)total_state_layers(), pending_snap_.shared);
     if (begin_async_rank_snapshot(len, include_mtp)) {
         pending_snap_.cache = &cache;
         pending_snap_.tokens = std::move(tokens);
         pending_snap_.mtp_next_token = include_mtp ? mtp_next_token : -1;
         pending_snap_.split_len = split_len;
         pending_snap_.images = std::move(images);
+        if (!moe_opt_.enabled) post_snapshot(); // paged experts use the copy list on this thread
         return;
     }
+    pending_snap_.shared_blocks = 0;
+    pending_snap_.shared = {};
     auto entry = capture_prefix_entry(tokens, include_mtp);
     if (entry->has_mtp) entry->mtp_next_token = mtp_next_token;
     entry->split_len = split_len;
@@ -4769,6 +4804,48 @@ void Qwen4Engine::enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<i
 }
 
 void Qwen4Engine::flush_async_prefix_entry() {
+    join_snapshot();
+    finish_pending_snapshot();
+}
+
+void Qwen4Engine::post_snapshot() {
+    {
+        std::lock_guard<std::mutex> lk(snap_mu_);
+        if (!snap_thread_.joinable()) {
+            auto worker = [this] {
+                std::unique_lock<std::mutex> lk(snap_mu_);
+                for (;;) {
+                    snap_cv_.wait(lk, [this] { return snap_busy_ || snap_quit_; });
+                    if (!snap_busy_) return;
+                    lk.unlock();
+                    finish_pending_snapshot();
+                    lk.lock();
+                    snap_busy_ = false;
+                    snap_cv_.notify_all();
+                }
+            };
+            // A failed launch leaves the pending capture to flush_async_prefix_entry(), as for paged experts.
+            try { snap_thread_ = std::thread(worker); } catch (...) { return; }
+        }
+        snap_busy_ = true;
+    }
+    snap_cv_.notify_all();
+}
+
+void Qwen4Engine::join_snapshot() {
+    if (!snap_busy_) return;
+    std::unique_lock<std::mutex> lk(snap_mu_);
+    snap_cv_.wait(lk, [this] { return !snap_busy_; });
+}
+
+void Qwen4Engine::stop_snapshot_worker() noexcept {
+    if (!snap_thread_.joinable()) return;
+    { std::lock_guard<std::mutex> lk(snap_mu_); snap_quit_ = true; }
+    snap_cv_.notify_all();
+    snap_thread_.join();
+}
+
+void Qwen4Engine::finish_pending_snapshot() {
     if (!pending_snap_.active || !pending_snap_.cache) return;
     Q4PrefixCache* cache = pending_snap_.cache;
     std::vector<int32_t> tokens = std::move(pending_snap_.tokens);
@@ -8866,6 +8943,7 @@ void Qwen4Engine::moe_cache_rollback_on_error() noexcept {
 
 void Qwen4Engine::recover_step_on_error(bool sync_replay_queue) noexcept {
     invalidate_prefill_prefetch();
+    join_snapshot();
     cancel_async_rank_snapshot();
     l0_.abort_record();
     bool queue_drained = true;
@@ -9938,7 +10016,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                 l0_.sync();
             };
 
-            bool lm_route_async = l0_.has_copy_engine() && !moe_debug_ && !pending_snap_.active && !lm_route_async_disabled_;
+            bool lm_route_async = l0_.has_copy_engine() && !moe_debug_ && !snap_busy_ && !pending_snap_.active && !lm_route_async_disabled_;
             if (lm_route_async && !lm_route_ev_pool_) {
                 if (!l0_.create_host_event_pair(lm_route_ev_pool_, lm_router_ready_ev_, lm_topk_d2h_ev_) ||
                     !l0_.create_host_event_pair(lm_meta_ev_pool_, lm_meta_h2d_ev_, lm_meta_spare_ev_)) {
@@ -10102,6 +10180,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
             for (int l = 0; l < cfg_.num_layers; ++l) {
                 if (l > 0 && should_abort && should_abort()) {
                     l0_.sync();
+                    join_snapshot();
                     if (l0_.has_copy_engine()) l0_.sync_bcs();
                     imm_dirty_ = false;
                     return done;

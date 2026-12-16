@@ -4843,6 +4843,8 @@ private:
                 engine_.abort_prefill_layer_slice();
                 if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
                     try { engine_.drain_deferred(); } catch (...) {}
+                    // reset_slot can unmap the captured pages before reset_state flushes the readback.
+                    engine_.flush_async_prefix_entry();
                 }
                 for (auto& aj : active) {
                     free_slots.push_back(aj->slot_id);
@@ -9027,6 +9029,11 @@ static int run_main(int argc, char** original_argv) {
             hcfg.thinking_budget_enforced = true;
         hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
             xe2::Q4PrefixCache prefix_cache(prefix_cache_enabled, prefix_cache_mb);
+            // A cancelled session can return before its final flush. The cache dies before the engine.
+            struct SnapshotGuard {
+                xe2::Qwen4Engine& engine;
+                ~SnapshotGuard() { engine.flush_async_prefix_entry(); }
+            } snapshot_guard{engine};
             std::shared_ptr<xe2::NvmePrefixStore> nvme_store;
             if (nvme_prefix_cli.enabled && prefix_cache.enabled() && prefix_cache.max_bytes() > 0) {
                 xe2::NvmePrefixConfig ncfg;

@@ -41,11 +41,15 @@
 #include "qwen4_verify_rows.hpp"
 #include "qwen4_qsa_topk.hpp"
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -1384,6 +1388,8 @@ public:
         std::vector<int32_t> tokens;
         int split_len = 0;
         std::vector<Qwen4ImageKey> images;
+        int shared_blocks = 0;   // full K/V blocks taken from a stored sibling (shared), left out of the copy
+        Q4RankSnapshot shared;
     };
     void* d_snap_mutable_ = nullptr;
     size_t d_snap_mutable_cap_ = 0;
@@ -1391,6 +1397,17 @@ public:
     size_t h_snap_pinned_cap_ = 0;
     bool snap_async_disabled_ = false;
     PendingAsyncSnap pending_snap_;
+    // The worker that ends a capture: waits for the copy engine, builds the entry and stores it while the GPU steps. One capture at a
+    // time; while snap_busy_ the worker owns pending_snap_, h_snap_pinned_ and the copy list, so every other use joins it first.
+    std::thread snap_thread_;
+    std::mutex snap_mu_;
+    std::condition_variable snap_cv_;
+    std::atomic<bool> snap_busy_{false};
+    bool snap_quit_ = false;
+    void finish_pending_snapshot();
+    void post_snapshot();
+    void join_snapshot();
+    void stop_snapshot_worker() noexcept;
 
     Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
                 const std::string& ngram_path = "", int max_seq = 32768, int max_batch = 1024,

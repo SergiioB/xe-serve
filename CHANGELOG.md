@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Changed
+- **Qwen4 Tier-2 prefix snapshots no longer hold the batch scheduler (1 GPU, text prompts):** `Q4PrefixCache::share_prefix_blocks()` takes the full 1,024-token K/V blocks a stored entry already has instead of copying them from the card again, and a worker thread builds and stores the entry while the GPU steps. `1x Arc Pro B70`, Qwen4-35B-A3B `XeBit3.6m`, INT4 KV, agents in a closed loop with growing conversations (`T=1.0, P=0.95, K=20`, `n=3` median): decode `268 -> 312 tok/s` at `8K`, `191 -> 224` at `32K` (16 slots), `103 -> 193` at `128K` (6 slots). `XE_NO_ASYNC_PREFIX_CAPTURE=1` still turns asynchronous capture off.
+
+---
+
 ## [0.15.0] - 2026-12-15
 
 > **Native EXL3 on all seven engines (incl. DeepSeek-V4.1-Flash 748B/763B) + native DeepSeek DSML tool calling + Glimpse v1 drafter + `xe-serve launcher` Web UI + O11y-1 Flash + context compaction signals, new kernel pack required.** `v0.15.0` needs `xe-serve-kernels-v0.15.0.tar.gz`, SHA-256 `3a5bae0fa52f925b40afb34d8e6af26b38f257ddabcde42064ac0357b42819ee`: `93` required files (`31` required modules x `.spv` + `_bmg_g21.bin` + `_bmg_g31.bin`; the 32nd module `qwen3_verify_shared_kv` is optional, `96` files total in the pack). All `32` modules build with `0 B` spill on `bmg_g21` and `bmg_g31` and pass the load-time `spillMemSize == 0` gate. Upgrade steps: [`docs/AGENT-UPGRADE-v0.15.0.md`](docs/AGENT-UPGRADE-v0.15.0.md). XeBit checkpoints keep working. Every figure below uses real model-card sampling unless it says `ndiff`; `VRAM-cap sim on B70` marks capped runs.
