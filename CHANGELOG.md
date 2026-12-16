@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Added
+- **WebP decode support in the vision encoder (vendored libwebp 1.5.0):** `stb_image` has no WebP decoder, so WebP uploads — e.g. alpha-carrying images that OpenAI-compatible clients re-encode as WebP before sending — were rejected with `400 {"message":"messages[N].Unsupported or corrupt image: unknown image type","type":"invalid_request_error"}`; because the image stays in the conversation history, every later turn of that conversation failed the same way. `src/webp_image.{hpp,cpp}` wraps the libwebp decode API behind the same RGB contract as `vision::decode_image_rgb` (8-bit RGB, alpha dropped like stb's 3-channel output, first frame of an animation, and the same 16384-per-side / 64-Mpx safe-bounds gate running before allocation) and is wired into `decode_image_rgb` and `Qwen4VisionEncoder::probe_image_tokens` behind `XE_HAVE_WEBP`: `CMakeLists.txt` vendors `third_party/libwebp` (all command-line tools and the mux library off) and links it only into the `xe-serve` target, so the GPU-free `cpu_suites` g++ builds of `qwen4_vision.cpp` compile without the macro and keep the stb-only behavior. Covers VP8 lossy, VP8L lossless, and the alpha/extended containers; verified by decoding a real 787x121 WebP upload through the new path.
+
 ## [0.15.0] - 2026-12-15
 
 > **Native EXL3 on all seven engines (incl. DeepSeek-V4.1-Flash 748B/763B) + native DeepSeek DSML tool calling + Glimpse v1 drafter + `xe-serve launcher` Web UI + O11y-1 Flash + context compaction signals, new kernel pack required.** `v0.15.0` needs `xe-serve-kernels-v0.15.0.tar.gz`, SHA-256 `3a5bae0fa52f925b40afb34d8e6af26b38f257ddabcde42064ac0357b42819ee`: `93` required files (`31` required modules x `.spv` + `_bmg_g21.bin` + `_bmg_g31.bin`; the 32nd module `qwen3_verify_shared_kv` is optional, `96` files total in the pack). All `32` modules build with `0 B` spill on `bmg_g21` and `bmg_g31` and pass the load-time `spillMemSize == 0` gate. Upgrade steps: [`docs/AGENT-UPGRADE-v0.15.0.md`](docs/AGENT-UPGRADE-v0.15.0.md). XeBit checkpoints keep working. Every figure below uses real model-card sampling unless it says `ndiff`; `VRAM-cap sim on B70` marks capped runs.

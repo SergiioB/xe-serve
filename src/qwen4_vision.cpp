@@ -25,6 +25,10 @@
 #include "../third_party/stb_image.h"
 #pragma GCC diagnostic pop
 
+#ifdef XE_HAVE_WEBP
+#include "webp_image.hpp"
+#endif
+
 namespace xe2 {
 
 namespace vision {
@@ -52,6 +56,12 @@ bool decode_image_rgb(const uint8_t* bytes, size_t len, int& out_w, int& out_h,
         err = "Empty or oversized image buffer";
         return false;
     }
+#ifdef XE_HAVE_WEBP
+    // stb_image cannot sniff or decode WebP; hand RIFF/WEBP containers to the vendored libwebp.
+    if (is_webp_bytes(bytes, len)) {
+        return webp_decode_rgb(bytes, len, out_w, out_h, out_rgb, err);
+    }
+#endif
     int w = 0, h = 0, comp = 0;
     if (!stbi_info_from_memory(bytes, (int)len, &w, &h, &comp)) {
         const char* reason = stbi_failure_reason();
@@ -1300,6 +1310,12 @@ bool Qwen4VisionEncoder::probe_image_tokens(const uint8_t* bytes, size_t len,
         return false;
     }
     int w = 0, h = 0, comp = 0;
+#ifdef XE_HAVE_WEBP
+    // Token counting only needs the dimensions; libwebp reads them without decoding pixels.
+    if (vision::is_webp_bytes(bytes, len)) {
+        if (!vision::webp_image_info(bytes, len, w, h, err)) return false;
+    } else
+#endif
     if (!stbi_info_from_memory(bytes, (int)len, &w, &h, &comp)) {
         const char* reason = stbi_failure_reason();
         err = std::string("Unsupported or corrupt image: ") + (reason ? reason : "decode failed");

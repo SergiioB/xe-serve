@@ -1,9 +1,29 @@
 cmake_minimum_required(VERSION 3.20)
-project(xe_serve VERSION 0.15.0 LANGUAGES CXX)
+# C is enabled for the vendored libwebp (third_party/libwebp), a pure-C decoder.
+project(xe_serve VERSION 0.15.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(Threads REQUIRED)
+
+# Vendored libwebp: WebP decode support for the vision encoder. stb_image has no WebP decoder,
+# so WebP uploads (e.g. alpha-carrying images that OpenAI-compatible clients re-encode as WebP)
+# were rejected with "Unsupported or corrupt image: unknown image type". Only the decode
+# library is built and linked; every command-line tool and the mux library stay off.
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(WEBP_BUILD_ANIM_UTILS OFF CACHE BOOL "" FORCE)
+set(WEBP_BUILD_CWEBP OFF CACHE BOOL "" FORCE)
+set(WEBP_BUILD_DWEBP OFF CACHE BOOL "" FORCE)
+set(WEBP_BUILD_GIF2WEBP OFF CACHE BOOL "" FORCE)
+set(WEBP_BUILD_IMG2WEBP OFF CACHE BOOL "" FORCE)
+set(WEBP_BUILD_VWEBP OFF CACHE BOOL "" FORCE)
+set(WEBP_BUILD_WEBPINFO OFF CACHE BOOL "" FORCE)
+set(WEBP_BUILD_LIBWEBPMUX OFF CACHE BOOL "" FORCE)
+set(WEBP_BUILD_WEBPMUX OFF CACHE BOOL "" FORCE)
+set(WEBP_BUILD_EXTRAS OFF CACHE BOOL "" FORCE)
+set(WEBP_BUILD_WEBP_JS OFF CACHE BOOL "" FORCE)
+set(WEBP_BUILD_FUZZTEST OFF CACHE BOOL "" FORCE)
+add_subdirectory(third_party/libwebp)
 
 add_executable(xe-serve
     src/l0_runtime.cpp
@@ -24,6 +44,7 @@ add_executable(xe-serve
     src/qwen3_dflash2.cpp
     src/qwen4_model.cpp
     src/qwen4_vision.cpp
+    src/webp_image.cpp
     src/qwen4_dflash2.cpp
     src/inkling2_model.cpp
     src/inkling2_dspark.cpp
@@ -33,7 +54,10 @@ add_executable(xe-serve
 )
 target_include_directories(xe-serve PRIVATE src)
 target_compile_options(xe-serve PRIVATE -O3 -Wall -Wextra)
-target_link_libraries(xe-serve PRIVATE ze_loader Threads::Threads)
+target_link_libraries(xe-serve PRIVATE ze_loader Threads::Threads webp)
+# Enables the libwebp decode path in qwen4_vision.cpp; the gpu-free cpu_suites g++ builds of
+# that file compile without the macro and keep the stb_image-only behavior.
+target_compile_definitions(xe-serve PRIVATE XE_HAVE_WEBP=1)
 
 # Build commit for --version and /v1/capabilities. Resolved at configure time; outside a git
 # checkout (Docker context, release tarball) src/version.hpp falls back to "unknown".
