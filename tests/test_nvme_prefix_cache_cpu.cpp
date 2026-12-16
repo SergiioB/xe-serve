@@ -684,6 +684,94 @@ static void test_lru_quota_and_tmp_cleanup() {
 }
 
 // ---------------------------------------------------------------------------
+// 5b. System-prompt base map with Tier-3 NVMe: immediate spill while pinned in RAM, restore and
+//     re-pin after restart with empty RAM, corrupt payload fail-closed.
+// ---------------------------------------------------------------------------
+static void test_system_map_nvme_persistence() {
+    TempDir td("sysmap_nvme");
+    constexpr size_t kHostRam = 64ULL << 30;
+    const Q4KvLayout layout = Q4KvLayout::symmetric(Q4KvQuant::Int8);
+    const uint64_t model_hash = compute_q4_model_identity_hash(
+        "/models/qwen4-35b-a3b", 40, 2048, 2, 256, 248320, 1, 1, 1, "sysmap");
+
+    NvmePrefixConfig ncfg;
+    ncfg.dir = td.str();
+    ncfg.max_bytes = 64ULL << 20;
+    ncfg.model_identity_hash = model_hash;
+    ncfg.kv_layout = layout;
+
+    constexpr int S = 256;
+    const auto tokens = make_tokens(21000, S);
+    std::vector<int> followup = tokens;
+    followup.push_back(424242);
+    auto orig = make_rich_entry(tokens, layout, GdnStateDtype::F32, false, false, S, 1, 8192, 707u);
+    std::string path;
+    {
+        Q4PrefixCache cache(true, 64, kHostRam);
+        cache.set_system_map_limit(4);
+        auto nvme = std::make_shared<NvmePrefixStore>(ncfg);
+        cache.attach_tier3(nvme);
+        CHECK(cache.pinned_count() == 0 && cache.system_map_size() == 0);
+        CHECK(cache.put(orig));
+        CHECK(cache.pinned_count() == 1 && cache.system_map_size() == 1);
+        nvme->flush();
+        const auto st = nvme->stats();
+        CHECK(st.entry_count == 1);
+        CHECK(st.tier3_spills == 1);
+        const std::string key = nvme->make_entry_key(*orig);
+        path = nvme->entry_path_for_key(key);
+        CHECK(fs::exists(path));
+        // RAM still holds the pinned base; the map hit is served without a Tier-3 read.
+        const uint64_t hits0 = cache.system_map_hits();
+        auto hit = cache.find_best(followup, false, false, S, orig->images, GdnStateDtype::F32);
+        CHECK(hit == orig);
+        CHECK(hit && (int)hit->tokens.size() == S && hit->split_len == S);
+        CHECK(cache.system_map_hits() == hits0 + 1);
+        CHECK(cache.pinned_count() == 1);
+        CHECK(nvme->stats().tier3_hits == 0);
+    }
+    // Fresh cache/store on the same directory with empty RAM restores the base and re-pins it.
+    std::shared_ptr<const Q4PrefixEntry> restored;
+    {
+        Q4PrefixCache cache(true, 64, kHostRam);
+        cache.set_system_map_limit(4);
+        auto nvme = std::make_shared<NvmePrefixStore>(ncfg);
+        cache.attach_tier3(nvme);
+        CHECK(cache.size() == 0 && cache.pinned_count() == 0 && cache.system_map_size() == 0);
+        CHECK(nvme->stats().entry_count == 1);
+        restored = cache.find_best(followup, false, false, S, orig->images, GdnStateDtype::F32);
+        CHECK(restored != nullptr);
+        if (restored) CHECK(entry_equal(*restored, *orig));
+        CHECK(cache.pinned_count() == 1 && cache.system_map_size() == 1);
+        CHECK(cache.system_map_hits() == 0); // first hit came from Tier-3, not the RAM map
+        const auto st = nvme->stats();
+        CHECK(st.tier3_hits == 1 && st.tier3_bytes_read > 0);
+        CHECK(st.tier3_spills == 0); // existing on-disk index entry only refreshed its LRU
+        // Second lookup is now a RAM map hit.
+        auto hit2 = cache.find_best(followup, false, false, S, orig->images, GdnStateDtype::F32);
+        CHECK(hit2 == restored);
+        CHECK(cache.system_map_hits() == 1);
+    }
+    CHECK(fs::exists(path));
+    // Corrupt payload CRC: startup scan sees a valid header, load fails closed, unlinks file and
+    // returns no hit (no crash / no partial restore / no pin).
+    flip_bit_in_file(path, xe2::kXep3Align + 64);
+    {
+        Q4PrefixCache cache(true, 64, kHostRam);
+        cache.set_system_map_limit(4);
+        auto nvme = std::make_shared<NvmePrefixStore>(ncfg);
+        cache.attach_tier3(nvme);
+        CHECK(nvme->stats().entry_count == 1);
+        auto hit = cache.find_best(followup, false, false, S, orig->images, GdnStateDtype::F32);
+        CHECK(hit == nullptr);
+        CHECK(cache.pinned_count() == 0 && cache.system_map_size() == 0);
+        CHECK(nvme->stats().tier3_corrupt_rejects >= 1);
+        CHECK(nvme->stats().entry_count == 0);
+        CHECK(!fs::exists(path));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 6. Strict CLI & environment validation
 // ---------------------------------------------------------------------------
 static void test_cli_and_env_validation() {
@@ -749,6 +837,37 @@ static void test_cli_and_env_validation() {
     // cli_config.hpp registration matches flag types.
     CHECK(cli_value("prefix-cache-nvme-dir") == CliValue::String);
     CHECK(cli_value("prefix-cache-nvme-gb") == CliValue::Integer);
+
+    // --prefix-cache-system-map / XE_PREFIX_CACHE_SYSTEM_MAP strict parsing.
+    CHECK(parse_prefix_cache_system_map_str("0", "--prefix-cache-system-map") == 0);
+    CHECK(parse_prefix_cache_system_map_str("1", "--prefix-cache-system-map") == 1);
+    CHECK(parse_prefix_cache_system_map_str("256", "--prefix-cache-system-map") == 256);
+    CHECK(resolve_prefix_cache_system_map_cli(true, false, "", nullptr) == 0);
+    CHECK(resolve_prefix_cache_system_map_cli(true, true, "8", nullptr) == 8);
+    CHECK(resolve_prefix_cache_system_map_cli(true, false, "", "7") == 7);
+    CHECK(resolve_prefix_cache_system_map_cli(true, true, "8", "7") == 8); // CLI wins over env
+    CHECK(resolve_prefix_cache_system_map_cli(false, true, "0", nullptr) == 0);
+    for (const char* bad : {"", "-1", "257", "999999999999999999999", "abc", "8x", " 8", "8 ", "8.0", "0x8", "+8"}) {
+        CHECK(throws_with([&] {
+            (void)resolve_prefix_cache_system_map_cli(true, true, bad, nullptr);
+        }, "--prefix-cache-system-map"));
+    }
+    for (const char* bad_env : {"", "-1", "257", "notanint", "8 "}) {
+        if (bad_env[0] == '\0') {
+            CHECK(resolve_prefix_cache_system_map_cli(true, false, "", bad_env) == 0); // empty env = unset
+        } else {
+            CHECK(throws_with([&] {
+                (void)resolve_prefix_cache_system_map_cli(true, false, "", bad_env);
+            }, "XE_PREFIX_CACHE_SYSTEM_MAP"));
+        }
+    }
+    CHECK(throws_with([&] {
+        (void)resolve_prefix_cache_system_map_cli(false, true, "8", nullptr);
+    }, "--no-prefix-cache"));
+    CHECK(throws_with([&] {
+        (void)resolve_prefix_cache_system_map_cli(false, false, "", "8");
+    }, "--no-prefix-cache"));
+    CHECK(cli_value("prefix-cache-system-map") == CliValue::Integer);
 }
 
 int main() {
@@ -762,7 +881,9 @@ int main() {
             test_cross_dtype_layout_model_mismatch);
     SECTION("LRU disk quota enforcement, oversized refusal & stale .tmp.* cleanup on startup",
             test_lru_quota_and_tmp_cleanup);
-    SECTION("Strict CLI & env validation (--prefix-cache-nvme-dir / --prefix-cache-nvme-gb)",
+    SECTION("System-prompt base map: immediate NVMe spill, restart restore/re-pin, corrupt fail-closed",
+            test_system_map_nvme_persistence);
+    SECTION("Strict CLI & env validation (--prefix-cache-nvme-dir / --prefix-cache-nvme-gb / --prefix-cache-system-map)",
             test_cli_and_env_validation);
 
     std::printf("%s: %d checks passed, %d failed\n", g_fail ? "FAILED" : "ALL PASSED", g_pass, g_fail);

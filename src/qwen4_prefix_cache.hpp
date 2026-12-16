@@ -7,6 +7,7 @@
 #include "sha256.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -17,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -172,6 +174,10 @@ struct Q4PrefixEntry {
     std::vector<std::vector<uint8_t>> df_k_cache; // [num_df_layers] when has_dflash
     std::vector<std::vector<uint8_t>> df_v_cache;
     uint64_t lru_tick = 0;
+    // System-map state (qwen4_prefix_cache.hpp): a pinned system base is protected from LRU eviction
+    // and immediately spilled to Tier-3 when attached. Not serialized.
+    bool pinned = false;
+    uint64_t pinned_tick = 0;
     size_t total_bytes = 0;
 
     int32_t mtp_lookahead(size_t n) const {
@@ -536,6 +542,50 @@ inline int q4_request_split(const std::vector<int>& prompt, int system_prefix_to
     return (aligned >= Tier2CheckpointPlan::kMinSystemPrefix && system_prefix_tokens < n_prompt) ? aligned : 0;
 }
 
+// Strict CLI/env parsing for --prefix-cache-system-map / XE_PREFIX_CACHE_SYSTEM_MAP.
+// 0 disables the map (default); 1..256 caps the number of distinct system-prompt base snapshots
+// pinned in Tier-2 RAM (and immediately spilled to Tier-3 when attached).
+inline constexpr size_t kQ4SystemMapDefault = 0;
+inline constexpr size_t kQ4SystemMapMax = 256;
+
+inline size_t parse_prefix_cache_system_map_str(const std::string& raw, const char* source_name) {
+    if (raw.empty()) {
+        throw std::runtime_error(std::string("Fail-closed: ") + source_name +
+                                 " must be an integer in [0, 256] (got '')");
+    }
+    for (char ch : raw) {
+        if (ch < '0' || ch > '9') {
+            throw std::runtime_error(std::string("Fail-closed: ") + source_name +
+                                     " must be an integer in [0, 256] (got '" + raw + "')");
+        }
+    }
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long val = std::strtoull(raw.c_str(), &end, 10);
+    if (end != raw.c_str() + raw.size() || errno == ERANGE || val > kQ4SystemMapMax) {
+        throw std::runtime_error(std::string("Fail-closed: ") + source_name +
+                                 " must be an integer in [0, 256] (got '" + raw + "')");
+    }
+    return static_cast<size_t>(val);
+}
+
+inline size_t resolve_prefix_cache_system_map_cli(
+    bool prefix_cache_enabled,
+    bool flag_set, const std::string& flag_val,
+    const char* env_val = std::getenv("XE_PREFIX_CACHE_SYSTEM_MAP")) {
+    size_t n = kQ4SystemMapDefault;
+    if (flag_set) {
+        n = parse_prefix_cache_system_map_str(flag_val, "--prefix-cache-system-map");
+    } else if (env_val != nullptr && env_val[0] != '\0') {
+        n = parse_prefix_cache_system_map_str(env_val, "XE_PREFIX_CACHE_SYSTEM_MAP");
+    }
+    if (n > 0 && !prefix_cache_enabled) {
+        throw std::runtime_error(
+            "Fail-closed: --prefix-cache-system-map / XE_PREFIX_CACHE_SYSTEM_MAP cannot be combined with --no-prefix-cache");
+    }
+    return n;
+}
+
 class Q4PrefixCache {
     mutable std::mutex mu_;
     bool enabled_ = true;
@@ -546,6 +596,39 @@ class Q4PrefixCache {
     std::unordered_map<const void*, size_t> block_refs_;
     std::shared_ptr<Q4PrefixTier3> tier3_owned_;
     Q4PrefixTier3* tier3_ = nullptr;
+
+    // System-prompt base map: entries with split_len > 0 && tokens.size() == split_len.
+    struct SystemMapKey {
+        uint64_t token_hash = 0;
+        uint64_t images_hash = 0;
+        uint32_t len = 0;
+        uint32_t image_count = 0;
+        uint8_t flags = 0; // bit0 has_mtp, bit1 has_dflash
+        uint8_t dtype = 0;
+        int32_t mtp_next_token = -1;
+
+        bool operator==(const SystemMapKey&) const = default;
+    };
+    struct SystemMapKeyHash {
+        size_t operator()(const SystemMapKey& k) const noexcept {
+            uint64_t h = k.token_hash;
+            auto mix = [&](uint64_t v) {
+                h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+            };
+            mix(k.images_hash);
+            mix(k.len);
+            mix(k.image_count);
+            mix(k.flags);
+            mix(k.dtype);
+            mix(static_cast<uint32_t>(k.mtp_next_token));
+            return static_cast<size_t>(h);
+        }
+    };
+    size_t system_map_limit_ = 0;
+    size_t pinned_count_ = 0;
+    uint64_t pin_tick_counter_ = 0;
+    uint64_t system_map_hits_ = 0;
+    std::unordered_map<SystemMapKey, std::weak_ptr<Q4PrefixEntry>, SystemMapKeyHash> system_map_;
 
     // Snapshots the cache declined or evicted, kept as (length, token hash) only. The Cache-Miss Inspector
     // uses them to say a chat's own snapshot is gone. Without them a chat whose snapshot was dropped is
@@ -566,6 +649,103 @@ class Q4PrefixCache {
             h = (h ^ (uint32_t)tokens[i]) * 1099511628211ULL;
         }
         return h;
+    }
+    static uint64_t hash_prefix_images(std::span<const Qwen4ImageKey> images) {
+        uint64_t h = 1469598103934665603ULL;
+        auto mix = [&](const void* p, size_t n) {
+            const auto* b = static_cast<const uint8_t*>(p);
+            for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ULL;
+        };
+        const uint64_t cnt = images.size();
+        mix(&cnt, sizeof(cnt));
+        for (const auto& img : images) {
+            mix(img.digest.data(), img.digest.size());
+            mix(&img.prompt_pos, sizeof(img.prompt_pos));
+            mix(&img.num_tokens, sizeof(img.num_tokens));
+            mix(&img.grid_h, sizeof(img.grid_h));
+            mix(&img.grid_w, sizeof(img.grid_w));
+        }
+        return h;
+    }
+    static bool is_system_base_entry(const Q4PrefixEntry& e) {
+        return e.split_len > 0 && e.tokens.size() == static_cast<size_t>(e.split_len);
+    }
+    SystemMapKey system_map_key_for_entry(const Q4PrefixEntry& e) const {
+        SystemMapKey k;
+        k.token_hash = hash_tokens(e.tokens.data(), e.tokens.size());
+        k.images_hash = hash_prefix_images(e.images);
+        k.len = static_cast<uint32_t>(e.tokens.size());
+        k.image_count = static_cast<uint32_t>(e.images.size());
+        k.flags = static_cast<uint8_t>((e.has_mtp ? 1u : 0u) | (e.has_dflash ? 2u : 0u));
+        k.dtype = e.gdn_state_dtype == GdnStateDtype::BF16 ? 1u : 0u;
+        k.mtp_next_token = e.has_mtp ? e.mtp_next_token : -1;
+        return k;
+    }
+    SystemMapKey system_map_key_for_query(const std::vector<int>& prompt, int split_len, bool need_mtp,
+                                          bool need_dflash, GdnStateDtype need_gdn_dtype,
+                                          std::span<const Qwen4ImageKey> requested) const {
+        SystemMapKey k;
+        k.token_hash = hash_tokens(reinterpret_cast<const int32_t*>(prompt.data()), static_cast<size_t>(split_len));
+        const auto req_imgs = q4_prefix_images(requested, split_len);
+        k.images_hash = hash_prefix_images(req_imgs);
+        k.len = static_cast<uint32_t>(split_len);
+        k.image_count = static_cast<uint32_t>(req_imgs.size());
+        k.flags = static_cast<uint8_t>((need_mtp ? 1u : 0u) | (need_dflash ? 2u : 0u));
+        k.dtype = need_gdn_dtype == GdnStateDtype::BF16 ? 1u : 0u;
+        k.mtp_next_token = need_mtp ? prompt[static_cast<size_t>(split_len)] : -1;
+        return k;
+    }
+    static bool verify_system_base_candidate(const Q4PrefixEntry& e, const std::vector<int>& prompt,
+                                             bool need_mtp, bool need_dflash, int req_split,
+                                             std::span<const Qwen4ImageKey> requested,
+                                             GdnStateDtype need_gdn_dtype) {
+        if (!is_system_base_entry(e) || e.split_len != req_split) return false;
+        if (e.tokens.size() >= prompt.size()) return false;
+        if (e.gdn_state_dtype != need_gdn_dtype) return false;
+        if (need_mtp && !e.matches_mtp(prompt)) return false;
+        if (need_dflash && !e.has_dflash) return false;
+        if (!q4_split_compatible(static_cast<int>(e.tokens.size()), e.split_len, req_split)) return false;
+        if (std::memcmp(e.tokens.data(), prompt.data(), e.tokens.size() * sizeof(int32_t)) != 0) return false;
+        return q4_match_prefix_images(e.images, requested, static_cast<int>(e.tokens.size()), need_mtp);
+    }
+    void purge_system_map_locked(const Q4PrefixEntry* removed = nullptr) {
+        for (auto it = system_map_.begin(); it != system_map_.end();) {
+            auto sp = it->second.lock();
+            if (!sp || (removed && sp.get() == removed)) {
+                it = system_map_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    void unlink_entry_state_locked(Q4PrefixEntry& e) {
+        if (e.pinned) {
+            e.pinned = false;
+            e.pinned_tick = 0;
+            if (pinned_count_ > 0) --pinned_count_;
+        }
+        purge_system_map_locked(&e);
+    }
+    Q4PrefixEntry* find_oldest_pinned_locked() {
+        Q4PrefixEntry* oldest = nullptr;
+        for (const auto& e : entries_) {
+            if (!e || !e->pinned) continue;
+            if (!oldest || e->pinned_tick < oldest->pinned_tick) oldest = e.get();
+        }
+        return oldest;
+    }
+    void unpin_entry_locked(Q4PrefixEntry& e) {
+        if (!e.pinned) return;
+        e.pinned = false;
+        e.pinned_tick = 0;
+        if (pinned_count_ > 0) --pinned_count_;
+    }
+    void pin_entry_locked(Q4PrefixEntry& e) {
+        if (!e.pinned) {
+            e.pinned = true;
+            e.pinned_tick = ++pin_tick_counter_;
+            ++pinned_count_;
+        }
     }
     static bool same_drop(const DroppedPrefix& a, const DroppedPrefix& b) {
         return a.len == b.len && a.hash == b.hash && a.has_mtp == b.has_mtp && a.has_dflash == b.has_dflash;
@@ -769,6 +949,22 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return entries_.size();
     }
+    size_t system_map_limit() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return system_map_limit_;
+    }
+    size_t pinned_count() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return pinned_count_;
+    }
+    size_t system_map_size() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return system_map_.size();
+    }
+    uint64_t system_map_hits() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return system_map_hits_;
+    }
     // Capture-refusal telemetry for /metrics. A refusal is put() declining an over-budget
     // snapshot; it is not a lookup miss. Reported together so an operator can tell whether the
     // host-RAM budget is binding, which no existing metric reveals.
@@ -801,10 +997,56 @@ public:
         return false;
     }
 
-    void attach_tier3(std::shared_ptr<Q4PrefixTier3> store) {
+    // Cap the number of distinct system-prompt base snapshots that stay pinned in Tier-2 RAM.
+    // 0 disables the map/pinning (default). Existing entries are indexed and adjusted immediately.
+    void set_system_map_limit(size_t n) {
+        if (n > kQ4SystemMapMax) {
+            throw std::invalid_argument("prefix-cache system map limit must be in [0, 256]");
+        }
         std::lock_guard<std::mutex> lk(mu_);
-        tier3_owned_ = std::move(store);
-        tier3_ = tier3_owned_.get();
+        system_map_limit_ = n;
+        if (n == 0) {
+            for (auto& e : entries_) {
+                if (e) unpin_entry_locked(*e);
+            }
+            pinned_count_ = 0;
+            system_map_.clear();
+            return;
+        }
+        system_map_.clear();
+        for (const auto& e : entries_) {
+            if (e && is_system_base_entry(*e)) system_map_[system_map_key_for_entry(*e)] = e;
+        }
+        while (pinned_count_ > n) {
+            Q4PrefixEntry* oldest = find_oldest_pinned_locked();
+            if (!oldest) { pinned_count_ = 0; break; }
+            unpin_entry_locked(*oldest);
+        }
+        while (pinned_count_ < n) {
+            Q4PrefixEntry* best = nullptr;
+            for (const auto& e : entries_) {
+                if (!e || e->pinned || !is_system_base_entry(*e)) continue;
+                if (!best || e->lru_tick > best->lru_tick) best = e.get();
+            }
+            if (!best) break;
+            pin_entry_locked(*best);
+        }
+    }
+    void attach_tier3(std::shared_ptr<Q4PrefixTier3> store) {
+        std::vector<std::shared_ptr<Q4PrefixEntry>> pinned;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            tier3_owned_ = store;
+            tier3_ = tier3_owned_.get();
+            if (store && system_map_limit_ > 0) {
+                for (const auto& e : entries_) {
+                    if (e && e->pinned) pinned.push_back(e);
+                }
+            }
+        }
+        if (store) {
+            for (const auto& e : pinned) (void)store->spill(e);
+        }
     }
     void set_tier3(Q4PrefixTier3* store) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -854,6 +1096,27 @@ public:
         Q4PrefixTier3* t3 = nullptr;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            // System-map fast path: exact system base snapshot at req_split, verified against the
+            // full token prefix and image layout before use. The regular scan below still runs so
+            // an even longer matching RAM entry (or a Tier-3 entry) wins as before.
+            if (req_split > 0 && system_map_limit_ > 0 && prompt.size() > static_cast<size_t>(req_split)) {
+                const SystemMapKey qk = system_map_key_for_query(prompt, req_split, need_mtp, need_dflash,
+                                                                 need_gdn_dtype, requested);
+                auto mit = system_map_.find(qk);
+                if (mit != system_map_.end()) {
+                    auto cand = mit->second.lock();
+                    const bool active = cand &&
+                        std::find(entries_.begin(), entries_.end(), cand) != entries_.end();
+                    if (!active) {
+                        system_map_.erase(mit);
+                    } else if (verify_system_base_candidate(*cand, prompt, need_mtp, need_dflash, req_split,
+                                                            requested, need_gdn_dtype)) {
+                        best_len = cand->tokens.size();
+                        best = cand;
+                        ++system_map_hits_;
+                    }
+                }
+            }
             for (auto& e : entries_) {
                 if (e->gdn_state_dtype != need_gdn_dtype) continue;
                 if (need_mtp && !e->matches_mtp(prompt)) continue;
@@ -980,6 +1243,7 @@ private:
         std::shared_ptr<Q4PrefixTier3> t3_owned;
         Q4PrefixTier3* t3 = nullptr;
         std::vector<std::shared_ptr<Q4PrefixEntry>> evicted_to_spill;
+        std::shared_ptr<Q4PrefixEntry> system_base_to_spill;
         bool stored = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -1013,6 +1277,7 @@ private:
                     (!entry->has_mtp || e->mtp_next_token == entry->mtp_next_token) &&
                     e->tokens.size() == entry->tokens.size() && e->images == entry->images &&
                     std::memcmp(e->tokens.data(), entry->tokens.data(), e->tokens.size() * sizeof(int32_t)) == 0) {
+                    unlink_entry_state_locked(*e);
                     account_remove_locked(*e);
                     dropped_entries.push_back(std::move(entries_[i]));
                     entries_.erase(entries_.begin() + (ptrdiff_t)i);
@@ -1020,17 +1285,37 @@ private:
                     break;
                 }
             }
+            const bool new_is_system_base = system_map_limit_ > 0 && is_system_base_entry(*entry);
+            if (new_is_system_base) {
+                // Adding a new system base when N pins are already held releases the oldest one.
+                while (pinned_count_ >= system_map_limit_) {
+                    Q4PrefixEntry* oldest = find_oldest_pinned_locked();
+                    if (!oldest) { pinned_count_ = 0; break; }
+                    unpin_entry_locked(*oldest);
+                }
+            }
             // Deduplicate immutable 1024-token QSA KV & indexer prefix blocks against stored siblings (#50).
             deduplicate_cow_locked(*entry);
             t3_owned = tier3_owned_;
             t3 = tier3_;
             // Evict LRU entries until the entry's deduplicated new bytes fit within max_bytes_.
+            // Pinned system bases are protected: prefer any unpinned victim, and only evict the oldest
+            // pinned entry when nothing else remains to make room.
             while (!entries_.empty() && cur_bytes_ + entry_new_bytes_locked(*entry) > max_bytes_) {
-                size_t victim = 0;
-                for (size_t i = 1; i < entries_.size(); ++i) {
-                    if (entries_[i]->lru_tick < entries_[victim]->lru_tick) victim = i;
+                size_t victim = entries_.size();
+                for (size_t i = 0; i < entries_.size(); ++i) {
+                    if (entries_[i]->pinned) continue;
+                    if (victim == entries_.size() || entries_[i]->lru_tick < entries_[victim]->lru_tick) victim = i;
                 }
+                if (victim == entries_.size()) {
+                    for (size_t i = 0; i < entries_.size(); ++i) {
+                        if (!entries_[i]->pinned) continue;
+                        if (victim == entries_.size() || entries_[i]->pinned_tick < entries_[victim]->pinned_tick) victim = i;
+                    }
+                }
+                if (victim == entries_.size()) break;
                 std::shared_ptr<Q4PrefixEntry> victim_entry = std::move(entries_[victim]);
+                unlink_entry_state_locked(*victim_entry);
                 account_remove_locked(*victim_entry);
                 entries_.erase(entries_.begin() + (ptrdiff_t)victim);
                 if (t3) {
@@ -1045,13 +1330,26 @@ private:
                 entry->lru_tick = ++tick_;
                 account_add_locked(*entry);
                 forget_dropped_locked(drop_key(*entry, ""));
+                std::shared_ptr<Q4PrefixEntry> stored_ptr = entry;
                 entries_.push_back(std::move(entry));
+                if (new_is_system_base) {
+                    while (pinned_count_ >= system_map_limit_) {
+                        Q4PrefixEntry* oldest = find_oldest_pinned_locked();
+                        if (!oldest) { pinned_count_ = 0; break; }
+                        unpin_entry_locked(*oldest);
+                    }
+                    system_map_[system_map_key_for_entry(*stored_ptr)] = stored_ptr;
+                    pin_entry_locked(*stored_ptr);
+                    system_base_to_spill = stored_ptr;
+                }
                 stored = true;
             } else {
                 dropped_entries.push_back(std::move(entry));
                 release_after.on = true;
             }
         }
+        // A pinned/system-map base is persisted on NVMe immediately, while it remains resident in RAM.
+        if (t3 && system_base_to_spill) (void)t3->spill(system_base_to_spill);
         // Hand evicted cold entries off to Tier-3 outside mu_ so NVMe spillover never blocks RAM lookups.
         if (t3 && !evicted_to_spill.empty()) {
             for (auto& ev : evicted_to_spill) {
@@ -1071,7 +1369,12 @@ public:
 
     void clear_ram_only() {
         std::lock_guard<std::mutex> lk(mu_);
+        for (auto& e : entries_) {
+            if (e) unlink_entry_state_locked(*e);
+        }
         entries_.clear();
+        system_map_.clear();
+        pinned_count_ = 0;
         block_refs_.clear();
         dropped_.clear();
         cur_bytes_ = 0;
@@ -1082,7 +1385,12 @@ public:
         Q4PrefixTier3* t3 = nullptr;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            for (auto& e : entries_) {
+                if (e) unlink_entry_state_locked(*e);
+            }
             entries_.clear();
+            system_map_.clear();
+            pinned_count_ = 0;
             block_refs_.clear();
             dropped_.clear();
             cur_bytes_ = 0;

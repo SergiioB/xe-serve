@@ -58,6 +58,7 @@ Defaults are compiled into the binary. When a model has a narrower limit than th
 | `--prefix-cache` / `--no-prefix-cache` | on | Tier-2 RAM prefix cache (Gemma-4 COW cache on when no drafter) |
 | `--prefix-cache-mb <0..262144>` | auto | Auto = up to `4096 MiB`, `<= 25%` of `MemAvailable`; `0` below `8 GiB` free |
 | `--prefix-cache-nvme-dir <dir>`, `--prefix-cache-nvme-gb <1..4096>` | off, `32` | Qwen4 Tier-3 NVMe `XEP3 v1` spill. Env `XE_PREFIX_CACHE_NVME_DIR` / `_GB` |
+| `--prefix-cache-system-map <0..256>` | `0` (off) | Qwen4 MoE only: pin up to `N` distinct system-prompt base snapshots in Tier-2 RAM; pinned bases resist LRU eviction and spill immediately to Tier-3 when attached. Env `XE_PREFIX_CACHE_SYSTEM_MAP`; invalid/out-of-range values fail closed |
 | `--vram-cap <GiB>`, `--vram-reserve-mb <128..16384>` | off, `1024` | Simulate a smaller card (label results `VRAM-cap sim on B70`); driver headroom for sizing |
 
 ## Speculative decoding
