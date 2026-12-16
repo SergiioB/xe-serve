@@ -702,6 +702,23 @@ void L0Runtime::free_imported_host(void* ptr, size_t bytes) {
     std::free(ptr);
 }
 
+ze_command_list_handle_t L0Runtime::make_copy_list() {
+    uint32_t n = 0;
+    if (zeDeviceGetCommandQueueGroupProperties(device_, &n, nullptr) != ZE_RESULT_SUCCESS || n == 0) return nullptr;
+    std::vector<ze_command_queue_group_properties_t> qgp(n);
+    for (auto& p : qgp) p.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES;
+    if (zeDeviceGetCommandQueueGroupProperties(device_, &n, qgp.data()) != ZE_RESULT_SUCCESS) return nullptr;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!(qgp[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY) || (qgp[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE)) continue;
+        ze_command_queue_desc_t qd{}; qd.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+        qd.ordinal = i; qd.index = qgp[i].numQueues > 1 ? 1 : 0; // beside copy_cl_ when the group has a second queue
+        qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS; qd.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL; qd.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
+        ze_command_list_handle_t cl = nullptr;
+        return zeCommandListCreateImmediate(context_, device_, &qd, &cl) == ZE_RESULT_SUCCESS ? cl : nullptr;
+    }
+    return nullptr;
+}
+
 bool L0Runtime::init_copy_engine(uint32_t n_events, bool all_devices) {
     if (n_events == 0) throw std::runtime_error("init_copy_engine needs at least one event");
     if (copy_cl_ != nullptr) {

@@ -41,11 +41,17 @@
 #include "qwen4_verify_rows.hpp"
 #include "qwen4_qsa_topk.hpp"
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <exception>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -349,6 +355,16 @@ class Qwen4TPGroup;
 struct Q4TPOverlap;
 class Qwen4PPGroup;
 class Qwen4DFlash2Drafter;
+
+// A prefix snapshot on its way into an admitted slot. The worker owns copies and error until state leaves Busy; entry keeps the sources alive.
+struct Q4PrefixUpload {
+    enum : int { Busy, Done, Failed, Undrained };
+    struct Copy { uint8_t* dst; const uint8_t* src; size_t bytes; };
+    std::shared_ptr<const Q4PrefixEntry> entry;
+    std::vector<Copy> copies;
+    std::atomic<int> state{Busy};
+    std::exception_ptr error;
+};
 
 class Qwen4Engine {
     friend class Qwen4TPGroup;
@@ -1384,6 +1400,8 @@ public:
         std::vector<int32_t> tokens;
         int split_len = 0;
         std::vector<Qwen4ImageKey> images;
+        int shared_blocks = 0;   // full K/V blocks taken from a stored sibling (shared), left out of the copy
+        Q4RankSnapshot shared;
     };
     void* d_snap_mutable_ = nullptr;
     size_t d_snap_mutable_cap_ = 0;
@@ -1391,6 +1409,31 @@ public:
     size_t h_snap_pinned_cap_ = 0;
     bool snap_async_disabled_ = false;
     PendingAsyncSnap pending_snap_;
+    // The worker that ends a capture: waits for the copy engine, builds the entry and stores it while the GPU steps. One capture at a
+    // time; while snap_busy_ the worker owns pending_snap_, h_snap_pinned_ and the copy list, so every other use joins it first.
+    std::thread snap_thread_;
+    std::mutex snap_mu_;
+    std::condition_variable snap_cv_;
+    std::atomic<bool> snap_busy_{false};
+    bool snap_quit_ = false;
+    void finish_pending_snapshot();
+    void post_snapshot();
+    void join_snapshot();
+    void stop_snapshot_worker() noexcept;
+    // The upload worker: uploads in order, through two pinned halves (one fills while the copy engine empties the other) and its own list.
+    static constexpr size_t kUploadHalfBytes = 32ULL << 20;
+    uint8_t* h_upload_stage_ = nullptr;
+    ze_command_list_handle_t upload_cl_ = nullptr;
+    bool upload_disabled_ = false, upload_quit_ = false;
+    bool upload_undrained_ = false; // worker only until join; never submit again or release the stage
+    std::thread upload_thread_;
+    std::mutex upload_mu_;
+    std::condition_variable upload_cv_;
+    std::deque<std::shared_ptr<Q4PrefixUpload>> upload_q_;
+    // Names every buffer a restore of snap writes into the selected slot, for both restore paths.
+    template <class Vec, class Cow> void visit_restore(const Q4RankSnapshot& snap, Vec&& upload_vec, Cow&& upload_cow);
+    void run_prefix_upload(Q4PrefixUpload& u);
+    void stop_upload_worker() noexcept;
 
     Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
                 const std::string& ngram_path = "", int max_seq = 32768, int max_batch = 1024,
@@ -1449,6 +1492,9 @@ public:
     void restore_rank_snapshot(const Q4RankSnapshot& snap, const std::vector<int32_t>& tokens);
     std::shared_ptr<Q4PrefixEntry> capture_prefix_entry(const std::vector<int32_t>& tokens, bool include_mtp);
     void restore_prefix_entry(const Q4PrefixEntry& entry);
+    // restore_prefix_entry on a worker thread: starts writing entry into the selected slot and returns at once. Null when this engine or entry needs
+    // restore_prefix_entry. The caller keeps the slot out of every batch until state leaves Busy.
+    std::shared_ptr<Q4PrefixUpload> begin_prefix_upload(std::shared_ptr<const Q4PrefixEntry> entry);
     // Tier-2 mid-prompt checkpoint: the snapshot capture_prefix_entry takes at the end of a prompt, at the
     // exact interior prefix prompt[0 .. len) (0 < len < prompt.size()) instead. Restoring it and prefilling
     // from `len` continues the same chunk sequence a cold prefill that splits at `len` runs, so the result

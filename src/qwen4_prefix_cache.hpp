@@ -1065,6 +1065,54 @@ private:
     }
 
 public:
+    // The K/V and indexer blocks a stored entry already holds for a prefix of `tokens`: fills out's CoW buffers (one a layer, as a
+    // captured rank) with the longest run of full blocks one entry has and returns its length in blocks (0: none). This is
+    // deduplicate_cow_locked's rule applied before the copy: put() would replace the fresh copies of exactly these blocks by the
+    // sibling's. Text only, one rank; the blocks are immutable.
+    int share_prefix_blocks(const std::vector<int32_t>& tokens, int split_len, GdnStateDtype gdn_state_dtype, size_t n_layers,
+                            Q4RankSnapshot& out) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const Q4PrefixEntry* best = nullptr;
+        int best_n = 0;
+        for (const auto& ex : entries_) {
+            if (ex->split_len != split_len || ex->gdn_state_dtype != gdn_state_dtype || ex->ranks.size() != 1 ||
+                !ex->images.empty() || ex->ranks[0].k_cache.size() != n_layers) continue;
+            const size_t lim = std::min(tokens.size(), ex->tokens.size());
+            const auto end = std::mismatch(tokens.begin(), tokens.begin() + (ptrdiff_t)lim, ex->tokens.begin()).first;
+            const int n = (int)(end - tokens.begin()) / Q4CowBuf::kBlockTokens;
+            if (n > best_n) { best_n = n; best = ex.get(); }
+        }
+        if (!best) return 0;
+        const auto& sr = best->ranks[0];
+        auto each = [&](auto&& f) {
+            f(out.k_cache, sr.k_cache);
+            f(out.v_cache, sr.v_cache);
+            f(out.k_scale, sr.k_scale);
+            f(out.v_scale, sr.v_scale);
+            f(out.idx_k_pool, sr.idx_k_pool);
+        };
+        each([&](std::vector<Q4CowBuf>&, const std::vector<Q4CowBuf>& s) {
+            for (const auto& b : s) {
+                if (b.empty()) continue; // a recurrent layer holds no K/V
+                int n = 0;
+                while (b.block_bytes > 0 && n < best_n && n < (int)b.blocks.size() && b.blocks[(size_t)n] &&
+                       b.blocks[(size_t)n]->size() == b.block_bytes) ++n;
+                best_n = n;
+            }
+        });
+        if (best_n <= 0) return 0;
+        each([&](std::vector<Q4CowBuf>& d, const std::vector<Q4CowBuf>& s) {
+            d.assign(s.size(), {});
+            for (size_t l = 0; l < s.size(); ++l) {
+                if (s[l].empty()) continue;
+                d[l].block_bytes = s[l].block_bytes;
+                d[l].blocks.assign(s[l].blocks.begin(), s[l].blocks.begin() + best_n);
+                d[l].total_bytes = s[l].block_bytes * (size_t)best_n;
+            }
+        });
+        return best_n;
+    }
+
     bool put(std::shared_ptr<Q4PrefixEntry> entry) {
         return put_impl(std::move(entry), /*count_refusal=*/true);
     }

@@ -1636,6 +1636,48 @@ static size_t self_rss_bytes() {
     return n == 2 ? (size_t)resident * (size_t)sysconf(_SC_PAGESIZE) : 0;
 }
 
+// share_prefix_blocks names before a capture the blocks put() would otherwise deduplicate after it.
+static void test_share_prefix_blocks() {
+    constexpr int kTok = xe2::Q4CowBuf::kBlockTokens;
+    constexpr size_t kBytes = 64;
+    auto make = [&](const std::vector<int32_t>& tokens) {
+        auto e = std::make_shared<xe2::Q4PrefixEntry>();
+        e->tokens = tokens;
+        e->ranks.resize(1);
+        auto& r = e->ranks[0];
+        r.len = (int)tokens.size();
+        for (auto* v : {&r.k_cache, &r.v_cache, &r.k_scale, &r.v_scale, &r.idx_k_pool}) v->resize(2); // layer 0 recurrent (empty), layer 1 QSA
+        const size_t n = tokens.size() * kBytes / kTok;
+        const std::vector<uint8_t> raw(n, 0x5A);
+        r.k_cache[1].assign_flat(raw.data(), n, kBytes);
+        r.v_cache[1].assign_flat(raw.data(), n, kBytes);
+        r.idx_k_pool[1].assign_flat(raw.data(), n, kBytes);
+        e->recompute_bytes();
+        return e;
+    };
+    auto toks = [&](int len, int differ_from) {
+        std::vector<int32_t> t((size_t)len);
+        for (int i = 0; i < len; ++i) t[(size_t)i] = i < differ_from ? i : -i - 1;
+        return t;
+    };
+    xe2::Q4PrefixCache cache(true, 64, kHostRam);
+    xe2::Q4RankSnapshot out;
+    CHECK(cache.share_prefix_blocks(toks(8 * kTok, 8 * kTok), 0, xe2::GdnStateDtype::F32, 2, out) == 0); // an empty cache shares nothing
+    const auto a = make(toks(4 * kTok + 256, 4 * kTok + 256)); // 4 full blocks and a part
+    CHECK(cache.put(a));
+    const auto longer = toks(8 * kTok, 8 * kTok);
+    CHECK(cache.share_prefix_blocks(longer, 0, xe2::GdnStateDtype::F32, 2, out) == 4); // full blocks only
+    CHECK(out.k_cache.size() == 2 && out.k_cache[0].empty() && out.k_cache[1].blocks.size() == 4);
+    for (size_t b = 0; b < 4; ++b) CHECK(out.k_cache[1].blocks[b] == a->ranks[0].k_cache[1].blocks[b]); // the same memory, not a copy
+    CHECK(out.k_cache[1].total_bytes == 4 * kBytes && out.v_cache[1].blocks.size() == 4 && out.idx_k_pool[1].blocks.size() == 4);
+    out = {};
+    CHECK(cache.share_prefix_blocks(toks(8 * kTok, 2 * kTok + 5), 0, xe2::GdnStateDtype::F32, 2, out) == 2); // stops at the block before the first difference
+    CHECK(out.v_cache[1].blocks.size() == 2);
+    CHECK(cache.share_prefix_blocks(longer, 7, xe2::GdnStateDtype::F32, 2, out) == 0);  // another split
+    CHECK(cache.share_prefix_blocks(longer, 0, xe2::GdnStateDtype::BF16, 2, out) == 0); // another recurrent-state format
+    CHECK(cache.share_prefix_blocks(longer, 0, xe2::GdnStateDtype::F32, 3, out) == 0);  // another layer count
+}
+
 static void test_page_backed_cow_blocks() {
     // 1. Q4PageAllocator: page-aligned, zero-filled storage; resize default-initialises on top of zero pages.
     {
@@ -1711,6 +1753,7 @@ int main() {
     SECTION("vision prefix engagement: probe shapes miss, image-safe tail hits, distinct images miss", test_vision_cache_engagement);
     SECTION("DFlash-2 long (>2048) Tier-2 ingest: system, ladder, and tail rings stay bit-exact", test_dflash_long_tier2_ingest);
     SECTION("COW Tier-2 KV block deduplication & Cache-Miss Inspector (#50)", test_cow_dedup_and_miss_inspector);
+    SECTION("share_prefix_blocks: a capture takes a sibling's full blocks instead of copying them", test_share_prefix_blocks);
     SECTION("Cache-Miss Inspector names refused and evicted snapshots instead of the shared header (#55)",
             test_miss_inspector_names_dropped_snapshots);
     SECTION("page-backed COW blocks: zero-filled, and freed or evicted snapshots leave the resident set",

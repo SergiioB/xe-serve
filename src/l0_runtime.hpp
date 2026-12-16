@@ -324,6 +324,8 @@ public:
     void ccs_wait(ze_event_handle_t ev);
     void ccs_barrier_signal(ze_event_handle_t ev);
     void sync_bcs();
+    // One more in-order immediate list on the copy-only queue group, for a thread of its own (null: no copy engine). The caller destroys it.
+    ze_command_list_handle_t make_copy_list();
 
     void h2d(void* dst_dev, const void* src_host, size_t bytes);
     void d2h(void* dst_host, const void* src_dev, size_t bytes);

@@ -2749,6 +2749,7 @@ public:
         // The lookup result was applied to the slot, so prefix_result and cached_tokens mean something
         // (find_best may have run before this).
         bool lookup_done = false;
+        std::shared_ptr<xe2::Q4PrefixUpload> upload; // set while a worker writes the cached prefix into the slot
         xe2::LogOnce log_once; // one --log-requests line per request, whatever terminal paths it crosses
         double prefill_ms = 0.0;
         xe2::Sampler sampler;
@@ -3874,6 +3875,22 @@ private:
         bool restore_mtp_after_batch = false;
         for (int s = max_slots_ - 1; s >= 0; --s) free_slots.push_back(s);
         std::vector<std::shared_ptr<Job>> active;
+        // Admitted jobs whose cached prefix is still being written into their slot. They hold the slot and its KV pages and are in no batch;
+        // each moves to active when its upload is done.
+        std::vector<std::shared_ptr<Job>> uploads;
+        uploads.reserve(max_slots_);
+        std::exception_ptr upload_fault;
+        // No proof the device stopped: keep the slot out of free_slots, including during batch recovery.
+        // Its pages still count against the pool, so stop admissions until restart.
+        auto quarantine_upload = [&](const std::shared_ptr<Job>& job) {
+            if (!upload_fault) {
+                std::fprintf(stderr, "[prefix] upload DMA drain failed on slot %d; admissions stopped, restart required\n", job->slot_id);
+                upload_fault = std::make_exception_ptr(std::runtime_error("prefix upload DMA drain failed; restart required"));
+            }
+            job->upload.reset();
+            queue_stats_->start_end(std::chrono::duration<double>(std::chrono::steady_clock::now() - job->t_start).count());
+            job->finish_with_error(upload_fault);
+        };
         // Hardware-MMU unified KV eviction hook: evict LRU idle slot's mapped pages before rejecting growth.
         struct EvictGuard {
             EngineT& eng;
@@ -3906,16 +3923,60 @@ private:
         auto ensure_full_rows = [&](int rows) {
             if ((int)(full_logits.size() / (size_t)vocab_size) < rows) full_logits.assign((size_t)rows * (size_t)vocab_size, 0.0f);
         };
+        // The last step of an admission: the slot holds the job's cached prefix.
+        // Setup is over: leave `starting` before on_start counts the request as running (and so that a throwing
+        // on_start cannot leave `starting` incremented).
+        auto start_job = [&](const std::shared_ptr<Job>& job, bool mtp_ready, bool pc_on) {
+            queue_stats_->start_end(std::chrono::duration<double>(std::chrono::steady_clock::now() - job->t_start).count());
+            if (job->req.on_start) job->req.on_start();
+            job->mtp_ready = mtp_ready;
+            job->tier2 = xe2::Tier2CheckpointPlan::make(
+                pc_on ? prefix_cache_ : nullptr, (int)job->req.prompt_ids.size(), job->cached_tokens,
+                job->req.system_prefix_tokens,
+                [this, &job, pc_on](int len) {
+                    if (!pc_on || len <= 0) return false;
+                    const size_t draft_bytes = job->dflash ? job->dflash->kv_snapshot_bytes(len) : 0;
+                    return engine_.prefix_snapshot_bytes(len, job->mtp_ready) + draft_bytes <= prefix_cache_->max_bytes();
+                });
+            active.push_back(job);
+        };
 
         while (true) {
             queue_stats_->set_free_slots(free_slots.size());
             std::vector<std::string> deferred_log; // --log-requests lines produced while mu_ is held
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                if (active.empty()) {
+                for (size_t ui = 0; ui < uploads.size();) {
+                    auto job = uploads[ui];
+                    const int state = job->upload->state.load(std::memory_order_acquire);
+                    if (state == xe2::Q4PrefixUpload::Busy) { ++ui; continue; }
+                    uploads.erase(uploads.begin() + (ptrdiff_t)ui);
+                    if (state == xe2::Q4PrefixUpload::Undrained) { quarantine_upload(job); continue; }
+                    try {
+                        if (state == xe2::Q4PrefixUpload::Failed) std::rethrow_exception(job->upload->error);
+                        job->upload.reset();
+                        engine_.drain_deferred();
+                        engine_.select_slot(job->slot_id);
+                        engine_.set_vision_context(job->vision.context);
+                    } catch (...) {
+                        job->upload.reset();
+                        queue_stats_->start_end(std::chrono::duration<double>(std::chrono::steady_clock::now() - job->t_start).count());
+                        if (auto l = job_end_line(*job, "error", "none"); !l.empty()) deferred_log.push_back(std::move(l));
+                        finish_job(job, free_slots, std::current_exception());
+                        continue;
+                    }
+                    start_job(job, /*mtp_ready=*/false, /*pc_on=*/true);
+                }
+                if (active.empty() && uploads.empty()) {
                     const xe2::HostScope idle_phase(xe2::HostPhase::Idle);
                     cv_.wait(lk, [&]() { return stop_ || !pending_.empty(); });
                     if (stop_ && pending_.empty()) break;
+                }
+                if (upload_fault) {
+                    for (auto& job : pending_) job->finish_with_error(upload_fault);
+                    pending_.clear();
+                    queue_stats_->set_pending(0);
+                    if (active.empty() && uploads.empty()) continue;
                 }
                 // Queued jobs whose client left while waiting must not take a slot.
                 for (auto it = pending_.begin(); it != pending_.end();) {
@@ -3951,6 +4012,7 @@ private:
                     int kv_need_tokens = 0;
                     if (engine_.kv_unified()) {
                         kv_active = kv_active_targets(active);
+                        for (const auto& t : kv_active_targets(uploads)) kv_active.push_back(t);
                         kv_need_tokens = kv_pool_job_headroom_tokens(*pending_[pick_idx], engine_.max_seq_);
                         // A reset slot is the least any slot can cost this job.
                         const xe2::KvAdmitVerdict v =
@@ -4010,7 +4072,7 @@ private:
                         live_choice = xe2::q4_choose_live_slot(
                             free_slots, slot_live_, job->req.prompt_ids, want_mtp, want_dflash, job->vision.keys,
                             engine_.gdn_state_dtype(),
-                            xe2::q4_live_match_may_skip_mtp((int)active.size(), engine_.max_decode_batch_));
+                            xe2::q4_live_match_may_skip_mtp((int)(active.size() + uploads.size()), engine_.max_decode_batch_));
                     }
                     const int best_live_idx = live_choice.index;
                     const int best_live_len = live_choice.len;
@@ -4035,7 +4097,7 @@ private:
                     }
                     if (use_live) {
                         chosen_fi = best_live_idx;
-                    } else if (active.empty() && !pc_on) {
+                    } else if (active.empty() && uploads.empty() && !pc_on) {
                         auto it0 = std::find(free_slots.begin(), free_slots.end(), 0);
                         if (it0 != free_slots.end()) chosen_fi = (int)(it0 - free_slots.begin());
                     } else if (pc_on) {
@@ -4072,12 +4134,23 @@ private:
                             engine_.select_slot(job->slot_id);
                             // Drop the slot's old pages: admission counted this job from a reset slot.
                             if (engine_.kv_unified()) engine_.reclaim_slot_kv(job->slot_id);
-                            engine_.restore_prefix_entry(*snap);
+                            // Text without a draft: a worker uploads the prefix while the running jobs keep stepping.
+                            if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+                                if (!want_mtp && !want_dflash && job->req.images.empty()) job->upload = engine_.begin_prefix_upload(snap);
+                            }
+                            if (!job->upload) engine_.restore_prefix_entry(*snap);
                             job->prefill_pos = snap_len;
                             job->cached_tokens = snap_len;
                             job->prefix_result = PrefixCacheResult::Snapshot;
                             prefix_cache_->hits_snap += 1;
                             prefix_cache_->saved_tokens += (uint64_t)snap_len;
+                            if (job->upload) {
+                                // Text only. Defer context setup until the worker releases the slot.
+                                job->lookup_done = true;
+                                slot_live_[(size_t)job->slot_id].invalidate();
+                                uploads.push_back(job);
+                                continue;
+                            }
                         } else {
                             engine_.reset_slot(job->slot_id);
                             job->prefill_pos = 0;
@@ -4128,20 +4201,7 @@ private:
                         finish_job(job, free_slots, ep);
                         continue;
                     }
-                    // Setup is over: leave `starting` before on_start counts the request as running (and so that a throwing
-                    // on_start cannot leave `starting` incremented).
-                    queue_stats_->start_end(std::chrono::duration<double>(std::chrono::steady_clock::now() - job->t_start).count());
-                    if (job->req.on_start) job->req.on_start();
-                    job->mtp_ready = xe2::q4_job_mtp_ready(want_mtp, use_live, live_choice.mtp_in_sync);
-                    job->tier2 = xe2::Tier2CheckpointPlan::make(
-                        pc_on ? prefix_cache_ : nullptr, (int)job->req.prompt_ids.size(), job->cached_tokens,
-                        job->req.system_prefix_tokens,
-                        [this, &job, pc_on](int len) {
-                            if (!pc_on || len <= 0) return false;
-                            const size_t draft_bytes = job->dflash ? job->dflash->kv_snapshot_bytes(len) : 0;
-                            return engine_.prefix_snapshot_bytes(len, job->mtp_ready) + draft_bytes <= prefix_cache_->max_bytes();
-                        });
-                    active.push_back(job);
+                    start_job(job, xe2::q4_job_mtp_ready(want_mtp, use_live, live_choice.mtp_in_sync), pc_on);
                 }
                 // Whatever is still queued was held back this iteration: remember why (see stop_epoch_) and count it.
                 if (!pending_.empty()) {
@@ -4153,6 +4213,10 @@ private:
             }
             for (const auto& l : deferred_log)
                 if (!l.empty()) std::fprintf(stderr, "%s\n", l.c_str());
+            if (active.empty() && !uploads.empty()) { // nothing to step until an upload lands
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
             try {
 
             // 1. Progress one prefill chunk, taken in turn.
@@ -4843,7 +4907,20 @@ private:
                 engine_.abort_prefill_layer_slice();
                 if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
                     try { engine_.drain_deferred(); } catch (...) {}
+                    // reset_slot can unmap the captured pages before reset_state flushes the readback.
+                    engine_.flush_async_prefix_entry();
                 }
+                for (auto& uj : uploads) { // a worker may still write these slots: wait, then fail them with the rest
+                    while (uj->upload->state.load(std::memory_order_acquire) == xe2::Q4PrefixUpload::Busy) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    if (uj->upload->state.load(std::memory_order_acquire) == xe2::Q4PrefixUpload::Undrained) {
+                        quarantine_upload(uj);
+                        continue;
+                    }
+                    uj->upload.reset();
+                    queue_stats_->start_end(std::chrono::duration<double>(std::chrono::steady_clock::now() - uj->t_start).count());
+                    active.push_back(uj);
+                }
+                uploads.clear();
                 for (auto& aj : active) {
                     free_slots.push_back(aj->slot_id);
                     log_job_end(*aj, "error", "none");
@@ -9027,6 +9104,11 @@ static int run_main(int argc, char** original_argv) {
             hcfg.thinking_budget_enforced = true;
         hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
             xe2::Q4PrefixCache prefix_cache(prefix_cache_enabled, prefix_cache_mb);
+            // A cancelled session can return before its final flush. The cache dies before the engine.
+            struct SnapshotGuard {
+                xe2::Qwen4Engine& engine;
+                ~SnapshotGuard() { engine.flush_async_prefix_entry(); }
+            } snapshot_guard{engine};
             std::shared_ptr<xe2::NvmePrefixStore> nvme_store;
             if (nvme_prefix_cli.enabled && prefix_cache.enabled() && prefix_cache.max_bytes() > 0) {
                 xe2::NvmePrefixConfig ncfg;
