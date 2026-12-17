@@ -124,9 +124,10 @@ TARGETS = [
     ("qwen4_dg2_sg8", "qwen4_dg2_sg8.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      15, True, None),
-    # 144 = 142 - 8 dead pre-W8G32 HC/router/LM-head prototypes
-    #       + decode-slab qwen4_qsa_sparse_attn_stage1_i8_slab,
-    #         qwen4_qkv_gate_norm_rope_store_i8_v2_slab.
+    # 144 = 142 + decode-slab qwen4_qsa_sparse_attn_stage1_i8_slab,
+    #         qwen4_qkv_gate_norm_rope_store_i8_v2_slab
+    # (the base 142 already includes the upstream v0.16.1 prune of 8 dead pre-W8G32
+    #  HC/router/LM-head prototypes).
     # DG2 (acm_g10) adds 18 SG8 kernels -> 162 (decode128 138), see DEV_EXPECTED_COUNTS.
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
