@@ -22,15 +22,19 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <dirent.h>
+#include <exception>
 #include <fcntl.h>
 #include <filesystem>
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -63,6 +67,7 @@ namespace xe2 {
 //       set non-empty only with SYSTEM_MAP>0 (and cache=1). Controls the longest suffix served by
 //       the existing restored-snapshot M=1 suffix path; longer suffixes use baseline batched prefill
 //       from the pinned base checkpoint.
+//   XE_KV_SLAB_SNAPSHOT_CACHE_OVERLAP=0/1          default 1 (overlap disk snapshot load with engine build)
 
 inline constexpr int kQ4SlabCacheSystemMapMax = 256;
 inline constexpr int kQ4SlabCacheMaxM1SuffixDefault = 1536;
@@ -84,6 +89,9 @@ struct Q4SlabSnapshotCacheConfig {
     bool async_disk_write = true;
     int system_map = 0;       // 0..256 pinned system-base entries
     int max_m1_suffix = 0;    // 0 = unlimited (only meaningful with system_map > 0)
+    bool overlap_load = true; // preview/start_load disk loads before engine construction
+    // Test-only deterministic hook invoked at the start of a background disk load (never set by env).
+    std::function<void()> disk_load_test_hook;
 };
 
 struct Q4SlabSnapshotCacheEnv {
@@ -105,6 +113,10 @@ inline Q4SlabSnapshotCacheEnv q4_slab_snapshot_cache_env_from_env() {
         "XE_KV_SLAB_SNAPSHOT_CACHE_CAPTURE_POST", std::getenv("XE_KV_SLAB_SNAPSHOT_CACHE_CAPTURE_POST"));
     const bool disk_sync = q4_slab_parse_cache_bool_env(
         "XE_KV_SLAB_SNAPSHOT_CACHE_DISK_SYNC", std::getenv("XE_KV_SLAB_SNAPSHOT_CACHE_DISK_SYNC"));
+    const char* raw_overlap = std::getenv("XE_KV_SLAB_SNAPSHOT_CACHE_OVERLAP");
+    const bool overlap_load = (raw_overlap == nullptr || raw_overlap[0] == '\0')
+                                  ? true
+                                  : q4_slab_parse_cache_bool_env("XE_KV_SLAB_SNAPSHOT_CACHE_OVERLAP", raw_overlap);
 
     if (!enabled) {
         if (raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_DIR") ||
@@ -114,6 +126,7 @@ inline Q4SlabSnapshotCacheEnv q4_slab_snapshot_cache_env_from_env() {
             raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_DISK_MAX_MB") ||
             raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_CAPTURE_POST") ||
             raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_DISK_SYNC") ||
+            raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_OVERLAP") ||
             raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_SYSTEM_MAP") ||
             raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_MAX_M1_SUFFIX")) {
             throw std::runtime_error("Fail-closed: XE_KV_SLAB_SNAPSHOT_CACHE_* requires XE_KV_SLAB_SNAPSHOT_CACHE=1");
@@ -146,6 +159,7 @@ inline Q4SlabSnapshotCacheEnv q4_slab_snapshot_cache_env_from_env() {
     out.cache.disk_max_entries = (int)disk_max_entries;
     out.cache.disk_max_bytes = (size_t)disk_max_mb << 20;
     out.cache.async_disk_write = !disk_sync;
+    out.cache.overlap_load = overlap_load;
     out.capture_post = capture_post;
     const long long system_map = env_int("XE_KV_SLAB_SNAPSHOT_CACHE_SYSTEM_MAP", 0, 0,
                                          kQ4SlabCacheSystemMapMax);
@@ -299,7 +313,41 @@ inline size_t q4_slab_snapshot_cache_entry_bytes(const Q4SlabSnapshot& s) {
     return s.snap.bytes() + tokens_b + logits_b + kQ4SlabSnapshotCacheEntryOverheadBytes;
 }
 
+class Q4SlabSnapshotCache;
+
 namespace slab_snapshot_cache_detail {
+
+struct CacheAliveToken {
+    std::atomic<bool> alive{true};
+};
+
+struct DiskLoadInfo {
+    std::string key_hex;
+    std::string filename;
+    std::vector<int32_t> tokens;
+    Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched;
+    int prefill_split = 0;
+    bool pinned_base = false;
+    uint64_t file_bytes = 0;
+};
+
+// Shared state between a DiskLoadTicket and its detached background loader thread. The loader only
+// touches this state and its own already-open fd (never the cache mutex or cache members), so the
+// ticket can be destroyed without waiting while the thread still finishes and frees its resources.
+struct DiskLoadTicketState {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    bool promoted = false;
+    std::exception_ptr error;
+    std::shared_ptr<Q4SlabSnapshot> snap;
+    DiskLoadInfo info;
+    std::string path;
+    Q4SlabSnapshotCache* cache = nullptr;
+    std::shared_ptr<CacheAliveToken> alive;
+    double load_ms = 0.0;
+    std::function<void()> test_hook;
+};
 
 inline size_t checked_add(size_t a, size_t b, const char* what) {
     if (a > SIZE_MAX - b) throw std::runtime_error(std::string("Fail-closed: slab snapshot cache size overflow ") + what);
@@ -454,6 +502,43 @@ inline DiskMeta read_disk_meta(const std::string& path, const std::string& expec
     return out;
 }
 
+inline void load_disk_snapshot_for_ticket(DiskLoadTicketState& st, int fd) {
+    struct FdCloser {
+        int fd = -1;
+        ~FdCloser() { if (fd >= 0) ::close(fd); }
+    } closer{fd};
+    const auto t0 = std::chrono::steady_clock::now();
+    std::shared_ptr<Q4SlabSnapshot> snap;
+    std::exception_ptr err;
+    try {
+        if (st.test_hook) st.test_hook();
+        auto loaded = load_q4_slab_snapshot_from_fd(closer.fd, st.path);
+        snap = std::make_shared<Q4SlabSnapshot>(std::move(loaded));
+        q4_slab_snapshot_cache_validate(*snap);
+        if (snap->tokens != st.info.tokens) {
+            throw std::runtime_error("Fail-closed: slab snapshot cache disk token metadata mismatch in '" + st.path + "'");
+        }
+        if (snap->origin != st.info.origin || snap->prefill_split != st.info.prefill_split ||
+            snap->pinned_base != st.info.pinned_base) {
+            throw std::runtime_error("Fail-closed: slab snapshot cache disk metadata mismatch in '" + st.path + "'");
+        }
+        if (q4_slab_snapshot_cache_key_hex_for_origin(snap->tokens, snap->origin) != st.info.key_hex) {
+            throw std::runtime_error("Fail-closed: slab snapshot cache disk key mismatch in '" + st.path + "'");
+        }
+    } catch (...) {
+        err = std::current_exception();
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.load_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        st.snap = std::move(snap);
+        st.error = std::move(err);
+        st.done = true;
+    }
+    st.cv.notify_all();
+}
+
 } // namespace slab_snapshot_cache_detail
 
 // ---------------------------------------------------------------------------
@@ -562,10 +647,87 @@ inline Q4SlabCacheBranchPlan q4_slab_select_cache_branch(const Q4SlabCacheBranch
 // ---------------------------------------------------------------------------
 class Q4SlabSnapshotCache {
 public:
+    using DiskLoadInfo = slab_snapshot_cache_detail::DiskLoadInfo;
+
     struct PrefixMatch {
         std::shared_ptr<Q4SlabSnapshot> snapshot;
         int prefix_len = 0;
         Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched;
+    };
+
+    // Catalog-only lookup result: a memory hit is returned immediately via `snapshot`; a disk hit
+    // returns its descriptor metadata plus an already-open fd (opened under the cache mutex so the
+    // inode stays pinned against unlink/rename eviction races). No payload bytes are read here.
+    // Move-only: the destructor closes the owned fd if start_load() is not called.
+    struct Preview {
+        std::shared_ptr<Q4SlabSnapshot> snapshot; // memory hit (null for a disk match)
+        int prefix_len = 0;
+        Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched;
+        bool disk_match = false;
+        std::string key_hex;
+        std::string filename;
+        std::vector<int32_t> tokens;
+        int prefill_split = 0;
+        bool pinned_base = false;
+        uint64_t file_bytes = 0;
+
+        Preview() = default;
+        Preview(Preview&& o) noexcept { *this = std::move(o); }
+        Preview& operator=(Preview&& o) noexcept {
+            if (this != &o) {
+                if (fd_ >= 0) ::close(fd_);
+                snapshot = std::move(o.snapshot);
+                prefix_len = o.prefix_len;
+                origin = o.origin;
+                disk_match = o.disk_match;
+                key_hex = std::move(o.key_hex);
+                filename = std::move(o.filename);
+                tokens = std::move(o.tokens);
+                prefill_split = o.prefill_split;
+                pinned_base = o.pinned_base;
+                file_bytes = o.file_bytes;
+                fd_ = o.fd_;
+                o.fd_ = -1;
+            }
+            return *this;
+        }
+        Preview(const Preview&) = delete;
+        Preview& operator=(const Preview&) = delete;
+        ~Preview() { if (fd_ >= 0) ::close(fd_); }
+
+        bool memory_hit() const { return snapshot != nullptr; }
+        bool has_disk_match() const { return disk_match; }
+        bool matched() const { return snapshot != nullptr || disk_match; }
+        bool has_open_fd() const { return fd_ >= 0; }
+
+    private:
+        friend class Q4SlabSnapshotCache;
+        int fd_ = -1;
+    };
+
+    class DiskLoadTicket {
+    public:
+        DiskLoadTicket() = default;
+        DiskLoadTicket(DiskLoadTicket&&) noexcept = default;
+        DiskLoadTicket& operator=(DiskLoadTicket&&) noexcept = default;
+        DiskLoadTicket(const DiskLoadTicket&) = delete;
+        DiskLoadTicket& operator=(const DiskLoadTicket&) = delete;
+        ~DiskLoadTicket() = default;
+
+        bool valid() const { return state_ != nullptr; }
+        const DiskLoadInfo& info() const;
+        double disk_load_ms() const;
+        // Blocks until the background load/validation finishes, then promotes the validated snapshot
+        // into the memory cache once (existing P1 dedup/accounting/LRU/pinned semantics) and returns
+        // it. Failures (corrupt/truncated/CRC/metadata mismatches) rethrow fail-closed. Idempotent:
+        // repeated/concurrent wait() calls return the same promoted snapshot.
+        std::shared_ptr<Q4SlabSnapshot> wait();
+
+    private:
+        friend class Q4SlabSnapshotCache;
+        explicit DiskLoadTicket(std::shared_ptr<slab_snapshot_cache_detail::DiskLoadTicketState> state)
+            : state_(std::move(state)) {}
+        std::shared_ptr<slab_snapshot_cache_detail::DiskLoadTicketState> state_;
     };
 
     explicit Q4SlabSnapshotCache(Q4SlabSnapshotCacheConfig cfg) : cfg_(std::move(cfg)) {
@@ -597,7 +759,10 @@ public:
         }
     }
 
-    ~Q4SlabSnapshotCache() { stop_worker(); }
+    ~Q4SlabSnapshotCache() {
+        if (alive_) alive_->alive.store(false, std::memory_order_release);
+        stop_worker();
+    }
 
     Q4SlabSnapshotCache(const Q4SlabSnapshotCache&) = delete;
     Q4SlabSnapshotCache& operator=(const Q4SlabSnapshotCache&) = delete;
@@ -738,6 +903,157 @@ public:
         return {snap, best.len, snap->origin};
     }
 
+    // Catalog previews: identical match/tie-break rules to find_exact/find_longest_prefix, but a disk
+    // hit does not read payload bytes or mutate disk/LRU/system-map hit counters yet. It opens the
+    // file under the mutex and returns a descriptor + owned fd; start_load() performs the background
+    // read/parse/CRC/validate and wait() promotes into memory with P1 dedup/accounting semantics.
+    Preview preview_exact(const int32_t* tokens, int n) {
+        if (tokens == nullptr || n <= 0) return {};
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const Q4SlabSnapshotOrigin origin :
+             {Q4SlabSnapshotOrigin::PrefillBatched, Q4SlabSnapshotOrigin::SlabSerial}) {
+            const std::string key = q4_slab_snapshot_cache_key_hex_for_origin(tokens, n, origin);
+            auto mit = mem_map_.find(key);
+            if (mit != mem_map_.end()) {
+                auto& snap = mit->second->snap;
+                if ((int)snap->tokens.size() != n ||
+                    std::memcmp(snap->tokens.data(), tokens, (size_t)n * sizeof(int32_t)) != 0) {
+                    throw std::runtime_error("Fail-closed: slab snapshot cache key collision/token mismatch");
+                }
+                touch_memory_locked(mit->second);
+                touch_disk_locked(key);
+                note_system_map_hit_locked(*snap);
+                Preview p;
+                p.snapshot = snap;
+                p.prefix_len = n;
+                p.origin = snap->origin;
+                p.prefill_split = snap->prefill_split;
+                p.pinned_base = snap->pinned_base;
+                return p;
+            }
+            if (!cfg_.dir.empty()) {
+                auto dit = disk_.find(key);
+                if (dit != disk_.end()) {
+                    const DiskEntry& de = dit->second;
+                    if (de.origin != origin) {
+                        throw std::runtime_error("Fail-closed: slab snapshot cache disk catalog origin mismatch");
+                    }
+                    if ((int)de.tokens.size() != n ||
+                        std::memcmp(de.tokens.data(), tokens, (size_t)n * sizeof(int32_t)) != 0) {
+                        throw std::runtime_error("Fail-closed: slab snapshot cache disk catalog key collision/token mismatch");
+                    }
+                    return open_disk_preview_locked(key, de, n);
+                }
+            }
+        }
+        return {};
+    }
+
+    Preview preview_exact(const std::vector<int32_t>& tokens) {
+        return preview_exact(tokens.data(), (int)tokens.size());
+    }
+
+    Preview preview_longest_prefix(const int32_t* prompt, int n_prompt, int min_prefix_tokens = 1) {
+        if (prompt == nullptr || n_prompt <= 0) return {};
+        const int min_prefix = std::max(1, min_prefix_tokens);
+        std::lock_guard<std::mutex> lk(mu_);
+        struct Best {
+            bool has = false;
+            int len = 0;
+            Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched;
+            std::string key;
+            bool in_mem = false;
+        } best;
+        const auto consider = [&](int len, Q4SlabSnapshotOrigin origin, const std::string& key, bool in_mem) {
+            if (len < min_prefix || len >= n_prompt) return;
+            bool take = false;
+            if (!best.has) {
+                take = true;
+            } else if (len > best.len) {
+                take = true;
+            } else if (len == best.len) {
+                if (static_cast<uint8_t>(origin) < static_cast<uint8_t>(best.origin)) {
+                    take = true;
+                } else if (origin == best.origin && in_mem && !best.in_mem) {
+                    take = true;
+                }
+            }
+            if (take) best = Best{true, len, origin, key, in_mem};
+        };
+        for (const auto& e : mem_lru_) {
+            const int len = (int)e.snap->tokens.size();
+            if (len < min_prefix || len >= n_prompt) continue;
+            if (!q4_slab_strict_prefix_match(prompt, n_prompt, e.snap->tokens.data(), len)) continue;
+            consider(len, e.snap->origin, e.key_hex, true);
+        }
+        if (!cfg_.dir.empty()) {
+            for (const auto& kv : disk_) {
+                const int len = (int)kv.second.tokens.size();
+                if (len < min_prefix || len >= n_prompt) continue;
+                if (!q4_slab_strict_prefix_match(prompt, n_prompt, kv.second.tokens.data(), len)) continue;
+                const bool in_mem = mem_map_.find(kv.first) != mem_map_.end();
+                consider(len, kv.second.origin, kv.first, in_mem);
+            }
+        }
+        if (!best.has) return {};
+        if (best.in_mem) {
+            auto mit = mem_map_.find(best.key);
+            if (mit != mem_map_.end()) {
+                touch_memory_locked(mit->second);
+                touch_disk_locked(best.key);
+                auto& snap = mit->second->snap;
+                note_system_map_hit_locked(*snap);
+                Preview p;
+                p.snapshot = snap;
+                p.prefix_len = best.len;
+                p.origin = snap->origin;
+                p.prefill_split = snap->prefill_split;
+                p.pinned_base = snap->pinned_base;
+                return p;
+            }
+        }
+        auto dit = disk_.find(best.key);
+        if (dit == disk_.end()) {
+            throw std::runtime_error("Fail-closed: slab snapshot cache disk entry missing for key " + best.key);
+        }
+        if (dit->second.origin != best.origin) {
+            throw std::runtime_error("Fail-closed: slab snapshot cache disk catalog origin mismatch");
+        }
+        return open_disk_preview_locked(best.key, dit->second, best.len);
+    }
+
+    // Starts asynchronous read/parse/CRC/validation on the preview's already-open fd. The cache mutex
+    // is not held during I/O; the preview's descriptor fields stay readable after ownership of the fd
+    // is transferred (a second call on the same preview fails closed).
+    DiskLoadTicket start_load(Preview& preview) {
+        if (!preview.disk_match || preview.fd_ < 0) {
+            throw std::runtime_error("Fail-closed: slab snapshot cache start_load requires an open disk preview");
+        }
+        auto st = std::make_shared<slab_snapshot_cache_detail::DiskLoadTicketState>();
+        st->info.key_hex = preview.key_hex;
+        st->info.filename = preview.filename;
+        st->info.tokens = preview.tokens;
+        st->info.origin = preview.origin;
+        st->info.prefill_split = preview.prefill_split;
+        st->info.pinned_base = preview.pinned_base;
+        st->info.file_bytes = preview.file_bytes;
+        st->path = slab_snapshot_cache_detail::disk_path(cfg_.dir, preview.filename);
+        st->cache = this;
+        st->alive = alive_;
+        st->test_hook = cfg_.disk_load_test_hook;
+        const int fd = preview.fd_;
+        preview.fd_ = -1;
+        try {
+            std::thread([st, fd]() {
+                slab_snapshot_cache_detail::load_disk_snapshot_for_ticket(*st, fd);
+            }).detach();
+        } catch (...) {
+            ::close(fd);
+            throw std::runtime_error("Fail-closed: slab snapshot cache cannot start disk load thread");
+        }
+        return DiskLoadTicket(std::move(st));
+    }
+
     // Insert/replace an entry in memory (COW dedup + LRU/accounted-byte eviction) and optionally
     // schedule/perform disk persistence. Returns true if kept in memory or scheduled/saved on disk.
     bool store(std::shared_ptr<Q4SlabSnapshot> snap, bool persist_disk = true) {
@@ -819,6 +1135,8 @@ private:
     };
 
     Q4SlabSnapshotCacheConfig cfg_;
+    std::shared_ptr<slab_snapshot_cache_detail::CacheAliveToken> alive_ =
+        std::make_shared<slab_snapshot_cache_detail::CacheAliveToken>();
     mutable std::mutex mu_;
     std::list<MemEntry> mem_lru_; // front = MRU
     std::unordered_map<std::string, std::list<MemEntry>::iterator> mem_map_;
@@ -1282,6 +1600,63 @@ private:
         return snap;
     }
 
+    Preview open_disk_preview_locked(const std::string& key, const DiskEntry& de, int prefix_len) {
+        if ((int)de.tokens.size() != prefix_len) {
+            throw std::runtime_error("Fail-closed: slab snapshot cache disk metadata length mismatch for key " + key);
+        }
+        Preview p;
+        p.disk_match = true;
+        p.prefix_len = prefix_len;
+        p.origin = de.origin;
+        p.prefill_split = de.prefill_split;
+        p.pinned_base = de.pinned_base;
+        p.file_bytes = de.file_bytes;
+        p.key_hex = key;
+        p.filename = de.filename;
+        p.tokens = de.tokens;
+        const std::string path = slab_snapshot_cache_detail::disk_path(cfg_.dir, de.filename);
+        p.fd_ = ::open(path.c_str(), O_RDONLY);
+        if (p.fd_ < 0) {
+            throw std::runtime_error("Fail-closed: cannot open snapshot file '" + path + "': " + std::strerror(errno));
+        }
+        return p;
+    }
+
+    // Promotes a background-loaded snapshot into the memory tier once, preserving the synchronous
+    // find_* semantics (P1 dedup/accounting/LRU/pinned; the snapshot is returned even when it does
+    // not fit the memory budget or the disk catalog entry was evicted/replaced while loading). The
+    // already-open fd pinned the exact previewed inode, so a concurrent unlink/rename by the disk
+    // writer or eviction cannot swap the bytes; metadata is still validated against the preview.
+    std::shared_ptr<Q4SlabSnapshot> promote_disk_loaded(
+        const slab_snapshot_cache_detail::DiskLoadTicketState& st,
+        const std::shared_ptr<Q4SlabSnapshot>& snap) {
+        if (!snap) throw std::runtime_error("Fail-closed: slab snapshot cache null loaded snapshot");
+        q4_slab_snapshot_cache_validate(*snap);
+        if (snap->tokens != st.info.tokens) {
+            throw std::runtime_error("Fail-closed: slab snapshot cache disk token metadata mismatch in '" + st.path + "'");
+        }
+        if (snap->origin != st.info.origin || snap->prefill_split != st.info.prefill_split ||
+            snap->pinned_base != st.info.pinned_base) {
+            throw std::runtime_error("Fail-closed: slab snapshot cache disk metadata mismatch in '" + st.path + "'");
+        }
+        if (q4_slab_snapshot_cache_key_hex_for_origin(snap->tokens, snap->origin) != st.info.key_hex) {
+            throw std::runtime_error("Fail-closed: slab snapshot cache disk key mismatch in '" + st.path + "'");
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        auto dit = disk_.find(st.info.key_hex);
+        if (dit != disk_.end()) {
+            const DiskEntry& de = dit->second;
+            if (de.filename == st.info.filename && de.file_bytes == st.info.file_bytes &&
+                de.tokens == st.info.tokens && de.origin == st.info.origin &&
+                de.prefill_split == st.info.prefill_split && de.pinned_base == st.info.pinned_base) {
+                dit->second.last_used = ++tick_;
+            }
+        }
+        insert_memory_locked(st.info.key_hex, snap);
+        note_system_map_hit_locked(*snap);
+        return snap;
+    }
+
     void start_worker() {
         worker_ = std::thread([this] { worker_loop(); });
     }
@@ -1336,5 +1711,33 @@ private:
         finish_disk_write_locked(key, filename, (uint64_t)file_bytes, *snap);
     }
 };
+
+inline const Q4SlabSnapshotCache::DiskLoadInfo& Q4SlabSnapshotCache::DiskLoadTicket::info() const {
+    if (!state_) throw std::runtime_error("Fail-closed: slab snapshot cache invalid disk load ticket");
+    return state_->info;
+}
+
+inline double Q4SlabSnapshotCache::DiskLoadTicket::disk_load_ms() const {
+    if (!state_) return 0.0;
+    std::lock_guard<std::mutex> lk(state_->mu);
+    return state_->done ? state_->load_ms : 0.0;
+}
+
+inline std::shared_ptr<Q4SlabSnapshot> Q4SlabSnapshotCache::DiskLoadTicket::wait() {
+    if (!state_) throw std::runtime_error("Fail-closed: slab snapshot cache invalid disk load ticket");
+    auto st = state_;
+    std::unique_lock<std::mutex> lk(st->mu);
+    st->cv.wait(lk, [&] { return st->done; });
+    if (st->error) std::rethrow_exception(st->error);
+    if (!st->promoted) {
+        if (!st->cache || !st->alive || !st->alive->alive.load(std::memory_order_acquire)) {
+            throw std::runtime_error("Fail-closed: slab snapshot cache destroyed before disk load wait");
+        }
+        auto promoted = st->cache->promote_disk_loaded(*st, st->snap);
+        st->snap = std::move(promoted);
+        st->promoted = true;
+    }
+    return st->snap;
+}
 
 } // namespace xe2

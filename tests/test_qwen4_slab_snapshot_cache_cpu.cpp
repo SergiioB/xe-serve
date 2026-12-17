@@ -12,6 +12,9 @@
 
 #include "qwen4_slab_snapshot_cache.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -19,7 +22,9 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace xe2;
@@ -1453,6 +1458,7 @@ void clear_cache_env() {
         "XE_KV_SLAB_SNAPSHOT_CACHE_MAX_ENTRIES", "XE_KV_SLAB_SNAPSHOT_CACHE_MAX_MB",
         "XE_KV_SLAB_SNAPSHOT_CACHE_DISK_MAX_ENTRIES", "XE_KV_SLAB_SNAPSHOT_CACHE_DISK_MAX_MB",
         "XE_KV_SLAB_SNAPSHOT_CACHE_CAPTURE_POST", "XE_KV_SLAB_SNAPSHOT_CACHE_DISK_SYNC",
+        "XE_KV_SLAB_SNAPSHOT_CACHE_OVERLAP",
         "XE_KV_SLAB_SNAPSHOT_CACHE_SYSTEM_MAP", "XE_KV_SLAB_SNAPSHOT_CACHE_MAX_M1_SUFFIX",
     };
     for (const char* n : names) ::unsetenv(n);
@@ -1604,6 +1610,553 @@ void test_env_parse() {
         cfg.max_m1_suffix = 65537;
         CHECK(throws_containing([&] { Q4SlabSnapshotCache c(cfg); }, "max_m1_suffix"));
     }
+    // P2-0 overlap knob: default on when cache is enabled, strict 0/1 opt-out.
+    clear_cache_env();
+    ::setenv("XE_KV_SLAB_SNAPSHOT_CACHE", "1", 1);
+    {
+        auto e = q4_slab_snapshot_cache_env_from_env();
+        CHECK(e.cache.enabled && e.cache.overlap_load);
+    }
+    ::setenv("XE_KV_SLAB_SNAPSHOT_CACHE_OVERLAP", "0", 1);
+    {
+        auto e = q4_slab_snapshot_cache_env_from_env();
+        CHECK(e.cache.enabled && !e.cache.overlap_load);
+    }
+    ::setenv("XE_KV_SLAB_SNAPSHOT_CACHE_OVERLAP", "1", 1);
+    {
+        auto e = q4_slab_snapshot_cache_env_from_env();
+        CHECK(e.cache.overlap_load);
+    }
+    ::setenv("XE_KV_SLAB_SNAPSHOT_CACHE_OVERLAP", "true", 1);
+    CHECK(throws_containing([] { (void)q4_slab_snapshot_cache_env_from_env(); }, "must be 0 or 1"));
+    clear_cache_env();
+    ::setenv("XE_KV_SLAB_SNAPSHOT_CACHE_OVERLAP", "0", 1);
+    CHECK(throws_containing([] { (void)q4_slab_snapshot_cache_env_from_env(); },
+                            "requires XE_KV_SLAB_SNAPSHOT_CACHE=1"));
+    clear_cache_env();
+}
+
+struct LoadGate {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool entered = false;
+    bool released = false;
+    void operator()() {
+        std::unique_lock<std::mutex> lk(mu);
+        entered = true;
+        cv.notify_all();
+        cv.wait(lk, [&] { return released; });
+    }
+    void wait_entered() {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return entered; });
+    }
+    void release() {
+        std::lock_guard<std::mutex> lk(mu);
+        released = true;
+        cv.notify_all();
+    }
+};
+
+size_t count_open_fds() {
+    std::error_code ec;
+    size_t n = 0;
+    for (const auto& e : std::filesystem::directory_iterator("/proc/self/fd", ec)) {
+        if (ec) break;
+        (void)e;
+        ++n;
+    }
+    return n;
+}
+
+bool wait_fds_at_most(size_t baseline) {
+    for (int i = 0; i < 300; ++i) {
+        if (count_open_fds() <= baseline) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return count_open_fds() <= baseline;
+}
+
+void test_preview_exact_and_prefix_disk() {
+    TempDir td;
+    const std::vector<int32_t> ta = {301, 302, 303, 304, 305};
+    const std::vector<int32_t> tb = {301, 302, 303, 304, 305, 306, 307};
+    auto sa = make_snap(ta, 0);
+    auto sb = make_snap(tb, 1);
+    const std::string ka = q4_slab_snapshot_cache_key_hex_for_origin(ta, Q4SlabSnapshotOrigin::PrefillBatched);
+    const std::string kb = q4_slab_snapshot_cache_key_hex_for_origin(tb, Q4SlabSnapshotOrigin::PrefillBatched);
+    save_q4_slab_snapshot(td.path + "/" + ka + ".q4sl", *sa);
+    save_q4_slab_snapshot(td.path + "/" + kb + ".q4sl", *sb);
+
+    // Memory preview: immediate snapshot, no fd, no disk match.
+    {
+        Q4SlabSnapshotCache cache(mem_cfg(4, 1ULL << 24));
+        CHECK(cache.store(sa, false));
+        auto p = cache.preview_exact(ta);
+        CHECK(p.memory_hit() && p.matched() && !p.has_disk_match() && !p.has_open_fd());
+        CHECK(p.snapshot.get() == sa.get());
+        CHECK(p.prefix_len == (int)ta.size() && p.origin == Q4SlabSnapshotOrigin::PrefillBatched);
+        const std::vector<int32_t> ext = {301, 302, 303, 304, 305, 99};
+        auto pp = cache.preview_longest_prefix(ext.data(), (int)ext.size(), 1);
+        CHECK(pp.memory_hit() && pp.prefix_len == (int)ta.size() && pp.snapshot.get() == sa.get());
+        // Sync APIs still work unchanged.
+        CHECK(cache.find_exact(ta) != nullptr);
+        CHECK(cache.find_longest_prefix(ext.data(), (int)ext.size(), 1).prefix_len == (int)ta.size());
+    }
+    // Disk preview: descriptor + open fd, payload is loaded asynchronously and then promoted.
+    {
+        Q4SlabSnapshotCacheConfig cfg = disk_cfg(td.path, 4, 1ULL << 24, 4, 1ULL << 24, true);
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.disk_entries() == 2 && cache.memory_entries() == 0);
+        auto p = cache.preview_exact(ta);
+        CHECK(p.matched() && p.has_disk_match() && !p.memory_hit() && p.snapshot == nullptr);
+        CHECK(p.has_open_fd());
+        CHECK(p.key_hex == ka && p.filename == ka + ".q4sl" && p.tokens == ta);
+        CHECK(p.origin == Q4SlabSnapshotOrigin::PrefillBatched && p.prefill_split == 0 && !p.pinned_base);
+        CHECK(p.file_bytes == (uint64_t)std::filesystem::file_size(td.path + "/" + ka + ".q4sl"));
+        CHECK(cache.memory_entries() == 0 && cache.memory_bytes() == 0);
+        auto ticket = cache.start_load(p);
+        CHECK(ticket.valid());
+        CHECK(!p.has_open_fd()); // fd ownership moved into the ticket
+        CHECK(ticket.info().key_hex == ka && ticket.info().tokens == ta);
+        CHECK(throws_containing([&] { cache.start_load(p); }, "Fail-closed"));
+        auto snap = ticket.wait();
+        CHECK(snap && snap->tokens == ta && snap->prefill_logits == sa->prefill_logits);
+        CHECK(cache.memory_entries() == 1);
+        CHECK(cache.memory_bytes() == q4_slab_snapshot_cache_entry_bytes(*snap));
+        CHECK(cache.disk_entries() == 2);
+        // Idempotent wait does not double-account.
+        auto snap2 = ticket.wait();
+        CHECK(snap2.get() == snap.get());
+        CHECK(cache.memory_entries() == 1 && cache.memory_bytes() == q4_slab_snapshot_cache_entry_bytes(*snap));
+
+        // Prefix disk preview + start/wait returns the matching strict prefix.
+        cache.clear_memory();
+        const std::vector<int32_t> prompt = {301, 302, 303, 304, 305, 306, 307, 308};
+        auto pp = cache.preview_longest_prefix(prompt.data(), (int)prompt.size(), 2);
+        CHECK(pp.matched() && pp.has_disk_match() && pp.has_open_fd());
+        CHECK(pp.prefix_len == (int)tb.size() && pp.tokens == tb && pp.key_hex == kb);
+        CHECK(pp.origin == Q4SlabSnapshotOrigin::PrefillBatched && pp.prefill_split == 0 && !pp.pinned_base);
+        auto pt = cache.start_load(pp);
+        auto ps = pt.wait();
+        CHECK(ps && ps->tokens == tb && ps->prefill_logits == sb->prefill_logits);
+        CHECK(cache.memory_entries() == 1);
+        // Strict-prefix and min-prefix rules are identical to the sync API.
+        CHECK(cache.preview_longest_prefix(prompt.data(), (int)prompt.size(), (int)prompt.size()).matched() == false);
+        CHECK(cache.preview_longest_prefix(prompt.data(), (int)prompt.size(), (int)tb.size() + 1).matched() == false);
+        auto miss = cache.preview_exact(std::vector<int32_t>{9, 9, 9});
+        CHECK(!miss.matched() && !miss.has_open_fd());
+    }
+    // Origin-0 preference and pinned system-base metadata through the preview/ticket path.
+    {
+        TempDir od;
+        const std::vector<int32_t> tok(64, 77);
+        auto s0 = make_snap(tok, 0);
+        s0->origin = Q4SlabSnapshotOrigin::PrefillBatched;
+        s0->prefill_split = 64;
+        s0->pinned_base = true;
+        auto s1 = make_snap(tok, 1);
+        s1->origin = Q4SlabSnapshotOrigin::SlabSerial;
+        const std::string k0 = q4_slab_snapshot_cache_key_hex_for_origin(tok, Q4SlabSnapshotOrigin::PrefillBatched);
+        const std::string k1 = q4_slab_snapshot_cache_key_hex_for_origin(tok, Q4SlabSnapshotOrigin::SlabSerial);
+        save_q4_slab_snapshot(od.path + "/" + k0 + ".q4sl", *s0);
+        save_q4_slab_snapshot(od.path + "/" + k1 + ".q4sl", *s1);
+        auto cfg = disk_cfg(od.path, 4, 1ULL << 24, 4, 1ULL << 24, true);
+        cfg.system_map = 1;
+        cfg.max_m1_suffix = 1536;
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.disk_entries() == 2 && cache.disk_pinned_entries() == 1);
+        auto p = cache.preview_exact(tok);
+        CHECK(p.has_disk_match() && p.origin == Q4SlabSnapshotOrigin::PrefillBatched &&
+              p.prefill_split == 64 && p.pinned_base);
+        CHECK(cache.system_map_hits() == 0);
+        auto t = cache.start_load(p);
+        auto snap = t.wait();
+        CHECK(snap && snap->origin == Q4SlabSnapshotOrigin::PrefillBatched && snap->pinned_base &&
+              snap->prefill_split == 64 && snap->prefill_logits == s0->prefill_logits);
+        CHECK(cache.system_map_hits() == 1 && cache.pinned_entries() == 1);
+        cache.clear_memory();
+        const std::vector<int32_t> ext = tok;
+        auto prompt = ext;
+        prompt.push_back(88);
+        auto pp = cache.preview_longest_prefix(prompt.data(), (int)prompt.size(), 1);
+        CHECK(pp.has_disk_match() && pp.origin == Q4SlabSnapshotOrigin::PrefillBatched &&
+              pp.prefill_split == 64 && pp.pinned_base && pp.prefix_len == (int)tok.size());
+        auto pt = cache.start_load(pp);
+        auto pss = pt.wait();
+        CHECK(pss && pss->origin == Q4SlabSnapshotOrigin::PrefillBatched && pss->pinned_base);
+        CHECK(cache.system_map_hits() == 2 && cache.pinned_entries() == 1);
+    }
+}
+
+void test_preview_fail_closed() {
+    const std::vector<int32_t> ta = {411, 412, 413, 414};
+    auto sa = make_snap(ta, 1);
+    const std::string ka = q4_slab_snapshot_cache_key_hex_for_origin(ta, Q4SlabSnapshotOrigin::PrefillBatched);
+
+    // Payload CRC corruption after startup metadata scan: preview still returns the catalog match
+    // (no payload read), wait() fails closed and leaves the memory cache untouched.
+    {
+        TempDir td;
+        const std::string path = td.path + "/" + ka + ".q4sl";
+        save_q4_slab_snapshot(path, *sa);
+        const std::streamoff payload_off =
+            (std::streamoff)(kQ4SlabSnapshotHeaderBytes + 8 + ta.size() * sizeof(int32_t) + 8 + 1);
+        {
+            std::fstream fs(path, std::ios::in | std::ios::out | std::ios::binary);
+            fs.seekg(payload_off);
+            char c = 0;
+            fs.read(&c, 1);
+            c ^= 0x5A;
+            fs.seekp(payload_off);
+            fs.write(&c, 1);
+            fs.flush();
+        }
+        Q4SlabSnapshotCache cache(disk_cfg(td.path, 4, 1ULL << 24, 4, 1ULL << 24, true));
+        CHECK(cache.disk_entries() == 1);
+        auto p = cache.preview_exact(ta);
+        CHECK(p.has_disk_match() && p.has_open_fd());
+        auto t = cache.start_load(p);
+        CHECK(throws_containing([&] { (void)t.wait(); }, "CRC"));
+        CHECK(throws_containing([&] { (void)t.wait(); }, "CRC")); // idempotent error
+        CHECK(cache.memory_entries() == 0 && cache.memory_bytes() == 0);
+    }
+    // Header CRC corruption after preview (fd opened on old metadata): wait() fails closed.
+    {
+        TempDir td;
+        const std::string path = td.path + "/" + ka + ".q4sl";
+        save_q4_slab_snapshot(path, *sa);
+        Q4SlabSnapshotCache cache(disk_cfg(td.path, 4, 1ULL << 24, 4, 1ULL << 24, true));
+        auto p = cache.preview_exact(ta);
+        CHECK(p.has_disk_match() && p.has_open_fd());
+        {
+            std::fstream fs(path, std::ios::in | std::ios::out | std::ios::binary);
+            fs.seekg(20);
+            char c = 0;
+            fs.read(&c, 1);
+            c ^= 0x01;
+            fs.seekp(20);
+            fs.write(&c, 1);
+            fs.flush();
+        }
+        auto t = cache.start_load(p);
+        CHECK(throws_containing([&] { (void)t.wait(); }, "header CRC"));
+        CHECK(cache.memory_entries() == 0);
+    }
+    // Truncation after preview: fstat/header size validation fails closed.
+    {
+        TempDir td;
+        const std::string path = td.path + "/" + ka + ".q4sl";
+        save_q4_slab_snapshot(path, *sa);
+        Q4SlabSnapshotCache cache(disk_cfg(td.path, 4, 1ULL << 24, 4, 1ULL << 24, true));
+        auto p = cache.preview_exact(ta);
+        CHECK(p.has_disk_match());
+        std::filesystem::resize_file(path, std::filesystem::file_size(path) - 1);
+        auto t = cache.start_load(p);
+        CHECK(throws_containing([&] { (void)t.wait(); }, "size"));
+        CHECK(cache.memory_entries() == 0);
+    }
+    // Header metadata origin mismatch vs preview descriptor / filename key: fail closed on wait().
+    {
+        TempDir td;
+        const std::string path = td.path + "/" + ka + ".q4sl";
+        save_q4_slab_snapshot(path, *sa);
+        Q4SlabSnapshotCache cache(disk_cfg(td.path, 4, 1ULL << 24, 4, 1ULL << 24, true));
+        auto p = cache.preview_exact(ta);
+        CHECK(p.has_disk_match());
+        auto hdr = read_header(path);
+        hdr[80] = 1; // origin SlabSerial under the legacy origin-0 filename key
+        rewrite_header_crc(path, hdr);
+        auto t = cache.start_load(p);
+        CHECK(throws_containing([&] { (void)t.wait(); }, "Fail-closed"));
+        CHECK(cache.memory_entries() == 0);
+    }
+    // Direct fd loader matches path loader and fails closed on a bad fd.
+    {
+        TempDir td;
+        const std::string path = td.path + "/" + ka + ".q4sl";
+        save_q4_slab_snapshot(path, *sa);
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        CHECK(fd >= 0);
+        auto loaded = load_q4_slab_snapshot_from_fd(fd, path);
+        CHECK(loaded.tokens == ta && loaded.prefill_logits == sa->prefill_logits);
+        CHECK(::close(fd) == 0);
+        CHECK(throws_containing([&] { (void)load_q4_slab_snapshot_from_fd(-1, path); }, "Fail-closed"));
+    }
+}
+
+void test_preview_races_and_eviction() {
+    const std::vector<int32_t> ta = {501, 502, 503, 504, 505};
+    const std::vector<int32_t> tb = {601, 602, 603, 604, 605};
+    auto sa_old = make_snap(ta, 0); // logits last = 0.0
+    auto sa_new = make_snap(ta, 1); // logits last = 0.75
+    auto sb = make_snap(tb, 2);
+    const std::string ka = q4_slab_snapshot_cache_key_hex_for_origin(ta, Q4SlabSnapshotOrigin::PrefillBatched);
+
+    // Preview opens the fd before unlink/atomic replace: the ticket still loads the opened inode.
+    {
+        TempDir td;
+        const std::string path = td.path + "/" + ka + ".q4sl";
+        save_q4_slab_snapshot(path, *sa_old);
+        Q4SlabSnapshotCache cache(disk_cfg(td.path, 4, 1ULL << 24, 4, 1ULL << 24, true));
+        auto p = cache.preview_exact(ta);
+        CHECK(p.has_disk_match() && p.has_open_fd());
+        // Atomic replace of the catalog file with different logits under the same key.
+        save_q4_slab_snapshot(path, *sa_new);
+        auto t = cache.start_load(p);
+        auto snap = t.wait();
+        CHECK(snap && snap->tokens == ta && snap->prefill_logits == sa_old->prefill_logits);
+        CHECK(cache.memory_entries() == 1);
+    }
+    // Unlink after preview (eviction/writer): open fd remains valid and wait still returns validated bytes.
+    {
+        TempDir td;
+        const std::string path = td.path + "/" + ka + ".q4sl";
+        save_q4_slab_snapshot(path, *sa_old);
+        Q4SlabSnapshotCache cache(disk_cfg(td.path, 4, 1ULL << 24, 4, 1ULL << 24, true));
+        auto p = cache.preview_exact(ta);
+        CHECK(p.has_disk_match());
+        std::filesystem::remove(path);
+        auto t = cache.start_load(p);
+        auto snap = t.wait();
+        CHECK(snap && snap->tokens == ta && snap->prefill_logits == sa_old->prefill_logits);
+        CHECK(cache.memory_entries() == 1);
+    }
+    // While a load is blocked in the background hook, the cache mutex is free: another store can
+    // evict the disk catalog entry/file; wait() promotes the validated opened-fd snapshot and the
+    // disk catalog settles on the new entry.
+    {
+        TempDir td;
+        const std::string path_a = td.path + "/" + ka + ".q4sl";
+        save_q4_slab_snapshot(path_a, *sa_old);
+        LoadGate gate;
+        auto cfg = disk_cfg(td.path, 4, 1ULL << 24, 1, 1ULL << 24, true);
+        cfg.disk_load_test_hook = [&gate] { gate(); };
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.disk_entries() == 1);
+        auto p = cache.preview_exact(ta);
+        CHECK(p.has_disk_match());
+        auto t = cache.start_load(p);
+        gate.wait_entered();
+        // Loader is blocked before payload read; cache lock must not be held.
+        CHECK(cache.memory_entries() == 0);
+        CHECK(cache.store(sb, true));
+        CHECK(cache.disk_entries() == 1);
+        CHECK(cache.memory_entries() == 1); // sb promoted in memory
+        CHECK(std::filesystem::exists(path_a) == false); // evicted/unlinked while loader blocked
+        const std::string kb = q4_slab_snapshot_cache_key_hex_for_origin(tb, Q4SlabSnapshotOrigin::PrefillBatched);
+        CHECK(std::filesystem::exists(td.path + "/" + kb + ".q4sl"));
+        gate.release();
+        auto snap = t.wait();
+        CHECK(snap && snap->tokens == ta && snap->prefill_logits == sa_old->prefill_logits);
+        CHECK(cache.memory_entries() == 2);
+        CHECK(t.info().key_hex == ka && t.info().tokens == ta);
+    }
+    // Concurrent wait() callers on the same ticket share one promotion (no double accounting).
+    {
+        TempDir td;
+        const std::string path = td.path + "/" + ka + ".q4sl";
+        save_q4_slab_snapshot(path, *sa_old);
+        LoadGate gate;
+        auto cfg = disk_cfg(td.path, 4, 1ULL << 24, 4, 1ULL << 24, true);
+        cfg.disk_load_test_hook = [&gate] { gate(); };
+        Q4SlabSnapshotCache cache(cfg);
+        auto p = cache.preview_exact(ta);
+        auto t = cache.start_load(p);
+        gate.wait_entered();
+        std::shared_ptr<Q4SlabSnapshot> s1, s2;
+        std::atomic<bool> failed{false};
+        std::atomic<int> done{0};
+        std::thread w1([&] {
+            try { s1 = t.wait(); } catch (...) { failed = true; }
+            ++done;
+        });
+        std::thread w2([&] {
+            try { s2 = t.wait(); } catch (...) { failed = true; }
+            ++done;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        CHECK(done.load() == 0);
+        gate.release();
+        w1.join();
+        w2.join();
+        CHECK(done.load() == 2);
+        CHECK(!failed && s1 && s2 && s1.get() == s2.get());
+        CHECK(cache.memory_entries() == 1);
+        CHECK(cache.memory_bytes() == q4_slab_snapshot_cache_entry_bytes(*s1));
+    }
+}
+
+void test_preview_accounting_cow_and_budget() {
+    std::vector<int32_t> ta(2050);
+    for (int i = 0; i < (int)ta.size(); ++i) ta[(size_t)i] = 1000 + i;
+    std::vector<int32_t> tb = ta;
+    tb.insert(tb.end(), 150, 7);
+    auto sa = make_cow_snap(ta, 11);
+    auto sb = make_cow_snap(tb, 11);
+    const int shared_blks = (int)ta.size() / Q4CowBuf::kBlockTokens;
+    const size_t shared_bytes_per_layer =
+        (size_t)shared_blks * (sa->snap.k_cache[0].block_bytes + sa->snap.v_cache[0].block_bytes +
+                               sa->snap.k_scale[0].block_bytes + sa->snap.v_scale[0].block_bytes +
+                               sa->snap.idx_k_pool[0].block_bytes);
+    const size_t expected_ab = q4_slab_snapshot_cache_non_cow_bytes(*sa) +
+                               q4_slab_snapshot_cache_non_cow_bytes(*sb) +
+                               cow_bytes(*sa) + cow_bytes(*sb) - shared_bytes_per_layer;
+    TempDir td;
+    const std::string ka = q4_slab_snapshot_cache_key_hex_for_origin(ta, Q4SlabSnapshotOrigin::PrefillBatched);
+    const std::string kb = q4_slab_snapshot_cache_key_hex_for_origin(tb, Q4SlabSnapshotOrigin::PrefillBatched);
+    save_q4_slab_snapshot(td.path + "/" + ka + ".q4sl", *sa);
+    save_q4_slab_snapshot(td.path + "/" + kb + ".q4sl", *sb);
+    // Disk-load promotion through tickets deduplicates COW full blocks against resident entries.
+    {
+        Q4SlabSnapshotCache cache(disk_cfg(td.path, 4, expected_ab * 4, 4, 1ULL << 24, true));
+        auto pa = cache.preview_exact(ta);
+        auto ta_ticket = cache.start_load(pa);
+        auto ha = ta_ticket.wait();
+        CHECK(ha && cache.memory_bytes() == q4_slab_snapshot_cache_entry_bytes(*ha));
+        auto pb = cache.preview_exact(tb);
+        auto tb_ticket = cache.start_load(pb);
+        auto hb = tb_ticket.wait();
+        CHECK(ha && hb);
+        CHECK(cache.memory_entries() == 2);
+        CHECK(cache.memory_bytes() == expected_ab);
+        CHECK(ha->snap.k_cache[0].blocks[0].get() == hb->snap.k_cache[0].blocks[0].get());
+        CHECK(ha->snap.idx_k_pool[0].blocks[0].get() == hb->snap.idx_k_pool[0].blocks[0].get());
+        CHECK(ha->snap.k_cache[0].blocks.back().get() != hb->snap.k_cache[0].blocks.back().get());
+    }
+    // Snapshot larger than the memory budget still loads/returns (matches sync find_exact semantics),
+    // but is not accounted/promoted into memory.
+    {
+        const size_t budget = std::max<size_t>(1, q4_slab_snapshot_cache_non_cow_bytes(*sa) - 1);
+        Q4SlabSnapshotCache cache(disk_cfg(td.path, 4, budget, 4, 1ULL << 24, true));
+        auto p = cache.preview_exact(ta);
+        CHECK(p.has_disk_match());
+        auto t = cache.start_load(p);
+        auto snap = t.wait();
+        CHECK(snap && snap->tokens == ta);
+        CHECK(cache.memory_entries() == 0 && cache.memory_bytes() == 0);
+        CHECK(cache.disk_entries() == 2);
+        CHECK(t.wait().get() == snap.get());
+    }
+}
+
+void test_ticket_lifecycle_and_overlap() {
+    const std::vector<int32_t> ta = {701, 702, 703, 704, 705};
+    auto sa = make_snap(ta, 1);
+    const std::string ka = q4_slab_snapshot_cache_key_hex_for_origin(ta, Q4SlabSnapshotOrigin::PrefillBatched);
+
+    // Invalid ticket/preview misuse fails closed.
+    {
+        Q4SlabSnapshotCache::DiskLoadTicket invalid;
+        CHECK(!invalid.valid());
+        CHECK(throws_containing([&] { (void)invalid.wait(); }, "Fail-closed"));
+        CHECK(invalid.disk_load_ms() == 0.0);
+        CHECK(throws_containing([&] { (void)invalid.info(); }, "Fail-closed"));
+        Q4SlabSnapshotCache cache(mem_cfg(2, 1ULL << 24));
+        CHECK(cache.store(sa, false));
+        auto p = cache.preview_exact(ta);
+        CHECK(p.memory_hit());
+        CHECK(throws_containing([&] { (void)cache.start_load(p); }, "Fail-closed"));
+    }
+    // Preview without start closes its fd on destruction.
+    {
+        TempDir td;
+        save_q4_slab_snapshot(td.path + "/" + ka + ".q4sl", *sa);
+        Q4SlabSnapshotCache cache(disk_cfg(td.path, 4, 1ULL << 24, 4, 1ULL << 24, true));
+        const size_t before = count_open_fds();
+        {
+            auto p = cache.preview_exact(ta);
+            CHECK(p.has_disk_match() && p.has_open_fd());
+            CHECK(count_open_fds() >= before);
+        }
+        CHECK(wait_fds_at_most(before));
+    }
+    // Async behavior: start_load returns while the loader is gated, wait() blocks until release,
+    // and discarding a ticket without wait() still closes the fd and frees resources.
+    {
+        TempDir td;
+        save_q4_slab_snapshot(td.path + "/" + ka + ".q4sl", *sa);
+        LoadGate gate;
+        auto cfg = disk_cfg(td.path, 4, 1ULL << 24, 4, 1ULL << 24, true);
+        cfg.disk_load_test_hook = [&gate] { gate(); };
+        Q4SlabSnapshotCache cache(cfg);
+        const size_t before = count_open_fds();
+        {
+            auto p = cache.preview_exact(ta);
+            auto t = cache.start_load(p);
+            gate.wait_entered();
+            // Cache mutex is free while the loader is blocked.
+            CHECK(cache.memory_entries() == 0);
+            CHECK(cache.memory_bytes() == 0);
+            gate.release();
+            auto snap = t.wait();
+            CHECK(snap && snap->tokens == ta);
+            CHECK(t.disk_load_ms() > 0.0);
+            CHECK(cache.memory_entries() == 1);
+        }
+        CHECK(wait_fds_at_most(before));
+    }
+    // A ticket destroyed without wait(): loader finishes, closes fd, frees its snapshot; no crash/leak.
+    {
+        TempDir td;
+        save_q4_slab_snapshot(td.path + "/" + ka + ".q4sl", *sa);
+        LoadGate gate;
+        auto cfg = disk_cfg(td.path, 4, 1ULL << 24, 4, 1ULL << 24, true);
+        cfg.disk_load_test_hook = [&gate] { gate(); };
+        Q4SlabSnapshotCache cache(cfg);
+        const size_t before = count_open_fds();
+        {
+            auto p = cache.preview_exact(ta);
+            auto t = cache.start_load(p);
+            gate.wait_entered();
+            // t leaves scope without wait() while the loader is still gated.
+        }
+        gate.release();
+        CHECK(wait_fds_at_most(before));
+        CHECK(cache.memory_entries() == 0 && cache.memory_bytes() == 0);
+        // Cache remains usable after the dropped ticket.
+        auto p2 = cache.preview_exact(ta);
+        CHECK(p2.has_disk_match());
+        auto t2 = cache.start_load(p2);
+        auto snap = t2.wait();
+        CHECK(snap && snap->tokens == ta);
+        CHECK(cache.memory_entries() == 1);
+    }
+    // A ticket that outlives its cache fails closed on wait() instead of touching a destroyed cache.
+    {
+        TempDir td;
+        save_q4_slab_snapshot(td.path + "/" + ka + ".q4sl", *sa);
+        LoadGate gate;
+        const size_t before = count_open_fds();
+        Q4SlabSnapshotCache::DiskLoadTicket ticket;
+        {
+            auto cfg = disk_cfg(td.path, 4, 1ULL << 24, 4, 1ULL << 24, true);
+            cfg.disk_load_test_hook = [&gate] { gate(); };
+            auto cache = std::make_unique<Q4SlabSnapshotCache>(cfg);
+            auto p = cache->preview_exact(ta);
+            ticket = cache->start_load(p);
+            gate.wait_entered();
+        } // cache destroyed while the background loader is gated
+        gate.release();
+        CHECK(throws_containing([&] { (void)ticket.wait(); }, "destroyed"));
+        CHECK(wait_fds_at_most(before));
+    }
+    // A second overlapping load of the same disk key while the first is blocked works (fd per ticket).
+    {
+        TempDir td;
+        save_q4_slab_snapshot(td.path + "/" + ka + ".q4sl", *sa);
+        Q4SlabSnapshotCache cache(disk_cfg(td.path, 4, 1ULL << 24, 4, 1ULL << 24, true));
+        auto p1 = cache.preview_exact(ta);
+        auto p2 = cache.preview_exact(ta);
+        CHECK(p1.has_disk_match() && p2.has_disk_match() && p1.has_open_fd() && p2.has_open_fd());
+        auto t1 = cache.start_load(p1);
+        auto t2 = cache.start_load(p2);
+        auto s1 = t1.wait();
+        auto s2 = t2.wait();
+        CHECK(s1 && s2 && s1->tokens == ta && s2->tokens == ta);
+        CHECK(cache.memory_entries() == 1);
+        CHECK(cache.memory_bytes() == q4_slab_snapshot_cache_entry_bytes(*s1));
+    }
 }
 } // namespace
 
@@ -1621,6 +2174,11 @@ int main() {
     test_pinned_cache_ram_disk();
     test_planner_system_base();
     test_env_parse();
+    test_preview_exact_and_prefix_disk();
+    test_preview_fail_closed();
+    test_preview_races_and_eviction();
+    test_preview_accounting_cow_and_budget();
+    test_ticket_lifecycle_and_overlap();
     std::printf("test_qwen4_slab_snapshot_cache_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -435,133 +435,150 @@ inline void save_q4_slab_snapshot(const std::string& path, const Q4SlabSnapshot&
     }
 }
 
-inline Q4SlabSnapshot load_q4_slab_snapshot(const std::string& path) {
+// Reads and fully validates a Q4SL131K v1 snapshot from an already-open regular-file descriptor.
+// The descriptor is not closed and is rewound to offset 0 before reading, so a caller can open it
+// early (pinning the inode against unlink/rename) and then load it asynchronously. `path` is only
+// used as a diagnostic label; all format/CRC/size checks are identical to load_q4_slab_snapshot().
+inline Q4SlabSnapshot load_q4_slab_snapshot_from_fd(int fd, const std::string& path) {
     using namespace slab_snapshot_detail;
+    if (path.empty()) throw std::runtime_error("Fail-closed: Q4SL131K empty snapshot path");
+    if (fd < 0) {
+        throw std::runtime_error("Fail-closed: cannot open snapshot file '" + path + "': " + std::strerror(EBADF));
+    }
+    if (::lseek(fd, 0, SEEK_SET) != 0) {
+        throw std::runtime_error("Fail-closed: Q4SL131K seek failed on '" + path + "': " +
+                                 std::strerror(errno));
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        throw std::runtime_error("Fail-closed: Q4SL131K fstat failed: " + std::string(std::strerror(errno)));
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(kQ4SlabSnapshotHeaderBytes)) {
+        throw std::runtime_error("Fail-closed: Q4SL131K snapshot file is not a regular complete file");
+    }
+    std::array<uint8_t, kQ4SlabSnapshotHeaderBytes> hdr{};
+    read_all_fd(fd, hdr.data(), hdr.size(), path.c_str());
+    if (std::memcmp(hdr.data(), "Q4SL131K", 8) != 0) {
+        throw std::runtime_error("Fail-closed: Q4SL131K bad magic");
+    }
+    const uint32_t version = get_u32(hdr.data(), 8);
+    const uint32_t header_bytes = get_u32(hdr.data(), 12);
+    if (version != kQ4SlabSnapshotVersion) {
+        throw std::runtime_error("Fail-closed: Q4SL131K unsupported version " + std::to_string(version));
+    }
+    if (header_bytes != kQ4SlabSnapshotHeaderBytes) {
+        throw std::runtime_error("Fail-closed: Q4SL131K bad header size " + std::to_string(header_bytes));
+    }
+    const uint32_t stored_hcrc = get_u32(hdr.data(), 76);
+    put_u32(hdr, 76, 0u);
+    const uint32_t calc_hcrc = xe_crc32c(hdr.data(), hdr.size(), 0);
+    if (stored_hcrc != calc_hcrc) {
+        throw std::runtime_error("Fail-closed: Q4SL131K header CRC mismatch");
+    }
+    const uint64_t payload_bytes = get_u64(hdr.data(), 64);
+    if (payload_bytes > (1ULL << 40) ||
+        static_cast<uint64_t>(st.st_size) != static_cast<uint64_t>(kQ4SlabSnapshotHeaderBytes) + payload_bytes) {
+        throw std::runtime_error("Fail-closed: Q4SL131K file size does not match header payload size");
+    }
+    const uint32_t payload_crc = get_u32(hdr.data(), 72);
+    const uint32_t flags = get_u32(hdr.data(), 60);
+    if ((flags & 1u) == 0u) throw std::runtime_error("Fail-closed: Q4SL131K snapshot lacks prefill logits");
+    if ((flags & ~1u) != 0u) throw std::runtime_error("Fail-closed: Q4SL131K unknown header flags");
+    if (hdr[55] != 0u) throw std::runtime_error("Fail-closed: Q4SL131K MTP snapshot is not supported");
+    if ((hdr[81] & ~1u) != 0u) throw std::runtime_error("Fail-closed: Q4SL131K unknown header metadata flags");
+    const uint8_t origin_u8 = hdr[80];
+    const uint32_t split_u32 = get_u32(hdr.data(), 84);
+    const bool pinned = (hdr[81] & 1u) != 0u;
+    validate_snapshot_metadata(origin_u8, split_u32, pinned,
+                               static_cast<uint32_t>(get_u32(hdr.data(), 44)), "Q4SL131K load");
+
+    Q4SlabSnapshot out;
+    out.max_seq = static_cast<int>(get_u32(hdr.data(), 16));
+    out.num_layers = static_cast<int>(get_u32(hdr.data(), 20));
+    out.state_layers = static_cast<int>(get_u32(hdr.data(), 24));
+    out.hidden_size = static_cast<int>(get_u32(hdr.data(), 28));
+    out.head_dim = static_cast<int>(get_u32(hdr.data(), 32));
+    out.num_kv_heads = static_cast<int>(get_u32(hdr.data(), 36));
+    out.vocab_size = static_cast<int>(get_u32(hdr.data(), 40));
+    out.token_count = static_cast<int>(get_u32(hdr.data(), 44));
+    const uint32_t snap_len = get_u32(hdr.data(), 48);
+    out.gdn_state_dtype = hdr[52] == 1u ? GdnStateDtype::BF16 : GdnStateDtype::F32;
+    if (hdr[52] > 1u) throw std::runtime_error("Fail-closed: Q4SL131K invalid GDN dtype");
+    out.kv_k_quant_wire = hdr[53];
+    out.kv_v_quant_wire = hdr[54];
+    out.has_mtp = false;
+    out.origin = origin_u8 == 1u ? Q4SlabSnapshotOrigin::SlabSerial : Q4SlabSnapshotOrigin::PrefillBatched;
+    out.prefill_split = static_cast<int>(split_u32);
+    out.pinned_base = pinned;
+    const uint32_t logits_count = get_u32(hdr.data(), 56);
+    if (out.token_count <= 0 || out.token_count > 10000000 || snap_len != static_cast<uint32_t>(out.token_count))
+        throw std::runtime_error("Fail-closed: Q4SL131K token/snapshot length mismatch");
+    if (out.vocab_size <= 0 || logits_count != static_cast<uint32_t>(out.vocab_size))
+        throw std::runtime_error("Fail-closed: Q4SL131K prefill logits count mismatch");
+
+    CrcReader r{fd, path.c_str(), payload_bytes, 0, 0};
+    const uint64_t tok_n = take_u64(r);
+    if (tok_n != static_cast<uint64_t>(out.token_count)) {
+        throw std::runtime_error("Fail-closed: Q4SL131K payload token count mismatch");
+    }
+    out.tokens.resize(static_cast<size_t>(tok_n));
+    if (tok_n != 0) r.read(out.tokens.data(), static_cast<size_t>(tok_n) * sizeof(int32_t));
+    const uint64_t logits_n = take_u64(r);
+    if (logits_n != static_cast<uint64_t>(logits_count)) {
+        throw std::runtime_error("Fail-closed: Q4SL131K payload logits count mismatch");
+    }
+    out.prefill_logits.resize(static_cast<size_t>(logits_n));
+    if (logits_n != 0) r.read(out.prefill_logits.data(), static_cast<size_t>(logits_n) * sizeof(float));
+
+    auto& rk = out.snap;
+    rk.len = static_cast<int>(take_u32(r));
+    rk.has_mtp = take_u8(r) != 0u;
+    const uint8_t payload_gdn_dtype = take_u8(r);
+    const uint16_t payload_reserved = take_u16(r);
+    if (payload_reserved != 0u) throw std::runtime_error("Fail-closed: Q4SL131K rank payload reserved field non-zero");
+    if (payload_gdn_dtype > 1u) throw std::runtime_error("Fail-closed: Q4SL131K rank payload GDN dtype invalid");
+    rk.gdn_state_dtype = payload_gdn_dtype == 1u ? GdnStateDtype::BF16 : GdnStateDtype::F32;
+    if (rk.gdn_state_dtype != out.gdn_state_dtype) {
+        throw std::runtime_error("Fail-closed: Q4SL131K header/payload GDN dtype mismatch");
+    }
+    rk.ple_conv_ring = read_vec(r);
+    rk.S_state = read_vvec(r);
+    rk.conv_ring = read_vvec(r);
+    rk.k_cache = read_vcow(r, "k_cache");
+    rk.v_cache = read_vcow(r, "v_cache");
+    rk.k_scale = read_vcow(r, "k_scale");
+    rk.v_scale = read_vcow(r, "v_scale");
+    rk.k_sink = read_vvec(r);
+    rk.v_sink = read_vvec(r);
+    rk.idx_raw_k_ring = read_vvec(r);
+    rk.idx_k_pool = read_vcow(r, "idx_k_pool");
+    rk.mtp_k_cache = read_cow(r, "mtp_k_cache");
+    rk.mtp_v_cache = read_cow(r, "mtp_v_cache");
+    rk.mtp_k_scale = read_cow(r, "mtp_k_scale");
+    rk.mtp_v_scale = read_cow(r, "mtp_v_scale");
+    rk.mtp_k_sink = read_vec(r);
+    rk.mtp_v_sink = read_vec(r);
+    rk.mtp_idx_raw_k_ring = read_vec(r);
+    rk.mtp_idx_k_pool = read_cow(r, "mtp_idx_k_pool");
+
+    if (r.bytes != payload_bytes || r.crc != payload_crc) {
+        throw std::runtime_error("Fail-closed: Q4SL131K payload CRC/size mismatch");
+    }
+    if (rk.len != static_cast<int>(snap_len) || rk.len != out.token_count) {
+        throw std::runtime_error("Fail-closed: Q4SL131K rank snapshot length mismatch");
+    }
+    if (rk.has_mtp) throw std::runtime_error("Fail-closed: Q4SL131K rank snapshot has MTP state");
+    return out;
+}
+
+inline Q4SlabSnapshot load_q4_slab_snapshot(const std::string& path) {
     if (path.empty()) throw std::runtime_error("Fail-closed: Q4SL131K empty snapshot path");
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) {
         throw std::runtime_error("Fail-closed: cannot open snapshot file '" + path + "': " + std::strerror(errno));
     }
     try {
-        struct stat st{};
-        if (::fstat(fd, &st) != 0) {
-            throw std::runtime_error("Fail-closed: Q4SL131K fstat failed: " + std::string(std::strerror(errno)));
-        }
-        if (!S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(kQ4SlabSnapshotHeaderBytes)) {
-            throw std::runtime_error("Fail-closed: Q4SL131K snapshot file is not a regular complete file");
-        }
-        std::array<uint8_t, kQ4SlabSnapshotHeaderBytes> hdr{};
-        read_all_fd(fd, hdr.data(), hdr.size(), path.c_str());
-        if (std::memcmp(hdr.data(), "Q4SL131K", 8) != 0) {
-            throw std::runtime_error("Fail-closed: Q4SL131K bad magic");
-        }
-        const uint32_t version = get_u32(hdr.data(), 8);
-        const uint32_t header_bytes = get_u32(hdr.data(), 12);
-        if (version != kQ4SlabSnapshotVersion) {
-            throw std::runtime_error("Fail-closed: Q4SL131K unsupported version " + std::to_string(version));
-        }
-        if (header_bytes != kQ4SlabSnapshotHeaderBytes) {
-            throw std::runtime_error("Fail-closed: Q4SL131K bad header size " + std::to_string(header_bytes));
-        }
-        const uint32_t stored_hcrc = get_u32(hdr.data(), 76);
-        put_u32(hdr, 76, 0u);
-        const uint32_t calc_hcrc = xe_crc32c(hdr.data(), hdr.size(), 0);
-        if (stored_hcrc != calc_hcrc) {
-            throw std::runtime_error("Fail-closed: Q4SL131K header CRC mismatch");
-        }
-        const uint64_t payload_bytes = get_u64(hdr.data(), 64);
-        if (payload_bytes > (1ULL << 40) ||
-            static_cast<uint64_t>(st.st_size) != static_cast<uint64_t>(kQ4SlabSnapshotHeaderBytes) + payload_bytes) {
-            throw std::runtime_error("Fail-closed: Q4SL131K file size does not match header payload size");
-        }
-        const uint32_t payload_crc = get_u32(hdr.data(), 72);
-        const uint32_t flags = get_u32(hdr.data(), 60);
-        if ((flags & 1u) == 0u) throw std::runtime_error("Fail-closed: Q4SL131K snapshot lacks prefill logits");
-        if ((flags & ~1u) != 0u) throw std::runtime_error("Fail-closed: Q4SL131K unknown header flags");
-        if (hdr[55] != 0u) throw std::runtime_error("Fail-closed: Q4SL131K MTP snapshot is not supported");
-        if ((hdr[81] & ~1u) != 0u) throw std::runtime_error("Fail-closed: Q4SL131K unknown header metadata flags");
-        const uint8_t origin_u8 = hdr[80];
-        const uint32_t split_u32 = get_u32(hdr.data(), 84);
-        const bool pinned = (hdr[81] & 1u) != 0u;
-        validate_snapshot_metadata(origin_u8, split_u32, pinned,
-                                   static_cast<uint32_t>(get_u32(hdr.data(), 44)), "Q4SL131K load");
-
-        Q4SlabSnapshot out;
-        out.max_seq = static_cast<int>(get_u32(hdr.data(), 16));
-        out.num_layers = static_cast<int>(get_u32(hdr.data(), 20));
-        out.state_layers = static_cast<int>(get_u32(hdr.data(), 24));
-        out.hidden_size = static_cast<int>(get_u32(hdr.data(), 28));
-        out.head_dim = static_cast<int>(get_u32(hdr.data(), 32));
-        out.num_kv_heads = static_cast<int>(get_u32(hdr.data(), 36));
-        out.vocab_size = static_cast<int>(get_u32(hdr.data(), 40));
-        out.token_count = static_cast<int>(get_u32(hdr.data(), 44));
-        const uint32_t snap_len = get_u32(hdr.data(), 48);
-        out.gdn_state_dtype = hdr[52] == 1u ? GdnStateDtype::BF16 : GdnStateDtype::F32;
-        if (hdr[52] > 1u) throw std::runtime_error("Fail-closed: Q4SL131K invalid GDN dtype");
-        out.kv_k_quant_wire = hdr[53];
-        out.kv_v_quant_wire = hdr[54];
-        out.has_mtp = false;
-        out.origin = origin_u8 == 1u ? Q4SlabSnapshotOrigin::SlabSerial : Q4SlabSnapshotOrigin::PrefillBatched;
-        out.prefill_split = static_cast<int>(split_u32);
-        out.pinned_base = pinned;
-        const uint32_t logits_count = get_u32(hdr.data(), 56);
-        if (out.token_count <= 0 || out.token_count > 10000000 || snap_len != static_cast<uint32_t>(out.token_count))
-            throw std::runtime_error("Fail-closed: Q4SL131K token/snapshot length mismatch");
-        if (out.vocab_size <= 0 || logits_count != static_cast<uint32_t>(out.vocab_size))
-            throw std::runtime_error("Fail-closed: Q4SL131K prefill logits count mismatch");
-
-        CrcReader r{fd, path.c_str(), payload_bytes, 0, 0};
-        const uint64_t tok_n = take_u64(r);
-        if (tok_n != static_cast<uint64_t>(out.token_count)) {
-            throw std::runtime_error("Fail-closed: Q4SL131K payload token count mismatch");
-        }
-        out.tokens.resize(static_cast<size_t>(tok_n));
-        if (tok_n != 0) r.read(out.tokens.data(), static_cast<size_t>(tok_n) * sizeof(int32_t));
-        const uint64_t logits_n = take_u64(r);
-        if (logits_n != static_cast<uint64_t>(logits_count)) {
-            throw std::runtime_error("Fail-closed: Q4SL131K payload logits count mismatch");
-        }
-        out.prefill_logits.resize(static_cast<size_t>(logits_n));
-        if (logits_n != 0) r.read(out.prefill_logits.data(), static_cast<size_t>(logits_n) * sizeof(float));
-
-        auto& rk = out.snap;
-        rk.len = static_cast<int>(take_u32(r));
-        rk.has_mtp = take_u8(r) != 0u;
-        const uint8_t payload_gdn_dtype = take_u8(r);
-        const uint16_t payload_reserved = take_u16(r);
-        if (payload_reserved != 0u) throw std::runtime_error("Fail-closed: Q4SL131K rank payload reserved field non-zero");
-        if (payload_gdn_dtype > 1u) throw std::runtime_error("Fail-closed: Q4SL131K rank payload GDN dtype invalid");
-        rk.gdn_state_dtype = payload_gdn_dtype == 1u ? GdnStateDtype::BF16 : GdnStateDtype::F32;
-        if (rk.gdn_state_dtype != out.gdn_state_dtype) {
-            throw std::runtime_error("Fail-closed: Q4SL131K header/payload GDN dtype mismatch");
-        }
-        rk.ple_conv_ring = read_vec(r);
-        rk.S_state = read_vvec(r);
-        rk.conv_ring = read_vvec(r);
-        rk.k_cache = read_vcow(r, "k_cache");
-        rk.v_cache = read_vcow(r, "v_cache");
-        rk.k_scale = read_vcow(r, "k_scale");
-        rk.v_scale = read_vcow(r, "v_scale");
-        rk.k_sink = read_vvec(r);
-        rk.v_sink = read_vvec(r);
-        rk.idx_raw_k_ring = read_vvec(r);
-        rk.idx_k_pool = read_vcow(r, "idx_k_pool");
-        rk.mtp_k_cache = read_cow(r, "mtp_k_cache");
-        rk.mtp_v_cache = read_cow(r, "mtp_v_cache");
-        rk.mtp_k_scale = read_cow(r, "mtp_k_scale");
-        rk.mtp_v_scale = read_cow(r, "mtp_v_scale");
-        rk.mtp_k_sink = read_vec(r);
-        rk.mtp_v_sink = read_vec(r);
-        rk.mtp_idx_raw_k_ring = read_vec(r);
-        rk.mtp_idx_k_pool = read_cow(r, "mtp_idx_k_pool");
-
-        if (r.bytes != payload_bytes || r.crc != payload_crc) {
-            throw std::runtime_error("Fail-closed: Q4SL131K payload CRC/size mismatch");
-        }
-        if (rk.len != static_cast<int>(snap_len) || rk.len != out.token_count) {
-            throw std::runtime_error("Fail-closed: Q4SL131K rank snapshot length mismatch");
-        }
-        if (rk.has_mtp) throw std::runtime_error("Fail-closed: Q4SL131K rank snapshot has MTP state");
+        auto out = load_q4_slab_snapshot_from_fd(fd, path);
         ::close(fd);
         return out;
     } catch (...) {

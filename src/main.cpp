@@ -7284,14 +7284,15 @@ public:
             std::fprintf(stderr,
                          "[kv-slab] snapshot cache enabled: max_entries=%d max_bytes=%zu dir='%s' "
                          "disk_entries=%zu disk_max_entries=%d disk_max_bytes=%zu capture_post=%d async_disk=%d "
-                         "system_map=%d max_m1_suffix=%d pinned_entries=%zu disk_pinned_entries=%zu\n",
+                         "system_map=%d max_m1_suffix=%d pinned_entries=%zu disk_pinned_entries=%zu overlap=%d\n",
                          cfg_.snapshot_cache.max_entries, cfg_.snapshot_cache.max_bytes,
                          cfg_.snapshot_cache.dir.c_str(), snapshot_cache_->disk_entries(),
                          cfg_.snapshot_cache.disk_max_entries, cfg_.snapshot_cache.disk_max_bytes,
                          cfg_.snapshot_cache_capture_post ? 1 : 0,
                          cfg_.snapshot_cache.async_disk_write ? 1 : 0,
                          cfg_.snapshot_cache.system_map, cfg_.snapshot_cache.max_m1_suffix,
-                         snapshot_cache_->pinned_entries(), snapshot_cache_->disk_pinned_entries());
+                         snapshot_cache_->pinned_entries(), snapshot_cache_->disk_pinned_entries(),
+                         cfg_.snapshot_cache.overlap_load ? 1 : 0);
         }
     }
     ~Qwen4InprocessHandoff() { destroy_engine(); }
@@ -7330,11 +7331,28 @@ public:
 
         bool cache_match = false;
         std::shared_ptr<xe2::Q4SlabSnapshot> exact_snapshot;
+        const bool cache_overlap = snapshot_cache_ && cfg_.snapshot_cache.overlap_load;
+        xe2::Q4SlabSnapshotCache::DiskLoadTicket exact_ticket;
+        xe2::Q4SlabSnapshotCache::Preview exact_preview;
+        CacheLoadTiming exact_timing;
         if (snapshot_cache_) {
-            exact_snapshot = snapshot_cache_->find_exact(req.prompt_ids);
-            cache_match = exact_snapshot != nullptr;
-            if (cache_match) {
-                std::fprintf(stderr, "[kv-slab] snapshot cache exact hit: tokens=%d\n", n_prompt);
+            if (cache_overlap) {
+                exact_preview = snapshot_cache_->preview_exact(req.prompt_ids);
+                if (exact_preview.matched()) {
+                    cache_match = true;
+                    if (exact_preview.has_disk_match()) {
+                        exact_ticket = snapshot_cache_->start_load(exact_preview);
+                    } else {
+                        exact_snapshot = exact_preview.snapshot;
+                        exact_timing.memory = true;
+                    }
+                }
+            } else {
+                exact_snapshot = snapshot_cache_->find_exact(req.prompt_ids);
+                cache_match = exact_snapshot != nullptr;
+                if (cache_match) {
+                    std::fprintf(stderr, "[kv-slab] snapshot cache exact hit: tokens=%d\n", n_prompt);
+                }
             }
         } else if (cached_snapshot_ && cached_snapshot_->tokens.size() == req.prompt_ids.size() &&
                    std::equal(cached_snapshot_->tokens.begin(), cached_snapshot_->tokens.end(),
@@ -7367,7 +7385,36 @@ public:
                          "[kv-slab] in-process handoff: fresh snapshot %d tokens (prefill=%.1f capture=%.1f engine_swap=%.1f ms)\n",
                          n_prompt, prefill_ms, capture_ms, swap_ms);
         } else {
+            const auto tc0 = std::chrono::steady_clock::now();
             ensure_slab();
+            const double construct_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tc0).count();
+            if (cache_overlap) {
+                exact_timing.active = true;
+                exact_timing.engine_construct_ms = construct_ms;
+                if (exact_preview.has_disk_match()) {
+                    const auto tw0 = std::chrono::steady_clock::now();
+                    exact_snapshot = exact_ticket.wait();
+                    exact_timing.load_wait_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - tw0).count();
+                    exact_timing.disk_load_ms = exact_ticket.disk_load_ms();
+                    exact_timing.overlap = 1;
+                    exact_timing.memory = false;
+                } else {
+                    exact_timing.memory = true;
+                }
+                exact_timing.origin = exact_snapshot ? (int)exact_snapshot->origin : 0;
+                exact_timing.split = exact_snapshot ? exact_snapshot->prefill_split : 0;
+                exact_timing.pinned = exact_snapshot && exact_snapshot->pinned_base;
+                std::fprintf(stderr,
+                             "[kv-slab] snapshot cache exact hit: tokens=%d origin=%u split=%d pinned=%d "
+                             "system_base=0 memory=%d disk_load_ms=%.1f engine_construct_ms=%.1f "
+                             "load_wait_ms=%.1f overlap=%d\n",
+                             n_prompt, (unsigned)exact_timing.origin, exact_timing.split,
+                             exact_timing.pinned ? 1 : 0, exact_timing.memory ? 1 : 0,
+                             exact_timing.disk_load_ms, exact_timing.engine_construct_ms,
+                             exact_timing.load_wait_ms, exact_timing.overlap);
+            }
             session_snapshot = snapshot_cache_ ? exact_snapshot : cached_snapshot_;
         }
 
@@ -7400,14 +7447,60 @@ public:
         st.prefill_tokens = n_prompt;
         st.prefix_result = PrefixCacheResult::Disabled;
         st.prefill_ms = cache_match ? restore_ms : (prefill_ms + capture_ms + swap_ms + restore_ms);
+        const std::string exact_timing_suffix =
+            cache_timing_suffix(exact_timing, /*include_hit_fields=*/true, /*include_system_base=*/true);
         std::fprintf(stderr,
-                     "[kv-slab] in-process handoff complete: prompt_tokens=%d cached_snapshot=%d prefill=%.1f capture=%.1f engine_swap=%.1f restore+hotload=%.1f total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d\n",
+                     "[kv-slab] in-process handoff complete: prompt_tokens=%d cached_snapshot=%d prefill=%.1f capture=%.1f engine_swap=%.1f restore+hotload=%.1f total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d%s\n",
                      n_prompt, cache_match ? 1 : 0, prefill_ms, capture_ms, swap_ms, restore_ms,
-                     st.prefill_ms, st.decode_ms, session_wall_ms, st.completion_tokens);
+                     st.prefill_ms, st.decode_ms, session_wall_ms, st.completion_tokens,
+                     exact_timing_suffix.c_str());
         if (st_out) *st_out = st;
     }
 
 private:
+    struct CacheLoadTiming {
+        bool active = false; // cache enabled + overlap path + cache snapshot used
+        bool memory = false;
+        bool system_base = false;
+        int origin = 0;
+        int split = 0;
+        bool pinned = false;
+        double disk_load_ms = 0.0;
+        double engine_construct_ms = 0.0;
+        double slab_construct_ms = 0.0;
+        double load_wait_ms = 0.0;
+        int overlap = 0;
+    };
+
+    static std::string cache_timing_suffix(const CacheLoadTiming& t, bool include_hit_fields,
+                                           bool include_system_base = false) {
+        if (!t.active) return {};
+        char buf[320];
+        std::string out;
+        if (include_hit_fields) {
+            std::snprintf(buf, sizeof(buf),
+                          " origin=%d split=%d pinned=%d memory=%d disk_load_ms=%.1f engine_construct_ms=%.1f",
+                          t.origin, t.split, t.pinned ? 1 : 0, t.memory ? 1 : 0, t.disk_load_ms,
+                          t.engine_construct_ms);
+            out += buf;
+        } else {
+            std::snprintf(buf, sizeof(buf), " memory=%d disk_load_ms=%.1f engine_construct_ms=%.1f",
+                          t.memory ? 1 : 0, t.disk_load_ms, t.engine_construct_ms);
+            out += buf;
+        }
+        if (t.slab_construct_ms > 0.0) {
+            std::snprintf(buf, sizeof(buf), " slab_construct_ms=%.1f", t.slab_construct_ms);
+            out += buf;
+        }
+        std::snprintf(buf, sizeof(buf), " load_wait_ms=%.1f overlap=%d", t.load_wait_ms, t.overlap);
+        out += buf;
+        if (include_system_base) {
+            std::snprintf(buf, sizeof(buf), " system_base=%d", t.system_base ? 1 : 0);
+            out += buf;
+        }
+        return out;
+    }
+
     Config cfg_;
     std::unique_ptr<xe2::L0Runtime> l0_;
     std::unique_ptr<xe2::Qwen4Engine> engine_;
@@ -7585,17 +7678,35 @@ private:
                 destroy_engine();
             }
 
+            const bool cache_overlap = snapshot_cache_ && cfg_.snapshot_cache.overlap_load;
             std::shared_ptr<xe2::Q4SlabSnapshot> exact_snapshot;
+            xe2::Q4SlabSnapshotCache::Preview exact_preview;
+            xe2::Q4SlabSnapshotCache::DiskLoadTicket exact_ticket;
+            bool exact_memory = false;
             if (snapshot_cache_) {
-                exact_snapshot = snapshot_cache_->find_exact(req.prompt_ids);
-                if (exact_snapshot) {
-                    std::fprintf(stderr, "[kv-slab] snapshot cache exact hit: tokens=%d\n", n_prompt);
+                if (cache_overlap) {
+                    exact_preview = snapshot_cache_->preview_exact(req.prompt_ids);
+                    if (exact_preview.matched()) {
+                        if (exact_preview.has_disk_match()) {
+                            exact_ticket = snapshot_cache_->start_load(exact_preview);
+                        } else {
+                            exact_snapshot = exact_preview.snapshot;
+                            exact_memory = true;
+                        }
+                    }
+                } else {
+                    exact_snapshot = snapshot_cache_->find_exact(req.prompt_ids);
+                    if (exact_snapshot) {
+                        std::fprintf(stderr, "[kv-slab] snapshot cache exact hit: tokens=%d\n", n_prompt);
+                    }
                 }
             } else if (cached_snapshot_ && cached_snapshot_->tokens.size() == req.prompt_ids.size() &&
                        std::equal(cached_snapshot_->tokens.begin(), cached_snapshot_->tokens.end(),
                                   req.prompt_ids.begin())) {
                 exact_snapshot = cached_snapshot_;
             }
+            const bool exact_hit =
+                exact_snapshot != nullptr || (cache_overlap && exact_preview.matched());
 
             const bool engine_slab = engine_ && slab_engine_;
             const bool live_active = engine_slab && engine_->slab_active();
@@ -7607,7 +7718,7 @@ private:
             xe2::Q4SlabCacheBranchInput bin;
             bin.prompt = req.prompt_ids.data();
             bin.n_prompt = n_prompt;
-            bin.exact_snapshot = exact_snapshot != nullptr;
+            bin.exact_snapshot = exact_hit;
             bin.slab_active = live_active;
             bin.graph_poisoned = poisoned;
             bin.valid_tokens = live_valid;
@@ -7628,52 +7739,90 @@ private:
             }
             xe2::Q4SlabCacheBranchPlan plan = xe2::q4_slab_select_cache_branch(bin);
             std::shared_ptr<xe2::Q4SlabSnapshot> restore_snapshot;
+            xe2::Q4SlabSnapshotCache::Preview restore_preview;
+            xe2::Q4SlabSnapshotCache::DiskLoadTicket restore_ticket;
+            bool restore_memory = false;
             bool system_base_match = false;
             if (plan.branch == xe2::Q4SlabCacheBranch::RestoreSnapshot && !snapshot_cache_) {
                 restore_snapshot = cached_snapshot_;
             }
             if (plan.branch == xe2::Q4SlabCacheBranch::BaselinePrefill && snapshot_cache_) {
-                // Live state did not win: look up the longest cached strict prefix (may promote from disk).
-                auto match = snapshot_cache_->find_longest_prefix(req.prompt_ids.data(), n_prompt, first_sparse_pos);
-                if (match.snapshot) {
-                    bin.cached_prefix_len = match.prefix_len;
-                    bin.cached_prefix_tokens = match.snapshot->tokens.data();
-                    bin.cached_prefix_split = match.snapshot->prefill_split;
-                    const bool is_base =
-                        cfg_.snapshot_cache.system_map > 0 && match.snapshot->pinned_base &&
-                        match.snapshot->origin == xe2::Q4SlabSnapshotOrigin::PrefillBatched &&
-                        match.snapshot->prefill_split > 0 &&
-                        match.snapshot->prefill_split == match.prefix_len &&
-                        match.snapshot->prefill_split == sys_split;
-                    bin.cached_prefix_is_system_base = is_base;
-                    plan = xe2::q4_slab_select_cache_branch(bin);
-                    if (plan.branch == xe2::Q4SlabCacheBranch::RestoreSnapshot ||
-                        plan.branch == xe2::Q4SlabCacheBranch::BaselinePrefillFromSnapshot) {
-                        restore_snapshot = match.snapshot;
-                        system_base_match = is_base;
-                        if (plan.branch == xe2::Q4SlabCacheBranch::BaselinePrefillFromSnapshot) {
-                            std::fprintf(stderr,
-                                         "[kv-slab] snapshot cache system-base hit: prefix=%d suffix=%d split=%d "
-                                         "max_m1_suffix=%d branch=baseline_prefill_from_snapshot "
-                                         "system_map_hits=%llu system_map_stores=%llu\n",
-                                         plan.prefix_tokens, plan.suffix_tokens, sys_split,
-                                         bin.max_m1_suffix,
-                                         (unsigned long long)snapshot_cache_->system_map_hits(),
-                                         (unsigned long long)snapshot_cache_->system_map_stores());
+                // Live state did not win: look up the longest cached strict prefix.
+                if (cache_overlap) {
+                    restore_preview = snapshot_cache_->preview_longest_prefix(
+                        req.prompt_ids.data(), n_prompt, first_sparse_pos);
+                    if (restore_preview.matched()) {
+                        bin.cached_prefix_len = restore_preview.prefix_len;
+                        const std::vector<int32_t>& ptoks =
+                            restore_preview.memory_hit() ? restore_preview.snapshot->tokens
+                                                         : restore_preview.tokens;
+                        bin.cached_prefix_tokens = ptoks.data();
+                        bin.cached_prefix_split = restore_preview.prefill_split;
+                        const bool is_base =
+                            cfg_.snapshot_cache.system_map > 0 && restore_preview.pinned_base &&
+                            restore_preview.origin == xe2::Q4SlabSnapshotOrigin::PrefillBatched &&
+                            restore_preview.prefill_split > 0 &&
+                            restore_preview.prefill_split == restore_preview.prefix_len &&
+                            restore_preview.prefill_split == sys_split;
+                        bin.cached_prefix_is_system_base = is_base;
+                        plan = xe2::q4_slab_select_cache_branch(bin);
+                        if (plan.branch == xe2::Q4SlabCacheBranch::RestoreSnapshot ||
+                            plan.branch == xe2::Q4SlabCacheBranch::BaselinePrefillFromSnapshot) {
+                            restore_snapshot = restore_preview.snapshot;
+                            restore_memory = restore_preview.memory_hit();
+                            system_base_match = is_base;
+                            if (restore_preview.has_disk_match()) {
+                                restore_ticket = snapshot_cache_->start_load(restore_preview);
+                            }
                         } else {
-                            std::fprintf(stderr,
-                                         "[kv-slab] snapshot cache prefix hit: prefix=%d suffix=%d "
-                                         "origin=%u split=%d pinned=%d system_base=%d "
-                                         "system_map_hits=%llu system_map_stores=%llu\n",
-                                         plan.prefix_tokens, plan.suffix_tokens,
-                                         (unsigned)match.snapshot->origin, match.snapshot->prefill_split,
-                                         match.snapshot->pinned_base ? 1 : 0, is_base ? 1 : 0,
-                                         (unsigned long long)snapshot_cache_->system_map_hits(),
-                                         (unsigned long long)snapshot_cache_->system_map_stores());
+                            plan = {xe2::Q4SlabCacheBranch::BaselinePrefill, 0, n_prompt};
+                            restore_snapshot.reset();
+                            restore_preview = xe2::Q4SlabSnapshotCache::Preview();
                         }
-                    } else {
-                        plan = {xe2::Q4SlabCacheBranch::BaselinePrefill, 0, n_prompt};
-                        restore_snapshot.reset();
+                    }
+                } else {
+                    auto match = snapshot_cache_->find_longest_prefix(req.prompt_ids.data(), n_prompt, first_sparse_pos);
+                    if (match.snapshot) {
+                        bin.cached_prefix_len = match.prefix_len;
+                        bin.cached_prefix_tokens = match.snapshot->tokens.data();
+                        bin.cached_prefix_split = match.snapshot->prefill_split;
+                        const bool is_base =
+                            cfg_.snapshot_cache.system_map > 0 && match.snapshot->pinned_base &&
+                            match.snapshot->origin == xe2::Q4SlabSnapshotOrigin::PrefillBatched &&
+                            match.snapshot->prefill_split > 0 &&
+                            match.snapshot->prefill_split == match.prefix_len &&
+                            match.snapshot->prefill_split == sys_split;
+                        bin.cached_prefix_is_system_base = is_base;
+                        plan = xe2::q4_slab_select_cache_branch(bin);
+                        if (plan.branch == xe2::Q4SlabCacheBranch::RestoreSnapshot ||
+                            plan.branch == xe2::Q4SlabCacheBranch::BaselinePrefillFromSnapshot) {
+                            restore_snapshot = match.snapshot;
+                            restore_memory = true;
+                            system_base_match = is_base;
+                            if (plan.branch == xe2::Q4SlabCacheBranch::BaselinePrefillFromSnapshot) {
+                                std::fprintf(stderr,
+                                             "[kv-slab] snapshot cache system-base hit: prefix=%d suffix=%d split=%d "
+                                             "max_m1_suffix=%d branch=baseline_prefill_from_snapshot "
+                                             "system_map_hits=%llu system_map_stores=%llu\n",
+                                             plan.prefix_tokens, plan.suffix_tokens, sys_split,
+                                             bin.max_m1_suffix,
+                                             (unsigned long long)snapshot_cache_->system_map_hits(),
+                                             (unsigned long long)snapshot_cache_->system_map_stores());
+                            } else {
+                                std::fprintf(stderr,
+                                             "[kv-slab] snapshot cache prefix hit: prefix=%d suffix=%d "
+                                             "origin=%u split=%d pinned=%d system_base=%d "
+                                             "system_map_hits=%llu system_map_stores=%llu\n",
+                                             plan.prefix_tokens, plan.suffix_tokens,
+                                             (unsigned)match.snapshot->origin, match.snapshot->prefill_split,
+                                             match.snapshot->pinned_base ? 1 : 0, is_base ? 1 : 0,
+                                             (unsigned long long)snapshot_cache_->system_map_hits(),
+                                             (unsigned long long)snapshot_cache_->system_map_stores());
+                            }
+                        } else {
+                            plan = {xe2::Q4SlabCacheBranch::BaselinePrefill, 0, n_prompt};
+                            restore_snapshot.reset();
+                        }
                     }
                 }
             }
@@ -7683,9 +7832,43 @@ private:
             double ensure_slab_ms = 0.0, restore_snapshot_ms = 0.0, base_restore_ms = 0.0;
             int live_prefix = 0;
             std::shared_ptr<xe2::Q4SlabSnapshot> session_snapshot;
+            CacheLoadTiming cache_log;
 
             if (branch == xe2::Q4SlabCacheBranch::ExactSnapshot) {
+                const auto tc0 = std::chrono::steady_clock::now();
                 ensure_slab();
+                const double construct_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tc0).count();
+                if (cache_overlap) {
+                    cache_log.active = snapshot_cache_ != nullptr;
+                    cache_log.engine_construct_ms = construct_ms;
+                    if (exact_ticket.valid()) {
+                        const auto tw0 = std::chrono::steady_clock::now();
+                        exact_snapshot = exact_ticket.wait();
+                        cache_log.load_wait_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - tw0).count();
+                        cache_log.disk_load_ms = exact_ticket.disk_load_ms();
+                        cache_log.overlap = 1;
+                        cache_log.memory = false;
+                    } else {
+                        cache_log.memory = exact_memory;
+                    }
+                    if (!exact_snapshot && cached_snapshot_) exact_snapshot = cached_snapshot_;
+                    if (exact_snapshot) {
+                        cache_log.origin = (int)exact_snapshot->origin;
+                        cache_log.split = exact_snapshot->prefill_split;
+                        cache_log.pinned = exact_snapshot->pinned_base;
+                        cache_log.system_base = false;
+                    }
+                    std::fprintf(stderr,
+                                 "[kv-slab] snapshot cache exact hit: tokens=%d origin=%u split=%d pinned=%d "
+                                 "system_base=0 memory=%d disk_load_ms=%.1f engine_construct_ms=%.1f "
+                                 "load_wait_ms=%.1f overlap=%d\n",
+                                 n_prompt, (unsigned)cache_log.origin, cache_log.split,
+                                 cache_log.pinned ? 1 : 0, cache_log.memory ? 1 : 0,
+                                 cache_log.disk_load_ms, cache_log.engine_construct_ms,
+                                 cache_log.load_wait_ms, cache_log.overlap);
+                }
                 session_snapshot = exact_snapshot ? exact_snapshot : cached_snapshot_;
             } else if (branch == xe2::Q4SlabCacheBranch::LiveSuffix) {
                 live_prefix = plan.prefix_tokens;
@@ -7699,6 +7882,38 @@ private:
                 ensure_slab();
                 ensure_slab_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - te0).count();
+                if (cache_overlap) {
+                    cache_log.active = snapshot_cache_ != nullptr;
+                    cache_log.engine_construct_ms = ensure_slab_ms;
+                    cache_log.system_base = system_base_match;
+                    if (restore_ticket.valid()) {
+                        const auto tw0 = std::chrono::steady_clock::now();
+                        restore_snapshot = restore_ticket.wait();
+                        cache_log.load_wait_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - tw0).count();
+                        cache_log.disk_load_ms = restore_ticket.disk_load_ms();
+                        cache_log.overlap = 1;
+                        cache_log.memory = false;
+                    } else {
+                        cache_log.memory = restore_memory;
+                    }
+                    if (restore_snapshot) {
+                        cache_log.origin = (int)restore_snapshot->origin;
+                        cache_log.split = restore_snapshot->prefill_split;
+                        cache_log.pinned = restore_snapshot->pinned_base;
+                    }
+                    const std::string cextra = cache_timing_suffix(cache_log, /*include_hit_fields=*/false);
+                    std::fprintf(stderr,
+                                 "[kv-slab] snapshot cache prefix hit: prefix=%d suffix=%d "
+                                 "origin=%u split=%d pinned=%d system_base=%d "
+                                 "system_map_hits=%llu system_map_stores=%llu%s\n",
+                                 plan.prefix_tokens, plan.suffix_tokens,
+                                 (unsigned)cache_log.origin, cache_log.split, cache_log.pinned ? 1 : 0,
+                                 system_base_match ? 1 : 0,
+                                 (unsigned long long)snapshot_cache_->system_map_hits(),
+                                 (unsigned long long)snapshot_cache_->system_map_stores(),
+                                 cextra.c_str());
+                }
                 if (!restore_snapshot) {
                     throw std::runtime_error("Fail-closed: cached slab snapshot is missing for prefix restore");
                 }
@@ -7714,17 +7929,19 @@ private:
                 if ((int)engine_->token_history().size() != live_prefix) {
                     throw std::runtime_error("Fail-closed: live suffix snapshot restore token_history length mismatch");
                 }
+                const std::string cextra = cache_timing_suffix(cache_log, /*include_hit_fields=*/false);
                 std::fprintf(stderr,
-                             "[kv-slab] live suffix fallback: restored cached snapshot prefix=%d in %.1f ms (ensure_slab=%.1f ms) system_base=%d\n",
-                             live_prefix, restore_snapshot_ms, ensure_slab_ms, system_base_match ? 1 : 0);
+                             "[kv-slab] live suffix fallback: restored cached snapshot prefix=%d in %.1f ms (ensure_slab=%.1f ms) system_base=%d%s\n",
+                             live_prefix, restore_snapshot_ms, ensure_slab_ms, system_base_match ? 1 : 0,
+                             cextra.c_str());
                 if (system_base_match) {
                     std::fprintf(stderr,
                                  "[kv-slab] system-base branch: branch=restore_snapshot_suffix split=%d suffix=%d "
-                                 "max_m1_suffix=%d (M=1 suffix threshold)\n",
-                                 live_prefix, n_prompt - live_prefix, bin.max_m1_suffix);
+                                 "max_m1_suffix=%d (M=1 suffix threshold)%s\n",
+                                 live_prefix, n_prompt - live_prefix, bin.max_m1_suffix, cextra.c_str());
                 }
             } else if (branch == xe2::Q4SlabCacheBranch::BaselinePrefillFromSnapshot) {
-                if (!snapshot_cache_ || !restore_snapshot) {
+                if (!snapshot_cache_ || (!restore_snapshot && !restore_ticket.valid())) {
                     throw std::runtime_error("Fail-closed: cached system-base snapshot is missing for baseline prefill");
                 }
                 const int base_len = plan.prefix_tokens;
@@ -7735,6 +7952,43 @@ private:
                 const auto tb0 = std::chrono::steady_clock::now();
                 ensure_baseline();
                 const auto tb1 = std::chrono::steady_clock::now();
+                const double baseline_construct_ms =
+                    std::chrono::duration<double, std::milli>(tb1 - tb0).count();
+                if (cache_overlap) {
+                    cache_log.active = snapshot_cache_ != nullptr;
+                    cache_log.engine_construct_ms = baseline_construct_ms;
+                    cache_log.system_base = true;
+                    if (restore_ticket.valid()) {
+                        const auto tw0 = std::chrono::steady_clock::now();
+                        restore_snapshot = restore_ticket.wait();
+                        cache_log.load_wait_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - tw0).count();
+                        cache_log.disk_load_ms = restore_ticket.disk_load_ms();
+                        cache_log.overlap = 1;
+                        cache_log.memory = false;
+                    } else {
+                        cache_log.memory = restore_memory;
+                    }
+                    if (!restore_snapshot) {
+                        throw std::runtime_error("Fail-closed: cached system-base snapshot is missing for baseline prefill");
+                    }
+                    cache_log.origin = (int)restore_snapshot->origin;
+                    cache_log.split = restore_snapshot->prefill_split;
+                    cache_log.pinned = restore_snapshot->pinned_base;
+                    const std::string cextra = cache_timing_suffix(cache_log, /*include_hit_fields=*/false);
+                    std::fprintf(stderr,
+                                 "[kv-slab] snapshot cache system-base hit: prefix=%d suffix=%d split=%d "
+                                 "max_m1_suffix=%d branch=baseline_prefill_from_snapshot "
+                                 "system_map_hits=%llu system_map_stores=%llu origin=%u pinned=%d%s\n",
+                                 plan.prefix_tokens, plan.suffix_tokens, sys_split,
+                                 bin.max_m1_suffix,
+                                 (unsigned long long)snapshot_cache_->system_map_hits(),
+                                 (unsigned long long)snapshot_cache_->system_map_stores(),
+                                 (unsigned)cache_log.origin, cache_log.pinned ? 1 : 0, cextra.c_str());
+                }
+                if (!restore_snapshot) {
+                    throw std::runtime_error("Fail-closed: cached system-base snapshot is missing for baseline prefill");
+                }
                 validate_cached_system_base_for_baseline_engine(*restore_snapshot, base_len,
                                                                 req.prompt_ids.data(), sys_split);
                 const auto tbr0 = std::chrono::steady_clock::now();
@@ -7753,23 +8007,30 @@ private:
                 destroy_engine();
                 ensure_slab();
                 const auto ts3 = std::chrono::steady_clock::now();
-                swap_ms = std::chrono::duration<double, std::milli>(tb1 - tb0).count() +
-                          std::chrono::duration<double, std::milli>(ts3 - ts2).count();
+                const double slab_construct_ms = std::chrono::duration<double, std::milli>(ts3 - ts2).count();
+                swap_ms = baseline_construct_ms + slab_construct_ms;
+                if (cache_overlap) {
+                    cache_log.slab_construct_ms = slab_construct_ms;
+                    cache_log.engine_construct_ms = baseline_construct_ms;
+                }
                 if (snap) store_snapshot(snap, "prefill_from_system_base");
                 session_snapshot = snap;
                 if (!snapshot_cache_) cached_snapshot_ = snap;
+                const std::string cextra = cache_timing_suffix(cache_log, /*include_hit_fields=*/false);
                 std::fprintf(stderr,
                              "[kv-slab] baseline prefill from system-base snapshot: split=%d suffix=%d "
-                             "base_restore=%.1f prefill=%.1f capture=%.1f engine_swap=%.1f ms\n",
-                             base_len, n_prompt - base_len, base_restore_ms, prefill_ms, capture_ms, swap_ms);
+                             "base_restore=%.1f prefill=%.1f capture=%.1f engine_swap=%.1f ms%s\n",
+                             base_len, n_prompt - base_len, base_restore_ms, prefill_ms, capture_ms, swap_ms,
+                             cextra.c_str());
                 std::fprintf(stderr,
                              "[kv-slab] system-base branch: branch=baseline_prefill_from_snapshot split=%d suffix=%d "
                              "max_m1_suffix=%d base_restore=%.1f prefill=%.1f capture=%.1f swap=%.1f "
-                             "system_map_hits=%llu system_map_stores=%llu\n",
+                             "system_map_hits=%llu system_map_stores=%llu%s\n",
                              base_len, n_prompt - base_len, bin.max_m1_suffix, base_restore_ms, prefill_ms,
                              capture_ms, swap_ms,
                              (unsigned long long)snapshot_cache_->system_map_hits(),
-                             (unsigned long long)snapshot_cache_->system_map_stores());
+                             (unsigned long long)snapshot_cache_->system_map_stores(),
+                             cextra.c_str());
             } else {
                 if (!snapshot_cache_) cached_snapshot_.reset(); // free previous prompt's host snapshot before a new prefill
                 auto ts0 = std::chrono::steady_clock::now();
@@ -7840,12 +8101,14 @@ private:
                 st.prefill_tokens = n_prompt - live_prefix;
                 st.prefix_result = PrefixCacheResult::Live;
                 st.prefill_ms = ensure_slab_ms + restore_snapshot_ms + suffix_ms;
+                const std::string cextra = cache_timing_suffix(cache_log, /*include_hit_fields=*/true);
                 std::fprintf(stderr,
-                             "[kv-slab] in-process handoff complete: branch=%s prompt_tokens=%d live_prefix=%d suffix=%d suffix_ingest=%.1f snapshot_restore=%.1f engine_swap=%.1f capture=0.0 total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d system_base=%d\n",
+                             "[kv-slab] in-process handoff complete: branch=%s prompt_tokens=%d live_prefix=%d suffix=%d suffix_ingest=%.1f snapshot_restore=%.1f engine_swap=%.1f capture=0.0 total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d system_base=%d%s\n",
                              branch == xe2::Q4SlabCacheBranch::LiveSuffix ? "live_suffix" : "restore_snapshot_suffix",
                              n_prompt, live_prefix, n_prompt - live_prefix, suffix_ms, restore_snapshot_ms,
                              ensure_slab_ms, st.prefill_ms, st.decode_ms, session_wall_ms, st.completion_tokens,
-                             (system_base_match && branch == xe2::Q4SlabCacheBranch::RestoreSnapshot) ? 1 : 0);
+                             (system_base_match && branch == xe2::Q4SlabCacheBranch::RestoreSnapshot) ? 1 : 0,
+                             cextra.c_str());
             } else {
                 const double restore_phase_ms = st.prefill_ms;
                 st.prompt_tokens = n_prompt;
@@ -7854,16 +8117,20 @@ private:
                 st.prefix_result = PrefixCacheResult::Disabled;
                 if (branch == xe2::Q4SlabCacheBranch::ExactSnapshot) {
                     st.prefill_ms = restore_phase_ms;
+                    const std::string cextra = cache_timing_suffix(
+                        cache_log, /*include_hit_fields=*/true, /*include_system_base=*/true);
                     std::fprintf(stderr,
-                                 "[kv-slab] in-process handoff complete: branch=exact_snapshot prompt_tokens=%d cached_snapshot=1 prefill=0.0 capture=0.0 engine_swap=0.0 restore+hotload=%.1f total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d\n",
+                                 "[kv-slab] in-process handoff complete: branch=exact_snapshot prompt_tokens=%d cached_snapshot=1 prefill=0.0 capture=0.0 engine_swap=0.0 restore+hotload=%.1f total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d%s\n",
                                  n_prompt, restore_phase_ms, st.prefill_ms, st.decode_ms, session_wall_ms,
-                                 st.completion_tokens);
+                                 st.completion_tokens, cextra.c_str());
                 } else if (branch == xe2::Q4SlabCacheBranch::BaselinePrefillFromSnapshot) {
                     st.prefill_ms = base_restore_ms + prefill_ms + capture_ms + swap_ms + restore_phase_ms;
+                    const std::string cextra = cache_timing_suffix(cache_log, /*include_hit_fields=*/true);
                     std::fprintf(stderr,
-                                 "[kv-slab] in-process handoff complete: branch=baseline_prefill_from_snapshot prompt_tokens=%d cached_snapshot=0 base_restore=%.1f prefill=%.1f capture=%.1f engine_swap=%.1f restore+hotload=%.1f total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d system_base=1\n",
+                                 "[kv-slab] in-process handoff complete: branch=baseline_prefill_from_snapshot prompt_tokens=%d cached_snapshot=0 base_restore=%.1f prefill=%.1f capture=%.1f engine_swap=%.1f restore+hotload=%.1f total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d system_base=1%s\n",
                                  n_prompt, base_restore_ms, prefill_ms, capture_ms, swap_ms, restore_phase_ms,
-                                 st.prefill_ms, st.decode_ms, session_wall_ms, st.completion_tokens);
+                                 st.prefill_ms, st.decode_ms, session_wall_ms, st.completion_tokens,
+                                 cextra.c_str());
                 } else {
                     st.prefill_ms = prefill_ms + capture_ms + swap_ms + restore_phase_ms;
                     std::fprintf(stderr,
