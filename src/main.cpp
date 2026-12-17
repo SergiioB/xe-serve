@@ -5036,6 +5036,14 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// Post-decode slab snapshot capture: after a session, feed the last generated token through
+// the recorded M=1 slab graph, capture the resulting state (including that token) and logits,
+// then export a Q4SL131K v1 snapshot. Defined after run_qwen4_session.
+static std::shared_ptr<xe2::Q4SlabSnapshot> qwen4_post_decode_slab_snapshot_export(
+    xe2::Qwen4Engine& engine, const std::vector<int>& prompt, const std::vector<int>& gen,
+    const std::string& path, const SessionIO& io);
+
+// ---------------------------------------------------------------------------
 // Tier-2 mid-prompt checkpoints (qwen4_prefix_cache.hpp). The plan fixes the one chunk split they
 // depend on and names the non-last chunk ends worth a snapshot; a capture is skipped when the budget
 // can never hold it. A failed capture never fails the request: the end-of-prompt snapshot still applies.
@@ -5056,7 +5064,8 @@ static int run_qwen4_session(EngineT& engine,
                              int system_prefix_tokens = 0,
                              int prefill_layer_slice = 0,
                              xe2::Q4SlabSnapshot* inprocess_snapshot = nullptr,
-                             int live_prefix_tokens = -1) {
+                             int live_prefix_tokens = -1,
+                             std::shared_ptr<xe2::Q4SlabSnapshot>* post_snapshot_out = nullptr) {
     if (!xe2::structured_spec_allowed(io.structured) || sp.reports_logprobs()) mtp_k = 0;
     const bool use_mtp_early = (mtp_k > 0 && engine.cfg_.has_mtp);
     const std::span<const xe2::Qwen4ImageKey> image_keys = vision ? std::span<const xe2::Qwen4ImageKey>(vision->keys)
@@ -5986,7 +5995,121 @@ static int run_qwen4_session(EngineT& engine,
             std::printf("\n");
         }
     }
+    if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+        const char* post_env = std::getenv("XE_KV_SLAB_POST_SNAPSHOT_EXPORT");
+        const std::string post_path = post_env ? post_env : "";
+        if (!post_path.empty()) {
+            auto captured = qwen4_post_decode_slab_snapshot_export(engine, prompt, gen, post_path, io);
+            if (post_snapshot_out != nullptr) *post_snapshot_out = std::move(captured);
+        }
+    }
     return 0;
+}
+
+static std::shared_ptr<xe2::Q4SlabSnapshot> qwen4_post_decode_slab_snapshot_export(
+        xe2::Qwen4Engine& engine, const std::vector<int>& prompt, const std::vector<int>& gen,
+        const std::string& path, const SessionIO& io) {
+    if (path.empty()) throw std::runtime_error("Fail-closed: post-decode snapshot export path is empty");
+    if (!engine.slab_enabled() || !engine.slab_long_context() || !engine.slab_active()) {
+        throw std::runtime_error("Fail-closed: post-decode snapshot export requires an active long-context slab engine");
+    }
+    if (engine.cfg_.has_mtp)
+        throw std::runtime_error("Fail-closed: post-decode snapshot export does not support MTP");
+    if (!(engine.kv_layout_ == xe2::Q4KvLayout::symmetric(xe2::Q4KvQuant::Int8)) ||
+        engine.kv_layout_.has_k_sink() || engine.kv_layout_.has_v_sink()) {
+        throw std::runtime_error("Fail-closed: post-decode snapshot export requires plain INT8 KV without sinks");
+    }
+    if (io.should_abort())
+        throw std::runtime_error("Fail-closed: post-decode snapshot export aborted by client before capture");
+    const int n_prompt = (int)prompt.size();
+    if (n_prompt <= 0 || gen.empty())
+        throw std::runtime_error("Fail-closed: post-decode snapshot export requires prompt and generated tokens");
+    const int vocab_size = engine.cfg_.vocab_size;
+    const int state_len = n_prompt + (int)gen.size() - 1;
+    if (engine.slab_valid_tokens() != state_len)
+        throw std::runtime_error("Fail-closed: post-decode snapshot live state mismatch (slab_valid_tokens=" +
+                                 std::to_string(engine.slab_valid_tokens()) + ", expected=" +
+                                 std::to_string(state_len) + ")");
+    const std::vector<int32_t>& hist = engine.token_history();
+    if ((int)hist.size() != state_len)
+        throw std::runtime_error("Fail-closed: post-decode snapshot token_history size " +
+                                 std::to_string(hist.size()) + " != live state " + std::to_string(state_len));
+    for (int i = 0; i < n_prompt; ++i) {
+        if (hist[(size_t)i] != prompt[(size_t)i])
+            throw std::runtime_error("Fail-closed: post-decode snapshot token_history prompt mismatch at position " +
+                                     std::to_string(i));
+    }
+    for (int j = 0; j + 1 < (int)gen.size(); ++j) {
+        if (hist[(size_t)(n_prompt + j)] != gen[(size_t)j])
+            throw std::runtime_error("Fail-closed: post-decode snapshot token_history generated mismatch at position " +
+                                     std::to_string(n_prompt + j));
+    }
+    if (state_len >= engine.max_seq_)
+        throw std::runtime_error("Fail-closed: post-decode snapshot export cannot feed last generated token at max_seq");
+    const int last_tok = gen.back();
+    std::vector<float> snap_logits((size_t)vocab_size);
+    const auto t_feed0 = std::chrono::steady_clock::now();
+    // Feed the last sampled token (not yet ingested by the request) on the same recorded M=1
+    // slab graph and capture the resulting full-vocab logits. State now covers all snapshot tokens.
+    engine.forward_batch(&last_tok, &state_len, 1, nullptr, /*compute_lm_head=*/true,
+                         snap_logits.data(), /*is_verify=*/false, /*compute_topk=*/false);
+    const auto t_feed1 = std::chrono::steady_clock::now();
+    const int snap_len = state_len + 1;
+    if (engine.slab_graph_poisoned())
+        throw std::runtime_error("Fail-closed: KV slab graph replay poisoned during post-decode snapshot capture");
+    if (engine.slab_valid_tokens() != snap_len)
+        throw std::runtime_error("Fail-closed: post-decode snapshot state length mismatch after last-token feed");
+    const std::vector<int32_t>& hist2 = engine.token_history();
+    if ((int)hist2.size() != snap_len)
+        throw std::runtime_error("Fail-closed: post-decode snapshot token_history size mismatch after last-token feed");
+    for (int i = 0; i < n_prompt; ++i) {
+        if (hist2[(size_t)i] != prompt[(size_t)i])
+            throw std::runtime_error("Fail-closed: post-decode snapshot post-feed prompt mismatch at position " +
+                                     std::to_string(i));
+    }
+    for (int j = 0; j < (int)gen.size(); ++j) {
+        if (hist2[(size_t)(n_prompt + j)] != gen[(size_t)j])
+            throw std::runtime_error("Fail-closed: post-decode snapshot post-feed generated mismatch at position " +
+                                     std::to_string(n_prompt + j));
+    }
+    const auto t_cap0 = std::chrono::steady_clock::now();
+    xe2::Q4RankSnapshot rk = engine.slab_capture_snapshot(snap_len);
+    const auto t_cap1 = std::chrono::steady_clock::now();
+    if (rk.len != snap_len || rk.has_mtp)
+        throw std::runtime_error("Fail-closed: post-decode slab capture length/MTP mismatch");
+    auto out = std::make_shared<xe2::Q4SlabSnapshot>();
+    out->max_seq = engine.max_seq_;
+    out->num_layers = engine.cfg_.num_layers;
+    out->state_layers = engine.total_state_layers();
+    out->hidden_size = engine.cfg_.hidden_size;
+    out->head_dim = engine.cfg_.head_dim;
+    out->num_kv_heads = engine.cfg_.num_kv_heads;
+    out->vocab_size = vocab_size;
+    out->gdn_state_dtype = engine.gdn_state_dtype_;
+    out->kv_k_quant_wire = xe2::q4_kv_quant_wire(engine.kv_layout_.k_quant);
+    out->kv_v_quant_wire = xe2::q4_kv_quant_wire(engine.kv_layout_.v_quant);
+    out->has_mtp = false;
+    out->token_count = snap_len;
+    out->tokens.reserve((size_t)snap_len);
+    for (int t : prompt) out->tokens.push_back((int32_t)t);
+    for (int t : gen) out->tokens.push_back((int32_t)t);
+    out->prefill_logits = std::move(snap_logits);
+    out->snap = std::move(rk);
+    if (out->token_count != (int)out->tokens.size() || out->snap.len != snap_len)
+        throw std::runtime_error("Fail-closed: post-decode snapshot token/snapshot length mismatch");
+    const auto t_save0 = std::chrono::steady_clock::now();
+    xe2::save_q4_slab_snapshot(path, *out);
+    const auto t_save1 = std::chrono::steady_clock::now();
+    const double feed_ms = std::chrono::duration<double, std::milli>(t_feed1 - t_feed0).count();
+    const double cap_ms = std::chrono::duration<double, std::milli>(t_cap1 - t_cap0).count();
+    const double save_ms = std::chrono::duration<double, std::milli>(t_save1 - t_save0).count();
+    const double total_ms = std::chrono::duration<double, std::milli>(t_save1 - t_feed0).count();
+    std::fprintf(stderr,
+                 "[kv-slab] exported post-decode snapshot '%s': tokens=%d (prompt=%d completion=%d) "
+                 "feed_last_ms=%.1f capture_ms=%.1f save_ms=%.1f total=%.1f ms snap_bytes=%zu logits=%d\n",
+                 path.c_str(), snap_len, n_prompt, (int)gen.size(), feed_ms, cap_ms, save_ms, total_ms,
+                 out->snap.bytes(), vocab_size);
+    return out;
 }
 
 // Command lists recorded so far on every device the engine drives (the drafter shares rank 0's runtime).
@@ -7031,10 +7154,17 @@ public:
         SessionIO io_local = io;
         io_local.stats = &st;
         const auto t_sess0 = std::chrono::steady_clock::now();
+        std::shared_ptr<xe2::Q4SlabSnapshot> post_snapshot;
         run_qwen4_session(*engine_, prompt, cfg_.chunk, req.max_tokens, 0, req.stop_on_eos, cfg_.eos_ids,
-                          req.sampling, "", io_local, nullptr, nullptr, nullptr, 0, 0, cached_snapshot_.get());
+                          req.sampling, "", io_local, nullptr, nullptr, nullptr, 0, 0, cached_snapshot_.get(),
+                          -1, &post_snapshot);
         const double session_wall_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_sess0).count();
+        if (post_snapshot) {
+            cached_snapshot_ = std::move(post_snapshot);
+            std::fprintf(stderr, "[kv-slab] in-process cached snapshot updated to post-decode snapshot tokens=%zu\n",
+                         cached_snapshot_->tokens.size());
+        }
         const double restore_ms = st.prefill_ms;
         st.prompt_tokens = n_prompt;
         st.cached_tokens = 0;
@@ -7148,12 +7278,19 @@ private:
             xe2::Q4SlabSnapshot* snap_arg =
                 (branch == Branch::ExactSnapshot || branch == Branch::BaselinePrefill) ? cached_snapshot_.get() : nullptr;
             const int live_arg = (branch == Branch::LiveSuffix || branch == Branch::RestoreSnapshot) ? live_prefix : -1;
+            std::shared_ptr<xe2::Q4SlabSnapshot> post_snapshot;
             run_qwen4_session(*engine_, prompt, cfg_.chunk, req.max_tokens, 0, req.stop_on_eos, cfg_.eos_ids,
-                              req.sampling, "", io_local, nullptr, nullptr, nullptr, 0, 0, snap_arg, live_arg);
+                              req.sampling, "", io_local, nullptr, nullptr, nullptr, 0, 0, snap_arg, live_arg,
+                              &post_snapshot);
             const auto t_sess1 = std::chrono::steady_clock::now();
             const double session_wall_ms = std::chrono::duration<double, std::milli>(t_sess1 - t_sess0).count();
             if (engine_ && engine_->slab_graph_poisoned()) {
                 throw std::runtime_error("Fail-closed: KV slab graph replay poisoned after request");
+            }
+            if (post_snapshot) {
+                cached_snapshot_ = std::move(post_snapshot);
+                std::fprintf(stderr, "[kv-slab] in-process cached snapshot updated to post-decode snapshot tokens=%zu\n",
+                             cached_snapshot_->tokens.size());
             }
 
             if (branch == Branch::LiveSuffix || branch == Branch::RestoreSnapshot) {
@@ -10679,6 +10816,9 @@ static int run_main(int argc, char** original_argv) {
     // weights on anything outside the short-context plain Qwen4 single-slot INT8 path.
     const bool slab_inprocess_handoff = xe2::env_flag_on("XE_KV_SLAB_INPROCESS");
     const bool slab_live_suffix = xe2::q4_slab_parse_live_suffix_env(std::getenv("XE_KV_SLAB_LIVE_SUFFIX"));
+    const char* slab_post_export_env = std::getenv("XE_KV_SLAB_POST_SNAPSHOT_EXPORT");
+    const std::string slab_post_export_path = slab_post_export_env ? slab_post_export_env : "";
+    const bool slab_post_export = !slab_post_export_path.empty();
     if (xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS")) > 0) {
         const int slab_tok = xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS"));
         auto slab_fail = [&](const std::string& why) {
@@ -10733,6 +10873,23 @@ static int run_main(int argc, char** original_argv) {
         const char* load_env = std::getenv("XE_KV_SLAB_SNAPSHOT_LOAD");
         if ((exp_env && *exp_env) || (load_env && *load_env))
             live_fail("cannot combine with XE_KV_SLAB_SNAPSHOT_EXPORT/LOAD");
+    }
+    if (slab_post_export) {
+        auto post_fail = [&](const std::string& why) {
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_POST_SNAPSHOT_EXPORT: " + why);
+        };
+        const int slab_tok = xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS"));
+        if (slab_tok != 32768) post_fail("requires XE_KV_SLAB_TOKENS=32768 (got " + std::to_string(slab_tok) + ")");
+        if (max_seq != 131072 && max_seq != 262144)
+            post_fail("requires --max-seq 131072 or 262144 (got " + std::to_string(max_seq) + ")");
+        if (prefix_cache_enabled) post_fail("requires --no-prefix-cache");
+        const char* exp_env = std::getenv("XE_KV_SLAB_SNAPSHOT_EXPORT");
+        if (exp_env && *exp_env)
+            post_fail("cannot combine with XE_KV_SLAB_SNAPSHOT_EXPORT (baseline prefill export)");
+        const char* load_env = std::getenv("XE_KV_SLAB_SNAPSHOT_LOAD");
+        const bool has_snapshot_load = load_env && *load_env;
+        if (!slab_inprocess_handoff && !has_snapshot_load)
+            post_fail("requires XE_KV_SLAB_INPROCESS=1 or XE_KV_SLAB_SNAPSHOT_LOAD=<path>");
     }
     // Prototype 131K snapshot handoff (Q4SL131K v1): baseline prefill process exports a full rank snapshot,
     // slab decode process loads it. Both sides fail closed on unsupported configurations.

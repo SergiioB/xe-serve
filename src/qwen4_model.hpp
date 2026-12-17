@@ -1618,6 +1618,11 @@ public:
     size_t rank_snapshot_bytes(int len, bool include_mtp) const;
     size_t prefix_snapshot_bytes(int len, bool include_mtp) const;
     Q4RankSnapshot capture_rank_snapshot(int len, bool include_mtp);
+    // Post-decode long-context slab capture: requires len == slab_valid_tokens() ==
+    // token_history_.size(); flushes dirty slab blocks, verifies the tail block, then
+    // unpacks packed cold blocks into token-major COW KV while capturing GDN/PLE/indexer
+    // device state. Non-destructive to the live slab cache (dirty flags cleared only).
+    Q4RankSnapshot slab_capture_snapshot(int len);
     void restore_rank_snapshot(const Q4RankSnapshot& snap, const std::vector<int32_t>& tokens);
     std::shared_ptr<Q4PrefixEntry> capture_prefix_entry(const std::vector<int32_t>& tokens, bool include_mtp);
     void restore_prefix_entry(const Q4PrefixEntry& entry);
@@ -1818,6 +1823,7 @@ public:
     int dflash_tap_stride_ = 0;       // rows per tap slot (max_batch_; enlarged for DFlash layer-major groups)
 
 private:
+    Q4RankSnapshot capture_rank_snapshot_impl(int len, bool include_mtp, bool from_slab);
     void load_kernels(const std::string& kernel_dir);
     void load_i8_tier_kernels();
     void load_exl3_kernels();

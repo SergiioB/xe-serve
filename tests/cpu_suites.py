@@ -133,6 +133,7 @@ SUITES = [
     cpp("test_qwen4_slab_engine_cpu", flags=["-ffp-contract=off"]),
     cpp("test_qwen4_slab_layout_cpu", flags=["-ffp-contract=off"]),
     cpp("test_qwen4_slab_live_suffix_cpu"),
+    cpp("test_qwen4_slab_capture_cpu"),
     cpp("test_qwen4_spec_commit_cpu"),
     cpp("test_qwen4_swarm_scheduler_cpu"),
     cpp("test_qwen4_tp_int8_ratio_cpu"),

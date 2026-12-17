@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "qwen4_model.hpp"
+#include "qwen4_slab_capture.hpp"
 #include "host_util.hpp"
 #include "vram_reserve.hpp"
 #include "qwen4_topk_merge.hpp"
@@ -4357,7 +4358,102 @@ size_t Qwen4Engine::prefix_snapshot_bytes(int len, bool include_mtp) const {
 }
 
 Q4RankSnapshot Qwen4Engine::capture_rank_snapshot(int len, bool include_mtp) {
-    if (slab_active_) slab_export_to_linear();
+    if (slab_active_) {
+        if (slab_long_context_) {
+            if (include_mtp)
+                throw std::runtime_error("Fail-closed: slab_capture_snapshot does not support MTP state");
+            return slab_capture_snapshot(len);
+        }
+        slab_export_to_linear();
+    }
+    return capture_rank_snapshot_impl(len, include_mtp, /*from_slab=*/false);
+}
+
+Q4RankSnapshot Qwen4Engine::slab_capture_snapshot(int len) {
+    if (!slab_enabled_ || !slab_long_context_ || !slab_active_) {
+        throw std::runtime_error("Fail-closed: slab_capture_snapshot requires an active long-context slab engine");
+    }
+    if (slab_graph_poisoned_) {
+        throw std::runtime_error("Fail-closed: slab_capture_snapshot slab graph replay is poisoned");
+    }
+    if (cfg_.has_mtp) {
+        throw std::runtime_error("Fail-closed: slab_capture_snapshot does not support MTP");
+    }
+    if (!kv_sym(Q4KvQuant::Int8) || kv_layout_.has_k_sink() || kv_layout_.has_v_sink()) {
+        throw std::runtime_error("Fail-closed: slab_capture_snapshot requires plain INT8 KV without sinks");
+    }
+    if (len <= 0 || len > max_seq_) {
+        throw std::runtime_error("Fail-closed: slab_capture_snapshot len out of range (len=" + std::to_string(len) +
+                                 ", max_seq=" + std::to_string(max_seq_) + ")");
+    }
+    if (len < cfg_.qsa_index().first_sparse_pos()) {
+        throw std::runtime_error("Fail-closed: slab_capture_snapshot len is too short for sparse slab state");
+    }
+    if (len != slab_valid_tokens_ || (int)token_history_.size() != len) {
+        throw std::runtime_error("Fail-closed: slab_capture_snapshot len=" + std::to_string(len) +
+                                 " does not match live slab_valid_tokens=" + std::to_string(slab_valid_tokens_) +
+                                 " token_history=" + std::to_string(token_history_.size()));
+    }
+    if (slab_bcs_cl_ == nullptr) {
+        throw std::runtime_error("Fail-closed: slab_capture_snapshot has no slab BCS copy list");
+    }
+    const auto t_cap0 = std::chrono::steady_clock::now();
+    l0_.drain_deferred();
+    l0_.sync();
+    const uint64_t flushes_before = slab_stats_.flushes;
+    // Flush every dirty slab block to the pinned cold store, then sync BCS before host reads it.
+    bool any_ops = false;
+    for (int l : slab_qsa_layers_) {
+        std::vector<Q4SlabCopyOp> ops;
+        slab_cache_.flush_all_dirty(l, ops, slab_stats_);
+        if (!ops.empty()) {
+            slab_enqueue_copy_ops(l, ops);
+            any_ops = true;
+        }
+    }
+    if (any_ops) {
+        ze_check(zeCommandListHostSynchronize(slab_bcs_cl_, UINT64_MAX), "slab capture bcs sync");
+    }
+    const int ng = (len + kQ4SlabBlockTokens - 1) / kQ4SlabBlockTokens;
+    const size_t block = (size_t)slab_block_bytes_;
+    // Byte-exact check: the just-flushed tail group in cold store must match its device slot.
+    for (int l : slab_qsa_layers_) {
+        const int vg = ng - 1;
+        const int vslot = slab_cache_.slot_for_group(l, vg);
+        if (vslot < 0) {
+            throw std::runtime_error("Fail-closed: KV slab capture tail group not resident at layer " + std::to_string(l));
+        }
+        l0_.d2h(h_slab_verify_, static_cast<uint8_t*>(slab_dev_[(size_t)l]) + (size_t)vslot * block, block);
+        l0_.sync();
+        ++slab_stats_.fetch_exact_checks;
+        if (std::memcmp(h_slab_verify_, slab_cold_[(size_t)l] + (size_t)vg * block, block) != 0) {
+            ++slab_stats_.fetch_exact_failures;
+            throw std::runtime_error("Fail-closed: KV slab capture tail byte-exact check failed (layer " +
+                                     std::to_string(l) + ", group " + std::to_string(vg) + ")");
+        }
+    }
+    auto snap = capture_rank_snapshot_impl(len, /*include_mtp=*/false, /*from_slab=*/true);
+    if (snap.len != len || snap.has_mtp) {
+        throw std::runtime_error("Fail-closed: KV slab captured snapshot length/MTP mismatch");
+    }
+    const uint64_t export_blocks = (uint64_t)slab_qsa_layers_.size() * (uint64_t)ng;
+    slab_stats_.export_blocks += export_blocks;
+    const double cap_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cap0).count();
+    std::fprintf(stderr,
+                 "[kv-slab] captured snapshot from slab: tokens=%d (%d blocks/layer x %zu layers = %llu unpacked blocks), "
+                 "dirty_flushes=%llu, tail byte-exact check PASS (%llu checks, %llu failures), capture_ms=%.2f | %s\n",
+                 len, ng, slab_qsa_layers_.size(), (unsigned long long)export_blocks,
+                 (unsigned long long)(slab_stats_.flushes - flushes_before),
+                 (unsigned long long)slab_stats_.fetch_exact_checks,
+                 (unsigned long long)slab_stats_.fetch_exact_failures, cap_ms, slab_stats_.summary().c_str());
+    return snap;
+}
+
+Q4RankSnapshot Qwen4Engine::capture_rank_snapshot_impl(int len, bool include_mtp, bool from_slab) {
+    if (from_slab && (!slab_enabled_ || !slab_long_context_ || !slab_active_)) {
+        throw std::runtime_error("Fail-closed: slab capture requires an active long-context slab engine");
+    }
+    if (!from_slab && slab_active_) slab_export_to_linear();
     join_background_snapshot(true);
     if (len <= 0 || len > max_seq_) {
         throw std::runtime_error("capture_rank_snapshot: len out of range");
@@ -4450,19 +4546,28 @@ Q4RankSnapshot Qwen4Engine::capture_rank_snapshot(int len, bool include_mtp) {
             l0_.d2h(snap.S_state[l].data(), lw.S_state, sizes.state);
             l0_.d2h(snap.conv_ring[l].data(), lw.conv_ring, sizes.conv);
         } else {
-            d2h_cow(snap.k_cache[l], lw.k_cache, sizes.k, blk_k);
-            d2h_cow(snap.v_cache[l], lw.v_cache, sizes.v, blk_v);
-            if (kv_scaled()) {
-                d2h_cow(snap.k_scale[l], lw.k_scale, sizes.kv_scale, blk_sc);
-                d2h_cow(snap.v_scale[l], lw.v_scale, sizes.kv_scale, blk_sc);
-            }
-            if (sizes.k_sink > 0) {
-                snap.k_sink[l].resize(sizes.k_sink);
-                l0_.d2h(snap.k_sink[l].data(), lw.k_sink, sizes.k_sink);
-            }
-            if (sizes.v_sink > 0) {
-                snap.v_sink[l].resize(sizes.v_sink);
-                l0_.d2h(snap.v_sink[l].data(), lw.v_sink, sizes.v_sink);
+            if (from_slab) {
+                if (sizes.k_sink > 0 || sizes.v_sink > 0)
+                    throw std::runtime_error("Fail-closed: slab capture does not support KV sink tokens");
+                q4_slab_unpack_layer_to_cow(
+                    slab_cold_[(size_t)l], len, max_seq_, qsa_hkv_local_,
+                    k_row().data, v_row().data, kv_scale_row(),
+                    snap.k_cache[l], snap.v_cache[l], snap.k_scale[l], snap.v_scale[l]);
+            } else {
+                d2h_cow(snap.k_cache[l], lw.k_cache, sizes.k, blk_k);
+                d2h_cow(snap.v_cache[l], lw.v_cache, sizes.v, blk_v);
+                if (kv_scaled()) {
+                    d2h_cow(snap.k_scale[l], lw.k_scale, sizes.kv_scale, blk_sc);
+                    d2h_cow(snap.v_scale[l], lw.v_scale, sizes.kv_scale, blk_sc);
+                }
+                if (sizes.k_sink > 0) {
+                    snap.k_sink[l].resize(sizes.k_sink);
+                    l0_.d2h(snap.k_sink[l].data(), lw.k_sink, sizes.k_sink);
+                }
+                if (sizes.v_sink > 0) {
+                    snap.v_sink[l].resize(sizes.v_sink);
+                    l0_.d2h(snap.v_sink[l].data(), lw.v_sink, sizes.v_sink);
+                }
             }
             snap.idx_raw_k_ring[l].resize(sizes.idx_ring);
             l0_.d2h(snap.idx_raw_k_ring[l].data(), lw.idx_raw_k_ring, sizes.idx_ring);
