@@ -66,6 +66,8 @@ public:
     uint32_t ip_version_ = 0;
     std::string arch_tag_; // "bmg_g21" (B50/B60/B580), "bmg_g31" (B65/B70), or "" (SPIR-V JIT)
     bool force_spirv_ = false;
+    // Optional owner-provided result, initially false. Must outlive this runtime.
+    bool* teardown_confirmed_ = nullptr;
     bool dma_fault_poisoned_ = false;
     bool try_drain_for_teardown() noexcept;
 

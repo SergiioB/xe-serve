@@ -150,6 +150,38 @@ non-null request override.
 | `--max-body-mb <N>`, `--sse-keep-alive-interval <s>` | `64`, `30` | HTTP body cap; SSE heartbeat (`0` off) |
 | `--update-check` / `--no-update-check` | on | Cached release notice |
 
+### Local model residency
+
+A trusted local controller can release the GPU for another process while keeping the HTTP listener,
+tokenizer and stored Responses alive. This is opt-in for single-device Qwen4 (`qwen4` or `qwen4_moe`)
+with `serve --host 127.0.0.1 --max-concurrent 2` or higher concurrency. Set
+`XE_SERVE_RESIDENCY_KEY` to a random secret (32–256 printable non-space ASCII bytes) before starting
+the server. An invalid key or unsupported serving configuration fails startup. Leave it unset to
+omit these routes. The model loads at startup as usual.
+
+Send `X-XE-Residency-Key` on all three endpoints, in addition to the usual API credentials if configured.
+Keep the key out of URLs and logs. Do not proxy these endpoints to untrusted clients. Requests with
+an Origin header, query parameters or model overrides are rejected. Send no body (POST also accepts
+the literal `{}`). Enabled routes are listed in `GET /v1/capabilities` while loaded.
+
+| Request | Successful result |
+| --- | --- |
+| `GET /v1/residency` | Returns `model` and `state` (`loaded`, `unloading`, `sleeping`, `loading`, `failed`) |
+| `POST /v1/unload` | Returns `sleeping` after the scheduler exits and the device runtime confirms teardown |
+| `POST /v1/load` | Returns `loaded` after reopening the original checkpoint with the startup settings |
+
+Both POSTs are synchronous and idempotent. Allow time for device synchronization and loading.
+A competing transition or an unload during an active request returns HTTP 409. Retry after the
+request finishes. If the client times out, check the state before retrying. Inference and health
+return HTTP 503 while unavailable and never trigger a reload. Text tokenization, detokenization
+and `/metrics` remain available. Process counters and stored Responses keep their normal lifetime
+and expiry limits. In-memory model caches and GPU allocations are rebuilt. Driver caching can
+delay a change in reported VRAM usage.
+
+A failed load returns HTTP 503. Retry only from `sleeping`. If teardown cannot be confirmed the
+server enters `failed` and requires a process restart. The controller must keep the original
+checkpoint and kernel files unchanged while the server is running.
+
 ### Queue and request observability
 
 With `--max-concurrent >= 2`, `/metrics` also exports these series (observation only; admission never reads them). `xe_serve_num_requests_waiting` counts a request from the moment the HTTP handler has parsed and validated it until the scheduler has given it a slot **and** finished its setup (among other work: draining deferred work, restoring a prefix snapshot into the slot, cache-miss diagnosis, drafter and vision preparation); `xe_serve_num_requests_running` starts there. The series below split that span.
@@ -234,6 +266,7 @@ Limits (flag / env `XE_SERVE_RESPONSE_HISTORY_*`, range, default): `--response-h
 | `XE_DSV41_TS_CALL` | DeepSeek-V4.1 profiling: `1` with `XE_SERVE_TS_PROFILE=1` prints GPU busy time, idle gaps and host prologue for each stage call |
 | `XE_HC_G32` | Qwen4 INT8 group-32 Hyper-Connections (`1` default; set `0` on native Arc B580 to recover `~5%` MTP-K2 decode speed while keeping `ndiff = 0`) |
 | `XE_GDN_SSTATE` | `fp32` (default) or `bf16`: Qwen4 recurrent state `60 → 30 MiB/slot` |
+| `XE_SERVE_RESIDENCY_KEY` | Enable [local model residency](#local-model-residency) for batched single-device Qwen4 serving |
 | `XE_API_KEY`, `XE_SERVE_API_KEY`; `XE_NO_UPDATE_CHECK`, `XE_SERVE_NO_UPDATE_CHECK`; `XE_COMPACT_THRESHOLD` | Auth key when `--api-key` is absent (`XE_API_KEY` wins); opt out of update checks (`DO_NOT_TRACK`, `CI` too); soft compaction threshold (`--compact-threshold`) |
 | `XE_VRAM_RESERVE_MB`, `XE_VRAM_CAP_GIB`, `XE_MOE_CACHE_SLOTS`, `XE_MOE_CACHE_POLICY`, `XE_MOE_HOST_GB`, `XE_NGRAM_RESIDENCY`, `XE_NGRAM_CACHE_MB` | Alternatives to the matching flags (prefer the flags) |
 | `XE_MOE_CPU_COLD` | `0` off, `1` safe, `fast`: hybrid CPU+GPU cold experts (outside `ndiff = 0`). `auto`, `on`, `off` are resolved by the hardware policy before the engine starts (same as `--moe-cpu-cold`) |

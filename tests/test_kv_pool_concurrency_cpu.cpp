@@ -103,7 +103,8 @@ ze_result_t zeContextCreate(ze_driver_handle_t, const ze_context_desc_t*, ze_con
     *ctx = reinterpret_cast<ze_context_handle_t>(fresh_handle());
     return ok;
 }
-ze_result_t zeContextDestroy(ze_context_handle_t) { return ok; }
+static bool fail_destroy = false;
+ze_result_t zeContextDestroy(ze_context_handle_t) { return fail_destroy ? ZE_RESULT_ERROR_DEVICE_LOST : ok; }
 ze_result_t zeCommandListCreateImmediate(ze_context_handle_t, ze_device_handle_t, const ze_command_queue_desc_t*,
                                         ze_command_list_handle_t* cl) {
     *cl = reinterpret_cast<ze_command_list_handle_t>(fresh_handle());
@@ -379,8 +380,9 @@ static void test_rollback_refusal_keeps_books() {
 // Snapshot capture and restore hand host buffers to asynchronous copies. When an exception unwinds past the
 // owner of those buffers (host memory pressure, a driver error), the copies must be drained first or the
 // device writes into freed heap.
-static void test_dma_guard_drains_on_unwind() {
+static void test_dma_guard_drains_on_unwind(bool& released) {
     xe2::L0Runtime rt(0);
+    rt.teardown_confirmed_ = &released;
     sync_calls = 0;
     { const xe2::L0Runtime::DmaUnwindGuard quiet(rt); }
     assert(sync_calls.load() == 0); // a normal exit leaves the sync to the caller
@@ -424,7 +426,15 @@ int main() {
     test_unmap_refusal_keeps_books();
     test_rollback_refusal_keeps_books();
     std::puts("PASS: unified KV pool grow is all-or-nothing and the books survive driver refusals");
-    test_dma_guard_drains_on_unwind();
+    bool released = false;
+    test_dma_guard_drains_on_unwind(released);
+    assert(!released);
+    { xe2::L0Runtime rt(0); rt.teardown_confirmed_ = &released; }
+    assert(released);
+    released = false;
+    fail_destroy = true;
+    { xe2::L0Runtime rt(0); rt.teardown_confirmed_ = &released; }
+    assert(!released);
     std::puts("PASS: DMA unwind guard drains copies when an exception leaves their owner");
     return 0;
 }

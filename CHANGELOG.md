@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## Unreleased
+
+- Add opt-in [local model residency](docs/CLI-REFERENCE.md#local-model-residency) for batched single-device Qwen4. Release and reload the model without restarting the HTTP server. Active requests block unload.
+
 ## [0.16.0] - 2026-12-17
 
 > **GLM-5.3-Flash (`318B`) native engine + 100% bit-exact (`ndiff = 0`) `33.06 tok/s` DeepSeek-V4.1-Flash (`763B`) + `--ep 2` pure expert parallelism + universal 8-family wait/footprint fixes + 2×–3× faster C++/Docker builds + `xe-serve-rig-advisor`, new kernel pack required.** `v0.16.0` needs `xe-serve-kernels-v0.16.0.tar.gz`, SHA-256 `426ad7a28fdb664b4c0fe4d127547a80afb25260ee2089e45d018fa33d60a899`: `99` required files (`33` required modules x `.spv` + `_bmg_g21.bin` + `_bmg_g31.bin`; the 34th module `qwen3_verify_shared_kv` is optional, `102` files total). Only the 5 changed/added modules (`glm5_next_ops`, `glm5_next_ops_decode128`, `deepseek_v41_ops`, `deepseek_v41_ops_decode128`, `exl3_dense_prefill_l2`) were rebuilt (`0 B` spill on `bmg_g21` and `bmg_g31`); the other 28 modules remain byte-identical to `v0.15.0` (`2,706` identical kernels, `0` unexpected diffs). Upgrade steps: [`docs/AGENT-UPGRADE-v0.16.0.md`](docs/AGENT-UPGRADE-v0.16.0.md). Every speed figure below uses real model-card sampling unless it says `ndiff`.

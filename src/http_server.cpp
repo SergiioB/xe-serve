@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "http_server.hpp"
+#include "model_residency.hpp"
 #include "thinking_budget.hpp"
 #include "qwen4_vision.hpp"
 #include "anthropic_api.hpp"
@@ -291,6 +292,16 @@ using xe2::HttpRequest;
 
 bool is_health_path(const std::string& path) { return path == "/health" || path == "/v1/health"; }
 
+bool residency_route(const std::string& path) {
+    return path == "/v1/residency" || path == "/v1/load" || path == "/v1/unload";
+}
+
+bool controller_authorized(const HttpRequest& req, const ModelResidency& model) {
+    const auto key = req.headers.find("x-xe-residency-key");
+    return !req.headers.contains("origin") && key != req.headers.end() &&
+           xe2::proto::constant_time_equal(key->second, model.key);
+}
+
 // Routes that answer without credentials even when --api-key is set: CORS preflight and the health probe.
 bool is_public_route(const HttpRequest& req) {
     return req.method == "OPTIONS" || (req.method == "GET" && is_health_path(req.path));
@@ -307,7 +318,8 @@ struct ReadLimits {
 
 // Returns 0 on success, or HTTP status code (400/408/413, 503 while the server is stopping) on error.
 int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t max_body_bytes = kMaxBodyBytes,
-                      const std::string& api_key = "", const ReadLimits& limits = {}) {
+                      const std::string& api_key = "", const ReadLimits& limits = {},
+                      const ModelResidency* residency = nullptr) {
     std::string raw;
     raw.swap(read_ahead);
     raw.reserve(4096);
@@ -361,7 +373,8 @@ int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t 
         if (version != "HTTP/1.1" && version != "HTTP/1.0") return 400;
         req.keep_alive = version == "HTTP/1.1";
         size_t qpos = req.path.find('?');
-        if (qpos != std::string::npos) req.path = req.path.substr(0, qpos);
+        req.has_query = qpos != std::string::npos;
+        if (req.has_query) req.path = req.path.substr(0, qpos);
     }
 
     size_t pos = (line_end == std::string::npos) ? hdr_block.size() : line_end + 2;
@@ -381,6 +394,12 @@ int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t 
         read_ahead.clear();
         req.keep_alive = false;
         return 0;
+    }
+
+    if (residency && residency_route(req.path)) {
+        req.keep_alive = false;
+        if (!controller_authorized(req, *residency)) return 0;
+        max_body_bytes = std::min<size_t>(64, max_body_bytes);
     }
 
     auto te_it = req.headers.find("transfer-encoding");
@@ -2267,7 +2286,28 @@ bool is_session_branches_path(const std::string& path) {
     return id.find('/') == std::string_view::npos;
 }
 
-std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer& tok) {
+void handle_residency(int fd, const HttpRequest& req, ModelResidency& model, const std::string& id) {
+    if (!controller_authorized(req, model))
+        return send_http_error(fd, 403, "Forbidden", "Local controller required", "");
+    const bool probe = req.path == "/v1/residency";
+    if (req.method != (probe ? "GET" : "POST"))
+        return send_http_error(fd, 405, "Method Not Allowed", "Unexpected method", "");
+    if (req.has_query || (!req.body.empty() && (probe || req.body != "{}")))
+        return send_http_error(fd, 400, "Bad Request", "Residency accepts no parameters", "");
+    const bool load = req.path == "/v1/load";
+    if (!probe) {
+        const int result = stop_requested() ? 503 : model.change(load);
+        if (result == 409)
+            return send_http_error(fd, 409, "Conflict", "Model in use or changing state", "");
+        if (result != 200)
+            return send_http_error(fd, 503, "Service Unavailable", "Model transition failed", "");
+    }
+    const char* state = probe ? model.status() : (load ? "loaded" : "sleeping");
+    send_http_json(fd, 200, "OK", std::string("{\"state\":\"") + state +
+                   "\",\"model\":" + json_escape(id) + "}", "");
+}
+
+std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer& tok, bool residency = false) {
     ChatTemplateOptions think_opt;
     think_opt.enable_thinking = true;
     think_opt.effort = ThinkEffort::High;
@@ -2305,7 +2345,8 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
            ",\"schema_version\":" + std::to_string(XE_SERVE_CAPABILITIES_SCHEMA) +
            ",\"protocols\":[\"chat\",\"completions\",\"messages\",\"responses\"]" +
            ",\"endpoints\":[\"/v1/chat/completions\",\"/v1/completions\",\"/v1/messages\",\"/v1/messages/count_tokens\","
-           "\"/v1/responses\",\"/v1/models\",\"/v1/capabilities\",\"/health\",\"/metrics\",\"/tokenize\",\"/detokenize\"]" +
+           "\"/v1/responses\",\"/v1/models\",\"/v1/capabilities\",\"/health\",\"/metrics\",\"/tokenize\",\"/detokenize\"" +
+           (residency ? ",\"/v1/residency\",\"/v1/load\",\"/v1/unload\"]" : "]") +
            ",\"model\":" + json_escape(cfg.model_id) +
            ",\"family\":" + json_escape(cfg.model_family) +
            ",\"max_seq\":" + std::to_string(cfg.max_seq) +
@@ -2345,7 +2386,7 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
 int run_openai_http_server(
     const HttpServerConfig& cfg,
     const Tokenizer& tok,
-    GenerateFn generate_fn) {
+    GenerateFn initial_generate, ModelResidency* residency) {
     check_default_thinking_budget(cfg, tok);
     g_stop_server.store(0, std::memory_order_relaxed);
     ::signal(SIGPIPE, SIG_IGN);
@@ -2413,6 +2454,7 @@ int run_openai_http_server(
     StructuredVocabCache structured_vocab_cache;
     auto metrics = std::make_shared<xe2::HttpMetricsRegistry>(cfg.prefix_cache_bytes, cfg.prefix_cache_refusals,
                                                               cfg.kv_pool_exhausted, cfg.queue_wait);
+    const auto& listener = cfg;
     xe2::GpuRequestGate gpu_gate;
     const auto& history_limits = cfg.response_history;
     xe2::responses::ResponseHistory response_history(history_limits);
@@ -2468,7 +2510,8 @@ int run_openai_http_server(
             }
         };
         try {
-            if (req.method == "OPTIONS") {
+            const bool control = residency && residency_route(req.path);
+            if (req.method == "OPTIONS" && !control) {
                 const auto requested = req.headers.find("access-control-request-headers");
                 std::string resp =
                     "HTTP/1.1 204 No Content\r\n" +
@@ -2483,6 +2526,41 @@ int run_openai_http_server(
 
             const bool is_health = is_health_path(req.path);
             if (is_health) guard.touch = false;
+            if (!is_public_route(req) && !cfg.api_key.empty() && !request_authorized(req, cfg.api_key)) {
+                if (req.path.rfind("/v1/messages", 0) == 0) {
+                    send_anthropic_error(cfd, 401, "invalid x-api-key", cfg.cors_origin);
+                } else {
+                    send_http_unauthorized(cfd, control ? "" : cfg.cors_origin);
+                }
+                return;
+            }
+
+            if (control) {
+                if (req.path == "/v1/residency") guard.touch = false;
+                handle_residency(cfd, req, *residency, cfg.model_id);
+                return;
+            }
+
+            if (req.method == "GET" && req.path == "/metrics") {
+                const auto images = cfg.vision_image_cache_stats
+                    ? cfg.vision_image_cache_stats() : xe2::Qwen4ImageCache::Stats{};
+                reused = send_http_body(cfd, 200, "OK",
+                    metrics->prometheus(response_history.stats(), images,
+                                        response_admission.used_bytes(), response_admission.rejected()), cfg.cors_origin,
+                                        "text/plain; version=0.0.4; charset=utf-8", keep_alive) && keep_alive;
+                return;
+            }
+
+            ModelResidency::Lease model(residency);
+            // Tokenizer-only requests can use the listener without any device callbacks.
+            const bool tokenize = req.path == "/tokenize" || req.path == "/v1/tokenize";
+            const bool detokenize = req.path == "/detokenize" || req.path == "/v1/detokenize";
+            if (residency && !model && !(req.method == "POST" && (tokenize || detokenize))) {
+                send_http_error(cfd, 503, "Service Unavailable", "Model unavailable", cfg.cors_origin);
+                return;
+            }
+            const auto& cfg = model ? model.config() : listener;
+            const auto& generate_fn = model ? model.generate() : initial_generate;
             if (req.method == "GET" && is_health) {
                 const double live_vram_gib = cfg.vram_bytes ? (double)cfg.vram_bytes() / 1073741824.0 : cfg.vram_gib;
                 const double kv_pool_gib = cfg.kv_pool_vram_bytes ? (double)cfg.kv_pool_vram_bytes() / 1073741824.0 : 0.0;
@@ -2507,18 +2585,6 @@ int run_openai_http_server(
                 return;
             }
 
-            // Everything below is gated by --api-key when one is set: the health probe above stays
-            // open for container healthchecks, CORS preflight never carries credentials. Unknown
-            // paths are refused here too, so an unauthenticated caller cannot enumerate routes.
-            if (!cfg.api_key.empty() && !request_authorized(req, cfg.api_key)) {
-                if (req.path.rfind("/v1/messages", 0) == 0) {
-                    send_anthropic_error(cfd, 401, "invalid x-api-key", cfg.cors_origin);
-                } else {
-                    send_http_unauthorized(cfd, cfg.cors_origin);
-                }
-                return;
-            }
-
             if (req.method == "GET" && (req.path == "/v1/models" || req.path == "/v1/models/" + cfg.model_id)) {
                 long long created = (long long)std::time(nullptr);
                 const ContextBudget cb = compute_context_budget(cfg);
@@ -2534,22 +2600,10 @@ int run_openai_http_server(
             }
 
             if (req.method == "GET" && req.path == "/v1/capabilities") {
-                reused = send_http_json(cfd, 200, "OK", build_capabilities_json(cfg, tok), cfg.cors_origin, keep_alive) && keep_alive;
+                reused = send_http_json(cfd, 200, "OK", build_capabilities_json(cfg, tok, residency != nullptr), cfg.cors_origin, keep_alive) && keep_alive;
                 return;
             }
 
-            if (req.method == "GET" && req.path == "/metrics") {
-                const auto images = cfg.vision_image_cache_stats
-                    ? cfg.vision_image_cache_stats() : xe2::Qwen4ImageCache::Stats{};
-                reused = send_http_body(cfd, 200, "OK",
-                    metrics->prometheus(response_history.stats(), images,
-                                        response_admission.used_bytes(), response_admission.rejected()), cfg.cors_origin,
-                                        "text/plain; version=0.0.4; charset=utf-8", keep_alive) && keep_alive;
-                return;
-            }
-
-            const bool tokenize = req.path == "/tokenize" || req.path == "/v1/tokenize";
-            const bool detokenize = req.path == "/detokenize" || req.path == "/v1/detokenize";
             if (req.method == "POST" && (tokenize || detokenize || req.path == "/v1/chat/completions" ||
                                          req.path == "/v1/completions")) {
                 JsonVal jbody;
@@ -3050,7 +3104,7 @@ int run_openai_http_server(
         xe2::run_http_connection(cfd, stop_requested,
             [&](int fd, HttpRequest& req, std::string& ra) {
                 return read_http_request(fd, req, ra, cfg.max_body_bytes, cfg.api_key,
-                                           ReadLimits{cfg.header_timeout_seconds, cfg.request_timeout_seconds});
+                                           ReadLimits{cfg.header_timeout_seconds, cfg.request_timeout_seconds}, residency);
             },
             handle_request, [&](int rc) {
             if (rc == 413) send_http_error(cfd, 413, "Payload Too Large", "Request exceeds size limit", cfg.cors_origin);

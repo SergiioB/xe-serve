@@ -10,6 +10,7 @@
 #include "gemma4_model.hpp"
 #include "hardware_doctor.hpp"
 #include "http_server.hpp"
+#include "model_residency.hpp"
 #include "structured_speculative.hpp"
 #include "thinking_budget.hpp"
 #include "proto_common.hpp"
@@ -2886,7 +2887,8 @@ public:
                         const std::set<int>& eos_ids, xe2::Q4PrefixCache* prefix_cache = nullptr,
                         xe2::Qwen4VisionEncoder* vision_encoder = nullptr, int decode_steps_per_prefill = 1,
                         std::array<xe2::Qwen4DFlash2Drafter*, xe2::kSwarmMaxSlots> drafters = {}, int dflash_k = 0,
-                        int prefill_layer_slice = 0)
+                        int prefill_layer_slice = 0,
+                        std::shared_ptr<xe2::QueueWaitStats> stats = {})
         : engine_(engine), max_slots_(std::min(max_slots, 32)),
           prefill_chunk_(prefill_chunk), prefill_layer_slice_(prefill_layer_slice), mtp_k_(mtp_k),
           mtp_batch_k_(xe2::q4_mtp_batch_k(std::getenv("XE_MTP_BATCH_K"), mtp_k)),
@@ -2909,6 +2911,7 @@ public:
         if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
             adaptive_mtp_k_ = mtp_batch_k_ == 3 && xe2::env_flag_on("XE_MTP_ADAPTIVE_K");
         }
+        if (stats) queue_stats_ = std::move(stats);
         engine_.init_slot_pool(max_slots_);
         worker_ = std::thread([this]() { run_loop(); });
     }
@@ -7973,6 +7976,13 @@ static int run_main(int argc, char** original_argv) {
     const bool qwen4_moe_type = (model_type == "qwen4_moe" || model_type == "qwen4_moe_text" ||
                                  model_type == "qwen4_exp" || model_type == "qwen4_exp_text" || qwen4_dense_type);
     const bool qwen4_full_type = (model_type == "qwen4_moe" || model_type == "qwen4"); // --tp, --max-concurrent, --dflash
+    std::string residency_key;
+    if (const char* key = std::getenv("XE_SERVE_RESIDENCY_KEY")) {
+        residency_key = key;
+        ModelResidency::validate(residency_key, host, qwen4_full_type && serve_mode && !repl_mode &&
+            max_concurrent > 1 && tp_size == 1 && pp_size == 1 && !pp_auto &&
+            eval_seq_in.empty() && eval_prefill_in.empty());
+    }
     const bool dsv41_type = (model_type == "deepseek_v41" || model_type == "deepseek_v41_text");
     const bool glm5_type = (model_type == "glm5_next" || model_type == "glm5_next_text");
     // XE_GLM5_EP: GLM-5.3's env alias for --ep (XE_DSV41_EP still accepted; --ep flag wins over both).
@@ -8562,9 +8572,11 @@ static int run_main(int argc, char** original_argv) {
     }
     auto eos_ids = eos_info.ids;
 
-    const auto serve_or_repl = [&](HttpServerConfig cfg, const Tokenizer& tokenizer, GenerateFn generate) {
+    const auto serve_or_repl = [&](HttpServerConfig cfg, const Tokenizer& tokenizer, GenerateFn generate,
+                                   ModelResidency* residency = nullptr) {
         cfg.response_history = response_history;
         cfg.vision_image_cache_bytes = vision_image_cache_bytes;
+        if (residency) return residency->publish(std::move(cfg), std::move(generate));
         if (repl_mode)
             return xe2::run_cli_repl(cfg, tokenizer, generate, system_text, max_tokens, std::cin, std::cout);
         return run_openai_http_server(cfg, tokenizer, std::move(generate));
@@ -9281,10 +9293,7 @@ static int run_main(int argc, char** original_argv) {
         return serve_qwen4_group(pp_engine, chunk, "PP", pp_size);
     }
 
-    xe2::L0Runtime l0(device_idx);
-    l0.force_spirv_ = force_spirv;
-
-    auto make_http_cfg = [&]() -> HttpServerConfig {
+    auto device_http_cfg = [&](xe2::L0Runtime& l0) -> HttpServerConfig {
         HttpServerConfig cfg = make_http_cfg_for(l0.device_name_, l0.alloc_device_bytes_);
         cfg.vram_bytes = [&l0] { return l0.alloc_device_bytes_.load(std::memory_order_relaxed); };
         cfg.kv_pool_vram_bytes = [&l0] { return l0.vmem_physical_bytes(); };
@@ -9292,6 +9301,8 @@ static int run_main(int argc, char** original_argv) {
     };
 
     if (model_type == "inkling2_loop") {
+        xe2::L0Runtime l0(device_idx);
+        l0.force_spirv_ = force_spirv;
         if (kv_dtype_str != "bf16") {
             std::fprintf(stderr, "Inkling-2-Mini supports --kv-dtype bf16 only (got %s)\n", kv_dtype_str.c_str());
             return 1;
@@ -9303,7 +9314,7 @@ static int run_main(int argc, char** original_argv) {
         if (dspark_k > 0) {
             xe2::Inkling2DSparkDrafter dspark(engine, kernel_dir, model_dir);
             if (serve_mode) {
-                auto hcfg = make_http_cfg();
+                auto hcfg = device_http_cfg(l0);
                 hcfg.thinking_budget_enforced = true; // budgeted requests take the serial session
                 return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     GenerateStats st;
@@ -9327,7 +9338,7 @@ static int run_main(int argc, char** original_argv) {
             return rc;
         }
         if (serve_mode) {
-            auto hcfg = make_http_cfg();
+            auto hcfg = device_http_cfg(l0);
             hcfg.thinking_budget_enforced = true;
             return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
@@ -9345,7 +9356,11 @@ static int run_main(int argc, char** original_argv) {
         return rc;
     }
 
-    if (qwen4_moe_type) {
+    auto run_q4_device = [&](ModelResidency* residency) -> int {
+        auto* release = residency ? residency->track_release() : nullptr;
+        xe2::L0Runtime l0(device_idx);
+        l0.teardown_confirmed_ = release;
+        l0.force_spirv_ = force_spirv;
         if (kv_dtype_str != "bf16") {
             std::fprintf(stderr, "Qwen4 MoE engine currently supports --kv-dtype bf16 only (got %s)\n", kv_dtype_str.c_str());
             return 1;
@@ -9515,7 +9530,7 @@ static int run_main(int argc, char** original_argv) {
         if (!eval_seq_in.empty()) return run_qwen4_eval_seq_logits(engine, eval_seq_in, eval_seq_out, eval_prefill_split, chunk);
         if (!eval_prefill_in.empty()) return run_qwen4_eval_prefill_logits(engine, eval_prefill_in, eval_prefill_out, engine.max_batch_);
         if (serve_mode) {
-            auto hcfg = make_http_cfg();
+            auto hcfg = device_http_cfg(l0);
             hcfg.max_concurrent = max_concurrent;
             hcfg.thinking_budget_enforced = true;
         hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
@@ -9589,16 +9604,18 @@ static int run_main(int argc, char** original_argv) {
                 }
                 Qwen4BatchScheduler<xe2::Qwen4Engine> sched(engine, max_concurrent, chunk, mtp_k, eos_ids,
                                                           &prefix_cache, vision_enc.get(), decode_steps_per_prefill,
-                                                          drafter_ptrs, std::min(dflash_k, 7), prefill_layer_slice);
+                                                          drafter_ptrs, std::min(dflash_k, 7), prefill_layer_slice,
+                                                          residency ? residency->queue : nullptr);
                 hcfg.vram_gib = (double)l0.alloc_device_bytes_ / 1073741824.0;
                 hcfg.kv_pool_exhausted = [&sched] { return sched.kv_pool_exhausted(); };
                 hcfg.queue_wait = sched.queue_wait_stats();
                 sched.set_request_log(log_requests);
                 emit_single_mem_summary(prefix_cache.enabled() ? (uint64_t)prefix_cache.max_bytes() : 0ULL,
                                         nvme_store ? nvme_prefix_cli.max_bytes() : 0ULL, extra_df_bytes);
-                return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                GenerateFn submit = [&sched](const GenerateRequest& req, TokenCallback cb) {
                     return sched.submit(req, std::move(cb));
-                });
+                };
+                return serve_or_repl(hcfg, tok, std::move(submit), residency);
             }
             emit_single_mem_summary(prefix_cache.enabled() ? (uint64_t)prefix_cache.max_bytes() : 0ULL,
                                     nvme_store ? nvme_prefix_cli.max_bytes() : 0ULL, 0ULL);
@@ -9622,7 +9639,21 @@ static int run_main(int argc, char** original_argv) {
                                nullptr, nullptr, &vision, 0, prefill_layer_slice, dflash_k_full);
         finish_cli_io(dec);
         return rc;
+    };
+
+    if (qwen4_moe_type) {
+        if (!residency_key.empty()) {
+            ModelResidency residency(residency_key, run_q4_device);
+            if (residency.change(true) != 200) return 1;
+            const auto listener = residency.listener();
+            return run_openai_http_server(listener, tok, {}, &residency);
+        }
+        return run_q4_device(nullptr);
     }
+
+    xe2::L0Runtime l0(device_idx);
+    l0.force_spirv_ = force_spirv;
+    auto make_http_cfg = [&]{ return device_http_cfg(l0); };
 
     if (qwen3_hybrid_type) {
         if (kv_dtype_str != "bf16") {

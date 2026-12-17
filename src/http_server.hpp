@@ -204,7 +204,8 @@ inline void check_default_thinking_budget(const HttpServerConfig& cfg, const Tok
         throw std::invalid_argument("--thinking-token-budget: " + err);
 }
 
+class ModelResidency;
 int run_openai_http_server(
     const HttpServerConfig& cfg,
     const Tokenizer& tok,
-    GenerateFn generate_fn);
+    GenerateFn generate_fn, ModelResidency* residency = nullptr);

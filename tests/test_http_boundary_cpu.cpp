@@ -11,6 +11,7 @@
 //   g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_http_boundary_cpu.cpp src/http_server.cpp src/tokenizer.cpp src/structured_output.cpp -lpthread -o /tmp/t_hb
 //   /tmp/t_hb
 #include "../src/http_server.hpp"
+#include "../src/model_residency.hpp"
 #include "../src/json_mini.hpp"
 #include "../src/sampler.hpp"
 #include "http_test_client.hpp"
@@ -1024,6 +1025,153 @@ void test_thinking_budget_applied(int port) {
           "no budget field: the backend's budget stays disabled");
 }
 
+void test_model_residency(const Tokenizer& tok) {
+    const std::string secret(32, 'x');
+    ModelResidency::validate(secret, "127.0.0.1", true);
+    auto invalid = [](std::string key, std::string host, bool supported) {
+        try { ModelResidency::validate(key, host, supported); }
+        catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    check(invalid("short", "127.0.0.1", true) && invalid(secret, "0.0.0.0", true) &&
+          invalid(secret, "127.0.0.1", false), "invalid opt-in rejected");
+    with_server(tok, {}, [](int port) {
+        check(has(status_of(request(port, "/v1/unload", "{}")), " 404 "), "disabled by default");
+    });
+    ModelResidency repeat(secret, [](ModelResidency* owner) { return owner->publish({}, {}); });
+    for (int cycle = 0; cycle < 20; ++cycle) {
+        check(repeat.change(true) == 200, "repeated load");
+        {
+            ModelResidency::Lease lease(&repeat);
+            check(lease && repeat.change(false) == 409, "active lease prevents unload");
+        }
+        check(repeat.change(false) == 200, "repeated unload");
+    }
+    ModelResidency dirty(secret, [](ModelResidency* owner) {
+        owner->track_release();
+        return 1;
+    });
+    check(dirty.change(true) == 503 && std::string(dirty.status()) == "failed", "dirty rollback prevents retry");
+
+    HttpServerConfig cfg;
+    cfg.port = test_port();
+    cfg.model_id = "stub";
+    cfg.model_family = "qwen4";
+    cfg.default_thinking = false;
+    g_backend.reset();
+    std::atomic<int> loads{0}, releases{0};
+    std::atomic<bool> pause{true}, hold_teardown{true};
+    ModelResidency model(secret, [&](ModelResidency* owner) {
+        const int generation = ++loads;
+        if (generation == 2) throw std::runtime_error("injected reload failure");
+        auto* released = owner->track_release();
+        if (generation == 3) pause.wait(true);
+        auto live = cfg;
+        live.kv_pool_exhausted = [&] { return uint64_t(generation); };
+        live.vram_bytes = [&] { return uint64_t(generation) << 30; };
+        const int rc = owner->publish(std::move(live), [](const GenerateRequest& req, TokenCallback cb) {
+            return g_backend.run(req, cb);
+        });
+        if (generation == 1) hold_teardown.wait(true);
+        *released = generation == 1;
+        ++releases;
+        return rc;
+    });
+    assert(model.change(true) == 200);
+    auto listener = model.listener();
+    int exit_code = -1;
+    std::thread server([&] { exit_code = run_openai_http_server(listener, tok, {}, &model); });
+    auto control = [&](std::string_view path, std::string extra = "", std::string body = "{}") {
+        Client c(cfg.port);
+        auto wire = post(body, path);
+        wire.insert(wire.find("Content-Length:"), extra + "X-XE-Residency-Key: " + model.key + "\r\n");
+        c.send(wire);
+        return c.response();
+    };
+    check(has(status_of(request(cfg.port, "/v1/unload", "{}")), " 403 "), "control requires a key");
+    check(has(status_of(control("/v1/unload", "Origin: null\r\n")), " 403 "), "browser control refused");
+
+    auto state = [&](std::string headers = "") {
+        Client c(cfg.port);
+        c.send("GET /v1/residency HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n" + headers +
+               "X-XE-Residency-Key: " + secret + "\r\n\r\n");
+        return c.response();
+    };
+    check(has(status_of(state("Origin: null\r\n")), " 403 "), "browser probe refused");
+    check(has(status_of(control("/v1/unload?model=x")), " 400 "), "query rejected");
+    check(has(status_of(control("/v1/unload", "", R"({"model":"x"})")), " 400 "), "body rejected");
+    check(has(status_of(control("/v1/unload", "X-XE-Residency-Key: x\r\n")), " 400 "), "duplicate key rejected");
+    check(has(status_of(control("/v1/residency")), " 405 "), "wrong method rejected");
+    g_backend.blocked = true;
+    const auto generate = [&] { return request(cfg.port, "/v1/completions", R"({"prompt":"a","max_tokens":2})"); };
+    std::string first;
+    std::jthread active([&] { first = stream_to_end(cfg.port, "/v1/completions", R"({"prompt":"a","stream":true})"); });
+    for (int attempt = 0; g_backend.calls == 0 && attempt < 400; ++attempt)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    check(has(status_of(control("/v1/unload")), " 409 "), "active generation keeps its model");
+    g_backend.blocked = false;
+    g_backend.blocked.notify_all();
+    active.join();
+    check(has(status_of(first), " 200 "), "active generation completes");
+    const auto saved = completed_response(stream_to_end(cfg.port, "/v1/responses",
+        R"({"input":"a","stream":true,"store":true})"));
+    const auto tokens = metric(cfg.port, "xe_serve_generation_tokens_total");
+    std::string unloaded;
+    std::jthread unloading([&] { unloaded = control("/v1/unload"); });
+    for (int attempt = 0; std::string(model.status()) != "unloading" && attempt < 400; ++attempt)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    check(has(body_of(state()), "unloading") && releases == 0, "teardown remains visible until confirmed");
+    check(has(status_of(control("/v1/load")), " 409 "), "reload cannot race teardown");
+    hold_teardown = false;
+    hold_teardown.notify_all();
+    unloading.join();
+    check(has(body_of(unloaded), "sleeping") && releases == 1, "release acknowledged after teardown");
+    check(has(status_of(control("/v1/unload")), " 200 ") && releases == 1, "idempotent unload");
+    check(has(status_of(generate()), " 503 ") && g_backend.calls == 2, "sleeping refuses inference");
+    check(has(status_of(request(cfg.port, "/tokenize", R"({"prompt":"a"})")), " 200 "), "tokenizer survives unload");
+    check(metric(cfg.port, "xe_serve_kv_pool_exhausted_total") == 1, "sleep retains counters");
+    check(has(status_of(control("/v1/load")), " 503 "), "reload failure reported");
+    check(has(status_of(generate()), " 503 "), "failed reload leaves inference unavailable");
+    std::string result;
+    std::jthread loading([&] { result = control("/v1/load"); });
+    for (int attempt = 0; loads < 3 && attempt < 400; ++attempt)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    check(has(body_of(state()), "loading"), "status remains available during load");
+    check(has(status_of(control("/v1/unload")), " 409 "), "transition excludes competing unload");
+    check(has(status_of(generate()), " 503 "), "loading refuses inference");
+    pause = false;
+    pause.notify_all();
+    loading.join();
+    check(has(body_of(result), "loaded"), "reload retry succeeds");
+    check(tokens > 0 && metric(cfg.port, "xe_serve_generation_tokens_total") == tokens &&
+          metric(cfg.port, "xe_serve_kv_pool_exhausted_total") == 4, "HTTP and scheduler counters survive reload");
+    const auto next = completed_response(stream_to_end(cfg.port, "/v1/responses",
+        R"({"input":"a","stream":true,"previous_response_id":)" + json_escape(saved.at("id").str) + "}"));
+    check(next.at("previous_response_id").str == saved.at("id").str, "Responses history survives reload");
+    check(has(status_of(control("/v1/load")), " 200 ") && loads == 3, "idempotent load");
+    Client probe(cfg.port);
+    probe.send(health);
+    check(has(body_of(probe.response()), R"("vram_gib":3.00)"), "health uses the current model callbacks");
+    check(has(status_of(generate()), " 200 "), "inference after reload");
+    check(has(status_of(control("/v1/unload")), " 503 ") && has(body_of(state()), "failed"),
+          "unconfirmed release fails closed");
+    check(has(status_of(control("/v1/load")), " 503 ") && loads == 3, "unsafe reload refused");
+    assert(::kill(getpid(), SIGINT) == 0);
+    server.join();
+    check(exit_code == 0, "residency server exits cleanly");
+
+    listener.api_key = "api";
+    listener.port = cfg.port = test_port();
+    std::thread secured([&] { exit_code = run_openai_http_server(listener, tok, {}, &model); });
+    check(has(status_of(state()), " 401 "), "controller key alone insufficient");
+    check(has(status_of(state("Authorization: Bearer api\r\n")), " 200 "), "both keys accepted");
+    Client api(cfg.port);
+    api.send("GET /v1/residency HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer api\r\n\r\n");
+    check(has(status_of(api.response()), " 403 "), "API key alone insufficient");
+    assert(::kill(getpid(), SIGINT) == 0);
+    secured.join();
+}
+
 } // namespace
 
 int main() {
@@ -1033,6 +1181,7 @@ int main() {
     Tokenizer tok;
     assert(tok.load(temp.string()));
     std::filesystem::remove_all(temp);
+    test_model_residency(tok);
 
     with_server(tok, HttpServerConfig{}, [](int port) {
         test_scalar_types(port);

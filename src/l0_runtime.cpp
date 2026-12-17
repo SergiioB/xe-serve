@@ -308,33 +308,35 @@ L0Runtime::~L0Runtime() {
         std::fprintf(stderr, "[L0] warning: skipping destruction of unconfirmed GPU command lists and buffers after DMA drain fault\n");
         return;
     }
+    bool ok = true;
+    auto record = [&](ze_result_t status) { if (status != ZE_RESULT_SUCCESS) ok = false; };
     // Destroy command lists & queues BEFORE kernels, modules, and device memory!
-    for (auto ev : ts_events_) zeEventDestroy(ev);
-    if (ts_pool_) zeEventPoolDestroy(ts_pool_);
-    for (auto rc : recorded_bcs_cls_) zeCommandListDestroy(rc);
-    if (copy_queue_) zeCommandQueueDestroy(copy_queue_);
-    if (copy_cl_) zeCommandListDestroy(copy_cl_);
-    for (auto ev : copy_events_) zeEventDestroy(ev);
-    if (copy_pool_) zeEventPoolDestroy(copy_pool_);
-    for (auto rc : recorded_cls_) zeCommandListDestroy(rc);
-    if (queue_) zeCommandQueueDestroy(queue_);
-    if (cmdlist_) zeCommandListDestroy(cmdlist_);
-    for (auto& kv : kernels_) zeKernelDestroy(kv.second);
-    for (auto m : modules_) zeModuleDestroy(m);
+    for (auto ev : ts_events_) record(zeEventDestroy(ev));
+    if (ts_pool_) record(zeEventPoolDestroy(ts_pool_));
+    for (auto rc : recorded_bcs_cls_) record(zeCommandListDestroy(rc));
+    if (copy_queue_) record(zeCommandQueueDestroy(copy_queue_));
+    if (copy_cl_) record(zeCommandListDestroy(copy_cl_));
+    for (auto ev : copy_events_) record(zeEventDestroy(ev));
+    if (copy_pool_) record(zeEventPoolDestroy(copy_pool_));
+    for (auto rc : recorded_cls_) record(zeCommandListDestroy(rc));
+    if (queue_) record(zeCommandQueueDestroy(queue_));
+    if (cmdlist_) record(zeCommandListDestroy(cmdlist_));
+    for (auto& kv : kernels_) record(zeKernelDestroy(kv.second));
+    for (auto m : modules_) record(zeModuleDestroy(m));
     {
         std::lock_guard<std::mutex> lk(vmem_mu_);
         for (auto& r : vmem_ranges_) {
             if (r.va_base && vmem_chunk_bytes_ > 0) {
                 for (size_t c = 0; c < r.mapped_chunks; ++c) {
-                    zeVirtualMemUnmap(context_, static_cast<uint8_t*>(r.va_base) + c * vmem_chunk_bytes_, vmem_chunk_bytes_);
+                    record(zeVirtualMemUnmap(context_, static_cast<uint8_t*>(r.va_base) + c * vmem_chunk_bytes_, vmem_chunk_bytes_));
                 }
-                zeVirtualMemFree(context_, r.va_base, r.reserved_bytes);
+                record(zeVirtualMemFree(context_, r.va_base, r.reserved_bytes));
             }
-            for (auto pm : r.fixed_phys) if (pm) zePhysicalMemDestroy(context_, pm);
+            for (auto pm : r.fixed_phys) if (pm) record(zePhysicalMemDestroy(context_, pm));
         }
         vmem_ranges_.clear();
         for (auto pm : vmem_phys_) {
-            if (pm) zePhysicalMemDestroy(context_, pm);
+            if (pm) record(zePhysicalMemDestroy(context_, pm));
         }
         vmem_phys_.clear();
         vmem_free_chunks_.clear();
@@ -342,12 +344,13 @@ L0Runtime::~L0Runtime() {
         vmem_max_chunks_ = 0;
         vmem_chunk_bytes_ = 0;
     }
-    for (auto p : device_allocs_) zeMemFree(context_, p);
-    for (auto p : host_allocs_) zeMemFree(context_, p);
+    for (auto p : device_allocs_) record(zeMemFree(context_, p));
+    for (auto p : host_allocs_) record(zeMemFree(context_, p));
     for (const auto& ip : imported_host_allocs_) {
         if (zex_release_ext_ptr_ && driver_) {
             ze_result_t r = zex_release_ext_ptr_(driver_, ip.first);
             if (r != ZE_RESULT_SUCCESS) {
+                ok = false;
                 std::fprintf(stderr, "[L0] warning: zexDriverReleaseImportedPointer failed (0x%x)\n", (unsigned)r);
                 continue;
             }
@@ -355,7 +358,8 @@ L0Runtime::~L0Runtime() {
         std::free(ip.first);
     }
     imported_host_allocs_.clear();
-    if (owns_context_ && context_) zeContextDestroy(context_);
+    if (owns_context_ && context_) record(zeContextDestroy(context_));
+    if (teardown_confirmed_) *teardown_confirmed_ = ok;
 }
 
 ze_module_handle_t L0Runtime::load_zebin(const std::string& path) {
