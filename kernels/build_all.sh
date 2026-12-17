@@ -67,10 +67,12 @@ TARGETS = [
     ("qwen4_loop", "qwen4_loop.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      8, True, None),
-    # 10 vision/M-RoPE kernels + Intel_Symbol_Table_Void_Program.
+    # 12 = 11 + qwen4_qsa_indexer_pool_mrope_ptr_bf16 (device-pointer prev_mrope for
+    # event-gated recorded slab decode graphs); base 11 = 10 vision/M-RoPE kernels
+    # + Intel_Symbol_Table_Void_Program.
     ("qwen4_vision", "qwen4_vision.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     11, True, None),
+     12, True, None),
     # 38 = 35 + masked/row-pos multi-slot propose kernels (gconv_masked, post_inj_masked, qkv_norm_rope_pos).
     ("qwen4_dflash2", "qwen4_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
@@ -124,17 +126,18 @@ TARGETS = [
     ("qwen4_dg2_sg8", "qwen4_dg2_sg8.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      15, True, None),
-    # 144 = 142 + decode-slab qwen4_qsa_sparse_attn_stage1_i8_slab,
-    #         qwen4_qkv_gate_norm_rope_store_i8_v2_slab
+    # 145 = 142 + decode-slab qwen4_qsa_sparse_attn_stage1_i8_slab,
+    #         qwen4_qkv_gate_norm_rope_store_i8_v2_slab,
+    #         qwen4_qkv_gate_norm_mrope_store_i8_v2_slab
     # (the base 142 already includes the upstream v0.16.1 prune of 8 dead pre-W8G32
     #  HC/router/LM-head prototypes).
-    # DG2 (acm_g10) adds 18 SG8 kernels -> 162 (decode128 138), see DEV_EXPECTED_COUNTS.
+    # DG2 (acm_g10) adds 18 SG8 kernels -> 163 (decode128 139), see DEV_EXPECTED_COUNTS.
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     144, True, None),
+     145, True, None),
     ("qwen4_ops_decode128", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_OPS_DECODE128_ONLY",
-     120, False, (
+     121, False, (
          "qwen4_embed_", "qwen4_hc_combine", "qwen4_hc_silu", "qwen4_hc_up_gate",
          "qwen4_hc_comb_norm_", "qwen4_hc_down_silu_", "qwen4_hc_up_mix_", "qwen4_hc_lr_actq8", "qwen4_hc_down_i8_vnni_dec", "qwen4_hc_up_i8_vnni_dec", "qwen4_lm_head_actq8", "qwen4_lm_head_i8_vnni_dpas",
          "qwen4_bf16_gemv", "qwen4_ple_",
@@ -301,8 +304,8 @@ DEV_EXPECTED_COUNTS = {
     ("xe2_ops", "acm_g10"): 71,                    # 75 - 4 Gemma-4 D=512 96 KiB SLM kernels
     ("xebit3_kernels_decode128", "acm_g10"): 12,   # DG2 SG8 replacements of the 256-GRF set
     ("hf_int4_kernels", "acm_g10"): 39,            # 40 - 1 Xe2 flat block-read tile
-    ("qwen4_ops", "acm_g10"): 162,                 # 144 + 18 DG2 SG8 kernels
-    ("qwen4_ops_decode128", "acm_g10"): 138,       # 120 + 18 DG2 SG8 kernels
+    ("qwen4_ops", "acm_g10"): 163,                 # 145 + 18 DG2 SG8 kernels
+    ("qwen4_ops_decode128", "acm_g10"): 139,       # 121 + 18 DG2 SG8 kernels
     ("qwen4_kv_manifold", "acm_g10"): 25,          # 26 - 1 g12 72 KiB SLM kernel
     ("qwen4_moe_kernels", "acm_g10"): 91,          # 86 + 5 DG2 SG8 tiles/pack kernels
     ("qwen4_moe_kernels_decode128", "acm_g10"): 80,
