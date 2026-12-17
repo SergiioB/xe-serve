@@ -32,6 +32,7 @@
 #include "qwen3_hybrid_model.hpp"
 #include "qwen3_dflash2.hpp"
 #include "qwen4_model.hpp"
+#include "qwen4_slab_live_suffix.hpp"
 #include "qwen4_slab_snapshot.hpp"
 #include "qwen4_vision.hpp"
 #include "qwen4_adaptive_k.hpp"
@@ -5054,7 +5055,8 @@ static int run_qwen4_session(EngineT& engine,
                              Qwen4PromptVision* vision = nullptr,
                              int system_prefix_tokens = 0,
                              int prefill_layer_slice = 0,
-                             xe2::Q4SlabSnapshot* inprocess_snapshot = nullptr) {
+                             xe2::Q4SlabSnapshot* inprocess_snapshot = nullptr,
+                             int live_prefix_tokens = -1) {
     if (!xe2::structured_spec_allowed(io.structured) || sp.reports_logprobs()) mtp_k = 0;
     const bool use_mtp_early = (mtp_k > 0 && engine.cfg_.has_mtp);
     const std::span<const xe2::Qwen4ImageKey> image_keys = vision ? std::span<const xe2::Qwen4ImageKey>(vision->keys)
@@ -5069,24 +5071,74 @@ static int run_qwen4_session(EngineT& engine,
     const bool slab_snap_export = !slab_snap_export_path.empty();
     const bool slab_snap_load = !slab_snap_load_path.empty();
     const bool slab_inprocess_load = (inprocess_snapshot != nullptr);
+    const bool slab_live_prefix = (live_prefix_tokens >= 0);
     if ((int)slab_snap_export + (int)slab_snap_load + (int)slab_inprocess_load > 1) {
         throw std::runtime_error("Fail-closed: snapshot export/load/in-process sources are mutually exclusive");
     }
-    if (slab_snap_export || slab_snap_load || slab_inprocess_load) {
+    if (slab_live_prefix && (slab_snap_export || slab_snap_load || slab_inprocess_load)) {
+        throw std::runtime_error("Fail-closed: live suffix continuation cannot combine with snapshot export/load sources");
+    }
+    if (slab_snap_export || slab_snap_load || slab_inprocess_load || slab_live_prefix) {
         if constexpr (!std::is_same_v<EngineT, xe2::Qwen4Engine>) {
-            throw std::runtime_error("Fail-closed: Q4SL131K snapshot handoff supports single-GPU Qwen4Engine only");
+            throw std::runtime_error("Fail-closed: Q4SL131K snapshot/live handoff supports single-GPU Qwen4Engine only");
+        } else if (slab_live_prefix) {
+            if (pc_on) throw std::runtime_error("Fail-closed: live suffix continuation requires --no-prefix-cache");
+            if (use_mtp_early || mtp_k > 0) throw std::runtime_error("Fail-closed: live suffix continuation does not support MTP");
+            if (io.structured != nullptr) throw std::runtime_error("Fail-closed: live suffix continuation does not support structured output");
+            if (io.thinking_budget) throw std::runtime_error("Fail-closed: live suffix continuation does not support thinking budget");
+            if (vision && (!vision->keys.empty() || vision->context.active() || vision->context.mrope_delta != 0)) {
+                throw std::runtime_error("Fail-closed: live suffix continuation does not support vision/mRoPE");
+            }
+            if (prefill_layer_slice != 0) throw std::runtime_error("Fail-closed: live suffix continuation does not support --prefill-layer-slice");
         }
-        if (pc_on) throw std::runtime_error("Fail-closed: Q4SL131K snapshot handoff requires --no-prefix-cache (snapshot state is the prefix state)");
-        if (use_mtp_early || mtp_k > 0) throw std::runtime_error("Fail-closed: Q4SL131K snapshot handoff does not support MTP (pass --no-mtp)");
-        if (io.structured != nullptr) throw std::runtime_error("Fail-closed: Q4SL131K snapshot handoff does not support structured output");
-        if (io.thinking_budget) throw std::runtime_error("Fail-closed: Q4SL131K snapshot handoff does not support thinking budget");
-        if (vision && (!vision->keys.empty() || vision->context.active() || vision->context.mrope_delta != 0)) {
-            throw std::runtime_error("Fail-closed: Q4SL131K snapshot handoff does not support vision/mRoPE");
+        if ((slab_snap_export || slab_snap_load || slab_inprocess_load) && !slab_live_prefix) {
+            if (pc_on) throw std::runtime_error("Fail-closed: Q4SL131K snapshot handoff requires --no-prefix-cache (snapshot state is the prefix state)");
+            if (use_mtp_early || mtp_k > 0) throw std::runtime_error("Fail-closed: Q4SL131K snapshot handoff does not support MTP (pass --no-mtp)");
+            if (io.structured != nullptr) throw std::runtime_error("Fail-closed: Q4SL131K snapshot handoff does not support structured output");
+            if (io.thinking_budget) throw std::runtime_error("Fail-closed: Q4SL131K snapshot handoff does not support thinking budget");
+            if (vision && (!vision->keys.empty() || vision->context.active() || vision->context.mrope_delta != 0)) {
+                throw std::runtime_error("Fail-closed: Q4SL131K snapshot handoff does not support vision/mRoPE");
+            }
+            if (prefill_layer_slice != 0) throw std::runtime_error("Fail-closed: Q4SL131K snapshot handoff does not support --prefill-layer-slice");
         }
-        if (prefill_layer_slice != 0) throw std::runtime_error("Fail-closed: Q4SL131K snapshot handoff does not support --prefill-layer-slice");
+    }
+    if (slab_live_prefix) {
+        if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+            if (live_prefix_tokens <= 0 || live_prefix_tokens >= n_prompt) {
+                throw std::runtime_error("Fail-closed: live suffix requires 0 < live_prefix_tokens < prompt length (got " +
+                                         std::to_string(live_prefix_tokens) + "/" + std::to_string(n_prompt) + ")");
+            }
+            if (n_prompt > engine.max_seq_) throw std::runtime_error("Fail-closed: live suffix prompt exceeds max_seq");
+            if (!engine.slab_enabled() || !engine.slab_long_context() || !engine.slab_active()) {
+                throw std::runtime_error("Fail-closed: live suffix requires an active long-context slab engine");
+            }
+            if (engine.slab_graph_poisoned()) {
+                throw std::runtime_error("Fail-closed: live suffix slab graph replay is poisoned");
+            }
+            if (engine.slab_valid_tokens() != live_prefix_tokens) {
+                throw std::runtime_error("Fail-closed: live suffix prefix " + std::to_string(live_prefix_tokens) +
+                                         " != slab_valid_tokens " + std::to_string(engine.slab_valid_tokens()));
+            }
+            if (live_prefix_tokens < engine.cfg_.qsa_index().first_sparse_pos()) {
+                throw std::runtime_error("Fail-closed: live suffix prefix is too short for sparse slab decode");
+            }
+            const auto& hist = engine.token_history();
+            if ((int)hist.size() != live_prefix_tokens) {
+                throw std::runtime_error("Fail-closed: live suffix token_history size " + std::to_string(hist.size()) +
+                                         " != slab_valid_tokens " + std::to_string(live_prefix_tokens));
+            }
+            for (int i = 0; i < live_prefix_tokens; ++i) {
+                if (hist[(size_t)i] != prompt[(size_t)i]) {
+                    throw std::runtime_error("Fail-closed: live suffix token_history prefix mismatch at position " + std::to_string(i));
+                }
+            }
+        }
     }
     const int req_split = xe2::q4_request_split(prompt, system_prefix_tokens);
-    if (pc_on) {
+    if (slab_live_prefix) {
+        // Keep the live slab/recurrent state intact; only the suffix is ingested below.
+        cached_tokens = live_prefix_tokens;
+    } else if (pc_on) {
         int live_len = live_state ? live_state->match_strict_prefix(prompt, use_mtp_early, false, image_keys, engine.gdn_state_dtype()) : 0;
         engine.sync_prefix_cache_for_lookup(*prefix_cache, prompt, use_mtp_early, false, req_split, image_keys, engine.gdn_state_dtype());
         auto snap = prefix_cache->find_best(prompt, use_mtp_early, false,
@@ -5162,6 +5214,69 @@ static int run_qwen4_session(EngineT& engine,
     int pos = cached_tokens;
     int first_tok = 0;
     bool slab_snapshot_loaded = false;
+    bool slab_live_suffix_loaded = false;
+    int slab_live_suffix_len = 0;
+    if (slab_live_prefix) {
+        if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+            const int suffix_len = n_prompt - live_prefix_tokens;
+            for (int p = live_prefix_tokens; p < n_prompt; ++p) {
+                if (io.should_abort()) {
+                    throw std::runtime_error("Fail-closed: live suffix ingestion aborted at position " + std::to_string(p));
+                }
+                const int tok = prompt[(size_t)p];
+                if (p + 1 < n_prompt) {
+                    // Intermediate suffix tokens stay on the recorded topk=0 slab M=1 graph:
+                    // ingest KV/GDN/PLE/indexer state and advance token_history/valid tokens.
+                    engine.forward_batch(&tok, &p, 1, nullptr,
+                                         /*compute_lm_head=*/true, nullptr,
+                                         /*is_verify=*/false, /*compute_topk=*/false);
+                } else {
+                    int out_tok = 0;
+                    const bool need_full_logits = !dump_logits_path.empty() || (do_sample && !use_gpu_topk);
+                    engine.forward_batch(&tok, &p, 1, &out_tok,
+                                         /*compute_lm_head=*/true,
+                                         need_full_logits ? logits_host.data() : nullptr,
+                                         /*is_verify=*/false, /*compute_topk=*/use_gpu_topk);
+                    if (!dump_logits_path.empty()) {
+                        std::ofstream ofs(dump_logits_path, std::ios::binary);
+                        ofs.write(reinterpret_cast<const char*>(logits_host.data()), (size_t)vocab_size * sizeof(float));
+                    }
+                    if (io.thinking_budget && io.thinking_budget->must_force_close()) {
+                        first_tok = io.thinking_budget->apply_step(out_tok);
+                        if (io.structured) io.structured->accept(first_tok);
+                    } else {
+                        if (!do_sample) {
+                            first_tok = out_tok;
+                        } else if (use_gpu_topk) {
+                            engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
+                            first_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+                        } else {
+                            first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp,
+                                                                      io.structured, eos_ids);
+                        }
+                        if (io.thinking_budget) io.thinking_budget->on_token(first_tok);
+                    }
+                }
+            }
+            if (engine.slab_graph_poisoned()) {
+                throw std::runtime_error("Fail-closed: KV slab graph replay poisoned during live suffix ingestion");
+            }
+            if (engine.slab_valid_tokens() != n_prompt || (int)engine.token_history().size() != n_prompt) {
+                throw std::runtime_error("Fail-closed: KV slab live suffix state mismatch after ingestion (valid=" +
+                                         std::to_string(engine.slab_valid_tokens()) + ", history=" +
+                                         std::to_string(engine.token_history().size()) + ", expected=" +
+                                         std::to_string(n_prompt) + ")");
+            }
+            if (io.stats) io.stats->prefix_result = PrefixCacheResult::Live;
+            slab_live_suffix_len = suffix_len;
+            slab_live_suffix_loaded = true;
+            pos = n_prompt;
+            cached_tokens = live_prefix_tokens;
+            std::fprintf(stderr,
+                         "[kv-slab] live suffix ingested: prefix=%d suffix=%d total=%d graph_records=%d\n",
+                         live_prefix_tokens, suffix_len, n_prompt, engine.slab_graph_records());
+        }
+    }
     if (slab_snap_load || slab_inprocess_load) {
         if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
             if (!engine.slab_enabled_ || !engine.slab_long_context_) {
@@ -5452,6 +5567,10 @@ static int run_qwen4_session(EngineT& engine,
         if (slab_snapshot_loaded) {
             std::printf("[prefill] %d tokens restored from snapshot in %.2f ms (first_tok=%d)\n",
                         n_prompt, prefill_ms, first_tok);
+        } else if (slab_live_suffix_loaded) {
+            const double suffix_tps = (prefill_ms > 0.0) ? (slab_live_suffix_len * 1000.0 / prefill_ms) : 0.0;
+            std::printf("[prefill] live suffix %d tokens (prefix %d) in %.2f ms (%.1f tok/s), first_tok=%d\n",
+                        slab_live_suffix_len, n_prompt - slab_live_suffix_len, prefill_ms, suffix_tps, first_tok);
         } else {
             std::printf("[prefill] %d tokens in %.2f ms (%.1f tok/s), first_tok=%d\n",
                         n_prompt, prefill_ms, n_prompt * 1000.0 / prefill_ms, first_tok);
@@ -6837,6 +6956,7 @@ public:
         bool kv_unified = false;
         size_t kv_pool_bytes = 0;
         bool no_graph = false;
+        bool live_suffix_enabled = false;
         int slab_tokens = 32768;
         xe2::MoeCacheOptions moe_cache;
         xe2::Q4KvLayout kv_layout;
@@ -6873,6 +6993,11 @@ public:
         const int first_sparse_pos = (xe2::kQ4SlabSelGroups + 1) * 4 - 1; // 2051 for ratio=4/budget=2048
         if (n_prompt < first_sparse_pos) {
             throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS prompt is too short for sparse slab decode");
+        }
+
+        if (cfg_.live_suffix_enabled) {
+            generate_live_suffix(prompt, req, io, st_out);
+            return;
         }
 
         bool cache_match = false;
@@ -6932,6 +7057,146 @@ private:
     std::shared_ptr<xe2::Q4SlabSnapshot> cached_snapshot_;
     std::mutex mu_;
     std::atomic<uint64_t> vram_bytes_{0};
+
+    void generate_live_suffix(const std::vector<int>& prompt, const GenerateRequest& req,
+                              const SessionIO& io, GenerateStats* st_out) {
+        const int n_prompt = (int)prompt.size();
+        try {
+            if (engine_ && slab_engine_ && engine_->slab_graph_poisoned()) {
+                std::fprintf(stderr,
+                             "[kv-slab] live suffix fail-safe: slab graph replay poisoned; resetting cached snapshot and destroying engine\n");
+                cached_snapshot_.reset();
+                destroy_engine();
+            }
+
+            const bool exact_snapshot = cached_snapshot_ &&
+                cached_snapshot_->tokens.size() == req.prompt_ids.size() &&
+                std::equal(cached_snapshot_->tokens.begin(), cached_snapshot_->tokens.end(),
+                           req.prompt_ids.begin());
+            xe2::Q4SlabSuffixPlan plan;
+            if (!exact_snapshot) {
+                const bool engine_slab = engine_ && slab_engine_;
+                const bool live_active = engine_slab && engine_->slab_active();
+                const bool poisoned = engine_slab && engine_->slab_graph_poisoned();
+                const int live_valid = live_active ? engine_->slab_valid_tokens() : 0;
+                const int32_t* hist = live_active ? engine_->token_history().data() : nullptr;
+                const int hist_len = live_active ? (int)engine_->token_history().size() : 0;
+                const int32_t* snap_tok = cached_snapshot_ ? cached_snapshot_->tokens.data() : nullptr;
+                const int snap_len = cached_snapshot_ ? (int)cached_snapshot_->tokens.size() : 0;
+                plan = xe2::q4_slab_plan_live_suffix(prompt.data(), n_prompt,
+                                                     live_active, poisoned, live_valid,
+                                                     hist, hist_len, snap_tok, snap_len);
+            }
+
+            enum class Branch { ExactSnapshot, LiveSuffix, RestoreSnapshot, BaselinePrefill };
+            Branch branch = Branch::ExactSnapshot;
+            double prefill_ms = 0.0, capture_ms = 0.0, swap_ms = 0.0;
+            double ensure_slab_ms = 0.0, restore_snapshot_ms = 0.0;
+            int live_prefix = 0;
+
+            if (exact_snapshot) {
+                branch = Branch::ExactSnapshot;
+                ensure_slab();
+            } else if (plan.kind == xe2::Q4SlabSuffixKind::Live) {
+                branch = Branch::LiveSuffix;
+                live_prefix = plan.prefix_tokens;
+                const auto t0 = std::chrono::steady_clock::now();
+                ensure_slab();
+                ensure_slab_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+            } else if (plan.kind == xe2::Q4SlabSuffixKind::RestoreSnapshot) {
+                branch = Branch::RestoreSnapshot;
+                live_prefix = plan.prefix_tokens;
+                const auto te0 = std::chrono::steady_clock::now();
+                ensure_slab();
+                ensure_slab_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - te0).count();
+                const auto tr0 = std::chrono::steady_clock::now();
+                engine_->restore_rank_snapshot(cached_snapshot_->snap, cached_snapshot_->tokens);
+                restore_snapshot_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tr0).count();
+                if (!engine_->slab_active() || engine_->slab_valid_tokens() != live_prefix) {
+                    throw std::runtime_error("Fail-closed: live suffix snapshot restore did not activate slab prefix " +
+                                             std::to_string(live_prefix));
+                }
+                std::fprintf(stderr,
+                             "[kv-slab] live suffix fallback: restored cached snapshot prefix=%d in %.1f ms (ensure_slab=%.1f ms)\n",
+                             live_prefix, restore_snapshot_ms, ensure_slab_ms);
+            } else {
+                branch = Branch::BaselinePrefill;
+                cached_snapshot_.reset(); // free previous prompt's host snapshot before a new prefill
+                auto ts0 = std::chrono::steady_clock::now();
+                ensure_baseline();
+                auto ts1 = std::chrono::steady_clock::now();
+                auto snap = qwen4_inprocess_prefill_capture(*engine_, prompt, cfg_.chunk, io, prefill_ms, capture_ms);
+                auto ts2 = std::chrono::steady_clock::now();
+                destroy_engine();
+                ensure_slab();
+                auto ts3 = std::chrono::steady_clock::now();
+                swap_ms = std::chrono::duration<double, std::milli>(ts1 - ts0).count() +
+                          std::chrono::duration<double, std::milli>(ts3 - ts2).count();
+                cached_snapshot_ = std::move(snap);
+                std::fprintf(stderr,
+                             "[kv-slab] in-process handoff: fresh snapshot %d tokens (prefill=%.1f capture=%.1f engine_swap=%.1f ms)\n",
+                             n_prompt, prefill_ms, capture_ms, swap_ms);
+            }
+
+            GenerateStats st;
+            SessionIO io_local = io;
+            io_local.stats = &st;
+            const auto t_sess0 = std::chrono::steady_clock::now();
+            xe2::Q4SlabSnapshot* snap_arg =
+                (branch == Branch::ExactSnapshot || branch == Branch::BaselinePrefill) ? cached_snapshot_.get() : nullptr;
+            const int live_arg = (branch == Branch::LiveSuffix || branch == Branch::RestoreSnapshot) ? live_prefix : -1;
+            run_qwen4_session(*engine_, prompt, cfg_.chunk, req.max_tokens, 0, req.stop_on_eos, cfg_.eos_ids,
+                              req.sampling, "", io_local, nullptr, nullptr, nullptr, 0, 0, snap_arg, live_arg);
+            const auto t_sess1 = std::chrono::steady_clock::now();
+            const double session_wall_ms = std::chrono::duration<double, std::milli>(t_sess1 - t_sess0).count();
+            if (engine_ && engine_->slab_graph_poisoned()) {
+                throw std::runtime_error("Fail-closed: KV slab graph replay poisoned after request");
+            }
+
+            if (branch == Branch::LiveSuffix || branch == Branch::RestoreSnapshot) {
+                const double suffix_ms = st.prefill_ms;
+                st.prompt_tokens = n_prompt;
+                st.cached_tokens = live_prefix;
+                st.prefill_tokens = n_prompt - live_prefix;
+                st.prefix_result = PrefixCacheResult::Live;
+                st.prefill_ms = ensure_slab_ms + restore_snapshot_ms + suffix_ms;
+                std::fprintf(stderr,
+                             "[kv-slab] in-process handoff complete: branch=%s prompt_tokens=%d live_prefix=%d suffix=%d suffix_ingest=%.1f snapshot_restore=%.1f engine_swap=%.1f capture=0.0 total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d\n",
+                             branch == Branch::LiveSuffix ? "live_suffix" : "restore_snapshot_suffix",
+                             n_prompt, live_prefix, n_prompt - live_prefix, suffix_ms, restore_snapshot_ms,
+                             ensure_slab_ms, st.prefill_ms, st.decode_ms, session_wall_ms, st.completion_tokens);
+            } else {
+                const double restore_phase_ms = st.prefill_ms;
+                st.prompt_tokens = n_prompt;
+                st.cached_tokens = 0;
+                st.prefill_tokens = n_prompt;
+                st.prefix_result = PrefixCacheResult::Disabled;
+                if (branch == Branch::ExactSnapshot) {
+                    st.prefill_ms = restore_phase_ms;
+                    std::fprintf(stderr,
+                                 "[kv-slab] in-process handoff complete: branch=exact_snapshot prompt_tokens=%d cached_snapshot=1 prefill=0.0 capture=0.0 engine_swap=0.0 restore+hotload=%.1f total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d\n",
+                                 n_prompt, restore_phase_ms, st.prefill_ms, st.decode_ms, session_wall_ms,
+                                 st.completion_tokens);
+                } else {
+                    st.prefill_ms = prefill_ms + capture_ms + swap_ms + restore_phase_ms;
+                    std::fprintf(stderr,
+                                 "[kv-slab] in-process handoff complete: branch=baseline_prefill prompt_tokens=%d cached_snapshot=0 prefill=%.1f capture=%.1f engine_swap=%.1f restore+hotload=%.1f total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d\n",
+                                 n_prompt, prefill_ms, capture_ms, swap_ms, restore_phase_ms, st.prefill_ms,
+                                 st.decode_ms, session_wall_ms, st.completion_tokens);
+                }
+            }
+            if (st_out) *st_out = st;
+        } catch (...) {
+            cached_snapshot_.reset();
+            destroy_engine();
+            std::fprintf(stderr,
+                         "[kv-slab] in-process handoff: live suffix fail-safe reset cached snapshot and destroyed engine after exception/abort\n");
+            throw;
+        }
+    }
 
     void destroy_engine() {
         engine_.reset();
@@ -10413,6 +10678,7 @@ static int run_main(int argc, char** original_argv) {
     // Temporary decode-only cold-KV slab prototype guards (XE_KV_SLAB_TOKENS, default off): fail closed before loading
     // weights on anything outside the short-context plain Qwen4 single-slot INT8 path.
     const bool slab_inprocess_handoff = xe2::env_flag_on("XE_KV_SLAB_INPROCESS");
+    const bool slab_live_suffix = xe2::q4_slab_parse_live_suffix_env(std::getenv("XE_KV_SLAB_LIVE_SUFFIX"));
     if (xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS")) > 0) {
         const int slab_tok = xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS"));
         auto slab_fail = [&](const std::string& why) {
@@ -10451,6 +10717,22 @@ static int run_main(int argc, char** original_argv) {
         if (!eval_seq_in.empty() || !eval_prefill_in.empty()) inproc_fail("eval modes are not supported");
         if (prefill_layer_slice != 0) inproc_fail("--prefill-layer-slice is not supported");
         if (thinking_token_budget >= 0) inproc_fail("--thinking-token-budget is not supported");
+    }
+    if (slab_live_suffix) {
+        auto live_fail = [&](const std::string& why) {
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_LIVE_SUFFIX: " + why);
+        };
+        if (!slab_inprocess_handoff) live_fail("requires XE_KV_SLAB_INPROCESS=1");
+        const int slab_tok = xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS"));
+        if (slab_tok != 32768) live_fail("requires XE_KV_SLAB_TOKENS=32768 (got " + std::to_string(slab_tok) + ")");
+        if (max_seq != 131072 && max_seq != 262144)
+            live_fail("requires --max-seq 131072 or 262144 (got " + std::to_string(max_seq) + ")");
+        if (prefix_cache_enabled) live_fail("requires --no-prefix-cache");
+        if (no_graph || xe2::env_flag_on("XE_SERVE_PROFILE")) live_fail("requires graph replay ON");
+        const char* exp_env = std::getenv("XE_KV_SLAB_SNAPSHOT_EXPORT");
+        const char* load_env = std::getenv("XE_KV_SLAB_SNAPSHOT_LOAD");
+        if ((exp_env && *exp_env) || (load_env && *load_env))
+            live_fail("cannot combine with XE_KV_SLAB_SNAPSHOT_EXPORT/LOAD");
     }
     // Prototype 131K snapshot handoff (Q4SL131K v1): baseline prefill process exports a full rank snapshot,
     // slab decode process loads it. Both sides fail closed on unsupported configurations.
@@ -10960,6 +11242,7 @@ static int run_main(int argc, char** original_argv) {
             hc.kv_unified = kv_unified;
             hc.kv_pool_bytes = kv_pool_bytes;
             hc.no_graph = no_graph;
+            hc.live_suffix_enabled = slab_live_suffix;
             hc.slab_tokens = 32768;
             hc.moe_cache = moe_cache;
             hc.kv_layout = kv_layout;

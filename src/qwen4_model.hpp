@@ -469,6 +469,14 @@ public:
     std::vector<int> slab_map_selected_and_copy(int layer_id, const int* sel_groups, int tail_slot);
     ze_command_list_handle_t get_or_record_slab_m1_graph(int bucket, bool compute_topk);
     void slab_run_recorded_m1_graph(ze_command_list_handle_t cl, int pos, bool topk);
+    // Read-only slab state accessors for host-side live/suffix planning and validation.
+    bool slab_enabled() const { return slab_enabled_; }
+    bool slab_long_context() const { return slab_long_context_; }
+    bool slab_active() const { return slab_active_; }
+    int slab_valid_tokens() const { return slab_valid_tokens_; }
+    bool slab_graph_poisoned() const { return slab_graph_poisoned_; }
+    const std::vector<int32_t>& token_history() const { return token_history_; }
+    int slab_graph_records() const { return slab_graph_records_; }
     size_t mid_slots_ = 0;             // capacity of d_mid_o_ / d_mid_ml_ in (row, head, split) slots
     bool kv_unified_ = false;          // Hardware-MMU unified paged KV pool (--kv-unified, RFC #25)
     size_t kv_pool_bytes_ = 0;         // Explicit physical KV pool budget in bytes (0 = auto from free VRAM)
