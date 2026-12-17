@@ -5065,7 +5065,8 @@ static int run_qwen4_session(EngineT& engine,
                              int prefill_layer_slice = 0,
                              xe2::Q4SlabSnapshot* inprocess_snapshot = nullptr,
                              int live_prefix_tokens = -1,
-                             std::shared_ptr<xe2::Q4SlabSnapshot>* post_snapshot_out = nullptr) {
+                             std::shared_ptr<xe2::Q4SlabSnapshot>* post_snapshot_out = nullptr,
+                             bool allow_post_snapshot = true) {
     if (!xe2::structured_spec_allowed(io.structured) || sp.reports_logprobs()) mtp_k = 0;
     const bool use_mtp_early = (mtp_k > 0 && engine.cfg_.has_mtp);
     const std::span<const xe2::Qwen4ImageKey> image_keys = vision ? std::span<const xe2::Qwen4ImageKey>(vision->keys)
@@ -5998,7 +5999,7 @@ static int run_qwen4_session(EngineT& engine,
     if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
         const char* post_env = std::getenv("XE_KV_SLAB_POST_SNAPSHOT_EXPORT");
         const std::string post_path = post_env ? post_env : "";
-        if (!post_path.empty()) {
+        if (!post_path.empty() && allow_post_snapshot) {
             auto captured = qwen4_post_decode_slab_snapshot_export(engine, prompt, gen, post_path, io);
             if (post_snapshot_out != nullptr) *post_snapshot_out = std::move(captured);
         }
@@ -7096,17 +7097,8 @@ public:
 
     void generate(const GenerateRequest& req, const SessionIO& io, GenerateStats* st_out) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (req.structured != nullptr) {
-            throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS does not support structured output");
-        }
         if (!req.images.empty()) {
             throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS does not support images/mRoPE");
-        }
-        if (io.thinking_budget || req.thinking_budget.enabled()) {
-            throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS does not support thinking budget");
-        }
-        if (io.structured != nullptr) {
-            throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS does not support structured output");
         }
         const std::vector<int> prompt(req.prompt_ids.begin(), req.prompt_ids.end());
         const int n_prompt = (int)prompt.size();
@@ -7114,8 +7106,14 @@ public:
             throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS prompt length out of range");
         }
         const int first_sparse_pos = (xe2::kQ4SlabSelGroups + 1) * 4 - 1; // 2051 for ratio=4/budget=2048
-        if (n_prompt < first_sparse_pos) {
-            throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS prompt is too short for sparse slab decode");
+        const bool feature_fallback = req.structured != nullptr || io.structured != nullptr ||
+                                      io.thinking_budget || req.thinking_budget.enabled();
+        // Normal short chat requests (and structured/thinking-budget requests) run on the baseline
+        // engine instead of failing closed: the slab sparse kernel requires >= first_sparse_pos tokens.
+        if (n_prompt < first_sparse_pos || feature_fallback) {
+            generate_baseline(prompt, req, io, st_out, n_prompt < first_sparse_pos ? "short_prompt"
+                                                                                   : "structured_or_thinking_budget");
+            return;
         }
 
         if (cfg_.live_suffix_enabled) {
@@ -7187,6 +7185,25 @@ private:
     std::shared_ptr<xe2::Q4SlabSnapshot> cached_snapshot_;
     std::mutex mu_;
     std::atomic<uint64_t> vram_bytes_{0};
+
+    void generate_baseline(const std::vector<int>& prompt, const GenerateRequest& req,
+                           const SessionIO& io, GenerateStats* st_out, const char* reason) {
+        ensure_baseline();
+        GenerateStats st;
+        SessionIO io_local = io;
+        io_local.stats = &st;
+        const auto t0 = std::chrono::steady_clock::now();
+        run_qwen4_session(*engine_, prompt, cfg_.chunk, req.max_tokens, 0, req.stop_on_eos, cfg_.eos_ids,
+                          req.sampling, "", io_local, nullptr, nullptr, nullptr, 0, 0, nullptr, -1, nullptr,
+                          /*allow_post_snapshot=*/false);
+        const double wall_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        st.prefix_result = PrefixCacheResult::Disabled;
+        std::fprintf(stderr,
+                     "[kv-slab] baseline fallback path (%s): prompt_tokens=%d prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d\n",
+                     reason, (int)prompt.size(), st.prefill_ms, st.decode_ms, wall_ms, st.completion_tokens);
+        if (st_out) *st_out = st;
+    }
 
     void generate_live_suffix(const std::vector<int>& prompt, const GenerateRequest& req,
                               const SessionIO& io, GenerateStats* st_out) {
