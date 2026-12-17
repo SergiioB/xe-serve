@@ -3856,6 +3856,9 @@ inline uint8 g4su_load_k_int8(global const char* uc_tok, float us, global const 
                    out_arr[4], out_arr[5], out_arr[6], out_arr[7]);
 }
 
+// DG2/Xe1: SLM 96 KiB > the 64 KiB per-workgroup limit; excluded for acm_g10
+// (Gemma-4 D=512 only, same reason as gemma4_attn_prefill_xmx_d512 above).
+#if !defined(XE_TARGET_DG2)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void gemma4_attn_prefill_xmx_su_bf16_d512(
     global const ushort* restrict q_in,       // [M, Hq, 512] BF16
@@ -4054,7 +4057,9 @@ kernel void gemma4_attn_prefill_xmx_su_bf16_d512(
         #undef G4SU_STORE_ROW
     }
 }
+#endif // !XE_TARGET_DG2 (gemma4_attn_prefill_xmx_su_bf16_d512: 96 KiB SLM)
 
+#if !defined(XE_TARGET_DG2)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void gemma4_attn_prefill_xmx_su_int8_d512(
     global const ushort* restrict q_in,       // [M, Hq, 512] BF16
@@ -4255,6 +4260,7 @@ kernel void gemma4_attn_prefill_xmx_su_int8_d512(
         #undef G4SUI_STORE_ROW
     }
 }
+#endif // !XE_TARGET_DG2 (gemma4_attn_prefill_xmx_su_int8_d512: 96 KiB SLM)
 
 // =========================================================================
 // GQA XMX FlashAttention prefill, D = 128, BF16 KV [max_seq, Hkv, 128], dense causal (NemotronH).

@@ -7204,8 +7204,10 @@ kernel void qwen4_gdn_wy_recur_c64_bf16s(
 // =========================================================================
 typedef ushort q4o_ushort16 __attribute__((ext_vector_type(16)));
 typedef ushort q4o_ushort32 __attribute__((ext_vector_type(32)));
+#if !defined(XE_TARGET_DG2)
 q4o_ushort16 __builtin_IB_subgroup_block_read_flat_u16_m8k16v2(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
 q4o_ushort32 __builtin_IB_subgroup_block_read_flat_u16_m16k16v2(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
+#endif
 
 #ifndef QWEN4_OPS_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
