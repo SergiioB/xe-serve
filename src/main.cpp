@@ -7281,10 +7281,24 @@ public:
     explicit Qwen4InprocessHandoff(Config cfg) : cfg_(std::move(cfg)) {
         if (cfg_.snapshot_cache.enabled) {
             snapshot_cache_ = std::make_unique<xe2::Q4SlabSnapshotCache>(cfg_.snapshot_cache);
+            char delta_log[224] = "";
+            if (cfg_.snapshot_cache.delta_enabled) {
+                std::snprintf(delta_log, sizeof(delta_log),
+                              " delta=%d delta_max_depth=%d disk_full_entries=%zu disk_delta_entries=%zu "
+                              "disk_full_bytes=%zu disk_delta_bytes=%zu delta_writes=%llu full_writes=%llu",
+                              cfg_.snapshot_cache.delta_enabled ? 1 : 0,
+                              cfg_.snapshot_cache.delta_max_depth,
+                              snapshot_cache_->disk_full_entries(),
+                              snapshot_cache_->disk_delta_entries(),
+                              snapshot_cache_->disk_full_bytes(),
+                              snapshot_cache_->disk_delta_bytes(),
+                              (unsigned long long)snapshot_cache_->delta_disk_writes(),
+                              (unsigned long long)snapshot_cache_->full_disk_writes());
+            }
             std::fprintf(stderr,
                          "[kv-slab] snapshot cache enabled: max_entries=%d max_bytes=%zu dir='%s' "
                          "disk_entries=%zu disk_max_entries=%d disk_max_bytes=%zu capture_post=%d async_disk=%d "
-                         "system_map=%d max_m1_suffix=%d pinned_entries=%zu disk_pinned_entries=%zu overlap=%d\n",
+                         "system_map=%d max_m1_suffix=%d pinned_entries=%zu disk_pinned_entries=%zu overlap=%d%s\n",
                          cfg_.snapshot_cache.max_entries, cfg_.snapshot_cache.max_bytes,
                          cfg_.snapshot_cache.dir.c_str(), snapshot_cache_->disk_entries(),
                          cfg_.snapshot_cache.disk_max_entries, cfg_.snapshot_cache.disk_max_bytes,
@@ -7292,7 +7306,7 @@ public:
                          cfg_.snapshot_cache.async_disk_write ? 1 : 0,
                          cfg_.snapshot_cache.system_map, cfg_.snapshot_cache.max_m1_suffix,
                          snapshot_cache_->pinned_entries(), snapshot_cache_->disk_pinned_entries(),
-                         cfg_.snapshot_cache.overlap_load ? 1 : 0);
+                         cfg_.snapshot_cache.overlap_load ? 1 : 0, delta_log);
         }
     }
     ~Qwen4InprocessHandoff() { destroy_engine(); }
@@ -7587,17 +7601,30 @@ private:
         try {
             const size_t bytes = xe2::q4_slab_snapshot_cache_entry_bytes(*snap);
             const bool ok = snapshot_cache_->store(snap);
+            char delta_log[224] = "";
+            if (snapshot_cache_->delta_enabled()) {
+                std::snprintf(delta_log, sizeof(delta_log),
+                              " disk_full_entries=%zu disk_delta_entries=%zu disk_full_bytes=%zu "
+                              "disk_delta_bytes=%zu delta_writes=%llu full_writes=%llu delta_fallbacks=%llu",
+                              snapshot_cache_->disk_full_entries(),
+                              snapshot_cache_->disk_delta_entries(),
+                              snapshot_cache_->disk_full_bytes(),
+                              snapshot_cache_->disk_delta_bytes(),
+                              (unsigned long long)snapshot_cache_->delta_disk_writes(),
+                              (unsigned long long)snapshot_cache_->full_disk_writes(),
+                              (unsigned long long)snapshot_cache_->delta_fallbacks());
+            }
             std::fprintf(stderr,
                          "[kv-slab] snapshot cache store (%s): tokens=%zu origin=%u split=%d pinned=%d "
                          "snap_bytes=%zu stored=%d mem_entries=%zu mem_bytes=%zu disk_entries=%zu disk_bytes=%zu "
-                         "pinned_entries=%zu disk_pinned_entries=%zu system_map_hits=%llu system_map_stores=%llu\n",
+                         "pinned_entries=%zu disk_pinned_entries=%zu system_map_hits=%llu system_map_stores=%llu%s\n",
                          source, snap->tokens.size(), (unsigned)snap->origin, snap->prefill_split,
                          snap->pinned_base ? 1 : 0, bytes, ok ? 1 : 0,
                          snapshot_cache_->memory_entries(), snapshot_cache_->memory_bytes(),
                          snapshot_cache_->disk_entries(), snapshot_cache_->disk_bytes(),
                          snapshot_cache_->pinned_entries(), snapshot_cache_->disk_pinned_entries(),
                          (unsigned long long)snapshot_cache_->system_map_hits(),
-                         (unsigned long long)snapshot_cache_->system_map_stores());
+                         (unsigned long long)snapshot_cache_->system_map_stores(), delta_log);
             return ok;
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[kv-slab] snapshot cache store (%s) failed (best-effort): %s\n",

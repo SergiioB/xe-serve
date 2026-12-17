@@ -1460,6 +1460,7 @@ void clear_cache_env() {
         "XE_KV_SLAB_SNAPSHOT_CACHE_CAPTURE_POST", "XE_KV_SLAB_SNAPSHOT_CACHE_DISK_SYNC",
         "XE_KV_SLAB_SNAPSHOT_CACHE_OVERLAP",
         "XE_KV_SLAB_SNAPSHOT_CACHE_SYSTEM_MAP", "XE_KV_SLAB_SNAPSHOT_CACHE_MAX_M1_SUFFIX",
+        "XE_KV_SLAB_SNAPSHOT_CACHE_DELTA", "XE_KV_SLAB_SNAPSHOT_CACHE_DELTA_MAX_DEPTH",
     };
     for (const char* n : names) ::unsetenv(n);
 }
@@ -1657,6 +1658,47 @@ struct LoadGate {
         cv.notify_all();
     }
 };
+
+std::vector<int32_t> delta_tokens(int n, int base = 100) {
+    std::vector<int32_t> t((size_t)n);
+    for (int i = 0; i < n; ++i) t[(size_t)i] = base + i;
+    return t;
+}
+
+Q4SlabSnapshotCacheConfig delta_disk_cfg(const std::string& dir, int mem_entries, size_t mem_bytes,
+                                         int disk_entries, size_t disk_bytes, bool sync = true,
+                                         int max_depth = 4) {
+    auto cfg = disk_cfg(dir, mem_entries, mem_bytes, disk_entries, disk_bytes, sync);
+    cfg.delta_enabled = true;
+    cfg.delta_max_depth = max_depth;
+    return cfg;
+}
+
+std::vector<uint8_t> read_delta_header(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::vector<uint8_t> hdr(kQ4SlabDeltaHeaderBytes);
+    in.read(reinterpret_cast<char*>(hdr.data()), (std::streamsize)hdr.size());
+    if (!in) throw std::runtime_error("read_delta_header failed");
+    return hdr;
+}
+
+void put_u32_le(std::vector<uint8_t>& b, size_t off, uint32_t v) {
+    b[off + 0] = (uint8_t)v;
+    b[off + 1] = (uint8_t)(v >> 8);
+    b[off + 2] = (uint8_t)(v >> 16);
+    b[off + 3] = (uint8_t)(v >> 24);
+}
+
+void rewrite_delta_header_crc(const std::string& path, std::vector<uint8_t>& hdr) {
+    put_u32_le(hdr, 76, 0u);
+    const uint32_t crc = xe_crc32c(hdr.data(), hdr.size(), 0);
+    put_u32_le(hdr, 76, crc);
+    std::fstream out(path, std::ios::in | std::ios::out | std::ios::binary);
+    out.seekp(0);
+    out.write(reinterpret_cast<const char*>(hdr.data()), (std::streamsize)hdr.size());
+    out.flush();
+    if (!out) throw std::runtime_error("rewrite_delta_header_crc failed");
+}
 
 size_t count_open_fds() {
     std::error_code ec;
@@ -2158,6 +2200,1314 @@ void test_ticket_lifecycle_and_overlap() {
         CHECK(cache.memory_bytes() == q4_slab_snapshot_cache_entry_bytes(*s1));
     }
 }
+void test_env_delta_parse() {
+    clear_cache_env();
+    ::setenv("XE_KV_SLAB_SNAPSHOT_CACHE", "1", 1);
+    {
+        auto e = q4_slab_snapshot_cache_env_from_env();
+        CHECK(!e.cache.delta_enabled);
+        CHECK(e.cache.delta_max_depth == 4);
+    }
+    ::setenv("XE_KV_SLAB_SNAPSHOT_CACHE_DELTA", "1", 1);
+    {
+        auto e = q4_slab_snapshot_cache_env_from_env();
+        CHECK(e.cache.delta_enabled);
+        CHECK(e.cache.delta_max_depth == 4);
+    }
+    ::setenv("XE_KV_SLAB_SNAPSHOT_CACHE_DELTA_MAX_DEPTH", "16", 1);
+    {
+        auto e = q4_slab_snapshot_cache_env_from_env();
+        CHECK(e.cache.delta_enabled && e.cache.delta_max_depth == 16);
+    }
+    ::setenv("XE_KV_SLAB_SNAPSHOT_CACHE_DELTA_MAX_DEPTH", "1", 1);
+    {
+        auto e = q4_slab_snapshot_cache_env_from_env();
+        CHECK(e.cache.delta_max_depth == 1);
+    }
+    for (const char* bad : {"0", "17", "abc", "-1", "2x"}) {
+        ::setenv("XE_KV_SLAB_SNAPSHOT_CACHE_DELTA_MAX_DEPTH", bad, 1);
+        CHECK(throws_containing([] { (void)q4_slab_snapshot_cache_env_from_env(); }, "must be an integer"));
+    }
+    ::setenv("XE_KV_SLAB_SNAPSHOT_CACHE_DELTA_MAX_DEPTH", "4", 1);
+    ::setenv("XE_KV_SLAB_SNAPSHOT_CACHE_DELTA", "0", 1);
+    CHECK(throws_containing([] { (void)q4_slab_snapshot_cache_env_from_env(); },
+                            "requires XE_KV_SLAB_SNAPSHOT_CACHE_DELTA=1"));
+    clear_cache_env();
+    ::setenv("XE_KV_SLAB_SNAPSHOT_CACHE", "1", 1);
+    ::setenv("XE_KV_SLAB_SNAPSHOT_CACHE_DELTA", "true", 1);
+    CHECK(throws_containing([] { (void)q4_slab_snapshot_cache_env_from_env(); }, "must be 0 or 1"));
+    clear_cache_env();
+    for (const auto& kv : std::vector<std::pair<const char*, const char*>>{
+             {"XE_KV_SLAB_SNAPSHOT_CACHE_DELTA", "1"},
+             {"XE_KV_SLAB_SNAPSHOT_CACHE_DELTA", "0"},
+             {"XE_KV_SLAB_SNAPSHOT_CACHE_DELTA_MAX_DEPTH", "2"}}) {
+        clear_cache_env();
+        ::setenv(kv.first, kv.second, 1);
+        CHECK(throws_containing([] { (void)q4_slab_snapshot_cache_env_from_env(); },
+                                "requires XE_KV_SLAB_SNAPSHOT_CACHE=1"));
+    }
+    clear_cache_env();
+    // Programmatic config validation.
+    {
+        auto cfg = mem_cfg(2, 1ULL << 20);
+        CHECK(!cfg.delta_enabled && cfg.delta_max_depth == 4);
+        cfg.delta_max_depth = 5;
+        CHECK(throws_containing([&] { Q4SlabSnapshotCache c(cfg); }, "delta_max_depth"));
+        cfg.delta_max_depth = 0;
+        cfg.delta_enabled = true;
+        CHECK(throws_containing([&] { Q4SlabSnapshotCache c(cfg); }, "delta_max_depth"));
+        cfg.delta_max_depth = 17;
+        CHECK(throws_containing([&] { Q4SlabSnapshotCache c(cfg); }, "delta_max_depth"));
+        cfg.delta_max_depth = 1;
+        Q4SlabSnapshotCache c(cfg);
+        CHECK(c.delta_enabled() && c.delta_max_depth() == 1);
+    }
+}
+
+void test_delta_format_roundtrip_and_validation() {
+    TempDir td;
+    const std::vector<int32_t> pt = delta_tokens(2050, 100);
+    const std::vector<int32_t> ct = delta_tokens(2200, 100);
+    auto parent = make_cow_snap(pt, 11);
+    auto child = make_cow_snap(ct, 11);
+    const std::string pkey = q4_slab_snapshot_cache_key_hex(pt);
+    const Sha256Digest pdigest = q4_slab_snapshot_cache_key(pt);
+
+    Q4SlabDeltaParentInfo pi;
+    pi.parent_key = pdigest;
+    pi.parent_token_count = (uint32_t)pt.size();
+    pi.parent_origin = parent->origin;
+    pi.parent_prefill_split = parent->prefill_split;
+    pi.parent_pinned_base = parent->pinned_base;
+    pi.shared_full_blocks = (uint32_t)(pt.size() / Q4CowBuf::kBlockTokens);
+    pi.chain_depth = 1;
+    CHECK(pi.shared_full_blocks == 2);
+
+    const std::string full_path = td.path + "/child_full.q4sl";
+    const std::string delta_path = td.path + "/child_delta.q4sld";
+    save_q4_slab_snapshot(full_path, *child);
+    save_q4_slab_snapshot_delta(delta_path, *child, pi, pt);
+    const size_t full_size = std::filesystem::file_size(full_path);
+    const size_t delta_size = std::filesystem::file_size(delta_path);
+    CHECK(delta_size == q4_slab_snapshot_delta_file_bytes(*child, pi.shared_full_blocks));
+    CHECK(delta_size + 4096 < full_size);
+    CHECK(full_size == slab_snapshot_cache_detail::snapshot_file_bytes(*child));
+    {
+        auto hdr = read_delta_header(delta_path);
+        CHECK(hdr[0] == 'Q' && hdr[1] == '4' && hdr[2] == 'S' && hdr[3] == 'L' &&
+              hdr[4] == 'D' && hdr[5] == '1' && hdr[6] == 0 && hdr[7] == 0);
+        const int fd = ::open(delta_path.c_str(), O_RDONLY);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            const auto h = read_q4_slab_delta_header_from_fd(fd, delta_path);
+            ::close(fd);
+            CHECK(h.token_count == (int)ct.size());
+            CHECK(h.parent_token_count == (uint32_t)pt.size());
+            CHECK(h.parent_key == pdigest);
+            CHECK(h.shared_full_blocks == 2);
+            CHECK(h.chain_depth == 1);
+            CHECK(h.file_bytes == delta_size);
+            CHECK(h.payload_bytes == delta_size - kQ4SlabDeltaHeaderBytes);
+            CHECK(h.payload_crc != 0 || delta_size > kQ4SlabDeltaHeaderBytes);
+        }
+    }
+    auto loaded_delta = load_q4_slab_snapshot_delta(delta_path, *parent);
+    auto loaded_full = load_q4_slab_snapshot(full_path);
+    CHECK(loaded_delta.tokens == ct && loaded_full.tokens == ct);
+    CHECK(loaded_delta.prefill_logits == child->prefill_logits &&
+          loaded_full.prefill_logits == child->prefill_logits);
+    CHECK(loaded_delta.origin == child->origin && loaded_delta.prefill_split == child->prefill_split &&
+          loaded_delta.pinned_base == child->pinned_base && !loaded_delta.pinned_base);
+    CHECK(loaded_delta.max_seq == child->max_seq && loaded_delta.num_layers == child->num_layers &&
+          loaded_delta.state_layers == child->state_layers && loaded_delta.hidden_size == child->hidden_size &&
+          loaded_delta.head_dim == child->head_dim && loaded_delta.num_kv_heads == child->num_kv_heads &&
+          loaded_delta.vocab_size == child->vocab_size &&
+          loaded_delta.gdn_state_dtype == child->gdn_state_dtype &&
+          loaded_delta.kv_k_quant_wire == child->kv_k_quant_wire &&
+          loaded_delta.kv_v_quant_wire == child->kv_v_quant_wire && !loaded_delta.has_mtp);
+    CHECK(loaded_delta.snap.ple_conv_ring == child->snap.ple_conv_ring);
+    CHECK(loaded_delta.snap.S_state == child->snap.S_state);
+    CHECK(loaded_delta.snap.conv_ring == child->snap.conv_ring);
+    CHECK(loaded_delta.snap.k_sink == child->snap.k_sink);
+    CHECK(loaded_delta.snap.v_sink == child->snap.v_sink);
+    CHECK(loaded_delta.snap.idx_raw_k_ring == child->snap.idx_raw_k_ring);
+    const auto cmp_cow = [&](const std::vector<Q4CowBuf>& a, const std::vector<Q4CowBuf>& b) {
+        if (a.size() != b.size()) return false;
+        for (size_t l = 0; l < a.size(); ++l) {
+            if (a[l].block_bytes != b[l].block_bytes || a[l].total_bytes != b[l].total_bytes ||
+                a[l].blocks.size() != b[l].blocks.size()) {
+                return false;
+            }
+            for (size_t i = 0; i < a[l].blocks.size(); ++i) {
+                if (!a[l].blocks[i] || !b[l].blocks[i] ||
+                    a[l].blocks[i]->size() != b[l].blocks[i]->size() ||
+                    std::memcmp(a[l].blocks[i]->data(), b[l].blocks[i]->data(),
+                                a[l].blocks[i]->size()) != 0) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    CHECK(cmp_cow(loaded_delta.snap.k_cache, child->snap.k_cache));
+    CHECK(cmp_cow(loaded_delta.snap.v_cache, child->snap.v_cache));
+    CHECK(cmp_cow(loaded_delta.snap.k_scale, child->snap.k_scale));
+    CHECK(cmp_cow(loaded_delta.snap.v_scale, child->snap.v_scale));
+    CHECK(cmp_cow(loaded_delta.snap.idx_k_pool, child->snap.idx_k_pool));
+    CHECK(cmp_cow(loaded_full.snap.k_cache, child->snap.k_cache));
+    // Prefix blocks are shared by pointer identity from the parent; new tail blocks are independent.
+    CHECK(loaded_delta.snap.k_cache[0].blocks[0].get() == parent->snap.k_cache[0].blocks[0].get());
+    CHECK(loaded_delta.snap.k_cache[0].blocks[1].get() == parent->snap.k_cache[0].blocks[1].get());
+    CHECK(loaded_delta.snap.k_cache[0].blocks[2].get() != child->snap.k_cache[0].blocks[2].get());
+    CHECK(loaded_delta.snap.idx_k_pool[0].blocks[1].get() == parent->snap.idx_k_pool[0].blocks[1].get());
+
+    // Save-side fail-closed validation.
+    {
+        auto pinned = std::make_shared<Q4SlabSnapshot>(*child);
+        pinned->pinned_base = true;
+        pinned->origin = Q4SlabSnapshotOrigin::PrefillBatched;
+        pinned->prefill_split = (int)ct.size(); // not aligned, but pinned check comes first
+        CHECK(throws_containing([&] {
+            save_q4_slab_snapshot_delta(td.path + "/bad_pin.q4sld", *pinned, pi, pt);
+        }, "Fail-closed"));
+        auto badnorm = make_snap(delta_tokens(20, 1), 1);
+        auto badpi = pi;
+        badpi.parent_token_count = 16;
+        badpi.shared_full_blocks = 0;
+        CHECK(throws_containing([&] {
+            save_q4_slab_snapshot_delta(td.path + "/bad_small.q4sld", *badnorm, badpi,
+                                        delta_tokens(16, 1));
+        }, "Fail-closed"));
+        auto badpi2 = pi;
+        badpi2.shared_full_blocks = 1;
+        CHECK(throws_containing([&] {
+            save_q4_slab_snapshot_delta(td.path + "/bad_shared.q4sld", *child, badpi2, pt);
+        }, "Fail-closed"));
+        auto badpi3 = pi;
+        badpi3.chain_depth = 0;
+        CHECK(throws_containing([&] {
+            save_q4_slab_snapshot_delta(td.path + "/bad_depth0.q4sld", *child, badpi3, pt);
+        }, "Fail-closed"));
+        badpi3.chain_depth = 17;
+        CHECK(throws_containing([&] {
+            save_q4_slab_snapshot_delta(td.path + "/bad_depth17.q4sld", *child, badpi3, pt);
+        }, "Fail-closed"));
+        auto badpi4 = pi;
+        badpi4.parent_key = {};
+        CHECK(throws_containing([&] {
+            save_q4_slab_snapshot_delta(td.path + "/bad_key.q4sld", *child, badpi4, pt);
+        }, "Fail-closed"));
+        auto wrong_parent = pt;
+        wrong_parent[0] = -999;
+        CHECK(throws_containing([&] {
+            save_q4_slab_snapshot_delta(td.path + "/bad_prefix.q4sld", *child, pi, wrong_parent);
+        }, "Fail-closed"));
+        auto badcow = std::make_shared<Q4SlabSnapshot>(*child);
+        badcow->snap.k_cache[0].blocks.pop_back();
+        badcow->snap.k_cache[0].total_bytes -= 0; // keep total mismatch to be caught
+        CHECK(throws_containing([&] {
+            save_q4_slab_snapshot_delta(td.path + "/bad_cow.q4sld", *badcow, pi, pt);
+        }, "Fail-closed"));
+    }
+
+    // Payload CRC, truncation, header CRC, metadata and parent mismatches fail closed on load.
+    auto copy_delta = [&](const std::string& name) {
+        const std::string p = td.path + "/" + name;
+        std::filesystem::copy_file(delta_path, p, std::filesystem::copy_options::overwrite_existing);
+        return p;
+    };
+    {
+        auto p = copy_delta("corrupt_payload.q4sld");
+        {
+            std::fstream fs(p, std::ios::in | std::ios::out | std::ios::binary);
+            fs.seekg((std::streamoff)(kQ4SlabDeltaHeaderBytes + 8 + ct.size() * 4 + 12));
+            char c = 0;
+            fs.read(&c, 1);
+            c ^= 0x5A;
+            fs.seekp((std::streamoff)(kQ4SlabDeltaHeaderBytes + 8 + ct.size() * 4 + 12));
+            fs.write(&c, 1);
+            fs.flush();
+        }
+        CHECK(throws_containing([&] { (void)load_q4_slab_snapshot_delta(p, *parent); }, "CRC"));
+    }
+    {
+        auto p = copy_delta("truncated.q4sld");
+        std::filesystem::resize_file(p, std::filesystem::file_size(p) - 1);
+        CHECK(throws_containing([&] { (void)load_q4_slab_snapshot_delta(p, *parent); }, "size"));
+    }
+    {
+        auto p = copy_delta("bad_hcrc.q4sld");
+        auto hdr = read_delta_header(p);
+        hdr[20] ^= 0x01;
+        std::fstream out(p, std::ios::in | std::ios::out | std::ios::binary);
+        out.seekp(0);
+        out.write(reinterpret_cast<const char*>(hdr.data()), (std::streamsize)hdr.size());
+        out.flush();
+        CHECK(throws_containing([&] { (void)load_q4_slab_snapshot_delta(p, *parent); }, "header CRC"));
+    }
+    auto tamper_header = [&](const std::string& name, auto fn) {
+        auto p = copy_delta(name);
+        auto hdr = read_delta_header(p);
+        fn(hdr);
+        rewrite_delta_header_crc(p, hdr);
+        return p;
+    };
+    {
+        auto p = tamper_header("pinned_flag.q4sld", [](std::vector<uint8_t>& h) { h[81] = 1; });
+        CHECK(throws_containing([&] { (void)load_q4_slab_snapshot_delta(p, *parent); }, "Fail-closed"));
+    }
+    {
+        auto p = tamper_header("reserved.q4sld", [](std::vector<uint8_t>& h) { h[200] = 7; });
+        CHECK(throws_containing([&] { (void)load_q4_slab_snapshot_delta(p, *parent); }, "reserved"));
+    }
+    {
+        auto p = tamper_header("bad_origin.q4sld", [](std::vector<uint8_t>& h) { h[80] = 2; });
+        CHECK(throws_containing([&] { (void)load_q4_slab_snapshot_delta(p, *parent); }, "Fail-closed"));
+    }
+    {
+        auto p = tamper_header("bad_shared.q4sld", [](std::vector<uint8_t>& h) { put_u32_le(h, 132, 1); });
+        CHECK(throws_containing([&] { (void)load_q4_slab_snapshot_delta(p, *parent); }, "shared_full_blocks"));
+    }
+    {
+        auto p = tamper_header("bad_depth.q4sld", [](std::vector<uint8_t>& h) { put_u32_le(h, 136, 0); });
+        CHECK(throws_containing([&] { (void)load_q4_slab_snapshot_delta(p, *parent); }, "chain_depth"));
+    }
+    {
+        auto p = tamper_header("bad_parent_count.q4sld", [](std::vector<uint8_t>& h) {
+            put_u32_le(h, 120, 2048);
+            put_u32_le(h, 132, 2);
+        });
+        const std::vector<int32_t> wrong_pt = delta_tokens(2049, 100);
+        CHECK(throws_containing([&] { (void)load_q4_slab_snapshot_delta(p, *parent); }, "parent incompatible"));
+    }
+    {
+        auto p = copy_delta("wrong_parent_tokens.q4sld");
+        std::vector<int32_t> wrong = pt;
+        wrong[0] = -42;
+        auto wrong_snap = make_cow_snap(wrong, 11);
+        CHECK(throws_containing([&] { (void)load_q4_slab_snapshot_delta(p, *wrong_snap); },
+                                "strict prefix"));
+    }
+    {
+        auto p = copy_delta("wrong_parent_geom.q4sld");
+        auto g = make_cow_snap(pt, 11);
+        g->hidden_size = 16;
+        CHECK(throws_containing([&] { (void)load_q4_slab_snapshot_delta(p, *g); }, "parent incompatible"));
+    }
+    {
+        auto p = copy_delta("wrong_parent_blocks.q4sld");
+        auto b = make_cow_snap(pt, 11);
+        b->snap.k_cache[0].blocks.pop_back();
+        CHECK(throws_containing([&] { (void)load_q4_slab_snapshot_delta(p, *b); }, "Fail-closed"));
+    }
+    (void)pkey;
+}
+
+void test_delta_cache_chain_resident_and_disk() {
+    TempDir td;
+    auto parent = make_cow_snap(delta_tokens(2050, 100), 11);
+    auto c1 = make_cow_snap(delta_tokens(3100, 100), 11);
+    auto c2 = make_cow_snap(delta_tokens(4150, 100), 11);
+    auto c3 = make_cow_snap(delta_tokens(5200, 100), 11);
+    auto c4 = make_cow_snap(delta_tokens(6250, 100), 11);
+    const std::vector<int32_t> t1 = c1->tokens;
+    const std::vector<int32_t> t2 = c2->tokens;
+    const std::vector<int32_t> t3 = c3->tokens;
+    const std::vector<int32_t> t4 = c4->tokens;
+    const std::vector<int32_t> tp = parent->tokens;
+    const std::string kp = q4_slab_snapshot_cache_key_hex(tp);
+    const std::string k1 = q4_slab_snapshot_cache_key_hex(t1);
+    const std::string k2 = q4_slab_snapshot_cache_key_hex(t2);
+    const std::string k3 = q4_slab_snapshot_cache_key_hex(t3);
+    const std::string k4 = q4_slab_snapshot_cache_key_hex(t4);
+    const size_t ent = std::max(q4_slab_snapshot_cache_entry_bytes(*parent),
+                                q4_slab_snapshot_cache_entry_bytes(*c1)) * 16;
+    auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+    {
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.store(parent, true));
+        CHECK(cache.disk_full_entries() == 1 && cache.disk_delta_entries() == 0);
+        CHECK(std::filesystem::exists(td.path + "/" + kp + ".q4sl"));
+        CHECK(!std::filesystem::exists(td.path + "/" + kp + ".q4sld"));
+        const size_t parent_file = (size_t)std::filesystem::file_size(td.path + "/" + kp + ".q4sl");
+        CHECK(cache.disk_bytes() == parent_file);
+        CHECK(cache.store(c1, true));
+        CHECK(cache.disk_full_entries() == 1 && cache.disk_delta_entries() == 1);
+        CHECK(std::filesystem::exists(td.path + "/" + k1 + ".q4sld"));
+        CHECK(!std::filesystem::exists(td.path + "/" + k1 + ".q4sl"));
+        const size_t c1_file = (size_t)std::filesystem::file_size(td.path + "/" + k1 + ".q4sld");
+        CHECK(c1_file < slab_snapshot_cache_detail::snapshot_file_bytes(*c1));
+        CHECK(cache.disk_delta_bytes() == c1_file);
+        CHECK(cache.disk_bytes() == parent_file + c1_file);
+        CHECK(cache.delta_disk_writes() == 1 && cache.full_disk_writes() == 1);
+        const int fd = ::open((td.path + "/" + k1 + ".q4sld").c_str(), O_RDONLY);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            const auto h = read_q4_slab_delta_header_from_fd(fd, td.path + "/" + k1 + ".q4sld");
+            ::close(fd);
+            CHECK(h.parent_token_count == (uint32_t)tp.size());
+            CHECK(h.shared_full_blocks == (uint32_t)(tp.size() / 1024));
+            CHECK(h.chain_depth == 1);
+            CHECK(sha256_hex(h.parent_key) == kp);
+        }
+        // Depth 2..4 chain (each step crosses a 1024-token boundary so the best parent is deeper).
+        CHECK(cache.store(c2, true));
+        CHECK(cache.store(c3, true));
+        CHECK(cache.store(c4, true));
+        CHECK(cache.disk_full_entries() == 1 && cache.disk_delta_entries() == 4);
+        auto check_depth = [&](const std::string& k, uint32_t depth, const std::string& parent_k) {
+            const std::string p = td.path + "/" + k + ".q4sld";
+            if (!std::filesystem::exists(p)) return false;
+            const int f = ::open(p.c_str(), O_RDONLY);
+            if (f < 0) return false;
+            const auto h = read_q4_slab_delta_header_from_fd(f, p);
+            ::close(f);
+            return h.chain_depth == depth && sha256_hex(h.parent_key) == parent_k;
+        };
+        CHECK(check_depth(k2, 2, k1));
+        CHECK(check_depth(k3, 3, k2));
+        CHECK(check_depth(k4, 4, k3));
+    }
+    // Restart: both layouts scanned; recursive parent disk load returns exact bytes.
+    {
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.disk_entries() == 5);
+        CHECK(cache.disk_full_entries() == 1 && cache.disk_delta_entries() == 4);
+        cache.clear_memory();
+        auto hit = cache.find_exact(t1);
+        CHECK(hit && hit->tokens == t1 && hit->prefill_logits == c1->prefill_logits);
+        CHECK(hit && hit->snap.ple_conv_ring == c1->snap.ple_conv_ring);
+        CHECK(hit && hit->snap.S_state == c1->snap.S_state);
+        CHECK(cache.memory_entries() == 1); // transient parent not inserted into RAM
+        const auto same_cow = [&](const std::vector<Q4CowBuf>& a, const std::vector<Q4CowBuf>& b) {
+            if (a.size() != b.size()) return false;
+            for (size_t l = 0; l < a.size(); ++l) {
+                if (a[l].block_bytes != b[l].block_bytes || a[l].total_bytes != b[l].total_bytes ||
+                    a[l].blocks.size() != b[l].blocks.size()) return false;
+                for (size_t i = 0; i < a[l].blocks.size(); ++i) {
+                    if (a[l].blocks[i]->size() != b[l].blocks[i]->size() ||
+                        std::memcmp(a[l].blocks[i]->data(), b[l].blocks[i]->data(),
+                                    a[l].blocks[i]->size()) != 0) return false;
+                }
+            }
+            return true;
+        };
+        CHECK(hit && same_cow(hit->snap.k_cache, c1->snap.k_cache));
+        CHECK(hit && same_cow(hit->snap.v_cache, c1->snap.v_cache));
+        CHECK(hit && same_cow(hit->snap.k_scale, c1->snap.k_scale));
+        CHECK(hit && same_cow(hit->snap.v_scale, c1->snap.v_scale));
+        CHECK(hit && same_cow(hit->snap.idx_k_pool, c1->snap.idx_k_pool));
+        // Loading parent afterwards dedups blocks against resident child.
+        auto ph = cache.find_exact(tp);
+        CHECK(ph && ph->tokens == tp);
+        CHECK(ph && hit && ph->snap.k_cache[0].blocks[0].get() ==
+                  hit->snap.k_cache[0].blocks[0].get());
+        // Depth-4 recursive load works and chains through all four delta files.
+        cache.clear_memory();
+        auto hit4 = cache.find_exact(t4);
+        CHECK(hit4 && hit4->tokens == t4 && hit4->prefill_logits == c4->prefill_logits);
+        CHECK(hit4 && same_cow(hit4->snap.idx_k_pool, c4->snap.idx_k_pool));
+        CHECK(cache.memory_entries() == 1);
+        // Resident grandparent fast path: load c1, then load c4 with c1 in RAM (depth 2/3 fds pinned).
+        cache.clear_memory();
+        auto hc1 = cache.find_exact(t1);
+        CHECK(hc1 != nullptr);
+        auto p4 = cache.preview_exact(t4);
+        CHECK(p4.delta_layout() && p4.chain_depth == 4);
+        auto ticket4 = cache.start_load(p4);
+        auto loaded4 = ticket4.wait();
+        CHECK(loaded4 && loaded4->tokens == t4);
+        CHECK(hc1 && loaded4 && hc1->snap.k_cache[0].blocks[0].get() ==
+                                  loaded4->snap.k_cache[0].blocks[0].get());
+        CHECK(hc1 && loaded4 && hc1->snap.k_cache[0].blocks[2].get() ==
+                                  loaded4->snap.k_cache[0].blocks[2].get());
+    }
+    // Resident parent fast path: corrupt parent on disk after it is resident in RAM; child delta load
+    // must use the resident shared_ptr blocks without reading parent disk bytes.
+    {
+        TempDir rd;
+        auto rcfg = delta_disk_cfg(rd.path, 4, ent, 8, 64ULL << 20, true, 4);
+        {
+            Q4SlabSnapshotCache seed(rcfg);
+            CHECK(seed.store(parent, true));
+            CHECK(seed.store(c1, true));
+        }
+        const std::string parent_path = rd.path + "/" + kp + ".q4sl";
+        Q4SlabSnapshotCache cache(rcfg);
+        auto ph = cache.find_exact(tp);
+        CHECK(ph && ph->tokens == tp);
+        // Corrupt parent on disk after it is resident; child delta load must not read parent file.
+        {
+            std::ofstream bad(parent_path, std::ios::binary | std::ios::trunc);
+            bad << "corrupt-parent-file";
+        }
+        auto ch = cache.find_exact(t1);
+        CHECK(ch && ch->tokens == t1 && ch->prefill_logits == c1->prefill_logits);
+        CHECK(ch && ph->snap.k_cache[0].blocks[0].get() == ch->snap.k_cache[0].blocks[0].get());
+        CHECK(ch && ph->snap.k_cache[0].blocks[1].get() == ch->snap.k_cache[0].blocks[1].get());
+        CHECK(ch && ph->snap.idx_k_pool[0].blocks[0].get() == ch->snap.idx_k_pool[0].blocks[0].get());
+        CHECK(ch && ph->snap.k_cache[0].blocks.back().get() != ch->snap.k_cache[0].blocks.back().get());
+        const size_t shared_bytes = (size_t)(tp.size() / 1024) *
+            (parent->snap.k_cache[0].block_bytes + parent->snap.v_cache[0].block_bytes +
+             parent->snap.k_scale[0].block_bytes + parent->snap.v_scale[0].block_bytes +
+             parent->snap.idx_k_pool[0].block_bytes);
+        const size_t expected = q4_slab_snapshot_cache_entry_bytes(*ph) +
+                                q4_slab_snapshot_cache_entry_bytes(*ch) - shared_bytes;
+        CHECK(cache.memory_entries() == 2);
+        CHECK(cache.memory_bytes() == expected);
+        // With parent evicted from RAM the missing/corrupt disk parent fails closed.
+        cache.clear_memory();
+        CHECK(throws_containing([&] { (void)cache.find_exact(t1); }, "Fail-closed"));
+    }
+    // Chain depths 1..2 under max_depth=2 and fallback full when depth cap makes no deeper parent eligible.
+    {
+        TempDir cd;
+        auto ccfg = delta_disk_cfg(cd.path, 4, ent * 2, 8, 64ULL << 20, true, 2);
+        auto c3 = make_cow_snap(delta_tokens(5200, 100), 11);
+        auto huge = make_cow_snap(delta_tokens(21000, 100), 11);
+        const std::string kh = q4_slab_snapshot_cache_key_hex(huge->tokens);
+        Q4SlabSnapshotCache cache(ccfg);
+        CHECK(cache.store(parent, true)); // full root
+        CHECK(cache.store(c1, true));     // delta depth 1
+        CHECK(cache.store(c2, true));     // delta depth 2
+        CHECK(cache.disk_delta_entries() == 2);
+        CHECK(cache.store(c3, true));     // best parent c2 depth2 would exceed cap; c1 depth1 eligible (depth2)
+        CHECK(cache.disk_delta_entries() == 3);
+        const std::string k3 = q4_slab_snapshot_cache_key_hex(c3->tokens);
+        CHECK(std::filesystem::exists(cd.path + "/" + k3 + ".q4sld"));
+        const int fd = ::open((cd.path + "/" + k3 + ".q4sld").c_str(), O_RDONLY);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            const auto h = read_q4_slab_delta_header_from_fd(fd, cd.path + "/" + k3 + ".q4sld");
+            ::close(fd);
+            CHECK(h.chain_depth == 2);
+            CHECK(sha256_hex(h.parent_key) == k1); // c1 as parent (c2 depth 2 rejected)
+        }
+        const uint64_t fb_before = cache.delta_fallbacks();
+        CHECK(cache.store(huge, true)); // eligible ancestors fail savings threshold / depth cap -> full
+        CHECK(std::filesystem::exists(cd.path + "/" + kh + ".q4sl"));
+        CHECK(!std::filesystem::exists(cd.path + "/" + kh + ".q4sld"));
+        CHECK(cache.delta_fallbacks() == fb_before + 1);
+        // Restart verifies max_depth=2 chain validation and exact restore of depth-2 delta.
+        Q4SlabSnapshotCache reopen(ccfg);
+        CHECK(reopen.disk_delta_entries() == 3);
+        auto hit3 = reopen.find_exact(c3->tokens);
+        CHECK(hit3 && hit3->tokens == c3->tokens && hit3->prefill_logits == c3->prefill_logits);
+        auto hit2 = reopen.find_exact(t2);
+        CHECK(hit2 && hit2->tokens == t2);
+    }
+    (void)k2;
+}
+
+struct CondGate {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool armed = false;
+    bool entered = false;
+    bool released = true;
+    void arm() {
+        std::lock_guard<std::mutex> lk(mu);
+        armed = true;
+        entered = false;
+        released = false;
+    }
+    void operator()() {
+        std::unique_lock<std::mutex> lk(mu);
+        if (!armed) return;
+        armed = false;
+        entered = true;
+        cv.notify_all();
+        cv.wait(lk, [&] { return released; });
+    }
+    void wait_entered() {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return entered; });
+    }
+    void release() {
+        std::lock_guard<std::mutex> lk(mu);
+        released = true;
+        cv.notify_all();
+    }
+};
+
+void test_delta_disabled_and_startup_fail_closed() {
+    const std::vector<int32_t> tp = delta_tokens(2050, 100);
+    const std::vector<int32_t> t1 = delta_tokens(3100, 100);
+    const std::vector<int32_t> t2 = delta_tokens(4150, 100);
+    auto parent = make_cow_snap(tp, 11);
+    auto c1 = make_cow_snap(t1, 11);
+    auto c2 = make_cow_snap(t2, 11);
+    const std::string kp = q4_slab_snapshot_cache_key_hex(tp);
+    const std::string k1 = q4_slab_snapshot_cache_key_hex(t1);
+    const std::string k2 = q4_slab_snapshot_cache_key_hex(t2);
+    const size_t ent = q4_slab_snapshot_cache_entry_bytes(*c1) * 4;
+
+    // Delta off: legacy .q4sl only, .q4sld files ignored, legacy temp cleanup unchanged.
+    {
+        TempDir td;
+        auto cfg = disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true);
+        {
+            Q4SlabSnapshotCache cache(cfg);
+            CHECK(cache.store(parent, true));
+            CHECK(cache.store(c1, true));
+            CHECK(cache.disk_entries() == 2);
+            CHECK(cache.disk_full_entries() == 2 && cache.disk_delta_entries() == 0);
+            CHECK(std::filesystem::exists(td.path + "/" + kp + ".q4sl"));
+            CHECK(std::filesystem::exists(td.path + "/" + k1 + ".q4sl"));
+            CHECK(!std::filesystem::exists(td.path + "/" + k1 + ".q4sld"));
+            CHECK(std::filesystem::file_size(td.path + "/" + k1 + ".q4sl") ==
+                  slab_snapshot_cache_detail::snapshot_file_bytes(*c1));
+            CHECK(cache.full_disk_writes() == 2 && cache.delta_disk_writes() == 0);
+            CHECK(cache.disk_bytes() ==
+                  std::filesystem::file_size(td.path + "/" + kp + ".q4sl") +
+                  std::filesystem::file_size(td.path + "/" + k1 + ".q4sl"));
+        }
+        {
+            std::ofstream(td.path + "/unknown.q4sld") << "opaque delta ignored";
+            std::ofstream(td.path + "/" + k1 + ".q4sld.tmp.77") << "tmp ignored";
+            std::ofstream(td.path + "/" + k1 + ".q4sl.tmp.77") << "tmp cleaned";
+        }
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.disk_entries() == 2 && cache.disk_delta_entries() == 0);
+        CHECK(!std::filesystem::exists(td.path + "/" + k1 + ".q4sl.tmp.77"));
+        CHECK(std::filesystem::exists(td.path + "/unknown.q4sld"));
+        CHECK(std::filesystem::exists(td.path + "/" + k1 + ".q4sld.tmp.77"));
+    }
+    // A delta-enabled directory remains rollback-safe: delta-off scan sees only .q4sl parents,
+    // ignores .q4sld children and does not delete them.
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        {
+            Q4SlabSnapshotCache cache(cfg);
+            CHECK(cache.store(parent, true));
+            CHECK(cache.store(c1, true));
+            CHECK(cache.disk_delta_entries() == 1);
+            CHECK(std::filesystem::exists(td.path + "/" + k1 + ".q4sld"));
+        }
+        auto off = disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true);
+        Q4SlabSnapshotCache legacy(off);
+        CHECK(legacy.disk_entries() == 1 && legacy.disk_delta_entries() == 0);
+        CHECK(legacy.find_exact(tp) != nullptr);
+        CHECK(legacy.find_exact(t1) == nullptr);
+        CHECK(std::filesystem::exists(td.path + "/" + k1 + ".q4sld"));
+    }
+    // Delta scan temp cleanup removes both .q4sl.tmp.* and .q4sld.tmp.*.
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        save_q4_slab_snapshot(td.path + "/" + kp + ".q4sl", *parent);
+        std::ofstream(td.path + "/" + k1 + ".q4sl.tmp.123") << "tmp";
+        std::ofstream(td.path + "/" + k1 + ".q4sld.tmp.456") << "tmp";
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.disk_entries() == 1);
+        CHECK(!std::filesystem::exists(td.path + "/" + k1 + ".q4sl.tmp.123"));
+        CHECK(!std::filesystem::exists(td.path + "/" + k1 + ".q4sld.tmp.456"));
+    }
+    // Missing parent (orphan delta) fails closed when delta is enabled.
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        {
+            Q4SlabSnapshotCache cache(cfg);
+            CHECK(cache.store(parent, true));
+            CHECK(cache.store(c1, true));
+            CHECK(cache.disk_delta_entries() == 1);
+        }
+        std::filesystem::remove(td.path + "/" + kp + ".q4sl");
+        CHECK(throws_containing([&] { Q4SlabSnapshotCache cache(cfg); }, "Fail-closed"));
+    }
+    // Startup max-depth limit is enforced fail-closed on existing chains.
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        {
+            Q4SlabSnapshotCache cache(cfg);
+            CHECK(cache.store(parent, true));
+            CHECK(cache.store(c1, true));
+            CHECK(cache.store(c2, true));
+            CHECK(cache.disk_delta_entries() == 2);
+        }
+        auto cfg1 = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 1);
+        CHECK(throws_containing([&] { Q4SlabSnapshotCache cache(cfg1); }, "depth"));
+    }
+    // Corrupt parent payload: metadata scan succeeds, recursive delta load fails closed on CRC.
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        {
+            Q4SlabSnapshotCache cache(cfg);
+            CHECK(cache.store(parent, true));
+            CHECK(cache.store(c1, true));
+        }
+        const std::string ppath = td.path + "/" + kp + ".q4sl";
+        const std::streamoff off =
+            (std::streamoff)(kQ4SlabSnapshotHeaderBytes + 8 + tp.size() * 4 + 8 + 1);
+        {
+            std::fstream fs(ppath, std::ios::in | std::ios::out | std::ios::binary);
+            fs.seekg(off);
+            char c = 0;
+            fs.read(&c, 1);
+            c ^= 0x5A;
+            fs.seekp(off);
+            fs.write(&c, 1);
+            fs.flush();
+        }
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.disk_entries() == 2);
+        CHECK(throws_containing([&] { (void)cache.find_exact(t1); }, "CRC"));
+        CHECK(cache.memory_entries() == 0);
+    }
+    // Corrupt/tampered delta header with recomputed CRC fails closed at startup.
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        {
+            Q4SlabSnapshotCache cache(cfg);
+            CHECK(cache.store(parent, true));
+            CHECK(cache.store(c1, true));
+        }
+        const std::string cpath = td.path + "/" + k1 + ".q4sld";
+        auto hdr = read_delta_header(cpath);
+        for (size_t i = 0; i < 32; ++i) hdr[88 + i] = 0xAB;
+        rewrite_delta_header_crc(cpath, hdr);
+        CHECK(throws_containing([&] { Q4SlabSnapshotCache cache(cfg); }, "Fail-closed"));
+        // Restore valid header by re-saving child delta via a temporary valid directory seed.
+        {
+            TempDir seed;
+            auto scfg = delta_disk_cfg(seed.path, 4, ent, 8, 64ULL << 20, true, 4);
+            Q4SlabSnapshotCache sc(scfg);
+            CHECK(sc.store(parent, true));
+            CHECK(sc.store(c1, true));
+            std::filesystem::copy_file(seed.path + "/" + k1 + ".q4sld", cpath,
+                                       std::filesystem::copy_options::overwrite_existing);
+        }
+        auto hdr2 = read_delta_header(cpath);
+        put_u32_le(hdr2, 136, 3); // depth 3 but parent is a full depth-0 entry
+        rewrite_delta_header_crc(cpath, hdr2);
+        CHECK(throws_containing([&] { Q4SlabSnapshotCache cache(cfg); }, "Fail-closed"));
+        // Self-parent key is rejected outright by the metadata scan.
+        {
+            TempDir seed;
+            auto scfg = delta_disk_cfg(seed.path, 4, ent, 8, 64ULL << 20, true, 4);
+            Q4SlabSnapshotCache sc(scfg);
+            CHECK(sc.store(parent, true));
+            CHECK(sc.store(c1, true));
+            std::filesystem::copy_file(seed.path + "/" + k1 + ".q4sld", cpath,
+                                       std::filesystem::copy_options::overwrite_existing);
+        }
+        auto hdr3 = read_delta_header(cpath);
+        const Sha256Digest self_key = q4_slab_snapshot_cache_key(t1);
+        std::memcpy(hdr3.data() + 88, self_key.data(), self_key.size());
+        rewrite_delta_header_crc(cpath, hdr3);
+        CHECK(throws_containing([&] { Q4SlabSnapshotCache cache(cfg); }, "parent key equals own key"));
+    }
+    // Header CRC corruption of a delta file fails closed at startup scan.
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        {
+            Q4SlabSnapshotCache cache(cfg);
+            CHECK(cache.store(parent, true));
+            CHECK(cache.store(c1, true));
+        }
+        const std::string cpath = td.path + "/" + k1 + ".q4sld";
+        auto hdr = read_delta_header(cpath);
+        hdr[20] ^= 0x01;
+        std::fstream out(cpath, std::ios::in | std::ios::out | std::ios::binary);
+        out.seekp(0);
+        out.write(reinterpret_cast<const char*>(hdr.data()), (std::streamsize)hdr.size());
+        out.flush();
+        CHECK(throws_containing([&] { Q4SlabSnapshotCache cache(cfg); }, "header CRC"));
+    }
+    // Duplicate key across layouts fails closed at startup.
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        {
+            Q4SlabSnapshotCache cache(cfg);
+            CHECK(cache.store(parent, true));
+            CHECK(cache.store(c1, true));
+        }
+        save_q4_slab_snapshot(td.path + "/" + k1 + ".q4sl", *c1);
+        CHECK(throws_containing([&] { Q4SlabSnapshotCache cache(cfg); }, "duplicate"));
+    }
+    // Pinned base is always full; unpinned final snapshot can be a delta child of it.
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        cfg.system_map = 1;
+        cfg.max_m1_suffix = 1536;
+        const std::vector<int32_t> bt = delta_tokens(2112, 500);
+        const std::vector<int32_t> ft = delta_tokens(2400, 500);
+        auto base = make_cow_snap(bt, 7, Q4SlabSnapshotOrigin::PrefillBatched, 2112);
+        base->pinned_base = true;
+        auto final_snap = make_cow_snap(ft, 7, Q4SlabSnapshotOrigin::PrefillBatched, 2112);
+        const std::string kb = q4_slab_snapshot_cache_key_hex(bt);
+        const std::string kf = q4_slab_snapshot_cache_key_hex(ft);
+        {
+            Q4SlabSnapshotCache cache(cfg);
+            CHECK(cache.store(base, true));
+            CHECK(cache.disk_full_entries() == 1 && cache.disk_delta_entries() == 0);
+            CHECK(std::filesystem::exists(td.path + "/" + kb + ".q4sl"));
+            CHECK(cache.disk_pinned_entries() == 1);
+            CHECK(cache.store(final_snap, true));
+            CHECK(cache.disk_full_entries() == 1 && cache.disk_delta_entries() == 1);
+            CHECK(std::filesystem::exists(td.path + "/" + kf + ".q4sld"));
+            const int fd = ::open((td.path + "/" + kf + ".q4sld").c_str(), O_RDONLY);
+            CHECK(fd >= 0);
+            if (fd >= 0) {
+                const auto h = read_q4_slab_delta_header_from_fd(fd, td.path + "/" + kf + ".q4sld");
+                ::close(fd);
+                CHECK(h.parent_pinned_base && h.parent_origin == Q4SlabSnapshotOrigin::PrefillBatched);
+                CHECK(h.parent_prefill_split == 2112 && h.parent_token_count == 2112);
+                CHECK(h.shared_full_blocks == 2 && h.chain_depth == 1);
+                CHECK(sha256_hex(h.parent_key) == kb);
+            }
+        }
+        {
+            Q4SlabSnapshotCache cache(cfg);
+            CHECK(cache.disk_entries() == 2 && cache.disk_delta_entries() == 1);
+            CHECK(cache.disk_pinned_entries() == 1);
+            auto hit = cache.find_exact(ft);
+            CHECK(hit && hit->tokens == ft && hit->origin == Q4SlabSnapshotOrigin::PrefillBatched &&
+                  hit->prefill_split == 2112 && !hit->pinned_base);
+            CHECK(hit && hit->prefill_logits == final_snap->prefill_logits);
+            auto bh = cache.find_exact(bt);
+            CHECK(bh && bh->pinned_base && bh->prefill_split == 2112 && cache.pinned_entries() == 1);
+        }
+    }
+    // Origin/prefill_split/geometry incompatibility falls back to full; origin1 chains work.
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent * 2, 16, 128ULL << 20, true, 4);
+        auto parent0 = make_cow_snap(tp, 11, Q4SlabSnapshotOrigin::PrefillBatched, 0);
+        auto child1 = make_cow_snap(t1, 11, Q4SlabSnapshotOrigin::SlabSerial, 0);
+        auto p1 = make_cow_snap(tp, 11, Q4SlabSnapshotOrigin::SlabSerial, 0);
+        auto c1o1 = make_cow_snap(t1, 11, Q4SlabSnapshotOrigin::SlabSerial, 0);
+        auto split_child = make_cow_snap(t1, 11, Q4SlabSnapshotOrigin::PrefillBatched, 64);
+        auto geom_child = make_cow_snap(t1, 11, Q4SlabSnapshotOrigin::PrefillBatched, 0);
+        geom_child->hidden_size = 16;
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.store(parent0, true));
+        CHECK(cache.store(child1, true)); // origin mismatch -> full
+        const std::string kco = q4_slab_snapshot_cache_key_hex_for_origin(
+            t1, Q4SlabSnapshotOrigin::SlabSerial);
+        CHECK(std::filesystem::exists(td.path + "/" + kco + ".q4sl"));
+        CHECK(!std::filesystem::exists(td.path + "/" + kco + ".q4sld"));
+        CHECK(cache.store(p1, true)); // origin1 base full
+        const std::string kp1 = q4_slab_snapshot_cache_key_hex_for_origin(
+            tp, Q4SlabSnapshotOrigin::SlabSerial);
+        CHECK(std::filesystem::exists(td.path + "/" + kp1 + ".q4sl"));
+        // storing origin1 c1 again replaces same key: now delta from p1
+        CHECK(cache.store(c1o1, true));
+        CHECK(std::filesystem::exists(td.path + "/" + kco + ".q4sld"));
+        CHECK(!std::filesystem::exists(td.path + "/" + kco + ".q4sl"));
+        const std::string ks = q4_slab_snapshot_cache_key_hex_for_origin(
+            split_child->tokens, Q4SlabSnapshotOrigin::PrefillBatched);
+        CHECK(cache.store(split_child, true)); // split mismatch vs parent0 (split0) -> full
+        CHECK(std::filesystem::exists(td.path + "/" + ks + ".q4sl"));
+        CHECK(!std::filesystem::exists(td.path + "/" + ks + ".q4sld"));
+        auto kg_snap = std::make_shared<Q4SlabSnapshot>(*geom_child);
+        const std::string kg = q4_slab_snapshot_cache_key_hex_for_origin(
+            geom_child->tokens, geom_child->origin);
+        CHECK(cache.store(kg_snap, true)); // geometry mismatch -> full
+        CHECK(std::filesystem::exists(td.path + "/" + kg + ".q4sl"));
+        CHECK(!std::filesystem::exists(td.path + "/" + kg + ".q4sld"));
+        // Exact delta load of origin1 child works across restart.
+        Q4SlabSnapshotCache reopen(cfg);
+        auto hit = reopen.find_exact(t1);
+        CHECK(hit != nullptr);
+        Q4SlabSnapshotCache::PrefixMatch m;
+        const auto probe = delta_tokens(3200, 100);
+        reopen.clear_memory();
+        m = reopen.find_longest_prefix(probe.data(), (int)probe.size(), 1);
+        CHECK(m.snapshot != nullptr && m.prefix_len == (int)t1.size());
+    }
+}
+
+void test_delta_eviction_replacement_and_budget() {
+    const std::vector<int32_t> tp = delta_tokens(2050, 100);
+    const std::vector<int32_t> t1 = delta_tokens(3100, 100);
+    const std::vector<int32_t> t2 = delta_tokens(4150, 100);
+    auto parent = make_cow_snap(tp, 11);
+    auto c1 = make_cow_snap(t1, 11);
+    auto c2 = make_cow_snap(t2, 11);
+    const std::string kp = q4_slab_snapshot_cache_key_hex(tp);
+    const std::string k1 = q4_slab_snapshot_cache_key_hex(t1);
+    const std::string k2 = q4_slab_snapshot_cache_key_hex(t2);
+    const size_t ent = q4_slab_snapshot_cache_entry_bytes(*parent) * 4;
+    const std::vector<int32_t> tu = {901, 902, 903, 904, 905};
+    auto unrelated = make_snap(tu, 33);
+
+    // Leaf-first eviction: a non-leaf parent (even older LRU) is never directly evicted.
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 2, 64ULL << 20, true, 4);
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.store(parent, true));
+        CHECK(cache.store(c1, true));
+        CHECK(cache.disk_entries() == 2 && cache.disk_delta_entries() == 1);
+        // Touch parent so child is LRU, then also check parent-newer untouched.
+        CHECK(cache.find_exact(tp) != nullptr);
+        CHECK(cache.store(unrelated, true));
+        CHECK(cache.disk_entries() == 2);
+        CHECK(std::filesystem::exists(td.path + "/" + kp + ".q4sl"));
+        CHECK(!std::filesystem::exists(td.path + "/" + k1 + ".q4sld"));
+        CHECK(cache.disk_delta_entries() == 0 && cache.disk_full_entries() == 2);
+        CHECK(cache.disk_bytes() == std::filesystem::file_size(td.path + "/" + kp + ".q4sl") +
+                                    std::filesystem::file_size(td.path + "/" +
+                                                               q4_slab_snapshot_cache_key_hex(tu) +
+                                                               ".q4sl"));
+        Q4SlabSnapshotCache reopen(cfg);
+        CHECK(reopen.disk_entries() == 2);
+        CHECK(reopen.find_exact(tp) != nullptr);
+        CHECK(reopen.find_exact(t1) == nullptr);
+    }
+    // Budget counts physical delta bytes (not full logical size); a delta fits a tight byte budget.
+    {
+        TempDir td;
+        auto tmpcfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        {
+            Q4SlabSnapshotCache probe(tmpcfg);
+            CHECK(probe.store(parent, true));
+            CHECK(probe.store(c1, true));
+        }
+        const size_t pfile = std::filesystem::file_size(td.path + "/" + kp + ".q4sl");
+        const size_t cfile = std::filesystem::file_size(td.path + "/" + k1 + ".q4sld");
+        const size_t full_child = slab_snapshot_cache_detail::snapshot_file_bytes(*c1);
+        CHECK(cfile < full_child);
+        TempDir bd;
+        auto cfg = delta_disk_cfg(bd.path, 4, ent, 8, pfile + cfile, true, 4);
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.store(parent, true));
+        CHECK(cache.store(c1, true));
+        CHECK(cache.disk_entries() == 2);
+        CHECK(cache.disk_bytes() == pfile + cfile);
+        CHECK(cache.disk_bytes() < pfile + full_child);
+        Q4SlabSnapshotCache reopen(cfg);
+        CHECK(reopen.disk_entries() == 2 && reopen.disk_delta_entries() == 1);
+        CHECK(reopen.find_exact(t1) != nullptr);
+    }
+    // Pinned base protection: unpinned delta leaf is evicted first; pinned non-leaf base retained.
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 2, 64ULL << 20, true, 4);
+        cfg.system_map = 1;
+        cfg.max_m1_suffix = 1536;
+        const std::vector<int32_t> bt = delta_tokens(2112, 500);
+        const std::vector<int32_t> ft = delta_tokens(2400, 500);
+        auto base = make_cow_snap(bt, 7, Q4SlabSnapshotOrigin::PrefillBatched, 2112);
+        base->pinned_base = true;
+        auto final_snap = make_cow_snap(ft, 7, Q4SlabSnapshotOrigin::PrefillBatched, 2112);
+        const std::string kb = q4_slab_snapshot_cache_key_hex(bt);
+        const std::string kf = q4_slab_snapshot_cache_key_hex(ft);
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.store(base, true));
+        CHECK(cache.store(final_snap, true));
+        CHECK(cache.disk_entries() == 2 && cache.disk_pinned_entries() == 1);
+        CHECK(cache.store(unrelated, true));
+        CHECK(cache.disk_entries() == 2);
+        CHECK(std::filesystem::exists(td.path + "/" + kb + ".q4sl"));
+        CHECK(!std::filesystem::exists(td.path + "/" + kf + ".q4sld"));
+        CHECK(cache.disk_pinned_entries() == 1);
+        Q4SlabSnapshotCache reopen(cfg);
+        CHECK(reopen.disk_entries() == 2 && reopen.disk_pinned_entries() == 1);
+        CHECK(reopen.find_exact(bt) != nullptr);
+    }
+    // Replacement of a key with children cascades descendants first; no orphan/dangling parent.
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        auto parent_new = make_cow_snap(tp, 22);
+        {
+            Q4SlabSnapshotCache cache(cfg);
+            CHECK(cache.store(parent, true));
+            CHECK(cache.store(c1, true));
+            CHECK(cache.disk_entries() == 2 && cache.disk_delta_entries() == 1);
+            CHECK(std::filesystem::exists(td.path + "/" + k1 + ".q4sld"));
+            CHECK(cache.store(parent_new, true)); // same key, different state/logits
+            CHECK(cache.disk_entries() == 1 && cache.disk_delta_entries() == 0);
+            CHECK(std::filesystem::exists(td.path + "/" + kp + ".q4sl"));
+            CHECK(!std::filesystem::exists(td.path + "/" + k1 + ".q4sld"));
+            CHECK(cache.disk_bytes() ==
+                  slab_snapshot_cache_detail::snapshot_file_bytes(*parent_new));
+        }
+        Q4SlabSnapshotCache reopen(cfg);
+        CHECK(reopen.disk_entries() == 1);
+        reopen.clear_memory();
+        auto hit = reopen.find_exact(tp);
+        CHECK(hit && hit->prefill_logits == parent_new->prefill_logits);
+        CHECK(reopen.find_exact(t1) == nullptr);
+    }
+    // Replacement can swap layouts: child written full first, then delta once a parent is committed;
+    // the old .q4sl file is unlinked and the catalog contains exactly one layout file per key.
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.store(c1, true)); // no parent yet -> full
+        CHECK(std::filesystem::exists(td.path + "/" + k1 + ".q4sl"));
+        CHECK(cache.disk_full_entries() == 1 && cache.disk_delta_entries() == 0);
+        CHECK(cache.store(parent, true));
+        CHECK(cache.disk_full_entries() == 2 && cache.disk_delta_entries() == 0);
+        CHECK(cache.store(c1, true)); // now delta from parent replaces full
+        CHECK(std::filesystem::exists(td.path + "/" + k1 + ".q4sld"));
+        CHECK(!std::filesystem::exists(td.path + "/" + k1 + ".q4sl"));
+        CHECK(cache.disk_entries() == 2 && cache.disk_full_entries() == 1 &&
+              cache.disk_delta_entries() == 1);
+        Q4SlabSnapshotCache reopen(cfg);
+        CHECK(reopen.disk_entries() == 2 && reopen.disk_delta_entries() == 1);
+        auto hit = reopen.find_exact(t1);
+        CHECK(hit && hit->tokens == t1 && hit->prefill_logits == c1->prefill_logits);
+    }
+    // Tight entry budget at startup cascades leaf evictions safely without leaving orphans.
+    {
+        TempDir td;
+        auto big = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        {
+            Q4SlabSnapshotCache cache(big);
+            CHECK(cache.store(parent, true));
+            CHECK(cache.store(c1, true));
+            CHECK(cache.store(c2, true));
+            CHECK(cache.disk_entries() == 3 && cache.disk_delta_entries() == 2);
+        }
+        auto tight = delta_disk_cfg(td.path, 4, ent, 1, 64ULL << 20, true, 4);
+        Q4SlabSnapshotCache cache(tight);
+        CHECK(cache.disk_entries() == 1 && cache.disk_delta_entries() == 0);
+        CHECK(std::filesystem::exists(td.path + "/" + kp + ".q4sl"));
+        CHECK(!std::filesystem::exists(td.path + "/" + k1 + ".q4sld"));
+        CHECK(!std::filesystem::exists(td.path + "/" + k2 + ".q4sld"));
+        Q4SlabSnapshotCache reopen(tight);
+        CHECK(reopen.disk_entries() == 1);
+        auto hit = reopen.find_exact(tp);
+        CHECK(hit && hit->tokens == tp && hit->prefill_logits == parent->prefill_logits);
+    }
+}
+
+void test_delta_async_parent_protection_and_failures() {
+    const std::vector<int32_t> tp = delta_tokens(2050, 100);
+    const std::vector<int32_t> t1 = delta_tokens(3100, 100);
+    const std::vector<int32_t> t2 = delta_tokens(4150, 100);
+    auto parent = make_cow_snap(tp, 11);
+    auto c1 = make_cow_snap(t1, 11);
+    auto c2 = make_cow_snap(t2, 11);
+    const std::string kp = q4_slab_snapshot_cache_key_hex(tp);
+    const std::string k1 = q4_slab_snapshot_cache_key_hex(t1);
+    const std::string k2 = q4_slab_snapshot_cache_key_hex(t2);
+    const size_t ent = q4_slab_snapshot_cache_entry_bytes(*c1) * 4;
+    const std::vector<int32_t> tu = {911, 912, 913, 914};
+    auto unrelated = make_snap(tu, 44);
+    const std::string ku = q4_slab_snapshot_cache_key_hex(tu);
+
+    // Parent protection while child async write is in flight; pending job overwrite/cascade safe.
+    {
+        TempDir td;
+        auto gate = std::make_shared<CondGate>();
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 2, 64ULL << 20, false, 4);
+        cfg.disk_write_test_hook = [gate] { (*gate)(); };
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.store(parent, true));
+        cache.flush_disk();
+        CHECK(cache.disk_entries() == 1 && cache.disk_delta_entries() == 0);
+        gate->arm();
+        CHECK(cache.store(c1, true));
+        gate->wait_entered();
+        // While child delta is writing (parent protected), queue unrelated pending write.
+        CHECK(cache.store(unrelated, true));
+        gate->release();
+        cache.flush_disk();
+        // After both writes: parent non-leaf was protected, leaf child evicted for unrelated.
+        CHECK(cache.disk_entries() == 2);
+        CHECK(std::filesystem::exists(td.path + "/" + kp + ".q4sl"));
+        CHECK(std::filesystem::exists(td.path + "/" + ku + ".q4sl"));
+        CHECK(!std::filesystem::exists(td.path + "/" + k1 + ".q4sld"));
+        CHECK(cache.disk_delta_entries() == 0 && cache.disk_full_entries() == 2);
+        Q4SlabSnapshotCache reopen(cfg);
+        CHECK(reopen.disk_entries() == 2);
+        CHECK(reopen.find_exact(tp) != nullptr);
+        CHECK(reopen.find_exact(tu) != nullptr);
+    }
+    // Two sibling deltas queued while worker gated keep parent protected; both commit.
+    {
+        TempDir td;
+        auto gate = std::make_shared<CondGate>();
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, false, 4);
+        cfg.disk_write_test_hook = [gate] { (*gate)(); };
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.store(parent, true));
+        cache.flush_disk();
+        auto c1b = make_cow_snap(delta_tokens(3200, 100), 11);
+        const std::string k1b = q4_slab_snapshot_cache_key_hex(c1b->tokens);
+        gate->arm();
+        CHECK(cache.store(c1, true));
+        gate->wait_entered();
+        CHECK(cache.store(c1b, true)); // pending while worker writing c1; parent protection count 2
+        gate->release();
+        cache.flush_disk();
+        CHECK(cache.disk_entries() == 3 && cache.disk_delta_entries() == 2);
+        CHECK(std::filesystem::exists(td.path + "/" + k1 + ".q4sld"));
+        CHECK(std::filesystem::exists(td.path + "/" + k1b + ".q4sld"));
+        Q4SlabSnapshotCache reopen(cfg);
+        CHECK(reopen.disk_entries() == 3 && reopen.disk_delta_entries() == 2);
+        auto h1 = reopen.find_exact(t1);
+        CHECK(h1 && h1->tokens == t1);
+        reopen.clear_memory();
+        auto h2 = reopen.find_exact(c1b->tokens);
+        CHECK(h2 && h2->tokens == c1b->tokens);
+    }
+    // Pending delta job protection is released when the pending slot is overwritten by a
+    // replacement of the parent; the discarded child is never written, replacement commits.
+    {
+        TempDir td;
+        auto gate = std::make_shared<CondGate>();
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, false, 4);
+        cfg.disk_write_test_hook = [gate] { (*gate)(); };
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.store(parent, true));
+        cache.flush_disk();
+        auto parent_new = make_cow_snap(tp, 22);
+        gate->arm();
+        CHECK(cache.store(unrelated, true)); // worker busy with unrelated, gated in hook
+        gate->wait_entered();
+        CHECK(cache.store(c1, true)); // pending delta protects parent
+        CHECK(cache.store(parent_new, true)); // pending overwrite releases child's parent protection
+        gate->release();
+        cache.flush_disk();
+        CHECK(std::filesystem::exists(td.path + "/" + kp + ".q4sl"));
+        CHECK(!std::filesystem::exists(td.path + "/" + k1 + ".q4sld"));
+        CHECK(cache.disk_delta_entries() == 0);
+        Q4SlabSnapshotCache reopen(cfg);
+        CHECK(reopen.disk_entries() == 2);
+        reopen.clear_memory();
+        auto hit = reopen.find_exact(tp);
+        CHECK(hit && hit->prefill_logits == parent_new->prefill_logits);
+        CHECK(reopen.find_exact(t1) == nullptr);
+    }
+    // Parent must be committed in disk catalog, not merely pending: a child stored while the parent
+    // async write is blocked in flight falls back to a full .q4sl.
+    {
+        TempDir td;
+        auto gate = std::make_shared<CondGate>();
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, false, 4);
+        cfg.disk_write_test_hook = [gate] { (*gate)(); };
+        Q4SlabSnapshotCache cache(cfg);
+        gate->arm();
+        CHECK(cache.store(parent, true));
+        gate->wait_entered();
+        CHECK(cache.disk_entries() == 0); // parent not committed yet
+        CHECK(cache.store(c1, true));
+        gate->release();
+        cache.flush_disk();
+        CHECK(cache.disk_entries() == 2);
+        CHECK(cache.disk_delta_entries() == 0 && cache.disk_full_entries() == 2);
+        CHECK(std::filesystem::exists(td.path + "/" + kp + ".q4sl"));
+        CHECK(std::filesystem::exists(td.path + "/" + k1 + ".q4sl"));
+        CHECK(!std::filesystem::exists(td.path + "/" + k1 + ".q4sld"));
+        Q4SlabSnapshotCache reopen(cfg);
+        CHECK(reopen.disk_entries() == 2 && reopen.disk_delta_entries() == 0);
+    }
+    // Async delta write failure registers no catalog state and leaves no temp/orphan.
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, false, 4);
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.store(parent, true));
+        cache.flush_disk();
+        CHECK(::mkdir((td.path + "/" + k1 + ".q4sld").c_str(), 0755) == 0);
+        CHECK(cache.store(c1, true));
+        cache.flush_disk();
+        CHECK(cache.disk_entries() == 1 && cache.disk_delta_entries() == 0);
+        CHECK(cache.disk_bytes() ==
+              std::filesystem::file_size(td.path + "/" + kp + ".q4sl"));
+        int tmp_count = 0;
+        for (const auto& e : std::filesystem::directory_iterator(td.path)) {
+            if (e.path().filename().string().find(".tmp.") != std::string::npos) ++tmp_count;
+        }
+        CHECK(tmp_count == 0);
+        std::filesystem::remove(td.path + "/" + k1 + ".q4sld"); // remove the blocking directory
+        Q4SlabSnapshotCache reopen(cfg);
+        CHECK(reopen.disk_entries() == 1);
+    }
+    // Sync delta write failure throws fail-closed, leaves no catalog/temp state.
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.store(parent, true));
+        CHECK(::mkdir((td.path + "/" + k1 + ".q4sld").c_str(), 0755) == 0);
+        CHECK(throws_containing([&] { cache.store(c1, true); }, "Fail-closed"));
+        CHECK(cache.disk_entries() == 1 && cache.disk_delta_entries() == 0);
+        CHECK(cache.disk_bytes() == std::filesystem::file_size(td.path + "/" + kp + ".q4sl"));
+    }
+    (void)k2;
+}
+
+void test_delta_preview_ticket_overlap() {
+    const std::vector<int32_t> tp = delta_tokens(2050, 100);
+    const std::vector<int32_t> t1 = delta_tokens(3100, 100);
+    auto parent = make_cow_snap(tp, 11);
+    auto c1 = make_cow_snap(t1, 11);
+    const std::string kp = q4_slab_snapshot_cache_key_hex(tp);
+    const std::string k1 = q4_slab_snapshot_cache_key_hex(t1);
+    const size_t ent = q4_slab_snapshot_cache_entry_bytes(*c1) * 4;
+
+    // Preview/ticket for a delta: recursive parent load when parent is not resident; idempotent wait.
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        {
+            Q4SlabSnapshotCache seed(cfg);
+            CHECK(seed.store(parent, true));
+            CHECK(seed.store(c1, true));
+        }
+        Q4SlabSnapshotCache cache(cfg);
+        auto p = cache.preview_exact(t1);
+        CHECK(p.matched() && p.has_disk_match() && p.has_open_fd() && p.delta_layout());
+        CHECK(p.tokens == t1 && p.key_hex == k1 && p.filename == k1 + ".q4sld");
+        CHECK(p.parent_key == kp && p.chain_depth == 1 && p.shared_full_blocks == 2);
+        CHECK(p.origin == Q4SlabSnapshotOrigin::PrefillBatched && p.prefill_split == 0 &&
+              !p.pinned_base);
+        CHECK(cache.memory_entries() == 0);
+        auto ticket = cache.start_load(p);
+        CHECK(ticket.valid() && ticket.info().layout == slab_snapshot_cache_detail::DiskLayout::Delta);
+        CHECK(ticket.info().parent_key == kp && ticket.info().chain_depth == 1);
+        auto snap = ticket.wait();
+        CHECK(snap && snap->tokens == t1 && snap->prefill_logits == c1->prefill_logits);
+        CHECK(cache.memory_entries() == 1);
+        CHECK(cache.memory_bytes() == q4_slab_snapshot_cache_entry_bytes(*snap));
+        auto snap2 = ticket.wait();
+        CHECK(snap2.get() == snap.get());
+        CHECK(cache.memory_entries() == 1);
+    }
+    // Parent resident fast path through preview/ticket shares prefix block pointers.
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        {
+            Q4SlabSnapshotCache seed(cfg);
+            CHECK(seed.store(parent, true));
+            CHECK(seed.store(c1, true));
+        }
+        Q4SlabSnapshotCache cache(cfg);
+        auto ph = cache.find_exact(tp);
+        CHECK(ph != nullptr);
+        auto p = cache.preview_exact(t1);
+        CHECK(p.delta_layout() && p.parent_key == kp);
+        auto t = cache.start_load(p);
+        auto ch = t.wait();
+        CHECK(ch && ch->tokens == t1 && ph->snap.k_cache[0].blocks[0].get() ==
+                                            ch->snap.k_cache[0].blocks[0].get());
+        CHECK(ph->snap.v_cache[0].blocks[1].get() == ch->snap.v_cache[0].blocks[1].get());
+        CHECK(ph->snap.k_cache[0].blocks.back().get() != ch->snap.k_cache[0].blocks.back().get());
+        CHECK(cache.memory_entries() == 2);
+    }
+    // Corrupt delta payload CRC fails closed on wait() and leaves memory untouched.
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        {
+            Q4SlabSnapshotCache seed(cfg);
+            CHECK(seed.store(parent, true));
+            CHECK(seed.store(c1, true));
+        }
+        const std::string cpath = td.path + "/" + k1 + ".q4sld";
+        {
+            std::fstream fs(cpath, std::ios::in | std::ios::out | std::ios::binary);
+            fs.seekg((std::streamoff)(kQ4SlabDeltaHeaderBytes + 8 + t1.size() * 4 + 12));
+            char c = 0;
+            fs.read(&c, 1);
+            c ^= 0x33;
+            fs.seekp((std::streamoff)(kQ4SlabDeltaHeaderBytes + 8 + t1.size() * 4 + 12));
+            fs.write(&c, 1);
+            fs.flush();
+        }
+        Q4SlabSnapshotCache cache(cfg);
+        auto p = cache.preview_exact(t1);
+        CHECK(p.has_disk_match() && p.has_open_fd());
+        auto t = cache.start_load(p);
+        CHECK(throws_containing([&] { (void)t.wait(); }, "CRC"));
+        CHECK(cache.memory_entries() == 0 && cache.memory_bytes() == 0);
+    }
+    // Previewed inode fd race safety: unlink/replace child after preview still loads pinned bytes;
+    // recursive parent fd opened in start_load remains valid even if parent is unlinked while gated.
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        {
+            Q4SlabSnapshotCache seed(cfg);
+            CHECK(seed.store(parent, true));
+            CHECK(seed.store(c1, true));
+        }
+        auto gate = std::make_shared<CondGate>();
+        cfg.disk_load_test_hook = [gate] { (*gate)(); };
+        Q4SlabSnapshotCache cache(cfg);
+        auto p = cache.preview_exact(t1);
+        CHECK(p.has_disk_match() && p.has_open_fd());
+        auto c1_new = make_cow_snap(t1, 22);
+        Q4SlabDeltaParentInfo pi;
+        pi.parent_key = q4_slab_snapshot_cache_key(tp);
+        pi.parent_token_count = (uint32_t)tp.size();
+        pi.parent_origin = parent->origin;
+        pi.parent_prefill_split = parent->prefill_split;
+        pi.parent_pinned_base = parent->pinned_base;
+        pi.shared_full_blocks = (uint32_t)(tp.size() / 1024);
+        pi.chain_depth = 1;
+        save_q4_slab_snapshot_delta(td.path + "/" + k1 + ".q4sld", *c1_new, pi, tp);
+        gate->arm();
+        auto t = cache.start_load(p);
+        gate->wait_entered();
+        std::filesystem::remove(td.path + "/" + kp + ".q4sl");
+        std::filesystem::remove(td.path + "/" + k1 + ".q4sld");
+        gate->release();
+        auto snap = t.wait();
+        CHECK(snap && snap->tokens == t1 && snap->prefill_logits == c1->prefill_logits);
+        CHECK(cache.memory_entries() == 1);
+    }
+    // Eviction of the delta child while its load is gated: opened fds keep bytes valid; catalog settles.
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 2, 64ULL << 20, true, 4);
+        {
+            Q4SlabSnapshotCache seed(cfg);
+            CHECK(seed.store(parent, true));
+            CHECK(seed.store(c1, true));
+        }
+        auto gate = std::make_shared<CondGate>();
+        cfg.disk_load_test_hook = [gate] { (*gate)(); };
+        Q4SlabSnapshotCache cache(cfg);
+        const std::vector<int32_t> tu = {921, 922, 923};
+        auto unrelated = make_snap(tu, 55);
+        const std::string ku = q4_slab_snapshot_cache_key_hex(tu);
+        auto p = cache.preview_exact(t1);
+        CHECK(p.has_disk_match() && p.delta_layout());
+        gate->arm();
+        auto t = cache.start_load(p);
+        gate->wait_entered();
+        CHECK(cache.memory_entries() == 0);
+        CHECK(cache.store(unrelated, true)); // evicts leaf child delta, parent protected
+        CHECK(cache.disk_entries() == 2);
+        CHECK(!std::filesystem::exists(td.path + "/" + k1 + ".q4sld"));
+        CHECK(std::filesystem::exists(td.path + "/" + ku + ".q4sl"));
+        gate->release();
+        auto snap = t.wait();
+        CHECK(snap && snap->tokens == t1 && snap->prefill_logits == c1->prefill_logits);
+        CHECK(cache.memory_entries() == 2);
+    }
+    // Slot/descriptor validation mismatches fail closed.
+    {
+        Q4SlabSnapshotCache::DiskLoadTicket invalid;
+        CHECK(!invalid.valid());
+        CHECK(throws_containing([&] { (void)invalid.wait(); }, "Fail-closed"));
+        Q4SlabSnapshotCache cache(mem_cfg(2, 1ULL << 24));
+        auto c = make_cow_snap(t1, 11);
+        CHECK(cache.store(c, false));
+        auto p = cache.preview_exact(t1);
+        CHECK(p.memory_hit() && !p.delta_layout());
+        CHECK(throws_containing([&] { (void)cache.start_load(p); }, "Fail-closed"));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2179,6 +3529,13 @@ int main() {
     test_preview_races_and_eviction();
     test_preview_accounting_cow_and_budget();
     test_ticket_lifecycle_and_overlap();
+    test_env_delta_parse();
+    test_delta_format_roundtrip_and_validation();
+    test_delta_cache_chain_resident_and_disk();
+    test_delta_disabled_and_startup_fail_closed();
+    test_delta_eviction_replacement_and_budget();
+    test_delta_async_parent_protection_and_failures();
+    test_delta_preview_ticket_overlap();
     std::printf("test_qwen4_slab_snapshot_cache_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
