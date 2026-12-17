@@ -2352,6 +2352,11 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_router_group_m8_= l0_.get_kernel(mod_q4_128_, "qwen4_router_topk8_group_m8");
     k_router_group_m16_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_topk8_group_m16");
     k_router_gemv_m1_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_gemv_topk8_m1");
+    if (env_switch("XE_MOE_ROUTER_M4", false)) {
+        k_router_gemv_grp_m4_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_gemv_topk8_group_m4");
+        if (!k_router_gemv_grp_m4_)
+            throw std::runtime_error("XE_MOE_ROUTER_M4 needs the four-row router. Rebuild with kernels/build_all.sh or unset XE_MOE_ROUTER_M4");
+    }
     k_router_gemv_grp_m8_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_gemv_topk8_group_m8");
     k_router_gemv_grp_m16_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_gemv_topk8_group_m16");
     no_m16_single_pass_ = env_switch("XE_NO_M16_SINGLE_PASS", false);
@@ -2631,6 +2636,13 @@ void Qwen4Engine::load_i8_tier_kernels() {
     k_i8_row_dec_  = l0_.get_kernel(mod_i8_tiers128_, "qwen4_i8_row_decode");
     k_i8_row_dec_nosplit_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_i8_row_decode_nosplit");
     k_i8_row_dec_pf_      = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_i8_row_decode_pf");
+    if (env_switch("XE_I8_DEC_M4", false)) {
+        if (i8_dec_ks_ > 0) throw std::runtime_error("XE_I8_DEC_M4 is incompatible with pipelined INT8 decode");
+        k_i8_row_dec_m4_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_i8_row_decode_m4");
+        k_i8_row_dec_nosplit_m4_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_i8_row_decode_nosplit_m4");
+        if (!k_i8_row_dec_m4_ || !k_i8_row_dec_nosplit_m4_)
+            throw std::runtime_error("XE_I8_DEC_M4 needs both four-row INT8 kernels. Rebuild with kernels/build_all.sh or unset XE_I8_DEC_M4");
+    }
     k_i8_moe_dec_  = l0_.get_kernel(mod_i8_tiers128_, "qwen4_i8_moe_decode");
     k_i8_silu_had_ = l0_.get_kernel(mod_i8_tiers128_, "qwen4_i8_silu_mul_had128");
     k_i8_silu_had_actq8_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_i8_silu_mul_had128_actq8");
@@ -5347,10 +5359,18 @@ void Qwen4Engine::launch_i8_tier_linear(const Q4Linear& lin, void* x, void* out,
                            ks, i8_dec_pfd_);
             } else if (!no_i8_fast_dec && lin.N >= i8tiers::kDecWideN && k_i8_row_dec_nosplit_ != nullptr) {
                 const uint32_t gx = (uint32_t)((lin.N + 127) / 128);
-                l0_.launch(k_i8_row_dec_nosplit_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
+                if (M == 4 && k_i8_row_dec_nosplit_m4_) {
+                    l0_.launch(k_i8_row_dec_nosplit_m4_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
+                } else {
+                    l0_.launch(k_i8_row_dec_nosplit_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
+                }
             } else {
                 const uint32_t gx = (uint32_t)((lin.N + 15) / 16);
-                l0_.launch(k_i8_row_dec_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
+                if (M == 4 && k_i8_row_dec_m4_) {
+                    l0_.launch(k_i8_row_dec_m4_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
+                } else {
+                    l0_.launch(k_i8_row_dec_, gx, gy, 1, 128, 1, 1, xr, lin.q_pack, lin.d_row, out, M, lin.N, lin.K);
+                }
             }
         } else {
             const uint32_t gx = (uint32_t)((lin.N + 15) / 16);
@@ -7058,14 +7078,21 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                                  lw.exp_gate_up.K == H);
         void* rsigns = fuse_x_rot ? (lw.exp_gate_up.signs ? lw.exp_gate_up.signs : signs_by_k_.at(H)) : nullptr;
         void* rx_dst = fuse_x_rot ? d_moe_x_rot_ : nullptr;
-        l0_.launch(k_router_gemv_grp_m8_, 65u, 1u, 1u, 256u, 1u, 1u,
-                   x, lw.router_w, d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_, d_moe_grp_,
-                   d_router_cnt_, rsigns, rx_dst, M, H);
+        // Keep both handles visible to the static kernel ABI check.
+        if (M == 4 && k_router_gemv_grp_m4_) {
+            l0_.launch(k_router_gemv_grp_m4_, 65u, 1u, 1u, 256u, 1u, 1u,
+                       x, lw.router_w, d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_, d_moe_grp_,
+                       d_router_cnt_, rsigns, rx_dst, M, H);
+        } else {
+            l0_.launch(k_router_gemv_grp_m8_, 65u, 1u, 1u, 256u, 1u, 1u,
+                       x, lw.router_w, d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_, d_moe_grp_,
+                       d_router_cnt_, rsigns, rx_dst, M, H);
+        }
         if (moe_debug_env && l0_.active_cl_ == l0_.cmdlist_) {
             uint32_t cnt_val = 0xdeadbeefu;
             l0_.d2h(&cnt_val, d_router_cnt_, sizeof(uint32_t));
             l0_.sync();
-            if (cnt_val != 0u) throw std::runtime_error("Fail-closed: qwen4_router_gemv_topk8_group_m8 left router counter non-zero (" + std::to_string(cnt_val) + ")");
+            if (cnt_val != 0u) throw std::runtime_error("Fail-closed: fused grouped router (M=1..8) left router counter non-zero (" + std::to_string(cnt_val) + ")");
         }
         if (fuse_x_rot) x_rot_ready = true;
     } else {

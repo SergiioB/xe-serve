@@ -111,13 +111,13 @@ TARGETS = [
          "hf_tq_decode", "hf_tq_dequant", "hf_tq_row_softmax", "hf_tq_lse_merge",
          "mlx_decode",
      )),
-    # 150 = 148 + q4_lora_a_proj_m8_bf16_f32, q4_lora_b_add_bt_m8_f32_bf16.
+    # 151 = 148 + qwen4_router_gemv_topk8_group_m4, q4_lora_a_proj_m8_bf16_f32, q4_lora_b_add_bt_m8_f32_bf16.
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     150, True, None),
+     151, True, None),
     ("qwen4_ops_decode128", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     150, False, (
+     151, False, (
          "qwen4_embed_", "qwen4_hc_combine", "qwen4_hc_silu", "qwen4_hc_up_gate",
          "qwen4_hc_comb_norm_", "qwen4_hc_down_silu_", "qwen4_hc_up_mix_", "qwen4_hc_lr_actq8", "qwen4_hc_down_i8_vnni_dec", "qwen4_hc_up_i8_vnni_dec", "qwen4_lm_head_actq8", "qwen4_lm_head_i8_vnni_dpas",
          "qwen4_bf16_gemv", "qwen4_ple_",
@@ -192,10 +192,10 @@ TARGETS = [
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
     ("qwen4_i8_tiers", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread -ze-opt-large-register-file",
-     48, True, None),
+     50, True, None),
     ("qwen4_i8_tiers_decode128", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     48, False, (
+     50, False, (
          "qwen4_i8_g128_decode", "qwen4_i8_row_decode", "qwen4_i8_row_decode_nosplit", "qwen4_i8_row_decode_pf",
          "qwen4_i8_moe_decode", "qwen4_i8_silu_mul_had128", "qwen4_i8_silu_had128_row_decode", "qwen4_i8_lm_head_row_w8a16",
          "qwen4_silu_mul_fwht128_actq",
@@ -211,16 +211,13 @@ TARGETS = [
     ("qwen4_multislot", "qwen4_multislot.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
      21, True, None),
-    # Native EXL3 MUL1 Xe2 kernels (kernels/qwen4_exl3.cl): all 9 bitrates (b4..b16, incl. fractional b5/b7).
-    # 118 = 12 prep/glue + 9 dense dec + 4 lm_head FP32 dec + 7 MoE dec (grouped M=1..16 + dual gate/up)
-    #     + 6 dense i8 pre + 6 MoE i8 pre + 9 dense f16 pre + 7 MoE 128M f16 pre + 7 MoE 32M 128-GRF f16 pre
-    #     + 21 MoE 128M raw1024 fast H128/fused-SiLU pre (t128/t256/t256_silu x b4..b12)
-    #     + 30 MoE 128M Zero-Bias i8 x u8 fast H128/fused-SiLU pre (t256/t256_silu/t256_silu_row/t512/t512_silu_row x b4..b10)
-    #     + 11 expert-slab grouped MoE decode (1 input rotation + 10 dec b3..b16, DeepSeek-V4.1 VRAM pool)
-    #     + 7 expert-slab grouped MoE prefill (1 INT8 input quantization + 6 Zero-Bias i8 pre b4..b10).
+    # EXL3 MUL1 (qwen4_exl3.cl), 149 executable entries excluding the optional symbol table stub.
+    # Dense: 10 decode + 12 Split-K (10 partial, 2 reduce) + 16 prefill, plus 4 LM-head projections.
+    # MoE: 17 decode + 70 prefill + 7 pre32, including DeepSeek expert-slab kernels.
+    # The remaining 13 handle input transforms, activations and weighted reduction.
     ("qwen4_exl3", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     150, True, None),
+     149, True, None),
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
      63, False, (
@@ -263,7 +260,7 @@ only = {x.strip() for x in os.environ.get("ONLY_STEMS", "").split(",") if x.stri
 unknown = only - {t[0] for t in TARGETS}
 if unknown:
     raise SystemExit(f"Unknown ONLY_STEMS: {sorted(unknown)}")
-for stem, cl_file, opts, expected_n, check_all, dec_prefixes in TARGETS:
+for stem, cl_file, opts, kernel_count, check_all, dec_prefixes in TARGETS:
     if only and stem not in only: continue
     spv_saved = False
     for dev in ("bmg_g21", "bmg_g31"):
@@ -279,6 +276,11 @@ for stem, cl_file, opts, expected_n, check_all, dec_prefixes in TARGETS:
         bin_path = outdir / f"{out_name}.bin"
         spv_path = outdir / f"{out_name}.spv"
         stats = parse_stats(ze_info_text(bin_path.read_bytes()))
+        # Some ocloc versions add a symbol table stub to this module.
+        # Count executable kernels only, but keep the full spill check below.
+        expected_n = kernel_count
+        if stem == "qwen4_exl3" and "Intel_Symbol_Table_Void_Program" in stats:
+            expected_n += 1
         if len(stats) != expected_n:
             raise SystemExit(f"KERNEL COUNT GATE FAILED on {stem} ({dev}): got {len(stats)}, expected {expected_n}")
         if check_all:
