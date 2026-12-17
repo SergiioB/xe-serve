@@ -455,6 +455,7 @@ public:
     size_t slab_pinned_bytes_ = 0;
     size_t slab_device_bytes_ = 0;
     ze_kernel_handle_t k_qkv_gate_rope_i8_v2_slab_ = nullptr;
+    ze_kernel_handle_t k_qkv_gate_mrope_i8_v2_slab_ = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_i8_slab_ = nullptr;
     void slab_validate_config();
     void slab_alloc();
@@ -467,7 +468,7 @@ public:
     int slab_prepare_tail(int layer_id);
     void slab_enqueue_copy_ops(int layer_id, const std::vector<Q4SlabCopyOp>& ops, ze_event_handle_t final_signal = nullptr);
     std::vector<int> slab_map_selected_and_copy(int layer_id, const int* sel_groups, int tail_slot);
-    ze_command_list_handle_t get_or_record_slab_m1_graph(int bucket, bool compute_topk);
+    ze_command_list_handle_t get_or_record_slab_m1_graph(int bucket, bool compute_topk, bool mrope);
     void slab_run_recorded_m1_graph(ze_command_list_handle_t cl, int pos, bool topk);
     // Read-only slab state accessors for host-side live/suffix planning and validation.
     bool slab_enabled() const { return slab_enabled_; }
@@ -870,6 +871,7 @@ public:
     ze_kernel_handle_t k_idx_qk_pool_ = nullptr;
     ze_kernel_handle_t k_idx_qk_mrope_ = nullptr;
     ze_kernel_handle_t k_idx_pool_mrope_ = nullptr;
+    ze_kernel_handle_t k_idx_pool_mrope_ptr_ = nullptr;
     ze_kernel_handle_t k_idx_score_ = nullptr;
     ze_kernel_handle_t k_idx_topk512_ = nullptr;
     ze_kernel_handle_t k_idx_topk_hist_ = nullptr;
@@ -1012,6 +1014,7 @@ public:
     // Reusable Device Scratch Arena
     void* d_positions_ = nullptr;
     void* d_mrope_pos_ = nullptr;   // [max_batch_, 3] I32 (T, H, W) M-RoPE positions
+    void* d_mrope_prev_ = nullptr;  // [3] I32 previous-group M-RoPE coords (device pointer for indexer pool)
     void* d_emb_in_ = nullptr;      // [M, 2048] BF16 (H2D from host embed lookup)
     void* d_ple_in_ = nullptr;      // [M, 2048] BF16 (H2D from host N-gram gather)
     void* d_hc_state_ = nullptr;    // [M, 8192] BF16
@@ -1330,6 +1333,7 @@ public:
     } next_prefill_hint_{};
     int*      h_commit_pos_stage_ = nullptr; // [max_decode_batch_] I32 (dedicated to commit_verify so defer never stalls h_pos_stage_)
     int*      h_mrope_stage_ = nullptr; // [max_batch_ * 3] I32
+    int*      h_mrope_prev_stage_ = nullptr; // [3] I32 previous-group M-RoPE coords
     Qwen4VisionContext vision_ctx_;
     bool      mrope_step_active_ = false;
     std::array<int, 3> mrope_pool_prev_{};
@@ -1343,7 +1347,10 @@ public:
     // [slot][M][bucket][compute_topk]: greedy steps replay a graph without the top-64 pass.
     static constexpr int kMaxSingleVerifyM = kQ4ExactVerifyRows;
     ze_command_list_handle_t graph_m1_[kGraphSlots][6][2]{};
-    ze_command_list_handle_t graph_slab_m1_[kGraphSlots][6][2]{}; // event-gated slab M=1 decode graphs (bucket 2)
+    // Event-gated slab M=1 decode graphs: [slot][bucket][topk][mrope]. mRoPE (vision)
+    // and plain-RoPE graphs bind different QKV/indexer kernels and device pointer
+    // buffers, so they must never share a recorded command list.
+    ze_command_list_handle_t graph_slab_m1_[kGraphSlots][6][2][2]{};
     ze_command_list_handle_t graph_verify_[kGraphSlots][kMaxSingleVerifyM + 1][6][2]{};
     ze_command_list_handle_t graph_commit_[kGraphSlots][32][kMaxSingleVerifyM + 1]{}; // slot, first verify row (0..31), committed rows (1..16)
     ze_command_list_handle_t graph_commit_batch_[kMsRows + 1]{}; // batched commit_verify_batch graph per n_slots (1..32)

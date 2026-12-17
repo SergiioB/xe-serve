@@ -3,6 +3,7 @@
 
 #include "qwen4_model.hpp"
 #include "qwen4_slab_capture.hpp"
+#include "qwen4_slab_vision.hpp"
 #include "host_util.hpp"
 #include "vram_reserve.hpp"
 #include "qwen4_topk_merge.hpp"
@@ -2180,8 +2181,9 @@ Qwen4Engine::~Qwen4Engine() {
             }
             for (auto& slot : graph_slab_m1_)
                 for (auto& bucket : slot)
-                    for (auto*& cl : bucket)
-                        if (cl) { try { l0_.destroy_recorded(cl); } catch (...) {} cl = nullptr; }
+                    for (auto& topk_slot : bucket)
+                        for (auto*& cl : topk_slot)
+                            if (cl) { try { l0_.destroy_recorded(cl); } catch (...) {} cl = nullptr; }
             for (auto ev : slab_ev_req_) if (ev) zeEventDestroy(ev);
             for (auto ev : slab_ev_ready_) if (ev) zeEventDestroy(ev);
             slab_ev_req_.clear();
@@ -2560,12 +2562,14 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_qkv_gate_rope_i8_= l0_.try_get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_rope_store_i8");
     k_qkv_gate_rope_i8_v2_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_rope_store_i8_v2");
     k_qkv_gate_rope_i8_v2_slab_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_rope_store_i8_v2_slab");
+    k_qkv_gate_mrope_i8_v2_slab_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_mrope_store_i8_v2_slab");
     k_qsa_sparse_s1_i8_slab_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1_i8_slab");
     mod_vis_        = l0_.load_module(kdir, "qwen4_vision");
     k_qkv_gate_mrope_= l0_.get_kernel(mod_vis_, "qwen4_qkv_gate_norm_mrope_store_bf16");
     k_qkv_gate_mrope_i8_= l0_.try_get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_mrope_store_i8");
     k_idx_qk_mrope_ = l0_.get_kernel(mod_vis_, "qwen4_qsa_indexer_qk_mrope_bf16");
     k_idx_pool_mrope_ = l0_.get_kernel(mod_vis_, "qwen4_qsa_indexer_pool_mrope_bf16");
+    k_idx_pool_mrope_ptr_ = l0_.try_get_kernel(mod_vis_, "qwen4_qsa_indexer_pool_mrope_ptr_bf16");
     k_attn_gate_mul_= l0_.get_kernel(mod_gdn_, "qwen3_attn_gate_mul_bf16");
     k_attn_dec_s1_  = l0_.get_kernel(mod_ops_, "attn_gqa_bf16_d256");
     if (attn_pf_) k_attn_dec_s1_ = l0_.get_kernel(mod_ops_, "attn_gqa_bf16_d256_pf");
@@ -3851,6 +3855,7 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     // Static reusable activation arena
     d_positions_   = l0_.alloc_device((size_t)M * sizeof(int), 64);
     d_mrope_pos_   = l0_.alloc_device((size_t)M * 3u * sizeof(int), 64);
+    d_mrope_prev_  = l0_.alloc_device(3u * sizeof(int), 64);
     d_ple_in_      = l0_.alloc_device((size_t)M * ple_dim * 2, 64);
     // d_hc_state_ / d_mixed_ are all-gather targets written by peer ranks under TP (setup_tp_peers).
     d_hc_state_    = (tp_size_ > 1 || pp_stage()) ? l0_.alloc_device_peer((size_t)M * hc_dim * 2, 64)
@@ -4146,6 +4151,8 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     }
     h_commit_pos_stage_ = static_cast<int*>(l0_.alloc_host((size_t)kGraphSlots * (size_t)max_decode_batch_ * sizeof(int), 64));
     if (owns_host_stage) h_mrope_stage_ = static_cast<int*>(l0_.alloc_host((size_t)M * 3u * sizeof(int), 64));
+    if (owns_host_stage) h_mrope_prev_stage_ = static_cast<int*>(l0_.alloc_host(3u * sizeof(int), 64));
+    if (h_mrope_prev_stage_) std::memset(h_mrope_prev_stage_, 0, 3u * sizeof(int));
     h_out_tok_   = static_cast<int*>(l0_.alloc_host((size_t)max_decode_batch_ * sizeof(int), 64));
     h_topk_val_  = static_cast<float*>(l0_.alloc_host((size_t)max_decode_batch_ * 64 * sizeof(float), 64));
     h_topk_idx_  = static_cast<int*>(l0_.alloc_host((size_t)max_decode_batch_ * 64 * sizeof(int), 64));
@@ -4271,6 +4278,8 @@ void Qwen4Engine::set_vision_context(const Qwen4VisionContext& ctx) {
 void Qwen4Engine::clear_vision_context() {
     vision_ctx_ = Qwen4VisionContext{};
     mrope_step_active_ = false;
+    mrope_pool_prev_ = {};
+    if (h_mrope_prev_stage_) std::memset(h_mrope_prev_stage_, 0, 3u * sizeof(int));
     if (!slots_.empty() && active_slot_ >= 0 && active_slot_ < (int)slots_.size()) {
         slots_[active_slot_].mrope_delta = 0;
         slots_[active_slot_].mrope_tail = {};
@@ -5315,7 +5324,12 @@ void Qwen4Engine::gather_host_inputs(const int* tok_ids, int pos0, int M, bool c
     // Ensure token_history_ holds [0 .. pos0 + M - 1]
     if ((int)token_history_.size() < pos0 + M) token_history_.resize((size_t)(pos0 + M), cfg_.eos_token_id);
     mrope_step_active_ = use_vis;
-    if (use_vis) mrope_pool_prev_ = vision_ctx_.rotary_position(pos0 & ~3);
+    if (use_vis) {
+        mrope_pool_prev_ = q4_slab_mrope_pool_prev_coords(vision_ctx_, pos0);
+        if (h_mrope_prev_stage_) {
+            std::copy(mrope_pool_prev_.begin(), mrope_pool_prev_.end(), h_mrope_prev_stage_);
+        }
+    }
     if (!use_vis && vision_ctx_.spans.empty() && M > max_decode_batch_) {
         for (int m = 0; m < M; ++m) {
             const int tid = tok_ids[m];
@@ -7445,7 +7459,7 @@ std::vector<int> Qwen4Engine::slab_map_selected_and_copy(int layer_id, const int
     return sel_slots;
 }
 
-ze_command_list_handle_t Qwen4Engine::get_or_record_slab_m1_graph(int bucket, bool compute_topk) {
+ze_command_list_handle_t Qwen4Engine::get_or_record_slab_m1_graph(int bucket, bool compute_topk, bool mrope) {
     if (!slab_enabled_)
         throw std::runtime_error("Fail-closed: slab graph recording requested with slab mode disabled");
     if (bucket < 2)
@@ -7457,10 +7471,22 @@ ze_command_list_handle_t Qwen4Engine::get_or_record_slab_m1_graph(int bucket, bo
     }
     if (slab_graph_poisoned_)
         throw std::runtime_error("Fail-closed: KV slab event-gated replay is poisoned after a previous failure; restart process");
+    if (mrope != mrope_step_active_) {
+        throw std::runtime_error("Fail-closed: KV slab graph mRoPE mode mismatch (requested=" +
+                                 std::to_string(mrope ? 1 : 0) + ", active=" +
+                                 std::to_string(mrope_step_active_ ? 1 : 0) + ")");
+    }
+    if (mrope) {
+        if (k_qkv_gate_mrope_i8_v2_slab_ == nullptr || k_idx_pool_mrope_ptr_ == nullptr) {
+            throw std::runtime_error(
+                "Fail-closed: KV slab mRoPE decode graph needs qwen4_qkv_gate_norm_mrope_store_i8_v2_slab and "
+                "qwen4_qsa_indexer_pool_mrope_ptr_bf16 in the kernel pack (rebuild qwen4_ops/qwen4_vision)");
+        }
+    }
     const int s = active_slot_;
     if (s < 0 || s >= kGraphSlots)
         throw std::runtime_error("Fail-closed: KV slab graph slot out of range");
-    auto& g = graph_slab_m1_[s][bucket][compute_topk ? 1 : 0];
+    auto& g = graph_slab_m1_[s][bucket][compute_topk ? 1 : 0][mrope ? 1 : 0];
     if (g != nullptr) return g;
     const bool prev_recording = slab_recording_;
     const bool prev_decode_step = slab_decode_step_;
@@ -7488,8 +7514,8 @@ ze_command_list_handle_t Qwen4Engine::get_or_record_slab_m1_graph(int bucket, bo
     g = cl;
     ++slab_graph_records_;
     std::fprintf(stderr,
-                 "[kv-slab] recorded event-gated M=1 decode graph (slot=%d bucket=%d topk=%d) total_records=%d\n",
-                 s, bucket, compute_topk ? 1 : 0, slab_graph_records_);
+                 "[kv-slab] recorded event-gated M=1 decode graph (slot=%d bucket=%d topk=%d mrope=%d) total_records=%d\n",
+                 s, bucket, compute_topk ? 1 : 0, mrope ? 1 : 0, slab_graph_records_);
     return cl;
 }
 
@@ -7923,7 +7949,7 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
         throw std::runtime_error("Fail-closed: QSA needs Hq = gqa * Hkv with 1 <= gqa <= 16 (Hq " + std::to_string(Hq) + ", Hkv " + std::to_string(Hkv) + ")");
     }
     const bool slab_call = slab_decode_step_ && layer_id >= 0 && !lw.is_linear && M == 1 && row0 == 0 &&
-                           !cache_only && !mrope_step_active_ && kv_sym(Q4KvQuant::Int8) && use_sparse;
+                           !cache_only && kv_sym(Q4KvQuant::Int8) && use_sparse;
     if (slab_decode_step_ && !slab_call) {
         throw std::runtime_error("Fail-closed: XE_KV_SLAB_TOKENS decode expects plain M=1 sparse INT8 QSA (layer_id " +
                                  std::to_string(layer_id) + ", M=" + std::to_string(M) + ", bucket=" + std::to_string(bucket) + ")");
@@ -8012,9 +8038,32 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                        d_qkv_gate_, positions, d_mrope_pos_, d_inv_freq_, lw.q_norm, lw.k_norm,
                        d_q_, d_gate_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, Hq, Hkv, cfg_.rms_norm_eps);
         } else if (kv_sym(Q4KvQuant::Int8)) {
-            l0_.launch(k_qkv_gate_mrope_i8_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
-                       d_qkv_gate_, positions, d_mrope_pos_, d_inv_freq_, lw.q_norm, lw.k_norm,
-                       d_q_, d_gate_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, Hq, Hkv, cfg_.rms_norm_eps);
+            if (slab_call) {
+                if (k_qkv_gate_mrope_i8_v2_slab_ == nullptr) {
+                    throw std::runtime_error(
+                        "Fail-closed: kernel pack lacks qwen4_qkv_gate_norm_mrope_store_i8_v2_slab "
+                        "(required for vision/mRoPE on the KV slab decode path; rebuild qwen4_ops with kernels/build_all.sh)");
+                }
+                if (slab_recording_) {
+                    const int qidx = slab_layer_index_[(size_t)layer_id];
+                    if (qidx < 0 || qidx >= (int)slab_qsa_layers_.size())
+                        throw std::runtime_error("Fail-closed: KV slab layer index missing during mRoPE graph recording");
+                    l0_.launch(k_qkv_gate_mrope_i8_v2_slab_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
+                               d_qkv_gate_, positions, d_mrope_pos_, d_inv_freq_, lw.q_norm, lw.k_norm,
+                               d_q_, d_gate_, slab_dev_[(size_t)layer_id],
+                               static_cast<int*>(d_slab_tail_slots_) + qidx, Hq, Hkv, cfg_.rms_norm_eps);
+                } else {
+                    l0_.launch(k_qkv_gate_mrope_i8_v2_slab_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
+                               d_qkv_gate_, positions, d_mrope_pos_, d_inv_freq_, lw.q_norm, lw.k_norm,
+                               d_q_, d_gate_, slab_dev_[(size_t)layer_id], d_slab_tail_slot_, Hq, Hkv,
+                               cfg_.rms_norm_eps);
+                    slab_cache_.mark_tail_written(layer_id, slab_tail_slot, slab_stats_);
+                }
+            } else {
+                l0_.launch(k_qkv_gate_mrope_i8_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
+                           d_qkv_gate_, positions, d_mrope_pos_, d_inv_freq_, lw.q_norm, lw.k_norm,
+                           d_q_, d_gate_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, Hq, Hkv, cfg_.rms_norm_eps);
+            }
         } else {
             l0_.launch(k_qkv_gate_mrope_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
                        d_qkv_gate_, positions, d_mrope_pos_, d_inv_freq_, lw.q_norm, lw.k_norm,
@@ -8078,10 +8127,14 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
     uint32_t pool_wgs = (uint32_t)((M + 3) / 4);
     const uint32_t idx_heads = (uint32_t)(cfg_.indexer_n_heads + cfg_.indexer_kv_heads);
     if (mrope_step_active_) {
-        const auto [t, h, w] = mrope_pool_prev_;
-        l0_.launch(k_idx_pool_mrope_, pool_wgs, 1, 1, 64, 1, 1,
+        if (k_idx_pool_mrope_ptr_ == nullptr) {
+            throw std::runtime_error(
+                "Fail-closed: kernel pack lacks qwen4_qsa_indexer_pool_mrope_ptr_bf16 "
+                "(required for vision/mRoPE slab decode; rebuild qwen4_vision with kernels/build_all.sh)");
+        }
+        l0_.launch(k_idx_pool_mrope_ptr_, pool_wgs, 1, 1, 64, 1, 1,
                    d_idx_qk_, lw.idx_raw_k_ring, d_inv_freq_, lw.idx_k_ln, lw.idx_k_pool,
-                   positions, M, cfg_.rms_norm_eps, d_mrope_pos_, t, h, w);
+                   positions, M, cfg_.rms_norm_eps, d_mrope_pos_, d_mrope_prev_);
         l0_.launch(k_idx_qk_mrope_, idx_heads, (uint32_t)M, 1, 64, 1, 1,
                    d_idx_qk_, positions, d_inv_freq_, lw.idx_q_ln, d_idx_q_, lw.idx_raw_k_ring,
                    M, cfg_.rms_norm_eps, d_mrope_pos_);
@@ -13336,7 +13389,10 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
     uint16_t* emb_stage = force_stage_bank0 ? h_emb_stage_ : cur_emb_stage();
     if (is_first_slice) {
         l0_.h2d(d_positions_, pos_stage, (size_t)M * sizeof(int));
-        if (mrope_step_active_) l0_.h2d(d_mrope_pos_, h_mrope_stage_, (size_t)M * 3u * sizeof(int));
+        if (mrope_step_active_) {
+            l0_.h2d(d_mrope_pos_, h_mrope_stage_, (size_t)M * 3u * sizeof(int));
+            l0_.h2d(d_mrope_prev_, h_mrope_prev_stage_, 3u * sizeof(int));
+        }
         if (owns_layer(cfg_.ple_layer_idx)) l0_.h2d(d_ple_in_, ple_stage, (size_t)M * cfg_.ple_embed_dim * 2);
         if (pp_front()) {
             l0_.h2d(d_emb_in_,    emb_stage, (size_t)M * H * 2);
@@ -13355,7 +13411,10 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
         // Resuming a paused layer slice: restore live inter-slice tensors from the dedicated stash arena
         // so interleaved decode steps that touched d_hc_state_/d_positions_/d_ple_in_ never clobber us.
         l0_.d2d(d_positions_, d_slice_positions_, (size_t)M * sizeof(int));
-        if (mrope_step_active_) l0_.d2d(d_mrope_pos_, d_slice_mrope_pos_, (size_t)M * 3u * sizeof(int));
+        if (mrope_step_active_) {
+            l0_.d2d(d_mrope_pos_, d_slice_mrope_pos_, (size_t)M * 3u * sizeof(int));
+            l0_.h2d(d_mrope_prev_, h_mrope_prev_stage_, 3u * sizeof(int));
+        }
         l0_.d2d(d_hc_state_, d_slice_hc_stash_, (size_t)M * cfg_.hc_dim() * 2);
         if (owns_layer(cfg_.ple_layer_idx) && cfg_.ple_layer_idx >= run_begin && cfg_.ple_layer_idx < run_end) {
             l0_.d2d(d_ple_in_, d_slice_ple_stash_, (size_t)M * cfg_.ple_embed_dim * 2);
@@ -13856,10 +13915,10 @@ void Qwen4Engine::warmup_graphs(int max_verify_m, bool include_topk) {
         const int bucket_last = slab_long_context_ ? depth_bucket(std::max(0, max_seq_ - 1)) : 2;
         if (max_seq_ > cfg_.qsa_index().first_sparse_pos()) {
             for (int b = 2; b <= bucket_last; ++b) {
-                get_or_record_slab_m1_graph(b, false);
+                get_or_record_slab_m1_graph(b, false, /*mrope=*/false);
                 ++n_rec;
                 if (include_topk) {
-                    get_or_record_slab_m1_graph(b, true);
+                    get_or_record_slab_m1_graph(b, true, /*mrope=*/false);
                     ++n_rec;
                 }
             }
@@ -14001,7 +14060,7 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
     ensure_slot_kv_capacity(active_slot_, pos_max + 1);
 
     if (slab_enabled_) {
-        const bool slab_decode_wanted = M == 1 && !is_verify && !mrope_step_active_ &&
+        const bool slab_decode_wanted = M == 1 && !is_verify &&
                                         layer_begin_ == 0 && layer_end_ == cfg_.num_layers &&
                                         pos0 >= cfg_.qsa_index().first_sparse_pos();
         if (slab_long_context_) {
@@ -14038,11 +14097,11 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
     // TP ranks always compute their local top-64: the group merges them for the argmax.
     const bool topk = compute_topk || tp_size_ > 1;
 
-    if (slab_enabled_ && slab_decode_step_ && use_graph_replay_ && !mrope_step_active_ &&
+    if (slab_enabled_ && slab_decode_step_ && use_graph_replay_ &&
         !l0_.ts_enabled_ && compute_lm_head && M == 1 && !is_verify) {
         try {
             if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
-            ze_command_list_handle_t slab_cl = get_or_record_slab_m1_graph(bucket, topk);
+            ze_command_list_handle_t slab_cl = get_or_record_slab_m1_graph(bucket, topk, mrope_step_active_);
             slab_run_recorded_m1_graph(slab_cl, pos0, topk);
             ue_finish_forward(M, is_verify);
             topk_ready_ = topk;
@@ -14227,6 +14286,9 @@ void Qwen4Engine::prefill_chunk_layer_slice(const int* tok_ids, const int* posit
         }
         mrope_step_active_ = slice_mrope_active_;
         mrope_pool_prev_ = slice_mrope_pool_prev_;
+        if (mrope_step_active_ && h_mrope_prev_stage_) {
+            std::copy(mrope_pool_prev_.begin(), mrope_pool_prev_.end(), h_mrope_prev_stage_);
+        }
     }
 
     const bool topk = compute_topk || tp_size_ > 1;
@@ -14462,7 +14524,10 @@ void Qwen4Engine::enqueue_mtp_body(int M, int bucket, bool from_target_h, bool c
     // feeds can use the second bank after the target forward has synchronized.
     const bool alternate = M > max_decode_batch_ && active_stage_bank_ == 1;
     l0_.h2d(d_positions_, alternate ? h_pos_prefetch_ : h_pos_stage_, (size_t)M * sizeof(int));
-    if (mrope_step_active_) l0_.h2d(d_mrope_pos_, h_mrope_stage_, (size_t)M * 3u * sizeof(int));
+    if (mrope_step_active_) {
+        l0_.h2d(d_mrope_pos_, h_mrope_stage_, (size_t)M * 3u * sizeof(int));
+        l0_.h2d(d_mrope_prev_, h_mrope_prev_stage_, 3u * sizeof(int));
+    }
     l0_.h2d(d_emb_in_, alternate ? h_emb_prefetch_ : h_emb_stage_, (size_t)M * H * 2);
 
     void* h_src = from_target_h ? d_h_pre_mixer_ : d_mtp_h_;
@@ -14560,7 +14625,12 @@ void Qwen4Engine::mtp_forward(const int* tok_ids, const int* positions, int M, b
             std::copy(rp.begin(), rp.end(), h_mrope_stage_ + m * 3);
         }
     }
-    if (use_vis) mrope_pool_prev_ = vision_ctx_.rotary_position(mtp_pos[0] & ~3);
+    if (use_vis) {
+        mrope_pool_prev_ = q4_slab_mrope_pool_prev_coords(vision_ctx_, mtp_pos[0]);
+        if (h_mrope_prev_stage_) {
+            std::copy(mrope_pool_prev_.begin(), mrope_pool_prev_.end(), h_mrope_prev_stage_);
+        }
+    }
     ensure_slot_kv_capacity(active_slot_, mtp_pos[M - 1] + 1);
     int bucket = depth_bucket(mtp_pos[M - 1]);
     if (use_graph_replay_ && !mrope_step_active_ && !from_target_h && M == 1 && compute_lm_head) {
@@ -15387,6 +15457,9 @@ void Qwen4Engine::copy_host_stage_from(const Qwen4Engine& src, int M) {
     mrope_step_active_ = src.mrope_step_active_;
     if (mrope_step_active_) {
         std::memcpy(h_mrope_stage_, src.h_mrope_stage_, (size_t)M * 3u * sizeof(int));
+        if (h_mrope_prev_stage_ && src.h_mrope_prev_stage_) {
+            std::memcpy(h_mrope_prev_stage_, src.h_mrope_prev_stage_, 3u * sizeof(int));
+        }
         mrope_pool_prev_ = src.mrope_pool_prev_;
     }
 }
@@ -15624,7 +15697,8 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
 
         if (tp_size_ > 1) {
             Qwen4Engine& root = *ranks_[0];
-            if (!root.h_emb_stage_ || !root.h_ple_stage_ || !root.h_pos_stage_ || !root.h_mrope_stage_) {
+            if (!root.h_emb_stage_ || !root.h_ple_stage_ || !root.h_pos_stage_ || !root.h_mrope_stage_ ||
+                !root.h_mrope_prev_stage_) {
                 throw std::runtime_error("Fail-closed: TP rank 0 host staging was not allocated");
             }
             for (int r = 1; r < tp_size_; ++r) {
@@ -15633,6 +15707,7 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
                 peer.h_ple_stage_ = root.h_ple_stage_;
                 peer.h_pos_stage_ = root.h_pos_stage_;
                 peer.h_mrope_stage_ = root.h_mrope_stage_;
+                peer.h_mrope_prev_stage_ = root.h_mrope_prev_stage_;
                 peer.h_emb_prefetch_ = root.h_emb_prefetch_;
                 peer.h_ple_prefetch_ = root.h_ple_prefetch_;
                 peer.h_pos_prefetch_ = root.h_pos_prefetch_;
