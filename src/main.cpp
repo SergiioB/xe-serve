@@ -6984,9 +6984,30 @@ struct Qwen4HandoffEnvGuard {
     Qwen4HandoffEnvGuard& operator=(const Qwen4HandoffEnvGuard&) = delete;
 };
 
+struct Qwen4InprocessPrefillOptions {
+    int system_base_split = 0;   // eligible 64-aligned split (>0): two-phase cold system-split prefill
+    int final_prefill_split = 0; // metadata split recorded on the final full-prompt snapshot
+    std::function<void(const std::shared_ptr<xe2::Q4SlabSnapshot>&)> base_ready;
+};
+
+static void qwen4_fill_snapshot_geometry(xe2::Q4SlabSnapshot& out, const xe2::Qwen4Engine& engine) {
+    out.max_seq = engine.max_seq_;
+    out.num_layers = engine.cfg_.num_layers;
+    out.state_layers = engine.total_state_layers();
+    out.hidden_size = engine.cfg_.hidden_size;
+    out.head_dim = engine.cfg_.head_dim;
+    out.num_kv_heads = engine.cfg_.num_kv_heads;
+    out.vocab_size = engine.cfg_.vocab_size;
+    out.gdn_state_dtype = engine.gdn_state_dtype_;
+    out.kv_k_quant_wire = xe2::q4_kv_quant_wire(engine.kv_layout_.k_quant);
+    out.kv_v_quant_wire = xe2::q4_kv_quant_wire(engine.kv_layout_.v_quant);
+    out.has_mtp = false;
+}
+
 static std::shared_ptr<xe2::Q4SlabSnapshot> qwen4_inprocess_prefill_capture(
         xe2::Qwen4Engine& engine, const std::vector<int>& prompt, int prefill_chunk,
-        const SessionIO& io, double& prefill_ms_out, double& capture_ms_out) {
+        const SessionIO& io, double& prefill_ms_out, double& capture_ms_out,
+        const Qwen4InprocessPrefillOptions* opts = nullptr) {
     if (!xe2::structured_spec_allowed(io.structured)) {
         throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS does not support structured output");
     }
@@ -7008,6 +7029,12 @@ static std::shared_ptr<xe2::Q4SlabSnapshot> qwen4_inprocess_prefill_capture(
     }
     const int vocab_size = engine.cfg_.vocab_size;
     if (prefill_chunk <= 0) throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS requires prefill_chunk > 0");
+    const int system_split = opts ? opts->system_base_split : 0;
+    if (system_split > 0 &&
+        (system_split < first_sparse_pos || system_split >= n_prompt || (system_split & 63) != 0)) {
+        throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS invalid system-base split " +
+                                 std::to_string(system_split));
+    }
 
     engine.reset_state();
     std::vector<float> logits_host((size_t)vocab_size, 0.0f);
@@ -7016,24 +7043,180 @@ static std::shared_ptr<xe2::Q4SlabSnapshot> qwen4_inprocess_prefill_capture(
     xe2::host_profile_reset();
     const auto t_pre0 = std::chrono::steady_clock::now();
 
-    // Same prefill order as the baseline session (layer-major when available, chunked fallback).
-    while (pos < n_prompt) {
-        if (io.should_abort()) throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS prefill aborted by client");
-        if (engine.can_layer_major_prefill()) {
-            const int lm_n = n_prompt - pos;
-            int lm_out_tok = 0;
-            const int lm_done = engine.forward_prefill_layer_major(
-                &prompt[(size_t)pos], pos, lm_n, prefill_chunk, &lm_out_tok,
-                /*compute_lm_head=*/true, logits_host.data(), /*compute_topk=*/false,
-                io.abort_probe, /*feed_mtp=*/false);
-            if (lm_done > 0) {
-                pos += lm_done;
-                if (pos < n_prompt) continue;
-                break;
+    if (system_split > 0) {
+        // Cold system-split chunking: [0, split) ends exactly at the 64-aligned split boundary using
+        // chunk-major forward_batch (layer-major is disabled by legacy Tier-2 system splits so the
+        // checkpoint can be captured there); [split, n_prompt) then runs the same chunk sizes.
+        std::vector<float> base_logits((size_t)vocab_size, 0.0f);
+        while (pos < system_split) {
+            if (io.should_abort()) {
+                throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS prefill aborted by client");
             }
+            const int limit = std::min(prefill_chunk, n_prompt - pos);
+            const int chunk = xe2::q4_slab_system_split_chunk_len(pos, limit, system_split);
+            if (chunk <= 0) throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS invalid prefill chunk");
+            const bool base_end = (pos + chunk == system_split);
+            for (int i = 0; i < chunk; ++i) positions_buf[(size_t)i] = pos + i;
+            if (pos + chunk < n_prompt) {
+                const int next_pos = pos + chunk;
+                const int next_limit = std::min(prefill_chunk, n_prompt - next_pos);
+                const int next_chunk = xe2::q4_slab_system_split_chunk_len(next_pos, next_limit, system_split);
+                if (next_chunk > 16) engine.set_next_prefill_hint(prompt.data(), n_prompt, next_pos, next_chunk);
+            }
+            int out_tok = 0;
+            engine.forward_batch(&prompt[(size_t)pos], positions_buf.data(), chunk,
+                                 base_end ? &out_tok : nullptr, /*compute_lm_head=*/base_end,
+                                 base_end ? base_logits.data() : nullptr,
+                                 /*is_verify=*/false, /*compute_topk=*/false);
+            pos += chunk;
+        }
+        // Capture the pinned system-base checkpoint at `split` (best-effort; never fails the request).
+        try {
+            const auto t_base0 = std::chrono::steady_clock::now();
+            auto base = std::make_shared<xe2::Q4SlabSnapshot>();
+            qwen4_fill_snapshot_geometry(*base, engine);
+            base->origin = xe2::Q4SlabSnapshotOrigin::PrefillBatched;
+            base->prefill_split = system_split;
+            base->pinned_base = true;
+            base->token_count = system_split;
+            base->tokens.assign(prompt.begin(), prompt.begin() + system_split);
+            base->prefill_logits = base_logits;
+            base->snap = engine.capture_rank_snapshot(system_split, /*include_mtp=*/false);
+            if (base->snap.len != system_split || base->snap.has_mtp) {
+                throw std::runtime_error("system-base captured snapshot length/MTP mismatch");
+            }
+            const auto t_base1 = std::chrono::steady_clock::now();
+            std::fprintf(stderr,
+                         "[kv-slab] system-base snapshot captured in host memory: split=%d tokens=%d capture=%.1f ms snap_bytes=%zu logits=%d\n",
+                         system_split, system_split,
+                         std::chrono::duration<double, std::milli>(t_base1 - t_base0).count(),
+                         base->snap.bytes(), vocab_size);
+            if (opts && opts->base_ready) opts->base_ready(base);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr,
+                         "[kv-slab] system-base snapshot capture failed (best-effort; continuing full prefill): %s\n",
+                         e.what());
+        }
+        // Suffix phase [split, n_prompt): same chunk sizes as the cold system-split prefill continuation.
+        while (pos < n_prompt) {
+            if (io.should_abort()) {
+                throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS prefill aborted by client");
+            }
+            const int chunk = std::min(prefill_chunk, n_prompt - pos);
+            if (chunk <= 0) throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS invalid prefill chunk");
+            const bool is_last = (pos + chunk == n_prompt);
+            for (int i = 0; i < chunk; ++i) positions_buf[(size_t)i] = pos + i;
+            if (!is_last) {
+                const int next_pos = pos + chunk;
+                const int next_chunk = std::min(prefill_chunk, n_prompt - next_pos);
+                if (next_chunk > 16) engine.set_next_prefill_hint(prompt.data(), n_prompt, next_pos, next_chunk);
+            }
+            int out_tok = 0;
+            engine.forward_batch(&prompt[(size_t)pos], positions_buf.data(), chunk,
+                                 is_last ? &out_tok : nullptr, /*compute_lm_head=*/is_last,
+                                 is_last ? logits_host.data() : nullptr,
+                                 /*is_verify=*/false, /*compute_topk=*/false);
+            pos += chunk;
+        }
+    } else {
+        // Same prefill order as the baseline session (layer-major when available, chunked fallback).
+        while (pos < n_prompt) {
+            if (io.should_abort()) throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS prefill aborted by client");
+            if (engine.can_layer_major_prefill()) {
+                const int lm_n = n_prompt - pos;
+                int lm_out_tok = 0;
+                const int lm_done = engine.forward_prefill_layer_major(
+                    &prompt[(size_t)pos], pos, lm_n, prefill_chunk, &lm_out_tok,
+                    /*compute_lm_head=*/true, logits_host.data(), /*compute_topk=*/false,
+                    io.abort_probe, /*feed_mtp=*/false);
+                if (lm_done > 0) {
+                    pos += lm_done;
+                    if (pos < n_prompt) continue;
+                    break;
+                }
+            }
+            const int chunk = std::min(prefill_chunk, n_prompt - pos);
+            if (chunk <= 0) throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS invalid prefill chunk");
+            const bool is_last = (pos + chunk == n_prompt);
+            for (int i = 0; i < chunk; ++i) positions_buf[(size_t)i] = pos + i;
+            if (!is_last) {
+                const int next_pos = pos + chunk;
+                const int next_chunk = std::min(prefill_chunk, n_prompt - next_pos);
+                if (next_chunk > 16) engine.set_next_prefill_hint(prompt.data(), n_prompt, next_pos, next_chunk);
+            }
+            int out_tok = 0;
+            engine.forward_batch(&prompt[(size_t)pos], positions_buf.data(), chunk,
+                                 is_last ? &out_tok : nullptr, /*compute_lm_head=*/is_last,
+                                 is_last ? logits_host.data() : nullptr,
+                                 /*is_verify=*/false, /*compute_topk=*/false);
+            pos += chunk;
+        }
+    }
+    const auto t_pre1 = std::chrono::steady_clock::now();
+    xe2::host_profile_report("prefill");
+    prefill_ms_out = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
+
+    const auto t_cap0 = std::chrono::steady_clock::now();
+    auto out = std::make_shared<xe2::Q4SlabSnapshot>();
+    qwen4_fill_snapshot_geometry(*out, engine);
+    out->origin = xe2::Q4SlabSnapshotOrigin::PrefillBatched;
+    out->prefill_split = (opts && opts->final_prefill_split > 0) ? opts->final_prefill_split : 0;
+    out->pinned_base = false;
+    out->token_count = n_prompt;
+    out->tokens.assign(prompt.begin(), prompt.end());
+    out->prefill_logits = std::move(logits_host);
+    out->snap = engine.capture_rank_snapshot(n_prompt, /*include_mtp=*/false);
+    if (out->snap.len != n_prompt || out->snap.has_mtp) {
+        throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS captured snapshot length/MTP mismatch");
+    }
+    const auto t_cap1 = std::chrono::steady_clock::now();
+    capture_ms_out = std::chrono::duration<double, std::milli>(t_cap1 - t_cap0).count();
+    std::fprintf(stderr,
+                 "[kv-slab] in-process prefill captured snapshot in host memory: tokens=%d prefill_ms=%.1f capture_ms=%.1f snap_bytes=%zu logits=%d split=%d\n",
+                 n_prompt, prefill_ms_out, capture_ms_out, out->snap.bytes(), vocab_size, out->prefill_split);
+    return out;
+}
+
+struct Qwen4BaselineFromSnapshotResult {
+    std::shared_ptr<xe2::Q4SlabSnapshot> snapshot;
+    double prefill_ms = 0.0;
+    double capture_ms = 0.0;
+};
+
+// Restore a pinned system-base snapshot at `base_len` into the baseline engine and prefill only the
+// suffix batched with the same chunk-major sequence as a cold system-split prefill, then capture the
+// final full-prompt snapshot (prefill_logits from the last token).
+static Qwen4BaselineFromSnapshotResult qwen4_baseline_prefill_from_snapshot(
+        xe2::Qwen4Engine& engine, const std::vector<int>& prompt, const xe2::Q4SlabSnapshot& base,
+        int prefill_chunk, const SessionIO& io, int final_prefill_split) {
+    if (engine.slab_enabled_) {
+        throw std::runtime_error("Fail-closed: baseline snapshot prefill requires the baseline prefill engine");
+    }
+    if (engine.cfg_.has_mtp) {
+        throw std::runtime_error("Fail-closed: baseline snapshot prefill requires --no-mtp");
+    }
+    const int n_prompt = (int)prompt.size();
+    const int base_len = (int)base.tokens.size();
+    if (base_len <= 0 || base_len >= n_prompt || base.prefill_split != base_len ||
+        base.prefill_split != final_prefill_split || !base.pinned_base ||
+        base.origin != xe2::Q4SlabSnapshotOrigin::PrefillBatched || base.snap.len != base_len) {
+        throw std::runtime_error("Fail-closed: baseline snapshot prefill invalid system-base snapshot metadata");
+    }
+    if (prefill_chunk <= 0) {
+        throw std::runtime_error("Fail-closed: baseline snapshot prefill requires prefill_chunk > 0");
+    }
+    const int vocab_size = engine.cfg_.vocab_size;
+    std::vector<float> logits_host((size_t)vocab_size, 0.0f);
+    std::vector<int> positions_buf(std::max(prefill_chunk, 16));
+    xe2::host_profile_reset();
+    const auto t_pre0 = std::chrono::steady_clock::now();
+    int pos = base_len;
+    while (pos < n_prompt) {
+        if (io.should_abort()) {
+            throw std::runtime_error("Fail-closed: baseline snapshot prefill aborted by client");
         }
         const int chunk = std::min(prefill_chunk, n_prompt - pos);
-        if (chunk <= 0) throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS invalid prefill chunk");
+        if (chunk <= 0) throw std::runtime_error("Fail-closed: baseline snapshot prefill invalid chunk");
         const bool is_last = (pos + chunk == n_prompt);
         for (int i = 0; i < chunk; ++i) positions_buf[(size_t)i] = pos + i;
         if (!is_last) {
@@ -7050,37 +7233,26 @@ static std::shared_ptr<xe2::Q4SlabSnapshot> qwen4_inprocess_prefill_capture(
     }
     const auto t_pre1 = std::chrono::steady_clock::now();
     xe2::host_profile_report("prefill");
-    prefill_ms_out = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
 
     const auto t_cap0 = std::chrono::steady_clock::now();
     auto out = std::make_shared<xe2::Q4SlabSnapshot>();
-    out->max_seq = engine.max_seq_;
-    out->num_layers = engine.cfg_.num_layers;
-    out->state_layers = engine.total_state_layers();
-    out->hidden_size = engine.cfg_.hidden_size;
-    out->head_dim = engine.cfg_.head_dim;
-    out->num_kv_heads = engine.cfg_.num_kv_heads;
-    out->vocab_size = vocab_size;
-    out->gdn_state_dtype = engine.gdn_state_dtype_;
-    out->kv_k_quant_wire = xe2::q4_kv_quant_wire(engine.kv_layout_.k_quant);
-    out->kv_v_quant_wire = xe2::q4_kv_quant_wire(engine.kv_layout_.v_quant);
-    out->has_mtp = false;
+    qwen4_fill_snapshot_geometry(*out, engine);
     out->origin = xe2::Q4SlabSnapshotOrigin::PrefillBatched;
-    out->prefill_split = 0;
+    out->prefill_split = final_prefill_split;
     out->pinned_base = false;
     out->token_count = n_prompt;
     out->tokens.assign(prompt.begin(), prompt.end());
     out->prefill_logits = std::move(logits_host);
     out->snap = engine.capture_rank_snapshot(n_prompt, /*include_mtp=*/false);
     if (out->snap.len != n_prompt || out->snap.has_mtp) {
-        throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS captured snapshot length/MTP mismatch");
+        throw std::runtime_error("Fail-closed: baseline snapshot prefill captured length/MTP mismatch");
     }
     const auto t_cap1 = std::chrono::steady_clock::now();
-    capture_ms_out = std::chrono::duration<double, std::milli>(t_cap1 - t_cap0).count();
-    std::fprintf(stderr,
-                 "[kv-slab] in-process prefill captured snapshot in host memory: tokens=%d prefill_ms=%.1f capture_ms=%.1f snap_bytes=%zu logits=%d\n",
-                 n_prompt, prefill_ms_out, capture_ms_out, out->snap.bytes(), vocab_size);
-    return out;
+    Qwen4BaselineFromSnapshotResult res;
+    res.prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
+    res.capture_ms = std::chrono::duration<double, std::milli>(t_cap1 - t_cap0).count();
+    res.snapshot = std::move(out);
+    return res;
 }
 
 class Qwen4InprocessHandoff {
@@ -7111,12 +7283,15 @@ public:
             snapshot_cache_ = std::make_unique<xe2::Q4SlabSnapshotCache>(cfg_.snapshot_cache);
             std::fprintf(stderr,
                          "[kv-slab] snapshot cache enabled: max_entries=%d max_bytes=%zu dir='%s' "
-                         "disk_entries=%zu disk_max_entries=%d disk_max_bytes=%zu capture_post=%d async_disk=%d\n",
+                         "disk_entries=%zu disk_max_entries=%d disk_max_bytes=%zu capture_post=%d async_disk=%d "
+                         "system_map=%d max_m1_suffix=%d pinned_entries=%zu disk_pinned_entries=%zu\n",
                          cfg_.snapshot_cache.max_entries, cfg_.snapshot_cache.max_bytes,
                          cfg_.snapshot_cache.dir.c_str(), snapshot_cache_->disk_entries(),
                          cfg_.snapshot_cache.disk_max_entries, cfg_.snapshot_cache.disk_max_bytes,
                          cfg_.snapshot_cache_capture_post ? 1 : 0,
-                         cfg_.snapshot_cache.async_disk_write ? 1 : 0);
+                         cfg_.snapshot_cache.async_disk_write ? 1 : 0,
+                         cfg_.snapshot_cache.system_map, cfg_.snapshot_cache.max_m1_suffix,
+                         snapshot_cache_->pinned_entries(), snapshot_cache_->disk_pinned_entries());
         }
     }
     ~Qwen4InprocessHandoff() { destroy_engine(); }
@@ -7147,7 +7322,8 @@ public:
             return;
         }
 
-        if (cfg_.live_suffix_enabled) {
+        if (cfg_.live_suffix_enabled ||
+            (snapshot_cache_ && cfg_.snapshot_cache.system_map > 0)) {
             generate_live_suffix(prompt, req, io, st_out);
             return;
         }
@@ -7174,7 +7350,10 @@ public:
             ensure_baseline();
             auto ts1 = std::chrono::steady_clock::now();
             if (snapshot_cache_) make_cache_room_for_snapshot(prompt.size());
-            auto snap = qwen4_inprocess_prefill_capture(*engine_, prompt, cfg_.chunk, io, prefill_ms, capture_ms);
+            const int system_split = system_split_for_request(prompt, req, first_sparse_pos);
+            auto prefill_opts = make_prefill_options(system_split);
+            auto snap = qwen4_inprocess_prefill_capture(*engine_, prompt, cfg_.chunk, io, prefill_ms, capture_ms,
+                                                        &prefill_opts);
             auto ts2 = std::chrono::steady_clock::now();
             destroy_engine();
             ensure_slab();
@@ -7276,6 +7455,36 @@ private:
         }
     }
 
+    int system_split_for_request(const std::vector<int>& prompt, const GenerateRequest& req,
+                                 int first_sparse_pos) const {
+        if (!snapshot_cache_ || cfg_.snapshot_cache.system_map <= 0) return 0;
+        const int req_split = xe2::q4_request_split(prompt, req.system_prefix_tokens);
+        if (!xe2::q4_slab_system_base_request_eligible(true, req_split, (int)prompt.size(), first_sparse_pos)) {
+            return 0;
+        }
+        return req_split;
+    }
+
+    Qwen4InprocessPrefillOptions make_prefill_options(int system_split) {
+        Qwen4InprocessPrefillOptions opts;
+        opts.system_base_split = system_split;
+        opts.final_prefill_split = system_split;
+        if (system_split > 0) {
+            opts.base_ready = [this](const std::shared_ptr<xe2::Q4SlabSnapshot>& base) {
+                if (!base || !snapshot_cache_) return;
+                const bool ok = store_snapshot(base, "system-base");
+                std::fprintf(stderr,
+                             "[kv-slab] system-base snapshot store: split=%d tokens=%zu pinned=1 stored=%d "
+                             "pinned_entries=%zu disk_pinned_entries=%zu system_map_hits=%llu system_map_stores=%llu\n",
+                             base->prefill_split, base->tokens.size(), ok ? 1 : 0,
+                             snapshot_cache_->pinned_entries(), snapshot_cache_->disk_pinned_entries(),
+                             (unsigned long long)snapshot_cache_->system_map_hits(),
+                             (unsigned long long)snapshot_cache_->system_map_stores());
+            };
+        }
+        return opts;
+    }
+
     bool store_snapshot(const std::shared_ptr<xe2::Q4SlabSnapshot>& snap, const char* source) {
         if (!snap) return false;
         if (!snapshot_cache_) {
@@ -7286,12 +7495,16 @@ private:
             const size_t bytes = xe2::q4_slab_snapshot_cache_entry_bytes(*snap);
             const bool ok = snapshot_cache_->store(snap);
             std::fprintf(stderr,
-                         "[kv-slab] snapshot cache store (%s): tokens=%zu origin=%u split=%d "
-                         "snap_bytes=%zu stored=%d mem_entries=%zu mem_bytes=%zu disk_entries=%zu disk_bytes=%zu\n",
+                         "[kv-slab] snapshot cache store (%s): tokens=%zu origin=%u split=%d pinned=%d "
+                         "snap_bytes=%zu stored=%d mem_entries=%zu mem_bytes=%zu disk_entries=%zu disk_bytes=%zu "
+                         "pinned_entries=%zu disk_pinned_entries=%zu system_map_hits=%llu system_map_stores=%llu\n",
                          source, snap->tokens.size(), (unsigned)snap->origin, snap->prefill_split,
-                         bytes, ok ? 1 : 0,
+                         snap->pinned_base ? 1 : 0, bytes, ok ? 1 : 0,
                          snapshot_cache_->memory_entries(), snapshot_cache_->memory_bytes(),
-                         snapshot_cache_->disk_entries(), snapshot_cache_->disk_bytes());
+                         snapshot_cache_->disk_entries(), snapshot_cache_->disk_bytes(),
+                         snapshot_cache_->pinned_entries(), snapshot_cache_->disk_pinned_entries(),
+                         (unsigned long long)snapshot_cache_->system_map_hits(),
+                         (unsigned long long)snapshot_cache_->system_map_stores());
             return ok;
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[kv-slab] snapshot cache store (%s) failed (best-effort): %s\n",
@@ -7300,10 +7513,12 @@ private:
         }
     }
 
-    void validate_cached_snapshot_for_engine(const xe2::Q4SlabSnapshot& snap, int expected_len,
-                                             const int32_t* prefix_tokens) const {
-        if (!engine_ || !slab_engine_) {
-            throw std::runtime_error("Fail-closed: cached slab snapshot validation requires slab engine");
+    void validate_cached_snapshot_common(const xe2::Q4SlabSnapshot& snap, int expected_len,
+                                         const int32_t* prefix_tokens, bool require_slab) const {
+        if (!engine_ || slab_engine_ != require_slab) {
+            throw std::runtime_error(require_slab
+                                         ? "Fail-closed: cached slab snapshot validation requires slab engine"
+                                         : "Fail-closed: cached baseline snapshot validation requires baseline engine");
         }
         if (snap.max_seq != engine_->max_seq_ ||
             snap.num_layers != engine_->cfg_.num_layers ||
@@ -7315,7 +7530,9 @@ private:
             snap.gdn_state_dtype != engine_->gdn_state_dtype_ ||
             snap.kv_k_quant_wire != xe2::q4_kv_quant_wire(engine_->kv_layout_.k_quant) ||
             snap.kv_v_quant_wire != xe2::q4_kv_quant_wire(engine_->kv_layout_.v_quant)) {
-            throw std::runtime_error("Fail-closed: cached slab snapshot geometry/KV/GDN configuration mismatch");
+            throw std::runtime_error(require_slab
+                                         ? "Fail-closed: cached slab snapshot geometry/KV/GDN configuration mismatch"
+                                         : "Fail-closed: cached baseline snapshot geometry/KV/GDN configuration mismatch");
         }
         if (snap.has_mtp || snap.snap.has_mtp) {
             throw std::runtime_error("Fail-closed: cached slab snapshot contains MTP state");
@@ -7338,10 +7555,26 @@ private:
         }
     }
 
+    void validate_cached_snapshot_for_engine(const xe2::Q4SlabSnapshot& snap, int expected_len,
+                                             const int32_t* prefix_tokens) const {
+        validate_cached_snapshot_common(snap, expected_len, prefix_tokens, /*require_slab=*/true);
+    }
+
+    void validate_cached_system_base_for_baseline_engine(const xe2::Q4SlabSnapshot& snap, int expected_len,
+                                                         const int32_t* prefix_tokens, int expected_split) const {
+        validate_cached_snapshot_common(snap, expected_len, prefix_tokens, /*require_slab=*/false);
+        if (expected_split <= 0 || expected_len != expected_split ||
+            snap.origin != xe2::Q4SlabSnapshotOrigin::PrefillBatched || !snap.pinned_base ||
+            snap.prefill_split != expected_split) {
+            throw std::runtime_error("Fail-closed: cached baseline system-base snapshot metadata mismatch");
+        }
+    }
+
     void generate_live_suffix(const std::vector<int>& prompt, const GenerateRequest& req,
                               const SessionIO& io, GenerateStats* st_out) {
         const int n_prompt = (int)prompt.size();
         const int first_sparse_pos = (xe2::kQ4SlabSelGroups + 1) * 4 - 1;
+        const int sys_split = system_split_for_request(prompt, req, first_sparse_pos);
         try {
             if (engine_ && slab_engine_ && engine_->slab_graph_poisoned()) {
                 std::fprintf(stderr,
@@ -7381,6 +7614,9 @@ private:
             bin.token_history = hist;
             bin.token_history_len = hist_len;
             bin.min_prefix_tokens = first_sparse_pos;
+            bin.system_map_enabled = snapshot_cache_ && cfg_.snapshot_cache.system_map > 0;
+            bin.system_split = sys_split;
+            bin.max_m1_suffix = snapshot_cache_ ? cfg_.snapshot_cache.max_m1_suffix : 0;
             if (!snapshot_cache_ && cached_snapshot_) {
                 const int slen = (int)cached_snapshot_->tokens.size();
                 if (slen > 0 && slen < n_prompt &&
@@ -7392,6 +7628,7 @@ private:
             }
             xe2::Q4SlabCacheBranchPlan plan = xe2::q4_slab_select_cache_branch(bin);
             std::shared_ptr<xe2::Q4SlabSnapshot> restore_snapshot;
+            bool system_base_match = false;
             if (plan.branch == xe2::Q4SlabCacheBranch::RestoreSnapshot && !snapshot_cache_) {
                 restore_snapshot = cached_snapshot_;
             }
@@ -7401,12 +7638,39 @@ private:
                 if (match.snapshot) {
                     bin.cached_prefix_len = match.prefix_len;
                     bin.cached_prefix_tokens = match.snapshot->tokens.data();
+                    bin.cached_prefix_split = match.snapshot->prefill_split;
+                    const bool is_base =
+                        cfg_.snapshot_cache.system_map > 0 && match.snapshot->pinned_base &&
+                        match.snapshot->origin == xe2::Q4SlabSnapshotOrigin::PrefillBatched &&
+                        match.snapshot->prefill_split > 0 &&
+                        match.snapshot->prefill_split == match.prefix_len &&
+                        match.snapshot->prefill_split == sys_split;
+                    bin.cached_prefix_is_system_base = is_base;
                     plan = xe2::q4_slab_select_cache_branch(bin);
-                    if (plan.branch == xe2::Q4SlabCacheBranch::RestoreSnapshot) {
+                    if (plan.branch == xe2::Q4SlabCacheBranch::RestoreSnapshot ||
+                        plan.branch == xe2::Q4SlabCacheBranch::BaselinePrefillFromSnapshot) {
                         restore_snapshot = match.snapshot;
-                        std::fprintf(stderr,
-                                     "[kv-slab] snapshot cache prefix hit: prefix=%d suffix=%d\n",
-                                     plan.prefix_tokens, plan.suffix_tokens);
+                        system_base_match = is_base;
+                        if (plan.branch == xe2::Q4SlabCacheBranch::BaselinePrefillFromSnapshot) {
+                            std::fprintf(stderr,
+                                         "[kv-slab] snapshot cache system-base hit: prefix=%d suffix=%d split=%d "
+                                         "max_m1_suffix=%d branch=baseline_prefill_from_snapshot "
+                                         "system_map_hits=%llu system_map_stores=%llu\n",
+                                         plan.prefix_tokens, plan.suffix_tokens, sys_split,
+                                         bin.max_m1_suffix,
+                                         (unsigned long long)snapshot_cache_->system_map_hits(),
+                                         (unsigned long long)snapshot_cache_->system_map_stores());
+                        } else {
+                            std::fprintf(stderr,
+                                         "[kv-slab] snapshot cache prefix hit: prefix=%d suffix=%d "
+                                         "origin=%u split=%d pinned=%d system_base=%d "
+                                         "system_map_hits=%llu system_map_stores=%llu\n",
+                                         plan.prefix_tokens, plan.suffix_tokens,
+                                         (unsigned)match.snapshot->origin, match.snapshot->prefill_split,
+                                         match.snapshot->pinned_base ? 1 : 0, is_base ? 1 : 0,
+                                         (unsigned long long)snapshot_cache_->system_map_hits(),
+                                         (unsigned long long)snapshot_cache_->system_map_stores());
+                        }
                     } else {
                         plan = {xe2::Q4SlabCacheBranch::BaselinePrefill, 0, n_prompt};
                         restore_snapshot.reset();
@@ -7416,7 +7680,7 @@ private:
 
             const xe2::Q4SlabCacheBranch branch = plan.branch;
             double prefill_ms = 0.0, capture_ms = 0.0, swap_ms = 0.0;
-            double ensure_slab_ms = 0.0, restore_snapshot_ms = 0.0;
+            double ensure_slab_ms = 0.0, restore_snapshot_ms = 0.0, base_restore_ms = 0.0;
             int live_prefix = 0;
             std::shared_ptr<xe2::Q4SlabSnapshot> session_snapshot;
 
@@ -7451,15 +7715,70 @@ private:
                     throw std::runtime_error("Fail-closed: live suffix snapshot restore token_history length mismatch");
                 }
                 std::fprintf(stderr,
-                             "[kv-slab] live suffix fallback: restored cached snapshot prefix=%d in %.1f ms (ensure_slab=%.1f ms)\n",
-                             live_prefix, restore_snapshot_ms, ensure_slab_ms);
+                             "[kv-slab] live suffix fallback: restored cached snapshot prefix=%d in %.1f ms (ensure_slab=%.1f ms) system_base=%d\n",
+                             live_prefix, restore_snapshot_ms, ensure_slab_ms, system_base_match ? 1 : 0);
+                if (system_base_match) {
+                    std::fprintf(stderr,
+                                 "[kv-slab] system-base branch: branch=restore_snapshot_suffix split=%d suffix=%d "
+                                 "max_m1_suffix=%d (M=1 suffix threshold)\n",
+                                 live_prefix, n_prompt - live_prefix, bin.max_m1_suffix);
+                }
+            } else if (branch == xe2::Q4SlabCacheBranch::BaselinePrefillFromSnapshot) {
+                if (!snapshot_cache_ || !restore_snapshot) {
+                    throw std::runtime_error("Fail-closed: cached system-base snapshot is missing for baseline prefill");
+                }
+                const int base_len = plan.prefix_tokens;
+                if (!system_base_match || base_len != sys_split || base_len < first_sparse_pos ||
+                    base_len >= n_prompt) {
+                    throw std::runtime_error("Fail-closed: cached system-base snapshot branch metadata mismatch");
+                }
+                const auto tb0 = std::chrono::steady_clock::now();
+                ensure_baseline();
+                const auto tb1 = std::chrono::steady_clock::now();
+                validate_cached_system_base_for_baseline_engine(*restore_snapshot, base_len,
+                                                                req.prompt_ids.data(), sys_split);
+                const auto tbr0 = std::chrono::steady_clock::now();
+                engine_->restore_rank_snapshot(restore_snapshot->snap, restore_snapshot->tokens);
+                const auto tbr1 = std::chrono::steady_clock::now();
+                base_restore_ms = std::chrono::duration<double, std::milli>(tbr1 - tbr0).count();
+                if ((int)engine_->token_history().size() != base_len) {
+                    throw std::runtime_error("Fail-closed: baseline system-base snapshot restore token_history length mismatch");
+                }
+                auto res = qwen4_baseline_prefill_from_snapshot(*engine_, prompt, *restore_snapshot, cfg_.chunk,
+                                                                io, sys_split);
+                prefill_ms = res.prefill_ms;
+                capture_ms = res.capture_ms;
+                auto snap = res.snapshot;
+                const auto ts2 = std::chrono::steady_clock::now();
+                destroy_engine();
+                ensure_slab();
+                const auto ts3 = std::chrono::steady_clock::now();
+                swap_ms = std::chrono::duration<double, std::milli>(tb1 - tb0).count() +
+                          std::chrono::duration<double, std::milli>(ts3 - ts2).count();
+                if (snap) store_snapshot(snap, "prefill_from_system_base");
+                session_snapshot = snap;
+                if (!snapshot_cache_) cached_snapshot_ = snap;
+                std::fprintf(stderr,
+                             "[kv-slab] baseline prefill from system-base snapshot: split=%d suffix=%d "
+                             "base_restore=%.1f prefill=%.1f capture=%.1f engine_swap=%.1f ms\n",
+                             base_len, n_prompt - base_len, base_restore_ms, prefill_ms, capture_ms, swap_ms);
+                std::fprintf(stderr,
+                             "[kv-slab] system-base branch: branch=baseline_prefill_from_snapshot split=%d suffix=%d "
+                             "max_m1_suffix=%d base_restore=%.1f prefill=%.1f capture=%.1f swap=%.1f "
+                             "system_map_hits=%llu system_map_stores=%llu\n",
+                             base_len, n_prompt - base_len, bin.max_m1_suffix, base_restore_ms, prefill_ms,
+                             capture_ms, swap_ms,
+                             (unsigned long long)snapshot_cache_->system_map_hits(),
+                             (unsigned long long)snapshot_cache_->system_map_stores());
             } else {
                 if (!snapshot_cache_) cached_snapshot_.reset(); // free previous prompt's host snapshot before a new prefill
                 auto ts0 = std::chrono::steady_clock::now();
                 ensure_baseline();
                 auto ts1 = std::chrono::steady_clock::now();
                 if (snapshot_cache_) make_cache_room_for_snapshot(prompt.size());
-                auto snap = qwen4_inprocess_prefill_capture(*engine_, prompt, cfg_.chunk, io, prefill_ms, capture_ms);
+                auto prefill_opts = make_prefill_options(sys_split);
+                auto snap = qwen4_inprocess_prefill_capture(*engine_, prompt, cfg_.chunk, io, prefill_ms, capture_ms,
+                                                            &prefill_opts);
                 auto ts2 = std::chrono::steady_clock::now();
                 destroy_engine();
                 ensure_slab();
@@ -7469,6 +7788,12 @@ private:
                 if (snap) store_snapshot(snap, "prefill");
                 session_snapshot = snap;
                 if (!snapshot_cache_) cached_snapshot_ = snap;
+                if (sys_split > 0) {
+                    std::fprintf(stderr,
+                                 "[kv-slab] system-base branch: branch=baseline_prefill_capture split=%d "
+                                 "max_m1_suffix=%d final_split=%d\n",
+                                 sys_split, bin.max_m1_suffix, sys_split);
+                }
                 std::fprintf(stderr,
                              "[kv-slab] in-process handoff: fresh snapshot %d tokens (prefill=%.1f capture=%.1f engine_swap=%.1f ms)\n",
                              n_prompt, prefill_ms, capture_ms, swap_ms);
@@ -7480,7 +7805,8 @@ private:
             const auto t_sess0 = std::chrono::steady_clock::now();
             xe2::Q4SlabSnapshot* snap_arg =
                 (branch == xe2::Q4SlabCacheBranch::ExactSnapshot ||
-                 branch == xe2::Q4SlabCacheBranch::BaselinePrefill) ? session_snapshot.get() : nullptr;
+                 branch == xe2::Q4SlabCacheBranch::BaselinePrefill ||
+                 branch == xe2::Q4SlabCacheBranch::BaselinePrefillFromSnapshot) ? session_snapshot.get() : nullptr;
             const int live_arg = (branch == xe2::Q4SlabCacheBranch::LiveSuffix ||
                                   branch == xe2::Q4SlabCacheBranch::RestoreSnapshot) ? live_prefix : -1;
             const bool capture_post = snapshot_cache_ && cfg_.snapshot_cache_capture_post;
@@ -7515,10 +7841,11 @@ private:
                 st.prefix_result = PrefixCacheResult::Live;
                 st.prefill_ms = ensure_slab_ms + restore_snapshot_ms + suffix_ms;
                 std::fprintf(stderr,
-                             "[kv-slab] in-process handoff complete: branch=%s prompt_tokens=%d live_prefix=%d suffix=%d suffix_ingest=%.1f snapshot_restore=%.1f engine_swap=%.1f capture=0.0 total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d\n",
+                             "[kv-slab] in-process handoff complete: branch=%s prompt_tokens=%d live_prefix=%d suffix=%d suffix_ingest=%.1f snapshot_restore=%.1f engine_swap=%.1f capture=0.0 total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d system_base=%d\n",
                              branch == xe2::Q4SlabCacheBranch::LiveSuffix ? "live_suffix" : "restore_snapshot_suffix",
                              n_prompt, live_prefix, n_prompt - live_prefix, suffix_ms, restore_snapshot_ms,
-                             ensure_slab_ms, st.prefill_ms, st.decode_ms, session_wall_ms, st.completion_tokens);
+                             ensure_slab_ms, st.prefill_ms, st.decode_ms, session_wall_ms, st.completion_tokens,
+                             (system_base_match && branch == xe2::Q4SlabCacheBranch::RestoreSnapshot) ? 1 : 0);
             } else {
                 const double restore_phase_ms = st.prefill_ms;
                 st.prompt_tokens = n_prompt;
@@ -7531,12 +7858,18 @@ private:
                                  "[kv-slab] in-process handoff complete: branch=exact_snapshot prompt_tokens=%d cached_snapshot=1 prefill=0.0 capture=0.0 engine_swap=0.0 restore+hotload=%.1f total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d\n",
                                  n_prompt, restore_phase_ms, st.prefill_ms, st.decode_ms, session_wall_ms,
                                  st.completion_tokens);
+                } else if (branch == xe2::Q4SlabCacheBranch::BaselinePrefillFromSnapshot) {
+                    st.prefill_ms = base_restore_ms + prefill_ms + capture_ms + swap_ms + restore_phase_ms;
+                    std::fprintf(stderr,
+                                 "[kv-slab] in-process handoff complete: branch=baseline_prefill_from_snapshot prompt_tokens=%d cached_snapshot=0 base_restore=%.1f prefill=%.1f capture=%.1f engine_swap=%.1f restore+hotload=%.1f total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d system_base=1\n",
+                                 n_prompt, base_restore_ms, prefill_ms, capture_ms, swap_ms, restore_phase_ms,
+                                 st.prefill_ms, st.decode_ms, session_wall_ms, st.completion_tokens);
                 } else {
                     st.prefill_ms = prefill_ms + capture_ms + swap_ms + restore_phase_ms;
                     std::fprintf(stderr,
-                                 "[kv-slab] in-process handoff complete: branch=baseline_prefill prompt_tokens=%d cached_snapshot=0 prefill=%.1f capture=%.1f engine_swap=%.1f restore+hotload=%.1f total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d\n",
+                                 "[kv-slab] in-process handoff complete: branch=baseline_prefill prompt_tokens=%d cached_snapshot=0 prefill=%.1f capture=%.1f engine_swap=%.1f restore+hotload=%.1f total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d system_base=%d\n",
                                  n_prompt, prefill_ms, capture_ms, swap_ms, restore_phase_ms, st.prefill_ms,
-                                 st.decode_ms, session_wall_ms, st.completion_tokens);
+                                 st.decode_ms, session_wall_ms, st.completion_tokens, sys_split > 0 ? 1 : 0);
                 }
             }
             if (st_out) *st_out = st;

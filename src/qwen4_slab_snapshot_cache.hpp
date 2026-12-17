@@ -58,6 +58,15 @@ namespace xe2 {
 //   XE_KV_SLAB_SNAPSHOT_CACHE_DISK_MAX_MB=<1..1048576>  default 16384 (requires DIR)
 //   XE_KV_SLAB_SNAPSHOT_CACHE_CAPTURE_POST=0/1     default 0 (capture post-decode snapshot in RAM)
 //   XE_KV_SLAB_SNAPSHOT_CACHE_DISK_SYNC=0/1        default 0 (disk writes async in background)
+//   XE_KV_SLAB_SNAPSHOT_CACHE_SYSTEM_MAP=<0..256>  default 0 (pinned system-base checkpoints)
+//   XE_KV_SLAB_SNAPSHOT_CACHE_MAX_M1_SUFFIX=<0..65536>  default 1536 when SYSTEM_MAP>0 (0=unlimited);
+//       set non-empty only with SYSTEM_MAP>0 (and cache=1). Controls the longest suffix served by
+//       the existing restored-snapshot M=1 suffix path; longer suffixes use baseline batched prefill
+//       from the pinned base checkpoint.
+
+inline constexpr int kQ4SlabCacheSystemMapMax = 256;
+inline constexpr int kQ4SlabCacheMaxM1SuffixDefault = 1536;
+inline constexpr int kQ4SlabCacheMaxM1SuffixLimit = 65536;
 
 inline bool q4_slab_parse_cache_bool_env(const char* name, const char* raw) {
     if (raw == nullptr || raw[0] == '\0' || std::strcmp(raw, "0") == 0) return false;
@@ -73,6 +82,8 @@ struct Q4SlabSnapshotCacheConfig {
     int disk_max_entries = 8;
     size_t disk_max_bytes = 16384ULL << 20;
     bool async_disk_write = true;
+    int system_map = 0;       // 0..256 pinned system-base entries
+    int max_m1_suffix = 0;    // 0 = unlimited (only meaningful with system_map > 0)
 };
 
 struct Q4SlabSnapshotCacheEnv {
@@ -102,7 +113,9 @@ inline Q4SlabSnapshotCacheEnv q4_slab_snapshot_cache_env_from_env() {
             raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_DISK_MAX_ENTRIES") ||
             raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_DISK_MAX_MB") ||
             raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_CAPTURE_POST") ||
-            raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_DISK_SYNC")) {
+            raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_DISK_SYNC") ||
+            raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_SYSTEM_MAP") ||
+            raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_MAX_M1_SUFFIX")) {
             throw std::runtime_error("Fail-closed: XE_KV_SLAB_SNAPSHOT_CACHE_* requires XE_KV_SLAB_SNAPSHOT_CACHE=1");
         }
         return out;
@@ -134,6 +147,20 @@ inline Q4SlabSnapshotCacheEnv q4_slab_snapshot_cache_env_from_env() {
     out.cache.disk_max_bytes = (size_t)disk_max_mb << 20;
     out.cache.async_disk_write = !disk_sync;
     out.capture_post = capture_post;
+    const long long system_map = env_int("XE_KV_SLAB_SNAPSHOT_CACHE_SYSTEM_MAP", 0, 0,
+                                         kQ4SlabCacheSystemMapMax);
+    const bool max_m1_env_set = raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_MAX_M1_SUFFIX");
+    long long max_m1_suffix = 0;
+    if (system_map > 0) {
+        max_m1_suffix = env_int("XE_KV_SLAB_SNAPSHOT_CACHE_MAX_M1_SUFFIX",
+                                kQ4SlabCacheMaxM1SuffixDefault, 0, kQ4SlabCacheMaxM1SuffixLimit);
+    } else if (max_m1_env_set) {
+        throw std::runtime_error(
+            "Fail-closed: XE_KV_SLAB_SNAPSHOT_CACHE_MAX_M1_SUFFIX requires "
+            "XE_KV_SLAB_SNAPSHOT_CACHE_SYSTEM_MAP>0");
+    }
+    out.cache.system_map = (int)system_map;
+    out.cache.max_m1_suffix = (int)max_m1_suffix;
     return out;
 }
 
@@ -436,14 +463,21 @@ inline DiskMeta read_disk_meta(const std::string& path, const std::string& expec
 //   1. ExactSnapshot: an exact cached snapshot for this prompt exists (restore, no suffix).
 //   2. LiveSuffix: active healthy slab state whose token_history is a strict prefix of the prompt.
 //   3. RestoreSnapshot: longest cached strict prefix (>= min_prefix_tokens) restored, suffix via M=1.
-//   4. BaselinePrefill: full baseline prefill/capture/swap.
+//      For a pinned system-base match with a suffix longer than max_m1_suffix (>0), branch 4 is
+//      chosen instead so the suffix is prefilled batched with cold-system-split chunking parity.
+//   4. BaselinePrefillFromSnapshot: restore the cached system base into the baseline engine and
+//      prefill only the suffix batched, capture the final snapshot, then decode via slab.
+//   5. BaselinePrefill: full baseline prefill/capture/swap.
 // `cached_prefix_len` is the already-matched longest cached strict prefix length from the cache; when
 // `cached_prefix_tokens` is non-null it is re-checked strictly here (fail closed to no prefix).
+// System-base policy is consulted only when `system_map_enabled`, the matched prefix is a system base
+// captured at `system_split` (`cached_prefix_is_system_base`, split matches), and max_m1_suffix > 0.
 enum class Q4SlabCacheBranch : uint8_t {
     ExactSnapshot = 0,
     LiveSuffix = 1,
     RestoreSnapshot = 2,
     BaselinePrefill = 3,
+    BaselinePrefillFromSnapshot = 4,
 };
 
 struct Q4SlabCacheBranchPlan {
@@ -465,7 +499,29 @@ struct Q4SlabCacheBranchInput {
     int cached_prefix_len = 0;
     const int32_t* cached_prefix_tokens = nullptr;
     int min_prefix_tokens = 1;
+    // System-base policy (opt-in; all false/0 preserves the legacy planner behavior).
+    bool system_map_enabled = false;
+    bool cached_prefix_is_system_base = false;
+    int cached_prefix_split = 0;
+    int system_split = 0;
+    int max_m1_suffix = 0; // 0 = unlimited
 };
+
+// A request is eligible for pinned system-base capture/branching only when the 64-aligned system
+// split is a usable sparse-slab position (>= first_sparse_pos) and a strict prefix of the prompt.
+inline bool q4_slab_system_base_request_eligible(bool system_map_enabled, int req_split, int n_prompt,
+                                                 int first_sparse_pos) {
+    return system_map_enabled && req_split > 0 && (req_split & 63) == 0 &&
+           req_split >= first_sparse_pos && req_split < n_prompt;
+}
+
+// Cold system-split prefill chunk length for a chunk starting at `pos` with max length `limit`.
+// Matches Tier2CheckpointPlan::clamp_chunk_end: the chunk ends exactly at split_at when split_at
+// falls inside (pos, pos + limit].
+inline int q4_slab_system_split_chunk_len(int pos, int limit, int split_at) {
+    if (limit <= 0) return 0;
+    return (split_at > pos && pos + limit > split_at) ? (split_at - pos) : limit;
+}
 
 inline Q4SlabCacheBranchPlan q4_slab_select_cache_branch(const Q4SlabCacheBranchInput& in) {
     if (in.prompt == nullptr || in.n_prompt <= 0) {
@@ -487,8 +543,15 @@ inline Q4SlabCacheBranchPlan q4_slab_select_cache_branch(const Q4SlabCacheBranch
             ok = q4_slab_strict_prefix_match(in.prompt, in.n_prompt, in.cached_prefix_tokens, in.cached_prefix_len);
         }
         if (ok) {
-            return {Q4SlabCacheBranch::RestoreSnapshot, in.cached_prefix_len,
-                    in.n_prompt - in.cached_prefix_len};
+            const int suffix = in.n_prompt - in.cached_prefix_len;
+            const bool system_base_long_suffix =
+                in.system_map_enabled && in.cached_prefix_is_system_base &&
+                in.system_split > 0 && in.cached_prefix_split == in.system_split &&
+                in.max_m1_suffix > 0 && suffix > in.max_m1_suffix;
+            if (system_base_long_suffix) {
+                return {Q4SlabCacheBranch::BaselinePrefillFromSnapshot, in.cached_prefix_len, suffix};
+            }
+            return {Q4SlabCacheBranch::RestoreSnapshot, in.cached_prefix_len, suffix};
         }
     }
     return {Q4SlabCacheBranch::BaselinePrefill, 0, in.n_prompt};
@@ -511,6 +574,15 @@ public:
         }
         if (cfg_.max_entries <= 0 || cfg_.max_bytes == 0) {
             throw std::runtime_error("Fail-closed: slab snapshot cache memory budget must be positive");
+        }
+        if (cfg_.system_map < 0 || cfg_.system_map > kQ4SlabCacheSystemMapMax) {
+            throw std::runtime_error("Fail-closed: slab snapshot cache system_map must be in [0, 256]");
+        }
+        if (cfg_.max_m1_suffix < 0 || cfg_.max_m1_suffix > kQ4SlabCacheMaxM1SuffixLimit) {
+            throw std::runtime_error("Fail-closed: slab snapshot cache max_m1_suffix must be in [0, 65536]");
+        }
+        if (cfg_.system_map == 0 && cfg_.max_m1_suffix != 0) {
+            throw std::runtime_error("Fail-closed: slab snapshot cache max_m1_suffix requires system_map > 0");
         }
         if (!cfg_.dir.empty()) {
             if (!std::filesystem::path(cfg_.dir).is_absolute()) {
@@ -548,6 +620,22 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return disk_bytes_;
     }
+    size_t pinned_entries() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return pinned_count_;
+    }
+    size_t disk_pinned_entries() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return disk_pinned_count_;
+    }
+    uint64_t system_map_hits() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return system_map_hits_;
+    }
+    uint64_t system_map_stores() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return system_map_stores_;
+    }
 
     // Exact token-history match. Origin 0 (cold prefill) is preferred deterministically when both
     // origins hold the same token history; memory is checked before disk within each origin.
@@ -566,12 +654,14 @@ public:
                 }
                 touch_memory_locked(mit->second);
                 touch_disk_locked(key);
+                note_system_map_hit_locked(*snap);
                 return snap;
             }
             if (!cfg_.dir.empty() && disk_.find(key) != disk_.end()) {
                 auto snap = load_disk_entry_locked(key);
                 insert_memory_locked(key, snap);
                 touch_disk_locked(key);
+                note_system_map_hit_locked(*snap);
                 return snap;
             }
         }
@@ -633,6 +723,7 @@ public:
                 touch_memory_locked(mit->second);
                 touch_disk_locked(best.key);
                 auto& snap = mit->second->snap;
+                note_system_map_hit_locked(*snap);
                 return {snap, best.len, snap->origin};
             }
         }
@@ -643,6 +734,7 @@ public:
         }
         insert_memory_locked(best.key, snap);
         touch_disk_locked(best.key);
+        note_system_map_hit_locked(*snap);
         return {snap, best.len, snap->origin};
     }
 
@@ -653,6 +745,7 @@ public:
         q4_slab_snapshot_cache_validate(*snap);
         const std::string key = q4_slab_snapshot_cache_key_hex_for_origin(snap->tokens, snap->origin);
         std::lock_guard<std::mutex> lk(mu_);
+        const bool pinned_store = want_pin_snapshot_locked(*snap);
         const bool mem_ok = insert_memory_locked(key, snap);
         bool disk_ok = false;
         if (persist_disk && !cfg_.dir.empty()) {
@@ -668,6 +761,7 @@ public:
                 disk_ok = persist_disk_sync_locked(*snap, key);
             }
         }
+        if (pinned_store && (mem_ok || disk_ok)) ++system_map_stores_;
         return mem_ok || disk_ok;
     }
 
@@ -698,12 +792,15 @@ public:
         mem_lru_.clear();
         block_refs_.clear();
         mem_bytes_ = 0;
+        pinned_count_ = 0;
     }
 
 private:
     struct MemEntry {
         std::string key_hex;
         std::shared_ptr<Q4SlabSnapshot> snap;
+        bool pinned = false;
+        uint64_t pinned_tick = 0;
     };
     struct DiskEntry {
         std::string filename;
@@ -713,6 +810,8 @@ private:
         Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched;
         int prefill_split = 0;
         bool pinned_base = false;
+        bool pinned = false;
+        uint64_t pinned_tick = 0;
     };
     struct DiskJob {
         std::shared_ptr<Q4SlabSnapshot> snap;
@@ -729,6 +828,11 @@ private:
     std::unordered_map<std::string, DiskEntry> disk_;
     size_t disk_bytes_ = 0;
     uint64_t tick_ = 0;
+    size_t pinned_count_ = 0;
+    size_t disk_pinned_count_ = 0;
+    uint64_t pin_tick_counter_ = 0;
+    uint64_t system_map_hits_ = 0;
+    uint64_t system_map_stores_ = 0;
 
     std::thread worker_;
     bool stop_ = false;
@@ -745,6 +849,20 @@ private:
         if (cfg_.dir.empty()) return;
         auto it = disk_.find(key);
         if (it != disk_.end()) it->second.last_used = ++tick_;
+    }
+
+    static bool is_system_base_snapshot(const Q4SlabSnapshot& s) {
+        return s.pinned_base && s.origin == Q4SlabSnapshotOrigin::PrefillBatched &&
+               s.prefill_split > 0 && s.token_count == s.prefill_split &&
+               (int)s.tokens.size() == s.prefill_split;
+    }
+
+    bool want_pin_snapshot_locked(const Q4SlabSnapshot& s) const {
+        return cfg_.system_map > 0 && is_system_base_snapshot(s);
+    }
+
+    void note_system_map_hit_locked(const Q4SlabSnapshot& s) {
+        if (want_pin_snapshot_locked(s)) ++system_map_hits_;
     }
 
     template <typename Fn>
@@ -849,7 +967,24 @@ private:
         }
     }
 
+    void unpin_memory_entry_locked(std::list<MemEntry>::iterator it) {
+        if (!it->pinned) return;
+        it->pinned = false;
+        it->pinned_tick = 0;
+        if (pinned_count_ > 0) --pinned_count_;
+    }
+
+    std::list<MemEntry>::iterator oldest_pinned_memory_locked() {
+        auto oldest = mem_lru_.end();
+        for (auto it = mem_lru_.begin(); it != mem_lru_.end(); ++it) {
+            if (!it->pinned) continue;
+            if (oldest == mem_lru_.end() || it->pinned_tick < oldest->pinned_tick) oldest = it;
+        }
+        return oldest;
+    }
+
     void remove_memory_entry_locked(std::list<MemEntry>::iterator it) {
+        unpin_memory_entry_locked(it);
         account_remove_locked(*it->snap);
         mem_map_.erase(it->key_hex);
         mem_lru_.erase(it);
@@ -857,7 +992,14 @@ private:
 
     void evict_memory_locked() {
         if (mem_lru_.empty()) return;
-        remove_memory_entry_locked(std::prev(mem_lru_.end()));
+        // Prefer the oldest unpinned entry; only evict the oldest pinned entry when all are pinned.
+        auto victim = mem_lru_.end();
+        for (auto it = mem_lru_.begin(); it != mem_lru_.end(); ++it) {
+            if (!it->pinned) victim = it; // list is MRU..LRU: last unpinned match is oldest
+        }
+        if (victim == mem_lru_.end()) victim = oldest_pinned_memory_locked();
+        if (victim == mem_lru_.end()) victim = std::prev(mem_lru_.end());
+        remove_memory_entry_locked(victim);
     }
 
     bool insert_memory_locked(const std::string& key, const std::shared_ptr<Q4SlabSnapshot>& snap) {
@@ -879,8 +1021,26 @@ private:
             mem_bytes_ + entry_new_bytes_locked(*snap) > cfg_.max_bytes) {
             return false;
         }
+        const bool want_pin = want_pin_snapshot_locked(*snap);
+        if (want_pin) {
+            // A new pinned system base replaces the oldest pinned entry when the pin cap is full.
+            while (pinned_count_ >= (size_t)cfg_.system_map) {
+                auto oldest = oldest_pinned_memory_locked();
+                if (oldest == mem_lru_.end()) {
+                    pinned_count_ = 0;
+                    break;
+                }
+                unpin_memory_entry_locked(oldest);
+            }
+        }
         account_add_locked(*snap);
-        mem_lru_.push_front(MemEntry{key, snap});
+        MemEntry entry{key, snap, false, 0};
+        if (want_pin) {
+            entry.pinned = true;
+            entry.pinned_tick = ++pin_tick_counter_;
+            ++pinned_count_;
+        }
+        mem_lru_.push_front(std::move(entry));
         mem_map_[key] = mem_lru_.begin();
         return true;
     }
@@ -962,19 +1122,55 @@ private:
             de.origin = sc.meta.origin;
             de.prefill_split = sc.meta.prefill_split;
             de.pinned_base = sc.meta.pinned_base;
+            de.pinned = cfg_.system_map > 0 && sc.meta.pinned_base;
+            if (de.pinned) {
+                de.pinned_tick = ++pin_tick_counter_;
+                ++disk_pinned_count_;
+            }
             disk_[sc.key] = std::move(de);
             disk_bytes_ += sc.meta.file_bytes;
         }
+        // Startup respects loaded pin markers but applies the configured pin limit: oldest pinned
+        // entries beyond the cap are unpinned (they remain normal disk LRU entries).
+        while (disk_pinned_count_ > (size_t)cfg_.system_map) {
+            auto oldest = disk_.end();
+            for (auto it = disk_.begin(); it != disk_.end(); ++it) {
+                if (!it->second.pinned) continue;
+                if (oldest == disk_.end() || it->second.pinned_tick < oldest->second.pinned_tick) oldest = it;
+            }
+            if (oldest == disk_.end()) {
+                disk_pinned_count_ = 0;
+                break;
+            }
+            oldest->second.pinned = false;
+            oldest->second.pinned_tick = 0;
+            --disk_pinned_count_;
+        }
         enforce_disk_budget_locked();
+    }
+
+    std::unordered_map<std::string, DiskEntry>::iterator
+    disk_evict_victim_locked(const std::string* exclude_key) {
+        auto victim = disk_.end();
+        for (auto it = disk_.begin(); it != disk_.end(); ++it) {
+            if (exclude_key && it->first == *exclude_key) continue;
+            if (it->second.pinned) continue;
+            if (victim == disk_.end() || it->second.last_used < victim->second.last_used) victim = it;
+        }
+        if (victim != disk_.end()) return victim;
+        for (auto it = disk_.begin(); it != disk_.end(); ++it) {
+            if (exclude_key && it->first == *exclude_key) continue;
+            if (!it->second.pinned) continue;
+            if (victim == disk_.end() || it->second.pinned_tick < victim->second.pinned_tick) victim = it;
+        }
+        return victim;
     }
 
     void enforce_disk_budget_locked() {
         while (!disk_.empty() &&
                ((int)disk_.size() > cfg_.disk_max_entries || disk_bytes_ > cfg_.disk_max_bytes)) {
-            auto victim = disk_.end();
-            for (auto it = disk_.begin(); it != disk_.end(); ++it) {
-                if (victim == disk_.end() || it->second.last_used < victim->second.last_used) victim = it;
-            }
+            auto victim = disk_evict_victim_locked(nullptr);
+            if (victim == disk_.end()) break;
             remove_disk_entry_locked(victim);
         }
     }
@@ -985,6 +1181,7 @@ private:
             throw std::runtime_error("Fail-closed: slab snapshot cache cannot remove disk entry '" + path +
                                      "': " + std::strerror(errno));
         }
+        if (it->second.pinned && disk_pinned_count_ > 0) --disk_pinned_count_;
         disk_bytes_ -= it->second.file_bytes;
         disk_.erase(it);
     }
@@ -1001,11 +1198,7 @@ private:
             const size_t proj_count = disk_.size() - old_count + 1u;
             const size_t proj_bytes = disk_bytes_ - (size_t)old_bytes + new_bytes;
             if (proj_count <= (size_t)cfg_.disk_max_entries && proj_bytes <= cfg_.disk_max_bytes) break;
-            auto victim = disk_.end();
-            for (auto it = disk_.begin(); it != disk_.end(); ++it) {
-                if (it->first == key) continue;
-                if (victim == disk_.end() || it->second.last_used < victim->second.last_used) victim = it;
-            }
+            auto victim = disk_evict_victim_locked(&key);
             if (victim == disk_.end()) return false;
             remove_disk_entry_locked(victim);
         }
@@ -1018,6 +1211,7 @@ private:
                                   uint64_t file_bytes, const Q4SlabSnapshot& snap) {
         auto old = disk_.find(key);
         if (old != disk_.end()) {
+            if (old->second.pinned && disk_pinned_count_ > 0) --disk_pinned_count_;
             disk_bytes_ -= old->second.file_bytes;
             disk_.erase(old);
         }
@@ -1029,6 +1223,25 @@ private:
         de.origin = snap.origin;
         de.prefill_split = snap.prefill_split;
         de.pinned_base = snap.pinned_base;
+        de.pinned = cfg_.system_map > 0 && snap.pinned_base;
+        if (de.pinned) {
+            while (disk_pinned_count_ >= (size_t)cfg_.system_map) {
+                auto oldest = disk_.end();
+                for (auto it = disk_.begin(); it != disk_.end(); ++it) {
+                    if (!it->second.pinned) continue;
+                    if (oldest == disk_.end() || it->second.pinned_tick < oldest->second.pinned_tick) oldest = it;
+                }
+                if (oldest == disk_.end()) {
+                    disk_pinned_count_ = 0;
+                    break;
+                }
+                oldest->second.pinned = false;
+                oldest->second.pinned_tick = 0;
+                --disk_pinned_count_;
+            }
+            de.pinned_tick = ++pin_tick_counter_;
+            ++disk_pinned_count_;
+        }
         disk_bytes_ += file_bytes;
         disk_[key] = std::move(de);
     }
