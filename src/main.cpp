@@ -5975,6 +5975,9 @@ static int run_qwen4_session(EngineT& engine,
             emit_token_if_cb(io, next_tok, hit_eos, is_eos(next_tok), stop_on_eos, sampler.logprobs(sp));
         }
     }
+    if (hit_eos && vision && vision->context.active() && io.should_abort()) {
+        throw std::runtime_error("Fail-closed: vision request aborted by client during decode");
+    }
     auto t_dec1 = std::chrono::steady_clock::now();
     xe2::host_profile_report("decode");
     double dec_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
@@ -8361,12 +8364,12 @@ private:
                 st.prefill_ms = ensure_slab_ms + restore_snapshot_ms + suffix_ms;
                 const std::string cextra = cache_timing_suffix(cache_log, /*include_hit_fields=*/true);
                 std::fprintf(stderr,
-                             "[kv-slab] in-process handoff complete: branch=%s prompt_tokens=%d live_prefix=%d suffix=%d suffix_ingest=%.1f snapshot_restore=%.1f engine_swap=%.1f capture=0.0 total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d system_base=%d%s\n",
+                             "[kv-slab] in-process handoff complete: branch=%s prompt_tokens=%d live_prefix=%d suffix=%d suffix_ingest=%.1f snapshot_restore=%.1f engine_swap=%.1f capture=0.0 total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d system_base=%d%s%s\n",
                              branch == xe2::Q4SlabCacheBranch::LiveSuffix ? "live_suffix" : "restore_snapshot_suffix",
                              n_prompt, live_prefix, n_prompt - live_prefix, suffix_ms, restore_snapshot_ms,
                              ensure_slab_ms, st.prefill_ms, st.decode_ms, session_wall_ms, st.completion_tokens,
                              (system_base_match && branch == xe2::Q4SlabCacheBranch::RestoreSnapshot) ? 1 : 0,
-                             cextra.c_str());
+                             cextra.c_str(), request_has_vision ? " vision=1" : "");
             } else {
                 const double restore_phase_ms = st.prefill_ms;
                 st.prompt_tokens = n_prompt;
@@ -8392,9 +8395,10 @@ private:
                 } else {
                     st.prefill_ms = prefill_ms + capture_ms + swap_ms + restore_phase_ms;
                     std::fprintf(stderr,
-                                 "[kv-slab] in-process handoff complete: branch=baseline_prefill prompt_tokens=%d cached_snapshot=0 prefill=%.1f capture=%.1f engine_swap=%.1f restore+hotload=%.1f total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d system_base=%d\n",
+                                 "[kv-slab] in-process handoff complete: branch=baseline_prefill prompt_tokens=%d cached_snapshot=0 prefill=%.1f capture=%.1f engine_swap=%.1f restore+hotload=%.1f total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d system_base=%d%s\n",
                                  n_prompt, prefill_ms, capture_ms, swap_ms, restore_phase_ms, st.prefill_ms,
-                                 st.decode_ms, session_wall_ms, st.completion_tokens, sys_split > 0 ? 1 : 0);
+                                 st.decode_ms, session_wall_ms, st.completion_tokens, sys_split > 0 ? 1 : 0,
+                                 request_has_vision ? " vision=1" : "");
                 }
             }
             if (st_out) *st_out = st;
