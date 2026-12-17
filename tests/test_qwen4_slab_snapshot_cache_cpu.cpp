@@ -96,6 +96,35 @@ std::shared_ptr<Q4SlabSnapshot> make_snap(const std::vector<int32_t>& tokens, ui
     return s;
 }
 
+// Snapshot with multi-block Q4CowBuf buffers sized so tokens/1024 full blocks exist for COW dedup tests.
+std::shared_ptr<Q4SlabSnapshot> make_cow_snap(const std::vector<int32_t>& tokens, uint8_t seed,
+                                              Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched,
+                                              int prefill_split = 0) {
+    auto s = make_snap(tokens, seed);
+    s->origin = origin;
+    s->prefill_split = prefill_split;
+    s->pinned_base = false;
+    auto make_buf = [&](size_t row_bytes) {
+        std::vector<uint8_t> data(tokens.size() * row_bytes);
+        for (size_t i = 0; i < data.size(); ++i) {
+            data[i] = static_cast<uint8_t>(seed + (i * 7u) + (i >> 5));
+        }
+        Q4CowBuf cb;
+        cb.assign_flat(data.data(), data.size(), row_bytes * Q4CowBuf::kBlockTokens);
+        return cb;
+    };
+    s->snap.k_cache.assign(1, make_buf(4));
+    s->snap.v_cache.assign(1, make_buf(8));
+    s->snap.k_scale.assign(1, make_buf(2));
+    s->snap.v_scale.assign(1, make_buf(2));
+    s->snap.idx_k_pool.assign(1, make_buf(1));
+    return s;
+}
+
+size_t cow_bytes(const Q4SlabSnapshot& s) {
+    return s.snap.bytes() - s.snap.non_cow_bytes();
+}
+
 Q4SlabSnapshotCacheConfig mem_cfg(int max_entries, size_t max_bytes) {
     Q4SlabSnapshotCacheConfig cfg;
     cfg.enabled = true;
@@ -619,6 +648,420 @@ void test_cache_planner_integration() {
     CHECK(same_plan(q4_slab_select_cache_branch(in), Q4SlabCacheBranch::BaselinePrefill, 0, (int)c.size()));
 }
 
+std::vector<uint8_t> read_header(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::vector<uint8_t> hdr(kQ4SlabSnapshotHeaderBytes);
+    in.read(reinterpret_cast<char*>(hdr.data()), (std::streamsize)hdr.size());
+    if (!in) throw std::runtime_error("read_header failed");
+    return hdr;
+}
+
+void rewrite_header_crc(const std::string& path, std::vector<uint8_t>& hdr) {
+    hdr[76] = hdr[77] = hdr[78] = hdr[79] = 0;
+    uint32_t crc = xe_crc32c(hdr.data(), hdr.size(), 0);
+    hdr[76] = (uint8_t)crc;
+    hdr[77] = (uint8_t)(crc >> 8);
+    hdr[78] = (uint8_t)(crc >> 16);
+    hdr[79] = (uint8_t)(crc >> 24);
+    std::fstream out(path, std::ios::in | std::ios::out | std::ios::binary);
+    out.seekp(0);
+    out.write(reinterpret_cast<const char*>(hdr.data()), (std::streamsize)hdr.size());
+    out.flush();
+    if (!out) throw std::runtime_error("rewrite_header_crc failed");
+}
+
+void test_metadata_and_origin_keys() {
+    TempDir td;
+    // Origin-aware key: origin 0 remains the legacy SHA-256(le64(len)||tokens), origin 1 is domain-separated.
+    const std::vector<int32_t> tok = {1, 2, 3, 4, 5, 6, 7};
+    const std::string legacy_key = q4_slab_snapshot_cache_key_hex(tok);
+    CHECK(q4_slab_snapshot_cache_key_hex_for_origin(tok, Q4SlabSnapshotOrigin::PrefillBatched) == legacy_key);
+    const std::string serial_key = q4_slab_snapshot_cache_key_hex_for_origin(tok, Q4SlabSnapshotOrigin::SlabSerial);
+    CHECK(serial_key.size() == 64);
+    CHECK(serial_key != legacy_key);
+    CHECK(throws_containing([&] {
+        (void)q4_slab_snapshot_cache_key_for_origin(tok.data(), (int)tok.size(),
+                                                   static_cast<Q4SlabSnapshotOrigin>(2));
+    }, "origin"));
+
+    // Legacy header bytes are zero: save origin 0 / split 0 and inspect bytes 80,81,84..87.
+    const std::string legacy_path = td.path + "/legacy.q4sl";
+    auto base = make_snap(tok, 1);
+    save_q4_slab_snapshot(legacy_path, *base);
+    auto hdr = read_header(legacy_path);
+    CHECK(hdr[80] == 0 && hdr[81] == 0 && hdr[84] == 0 && hdr[85] == 0 && hdr[86] == 0 && hdr[87] == 0);
+    auto loaded = load_q4_slab_snapshot(legacy_path);
+    CHECK(loaded.origin == Q4SlabSnapshotOrigin::PrefillBatched);
+    CHECK(loaded.prefill_split == 0 && !loaded.pinned_base);
+
+    // Roundtrip origin 1 + origin 0 split metadata.
+    const std::vector<int32_t> tok128(128, 9);
+    auto split_snap = make_snap(tok128, 2);
+    split_snap->origin = Q4SlabSnapshotOrigin::PrefillBatched;
+    split_snap->prefill_split = 64;
+    const std::string split_path = td.path + "/split.q4sl";
+    save_q4_slab_snapshot(split_path, *split_snap);
+    auto split_loaded = load_q4_slab_snapshot(split_path);
+    CHECK(split_loaded.origin == Q4SlabSnapshotOrigin::PrefillBatched && split_loaded.prefill_split == 64);
+    CHECK(!split_loaded.pinned_base);
+    auto serial_snap = make_snap(tok, 3);
+    serial_snap->origin = Q4SlabSnapshotOrigin::SlabSerial;
+    const std::string serial_path = td.path + "/serial.q4sl";
+    save_q4_slab_snapshot(serial_path, *serial_snap);
+    auto serial_loaded = load_q4_slab_snapshot(serial_path);
+    CHECK(serial_loaded.origin == Q4SlabSnapshotOrigin::SlabSerial && serial_loaded.prefill_split == 0);
+    // Pinned system-base metadata roundtrip (base snapshot has tokens.size() == prefill_split).
+    const std::vector<int32_t> tok64(64, 11);
+    auto pinned_snap = make_snap(tok64, 4);
+    pinned_snap->origin = Q4SlabSnapshotOrigin::PrefillBatched;
+    pinned_snap->prefill_split = 64;
+    pinned_snap->pinned_base = true;
+    const std::string pinned_path = td.path + "/pinned.q4sl";
+    save_q4_slab_snapshot(pinned_path, *pinned_snap);
+    auto pinned_loaded = load_q4_slab_snapshot(pinned_path);
+    CHECK(pinned_loaded.pinned_base && pinned_loaded.prefill_split == 64 &&
+          pinned_loaded.origin == Q4SlabSnapshotOrigin::PrefillBatched);
+
+    // Strict metadata validation on save / cache validate / load.
+    auto bad = make_snap(tok, 5);
+    bad->origin = static_cast<Q4SlabSnapshotOrigin>(2);
+    CHECK(throws_containing([&] { save_q4_slab_snapshot(td.path + "/bad1.q4sl", *bad); }, "origin"));
+    auto bad2 = make_snap(tok128, 5);
+    bad2->prefill_split = 63;
+    CHECK(throws_containing([&] { save_q4_slab_snapshot(td.path + "/bad2.q4sl", *bad2); }, "metadata"));
+    auto bad3 = make_snap(tok64, 5);
+    bad3->prefill_split = 64; // unpinned split must be < token_count
+    CHECK(throws_containing([&] { save_q4_slab_snapshot(td.path + "/bad3.q4sl", *bad3); }, "metadata"));
+    auto bad4 = make_snap(tok64, 5);
+    bad4->prefill_split = 64;
+    bad4->pinned_base = true;
+    bad4->origin = Q4SlabSnapshotOrigin::SlabSerial;
+    CHECK(throws_containing([&] { save_q4_slab_snapshot(td.path + "/bad4.q4sl", *bad4); }, "metadata"));
+    auto bad5 = make_snap(tok, 5);
+    bad5->prefill_split = 64; // > token_count
+    CHECK(throws_containing([&] { save_q4_slab_snapshot(td.path + "/bad5.q4sl", *bad5); }, "metadata"));
+    auto bad6 = make_snap(tok128, 5);
+    bad6->prefill_split = 128; // unpinned split == token_count
+    CHECK(throws_containing([&] { save_q4_slab_snapshot(td.path + "/bad6.q4sl", *bad6); }, "metadata"));
+    auto bad8 = make_snap(tok128, 5);
+    bad8->prefill_split = 64;
+    bad8->pinned_base = true; // pinned requires split == token_count
+    CHECK(throws_containing([&] { save_q4_slab_snapshot(td.path + "/bad8.q4sl", *bad8); }, "metadata"));
+    CHECK(throws_containing([&] {
+        Q4SlabSnapshotCache cache(mem_cfg(2, 1ULL << 20));
+        cache.store(bad2, false);
+    }, "metadata"));
+    // Malformed header metadata with recomputed header CRC is rejected on load.
+    const std::string malformed = td.path + "/malformed.q4sl";
+    save_q4_slab_snapshot(malformed, *base);
+    hdr = read_header(malformed);
+    hdr[80] = 2;
+    rewrite_header_crc(malformed, hdr);
+    CHECK(throws_containing([&] { (void)load_q4_slab_snapshot(malformed); }, "metadata"));
+    save_q4_slab_snapshot(malformed, *base);
+    hdr = read_header(malformed);
+    hdr[84] = 63; // unaligned split
+    rewrite_header_crc(malformed, hdr);
+    CHECK(throws_containing([&] { (void)load_q4_slab_snapshot(malformed); }, "metadata"));
+    save_q4_slab_snapshot(malformed, *base);
+    hdr = read_header(malformed);
+    hdr[81] = 2; // unknown metadata flags
+    rewrite_header_crc(malformed, hdr);
+    CHECK(throws_containing([&] { (void)load_q4_slab_snapshot(malformed); }, "metadata flags"));
+}
+
+void test_origin_entries_ram_and_disk() {
+    TempDir td;
+    const std::vector<int32_t> a = {50, 51, 52, 53, 54, 55};
+    auto s0 = make_snap(a, 0); // seed 0 has distinct logits
+    auto s1 = make_snap(a, 1);
+    s1->origin = Q4SlabSnapshotOrigin::SlabSerial;
+    const std::string k0 = q4_slab_snapshot_cache_key_hex_for_origin(a, Q4SlabSnapshotOrigin::PrefillBatched);
+    const std::string k1 = q4_slab_snapshot_cache_key_hex_for_origin(a, Q4SlabSnapshotOrigin::SlabSerial);
+    CHECK(k0 != k1);
+
+    // RAM: same tokens in both origins coexist; exact and prefix lookups prefer origin 0.
+    {
+        const size_t bmax = q4_slab_snapshot_cache_entry_bytes(*s0) * 4;
+        Q4SlabSnapshotCache cache(mem_cfg(4, bmax));
+        CHECK(cache.store(s0, false));
+        CHECK(cache.store(s1, false));
+        CHECK(cache.memory_entries() == 2);
+        auto hit = cache.find_exact(a);
+        CHECK(hit && hit->origin == Q4SlabSnapshotOrigin::PrefillBatched &&
+              hit->prefill_logits == s0->prefill_logits);
+        const std::vector<int32_t> ext = {50, 51, 52, 53, 54, 55, 99};
+        auto m = cache.find_longest_prefix(ext.data(), (int)ext.size(), 2);
+        CHECK(m.snapshot && m.origin == Q4SlabSnapshotOrigin::PrefillBatched &&
+              m.snapshot->origin == Q4SlabSnapshotOrigin::PrefillBatched && m.prefix_len == (int)a.size());
+        // Remove origin 0 from RAM; origin 1 remains reachable and is now the preferred hit.
+        Q4SlabSnapshotCache cache2(mem_cfg(4, bmax));
+        CHECK(cache2.store(std::make_shared<Q4SlabSnapshot>(*s1), false));
+        auto hit1 = cache2.find_exact(a);
+        CHECK(hit1 && hit1->origin == Q4SlabSnapshotOrigin::SlabSerial);
+        auto m1 = cache2.find_longest_prefix(ext.data(), (int)ext.size(), 2);
+        CHECK(m1.snapshot && m1.origin == Q4SlabSnapshotOrigin::SlabSerial);
+    }
+    // Disk: both origin files coexist with distinct legacy / domain-separated filenames.
+    {
+        const size_t ent = q4_slab_snapshot_cache_entry_bytes(*s0);
+        Q4SlabSnapshotCache cache(disk_cfg(td.path, 4, ent * 4, 4, 1ULL << 20, true));
+        CHECK(cache.store(s0, true));
+        CHECK(cache.store(s1, true));
+        CHECK(cache.disk_entries() == 2);
+        CHECK(std::filesystem::exists(td.path + "/" + k0 + ".q4sl"));
+        CHECK(std::filesystem::exists(td.path + "/" + k1 + ".q4sl"));
+    }
+    {
+        const size_t ent = q4_slab_snapshot_cache_entry_bytes(*s0);
+        Q4SlabSnapshotCache cache(disk_cfg(td.path, 4, ent * 4, 4, 1ULL << 20, true));
+        CHECK(cache.disk_entries() == 2);
+        auto hit = cache.find_exact(a);
+        CHECK(hit && hit->origin == Q4SlabSnapshotOrigin::PrefillBatched &&
+              hit->prefill_logits == s0->prefill_logits);
+        cache.clear_memory();
+        const std::vector<int32_t> ext = {50, 51, 52, 53, 54, 55, 77};
+        auto m = cache.find_longest_prefix(ext.data(), (int)ext.size(), 2);
+        CHECK(m.snapshot && m.origin == Q4SlabSnapshotOrigin::PrefillBatched);
+        cache.clear_memory();
+        // Exact lookup still prefers origin 0 from disk over a resident origin-1 entry.
+        auto hit1 = cache.find_exact(a); // disk load promotion (origin 0 preferred)
+        CHECK(hit1 && hit1->origin == Q4SlabSnapshotOrigin::PrefillBatched);
+    }
+    // Disk scan rejects a header origin whose key domain does not match the filename.
+    {
+        TempDir bad;
+        auto sb = make_snap(a, 1);
+        sb->origin = Q4SlabSnapshotOrigin::SlabSerial;
+        const std::string bk = q4_slab_snapshot_cache_key_hex_for_origin(a, Q4SlabSnapshotOrigin::SlabSerial);
+        save_q4_slab_snapshot(bad.path + "/" + k0 + ".q4sl", *sb); // origin 1 under legacy filename
+        CHECK(throws_containing([&] {
+            Q4SlabSnapshotCache cache(disk_cfg(bad.path, 4, 1ULL << 20, 4, 1ULL << 20, true));
+        }, "key mismatch"));
+        TempDir bad2;
+        auto s0b = make_snap(a, 0);
+        save_q4_slab_snapshot(bad2.path + "/" + bk + ".q4sl", *s0b); // origin 0 under origin-1 filename
+        CHECK(throws_containing([&] {
+            Q4SlabSnapshotCache cache(disk_cfg(bad2.path, 4, 1ULL << 20, 4, 1ULL << 20, true));
+        }, "key mismatch"));
+    }
+    // A valid leftover file saved without cache catalog is picked up by startup scan.
+    {
+        TempDir leftover;
+        auto sl = make_snap(a, 0);
+        save_q4_slab_snapshot(leftover.path + "/" + k0 + ".q4sl", *sl);
+        Q4SlabSnapshotCache cache(disk_cfg(leftover.path, 4, 1ULL << 20, 4, 1ULL << 20, true));
+        CHECK(cache.disk_entries() == 1);
+        auto hit = cache.find_exact(a);
+        CHECK(hit && hit->origin == Q4SlabSnapshotOrigin::PrefillBatched);
+    }
+}
+
+void test_cow_dedup_and_accounting() {
+    std::vector<int32_t> ta(2050);
+    for (int i = 0; i < (int)ta.size(); ++i) ta[(size_t)i] = 1000 + i;
+    std::vector<int32_t> tb = ta;
+    tb.insert(tb.end(), 150, 7); // 2200 tokens; shares the first 2050 tokens (2 full blocks)
+    auto sa = make_cow_snap(ta, 11);
+    auto sb = make_cow_snap(tb, 11);
+    CHECK(cow_bytes(*sa) > 0 && cow_bytes(*sb) > sa->snap.bytes());
+    const int shared_blks = (int)ta.size() / Q4CowBuf::kBlockTokens;
+    CHECK(shared_blks == 2);
+    const size_t shared_bytes_per_layer =
+        (size_t)shared_blks * (sa->snap.k_cache[0].block_bytes + sa->snap.v_cache[0].block_bytes +
+                               sa->snap.k_scale[0].block_bytes + sa->snap.v_scale[0].block_bytes +
+                               sa->snap.idx_k_pool[0].block_bytes);
+
+    // Budget fits A plus B only when shared blocks are counted once.
+    const size_t non_cow_a = q4_slab_snapshot_cache_non_cow_bytes(*sa);
+    const size_t non_cow_b = q4_slab_snapshot_cache_non_cow_bytes(*sb);
+    const size_t expected_ab = non_cow_a + non_cow_b + cow_bytes(*sa) + cow_bytes(*sb) - shared_bytes_per_layer;
+    const size_t ent_a = q4_slab_snapshot_cache_entry_bytes(*sa);
+    const size_t ent_b = q4_slab_snapshot_cache_entry_bytes(*sb);
+    CHECK(expected_ab < ent_a + ent_b);
+    {
+        Q4SlabSnapshotCache cache(mem_cfg(4, expected_ab));
+        CHECK(cache.store(sa, false));
+        CHECK(cache.memory_bytes() == ent_a);
+        CHECK(cache.store(sb, false));
+        CHECK(cache.memory_entries() == 2);
+        CHECK(cache.memory_bytes() == expected_ab);
+        // Pointers: common full blocks are identical; partial tail blocks stay independent.
+        const auto cmp_vec = [&](const std::vector<Q4CowBuf>& va, const std::vector<Q4CowBuf>& vb) {
+            CHECK(va.size() == 1 && vb.size() == 1);
+            for (int b = 0; b < shared_blks; ++b) {
+                CHECK(va[0].blocks[(size_t)b].get() == vb[0].blocks[(size_t)b].get());
+            }
+            CHECK(va[0].blocks.back().get() != vb[0].blocks.back().get());
+        };
+        cmp_vec(sa->snap.k_cache, sb->snap.k_cache);
+        cmp_vec(sa->snap.v_cache, sb->snap.v_cache);
+        cmp_vec(sa->snap.k_scale, sb->snap.k_scale);
+        cmp_vec(sa->snap.v_scale, sb->snap.v_scale);
+        cmp_vec(sa->snap.idx_k_pool, sb->snap.idx_k_pool);
+        // Partial tail sizes were not rewritten.
+        CHECK(sb->snap.k_cache[0].blocks.back()->size() == (size_t)(tb.size() - 2048) * 4);
+        // Clear memory releases all accounted bytes and block references.
+        cache.clear_memory();
+        CHECK(cache.memory_entries() == 0 && cache.memory_bytes() == 0);
+        // Can store again after clear.
+        CHECK(cache.store(sa, false));
+        CHECK(cache.memory_bytes() == ent_a);
+    }
+    // Incompatible origin / prefill_split must not share COW blocks.
+    {
+        std::vector<int32_t> long_tokens(2200);
+        for (int i = 0; i < (int)long_tokens.size(); ++i) long_tokens[(size_t)i] = 3000 + i;
+        auto s0 = make_cow_snap(long_tokens, 21, Q4SlabSnapshotOrigin::PrefillBatched, 0);
+        auto s1 = make_cow_snap(long_tokens, 21, Q4SlabSnapshotOrigin::SlabSerial, 0);
+        Q4SlabSnapshotCache cache(mem_cfg(4, expected_ab * 4));
+        CHECK(cache.store(s0, false));
+        CHECK(cache.store(s1, false));
+        CHECK(s0->snap.k_cache[0].blocks[0].get() != s1->snap.k_cache[0].blocks[0].get());
+        CHECK(cache.memory_bytes() ==
+              q4_slab_snapshot_cache_entry_bytes(*s0) + q4_slab_snapshot_cache_entry_bytes(*s1));
+
+        std::vector<int32_t> p2200(2200);
+        for (int i = 0; i < (int)p2200.size(); ++i) p2200[(size_t)i] = 4000 + i;
+        std::vector<int32_t> p2400 = p2200;
+        p2400.insert(p2400.end(), 200, 5);
+        auto split_a = make_cow_snap(p2200, 22, Q4SlabSnapshotOrigin::PrefillBatched, 64);
+        auto split_b = make_cow_snap(p2400, 22, Q4SlabSnapshotOrigin::PrefillBatched, 128);
+        Q4SlabSnapshotCache cache_split(mem_cfg(4, expected_ab * 4));
+        CHECK(cache_split.store(split_a, false));
+        CHECK(cache_split.store(split_b, false));
+        CHECK(split_a->snap.k_cache[0].blocks[0].get() != split_b->snap.k_cache[0].blocks[0].get());
+        CHECK(cache_split.memory_bytes() ==
+              q4_slab_snapshot_cache_entry_bytes(*split_a) + q4_slab_snapshot_cache_entry_bytes(*split_b));
+    }
+    // Eviction frees only blocks whose last owner is gone; remaining entry stays valid and accounted.
+    {
+        std::vector<int32_t> tc = {8, 8, 8, 8, 8};
+        auto sc = make_snap(tc, 33);
+        Q4SlabSnapshotCache cache(mem_cfg(2, 1ULL << 24));
+        CHECK(cache.store(sa, false));
+        CHECK(cache.store(sb, false));
+        const Q4PageBytes* shared_addr = sb->snap.k_cache[0].blocks[0].get();
+        std::weak_ptr<const Q4PageBytes> weak_shared = sb->snap.k_cache[0].blocks[0];
+        std::weak_ptr<const Q4PageBytes> weak_a_tail = sa->snap.k_cache[0].blocks.back();
+        CHECK(shared_addr == sa->snap.k_cache[0].blocks[0].get());
+        const size_t expected_ab_here = cache.memory_bytes();
+        CHECK(expected_ab_here == expected_ab);
+        // Drop local owners so only the cache holds the snapshots' blocks.
+        const int sa_tokens = (int)sa->tokens.size();
+        const int sb_tokens = (int)sb->tokens.size();
+        const int sc_tokens = (int)sc->tokens.size();
+        sa.reset();
+        sb.reset();
+        // Touch B so A is LRU, then store C (entry limit 2 -> evicts A).
+        CHECK(cache.find_exact(tb) != nullptr);
+        CHECK(cache.store(sc, false));
+        CHECK(cache.memory_entries() == 2);
+        CHECK(weak_a_tail.expired());     // A-only partial tail block freed
+        CHECK(!weak_shared.expired());    // shared full block still owned by B
+        auto hit_b = cache.find_exact(tb);
+        CHECK(hit_b && (int)hit_b->tokens.size() == sb_tokens);
+        CHECK(hit_b && hit_b->snap.k_cache[0].blocks[0]->size() ==
+              (size_t)Q4CowBuf::kBlockTokens * 4);
+        CHECK(hit_b && hit_b->snap.k_cache[0].blocks[0].get() == shared_addr);
+        // B remaining accounted at its full entry size (all its blocks still unique globally), plus C.
+        auto expected_b = q4_slab_snapshot_cache_non_cow_bytes(*hit_b) + cow_bytes(*hit_b);
+        auto hit_c = cache.find_exact(tc);
+        CHECK(hit_c && (int)hit_c->tokens.size() == sc_tokens);
+        auto expected_c = q4_slab_snapshot_cache_non_cow_bytes(*hit_c) + cow_bytes(*hit_c);
+        CHECK(cache.memory_bytes() == expected_b + expected_c);
+        CHECK(sa_tokens == 2050);
+        hit_b.reset();
+        hit_c.reset();
+        cache.clear_memory();
+        CHECK(cache.memory_bytes() == 0);
+        CHECK(weak_shared.expired());
+    }
+    // Disk roundtrip of shared-origin entries; disk reload dedups against the resident entry.
+    {
+        TempDir td;
+        Q4SlabSnapshotCache cache(disk_cfg(td.path, 4, expected_ab * 2, 4, 1ULL << 20, true));
+        CHECK(cache.store(make_cow_snap(ta, 41), true));
+        CHECK(cache.store(make_cow_snap(tb, 41), true));
+        CHECK(cache.disk_entries() == 2);
+        cache.clear_memory();
+        Q4SlabSnapshotCache reopen(disk_cfg(td.path, 4, expected_ab * 2, 4, 1ULL << 20, true));
+        auto ha = reopen.find_exact(ta);
+        CHECK(ha && ha->tokens == ta);
+        auto hb = reopen.find_exact(tb);
+        CHECK(hb && hb->tokens == tb);
+        // Loading B promoted and deduped it against resident A.
+        CHECK(ha->snap.k_cache[0].blocks[0].get() == hb->snap.k_cache[0].blocks[0].get());
+        CHECK(ha->snap.idx_k_pool[0].blocks[0].get() == hb->snap.idx_k_pool[0].blocks[0].get());
+        CHECK(reopen.memory_bytes() == expected_ab);
+    }
+}
+
+void test_durability_fail_closed() {
+    const std::vector<int32_t> t = {70, 71, 72};
+    auto s = make_snap(t, 1);
+    const std::string key = q4_slab_snapshot_cache_key_hex(t);
+    const size_t ent = q4_slab_snapshot_cache_entry_bytes(*s);
+
+    // Async worker failure: save fails (target path is a directory), catalog stays empty, no tmp files.
+    {
+        TempDir td;
+        Q4SlabSnapshotCache cache(disk_cfg(td.path, 4, ent * 4, 4, 1ULL << 20, /*sync=*/false));
+        const std::string target_dir = td.path + "/" + key + ".q4sl";
+        CHECK(::mkdir(target_dir.c_str(), 0755) == 0);
+        CHECK(cache.store(s, true)); // scheduled in background
+        cache.flush_disk();
+        CHECK(cache.disk_entries() == 0);
+        CHECK(cache.disk_bytes() == 0);
+        int tmp_count = 0;
+        for (const auto& e : std::filesystem::directory_iterator(td.path)) {
+            const std::string name = e.path().filename().string();
+            if (name.find(".tmp.") != std::string::npos) ++tmp_count;
+        }
+        CHECK(tmp_count == 0);
+        CHECK(std::filesystem::is_directory(target_dir));
+    }
+    // Sync write failure throws fail-closed and does not register catalog state.
+    {
+        TempDir td;
+        Q4SlabSnapshotCache cache(disk_cfg(td.path, 4, ent * 4, 4, 1ULL << 20, /*sync=*/true));
+        const std::string target_dir = td.path + "/" + key + ".q4sl";
+        CHECK(::mkdir(target_dir.c_str(), 0755) == 0);
+        CHECK(throws_containing([&] { cache.store(s, true); }, "Fail-closed"));
+        CHECK(cache.disk_entries() == 0);
+        CHECK(cache.disk_bytes() == 0);
+        int files = 0;
+        for (const auto& e : std::filesystem::directory_iterator(td.path)) {
+            if (e.is_regular_file()) ++files;
+        }
+        CHECK(files == 0);
+    }
+    // Invalid snapshot metadata fails before any temp file is created.
+    {
+        TempDir td;
+        auto bad = make_snap(t, 2);
+        bad->prefill_split = 64;
+        const std::string path = td.path + "/bad.q4sl";
+        CHECK(throws_containing([&] { save_q4_slab_snapshot(path, *bad); }, "metadata"));
+        CHECK(!std::filesystem::exists(path));
+        int files = 0;
+        for (const auto& e : std::filesystem::directory_iterator(td.path)) {
+            (void)e;
+            ++files;
+        }
+        CHECK(files == 0);
+    }
+    // Saving to a path whose parent is not a directory fails without leaving temp files in the other dir.
+    {
+        TempDir td;
+        const std::string not_dir = td.path + "/file";
+        std::ofstream(not_dir) << "x";
+        CHECK(throws_containing([&] {
+            save_q4_slab_snapshot(not_dir + "/snap.q4sl", *s);
+        }, "Fail-closed"));
+    }
+}
+
 void clear_cache_env() {
     const char* names[] = {
         "XE_KV_SLAB_SNAPSHOT_CACHE", "XE_KV_SLAB_SNAPSHOT_CACHE_DIR",
@@ -711,6 +1154,10 @@ int main() {
     test_disk_budget_lru();
     test_planner();
     test_cache_planner_integration();
+    test_metadata_and_origin_keys();
+    test_origin_entries_ram_and_disk();
+    test_cow_dedup_and_accounting();
+    test_durability_fail_closed();
     test_env_parse();
     std::printf("test_qwen4_slab_snapshot_cache_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -42,6 +43,14 @@ static_assert(std::endian::native == std::endian::little,
 inline constexpr size_t kQ4SlabSnapshotHeaderBytes = 256;
 inline constexpr uint32_t kQ4SlabSnapshotVersion = 1;
 
+// How the captured recurrent/KV state was computed. Origin 0 is the legacy cache-key/filename
+// domain (cold baseline batched prefill), so existing Q4SL131K v1 files remain byte-compatible and
+// keep their SHA-256 filename. Origin 1 is the slab serial M=1 continuation path.
+enum class Q4SlabSnapshotOrigin : uint8_t {
+    PrefillBatched = 0,
+    SlabSerial = 1,
+};
+
 struct Q4SlabSnapshot {
     int max_seq = 0;
     int num_layers = 0;
@@ -55,10 +64,39 @@ struct Q4SlabSnapshot {
     uint8_t kv_v_quant_wire = 0;
     bool has_mtp = false;
     int token_count = 0;
+    // Serialized in unused Q4SL131K v1 header bytes (legacy files have zeros here -> origin 0,
+    // split 0, unpinned). prefill_split is the 64-aligned system boundary used when the state was
+    // captured (0 = none). pinned_base marks an immutable system-base checkpoint (byte 81 bit0).
+    Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched;
+    int prefill_split = 0;
+    bool pinned_base = false;
     Q4RankSnapshot snap;
     std::vector<int32_t> tokens;
     std::vector<float> prefill_logits;
 };
+
+namespace slab_snapshot_detail {
+
+inline void validate_snapshot_metadata(uint8_t origin, uint32_t split, bool pinned, uint32_t token_count,
+                                       const std::string& context) {
+    const auto fail = [&](const std::string& why) {
+        throw std::runtime_error("Fail-closed: " + context + " invalid snapshot metadata (" + why + ")");
+    };
+    if (origin > 1u) fail("origin=" + std::to_string(origin));
+    if (token_count == 0u || token_count > 10000000u) fail("token_count=" + std::to_string(token_count));
+    if (split > token_count) fail("prefill_split " + std::to_string(split) + " > token_count " +
+                                  std::to_string(token_count));
+    if (split != 0u && (split & 63u) != 0u) fail("prefill_split not 64-aligned");
+    if (pinned) {
+        if (origin != 0u) fail("pinned base requires origin 0");
+        if (split == 0u) fail("pinned base requires prefill_split > 0");
+        if (split != token_count) fail("pinned base requires tokens.size()==prefill_split");
+    } else if (split != 0u && split >= token_count) {
+        fail("prefill_split must be < token_count");
+    }
+}
+
+} // namespace slab_snapshot_detail
 
 namespace slab_snapshot_detail {
 
@@ -304,6 +342,11 @@ inline void save_q4_slab_snapshot(const std::string& path, const Q4SlabSnapshot&
         throw std::runtime_error("Fail-closed: Q4SL131K save does not support MTP state");
     if (static_cast<int>(s.prefill_logits.size()) != s.vocab_size || s.vocab_size <= 0)
         throw std::runtime_error("Fail-closed: Q4SL131K prefill logits count must equal vocab_size");
+    if (static_cast<uint8_t>(s.origin) > 1u)
+        throw std::runtime_error("Fail-closed: Q4SL131K invalid snapshot origin on save");
+    validate_snapshot_metadata(static_cast<uint8_t>(s.origin), static_cast<uint32_t>(s.prefill_split),
+                               s.pinned_base, static_cast<uint32_t>(s.tokens.size()),
+                               "Q4SL131K save");
 
     const std::string tmp = path + ".tmp." + std::to_string(::getpid());
     const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -332,6 +375,9 @@ inline void save_q4_slab_snapshot(const std::string& path, const Q4SlabSnapshot&
         hdr[55] = 0u; // has_mtp (unsupported in prototype)
         put_u32(hdr, 56, static_cast<uint32_t>(s.prefill_logits.size()));
         put_u32(hdr, 60, 1u); // flags: bit0 = full prefill logits present
+        hdr[80] = static_cast<uint8_t>(s.origin);
+        hdr[81] = s.pinned_base ? 1u : 0u; // bit0 = pinned system-base checkpoint
+        put_u32(hdr, 84, static_cast<uint32_t>(s.prefill_split));
         // Header is written once with placeholder payload metadata, then rewritten after the payload.
         write_all_fd(fd, hdr.data(), hdr.size(), tmp.c_str());
 
@@ -359,6 +405,25 @@ inline void save_q4_slab_snapshot(const std::string& path, const Q4SlabSnapshot&
         fd_closed = true;
         if (::rename(tmp.c_str(), path.c_str()) != 0) {
             throw std::runtime_error("Fail-closed: Q4SL131K rename failed: " + std::string(std::strerror(errno)));
+        }
+        // Make the rename durable as well as the file contents: fsync the parent directory, fail closed.
+        const std::filesystem::path parent = std::filesystem::path(path).parent_path();
+        const std::string dir_path = parent.empty() ? std::string(".") : parent.string();
+        const int dfd = ::open(dir_path.c_str(), O_RDONLY | O_DIRECTORY);
+        if (dfd < 0) {
+            throw std::runtime_error("Fail-closed: Q4SL131K parent directory open failed for '" + dir_path +
+                                     "': " + std::strerror(errno));
+        }
+        bool dir_ok = false;
+        std::string dir_err;
+        if (::fsync(dfd) != 0) dir_err = std::strerror(errno);
+        else dir_ok = true;
+        if (::close(dfd) != 0 && dir_err.empty()) {
+            dir_err = std::strerror(errno);
+        }
+        if (!dir_ok || !dir_err.empty()) {
+            throw std::runtime_error("Fail-closed: Q4SL131K parent directory fsync failed for '" + dir_path +
+                                     "': " + dir_err);
         }
         ok = true;
     } catch (...) {
@@ -414,6 +479,12 @@ inline Q4SlabSnapshot load_q4_slab_snapshot(const std::string& path) {
         if ((flags & 1u) == 0u) throw std::runtime_error("Fail-closed: Q4SL131K snapshot lacks prefill logits");
         if ((flags & ~1u) != 0u) throw std::runtime_error("Fail-closed: Q4SL131K unknown header flags");
         if (hdr[55] != 0u) throw std::runtime_error("Fail-closed: Q4SL131K MTP snapshot is not supported");
+        if ((hdr[81] & ~1u) != 0u) throw std::runtime_error("Fail-closed: Q4SL131K unknown header metadata flags");
+        const uint8_t origin_u8 = hdr[80];
+        const uint32_t split_u32 = get_u32(hdr.data(), 84);
+        const bool pinned = (hdr[81] & 1u) != 0u;
+        validate_snapshot_metadata(origin_u8, split_u32, pinned,
+                                   static_cast<uint32_t>(get_u32(hdr.data(), 44)), "Q4SL131K load");
 
         Q4SlabSnapshot out;
         out.max_seq = static_cast<int>(get_u32(hdr.data(), 16));
@@ -430,6 +501,9 @@ inline Q4SlabSnapshot load_q4_slab_snapshot(const std::string& path) {
         out.kv_k_quant_wire = hdr[53];
         out.kv_v_quant_wire = hdr[54];
         out.has_mtp = false;
+        out.origin = origin_u8 == 1u ? Q4SlabSnapshotOrigin::SlabSerial : Q4SlabSnapshotOrigin::PrefillBatched;
+        out.prefill_split = static_cast<int>(split_u32);
+        out.pinned_base = pinned;
         const uint32_t logits_count = get_u32(hdr.data(), 56);
         if (out.token_count <= 0 || out.token_count > 10000000 || snap_len != static_cast<uint32_t>(out.token_count))
             throw std::runtime_error("Fail-closed: Q4SL131K token/snapshot length mismatch");

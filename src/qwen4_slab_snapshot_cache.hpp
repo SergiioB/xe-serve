@@ -40,6 +40,7 @@
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace xe2 {
@@ -139,11 +140,27 @@ inline Q4SlabSnapshotCacheEnv q4_slab_snapshot_cache_env_from_env() {
 // ---------------------------------------------------------------------------
 // Key, validation and budget accounting
 // ---------------------------------------------------------------------------
-inline Sha256Digest q4_slab_snapshot_cache_key(const int32_t* tokens, int n) {
+inline constexpr const char kQ4SlabSnapshotOriginSlabSerialDomain[] =
+    "xe-serve.qwen4.q4sl.cache.origin=SlabSerial.v1";
+
+// Origin 0 (cold baseline prefill) keeps the legacy SHA-256(le64(len)||tokens) key and filename,
+// so existing disk snapshots remain valid. Origin 1 (slab serial path) uses a domain-separated key.
+inline Sha256Digest q4_slab_snapshot_cache_key_for_origin(const int32_t* tokens, int n,
+                                                          Q4SlabSnapshotOrigin origin) {
     if (tokens == nullptr || n <= 0) {
         throw std::runtime_error("Fail-closed: slab snapshot cache key requires non-empty token history");
     }
+    if (static_cast<uint8_t>(origin) > 1u) {
+        throw std::runtime_error("Fail-closed: slab snapshot cache key invalid snapshot origin");
+    }
     Sha256 h;
+    if (origin == Q4SlabSnapshotOrigin::SlabSerial) {
+        static constexpr size_t kDomainLen = sizeof(kQ4SlabSnapshotOriginSlabSerialDomain) - 1;
+        h.update(std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(kQ4SlabSnapshotOriginSlabSerialDomain), kDomainLen));
+        static constexpr uint8_t kDomainSep = 0;
+        h.update(std::span<const uint8_t>(&kDomainSep, 1));
+    }
     uint8_t lenb[8];
     const uint64_t n64 = (uint64_t)n;
     for (int i = 0; i < 8; ++i) lenb[i] = static_cast<uint8_t>(n64 >> (8 * i));
@@ -153,22 +170,51 @@ inline Sha256Digest q4_slab_snapshot_cache_key(const int32_t* tokens, int n) {
     return h.finish();
 }
 
+inline Sha256Digest q4_slab_snapshot_cache_key(const int32_t* tokens, int n) {
+    return q4_slab_snapshot_cache_key_for_origin(tokens, n, Q4SlabSnapshotOrigin::PrefillBatched);
+}
+
 inline Sha256Digest q4_slab_snapshot_cache_key(const std::vector<int32_t>& tokens) {
     return q4_slab_snapshot_cache_key(tokens.data(), (int)tokens.size());
 }
 
+inline Sha256Digest q4_slab_snapshot_cache_key_for_origin(const std::vector<int32_t>& tokens,
+                                                          Q4SlabSnapshotOrigin origin) {
+    return q4_slab_snapshot_cache_key_for_origin(tokens.data(), (int)tokens.size(), origin);
+}
+
+inline std::string q4_slab_snapshot_cache_key_hex_for_origin(const int32_t* tokens, int n,
+                                                             Q4SlabSnapshotOrigin origin) {
+    return sha256_hex(q4_slab_snapshot_cache_key_for_origin(tokens, n, origin));
+}
+
+inline std::string q4_slab_snapshot_cache_key_hex_for_origin(const std::vector<int32_t>& tokens,
+                                                             Q4SlabSnapshotOrigin origin) {
+    return q4_slab_snapshot_cache_key_hex_for_origin(tokens.data(), (int)tokens.size(), origin);
+}
+
 inline std::string q4_slab_snapshot_cache_key_hex(const int32_t* tokens, int n) {
-    return sha256_hex(q4_slab_snapshot_cache_key(tokens, n));
+    return q4_slab_snapshot_cache_key_hex_for_origin(tokens, n, Q4SlabSnapshotOrigin::PrefillBatched);
 }
 
 inline std::string q4_slab_snapshot_cache_key_hex(const std::vector<int32_t>& tokens) {
-    return q4_slab_snapshot_cache_key_hex(tokens.data(), (int)tokens.size());
+    return q4_slab_snapshot_cache_key_hex_for_origin(tokens, Q4SlabSnapshotOrigin::PrefillBatched);
 }
 
 inline void q4_slab_snapshot_cache_validate(const Q4SlabSnapshot& s) {
     if (s.tokens.empty() || s.token_count != (int)s.tokens.size() || s.tokens.size() > 10000000u) {
         throw std::runtime_error("Fail-closed: slab snapshot cache token count mismatch");
     }
+    if (static_cast<uint8_t>(s.origin) > 1u) {
+        throw std::runtime_error("Fail-closed: slab snapshot cache invalid snapshot origin");
+    }
+    if (s.prefill_split < 0) {
+        throw std::runtime_error("Fail-closed: slab snapshot cache invalid snapshot metadata (negative prefill_split)");
+    }
+    slab_snapshot_detail::validate_snapshot_metadata(static_cast<uint8_t>(s.origin),
+                                                     static_cast<uint32_t>(s.prefill_split),
+                                                     s.pinned_base, static_cast<uint32_t>(s.tokens.size()),
+                                                     "slab snapshot cache");
     if (s.snap.len != (int)s.tokens.size()) {
         throw std::runtime_error("Fail-closed: slab snapshot cache snapshot len/token count mismatch");
     }
@@ -211,6 +257,14 @@ inline void q4_slab_snapshot_cache_validate(const Q4SlabSnapshot& s) {
 }
 
 inline constexpr size_t kQ4SlabSnapshotCacheEntryOverheadBytes = 4096;
+
+// Non-COW bytes charged to one cache entry: tokens, logits, recurrent/indexer state vectors and the
+// fixed entry overhead. COW 1024-token blocks are accounted separately and once per unique block.
+inline size_t q4_slab_snapshot_cache_non_cow_bytes(const Q4SlabSnapshot& s) {
+    const size_t tokens_b = s.tokens.size() * sizeof(int32_t);
+    const size_t logits_b = s.prefill_logits.size() * sizeof(float);
+    return s.snap.non_cow_bytes() + tokens_b + logits_b + kQ4SlabSnapshotCacheEntryOverheadBytes;
+}
 
 inline size_t q4_slab_snapshot_cache_entry_bytes(const Q4SlabSnapshot& s) {
     const size_t tokens_b = s.tokens.size() * sizeof(int32_t);
@@ -261,6 +315,9 @@ inline bool parse_cache_filename(const std::string& name, std::string* key_out) 
 struct DiskMeta {
     std::vector<int32_t> tokens;
     uint64_t file_bytes = 0;
+    Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched;
+    int prefill_split = 0;
+    bool pinned_base = false;
 };
 
 inline uint32_t get_u32_local(const uint8_t* b, size_t off) { return slab_snapshot_detail::get_u32(b, off); }
@@ -317,6 +374,12 @@ inline DiskMeta read_disk_meta(const std::string& path, const std::string& expec
     if (hdr[52] > 1u) {
         throw std::runtime_error("Fail-closed: slab snapshot cache invalid GDN dtype in '" + path + "'");
     }
+    if ((hdr[81] & ~1u) != 0u) {
+        throw std::runtime_error("Fail-closed: slab snapshot cache unknown header metadata flags in '" + path + "'");
+    }
+    const uint8_t origin_u8 = hdr[80];
+    const uint32_t split_u32 = get_u32_local(hdr.data(), 84);
+    const bool pinned_base = (hdr[81] & 1u) != 0u;
     const uint32_t max_seq = get_u32_local(hdr.data(), 16);
     const uint32_t num_layers = get_u32_local(hdr.data(), 20);
     const uint32_t state_layers = get_u32_local(hdr.data(), 24);
@@ -334,6 +397,12 @@ inline DiskMeta read_disk_meta(const std::string& path, const std::string& expec
     if (token_count == 0 || token_count > 10000000u || snap_len != token_count || logits_count != vocab_size) {
         throw std::runtime_error("Fail-closed: slab snapshot cache token/logits header mismatch in '" + path + "'");
     }
+    try {
+        slab_snapshot_detail::validate_snapshot_metadata(origin_u8, split_u32, pinned_base, token_count,
+                                                         "slab snapshot cache disk header");
+    } catch (const std::exception& e) {
+        throw std::runtime_error(std::string(e.what()) + " in '" + path + "'");
+    }
     const uint64_t min_payload = 8ULL + (uint64_t)token_count * sizeof(int32_t) + 8ULL +
                                  (uint64_t)logits_count * sizeof(float);
     if (payload_bytes < min_payload) {
@@ -348,7 +417,10 @@ inline DiskMeta read_disk_meta(const std::string& path, const std::string& expec
     out.tokens.resize((size_t)token_count);
     slab_snapshot_detail::read_all_fd(g.fd, out.tokens.data(), (size_t)token_count * sizeof(int32_t), path.c_str());
     out.file_bytes = (uint64_t)st.st_size;
-    const std::string calc_key = q4_slab_snapshot_cache_key_hex(out.tokens);
+    out.origin = origin_u8 == 1u ? Q4SlabSnapshotOrigin::SlabSerial : Q4SlabSnapshotOrigin::PrefillBatched;
+    out.prefill_split = static_cast<int>(split_u32);
+    out.pinned_base = pinned_base;
+    const std::string calc_key = q4_slab_snapshot_cache_key_hex_for_origin(out.tokens, out.origin);
     if (calc_key != expected_key_hex) {
         throw std::runtime_error("Fail-closed: slab snapshot cache filename/token key mismatch in '" + path + "'");
     }
@@ -430,6 +502,7 @@ public:
     struct PrefixMatch {
         std::shared_ptr<Q4SlabSnapshot> snapshot;
         int prefix_len = 0;
+        Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched;
     };
 
     explicit Q4SlabSnapshotCache(Q4SlabSnapshotCacheConfig cfg) : cfg_(std::move(cfg)) {
@@ -476,27 +549,31 @@ public:
         return disk_bytes_;
     }
 
-    // Exact token-history match. Memory first, then disk (strict load/promotion).
+    // Exact token-history match. Origin 0 (cold prefill) is preferred deterministically when both
+    // origins hold the same token history; memory is checked before disk within each origin.
     std::shared_ptr<Q4SlabSnapshot> find_exact(const int32_t* tokens, int n) {
         if (tokens == nullptr || n <= 0) return nullptr;
-        const std::string key = q4_slab_snapshot_cache_key_hex(tokens, n);
         std::lock_guard<std::mutex> lk(mu_);
-        auto mit = mem_map_.find(key);
-        if (mit != mem_map_.end()) {
-            auto& snap = mit->second->snap;
-            if ((int)snap->tokens.size() != n ||
-                std::memcmp(snap->tokens.data(), tokens, (size_t)n * sizeof(int32_t)) != 0) {
-                throw std::runtime_error("Fail-closed: slab snapshot cache key collision/token mismatch");
+        for (const Q4SlabSnapshotOrigin origin :
+             {Q4SlabSnapshotOrigin::PrefillBatched, Q4SlabSnapshotOrigin::SlabSerial}) {
+            const std::string key = q4_slab_snapshot_cache_key_hex_for_origin(tokens, n, origin);
+            auto mit = mem_map_.find(key);
+            if (mit != mem_map_.end()) {
+                auto& snap = mit->second->snap;
+                if ((int)snap->tokens.size() != n ||
+                    std::memcmp(snap->tokens.data(), tokens, (size_t)n * sizeof(int32_t)) != 0) {
+                    throw std::runtime_error("Fail-closed: slab snapshot cache key collision/token mismatch");
+                }
+                touch_memory_locked(mit->second);
+                touch_disk_locked(key);
+                return snap;
             }
-            touch_memory_locked(mit->second);
-            touch_disk_locked(key);
-            return snap;
-        }
-        if (!cfg_.dir.empty() && disk_.find(key) != disk_.end()) {
-            auto snap = load_disk_entry_locked(key);
-            const size_t bytes = q4_slab_snapshot_cache_entry_bytes(*snap);
-            insert_memory_locked(key, snap, bytes);
-            return snap;
+            if (!cfg_.dir.empty() && disk_.find(key) != disk_.end()) {
+                auto snap = load_disk_entry_locked(key);
+                insert_memory_locked(key, snap);
+                touch_disk_locked(key);
+                return snap;
+            }
         }
         return nullptr;
     }
@@ -506,60 +583,77 @@ public:
     }
 
     // Longest strict cached prefix (prefix_len < n_prompt, prefix_len >= min_prefix_tokens).
+    // Both origins are scanned; at equal length origin 0 (cold prefill) wins deterministically.
     PrefixMatch find_longest_prefix(const int32_t* prompt, int n_prompt, int min_prefix_tokens = 1) {
         if (prompt == nullptr || n_prompt <= 0) return {};
         const int min_prefix = std::max(1, min_prefix_tokens);
         std::lock_guard<std::mutex> lk(mu_);
-        int best_len = 0;
-        std::string best_key;
-        bool best_in_mem = false;
+        struct Best {
+            bool has = false;
+            int len = 0;
+            Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched;
+            std::string key;
+            bool in_mem = false;
+        } best;
+        const auto consider = [&](int len, Q4SlabSnapshotOrigin origin, const std::string& key, bool in_mem) {
+            if (len < min_prefix || len >= n_prompt) return;
+            bool take = false;
+            if (!best.has) {
+                take = true;
+            } else if (len > best.len) {
+                take = true;
+            } else if (len == best.len) {
+                if (static_cast<uint8_t>(origin) < static_cast<uint8_t>(best.origin)) {
+                    take = true;
+                } else if (origin == best.origin && in_mem && !best.in_mem) {
+                    take = true;
+                }
+            }
+            if (take) best = Best{true, len, origin, key, in_mem};
+        };
         for (const auto& e : mem_lru_) {
             const int len = (int)e.snap->tokens.size();
-            if (len <= best_len || len < min_prefix || len >= n_prompt) continue;
-            if (q4_slab_strict_prefix_match(prompt, n_prompt, e.snap->tokens.data(), len)) {
-                best_len = len;
-                best_key = e.key_hex;
-                best_in_mem = true;
-            }
+            if (len < min_prefix || len >= n_prompt) continue;
+            if (!q4_slab_strict_prefix_match(prompt, n_prompt, e.snap->tokens.data(), len)) continue;
+            consider(len, e.snap->origin, e.key_hex, true);
         }
         if (!cfg_.dir.empty()) {
             for (const auto& kv : disk_) {
                 const int len = (int)kv.second.tokens.size();
-                if (len <= best_len || len < min_prefix || len >= n_prompt) continue;
-                if (q4_slab_strict_prefix_match(prompt, n_prompt, kv.second.tokens.data(), len)) {
-                    best_len = len;
-                    best_key = kv.first;
-                    best_in_mem = mem_map_.find(kv.first) != mem_map_.end();
-                }
+                if (len < min_prefix || len >= n_prompt) continue;
+                if (!q4_slab_strict_prefix_match(prompt, n_prompt, kv.second.tokens.data(), len)) continue;
+                const bool in_mem = mem_map_.find(kv.first) != mem_map_.end();
+                consider(len, kv.second.origin, kv.first, in_mem);
             }
         }
-        if (best_len == 0) return {};
-        if (best_in_mem) {
-            auto mit = mem_map_.find(best_key);
+        if (!best.has) return {};
+        if (best.in_mem) {
+            auto mit = mem_map_.find(best.key);
             if (mit != mem_map_.end()) {
                 touch_memory_locked(mit->second);
-                touch_disk_locked(best_key);
-                return {mit->second->snap, best_len};
+                touch_disk_locked(best.key);
+                auto& snap = mit->second->snap;
+                return {snap, best.len, snap->origin};
             }
         }
-        auto snap = load_disk_entry_locked(best_key);
-        if ((int)snap->tokens.size() != best_len ||
-            !q4_slab_strict_prefix_match(prompt, n_prompt, snap->tokens.data(), best_len)) {
+        auto snap = load_disk_entry_locked(best.key);
+        if ((int)snap->tokens.size() != best.len ||
+            !q4_slab_strict_prefix_match(prompt, n_prompt, snap->tokens.data(), best.len)) {
             throw std::runtime_error("Fail-closed: slab snapshot cache disk prefix token mismatch");
         }
-        insert_memory_locked(best_key, snap, q4_slab_snapshot_cache_entry_bytes(*snap));
-        return {snap, best_len};
+        insert_memory_locked(best.key, snap);
+        touch_disk_locked(best.key);
+        return {snap, best.len, snap->origin};
     }
 
-    // Insert/replace an entry in memory (LRU eviction to budget) and optionally schedule/perform
-    // disk persistence. Returns true if kept in memory or scheduled/saved on disk.
+    // Insert/replace an entry in memory (COW dedup + LRU/accounted-byte eviction) and optionally
+    // schedule/perform disk persistence. Returns true if kept in memory or scheduled/saved on disk.
     bool store(std::shared_ptr<Q4SlabSnapshot> snap, bool persist_disk = true) {
         if (!snap) throw std::runtime_error("Fail-closed: slab snapshot cache store null snapshot");
         q4_slab_snapshot_cache_validate(*snap);
-        const std::string key = q4_slab_snapshot_cache_key_hex(snap->tokens);
-        const size_t bytes = q4_slab_snapshot_cache_entry_bytes(*snap);
+        const std::string key = q4_slab_snapshot_cache_key_hex_for_origin(snap->tokens, snap->origin);
         std::lock_guard<std::mutex> lk(mu_);
-        const bool mem_ok = insert_memory_locked(key, snap, bytes);
+        const bool mem_ok = insert_memory_locked(key, snap);
         bool disk_ok = false;
         if (persist_disk && !cfg_.dir.empty()) {
             if (worker_.joinable()) {
@@ -578,8 +672,10 @@ public:
     }
 
     // Evict memory LRU entries ahead of a known incoming snapshot (e.g. baseline prefill capture)
-    // so cached RAM + the transient capture stay within the memory budget. Returns false when the
-    // incoming snapshot cannot fit at all (cache left untouched).
+    // so cached RAM + the transient capture stay within the memory budget. The incoming snapshot is
+    // invisible here, so its estimate is the un-deduplicated full size (conservative); store() dedups
+    // against still-resident entries and may fit in less. Returns false when the incoming snapshot
+    // cannot fit at all (cache left untouched).
     bool make_room_for(size_t incoming_bytes) {
         std::lock_guard<std::mutex> lk(mu_);
         if (cfg_.max_entries <= 0 || incoming_bytes > cfg_.max_bytes) return false;
@@ -600,6 +696,7 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         mem_map_.clear();
         mem_lru_.clear();
+        block_refs_.clear();
         mem_bytes_ = 0;
     }
 
@@ -607,13 +704,15 @@ private:
     struct MemEntry {
         std::string key_hex;
         std::shared_ptr<Q4SlabSnapshot> snap;
-        size_t bytes = 0;
     };
     struct DiskEntry {
         std::string filename;
         std::vector<int32_t> tokens;
         uint64_t file_bytes = 0;
         uint64_t last_used = 0;
+        Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched;
+        int prefill_split = 0;
+        bool pinned_base = false;
     };
     struct DiskJob {
         std::shared_ptr<Q4SlabSnapshot> snap;
@@ -624,6 +723,7 @@ private:
     mutable std::mutex mu_;
     std::list<MemEntry> mem_lru_; // front = MRU
     std::unordered_map<std::string, std::list<MemEntry>::iterator> mem_map_;
+    std::unordered_map<const void*, size_t> block_refs_; // shared COW block identity -> owner refs
     size_t mem_bytes_ = 0;
 
     std::unordered_map<std::string, DiskEntry> disk_;
@@ -647,29 +747,141 @@ private:
         if (it != disk_.end()) it->second.last_used = ++tick_;
     }
 
-    void evict_memory_locked() {
-        if (mem_lru_.empty()) return;
-        auto& back = mem_lru_.back();
-        mem_bytes_ -= back.bytes;
-        mem_map_.erase(back.key_hex);
-        mem_lru_.pop_back();
+    template <typename Fn>
+    static void for_each_cow_block(const Q4SlabSnapshot& s, Fn&& fn) {
+        auto visit_buf = [&](const Q4CowBuf& cb) {
+            for (const auto& b : cb.blocks) {
+                if (b && !b->empty()) fn(static_cast<const void*>(b.get()), b->size());
+            }
+        };
+        for (const auto& cb : s.snap.k_cache) visit_buf(cb);
+        for (const auto& cb : s.snap.v_cache) visit_buf(cb);
+        for (const auto& cb : s.snap.k_scale) visit_buf(cb);
+        for (const auto& cb : s.snap.v_scale) visit_buf(cb);
+        for (const auto& cb : s.snap.idx_k_pool) visit_buf(cb);
+        visit_buf(s.snap.mtp_k_cache);
+        visit_buf(s.snap.mtp_v_cache);
+        visit_buf(s.snap.mtp_k_scale);
+        visit_buf(s.snap.mtp_v_scale);
+        visit_buf(s.snap.mtp_idx_k_pool);
     }
 
-    bool insert_memory_locked(const std::string& key, const std::shared_ptr<Q4SlabSnapshot>& snap, size_t bytes) {
-        if (cfg_.max_entries <= 0 || bytes > cfg_.max_bytes) return false;
+    size_t entry_new_bytes_locked(const Q4SlabSnapshot& s) const {
+        size_t tot = q4_slab_snapshot_cache_non_cow_bytes(s);
+        std::unordered_set<const void*> seen;
+        for_each_cow_block(s, [&](const void* ptr, size_t sz) {
+            if (block_refs_.find(ptr) == block_refs_.end() && seen.insert(ptr).second) {
+                tot = slab_snapshot_cache_detail::checked_add(tot, sz, "entry block");
+            }
+        });
+        return tot;
+    }
+
+    void account_add_locked(const Q4SlabSnapshot& s) {
+        mem_bytes_ = slab_snapshot_cache_detail::checked_add(
+            mem_bytes_, q4_slab_snapshot_cache_non_cow_bytes(s), "mem non-cow");
+        for_each_cow_block(s, [&](const void* ptr, size_t sz) {
+            size_t& rc = block_refs_[ptr];
+            if (rc == 0) {
+                mem_bytes_ = slab_snapshot_cache_detail::checked_add(mem_bytes_, sz, "mem block");
+            }
+            ++rc;
+        });
+    }
+
+    void account_remove_locked(const Q4SlabSnapshot& s) {
+        const size_t nc = q4_slab_snapshot_cache_non_cow_bytes(s);
+        mem_bytes_ = (mem_bytes_ >= nc) ? (mem_bytes_ - nc) : 0;
+        for_each_cow_block(s, [&](const void* ptr, size_t sz) {
+            auto it = block_refs_.find(ptr);
+            if (it == block_refs_.end()) return;
+            if (it->second <= 1) {
+                mem_bytes_ = (mem_bytes_ >= sz) ? (mem_bytes_ - sz) : 0;
+                block_refs_.erase(it);
+            } else {
+                --it->second;
+            }
+        });
+    }
+
+    static bool dedup_compatible(const Q4SlabSnapshot& a, const Q4SlabSnapshot& b) {
+        return a.origin == b.origin && a.prefill_split == b.prefill_split &&
+               a.max_seq == b.max_seq && a.num_layers == b.num_layers &&
+               a.state_layers == b.state_layers && a.hidden_size == b.hidden_size &&
+               a.head_dim == b.head_dim && a.num_kv_heads == b.num_kv_heads &&
+               a.vocab_size == b.vocab_size && a.gdn_state_dtype == b.gdn_state_dtype &&
+               a.kv_k_quant_wire == b.kv_k_quant_wire && a.kv_v_quant_wire == b.kv_v_quant_wire &&
+               a.has_mtp == b.has_mtp && a.snap.gdn_state_dtype == b.snap.gdn_state_dtype;
+    }
+
+    void deduplicate_cow_locked(Q4SlabSnapshot& snap, const std::string& skip_key) {
+        const int n_tok = (int)snap.tokens.size();
+        const int max_full_blks = n_tok / Q4CowBuf::kBlockTokens;
+        if (max_full_blks <= 0) return;
+        auto share_buf = [](Q4CowBuf& dst, const Q4CowBuf& src, int n_blks) {
+            if (dst.block_bytes == 0 || dst.block_bytes != src.block_bytes) return;
+            const int lim = std::min({n_blks, (int)dst.blocks.size(), (int)src.blocks.size()});
+            for (int b = 0; b < lim; ++b) {
+                if (src.blocks[b] && dst.blocks[b] &&
+                    src.blocks[b]->size() == dst.blocks[b]->size()) {
+                    dst.blocks[b] = src.blocks[b];
+                }
+            }
+        };
+        auto share_vec = [&](std::vector<Q4CowBuf>& dst, const std::vector<Q4CowBuf>& src, int n_blks) {
+            if (dst.size() != src.size()) return;
+            for (size_t l = 0; l < dst.size(); ++l) share_buf(dst[l], src[l], n_blks);
+        };
+        for (const auto& ex : mem_lru_) {
+            if (ex.key_hex == skip_key) continue;
+            const Q4SlabSnapshot& es = *ex.snap;
+            if (!dedup_compatible(es, snap)) continue;
+            const int lim_tok = std::min(n_tok, (int)es.tokens.size());
+            int common = 0;
+            while (common < lim_tok && es.tokens[(size_t)common] == snap.tokens[(size_t)common]) ++common;
+            const int shared_blks = common / Q4CowBuf::kBlockTokens;
+            if (shared_blks <= 0) continue;
+            share_vec(snap.snap.k_cache, es.snap.k_cache, shared_blks);
+            share_vec(snap.snap.v_cache, es.snap.v_cache, shared_blks);
+            share_vec(snap.snap.k_scale, es.snap.k_scale, shared_blks);
+            share_vec(snap.snap.v_scale, es.snap.v_scale, shared_blks);
+            share_vec(snap.snap.idx_k_pool, es.snap.idx_k_pool, shared_blks);
+        }
+    }
+
+    void remove_memory_entry_locked(std::list<MemEntry>::iterator it) {
+        account_remove_locked(*it->snap);
+        mem_map_.erase(it->key_hex);
+        mem_lru_.erase(it);
+    }
+
+    void evict_memory_locked() {
+        if (mem_lru_.empty()) return;
+        remove_memory_entry_locked(std::prev(mem_lru_.end()));
+    }
+
+    bool insert_memory_locked(const std::string& key, const std::shared_ptr<Q4SlabSnapshot>& snap) {
+        if (cfg_.max_entries <= 0) return false;
+        const size_t non_cow = q4_slab_snapshot_cache_non_cow_bytes(*snap);
+        if (non_cow > cfg_.max_bytes) return false;
         auto existing = mem_map_.find(key);
         if (existing != mem_map_.end()) {
-            mem_bytes_ -= existing->second->bytes;
-            mem_lru_.erase(existing->second);
-            mem_map_.erase(existing);
+            remove_memory_entry_locked(existing->second);
         }
+        deduplicate_cow_locked(*snap, key);
+        if (entry_new_bytes_locked(*snap) > cfg_.max_bytes) return false;
         while (!mem_lru_.empty() &&
-               ((int)mem_lru_.size() >= cfg_.max_entries || mem_bytes_ + bytes > cfg_.max_bytes)) {
+               ((int)mem_lru_.size() >= cfg_.max_entries ||
+                mem_bytes_ + entry_new_bytes_locked(*snap) > cfg_.max_bytes)) {
             evict_memory_locked();
         }
-        mem_lru_.push_front(MemEntry{key, snap, bytes});
+        if ((int)mem_lru_.size() >= cfg_.max_entries ||
+            mem_bytes_ + entry_new_bytes_locked(*snap) > cfg_.max_bytes) {
+            return false;
+        }
+        account_add_locked(*snap);
+        mem_lru_.push_front(MemEntry{key, snap});
         mem_map_[key] = mem_lru_.begin();
-        mem_bytes_ += bytes;
         return true;
     }
 
@@ -747,6 +959,9 @@ private:
             de.tokens = std::move(sc.meta.tokens);
             de.file_bytes = sc.meta.file_bytes;
             de.last_used = ++tick_;
+            de.origin = sc.meta.origin;
+            de.prefill_split = sc.meta.prefill_split;
+            de.pinned_base = sc.meta.pinned_base;
             disk_[sc.key] = std::move(de);
             disk_bytes_ += sc.meta.file_bytes;
         }
@@ -800,7 +1015,7 @@ private:
     }
 
     void finish_disk_write_locked(const std::string& key, const std::string& filename,
-                                  uint64_t file_bytes, const std::vector<int32_t>& tokens) {
+                                  uint64_t file_bytes, const Q4SlabSnapshot& snap) {
         auto old = disk_.find(key);
         if (old != disk_.end()) {
             disk_bytes_ -= old->second.file_bytes;
@@ -808,22 +1023,24 @@ private:
         }
         DiskEntry de;
         de.filename = filename;
-        de.tokens = tokens;
+        de.tokens = snap.tokens;
         de.file_bytes = file_bytes;
         de.last_used = ++tick_;
+        de.origin = snap.origin;
+        de.prefill_split = snap.prefill_split;
+        de.pinned_base = snap.pinned_base;
         disk_bytes_ += file_bytes;
         disk_[key] = std::move(de);
     }
 
     bool persist_disk_sync_locked(const Q4SlabSnapshot& snap, const std::string& key) {
-        size_t file_bytes = 0;
         try {
-            file_bytes = slab_snapshot_cache_detail::snapshot_file_bytes(snap);
+            const size_t file_bytes = slab_snapshot_cache_detail::snapshot_file_bytes(snap);
             if (!prepare_disk_write_locked(key, file_bytes)) return false;
             const std::string filename = key + ".q4sl";
             const std::string path = slab_snapshot_cache_detail::disk_path(cfg_.dir, filename);
             save_q4_slab_snapshot(path, snap);
-            finish_disk_write_locked(key, filename, (uint64_t)file_bytes, snap.tokens);
+            finish_disk_write_locked(key, filename, (uint64_t)file_bytes, snap);
             return true;
         } catch (const std::exception&) {
             throw;
@@ -841,7 +1058,11 @@ private:
         if (snap->tokens != it->second.tokens) {
             throw std::runtime_error("Fail-closed: slab snapshot cache disk token metadata mismatch in '" + path + "'");
         }
-        if (q4_slab_snapshot_cache_key_hex(snap->tokens) != key) {
+        if (snap->origin != it->second.origin || snap->prefill_split != it->second.prefill_split ||
+            snap->pinned_base != it->second.pinned_base) {
+            throw std::runtime_error("Fail-closed: slab snapshot cache disk metadata mismatch in '" + path + "'");
+        }
+        if (q4_slab_snapshot_cache_key_hex_for_origin(snap->tokens, snap->origin) != key) {
             throw std::runtime_error("Fail-closed: slab snapshot cache disk key mismatch in '" + path + "'");
         }
         it->second.last_used = ++tick_;
@@ -899,7 +1120,7 @@ private:
         const std::string path = slab_snapshot_cache_detail::disk_path(cfg_.dir, filename);
         save_q4_slab_snapshot(path, *snap);
         std::lock_guard<std::mutex> lk(mu_);
-        finish_disk_write_locked(key, filename, (uint64_t)file_bytes, snap->tokens);
+        finish_disk_write_locked(key, filename, (uint64_t)file_bytes, *snap);
     }
 };
 

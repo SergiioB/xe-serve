@@ -6111,6 +6111,9 @@ static std::shared_ptr<xe2::Q4SlabSnapshot> qwen4_post_decode_slab_capture(
     out->kv_k_quant_wire = xe2::q4_kv_quant_wire(engine.kv_layout_.k_quant);
     out->kv_v_quant_wire = xe2::q4_kv_quant_wire(engine.kv_layout_.v_quant);
     out->has_mtp = false;
+    out->origin = xe2::Q4SlabSnapshotOrigin::SlabSerial;
+    out->prefill_split = 0;
+    out->pinned_base = false;
     out->token_count = snap_len;
     out->tokens.reserve((size_t)snap_len);
     for (int t : prompt) out->tokens.push_back((int32_t)t);
@@ -7062,6 +7065,9 @@ static std::shared_ptr<xe2::Q4SlabSnapshot> qwen4_inprocess_prefill_capture(
     out->kv_k_quant_wire = xe2::q4_kv_quant_wire(engine.kv_layout_.k_quant);
     out->kv_v_quant_wire = xe2::q4_kv_quant_wire(engine.kv_layout_.v_quant);
     out->has_mtp = false;
+    out->origin = xe2::Q4SlabSnapshotOrigin::PrefillBatched;
+    out->prefill_split = 0;
+    out->pinned_base = false;
     out->token_count = n_prompt;
     out->tokens.assign(prompt.begin(), prompt.end());
     out->prefill_logits = std::move(logits_host);
@@ -7280,9 +7286,10 @@ private:
             const size_t bytes = xe2::q4_slab_snapshot_cache_entry_bytes(*snap);
             const bool ok = snapshot_cache_->store(snap);
             std::fprintf(stderr,
-                         "[kv-slab] snapshot cache store (%s): tokens=%zu bytes=%zu stored=%d "
-                         "mem_entries=%zu mem_bytes=%zu disk_entries=%zu disk_bytes=%zu\n",
-                         source, snap->tokens.size(), bytes, ok ? 1 : 0,
+                         "[kv-slab] snapshot cache store (%s): tokens=%zu origin=%u split=%d "
+                         "snap_bytes=%zu stored=%d mem_entries=%zu mem_bytes=%zu disk_entries=%zu disk_bytes=%zu\n",
+                         source, snap->tokens.size(), (unsigned)snap->origin, snap->prefill_split,
+                         bytes, ok ? 1 : 0,
                          snapshot_cache_->memory_entries(), snapshot_cache_->memory_bytes(),
                          snapshot_cache_->disk_entries(), snapshot_cache_->disk_bytes());
             return ok;
