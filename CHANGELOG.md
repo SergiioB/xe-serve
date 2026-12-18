@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Changed
+- DeepSeek-V4.1 native MXFP4 experts now unpack pairs of E2M1 weights and E4M3 activations through `half2`, reuse row addresses over K, and defer binary16 rescaling once per 16-term dot. Rebuild both DeepSeek kernel modules to pick up the OpenCL changes.
+
 ## [0.16.1] - 2026-12-18
 
 > **Mistral 5 / NemoChonk (`Nano 95B-A7B` & `Flash 422B-A24B` MXFP4) native Xe2/XMX engine + Wave 1–4B universal Xe2/XMX MBU gains (Qwen4 EXL3, GLM-5.3, DeepSeek-V4.1, Gemma-4, Qwen3.8, Llama) + bit-exact default-on lineage prefix caching + HTTP anti-`408`/SSE hardening + thinking-budget injection cue (`--thinking-budget-message`) + 6 community PRs — new lean 0-spill kernel pack required.** `v0.16.1` ships `xe-serve-kernels-v0.16.1.tar.gz`, SHA-256 `91487e82e8723971c4a2924fc89399427a8b77d68f7de2b1da08735061e03158`: `105` required files (`35` required modules x `.spv` + `_bmg_g21.bin` + `_bmg_g31.bin`; `111` files total with optional `qwen3_verify_shared_kv` and `xe2_ops_decode128`; `0 B` spill on `bmg_g21` and `bmg_g31`, `49 MiB` after pruning 57 dead kernels and deduplicating 10 `_decode128` modules). Upgrade steps: [`docs/AGENT-UPGRADE-v0.16.1.md`](docs/AGENT-UPGRADE-v0.16.1.md). Every speed figure below uses real model-card sampling unless it says `ndiff`; `VRAM-cap sim on B70` marks capped runs.
