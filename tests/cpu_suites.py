@@ -70,6 +70,8 @@ SUITES = [
     cpp("test_exl3_dec_sk_cpu"),
     cpp("test_ts_mbu_cpu"),
     cpp("test_gdn_bf16_sstate_cpu"),
+    cpp("test_gdn_decode_core_m1_cpu", flags=["-ffp-contract=off"]),
+    cpp("test_hc_comb_norm_inj_cpu", flags=["-ffp-contract=off"]),
     cpp("test_gdn_wy_recur_slm_cpu"),
     cpp("test_gemma4_exl3_cpu", flags=PTHREAD),
     cpp("test_gemma4_moe_cache_cpu", flags=PTHREAD),
@@ -191,6 +193,7 @@ SUITES = [
     cpp("test_agent_vision_residency_cpu", srcs=VIS, flags=GC + PTHREAD),
     cpp("test_thinking_close_mask_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_moe_route_order_cpu"),
+    cpp("test_moe_rowset_cpu", flags=["-ffp-contract=off"]),
     cpp("test_moe_route_dump_cpu"),
     cpp("test_cli_validation_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_http_frame_sse_cpu", flags=GC + PTHREAD),
@@ -265,6 +268,9 @@ SUITES = [
     py("test_xe_release_bench"),
     py("test_xe_check_hf_quant"),  # offline HF quant compatibility and hardware-fit fixtures
     py("test_nemotron_h_logit_gate_cpu"),  # manifest and decision rules of the NemotronH logit gate
+    py("test_dg2_t13_layout_cpu"),  # T13 DG2 prefill layouts (indexer pack, HC Xn recompute, W3A8 r32, Q hoist)
+    py("test_dg2_t14_layout_cpu"),  # T14 DG2 prefill M/N-reuse layouts (dense W4A8 m32, HC down m32n32)
+    py("test_dg2_t15_layout_cpu"),  # T15 DG2 prefill 128-GRF HC/dense and packed-A MoE layouts
     # Python, needs torch (CPU wheel), numpy and safetensors.
     py("test_extract_glm5_mtp_sidecar", "py-torch"),  # numpy only; runs in the job that installs numpy
     py("test_repack_gptq_sym4_g64", "py-torch"),  # numpy only; runs in the job that installs numpy

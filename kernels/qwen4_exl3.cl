@@ -26,11 +26,17 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 
+// DG2/Xe1: no LSC 2-D block reads; the header shims the builtins.
+#include "dg2_block_io.h"
+#include "dg2_dpas.h"
+
 typedef ushort exl3_ushort64 __attribute__((ext_vector_type(64)));
 
+#if !defined(XE_TARGET_DG2)
 exl3_ushort64 __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
 uint8         __builtin_IB_subgroup_block_read_flat_u32_m8k16v1(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
 uint4         __builtin_IB_subgroup_block_read_flat_u32_m4k16v1(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
+#endif
 
 #define EXL3_C_MUL1_F32       0.00676727294921875f
 #define EXL3_D_MUL1_F32      -10.3828125f
@@ -4021,12 +4027,16 @@ kernel void KNAME( \
     EXL3_I8U8_T512_STORE32(c12_a, c13_a, c14_a, c15_a, 96); \
 }
 
+// DG2/Xe1: these six kernels request 66560 B of SLM (> 64 KiB per-workgroup
+// limit on the A770 family), so they are excluded from the acm_g10 build.
+#if !defined(XE_TARGET_DG2)
 EXL3_DEFINE_MOE_PRE_I8U8_T512(exl3_mul1_moe_pre_i8u8_t512_b4,   8, EXL3_U8_BLK_b4)
 EXL3_DEFINE_MOE_PRE_I8U8_T512(exl3_mul1_moe_pre_i8u8_t512_b5,  10, EXL3_U8_BLK_b5)
 EXL3_DEFINE_MOE_PRE_I8U8_T512(exl3_mul1_moe_pre_i8u8_t512_b6,  12, EXL3_U8_BLK_b6)
 EXL3_DEFINE_MOE_PRE_I8U8_T512(exl3_mul1_moe_pre_i8u8_t512_b7,  14, EXL3_U8_BLK_b7)
 EXL3_DEFINE_MOE_PRE_I8U8_T512(exl3_mul1_moe_pre_i8u8_t512_b8,  16, EXL3_U8_BLK_b8)
 EXL3_DEFINE_MOE_PRE_I8U8_T512(exl3_mul1_moe_pre_i8u8_t512_b10, 20, EXL3_U8_BLK_b10)
+#endif // !XE_TARGET_DG2 (t512: 66560 B SLM)
 
 // Unified 128M x (NHB*128)N Zero-Bias i8 x u8 Fused Up+SiLU+Suh_d+FWHT128 -> exact per-row INT8 a_down
 //   - NHB=2 (I=256 TP=2, Local=256) and NHB=4 (I=512 TP=1, Local=512): 0 B spill!

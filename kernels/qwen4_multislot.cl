@@ -5,6 +5,10 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
+
+// DG2/Xe1: no LSC 2-D block reads; the header shims the builtins.
+#include "dg2_block_io.h"
+#include "dg2_dpas.h"
 // =========================================================================
 // Qwen4 Batched Multi-Slot Pointer-Table Decode Kernels
 // Target: Intel Arc Pro B50/B60 (bmg_g21), B65/B70 (bmg_g31), portable SPIR-V
@@ -1600,6 +1604,7 @@ inline int8 ms_i8x16_to_bf16(const uint4 w) {
     );
 }
 
+#if !defined(XE_TARGET_DG2)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_ms_lm_head_row_w8a16(
     global const ushort* restrict X_bf16,     // [M, H] BF16 (lossless!)
@@ -1682,6 +1687,8 @@ kernel void qwen4_ms_lm_head_row_w8a16(
         wg_max_idx[(long)(row0 + r) * num_wg + wgid] = bidx;
     }
 }
+
+#endif // !XE_TARGET_DG2
 
 // -------------------------------------------------------------------------
 // 13. Span-Aware Batched GDN Verify Core (FP32 S_state): replaces C * 2 per-slot
@@ -2406,3 +2413,8 @@ kernel void qwen4_ms_gdn_commit_spans_bf16s(
     intel_sub_group_block_write_us8(sp2, intel_convert_bfloat168_as_ushort8(s2));
     intel_sub_group_block_write_us8(sp3, intel_convert_bfloat168_as_ushort8(s3));
 }
+
+#if defined(XE_TARGET_DG2)
+#define DG2_LMH_SG8_MS
+#include "dg2_lmh_sg8.h"
+#endif

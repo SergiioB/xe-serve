@@ -7,6 +7,10 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
 
+// DG2/Xe1: no LSC 2-D block reads; the header shims the builtins.
+#include "dg2_block_io.h"
+#include "dg2_dpas.h"
+
 // Upper bound on routed experts per token for qwen4_i8_moe_decode mode 1 (one subgroup per expert,
 // Local = 16 * top_k <= 256 threads). Qwen4-35B-A3B top_k = 8, Flash-Next top_k = 10.
 #define Q4_TOPK_MAX 16
@@ -726,9 +730,11 @@ DEFINE_Q4T_I8_PREFILL(qwen4_i8_row_prefill, 0)
 //     Grid: (ceil(N / 256), ceil(M / 128), 1), Local: (256, 1, 1). K % 64 == 0, N % 16 == 0.
 // -------------------------------------------------------------------------
 typedef ushort q4t_ushort64 __attribute__((ext_vector_type(64)));
+#if !defined(XE_TARGET_DG2)
 q4t_ushort64 __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
+#endif
 
-#ifndef QWEN4_I8_TIERS_DECODE128_ONLY
+#if !defined(XE_TARGET_DG2) && !defined(QWEN4_I8_TIERS_DECODE128_ONLY) // flat LSC block read: Xe2 only
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_i8_row_w8a8_prefill(
     global const char*   restrict Xi8,    // [M, K] INT8 (FWHT-128 rotated & actq8'd)
@@ -866,7 +872,7 @@ kernel void qwen4_i8_row_w8a8_prefill(
         #undef Q4T_W8_ST2_TAIL
     }
 }
-#endif // QWEN4_I8_TIERS_DECODE128_ONLY
+#endif // !XE_TARGET_DG2 && !QWEN4_I8_TIERS_DECODE128_ONLY
 #undef DEFINE_Q4T_I8_PREFILL
 
 // -------------------------------------------------------------------------
@@ -1255,12 +1261,14 @@ kernel void qwen4_i8_moe_prefill_tile128(
 
 // -------------------------------------------------------------------------
 // 6. W8A16 Per-Row VNNI LM-Head + Fused Argmax, M = 1..8 (128-GRF, 0-spill)
+// DG2 replaces this kernel with the native SG8 body in dg2_lmh_sg8.h.
 //    Activations stay lossless BF16 (eliminates W8A8 actq8 outlier crushing -> -84% RMSE,
 //    +2.4% WT2 Top-1, -19% KL) while weights stay standard per-row INT8 VNNI [V/16, H/32, 128]
 //    + [V] FP32 scales: 0 extra VRAM, 0 extra scale DRAM reads, 100% DFlash-2 compatible!
 //    Grid: (ceil(V / 128), 1, 1), Local: (128, 1, 1): 8 sub-groups x 16 vocab cols each.
 //    M-invariant for M = 1..8: each row r is an independent DPAS chain over kb = 0..H/32-1.
 // -------------------------------------------------------------------------
+#if !defined(XE_TARGET_DG2)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_i8_lm_head_row_w8a16(
     global const ushort* restrict X_bf16,     // [M, H] BF16 (lossless!)
@@ -1340,6 +1348,8 @@ kernel void qwen4_i8_lm_head_row_w8a16(
         wg_max_idx[(long)r * num_wg + wgid] = bidx;
     }
 }
+
+#endif // !XE_TARGET_DG2
 
 // 8. W8A16 VNNI Hyper-Connection (HC) Kernels — lossless BF16 activations x per-row INT8 weights!
 //    Eliminates the W8A8 actq8 quantization error (~80% of runtime-vs-sim KL gap) at 0 extra VRAM
@@ -1729,7 +1739,7 @@ kernel void qwen4_hc_down_w8a16_pre(
 //       - Adds deduplicated initial X_bf16 prefetches (kb0, kb0+1, gated by sn == 0) alongside W prefetches.
 //       - Fits 2 WGs/Xe-core (32/32 threads, 2 x 64 KiB = 128 KiB SLM).
 //       Grid: (ceil(N/128), ceil(M/32), 1), Local: (256, 1, 1).
-#ifndef QWEN4_I8_TIERS_DECODE128_ONLY
+#if !defined(XE_TARGET_DG2) && !defined(QWEN4_I8_TIERS_DECODE128_ONLY) // flat LSC block read: Xe2 only
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_down_w8a16_pre_v2(
     global const ushort* restrict X_bf16,      // [M, 8192] BF16
@@ -1885,7 +1895,7 @@ kernel void qwen4_hc_down_w8a16_pre_v2(
     #undef Q4T_DN2_OUT
     #undef Q4T_DN2_GET
 }
-#endif // QWEN4_I8_TIERS_DECODE128_ONLY
+#endif // !XE_TARGET_DG2 && !QWEN4_I8_TIERS_DECODE128_ONLY
 
 // 8c1c. W8A16 VNNI HC Down Proj + SiLU N64 (32M x 64N, Local=256 = 16 SGs = 4 K-splits x 4 N-blocks, 128-GRF, 0-spill)
 //       Bit-exact with qwen4_hc_down_w8a16_pre / _v2 (exact same 4 K-splits, ascending kb DPAS, (s0+s1+s2+s3)*W_sc*0.25f):
@@ -1894,6 +1904,7 @@ kernel void qwen4_hc_down_w8a16_pre_v2(
 //         4 concurrent WGs/Xe-core = 64/64 HW threads (2x thread occupancy vs 256-GRF v2) and 100% active epilogue SGs.
 //       - Uses value-returning flat 2D block reads (__builtin_IB_subgroup_block_read_flat_u16_m32k16v2) + dedup X prefetch.
 //       Grid: (ceil(N/64), ceil(M/32), 1), Local: (256, 1, 1).
+#if !defined(XE_TARGET_DG2) // flat LSC block read: Xe2 only
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_down_w8a16_pre_n64(
     global const ushort* restrict X_bf16,      // [M, 4*H] BF16
@@ -2011,6 +2022,7 @@ kernel void qwen4_hc_down_w8a16_pre_n64(
         }
     }
 }
+#endif // !XE_TARGET_DG2
 
 // 8c2. Wave 7E: Small-M (9..64) W8A16 VNNI HC Down Proj + SiLU (8M x 16N, SLM Split-K=4, 128-GRF, 0-spill)
 //      Bit-exact with qwen4_hc_down_w8a16_pre (same 4 K-splits, same ascending kb loop, same native_exp SiLU & inj_out).
@@ -2375,6 +2387,7 @@ kernel void qwen4_hc_up_w8a16_pre_v2(
 //        (__builtin_IB_subgroup_block_read_flat_u16_m32k16v2) -> zero staging copies before DPAS.
 //      - Deduplicates Y_lr prefetches to sg == 0 (16x fewer redundant L1 prefetch messages per WG).
 //      Grid: (ceil(H/64), ceil(M/32), 1), Local: (256, 1, 1).
+#if !defined(XE_TARGET_DG2) // flat LSC block read: Xe2 only
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_up_w8a16_pre_v3(
     global const ushort* restrict Y_lr,      // [M, K_lr] BF16
@@ -2499,6 +2512,7 @@ kernel void qwen4_hc_up_w8a16_pre_v3(
         }
     }
 }
+#endif // !XE_TARGET_DG2
 
 // 8d2. Opt-in W8A8 prefill HC (XE_HC_W8A8=1): INT8 DPAS for both HC projections, no weight unpack.
 //      hn is quantized per (row, stream): one FP32 scale per H-wide stream, the 1/4 of K that the down
@@ -2560,7 +2574,7 @@ kernel void qwen4_hc_norm_actq8_pre(
 // Sub-group (s, sn) runs the int32 chain of stream s (K range [s*H, (s+1)*H)) over 64-byte Xi8 rows, scales it
 // by hn_sx[row, s] and the SLM sum over the 4 streams (order 0..3) is scaled by W_sc / 4 before SiLU.
 // Grid: (ceil(N/64), ceil(M/32), 1), Local: (256, 1, 1). K = 4H, H % 64 == 0.
-#ifndef QWEN4_I8_TIERS_DECODE128_ONLY
+#if !defined(XE_TARGET_DG2) && !defined(QWEN4_I8_TIERS_DECODE128_ONLY) // flat LSC block read: Xe2 only
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_down_w8a8_pre(
     global const char*   restrict Xi8,         // [M, K] INT8
@@ -2666,13 +2680,13 @@ kernel void qwen4_hc_down_w8a8_pre(
         }
     }
 }
-#endif // QWEN4_I8_TIERS_DECODE128_ONLY
+#endif // !XE_TARGET_DG2 && !QWEN4_I8_TIERS_DECODE128_ONLY
 
 // W8A8 HC up + fused sigmoid-gate 4-stream mix (64M x 64N, 4 SGs of 64M x 16N, 0-SLM, 256-GRF).
 // Same tile, hn epilogue and store as qwen4_hc_up_w8a16_pre; the gate pre-activation is
 // (float)acc * Y_sx[row] * W_up_sc[col].
 // Grid: (ceil(H/64), ceil(M/64), 1), Local: (64, 1, 1). K_lr % 64 == 0.
-#ifndef QWEN4_I8_TIERS_DECODE128_ONLY
+#if !defined(XE_TARGET_DG2) && !defined(QWEN4_I8_TIERS_DECODE128_ONLY) // flat LSC block read: Xe2 only
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_up_w8a8_pre(
     global const char*   restrict Y_i8,      // [M, K_lr] INT8
@@ -2788,7 +2802,7 @@ kernel void qwen4_hc_up_w8a8_pre(
         #undef Q4T_UP8_SC
     }
 }
-#endif // QWEN4_I8_TIERS_DECODE128_ONLY
+#endif // !XE_TARGET_DG2 && !QWEN4_I8_TIERS_DECODE128_ONLY
 #undef Q4T_HC_MM
 #undef Q4T_BCAST8
 
@@ -3922,6 +3936,7 @@ kernel void qwen4_i8_silu_had128_row_decode(
 
 // 9a. W8G32 Split-K4 HC Down Proj for M = 1..8 (128-GRF, 0-spill, M-invariant M=1..16)
 //     Grid: (4 * ceil(N/16), 1, 1), Local: (128, 1, 1)
+#if !defined(XE_TARGET_DG2)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_down_w8g32_dec_sk4(
     global const ushort* restrict X_bf16,      // [M, K] BF16 (d_hc_norm_)
@@ -4007,9 +4022,11 @@ kernel void qwen4_hc_down_w8g32_dec_sk4(
         part_buf[((long)s * 8 + sg) * N + col] = sum;
     }
 }
+#endif // !XE_TARGET_DG2
 
 // 9b. W8G32 Split-K4 HC Down Proj for M = 9..16 (128-GRF, 0-spill, 0-ULP M=1 parity)
 //     Grid: (4 * ceil(N/16), 1, 1), Local: (128, 1, 1)
+#if !defined(XE_TARGET_DG2)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_down_w8g32_dec_sk4_m16(
     global const ushort* restrict X_bf16,      // [M, K] BF16
@@ -4102,9 +4119,11 @@ kernel void qwen4_hc_down_w8g32_dec_sk4_m16(
         part_buf[((long)s * 16 + 8 + sg) * N + col] = sum;
     }
 }
+#endif // !XE_TARGET_DG2
 
 // 9c. W8G32 Fused Split-K4 Reduce + Fast HC Up + 4-Stream Mix + Optional FWHT128 for M = 1 (128-GRF, 0-spill)
 //     Grid: (H/32, 1, 1), Local: (128, 1, 1)
+#if !defined(XE_TARGET_DG2)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_up_w8g32_dec_fast_sk4_m1(
     global const float*  restrict dn_part,   // [4, 8, K_lr] FP32 from hc_down_w8g32_dec_sk4
@@ -4203,10 +4222,12 @@ kernel void qwen4_hc_up_w8g32_dec_fast_sk4_m1(
         for (int j = 0; j < 8; ++j) rot_out[base + j * 16 + lane] = q4t_f32_to_bf16(v[j]);
     }
 }
+#endif // !XE_TARGET_DG2
 
 // 9d. W8G32 Fused Split-K4 Reduce + Fast HC Up + 4-Stream Mix + Optional FWHT128 for M = 2..8 (128-GRF, 0-spill)
 //     0-ULP bit-identical with qwen4_hc_up_w8g32_dec_fast_sk4_m1.
 //     Grid: (H/32, 1, 1), Local: (128, 1, 1)
+#if !defined(XE_TARGET_DG2)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_up_w8g32_dec_fast_sk4_m8(
     global const float*  restrict dn_part,   // [4, 8, K_lr] FP32 from hc_down_w8g32_dec_sk4
@@ -4327,10 +4348,12 @@ kernel void qwen4_hc_up_w8g32_dec_fast_sk4_m8(
         for (int j = 0; j < 8; ++j) rot_out[(long)sg * H + base + j * 16 + lane] = q4t_f32_to_bf16(v[j]);
     }
 }
+#endif // !XE_TARGET_DG2
 
 // 9e. W8G32 Fused Split-K4 Reduce + Fast HC Up + 4-Stream Mix + Optional FWHT128 for M = 9..16 (128-GRF, 0-spill)
 //     0-ULP bit-identical with qwen4_hc_up_w8g32_dec_fast_sk4_m1 / _m8.
 //     Grid: (H/32, 1, 1), Local: (128, 1, 1)
+#if !defined(XE_TARGET_DG2)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_up_w8g32_dec_fast_sk4_m16(
     global const float*  restrict dn_part,   // [4, 16, K_lr] FP32 from hc_down_w8g32_dec_sk4_m16
@@ -4494,9 +4517,11 @@ kernel void qwen4_hc_up_w8g32_dec_fast_sk4_m16(
         for (int j = 0; j < 8; ++j) rot_out[(long)r * H + base + j * 16 + lane] = q4t_f32_to_bf16(v[j]);
     }
 }
+#endif // !XE_TARGET_DG2
 
 // 9f. W8G32 Prefill HC Down Proj + SiLU (Small-M 8M x 16N, SLM Split-K=4, 256-GRF, 0-spill)
 //     Grid: (ceil(N/16), ceil(M/8), 1), Local: (64, 1, 1)
+#if !defined(XE_TARGET_DG2)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_down_w8g32_pre_s16(
     global const ushort* restrict X_bf16,      // [M, 4*H] BF16
@@ -4574,6 +4599,7 @@ kernel void qwen4_hc_down_w8g32_pre_s16(
         }
     }
 }
+#endif // !XE_TARGET_DG2
 
 // 9g. W8G32 Prefill HC Down Proj + SiLU N64 (32M x 64N, SLM Split-K=4, 256-GRF, 0-spill)
 //     Grid: (ceil(N/64), ceil(M/32), 1), Local: (256, 1, 1)
@@ -4698,6 +4724,7 @@ kernel void qwen4_hc_down_w8g32_pre_n64(
 
 // 9h. W8G32 Prefill HC Up Proj + Sigmoid 4-Stream Mix (32M x 64H, 256-GRF, 0-spill; K_lr 256 or 320)
 //     Grid: (ceil(H/64), ceil(M/32), 1), Local: (256, 1, 1)
+#if !defined(XE_TARGET_DG2)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_up_w8g32_pre_v3(
     global const ushort* restrict Y_lr,      // [M, K_lr] BF16
@@ -4825,6 +4852,7 @@ kernel void qwen4_hc_up_w8g32_pre_v3(
         }
     }
 }
+#endif // !XE_TARGET_DG2
 
 // 9i. Exact-BF16 W8G32 Prefill HC Down 64M x 64N (SK=4, Local=256, 256-GRF, 0 B spill, 2x less unpack ALU!)
 //     Grid: (ceil(N/64), ceil(M/64), 1), Local: (256, 1, 1) (N % 16 == 0, K % 128 == 0)
@@ -5268,3 +5296,9 @@ kernel void qwen4_hc_down_w8g32_pre_m32_n256(
     }
 }
 #endif // QWEN4_I8_TIERS_DECODE128_ONLY
+
+#if defined(XE_TARGET_DG2)
+#include "dg2_hc_sg8.h"
+#define DG2_LMH_SG8_I8
+#include "dg2_lmh_sg8.h"
+#endif
