@@ -20,9 +20,13 @@ the upstream project does not support. Work in progress.
   `ZE_DEVICE_PROPERTY_FLAG_INTEGRATED`, and `main` refuses a device with an
   empty arch tag unless `--force-spirv` is passed. An Alder Lake iGPU sitting at
   index 0 can no longer be selected by a default `--device 0`.
-- **27 of 27 kernel modules now build *and load* for `acm_g10`** (the two Xe2
-  targets are unchanged). Loading is verified per module with a bare Level Zero
-  probe (`zeModuleCreate` + `zeModuleGetKernelNames`): 27/27 `ZE_RESULT_SUCCESS`.
+- **27 of 27 kernel modules of the pre-v0.16 stack built *and loaded* for
+  `acm_g10`** (historical hardware receipt, pre-rebase; the two Xe2 targets are
+  unchanged). Loading is verified per module with a bare Level Zero probe
+  (`zeModuleCreate` + `zeModuleGetKernelNames`): 27/27 `ZE_RESULT_SUCCESS`.
+  This core PR carries the target plumbing and the compile guards/headers for
+  the new upstream v0.16.1 modules; native SG8 kernels and the matching
+  per-device build counts follow in stacked PRs.
   Spills remain in some big-tile kernels (`hf_decode_fused_m2..m8` up to 12 KiB,
   `qwen4_moe_w3a8_*` ~12 KiB, `qwen4_ops` 11/144, `qwen4_moe_kernels` 12/86);
   they cost throughput, not loading. The engine's zero-spill gate rejects them
@@ -35,11 +39,13 @@ the upstream project does not support. Work in progress.
 
 ## What does NOT work yet
 
-**DPAS on DG2 is unusable with the current IGC** (bring-up bug 3 below): float
-DPAS is compiled away and the int8 `k32` DPAS computes half of each lane's
-accumulator in a 16-wide kernel. Every XMX kernel in the tree is 16-wide, so
-prefill and decode both return numerically wrong (though finite) values.
-`tests/dg2_dpas_m1_oracle.sh` reproduces and measures it on the device.
+**Native DPAS on DG2 is unusable with the current IGC** (bring-up bug 3 below):
+float DPAS is compiled away and the int8 `k32` DPAS computes half of each lane's
+accumulator in a 16-wide kernel. The SG16 DPAS builtins are therefore
+FMA-emulated for `XE_TARGET_DG2` by `kernels/dg2_dpas.h` (see the shim section
+below); native SG8 int8 DPAS kernels follow in stacked PRs.
+`tests/dg2_dpas_m1_oracle.sh` reproduces and measures the native DPAS bug on
+the device.
 
 ## Bring-up bug 1 (fixed): SLM > 64 KiB rejects whole modules
 
@@ -282,16 +288,18 @@ measure the harness, not a working port.
 1. IGC bug: minimal reproducer is `tests/dg2_dpas_m1_oracle.sh`; the missing
    piece is `GenXDPAS` lowering for float DPAS on XeHPG, and the SIMD16 int8
    `dpas.8x8` needs to be split into two SIMD8 instructions. Until a fixed IGC
-   ships, no DPAS kernel can run on DG2.
-2. Port-side alternative if IGC is not fixed: emulate the six
+   ships, SG16 DPAS is covered by the FMA shim below and native kernels use
+   sub-group 8.
+2. Port-side alternative (implemented): emulate the six
    `intel_sub_group_*_matrix_mad_*` builtins with FMA for `XE_TARGET_DG2`
-   (same shape as `kernels/dg2_block_io.h`), or move the hot linears to
-   sub-group-8 kernels (the int8 DPAS *is* correct at sub-group 8, measured
-   above), or route XeBit3/XeBit4 linears to the existing non-DPAS `_prerot`
+   (`kernels/dg2_dpas.h`, same shape as `kernels/dg2_block_io.h`), and/or move
+   the hot linears to sub-group-8 kernels (the int8 DPAS *is* correct at
+   sub-group 8, measured above; native SG8 Qwen4 kernels follow in stacked
+   PRs), or route XeBit3/XeBit4 linears to the existing non-DPAS `_prerot`
    family and keep DPAS out of the DG2 pack entirely.
-3. The 2-D block-IO shim, module loading, 27/27 kernels, the HTTP server and the
-   MoE slot cache are all fine; the DPAS gap is the only remaining blocker for
-   correct output.
+3. The 2-D block-IO shim, module loading, 27/27 kernels (pre-rebase), the HTTP
+   server and the MoE slot cache are all fine; the native DPAS gap is closed
+   for SG16 by the shim.
 
 ## Xe2 LSC 2-D block I/O (how the kernels compile at all)
 
@@ -357,7 +365,7 @@ docker run -d --name xe --network host --device /dev/dri \
   --group-add "$(getent group render | cut -d: -f3)" \
   --group-add "$(getent group video | cut -d: -f3)" \
   -e XE_ALLOW_KERNEL_SPILLS=1 -e XE_SERVE_L0_DEBUG=1 \
-  -v /path/to/xebit3-qwen4:/model:ro -v /path/to/xebit3-ple:/ple:ro -v /tmp/xehp:/hp \
+  -v /path/to/xebit3-qwen4:/model:ro -v /path/to/xebit3-ple:/ple:ro -v /path/to/hot-profile:/hp \
   -v $PWD/kernels:/kernels:ro \
   xe-serve:dg2 serve --model /model --kernels /kernels --device 0 \
   --ngram-table /ple/ngram_lm4_row128.bin \
@@ -369,9 +377,9 @@ docker run -d --name xe --network host --device /dev/dri \
 `[L0] Device 0: ... (pci=0x5690, ... arch=acm_g10 ...)` confirms it. Do not run
 another GPU client (llama.cpp/ollama) at the same time.
 
-Add `-e XE_QWEN4_XMX_DENSE=0 -e XE_NO_MOE_DEC_FAST=1` to keep the DPAS kernels
-out of the graph (see the fallback section above); the server then returns finite
-tokens, but the text is garbage until the DPAS gap is closed.
+The FMA DPAS shim is active by default for `acm_g10`. Add
+`-e XE_QWEN4_XMX_DENSE=0 -e XE_NO_MOE_DEC_FAST=1` only to reproduce the
+pre-shim fallback measurements above.
 
 ## DPAS oracle
 
@@ -416,9 +424,10 @@ Docker). Every case compares the GPU output with a CPU GEMM model in the SG16
 layout above; both exact-integer and random-bit passes are PASS for bf16/fp16
 M=1/4/8 and int8 M=8 (0/16, 0/64, 0/128, 0/128 slots wrong).
 
-All 27 kernel modules build for `bmg_g21`, `bmg_g31` and `acm_g10` (6m50s in
-the ocloc container, 0 `[SKIP]`; Xe2 0-spill gates still pass, DG2 spill gate
-relaxed). On the A770M with the shim enabled, default flags (no
+On the pre-rebase stack, all 27 kernel modules built for `bmg_g21`, `bmg_g31`
+and `acm_g10` (6m50s in the ocloc container, 0 `[SKIP]`; Xe2 0-spill gates
+still pass, DG2 spill gate relaxed); native SG8 kernels and updated per-device
+counts follow in stacked PRs. On the A770M with the shim enabled, default flags (no
 `XE_QWEN4_XMX_DENSE=0`, no `XE_NO_MOE_DEC_FAST`), prompt "Say hello in one
 short sentence.", `max_tokens=32`, `--kv-quant int8 --max-seq 8192
 --moe-cache-slots auto --moe-host-gb 14`:
