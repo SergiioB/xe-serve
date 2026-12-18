@@ -7362,13 +7362,32 @@ public:
                               (unsigned long long)snapshot_cache_->delta_disk_writes(),
                               (unsigned long long)snapshot_cache_->full_disk_writes());
             }
-            char vision_log[224] = "";
+            char vision_log[512] = "";
             if (cfg_.snapshot_cache.vision_cache) {
-                std::snprintf(vision_log, sizeof(vision_log),
-                              " vision_cache=1 disk_vision_entries=%zu disk_vision_bytes=%zu vision_writes=%llu",
-                              snapshot_cache_->disk_vision_entries(),
-                              snapshot_cache_->disk_vision_bytes(),
-                              (unsigned long long)snapshot_cache_->vision_disk_writes());
+                if (cfg_.snapshot_cache.delta_enabled) {
+                    std::snprintf(
+                        vision_log, sizeof(vision_log),
+                        " vision_cache=1 disk_vision_entries=%zu disk_vision_bytes=%zu vision_writes=%llu "
+                        "vision_full_entries=%zu vision_delta_entries=%zu vision_full_bytes=%zu "
+                        "vision_delta_bytes=%zu vision_full_writes=%llu vision_delta_writes=%llu "
+                        "vision_delta_fallbacks=%llu",
+                        snapshot_cache_->disk_vision_entries(),
+                        snapshot_cache_->disk_vision_bytes(),
+                        (unsigned long long)snapshot_cache_->vision_disk_writes(),
+                        snapshot_cache_->disk_vision_full_entries(),
+                        snapshot_cache_->disk_vision_delta_entries(),
+                        snapshot_cache_->disk_vision_full_bytes(),
+                        snapshot_cache_->disk_vision_delta_bytes(),
+                        (unsigned long long)snapshot_cache_->vision_full_disk_writes(),
+                        (unsigned long long)snapshot_cache_->vision_delta_disk_writes(),
+                        (unsigned long long)snapshot_cache_->vision_delta_fallbacks());
+                } else {
+                    std::snprintf(vision_log, sizeof(vision_log),
+                                  " vision_cache=1 disk_vision_entries=%zu disk_vision_bytes=%zu vision_writes=%llu",
+                                  snapshot_cache_->disk_vision_entries(),
+                                  snapshot_cache_->disk_vision_bytes(),
+                                  (unsigned long long)snapshot_cache_->vision_disk_writes());
+                }
             }
             std::fprintf(stderr,
                          "[kv-slab] snapshot cache enabled: max_entries=%d max_bytes=%zu dir='%s' "
@@ -7823,14 +7842,33 @@ private:
                               (unsigned long long)snapshot_cache_->full_disk_writes(),
                               (unsigned long long)snapshot_cache_->delta_fallbacks());
             }
-            char vision_log[224] = "";
+            char vision_log[512] = "";
             if (vision_snapshot) {
-                std::snprintf(vision_log, sizeof(vision_log),
-                              " vision=1 images=%zu disk_vision_entries=%zu disk_vision_bytes=%zu "
-                              "vision_writes=%llu",
-                              snap->images.size(), snapshot_cache_->disk_vision_entries(),
-                              snapshot_cache_->disk_vision_bytes(),
-                              (unsigned long long)snapshot_cache_->vision_disk_writes());
+                if (snapshot_cache_->delta_enabled()) {
+                    std::snprintf(
+                        vision_log, sizeof(vision_log),
+                        " vision=1 images=%zu disk_vision_entries=%zu disk_vision_bytes=%zu "
+                        "vision_writes=%llu vision_full_entries=%zu vision_delta_entries=%zu "
+                        "vision_full_bytes=%zu vision_delta_bytes=%zu vision_full_writes=%llu "
+                        "vision_delta_writes=%llu vision_delta_fallbacks=%llu",
+                        snap->images.size(), snapshot_cache_->disk_vision_entries(),
+                        snapshot_cache_->disk_vision_bytes(),
+                        (unsigned long long)snapshot_cache_->vision_disk_writes(),
+                        snapshot_cache_->disk_vision_full_entries(),
+                        snapshot_cache_->disk_vision_delta_entries(),
+                        snapshot_cache_->disk_vision_full_bytes(),
+                        snapshot_cache_->disk_vision_delta_bytes(),
+                        (unsigned long long)snapshot_cache_->vision_full_disk_writes(),
+                        (unsigned long long)snapshot_cache_->vision_delta_disk_writes(),
+                        (unsigned long long)snapshot_cache_->vision_delta_fallbacks());
+                } else {
+                    std::snprintf(vision_log, sizeof(vision_log),
+                                  " vision=1 images=%zu disk_vision_entries=%zu disk_vision_bytes=%zu "
+                                  "vision_writes=%llu",
+                                  snap->images.size(), snapshot_cache_->disk_vision_entries(),
+                                  snapshot_cache_->disk_vision_bytes(),
+                                  (unsigned long long)snapshot_cache_->vision_disk_writes());
+                }
             }
             std::fprintf(stderr,
                          "[kv-slab] snapshot cache store (%s): tokens=%zu origin=%u split=%d pinned=%d "

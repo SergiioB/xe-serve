@@ -695,8 +695,8 @@ namespace slab_snapshot_detail {
 
 inline std::array<uint8_t, 8> delta_magic_bytes() { return kQ4SlabDeltaMagic; }
 
-inline void validate_delta_snapshot_layout(const Q4SlabSnapshot& s, uint32_t shared_full_blocks,
-                                           const std::string& context) {
+inline void validate_delta_snapshot_layout_impl(const Q4SlabSnapshot& s, uint32_t shared_full_blocks,
+                                                bool allow_vision_images, const std::string& context) {
     const auto fail = [&](const std::string& why) {
         throw std::runtime_error("Fail-closed: " + context + " invalid delta snapshot layout (" + why + ")");
     };
@@ -706,7 +706,13 @@ inline void validate_delta_snapshot_layout(const Q4SlabSnapshot& s, uint32_t sha
     }
     if (s.snap.len != static_cast<int>(s.tokens.size())) fail("snapshot len");
     if (s.has_mtp || s.snap.has_mtp) fail("MTP state is not supported in deltas");
-    if (!s.images.empty()) fail("vision image metadata is not supported in deltas");
+    if (!allow_vision_images) {
+        if (!s.images.empty()) fail("vision image metadata is not supported in deltas");
+    } else {
+        if (s.images.empty()) fail("vision delta requires image metadata");
+        validate_snapshot_images(s.images, static_cast<uint32_t>(s.tokens.size()), context);
+        if (s.prefill_split != 0) fail("vision delta prefill_split must be 0");
+    }
     if (static_cast<int>(s.prefill_logits.size()) != s.vocab_size || s.vocab_size <= 0) {
         fail("prefill logits count");
     }
@@ -789,6 +795,11 @@ inline void validate_delta_snapshot_layout(const Q4SlabSnapshot& s, uint32_t sha
     for (const auto& cb : s.snap.k_scale) check_cow(cb, "k_scale");
     for (const auto& cb : s.snap.v_scale) check_cow(cb, "v_scale");
     for (const auto& cb : s.snap.idx_k_pool) check_cow(cb, "idx_k_pool");
+}
+
+inline void validate_delta_snapshot_layout(const Q4SlabSnapshot& s, uint32_t shared_full_blocks,
+                                           const std::string& context) {
+    validate_delta_snapshot_layout_impl(s, shared_full_blocks, false, context);
 }
 
 template <typename SinkFn>
@@ -1138,9 +1149,10 @@ inline Q4SlabDeltaHeader read_q4_slab_delta_header_from_fd(int fd, const std::st
 namespace slab_snapshot_detail {
 
 inline Q4CowBuf read_delta_cow(CrcReader& r, const Q4CowBuf& parent_cb, uint32_t shared_full_blocks,
-                               uint32_t token_count, const char* what) {
+                               uint32_t token_count, const char* what,
+                               const char* format = "Q4SLD1") {
     const auto fail = [&](const std::string& why) {
-        throw std::runtime_error(std::string("Fail-closed: Q4SLD1 ") + what + " (" + why + ")");
+        throw std::runtime_error(std::string("Fail-closed: ") + format + " " + what + " (" + why + ")");
     };
     const uint64_t block_bytes = take_u64(r);
     const uint64_t total_bytes = take_u64(r);
@@ -1194,16 +1206,17 @@ inline Q4CowBuf read_delta_cow(CrcReader& r, const Q4CowBuf& parent_cb, uint32_t
 
 inline std::vector<Q4CowBuf> read_delta_vcow(CrcReader& r, const std::vector<Q4CowBuf>& parent_v,
                                              uint32_t shared_full_blocks, uint32_t token_count,
-                                             int expected_layers, const char* what) {
+                                             int expected_layers, const char* what,
+                                             const char* format = "Q4SLD1") {
     const uint32_t n = take_u32(r);
-    if (n > 1024u) throw std::runtime_error("Fail-closed: Q4SLD1 vector-of-cow count out of range");
+    if (n > 1024u) throw std::runtime_error(std::string("Fail-closed: ") + format + " vector-of-cow count out of range");
     if (static_cast<int>(n) != expected_layers || parent_v.size() != n) {
-        throw std::runtime_error(std::string("Fail-closed: Q4SLD1 layer count mismatch in ") + what);
+        throw std::runtime_error(std::string("Fail-closed: ") + format + " layer count mismatch in " + what);
     }
     std::vector<Q4CowBuf> out;
     out.reserve(n);
     for (uint32_t i = 0; i < n; ++i) {
-        out.push_back(read_delta_cow(r, parent_v[i], shared_full_blocks, token_count, what));
+        out.push_back(read_delta_cow(r, parent_v[i], shared_full_blocks, token_count, what, format));
     }
     return out;
 }
@@ -1841,6 +1854,668 @@ inline Q4SlabSnapshot load_q4_slab_snapshot_vision(const std::string& path) {
     }
     try {
         auto out = load_q4_slab_snapshot_vision_from_fd(fd, path);
+        ::close(fd);
+        return out;
+    } catch (...) {
+        ::close(fd);
+        throw;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Image-keyed vision base+delta chain format (.q4svd, Q4SVD1 v1)
+// ---------------------------------------------------------------------------
+// A vision delta stores the complete image identity block (same canonical layout as Q4SV1),
+// full tokens/prefill logits/non-COW rank state and only the COW blocks with index
+// >= shared_full_blocks for the five Q4CowBuf families. The parent must be a committed vision
+// snapshot (.q4sv/.q4svd) with identical image metadata, origin, prefill_split and geometry and
+// a strict token prefix. Vision deltas are never pinned/system bases. Legacy .q4sv/.q4sl/.q4sld
+// bytes are untouched.
+inline constexpr size_t kQ4SlabVisionDeltaHeaderBytes = 512;
+inline constexpr uint32_t kQ4SlabVisionDeltaVersion = 1;
+inline constexpr std::array<uint8_t, 8> kQ4SlabVisionDeltaMagic = {'Q', '4', 'S', 'V', 'D', '1', 0, 0};
+
+struct Q4SlabVisionDeltaHeader {
+    int max_seq = 0;
+    int num_layers = 0;
+    int state_layers = 0;
+    int hidden_size = 0;
+    int head_dim = 0;
+    int num_kv_heads = 0;
+    int vocab_size = 0;
+    int token_count = 0;
+    int snap_len = 0;
+    int logits_count = 0;
+    GdnStateDtype gdn_state_dtype = GdnStateDtype::F32;
+    uint8_t kv_k_quant_wire = 0;
+    uint8_t kv_v_quant_wire = 0;
+    bool has_mtp = false;
+    Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched;
+    int prefill_split = 0;
+    bool pinned_base = false;
+    uint32_t image_count = 0;
+    uint32_t images_bytes = 0;
+    Sha256Digest parent_key{};
+    uint32_t parent_token_count = 0;
+    Q4SlabSnapshotOrigin parent_origin = Q4SlabSnapshotOrigin::PrefillBatched;
+    int parent_prefill_split = 0;
+    bool parent_pinned_base = false;
+    bool parent_images_equal = false;
+    uint32_t shared_full_blocks = 0;
+    uint32_t chain_depth = 0;
+    uint32_t parent_image_count = 0;
+    uint32_t parent_images_bytes = 0;
+    uint32_t parent_images_crc = 0;
+    uint64_t payload_bytes = 0;
+    uint32_t payload_crc = 0;
+    uint32_t header_crc = 0;
+    uint64_t file_bytes = 0;
+};
+
+struct Q4SlabVisionDeltaMeta {
+    Q4SlabVisionDeltaHeader header;
+    std::vector<Qwen4ImageKey> images;
+    std::vector<int32_t> tokens;
+};
+
+namespace slab_snapshot_detail {
+
+inline uint32_t vision_snapshot_images_crc(std::span<const Qwen4ImageKey> images) {
+    uint32_t crc = 0;
+    for (const auto& img : images) {
+        uint8_t rec[kQ4SlabVisionImageKeyWireBytes];
+        serialize_vision_image_key(img, rec);
+        crc = xe_crc32c(rec, sizeof(rec), crc);
+    }
+    return crc;
+}
+
+inline void validate_vision_delta_snapshot_layout(const Q4SlabSnapshot& s, uint32_t shared_full_blocks,
+                                                  const std::string& context) {
+    validate_delta_snapshot_layout_impl(s, shared_full_blocks, true, context);
+}
+
+} // namespace slab_snapshot_detail
+
+inline size_t q4_slab_snapshot_vision_delta_file_bytes(const Q4SlabSnapshot& s,
+                                                       uint32_t shared_full_blocks) {
+    using namespace slab_snapshot_detail;
+    const auto add = [](size_t& a, size_t b, const char* what) {
+        if (a > SIZE_MAX - b) {
+            throw std::runtime_error(std::string("Fail-closed: Q4SVD1 delta size overflow (") + what + ")");
+        }
+        a += b;
+    };
+    size_t payload = 8;
+    add(payload, s.images.size() * kQ4SlabVisionImageKeyWireBytes, "images");
+    add(payload, 8, "tokens count");
+    add(payload, s.tokens.size() * sizeof(int32_t), "tokens");
+    add(payload, 8, "logits count");
+    add(payload, s.prefill_logits.size() * sizeof(float), "logits");
+    visit_delta_rank_snapshot_payload(s.snap, shared_full_blocks, [&](const void*, size_t len) {
+        add(payload, len, "rank payload");
+    });
+    add(payload, kQ4SlabVisionDeltaHeaderBytes, "header");
+    return payload;
+}
+
+inline void save_q4_slab_snapshot_vision_delta(
+        const std::string& path, const Q4SlabSnapshot& s,
+        const Q4SlabDeltaParentInfo& parent_info, const std::vector<int32_t>& parent_tokens,
+        const std::vector<Qwen4ImageKey>& parent_images) {
+    using namespace slab_snapshot_detail;
+    if (path.empty()) throw std::runtime_error("Fail-closed: Q4SVD1 empty vision delta snapshot path");
+    validate_vision_delta_snapshot_layout(s, parent_info.shared_full_blocks, "Q4SVD1 save");
+    if (s.snap.gdn_state_dtype != s.gdn_state_dtype) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 save rank GDN dtype mismatch");
+    }
+    if (parent_tokens.empty() || parent_tokens.size() >= s.tokens.size()) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 parent tokens are not a strict prefix");
+    }
+    if (parent_tokens.size() != parent_info.parent_token_count) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 parent token count mismatch");
+    }
+    if (std::memcmp(parent_tokens.data(), s.tokens.data(),
+                    parent_tokens.size() * sizeof(int32_t)) != 0) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 parent tokens are not a strict prefix");
+    }
+    bool key_nonzero = false;
+    for (uint8_t b : parent_info.parent_key) key_nonzero |= (b != 0);
+    if (!key_nonzero) throw std::runtime_error("Fail-closed: Q4SVD1 invalid zero parent key");
+    if (parent_info.parent_token_count == 0u ||
+        parent_info.parent_token_count >= static_cast<uint32_t>(s.tokens.size())) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 invalid parent token count");
+    }
+    if (parent_info.parent_origin != s.origin || parent_info.parent_prefill_split != s.prefill_split) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 parent/child metadata incompatible");
+    }
+    if (parent_info.parent_pinned_base) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 vision delta parent cannot be pinned");
+    }
+    if (parent_info.parent_prefill_split != 0 || s.prefill_split != 0) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 vision delta prefill_split must be 0");
+    }
+    validate_snapshot_metadata(static_cast<uint8_t>(parent_info.parent_origin),
+                               static_cast<uint32_t>(parent_info.parent_prefill_split), false,
+                               parent_info.parent_token_count, "Q4SVD1 parent");
+    const uint32_t canonical_shared =
+        std::min(parent_info.parent_token_count / static_cast<uint32_t>(Q4CowBuf::kBlockTokens),
+                 static_cast<uint32_t>(s.tokens.size()) / static_cast<uint32_t>(Q4CowBuf::kBlockTokens));
+    if (canonical_shared == 0u || parent_info.shared_full_blocks != canonical_shared) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 non-canonical shared_full_blocks");
+    }
+    if (parent_info.chain_depth == 0u || parent_info.chain_depth > static_cast<uint32_t>(kQ4SlabDeltaMaxDepthLimit)) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 invalid chain_depth");
+    }
+    if (parent_images.size() != s.images.size() ||
+        !std::equal(parent_images.begin(), parent_images.end(), s.images.begin())) {
+        throw std::runtime_error(
+            "Fail-closed: Q4SVD1 parent/child image metadata mismatch on save");
+    }
+    const size_t calc_payload = [&]() -> size_t {
+        size_t n = 8;
+        n += s.images.size() * kQ4SlabVisionImageKeyWireBytes;
+        n += 8;
+        n += s.tokens.size() * sizeof(int32_t);
+        n += 8;
+        n += s.prefill_logits.size() * sizeof(float);
+        visit_delta_rank_snapshot_payload(s.snap, parent_info.shared_full_blocks,
+                                          [&](const void*, size_t len) {
+                                              if (n > SIZE_MAX - len) {
+                                                  throw std::runtime_error(
+                                                      "Fail-closed: Q4SVD1 delta too large");
+                                              }
+                                              n += len;
+                                          });
+        return n;
+    }();
+    if (calc_payload > (1ULL << 40)) throw std::runtime_error("Fail-closed: Q4SVD1 snapshot too large");
+
+    const std::string tmp = path + ".tmp." + std::to_string(::getpid());
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        throw std::runtime_error("Fail-closed: cannot create vision delta snapshot file '" + tmp +
+                                 "': " + std::strerror(errno));
+    }
+    bool ok = false;
+    bool fd_closed = false;
+    try {
+        std::array<uint8_t, kQ4SlabVisionDeltaHeaderBytes> hdr{};
+        std::memcpy(hdr.data(), kQ4SlabVisionDeltaMagic.data(), kQ4SlabVisionDeltaMagic.size());
+        put_u32(hdr, 8, kQ4SlabVisionDeltaVersion);
+        put_u32(hdr, 12, static_cast<uint32_t>(kQ4SlabVisionDeltaHeaderBytes));
+        put_u32(hdr, 16, static_cast<uint32_t>(s.max_seq));
+        put_u32(hdr, 20, static_cast<uint32_t>(s.num_layers));
+        put_u32(hdr, 24, static_cast<uint32_t>(s.state_layers));
+        put_u32(hdr, 28, static_cast<uint32_t>(s.hidden_size));
+        put_u32(hdr, 32, static_cast<uint32_t>(s.head_dim));
+        put_u32(hdr, 36, static_cast<uint32_t>(s.num_kv_heads));
+        put_u32(hdr, 40, static_cast<uint32_t>(s.vocab_size));
+        put_u32(hdr, 44, static_cast<uint32_t>(s.token_count));
+        put_u32(hdr, 48, static_cast<uint32_t>(s.snap.len));
+        hdr[52] = s.gdn_state_dtype == GdnStateDtype::BF16 ? 1u : 0u;
+        hdr[53] = s.kv_k_quant_wire;
+        hdr[54] = s.kv_v_quant_wire;
+        hdr[55] = 0u;
+        put_u32(hdr, 56, static_cast<uint32_t>(s.prefill_logits.size()));
+        put_u32(hdr, 60, 1u);
+        hdr[80] = static_cast<uint8_t>(s.origin);
+        hdr[81] = 0u;
+        put_u32(hdr, 84, 0u);
+        put_u32(hdr, 88, static_cast<uint32_t>(s.images.size()));
+        put_u32(hdr, 92, static_cast<uint32_t>(s.images.size() * kQ4SlabVisionImageKeyWireBytes));
+        std::memcpy(hdr.data() + 96, parent_info.parent_key.data(), parent_info.parent_key.size());
+        put_u32(hdr, 128, parent_info.parent_token_count);
+        put_u32(hdr, 132, static_cast<uint32_t>(parent_info.parent_prefill_split));
+        hdr[136] = static_cast<uint8_t>(parent_info.parent_origin);
+        hdr[137] = parent_info.parent_pinned_base ? 1u : 0u;
+        hdr[138] = 1u; // parent images must be identical (canonical requirement)
+        hdr[139] = 0u;
+        put_u32(hdr, 140, parent_info.shared_full_blocks);
+        put_u32(hdr, 144, parent_info.chain_depth);
+        put_u32(hdr, 148, static_cast<uint32_t>(s.images.size()));
+        put_u32(hdr, 152, static_cast<uint32_t>(s.images.size() * kQ4SlabVisionImageKeyWireBytes));
+        put_u32(hdr, 156, vision_snapshot_images_crc(s.images));
+        write_all_fd(fd, hdr.data(), hdr.size(), tmp.c_str());
+
+        CrcWriter w{fd, tmp.c_str(), 0, 0};
+        emit_u64(w, static_cast<uint64_t>(s.images.size()));
+        for (const auto& img : s.images) {
+            uint8_t rec[kQ4SlabVisionImageKeyWireBytes];
+            serialize_vision_image_key(img, rec);
+            w.write(rec, sizeof(rec));
+        }
+        emit_u64(w, static_cast<uint64_t>(s.tokens.size()));
+        w.write(s.tokens.data(), s.tokens.size() * sizeof(int32_t));
+        emit_u64(w, static_cast<uint64_t>(s.prefill_logits.size()));
+        w.write(s.prefill_logits.data(), s.prefill_logits.size() * sizeof(float));
+        visit_delta_rank_snapshot_payload(s.snap, parent_info.shared_full_blocks,
+                                          [&](const void* p, size_t n) { w.write(p, n); });
+        if (w.bytes != calc_payload) {
+            throw std::runtime_error("Fail-closed: Q4SVD1 delta payload size mismatch during serialization");
+        }
+        put_u64(hdr, 64, w.bytes);
+        put_u32(hdr, 72, w.crc);
+        put_u32(hdr, 76, 0u);
+        put_u32(hdr, 76, xe_crc32c(hdr.data(), hdr.size(), 0));
+        if (::lseek(fd, 0, SEEK_SET) != 0) {
+            throw std::runtime_error("Fail-closed: Q4SVD1 seek failed: " + std::string(std::strerror(errno)));
+        }
+        write_all_fd(fd, hdr.data(), hdr.size(), tmp.c_str());
+        if (::fsync(fd) != 0) {
+            throw std::runtime_error("Fail-closed: Q4SVD1 fsync failed: " + std::string(std::strerror(errno)));
+        }
+        if (::close(fd) != 0) {
+            throw std::runtime_error("Fail-closed: Q4SVD1 close failed: " + std::string(std::strerror(errno)));
+        }
+        fd_closed = true;
+        if (::rename(tmp.c_str(), path.c_str()) != 0) {
+            throw std::runtime_error("Fail-closed: Q4SVD1 rename failed: " + std::string(std::strerror(errno)));
+        }
+        const std::filesystem::path parent = std::filesystem::path(path).parent_path();
+        const std::string dir_path = parent.empty() ? std::string(".") : parent.string();
+        const int dfd = ::open(dir_path.c_str(), O_RDONLY | O_DIRECTORY);
+        if (dfd < 0) {
+            throw std::runtime_error("Fail-closed: Q4SVD1 parent directory open failed for '" + dir_path +
+                                     "': " + std::strerror(errno));
+        }
+        bool dir_ok = false;
+        std::string dir_err;
+        if (::fsync(dfd) != 0) dir_err = std::strerror(errno);
+        else dir_ok = true;
+        if (::close(dfd) != 0 && dir_err.empty()) dir_err = std::strerror(errno);
+        if (!dir_ok || !dir_err.empty()) {
+            throw std::runtime_error("Fail-closed: Q4SVD1 parent directory fsync failed for '" + dir_path +
+                                     "': " + dir_err);
+        }
+        ok = true;
+    } catch (...) {
+        if (!ok) {
+            if (!fd_closed) ::close(fd);
+            ::unlink(tmp.c_str());
+        }
+        throw;
+    }
+}
+
+inline Q4SlabVisionDeltaHeader read_q4_slab_vision_delta_header_from_fd(int fd, const std::string& path) {
+    using namespace slab_snapshot_detail;
+    if (path.empty()) throw std::runtime_error("Fail-closed: Q4SVD1 empty snapshot path");
+    if (fd < 0) {
+        throw std::runtime_error("Fail-closed: cannot open vision delta snapshot file '" + path + "': " +
+                                 std::strerror(EBADF));
+    }
+    if (::lseek(fd, 0, SEEK_SET) != 0) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 seek failed on '" + path + "': " + std::strerror(errno));
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 fstat failed: " + std::string(std::strerror(errno)));
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(kQ4SlabVisionDeltaHeaderBytes)) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 snapshot file is not a regular complete file");
+    }
+    std::array<uint8_t, kQ4SlabVisionDeltaHeaderBytes> hdr{};
+    read_all_fd(fd, hdr.data(), hdr.size(), path.c_str());
+    if (std::memcmp(hdr.data(), kQ4SlabVisionDeltaMagic.data(), kQ4SlabVisionDeltaMagic.size()) != 0) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 bad magic");
+    }
+    const auto fail = [&](const std::string& why) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 " + why + " in '" + path + "'");
+    };
+    const uint32_t version = get_u32(hdr.data(), 8);
+    const uint32_t header_bytes = get_u32(hdr.data(), 12);
+    if (version != kQ4SlabVisionDeltaVersion) fail("unsupported version " + std::to_string(version));
+    if (header_bytes != kQ4SlabVisionDeltaHeaderBytes) fail("bad header size " + std::to_string(header_bytes));
+    const uint32_t stored_hcrc = get_u32(hdr.data(), 76);
+    put_u32(hdr, 76, 0u);
+    const uint32_t calc_hcrc = xe_crc32c(hdr.data(), hdr.size(), 0);
+    if (stored_hcrc != calc_hcrc) fail("header CRC mismatch");
+    const uint64_t payload_bytes = get_u64(hdr.data(), 64);
+    if (payload_bytes > (1ULL << 40) ||
+        static_cast<uint64_t>(st.st_size) !=
+            static_cast<uint64_t>(kQ4SlabVisionDeltaHeaderBytes) + payload_bytes) {
+        fail("file size does not match header payload size");
+    }
+    const uint32_t flags = get_u32(hdr.data(), 60);
+    if (flags != 1u) fail("invalid header flags");
+    if (hdr[55] != 0u) fail("MTP snapshot is not supported");
+    if (hdr[81] != 0u) fail("invalid metadata flags (vision snapshots cannot be pinned)");
+    if (hdr[82] != 0u || hdr[83] != 0u) fail("non-zero reserved header field");
+    if (hdr[139] != 0u) fail("non-zero reserved header field");
+    if (hdr[137] != 0u) fail("vision delta parent cannot be pinned");
+    if (hdr[138] != 1u) fail("parent images equality flag must be 1");
+    for (size_t i = 160; i < hdr.size(); ++i) {
+        if (hdr[i] != 0u) fail("non-zero reserved header bytes");
+    }
+    if (hdr[52] > 1u) fail("invalid GDN dtype");
+    auto take_i32 = [&](size_t off, const char* what, bool allow_zero) {
+        const uint32_t v = get_u32(hdr.data(), off);
+        if (v > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) fail(std::string(what) + " out of range");
+        if (!allow_zero && v == 0u) fail(std::string("invalid ") + what);
+        return static_cast<int>(v);
+    };
+    Q4SlabVisionDeltaHeader out;
+    out.max_seq = take_i32(16, "max_seq", false);
+    out.num_layers = take_i32(20, "num_layers", false);
+    out.state_layers = take_i32(24, "state_layers", false);
+    out.hidden_size = take_i32(28, "hidden_size", false);
+    out.head_dim = take_i32(32, "head_dim", false);
+    out.num_kv_heads = take_i32(36, "num_kv_heads", false);
+    out.vocab_size = take_i32(40, "vocab_size", false);
+    out.token_count = take_i32(44, "token_count", false);
+    out.snap_len = take_i32(48, "snap_len", false);
+    out.logits_count = take_i32(56, "logits_count", false);
+    if (out.token_count > 10000000) fail("token_count out of range");
+    if (out.snap_len != out.token_count) fail("token/snapshot length mismatch");
+    if (out.logits_count != out.vocab_size) fail("token/logits header mismatch");
+    out.gdn_state_dtype = hdr[52] == 1u ? GdnStateDtype::BF16 : GdnStateDtype::F32;
+    out.kv_k_quant_wire = hdr[53];
+    out.kv_v_quant_wire = hdr[54];
+    out.has_mtp = false;
+    out.prefill_split = 0;
+    out.pinned_base = false;
+    const uint8_t origin_u8 = hdr[80];
+    const uint32_t split_u32 = get_u32(hdr.data(), 84);
+    validate_snapshot_metadata(origin_u8, split_u32, false, static_cast<uint32_t>(out.token_count),
+                               "Q4SVD1 load");
+    if (split_u32 != 0u) fail("vision snapshot prefill_split must be 0");
+    if (origin_u8 > 1u) fail("invalid origin");
+    out.origin = origin_u8 == 1u ? Q4SlabSnapshotOrigin::SlabSerial : Q4SlabSnapshotOrigin::PrefillBatched;
+    out.image_count = get_u32(hdr.data(), 88);
+    out.images_bytes = get_u32(hdr.data(), 92);
+    if (out.image_count == 0u || out.image_count > kQ4SlabVisionMaxImages) {
+        fail("invalid image_count " + std::to_string(out.image_count));
+    }
+    if (out.images_bytes != out.image_count * kQ4SlabVisionImageKeyWireBytes) {
+        fail("invalid image metadata bytes");
+    }
+    std::memcpy(out.parent_key.data(), hdr.data() + 96, out.parent_key.size());
+    bool parent_key_nonzero = false;
+    for (uint8_t b : out.parent_key) parent_key_nonzero |= (b != 0);
+    if (!parent_key_nonzero) fail("invalid zero parent key");
+    out.parent_token_count = get_u32(hdr.data(), 128);
+    if (out.parent_token_count == 0u || out.parent_token_count >= static_cast<uint32_t>(out.token_count)) {
+        fail("invalid parent token count");
+    }
+    const uint32_t parent_split_u32 = get_u32(hdr.data(), 132);
+    const uint8_t parent_origin_u8 = hdr[136];
+    if (parent_origin_u8 > 1u) fail("invalid parent origin");
+    if (parent_split_u32 != 0u) fail("vision delta parent prefill_split must be 0");
+    if (parent_origin_u8 != origin_u8) fail("parent/child origin mismatch");
+    out.parent_origin = parent_origin_u8 == 1u ? Q4SlabSnapshotOrigin::SlabSerial
+                                               : Q4SlabSnapshotOrigin::PrefillBatched;
+    out.parent_prefill_split = static_cast<int>(parent_split_u32);
+    out.parent_pinned_base = hdr[137] != 0u;
+    out.parent_images_equal = hdr[138] == 1u;
+    out.shared_full_blocks = get_u32(hdr.data(), 140);
+    out.chain_depth = get_u32(hdr.data(), 144);
+    out.parent_image_count = get_u32(hdr.data(), 148);
+    out.parent_images_bytes = get_u32(hdr.data(), 152);
+    out.parent_images_crc = get_u32(hdr.data(), 156);
+    if (out.parent_image_count != out.image_count || out.parent_images_bytes != out.images_bytes) {
+        fail("parent image metadata mismatch");
+    }
+    const uint32_t canonical_shared =
+        std::min(out.parent_token_count / static_cast<uint32_t>(Q4CowBuf::kBlockTokens),
+                 static_cast<uint32_t>(out.token_count) / static_cast<uint32_t>(Q4CowBuf::kBlockTokens));
+    if (canonical_shared == 0u || out.shared_full_blocks != canonical_shared) {
+        fail("non-canonical shared_full_blocks");
+    }
+    const uint32_t nblocks = (static_cast<uint32_t>(out.token_count) +
+                              static_cast<uint32_t>(Q4CowBuf::kBlockTokens) - 1u) /
+                             static_cast<uint32_t>(Q4CowBuf::kBlockTokens);
+    if (out.shared_full_blocks >= nblocks) fail("shared_full_blocks out of range");
+    if (out.chain_depth == 0u || out.chain_depth > static_cast<uint32_t>(kQ4SlabDeltaMaxDepthLimit)) {
+        fail("invalid chain_depth");
+    }
+    const uint64_t min_payload = 8ULL + out.images_bytes + 8ULL +
+                                 static_cast<uint64_t>(out.token_count) * sizeof(int32_t) + 8ULL +
+                                 static_cast<uint64_t>(out.logits_count) * sizeof(float) + 8ULL;
+    if (payload_bytes < min_payload) fail("payload too short");
+    out.payload_bytes = payload_bytes;
+    out.payload_crc = get_u32(hdr.data(), 72);
+    out.header_crc = stored_hcrc;
+    out.file_bytes = static_cast<uint64_t>(st.st_size);
+    return out;
+}
+
+inline Q4SlabVisionDeltaMeta read_q4_slab_vision_delta_meta_from_fd(int fd, const std::string& path) {
+    using namespace slab_snapshot_detail;
+    Q4SlabVisionDeltaMeta out;
+    out.header = read_q4_slab_vision_delta_header_from_fd(fd, path);
+    const Q4SlabVisionDeltaHeader& hdr = out.header;
+    uint64_t remaining = hdr.payload_bytes;
+    const auto read_exact = [&](void* dst, size_t n, const char* what) {
+        if (n > remaining) {
+            throw std::runtime_error(std::string("Fail-closed: Q4SVD1 payload overrun reading ") + what +
+                                     " in '" + path + "'");
+        }
+        read_all_fd(fd, dst, n, path.c_str());
+        remaining -= n;
+    };
+    uint64_t img_n = 0;
+    read_exact(&img_n, sizeof(img_n), "image count");
+    if (img_n != static_cast<uint64_t>(hdr.image_count)) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 payload image count mismatch in '" + path + "'");
+    }
+    std::vector<uint8_t> img_buf(hdr.images_bytes);
+    if (!img_buf.empty()) read_exact(img_buf.data(), img_buf.size(), "image metadata");
+    out.images.reserve(hdr.image_count);
+    for (uint32_t i = 0; i < hdr.image_count; ++i) {
+        out.images.push_back(parse_vision_image_key(
+            img_buf.data() + static_cast<size_t>(i) * kQ4SlabVisionImageKeyWireBytes,
+            "Q4SVD1 metadata"));
+    }
+    try {
+        validate_snapshot_images(out.images, static_cast<uint32_t>(hdr.token_count), "Q4SVD1 metadata");
+    } catch (const std::exception& e) {
+        throw std::runtime_error(std::string(e.what()) + " in '" + path + "'");
+    }
+    if (vision_snapshot_images_crc(out.images) != hdr.parent_images_crc) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 image metadata CRC mismatch in '" + path + "'");
+    }
+    uint64_t tok_n = 0;
+    read_exact(&tok_n, sizeof(tok_n), "token count");
+    if (tok_n != static_cast<uint64_t>(hdr.token_count)) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 payload token count mismatch in '" + path + "'");
+    }
+    out.tokens.resize(static_cast<size_t>(tok_n));
+    if (tok_n != 0) {
+        read_exact(out.tokens.data(), static_cast<size_t>(tok_n) * sizeof(int32_t), "tokens");
+    }
+    return out;
+}
+
+inline Q4SlabSnapshot load_q4_slab_snapshot_vision_delta_from_fd(
+        int fd, const std::string& path, const Q4SlabSnapshot& parent) {
+    using namespace slab_snapshot_detail;
+    const Q4SlabVisionDeltaHeader hdr = read_q4_slab_vision_delta_header_from_fd(fd, path);
+    const auto fail = [&](const std::string& why) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 parent incompatible (" + why + ")");
+    };
+    if (parent.tokens.empty() || parent.tokens.size() != hdr.parent_token_count ||
+        parent.tokens.size() >= static_cast<size_t>(hdr.token_count)) {
+        fail("parent token count");
+    }
+    if (parent.token_count != static_cast<int>(parent.tokens.size()) ||
+        parent.snap.len != static_cast<int>(parent.tokens.size())) {
+        fail("parent length fields");
+    }
+    if (parent.origin != hdr.parent_origin || parent.prefill_split != hdr.parent_prefill_split ||
+        parent.pinned_base != hdr.parent_pinned_base) {
+        fail("origin/split/pinned");
+    }
+    if (parent.images.empty() || parent.images.size() != hdr.image_count ||
+        parent.images.size() != hdr.parent_image_count) {
+        fail("parent image count");
+    }
+    if (hdr.images_bytes != parent.images.size() * kQ4SlabVisionImageKeyWireBytes ||
+        hdr.parent_images_bytes != hdr.images_bytes) {
+        fail("parent image bytes");
+    }
+    try {
+        validate_snapshot_images(parent.images, static_cast<uint32_t>(parent.tokens.size()),
+                                 "Q4SVD1 parent");
+    } catch (const std::exception& e) {
+        fail(std::string("parent image metadata: ") + e.what());
+    }
+    if (vision_snapshot_images_crc(parent.images) != hdr.parent_images_crc) {
+        fail("parent image metadata CRC mismatch");
+    }
+    if (parent.max_seq != hdr.max_seq || parent.num_layers != hdr.num_layers ||
+        parent.state_layers != hdr.state_layers || parent.hidden_size != hdr.hidden_size ||
+        parent.head_dim != hdr.head_dim || parent.num_kv_heads != hdr.num_kv_heads ||
+        parent.vocab_size != hdr.vocab_size || parent.gdn_state_dtype != hdr.gdn_state_dtype ||
+        parent.snap.gdn_state_dtype != hdr.gdn_state_dtype ||
+        parent.kv_k_quant_wire != hdr.kv_k_quant_wire ||
+        parent.kv_v_quant_wire != hdr.kv_v_quant_wire || parent.has_mtp || parent.snap.has_mtp) {
+        fail("geometry/quant/MTP");
+    }
+    if (static_cast<int>(parent.snap.k_cache.size()) != hdr.state_layers ||
+        static_cast<int>(parent.snap.v_cache.size()) != hdr.state_layers ||
+        static_cast<int>(parent.snap.k_scale.size()) != hdr.state_layers ||
+        static_cast<int>(parent.snap.v_scale.size()) != hdr.state_layers ||
+        static_cast<int>(parent.snap.idx_k_pool.size()) != hdr.state_layers ||
+        static_cast<int>(parent.snap.S_state.size()) != hdr.state_layers ||
+        static_cast<int>(parent.snap.conv_ring.size()) != hdr.state_layers ||
+        static_cast<int>(parent.snap.k_sink.size()) != hdr.state_layers ||
+        static_cast<int>(parent.snap.v_sink.size()) != hdr.state_layers ||
+        static_cast<int>(parent.snap.idx_raw_k_ring.size()) != hdr.state_layers) {
+        fail("parent layer count");
+    }
+    const auto check_parent_cow = [&](const Q4CowBuf& cb, const char* what) {
+        size_t sum = 0;
+        for (const auto& blk : cb.blocks) {
+            if (!blk) fail(std::string("null parent COW block ") + what);
+            if (sum > SIZE_MAX - blk->size()) fail(std::string("parent COW size overflow ") + what);
+            sum += blk->size();
+        }
+        if (sum != cb.total_bytes) fail(std::string("parent COW total mismatch ") + what);
+        if (cb.total_bytes != 0 && cb.block_bytes == 0 && cb.blocks.size() > 1) {
+            fail(std::string("parent COW block_bytes invalid ") + what);
+        }
+    };
+    for (const auto& cb : parent.snap.k_cache) check_parent_cow(cb, "k_cache");
+    for (const auto& cb : parent.snap.v_cache) check_parent_cow(cb, "v_cache");
+    for (const auto& cb : parent.snap.k_scale) check_parent_cow(cb, "k_scale");
+    for (const auto& cb : parent.snap.v_scale) check_parent_cow(cb, "v_scale");
+    for (const auto& cb : parent.snap.idx_k_pool) check_parent_cow(cb, "idx_k_pool");
+
+    if (::lseek(fd, static_cast<off_t>(kQ4SlabVisionDeltaHeaderBytes), SEEK_SET) !=
+        static_cast<off_t>(kQ4SlabVisionDeltaHeaderBytes)) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 seek payload failed on '" + path + "': " +
+                                 std::strerror(errno));
+    }
+    CrcReader r{fd, path.c_str(), hdr.payload_bytes, 0, 0};
+    const uint64_t img_n = take_u64(r);
+    if (img_n != static_cast<uint64_t>(hdr.image_count)) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 payload image count mismatch");
+    }
+    std::vector<uint8_t> img_buf(hdr.images_bytes);
+    if (!img_buf.empty()) r.read(img_buf.data(), img_buf.size());
+    Q4SlabSnapshot out;
+    out.images.reserve(hdr.image_count);
+    for (uint32_t i = 0; i < hdr.image_count; ++i) {
+        out.images.push_back(parse_vision_image_key(
+            img_buf.data() + static_cast<size_t>(i) * kQ4SlabVisionImageKeyWireBytes, "Q4SVD1 load"));
+    }
+    validate_snapshot_images(out.images, static_cast<uint32_t>(hdr.token_count), "Q4SVD1 load");
+    if (out.images.size() != parent.images.size() ||
+        !std::equal(out.images.begin(), out.images.end(), parent.images.begin())) {
+        fail("parent/child image metadata mismatch");
+    }
+    const uint64_t tok_n = take_u64(r);
+    if (tok_n != static_cast<uint64_t>(hdr.token_count)) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 payload token count mismatch");
+    }
+    out.tokens.resize(static_cast<size_t>(tok_n));
+    if (tok_n != 0) r.read(out.tokens.data(), static_cast<size_t>(tok_n) * sizeof(int32_t));
+    if (std::memcmp(parent.tokens.data(), out.tokens.data(),
+                    parent.tokens.size() * sizeof(int32_t)) != 0) {
+        fail("tokens are not a strict prefix");
+    }
+    const uint64_t logits_n = take_u64(r);
+    if (logits_n != static_cast<uint64_t>(hdr.logits_count)) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 payload logits count mismatch");
+    }
+    out.prefill_logits.resize(static_cast<size_t>(logits_n));
+    if (logits_n != 0) r.read(out.prefill_logits.data(), static_cast<size_t>(logits_n) * sizeof(float));
+
+    auto& rk = out.snap;
+    rk.len = static_cast<int>(take_u32(r));
+    rk.has_mtp = take_u8(r) != 0u;
+    const uint8_t payload_gdn_dtype = take_u8(r);
+    const uint16_t payload_reserved = take_u16(r);
+    if (payload_reserved != 0u) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 rank payload reserved field non-zero");
+    }
+    if (payload_gdn_dtype > 1u) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 rank payload GDN dtype invalid");
+    }
+    rk.gdn_state_dtype = payload_gdn_dtype == 1u ? GdnStateDtype::BF16 : GdnStateDtype::F32;
+    if (rk.gdn_state_dtype != hdr.gdn_state_dtype) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 header/payload GDN dtype mismatch");
+    }
+    if (rk.len != static_cast<int>(tok_n) || rk.has_mtp) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 rank length/MTP mismatch");
+    }
+    rk.ple_conv_ring = read_vec(r);
+    rk.S_state = read_vvec(r);
+    rk.conv_ring = read_vvec(r);
+    if (static_cast<int>(rk.S_state.size()) != hdr.state_layers ||
+        static_cast<int>(rk.conv_ring.size()) != hdr.state_layers) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 non-COW state layer count mismatch");
+    }
+    rk.k_cache = read_delta_vcow(r, parent.snap.k_cache, hdr.shared_full_blocks,
+                                 static_cast<uint32_t>(tok_n), hdr.state_layers, "k_cache", "Q4SVD1");
+    rk.v_cache = read_delta_vcow(r, parent.snap.v_cache, hdr.shared_full_blocks,
+                                 static_cast<uint32_t>(tok_n), hdr.state_layers, "v_cache", "Q4SVD1");
+    rk.k_scale = read_delta_vcow(r, parent.snap.k_scale, hdr.shared_full_blocks,
+                                 static_cast<uint32_t>(tok_n), hdr.state_layers, "k_scale", "Q4SVD1");
+    rk.v_scale = read_delta_vcow(r, parent.snap.v_scale, hdr.shared_full_blocks,
+                                 static_cast<uint32_t>(tok_n), hdr.state_layers, "v_scale", "Q4SVD1");
+    rk.k_sink = read_vvec(r);
+    rk.v_sink = read_vvec(r);
+    rk.idx_raw_k_ring = read_vvec(r);
+    if (static_cast<int>(rk.k_sink.size()) != hdr.state_layers ||
+        static_cast<int>(rk.v_sink.size()) != hdr.state_layers ||
+        static_cast<int>(rk.idx_raw_k_ring.size()) != hdr.state_layers) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 non-COW layer vector count mismatch");
+    }
+    rk.idx_k_pool = read_delta_vcow(r, parent.snap.idx_k_pool, hdr.shared_full_blocks,
+                                    static_cast<uint32_t>(tok_n), hdr.state_layers, "idx_k_pool", "Q4SVD1");
+    if (r.bytes != hdr.payload_bytes || r.crc != hdr.payload_crc) {
+        throw std::runtime_error("Fail-closed: Q4SVD1 payload CRC/size mismatch");
+    }
+    out.max_seq = hdr.max_seq;
+    out.num_layers = hdr.num_layers;
+    out.state_layers = hdr.state_layers;
+    out.hidden_size = hdr.hidden_size;
+    out.head_dim = hdr.head_dim;
+    out.num_kv_heads = hdr.num_kv_heads;
+    out.vocab_size = hdr.vocab_size;
+    out.gdn_state_dtype = hdr.gdn_state_dtype;
+    out.kv_k_quant_wire = hdr.kv_k_quant_wire;
+    out.kv_v_quant_wire = hdr.kv_v_quant_wire;
+    out.has_mtp = false;
+    out.token_count = hdr.token_count;
+    out.origin = hdr.origin;
+    out.prefill_split = 0;
+    out.pinned_base = false;
+    return out;
+}
+
+inline Q4SlabSnapshot load_q4_slab_snapshot_vision_delta(const std::string& path,
+                                                         const Q4SlabSnapshot& parent) {
+    if (path.empty()) throw std::runtime_error("Fail-closed: Q4SVD1 empty vision delta snapshot path");
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        throw std::runtime_error("Fail-closed: cannot open vision delta snapshot file '" + path + "': " +
+                                 std::strerror(errno));
+    }
+    try {
+        auto out = load_q4_slab_snapshot_vision_delta_from_fd(fd, path, parent);
         ::close(fd);
         return out;
     } catch (...) {
