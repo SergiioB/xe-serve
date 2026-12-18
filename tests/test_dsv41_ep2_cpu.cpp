@@ -117,6 +117,36 @@ static void test_ownership_balance() {
     CHECK(dsv41_ep_local_count(384, 3, 2) == 0 && dsv41_ep_local_count(384, 0, 0) == 0, "bad count inputs return 0");
 }
 
+
+static void test_ep4_ownership_balance() {
+    CHECK(dsv41_ep_local_count(384, 0, 4) == 84, "rank 0 owns 84 of 384");
+    CHECK(dsv41_ep_local_count(384, 1, 4) == 100, "rank 1 owns 100 of 384");
+    CHECK(dsv41_ep_local_count(384, 2, 4) == 100, "rank 2 owns 100 of 384");
+    CHECK(dsv41_ep_local_count(384, 3, 4) == 100, "rank 3 owns 100 of 384");
+    int seen[4][128] = {};
+    int owned[4] = {};
+    for (int e = 0; e < 384; ++e) {
+        int owners = 0;
+        int owner = -1;
+        for (int r = 0; r < 4; ++r) {
+            if (dsv41_ep_owns(e, r, 4)) {
+                ++owners;
+                owner = r;
+            }
+        }
+        CHECK(owners == 1, "each expert owned by exactly one EP4 rank");
+        const int lk = dsv41_ep_local_index(e, owner, 4);
+        CHECK(lk >= 0 && lk < 128, "EP4 local index in range");
+        CHECK(seen[owner][lk] == 0, "EP4 local index unique");
+        seen[owner][lk] = 1;
+        ++owned[owner];
+    }
+    CHECK(owned[0] == 84 && owned[1] == 100 && owned[2] == 100 && owned[3] == 100, "EP4 owned counts");
+    for (int r = 0; r < 4; ++r) {
+        for (int i = 0; i < owned[r]; ++i) CHECK(seen[r][i] == 1, "EP4 local keys cover [0, n)");
+    }
+}
+
 static std::vector<Dsv41EpPair> build_sorted_pairs(int S, const std::vector<std::vector<int>>& token_experts) {
     std::vector<Dsv41EpPair> pairs;
     const int E = 8;
@@ -288,6 +318,8 @@ static void test_cli_env_and_validation() {
     CHECK(dsv41_ep_parse_flag("", "") == 1, "empty env default ep is 1");
     CHECK(dsv41_ep_parse_flag("1", nullptr) == 1, "flag 1 accepted");
     CHECK(dsv41_ep_parse_flag("2", nullptr) == 2, "flag 2 accepted");
+    CHECK(dsv41_ep_parse_flag("4", nullptr) == 4, "flag 4 accepted");
+    CHECK(dsv41_ep_parse_flag("", "4") == 4, "env XE_DSV41_EP=4 accepted when flag absent");
     CHECK(dsv41_ep_parse_flag("", "2") == 2, "env XE_DSV41_EP=2 accepted when flag absent");
     CHECK(dsv41_ep_parse_flag("1", "2") == 1, "flag wins over env");
     CHECK(dsv41_ep_parse_flag("2", "1") == 2, "flag 2 wins over env 1");
@@ -301,6 +333,9 @@ static void test_cli_env_and_validation() {
         const Dsv41EpConfig e1 = dsv41_ep_validate(1, 8, 2, 1, false);
         CHECK(e1.size == 1 && e1.rank == 0, "ep1 leaves other topologies untouched");
         CHECK(dsv41_ep_validate(2, 1, 1, 2, true).size == 2, "explicit 2-device list accepted");
+        const Dsv41EpConfig e4 = dsv41_ep_validate(4, 1, 1, 4, false);
+        CHECK(e4.size == 4 && e4.rank == 0, "validate ep4 on 4 devices");
+        CHECK(dsv41_ep_validate(4, 1, 1, 4, true).size == 4, "explicit 4-device list accepted");
     }
     CHECK(throws([] { (void)dsv41_ep_validate(0, 1, 1, 2, false); }), "ep 0 rejected");
     CHECK(throws([] { (void)dsv41_ep_validate(3, 1, 1, 2, false); }), "ep 3 rejected");
@@ -309,6 +344,10 @@ static void test_cli_env_and_validation() {
     CHECK(throws([] { (void)dsv41_ep_validate(2, 1, 1, 1, false); }), "--ep 2 on 1 device rejected");
     CHECK(throws([] { (void)dsv41_ep_validate(2, 1, 1, 3, true); }), "explicit --devices of 3 rejected");
     CHECK(throws([] { (void)dsv41_ep_validate(2, 1, 1, 0, false); }), "no devices rejected");
+    CHECK(throws([] { (void)dsv41_ep_validate(4, 2, 1, 4, false); }), "--ep 4 + --pp 2 rejected");
+    CHECK(throws([] { (void)dsv41_ep_validate(4, 1, 2, 4, false); }), "--ep 4 + --tp 2 rejected");
+    CHECK(throws([] { (void)dsv41_ep_validate(4, 1, 1, 3, false); }), "--ep 4 on 3 devices rejected");
+    CHECK(throws([] { (void)dsv41_ep_validate(4, 1, 1, 3, true); }), "explicit --devices of 3 rejected for --ep 4");
 
     Dsv41EpPeer peer;
     peer.publish_rank(0, (void*)0x1000, (void*)0x2000, nullptr, 4096, 32, 1024, 2);
@@ -334,6 +373,16 @@ static void test_kernel_source_contracts() {
         CHECK(cl.find("peer_flags[peer]") != std::string::npos, "barrier/small publish to peer flag array");
         CHECK(cl.find("memory_scope_all_svm_devices") != std::string::npos, "cross-GPU fences use device-scope atomics");
         CHECK(cl.find("dsv41_moe_combine_f32") != std::string::npos, "combine_f32 kernel present");
+        CHECK(kernel_param_count(cl, "dsv41_ep4_ar_small_f32") == 8, "ep4 ar_small kernel ABI has 8 params");
+        CHECK(kernel_param_count(cl, "dsv41_ep4_barrier_peer") == 3, "ep4 barrier kernel ABI has 3 params");
+        CHECK(kernel_param_count(cl, "dsv41_ep4_reduce_f32") == 5, "ep4 reduce kernel ABI has 5 params");
+        CHECK(kernel_param_count(cl, "dsv41_ep4_ar_small_host_f32") == 8, "ep4 host f32 kernel ABI has 8 params");
+        CHECK(kernel_param_count(cl, "dsv41_ep4_ar_small_host_bf16") == 8, "ep4 host bf16 kernel ABI has 8 params");
+        CHECK(kernel_param_count(cl, "dsv41_ep4_reduce_bf16") == 5, "ep4 reduce bf16 kernel ABI has 5 params");
+        CHECK(kernel_param_count(cl, "dsv41_ep4_ar_small_host_f32_finish") == 11, "ep4 host finish kernel ABI has 11 params");
+        CHECK(kernel_param_count(cl, "dsv41_add_bf16_to_f32") == 3, "add_bf16_to_f32 ABI has 3 params");
+        CHECK(kernel_param_count(cl, "dsv41_f32_to_bf16") == 3, "f32_to_bf16 ABI has 3 params");
+        CHECK(cl.find("posted_flags") == std::string::npos, "posted-flag finish path is absent");
     }
     const std::string cpp = read_text("src/deepseek_v41_model.cpp");
     if (!cpp.empty()) {
@@ -360,8 +409,8 @@ static void test_kernel_source_contracts() {
         CHECK(p != std::string::npos, "build_all.sh has deepseek_v41_ops target");
         if (p != std::string::npos) {
             const std::string chunk = build.substr(p, 700);
-            CHECK(chunk.find("59, True") != std::string::npos, "deepseek_v41_ops expected count is 59");
-            CHECK(chunk.find("59, False") != std::string::npos, "deepseek_v41_ops_decode128 expected count is 59");
+            CHECK(chunk.find("70, True") != std::string::npos, "deepseek_v41_ops expected count is 70");
+            CHECK(chunk.find("70, False") != std::string::npos, "deepseek_v41_ops_decode128 expected count is 70");
         }
     }
     const std::string maincpp = read_text("src/main.cpp");
@@ -373,13 +422,14 @@ static void test_kernel_source_contracts() {
     }
     const std::string docs = read_text("docs/CLI-REFERENCE.md");
     if (!docs.empty()) {
-        CHECK(docs.find("--ep <1\\|2>") != std::string::npos, "CLI reference documents --ep");
+        CHECK(docs.find("--ep <1\\|2\\|4>") != std::string::npos, "CLI reference documents --ep");
         CHECK(docs.find("XE_DSV41_EP") != std::string::npos, "CLI reference documents XE_DSV41_EP");
     }
 }
 
 int main() {
     test_ownership_balance();
+    test_ep4_ownership_balance();
     test_pair_filtering();
     test_exact_reconstruction();
     test_memory_slot_halving();

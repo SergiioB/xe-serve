@@ -530,6 +530,8 @@ private:
     // FP32 AllReduce of the local routed-MoE partial [S, H]: one peer-store kernel for S <= 32 rows, tiled d2d +
     // barrier + reduce kernels for larger prefill calls; host-USM staging fallback when peer access is unavailable.
     void ep_allreduce_routed(void* acc, int S);
+    void ep_allreduce_bf16(void* buf, int S);
+    void ep_allreduce_routed_f32_finish(const void* moe_acc, const void* ys, void* out_bf16, int S, int fold_ys);
 
     struct SharedAttn {   // newest source of each shared attention input (layers run in order)
         void* cmp_kv = nullptr; int cmp_owner = -1, cmp_ratio = 0;
@@ -571,11 +573,27 @@ private:
     Dsv41EpPeer* ep_peer_ = nullptr;
     void* d_ep_recv_ = nullptr;
     void* d_ep_flags_ = nullptr;
+    bool ep_host_usm_ar_ = false;
+    void* h_ep_small_shared_ = nullptr;
+    bool ep_dma_ar_ = false;
+    bool ep_no_pre_barrier_ = false;
+    void* h_ep_dma_in_ = nullptr;
+    void* h_ep_dma_out_ = nullptr;
+    ze_kernel_handle_t k_ep_ar_small_host_ = nullptr;
+    ze_kernel_handle_t k_ep_ar_small_host_bf16_ = nullptr;
+    ze_kernel_handle_t k_ep_ar_small_host_f32_finish_ = nullptr;
+    ze_kernel_handle_t k_ep_reduce_bf16_ = nullptr;
+    bool ep_shard_shared_ = false;
+    bool ep_shard_attn_ = false;
+    bool ep_shard_engram_ = false;
+    bool ep_moe_ar_fused_ = true;
     void* d_ep_sync_ = nullptr;
     void* d_ep_peer_bufs_ = nullptr;
     void* d_ep_peer_flags_ = nullptr;
     void* ep_peer_recv_ = nullptr;
+    void* ep_peer_recvs_[kDsv41EpMaxSize] = {nullptr, nullptr, nullptr, nullptr};
     uint8_t* h_ep_host_ = nullptr;
+    int ep_slot_rows_ = kDsv41EpArTileRows;
     size_t ep_slot_elems_ = 0;
     size_t ep_recv_bytes_ = 0;
     size_t ep_host_bytes_ = 0;
@@ -612,6 +630,7 @@ private:
     // dsv41_hc_mix_sinkhorn). The split keeps the reference lane and sub-group reduction order, so pre, post and comb
     // are bit-identical.
     bool hc_split_ = true;
+    bool moe_host_meta_ = true;
     // XE_DSV41_XMX_SMALL (0|1, default 1): Xe2 XMX for M = 1..7 in bf16_linear (e_wkv, lm_head) and indexer_score;
     // 0 restores the scalar path below 8 rows.
     bool xmx_small_ = true;
@@ -658,6 +677,7 @@ private:
     ze_kernel_handle_t k_exl3_dp_gemm_i8_grp_ = nullptr;
     Dsv41Exl3GroupKernels k_exl3_grp_;
     void* wo_grp_tab_ = nullptr;   // dsv41_exl3_group_grp_table(o_groups) on the device (grouped wo_a decode)
+    void* wo_grp_tab_ep4_ = nullptr;  // dsv41_exl3_group_grp_table(o_groups/4) for Attention TP4
     // Grouped wo_a prefill (INT8/strip): one shared slot-layout copy of the current layer's G wo_a slices (rebuilt
     // by d2d when the layer changes), a constant device table buffer, and 16 pinned host table lanes guarded by
     // host-visible events so an async H2D never reads a rewired lane.
@@ -985,8 +1005,10 @@ private:
     void* upload_tensor_f32_or_f16(const std::string& name, std::vector<int64_t> shape);
     Fp8Lin fp8(const std::string& prefix, int N, int K);
     Exl3Lin load_exl3(const std::string& prefix, int N, int K);
-    void load_wo_a_slices(Layer& y, const std::string& p);
+    Exl3Lin load_exl3_slice(const std::string& prefix, int N_full, int K_full, int n0, int n_len, int k0, int k_len);
+    void load_wo_a_slices(Layer& y, const std::string& p, int g0 = 0, int g_len = -1);
     DsLin load_dense_lin(const std::string& prefix, int N, int K, bool allow_bf16_or_f16 = false);
+    DsLin load_dense_lin_slice(const std::string& prefix, int N_full, int K_full, int n0, int n_len, int k0, int k_len);
     void load_exl3_kernels();
 
     // ops
@@ -1007,7 +1029,7 @@ private:
     void rope(void* x, const void* table, int n_rows, int row_stride, int rows_per_tok, int pos0, int pos_step, bool inverse);
     // call_rows: rows of the whole forward call (a query tile of a longer prefill keeps the prefill kernel).
     void sparse_attn(const void* q, const void* kv_a, const void* kv_b, const void* sink, const void* idx_w,
-                     const void* idx_c, void* o, int rows, int n_a, int nw, int nc, int call_rows);
+                     const void* idx_c, void* o, int rows, int n_a, int nw, int nc, int call_rows, int nh_override = 0);
     void wo_a_proj(const Layer& y, void* o, void* wa, int rows);
 
     // The query rows of one attention() call. x holds S rows from position start_pos; rows [first, S) run as queries
@@ -1162,8 +1184,8 @@ private:
     // One Level Zero context for every stage (rts_[0] owns it): stage hand-offs copy device to device when the cards can
     // reach each other. release() drops the stages, then the runtimes in reverse so the context goes last.
     void release() noexcept;
-    // Pure EP=2: launches the two full-stack rank jobs concurrently on persistent workers (no per-step thread spawn).
-    void ep_parallel(std::function<void()> rank0_job, std::function<void()> rank1_job);
+    // Pure EP (2 or 4 ranks): launches full-stack rank jobs concurrently on persistent workers.
+    void ep_parallel_all(const std::function<void(int)>& fn);
     bool ep_mode_ = false;
     Dsv41EpPeer ep_peer_;
     std::unique_ptr<Dsv41EpWorkers> ep_workers_;

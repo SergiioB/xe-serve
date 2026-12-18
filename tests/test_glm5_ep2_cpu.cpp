@@ -552,16 +552,16 @@ static void test_source_contracts() {
               "--ep 2 accepted for DeepSeek-V4.1, GLM-5.3, and NemoChonk, fail-closed for other model types");
         CHECK(maincpp.find("dsv41_ep_validate") != std::string::npos && maincpp.find("po.ep = ep_size") != std::string::npos,
               "CLI validates topology and passes ep into the GLM-5.3 pipeline");
-        CHECK(maincpp.find("Fail-closed: --ep 2 cannot combine with --pp-split") != std::string::npos &&
-                  maincpp.find("Fail-closed: --ep 2 runs on two GPUs; pass --devices <a,b> instead of --device") != std::string::npos,
-              "CLI rejects --pp-split and --device under --ep 2");
+        CHECK(maincpp.find(" cannot combine with --pp-split") != std::string::npos &&
+                  maincpp.find(" GPUs; pass --devices instead of --device") != std::string::npos,
+              "CLI rejects --pp-split and --device under --ep 2 and --ep 4");
         CHECK(maincpp.find("po.ep = ep_size;") != std::string::npos && maincpp.find("po.pp = 1;") != std::string::npos,
               "GLM-5.3 EP path pins pipeline pp=1 with ep set");
     }
 
     const std::string docs = read_text("docs/CLI-REFERENCE.md");
     if (!docs.empty()) {
-        CHECK(docs.find("--ep <1\\|2>") != std::string::npos, "CLI reference documents --ep");
+        CHECK(docs.find("--ep <1\\|2\\|4>") != std::string::npos, "CLI reference documents --ep");
         CHECK(docs.find("XE_DSV41_EP") != std::string::npos, "CLI reference documents XE_DSV41_EP");
         CHECK(docs.find("XE_GLM5_EP") != std::string::npos, "CLI reference documents XE_GLM5_EP");
         CHECK(docs.find("GLM-5.3-Flash and GLM") != std::string::npos ||

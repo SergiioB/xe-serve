@@ -707,6 +707,82 @@ kernel void dsv41_hc_mix_split_p1(const global ushort* x, const global float* fn
     }
 }
 
+// Batched (1..8 rows) split-D mHC phase-1. Same G = 32 half-subgroup partition, lane
+// order, multiply-add and subgroup reduction as dsv41_hc_mix_split_p1. Each FP32 weight
+// is read once and applied to every row in the chunk, so each row stays bit-identical
+// to the per-token kernel and batch-invariant across Sq = 1..16 (8-row chunks).
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void dsv41_hc_mix_split_p1_b8(const global ushort* x, const global float* fn, global float* partials,
+                                     const int D, const int G, const int rows) {
+    const int g = (int)get_group_id(0);
+    const int sg = (int)get_sub_group_id();
+    const int r = (int)get_sub_group_local_id();
+    const int j0 = sg;
+    const int j1 = sg + 16;
+    const int sref = (G == 32) ? (g >> 1) : g;
+    const int half_idx = (G == 32) ? (g & 1) : 0;
+    const int base = sref * 16 + half_idx * 8 + r;
+    const bool active = (G != 32) || (r < 8);
+    float acc0[8];
+    float acc1[8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+    if (active) {
+        if (j1 <= MIX) {
+            if (j1 == MIX) {
+                for (int i = base; i < D; i += 256) {
+                    const float w0 = fn[(size_t)j0 * (size_t)D + (size_t)i];
+                    #pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        if (t < rows) {
+                            const float v = bf2f(x[(size_t)t * (size_t)D + (size_t)i]);
+                            acc0[t] += v * w0;
+                            acc1[t] += v * v;
+                        }
+                    }
+                }
+            } else {
+                for (int i = base; i < D; i += 256) {
+                    const float w0 = fn[(size_t)j0 * (size_t)D + (size_t)i];
+                    const float w1 = fn[(size_t)j1 * (size_t)D + (size_t)i];
+                    #pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        if (t < rows) {
+                            const float v = bf2f(x[(size_t)t * (size_t)D + (size_t)i]);
+                            acc0[t] += v * w0;
+                            acc1[t] += v * w1;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (int i = base; i < D; i += 256) {
+                const float w0 = fn[(size_t)j0 * (size_t)D + (size_t)i];
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    if (t < rows) {
+                        const float v = bf2f(x[(size_t)t * (size_t)D + (size_t)i]);
+                        acc0[t] += v * w0;
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        if (t < rows) {
+            const float s0 = sub_group_reduce_add(acc0[t]);
+            const float s1 = sub_group_reduce_add(acc1[t]);
+            if (r == 0) {
+                global float* out = partials + ((size_t)t * (size_t)G + (size_t)g) * (MIX + 1);
+                out[j0] = s0;
+                if (j1 <= MIX) out[j1] = s1;
+            }
+        }
+    }
+}
+
 __attribute__((reqd_work_group_size(32, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 kernel void dsv41_hc_mix_split_p2(const global float* partials, const global float* hc_scale,
@@ -1847,6 +1923,58 @@ kernel void dsv41_moe_finish_bf16(const global float* acc, const global ushort* 
 // XMX BF16-weight linear: y[M, N] = x[M, K] @ w[N, K]^T (out_f32=1 -> fp32, out_f32=0 -> bf16).
 // 8 subgroups (128 threads) compute a 32x32 output tile (4 M-blocks x 2 N-blocks of 8x16 DPAS).
 // Accelerates Engram e_wkv [25600, 6144] and indexer i_wproj/i_wk by ~15-25x during prefill.
+// Small-M (1..8, chunked across M <= 16), small-N (<= 512) BF16 linear:
+// 1 WG (256 threads, ushort4 K-split, zero inner barriers) per output column; fixed 16-SG reduction order.
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void dsv41_bf16_linear_sm8(const global ushort* x, const global ushort* w, global void* y,
+                                  const int M, const int N, const int K, const int x_stride, const int out_f32) {
+    const int n = (int)get_group_id(0);
+    if (n >= N) return;
+    const int lid = (int)get_local_id(0);
+    const int sg = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const global ushort* wrow = w + (size_t)n * (size_t)K;
+    const int K4 = K >> 2;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int k4 = lid; k4 < K4; k4 += 256) {
+        const size_t ko = (size_t)k4 << 2;
+        const ushort4 wv = vload4(0, wrow + ko);
+        const float w0 = bf2f(wv.s0);
+        const float w1 = bf2f(wv.s1);
+        const float w2 = bf2f(wv.s2);
+        const float w3 = bf2f(wv.s3);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < M) {
+                const ushort4 xv = vload4(0, x + (size_t)r * (size_t)x_stride + ko);
+                float a = acc[r];
+                a = fma(bf2f(xv.s0), w0, a);
+                a = fma(bf2f(xv.s1), w1, a);
+                a = fma(bf2f(xv.s2), w2, a);
+                a = fma(bf2f(xv.s3), w3, a);
+                acc[r] = a;
+            }
+        }
+    }
+    local float sm[16][8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        if (r < M) {
+            const float s = sub_group_reduce_add(acc[r]);
+            if (lane == 0) sm[sg][r] = s;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0 && lane < M) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < 16; ++s) tot += sm[s][lane];
+        if (out_f32) ((global float*)y)[(size_t)lane * (size_t)N + (size_t)n] = tot;
+        else ((global ushort*)y)[(size_t)lane * (size_t)N + (size_t)n] = f2bf(tot);
+    }
+}
+
 __attribute__((reqd_work_group_size(128, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 kernel void dsv41_bf16_linear_xmx(const global ushort* x, const global ushort* w, global void* y,
@@ -2970,3 +3098,599 @@ kernel void dsv41_moe_combine_f32(const global ushort* restrict yp, const global
     for (int k = 0; k < top_k; ++k) s += bf2f(yp[(size_t)order[t * top_k + k] * (size_t)H + (size_t)d]);
     acc[(size_t)t * (size_t)H + (size_t)d] = s;
 }
+
+// ---- EP=4 Host-USM AllReduce kernels (4 ranks) ----
+// Rank r writes its partial into a shared host buffer, publishes epoch ep, waits for the
+// other three ranks, then sums in exact ascending rank order (((r0 + r1) + r2) + r3).
+// S > 32 uses the peer-store path: each rank's recv buffer holds [2 slots][4 sender lanes],
+// and each flag page is 1024 uints so concurrent PCIe writers do not share a cache line.
+
+#define DSV41_EP4_FLAG_STRIDE 1024
+
+
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void dsv41_ep4_ar_small_f32(
+    global float*       restrict buf,
+    global const ulong* restrict peer_bufs,
+    global const ulong* restrict peer_flags,
+    global uint*        restrict sync,
+    const int rank,
+    const int S,
+    const int H,
+    const int slot_stride
+) {
+    const int row = (int)get_group_id(0);
+    const int lid = (int)get_local_id(0);
+    if (row >= S) return;
+
+    local uint ep_slm;
+    local int bail_slm;
+    if (lid == 0) ep_slm = sync[0] + 1u;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const uint ep = ep_slm;
+    const uint slot = ep & 1u;
+
+    const int p0 = (rank + 1) & 3;
+    const int p1 = (rank + 2) & 3;
+    const int p2 = (rank + 3) & 3;
+    const long row_off = (long)row * (long)H;
+    const long my_lane_off = ((long)slot * 4L + (long)rank) * (long)slot_stride + row_off;
+    const int n_vec = H >> 2;
+
+    global const float4* src_v = (global const float4*)(buf + row_off);
+    global float4* dst0 = (global float4*)(((global float*)(uintptr_t)peer_bufs[p0]) + my_lane_off);
+    global float4* dst1 = (global float4*)(((global float*)(uintptr_t)peer_bufs[p1]) + my_lane_off);
+    global float4* dst2 = (global float4*)(((global float*)(uintptr_t)peer_bufs[p2]) + my_lane_off);
+    for (int v = lid; v < n_vec; v += 256) {
+        const float4 val = src_v[v];
+        dst0[v] = val;
+        dst1[v] = val;
+        dst2[v] = val;
+    }
+
+    work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_all_svm_devices);
+
+    if (lid == 0) {
+        volatile global atomic_uint* arr = (volatile global atomic_uint*)(sync + 8);
+        const uint prev = atomic_fetch_add_explicit(arr, 1u, memory_order_acq_rel, memory_scope_device);
+        if ((int)prev == (int)get_num_groups(0) - 1) {
+            atomic_store_explicit(arr, 0u, memory_order_relaxed, memory_scope_device);
+            sync[0] = ep;
+            atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acq_rel, memory_scope_all_svm_devices);
+            const int my_fi = rank * DSV41_EP4_FLAG_STRIDE;
+            volatile global atomic_uint* pf0 = (volatile global atomic_uint*)(uintptr_t)peer_flags[p0];
+            volatile global atomic_uint* pf1 = (volatile global atomic_uint*)(uintptr_t)peer_flags[p1];
+            volatile global atomic_uint* pf2 = (volatile global atomic_uint*)(uintptr_t)peer_flags[p2];
+            atomic_exchange_explicit(&pf0[my_fi], ep, memory_order_release, memory_scope_all_svm_devices);
+            atomic_exchange_explicit(&pf1[my_fi], ep, memory_order_release, memory_scope_all_svm_devices);
+            atomic_exchange_explicit(&pf2[my_fi], ep, memory_order_release, memory_scope_all_svm_devices);
+        }
+        volatile global atomic_uint* mf = (volatile global atomic_uint*)(uintptr_t)peer_flags[rank];
+        const int f0 = p0 * DSV41_EP4_FLAG_STRIDE;
+        const int f1 = p1 * DSV41_EP4_FLAG_STRIDE;
+        const int f2 = p2 * DSV41_EP4_FLAG_STRIDE;
+        int bail = 0;
+        uint spins = 0u;
+        while ((int)(atomic_load_explicit(&mf[f0], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0 ||
+               (int)(atomic_load_explicit(&mf[f1], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0 ||
+               (int)(atomic_load_explicit(&mf[f2], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0) {
+            if (++spins > 0x3FFFFFFFu) {
+                sync[16] = 1u;
+                bail = 1;
+                break;
+            }
+        }
+        bail_slm = bail;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (bail_slm) return;
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
+
+    const long base_off = (long)slot * 4L * (long)slot_stride + row_off;
+    global const float* my_recv = (global const float*)(uintptr_t)peer_bufs[rank];
+    global const float4* r0 = (rank == 0) ? src_v : (global const float4*)(my_recv + base_off + 0L * (long)slot_stride);
+    global const float4* r1 = (rank == 1) ? src_v : (global const float4*)(my_recv + base_off + 1L * (long)slot_stride);
+    global const float4* r2 = (rank == 2) ? src_v : (global const float4*)(my_recv + base_off + 2L * (long)slot_stride);
+    global const float4* r3 = (rank == 3) ? src_v : (global const float4*)(my_recv + base_off + 3L * (long)slot_stride);
+    global float4* out_v = (global float4*)(buf + row_off);
+    for (int v = lid; v < n_vec; v += 256) {
+        const float4 a = r0[v];
+        const float4 b = r1[v];
+        const float4 c = r2[v];
+        const float4 d = r3[v];
+        float4 s;
+        s.x = ((a.x + b.x) + c.x) + d.x;
+        s.y = ((a.y + b.y) + c.y) + d.y;
+        s.z = ((a.z + b.z) + c.z) + d.z;
+        s.w = ((a.w + b.w) + c.w) + d.w;
+        out_v[v] = s;
+    }
+}
+
+
+kernel void dsv41_ep4_barrier_peer(
+    global const ulong* restrict peer_flags,
+    global uint*        restrict sync,
+    const int rank
+) {
+    if (get_global_id(0) != 0) return;
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_all_svm_devices);
+    const uint ep = ++sync[0];
+    const int p0 = (rank + 1) & 3;
+    const int p1 = (rank + 2) & 3;
+    const int p2 = (rank + 3) & 3;
+    const int my_fi = rank * DSV41_EP4_FLAG_STRIDE;
+    volatile global atomic_uint* pf0 = (volatile global atomic_uint*)(uintptr_t)peer_flags[p0];
+    volatile global atomic_uint* pf1 = (volatile global atomic_uint*)(uintptr_t)peer_flags[p1];
+    volatile global atomic_uint* pf2 = (volatile global atomic_uint*)(uintptr_t)peer_flags[p2];
+    atomic_exchange_explicit(&pf0[my_fi], ep, memory_order_release, memory_scope_all_svm_devices);
+    atomic_exchange_explicit(&pf1[my_fi], ep, memory_order_release, memory_scope_all_svm_devices);
+    atomic_exchange_explicit(&pf2[my_fi], ep, memory_order_release, memory_scope_all_svm_devices);
+    volatile global atomic_uint* mf = (volatile global atomic_uint*)(uintptr_t)peer_flags[rank];
+    const int f0 = p0 * DSV41_EP4_FLAG_STRIDE;
+    const int f1 = p1 * DSV41_EP4_FLAG_STRIDE;
+    const int f2 = p2 * DSV41_EP4_FLAG_STRIDE;
+    uint spins = 0u;
+    while ((int)(atomic_load_explicit(&mf[f0], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0 ||
+           (int)(atomic_load_explicit(&mf[f1], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0 ||
+           (int)(atomic_load_explicit(&mf[f2], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0) {
+        if (++spins > 0x3FFFFFFFu) {
+            sync[16] = 1u;
+            return;
+        }
+    }
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
+}
+
+__attribute__((intel_reqd_sub_group_size(SG)))
+
+
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void dsv41_ep4_reduce_f32(
+    global float*       restrict acc,
+    global const float* restrict recv_slot_base,
+    const int slot_stride,
+    const int n_elems,
+    const int rank
+) {
+    const int v = (int)get_global_id(0);
+    const int n_vec = n_elems >> 2;
+    if (v >= n_vec) return;
+    global const float4* av = (global const float4*)acc;
+    global const float4* r0 = (rank == 0) ? av : (global const float4*)(recv_slot_base + 0L * (long)slot_stride);
+    global const float4* r1 = (rank == 1) ? av : (global const float4*)(recv_slot_base + 1L * (long)slot_stride);
+    global const float4* r2 = (rank == 2) ? av : (global const float4*)(recv_slot_base + 2L * (long)slot_stride);
+    global const float4* r3 = (rank == 3) ? av : (global const float4*)(recv_slot_base + 3L * (long)slot_stride);
+    const float4 a = r0[v];
+    const float4 b = r1[v];
+    const float4 c = r2[v];
+    const float4 d = r3[v];
+    float4 s;
+    s.x = ((a.x + b.x) + c.x) + d.x;
+    s.y = ((a.y + b.y) + c.y) + d.y;
+    s.z = ((a.z + b.z) + c.z) + d.z;
+    s.w = ((a.w + b.w) + c.w) + d.w;
+    ((global float4*)acc)[v] = s;
+}
+
+// ---- EP=4 Compact Shared Host-USM Small AllReduce (1x write, L3-hot 5 MiB buffer, multi-WG/row) ----
+// shared_buf is a SINGLE pinned host buffer [2 slots][4 ranks][32 rows][H] floats (~5 MiB total; active
+// working set for S=6 is 480 KB -> 100% hot in host L3 cache!).
+// Grid: (S * wg_per_row, 1, 1), Local: (256, 1, 1), where S * wg_per_row <= 32 (co-resident on Xe2).
+// Each rank writes its own partial ONCE into shared_buf[slot][rank], publishes epoch via VRAM P2P flags,
+// waits for the 3 peer VRAM flags, then reads all 3 peer lanes from L3-hot shared_buf in exact rank order.
+__attribute__((intel_reqd_sub_group_size(SG)))
+
+
+// ---- EP=4 Compact Shared Host-USM Small AllReduce (1x write, L3-hot 5 MiB buffer, multi-WG/row) ----
+// shared_buf is a SINGLE pinned host buffer [2 slots][4 ranks][32 rows][H] floats (~5 MiB total; active
+// working set for S=6 is 480 KB -> 100% hot in host L3 cache!).
+// Grid: (S * wg_per_row, 1, 1), Local: (256, 1, 1), where S * wg_per_row <= 32 (co-resident on Xe2).
+// Each rank writes its own partial ONCE into shared_buf[slot][rank], publishes epoch via VRAM P2P flags,
+// waits for the 3 peer VRAM flags, then reads all 3 peer lanes from L3-hot shared_buf in exact rank order.
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void dsv41_ep4_ar_small_host_f32(
+    global float*       restrict buf,
+    global float*       restrict shared_buf,
+    global const ulong* restrict peer_flags,
+    global uint*        restrict sync,
+    const int rank,
+    const int S,
+    const int H,
+    const int wg_per_row
+) {
+    const int gid = (int)get_group_id(0);
+    const int row = gid / wg_per_row;
+    const int sub = gid - row * wg_per_row;
+    const int lid = (int)get_local_id(0);
+    if (row >= S) return;
+
+    local uint ep_slm;
+    local int bail_slm;
+    if (lid == 0) ep_slm = sync[0] + 1u;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const uint ep = ep_slm;
+    const uint slot = ep & 1u;
+
+    const int n_vec = H >> 2;
+    const int stride_vec = 256 * wg_per_row;
+    const int v_start = sub * 256 + lid;
+    const long row_off = (long)row * (long)H;
+    const long lane_stride = 32L * (long)H;
+    const long slot_base = (long)slot * 4L * lane_stride;
+
+    global const float4* src_v = (global const float4*)(buf + row_off);
+    global float4* my_dst = (global float4*)(shared_buf + slot_base + (long)rank * lane_stride + row_off);
+    for (int v = v_start; v < n_vec; v += stride_vec) {
+        my_dst[v] = src_v[v];
+    }
+
+    work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_device);
+
+    const int p0 = (rank + 1) & 3;
+    const int p1 = (rank + 2) & 3;
+    const int p2 = (rank + 3) & 3;
+
+    if (lid == 0) {
+        volatile global atomic_uint* arr = (volatile global atomic_uint*)(sync + 8);
+        volatile global atomic_uint* done = (volatile global atomic_uint*)(sync + 12);
+        const uint prev = atomic_fetch_add_explicit(arr, 1u, memory_order_acq_rel, memory_scope_device);
+        int bail = 0;
+        if ((int)prev == (int)get_num_groups(0) - 1) {
+            atomic_store_explicit(arr, 0u, memory_order_relaxed, memory_scope_device);
+            sync[0] = ep;
+            atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acq_rel, memory_scope_all_svm_devices);
+            const int my_fi = rank * DSV41_EP4_FLAG_STRIDE;
+            volatile global atomic_uint* pf0 = (volatile global atomic_uint*)(uintptr_t)peer_flags[p0];
+            volatile global atomic_uint* pf1 = (volatile global atomic_uint*)(uintptr_t)peer_flags[p1];
+            volatile global atomic_uint* pf2 = (volatile global atomic_uint*)(uintptr_t)peer_flags[p2];
+            atomic_exchange_explicit(&pf0[my_fi], ep, memory_order_release, memory_scope_all_svm_devices);
+            atomic_exchange_explicit(&pf1[my_fi], ep, memory_order_release, memory_scope_all_svm_devices);
+            atomic_exchange_explicit(&pf2[my_fi], ep, memory_order_release, memory_scope_all_svm_devices);
+
+            volatile global atomic_uint* mf = (volatile global atomic_uint*)(uintptr_t)peer_flags[rank];
+            const int f0 = p0 * DSV41_EP4_FLAG_STRIDE;
+            const int f1 = p1 * DSV41_EP4_FLAG_STRIDE;
+            const int f2 = p2 * DSV41_EP4_FLAG_STRIDE;
+            uint spins = 0u;
+            while ((int)(atomic_load_explicit(&mf[f0], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0 ||
+                   (int)(atomic_load_explicit(&mf[f1], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0 ||
+                   (int)(atomic_load_explicit(&mf[f2], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0) {
+                if (++spins > 0x3FFFFFFFu) {
+                    sync[16] = 1u;
+                    bail = 1;
+                    break;
+                }
+            }
+            atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
+            atomic_store_explicit(done, bail ? 0xFFFFFFFFu : ep, memory_order_release, memory_scope_device);
+        } else {
+            uint v = 0u;
+            while (1) {
+                v = atomic_load_explicit(done, memory_order_acquire, memory_scope_device);
+                if (v == 0xFFFFFFFFu) { bail = 1; break; }
+                if ((int)(v - ep) >= 0) break;
+            }
+        }
+        bail_slm = bail;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (bail_slm) return;
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_device);
+
+    global const float* sb = shared_buf + slot_base + row_off;
+    global const float4* r0 = (rank == 0) ? src_v : (global const float4*)(sb + 0L * lane_stride);
+    global const float4* r1 = (rank == 1) ? src_v : (global const float4*)(sb + 1L * lane_stride);
+    global const float4* r2 = (rank == 2) ? src_v : (global const float4*)(sb + 2L * lane_stride);
+    global const float4* r3 = (rank == 3) ? src_v : (global const float4*)(sb + 3L * lane_stride);
+    global float4* out_v = (global float4*)(buf + row_off);
+    for (int v = v_start; v < n_vec; v += stride_vec) {
+        const float4 a = r0[v];
+        const float4 b = r1[v];
+        const float4 c = r2[v];
+        const float4 d = r3[v];
+        float4 s;
+        s.x = ((a.x + b.x) + c.x) + d.x;
+        s.y = ((a.y + b.y) + c.y) + d.y;
+        s.z = ((a.z + b.z) + c.z) + d.z;
+        s.w = ((a.w + b.w) + c.w) + d.w;
+        out_v[v] = s;
+    }
+}
+
+// Add BF16 tensor into F32 accumulator in place (used to fold sharded shared-expert partial into moe_acc before AllReduce).
+
+
+// Add BF16 tensor into F32 accumulator in place (used to fold sharded shared-expert partial into moe_acc before AllReduce).
+kernel void dsv41_add_bf16_to_f32(global float* acc, const global ushort* add_bf, const int n_elems) {
+    const int i = (int)get_global_id(0);
+    if (i < n_elems) acc[i] += bf2f(add_bf[i]);
+}
+
+// Convert F32 tensor directly to BF16 (used after EP AllReduce when shared expert was already folded into acc).
+
+
+// Convert F32 tensor directly to BF16 (used after EP AllReduce when shared expert was already folded into acc).
+kernel void dsv41_f32_to_bf16(const global float* acc, global ushort* out, const int n_elems) {
+    const int i = (int)get_global_id(0);
+    if (i < n_elems) out[i] = f2bf(acc[i]);
+}
+
+// 4-rank EP/TP small-batch (S <= 32) Host-USM BF16 AllReduce (2x less PCIe payload than F32, 1 system flush + 1 polling WG).
+// shared_buf layout: [2 slots][4 ranks][32 rows][H] ushort (reuses the 5 MiB L3-hot shared_small_host allocation).
+__attribute__((reqd_work_group_size(256, 1, 1)))
+
+
+// 4-rank EP/TP small-batch (S <= 32) Host-USM BF16 AllReduce (2x less PCIe payload than F32, 1 system flush + 1 polling WG).
+// shared_buf layout: [2 slots][4 ranks][32 rows][H] ushort (reuses the 5 MiB L3-hot shared_small_host allocation).
+__attribute__((reqd_work_group_size(256, 1, 1)))
+kernel void dsv41_ep4_ar_small_host_bf16(
+    global ushort*      restrict buf,
+    global ushort*      restrict shared_buf,
+    global const ulong* restrict peer_flags,
+    global uint*        restrict sync,
+    const int rank,
+    const int S,
+    const int H,
+    const int wg_per_row
+) {
+    const int gid = (int)get_group_id(0);
+    const int row = gid / wg_per_row;
+    const int sub = gid - row * wg_per_row;
+    const int lid = (int)get_local_id(0);
+    if (row >= S) return;
+
+    local uint ep_slm;
+    local int bail_slm;
+    if (lid == 0) ep_slm = sync[0] + 1u;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const uint ep = ep_slm;
+    const uint slot = ep & 1u;
+
+    // 8 BF16s = 16 bytes per vector (ushort8) -> full 128-bit coalesced transactions; H=5120 -> n_vec=640.
+    const int n_vec = H >> 3;
+    const int stride_vec = 256 * wg_per_row;
+    const int v_start = sub * 256 + lid;
+    const long row_off = (long)row * (long)H;
+    const long lane_stride = 32L * (long)H;
+    const long slot_base = (long)slot * 8L * lane_stride;
+
+    global const ushort8* src_v = (global const ushort8*)(buf + row_off);
+    global ushort8* my_dst = (global ushort8*)(shared_buf + slot_base + (long)rank * lane_stride + row_off);
+    for (int v = v_start; v < n_vec; v += stride_vec) {
+        my_dst[v] = src_v[v];
+    }
+
+    work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_device);
+
+    const int p0 = (rank + 1) & 3;
+    const int p1 = (rank + 2) & 3;
+    const int p2 = (rank + 3) & 3;
+
+    if (lid == 0) {
+        volatile global atomic_uint* arr = (volatile global atomic_uint*)(sync + 8);
+        volatile global atomic_uint* done = (volatile global atomic_uint*)(sync + 12);
+        const uint prev = atomic_fetch_add_explicit(arr, 1u, memory_order_acq_rel, memory_scope_device);
+        int bail = 0;
+        if ((int)prev == (int)get_num_groups(0) - 1) {
+            atomic_store_explicit(arr, 0u, memory_order_relaxed, memory_scope_device);
+            sync[0] = ep;
+            atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acq_rel, memory_scope_all_svm_devices);
+            const int my_fi = rank * DSV41_EP4_FLAG_STRIDE;
+            volatile global atomic_uint* pf0 = (volatile global atomic_uint*)(uintptr_t)peer_flags[p0];
+            volatile global atomic_uint* pf1 = (volatile global atomic_uint*)(uintptr_t)peer_flags[p1];
+            volatile global atomic_uint* pf2 = (volatile global atomic_uint*)(uintptr_t)peer_flags[p2];
+            atomic_exchange_explicit(&pf0[my_fi], ep, memory_order_release, memory_scope_all_svm_devices);
+            atomic_exchange_explicit(&pf1[my_fi], ep, memory_order_release, memory_scope_all_svm_devices);
+            atomic_exchange_explicit(&pf2[my_fi], ep, memory_order_release, memory_scope_all_svm_devices);
+
+            volatile global atomic_uint* mf = (volatile global atomic_uint*)(uintptr_t)peer_flags[rank];
+            const int f0 = p0 * DSV41_EP4_FLAG_STRIDE;
+            const int f1 = p1 * DSV41_EP4_FLAG_STRIDE;
+            const int f2 = p2 * DSV41_EP4_FLAG_STRIDE;
+            uint spins = 0u;
+            while ((int)(atomic_load_explicit(&mf[f0], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0 ||
+                   (int)(atomic_load_explicit(&mf[f1], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0 ||
+                   (int)(atomic_load_explicit(&mf[f2], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0) {
+                if (++spins > 0x3FFFFFFFu) {
+                    sync[16] = 1u;
+                    bail = 1;
+                    break;
+                }
+            }
+            atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
+            atomic_store_explicit(done, bail ? 0xFFFFFFFFu : ep, memory_order_release, memory_scope_device);
+        } else {
+            uint v = 0u;
+            while (1) {
+                v = atomic_load_explicit(done, memory_order_acquire, memory_scope_device);
+                if (v == 0xFFFFFFFFu) { bail = 1; break; }
+                if ((int)(v - ep) >= 0) break;
+            }
+        }
+        bail_slm = bail;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (bail_slm) return;
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_device);
+
+    global const ushort* sb = shared_buf + slot_base + row_off;
+    global const ushort8* r0 = (rank == 0) ? src_v : (global const ushort8*)(sb + 0L * lane_stride);
+    global const ushort8* r1 = (rank == 1) ? src_v : (global const ushort8*)(sb + 1L * lane_stride);
+    global const ushort8* r2 = (rank == 2) ? src_v : (global const ushort8*)(sb + 2L * lane_stride);
+    global const ushort8* r3 = (rank == 3) ? src_v : (global const ushort8*)(sb + 3L * lane_stride);
+    global ushort8* out_v = (global ushort8*)(buf + row_off);
+    for (int v = v_start; v < n_vec; v += stride_vec) {
+        const ushort8 a = r0[v];
+        const ushort8 b = r1[v];
+        const ushort8 c = r2[v];
+        const ushort8 d = r3[v];
+        ushort8 o;
+        o.s0 = f2bf(((bf2f(a.s0) + bf2f(b.s0)) + bf2f(c.s0)) + bf2f(d.s0));
+        o.s1 = f2bf(((bf2f(a.s1) + bf2f(b.s1)) + bf2f(c.s1)) + bf2f(d.s1));
+        o.s2 = f2bf(((bf2f(a.s2) + bf2f(b.s2)) + bf2f(c.s2)) + bf2f(d.s2));
+        o.s3 = f2bf(((bf2f(a.s3) + bf2f(b.s3)) + bf2f(c.s3)) + bf2f(d.s3));
+        o.s4 = f2bf(((bf2f(a.s4) + bf2f(b.s4)) + bf2f(c.s4)) + bf2f(d.s4));
+        o.s5 = f2bf(((bf2f(a.s5) + bf2f(b.s5)) + bf2f(c.s5)) + bf2f(d.s5));
+        o.s6 = f2bf(((bf2f(a.s6) + bf2f(b.s6)) + bf2f(c.s6)) + bf2f(d.s6));
+        o.s7 = f2bf(((bf2f(a.s7) + bf2f(b.s7)) + bf2f(c.s7)) + bf2f(d.s7));
+        out_v[v] = o;
+    }
+}
+
+// 4-rank EP/TP large-batch BF16 reduce (S > 32 prefill, after d2d + barrier_peer).
+
+
+// 4-rank EP/TP large-batch BF16 reduce (S > 32 prefill, after d2d + barrier_peer).
+kernel void dsv41_ep4_reduce_bf16(
+    global ushort*       restrict acc,
+    global const ushort* restrict recv_slot,
+    const int lane_stride,
+    const int n_elems,
+    const int rank
+) {
+    const int v = (int)get_global_id(0);
+    const int n_vec = n_elems >> 3;
+    if (v >= n_vec) return;
+    global const ushort8* a_v = (global const ushort8*)acc;
+    global const ushort8* r0 = (rank == 0) ? a_v : (global const ushort8*)(recv_slot + 0L * (long)lane_stride);
+    global const ushort8* r1 = (rank == 1) ? a_v : (global const ushort8*)(recv_slot + 1L * (long)lane_stride);
+    global const ushort8* r2 = (rank == 2) ? a_v : (global const ushort8*)(recv_slot + 2L * (long)lane_stride);
+    global const ushort8* r3 = (rank == 3) ? a_v : (global const ushort8*)(recv_slot + 3L * (long)lane_stride);
+    const ushort8 a = r0[v], b = r1[v], c = r2[v], d = r3[v];
+    ushort8 o;
+    o.s0 = f2bf(((bf2f(a.s0) + bf2f(b.s0)) + bf2f(c.s0)) + bf2f(d.s0));
+    o.s1 = f2bf(((bf2f(a.s1) + bf2f(b.s1)) + bf2f(c.s1)) + bf2f(d.s1));
+    o.s2 = f2bf(((bf2f(a.s2) + bf2f(b.s2)) + bf2f(c.s2)) + bf2f(d.s2));
+    o.s3 = f2bf(((bf2f(a.s3) + bf2f(b.s3)) + bf2f(c.s3)) + bf2f(d.s3));
+    o.s4 = f2bf(((bf2f(a.s4) + bf2f(b.s4)) + bf2f(c.s4)) + bf2f(d.s4));
+    o.s5 = f2bf(((bf2f(a.s5) + bf2f(b.s5)) + bf2f(c.s5)) + bf2f(d.s5));
+    o.s6 = f2bf(((bf2f(a.s6) + bf2f(b.s6)) + bf2f(c.s6)) + bf2f(d.s6));
+    o.s7 = f2bf(((bf2f(a.s7) + bf2f(b.s7)) + bf2f(c.s7)) + bf2f(d.s7));
+    ((global ushort8*)acc)[v] = o;
+}
+
+
+// Fused MoE finish + Host-USM 4-rank AllReduce with FP16 wire payload (half8 = 16 B, 10-bit mantissa):
+// Replaces add_bf16_to_f32 + dsv41_ep4_ar_small_host_f32 + f32_to_bf16 (or moe_finish_bf16) in 1 kernel,
+// cutting PCIe Host-USM payload by 2x vs F32 and running at wg_per_row=2 (~55 us/call).
+__attribute__((reqd_work_group_size(256, 1, 1)))
+
+
+
+// Fused bit-exact F32 MoE finish + Host-USM 4-rank AllReduce (contiguous float4 = 16 B/thread coalesced PCIe bursts):
+// Replaces add_bf16_to_f32 + dsv41_ep4_ar_small_host_f32 + f32_to_bf16 (or moe_finish_bf16) in 1 kernel.
+__attribute__((reqd_work_group_size(256, 1, 1)))
+kernel void dsv41_ep4_ar_small_host_f32_finish(
+    global const float*  restrict acc,
+    global const ushort* restrict ys,
+    global ushort*       restrict out_bf16,
+    global float*        restrict shared_buf,
+    global const ulong*  restrict peer_flags,
+    global uint*         restrict sync,
+    const int rank,
+    const int S,
+    const int H,
+    const int wg_per_row,
+    const int fold_ys
+) {
+    const int gid = (int)get_group_id(0);
+    const int row = gid / wg_per_row;
+    const int sub = gid - row * wg_per_row;
+    const int lid = (int)get_local_id(0);
+    if (row >= S) return;
+
+    local uint ep_slm;
+    local int bail_slm;
+    if (lid == 0) ep_slm = sync[0] + 1u;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const uint ep = ep_slm;
+    const uint slot = ep & 1u;
+
+    // 4 floats = 16 bytes contiguous per thread -> 100% coalesced 256-byte PCIe Host-USM transactions; H=5120 -> n_vec=1280.
+    const int n_vec = H >> 2;
+    const int stride_vec = 256 * wg_per_row;
+    const int v_start = sub * 256 + lid;
+    const long row_off = (long)row * (long)H;
+    const long lane_stride = 32L * (long)H;
+    const long slot_base = (long)slot * 4L * lane_stride;
+
+    global const float4* acc_v = (global const float4*)(acc + row_off);
+    global const ushort4* ys_v = (global const ushort4*)(ys + row_off);
+    global float4* my_dst = (global float4*)(shared_buf + slot_base + (long)rank * lane_stride + row_off);
+
+    for (int v = v_start; v < n_vec; v += stride_vec) {
+        float4 a = acc_v[v];
+        if (fold_ys) {
+            const ushort4 y = ys_v[v];
+            a.s0 += bf2f(y.s0); a.s1 += bf2f(y.s1); a.s2 += bf2f(y.s2); a.s3 += bf2f(y.s3);
+        }
+        my_dst[v] = a;
+    }
+
+    work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_device);
+
+    const int p0 = (rank + 1) & 3;
+    const int p1 = (rank + 2) & 3;
+    const int p2 = (rank + 3) & 3;
+
+    if (lid == 0) {
+        volatile global atomic_uint* arr = (volatile global atomic_uint*)(sync + 8);
+        volatile global atomic_uint* done = (volatile global atomic_uint*)(sync + 12);
+        const uint prev = atomic_fetch_add_explicit(arr, 1u, memory_order_acq_rel, memory_scope_device);
+        int bail = 0;
+        if ((int)prev == (int)get_num_groups(0) - 1) {
+            atomic_store_explicit(arr, 0u, memory_order_relaxed, memory_scope_device);
+            sync[0] = ep;
+            atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acq_rel, memory_scope_all_svm_devices);
+            const int my_fi = rank * DSV41_EP4_FLAG_STRIDE;
+            volatile global atomic_uint* pf0 = (volatile global atomic_uint*)(uintptr_t)peer_flags[p0];
+            volatile global atomic_uint* pf1 = (volatile global atomic_uint*)(uintptr_t)peer_flags[p1];
+            volatile global atomic_uint* pf2 = (volatile global atomic_uint*)(uintptr_t)peer_flags[p2];
+            atomic_exchange_explicit(&pf0[my_fi], ep, memory_order_release, memory_scope_all_svm_devices);
+            atomic_exchange_explicit(&pf1[my_fi], ep, memory_order_release, memory_scope_all_svm_devices);
+            atomic_exchange_explicit(&pf2[my_fi], ep, memory_order_release, memory_scope_all_svm_devices);
+
+            volatile global atomic_uint* mf = (volatile global atomic_uint*)(uintptr_t)peer_flags[rank];
+            const int f0 = p0 * DSV41_EP4_FLAG_STRIDE;
+            const int f1 = p1 * DSV41_EP4_FLAG_STRIDE;
+            const int f2 = p2 * DSV41_EP4_FLAG_STRIDE;
+            uint spins = 0u;
+            while ((int)(atomic_load_explicit(&mf[f0], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0 ||
+                   (int)(atomic_load_explicit(&mf[f1], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0 ||
+                   (int)(atomic_load_explicit(&mf[f2], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0) {
+                if (++spins > 0x3FFFFFFFu) {
+                    sync[16] = 1u;
+                    bail = 1;
+                    break;
+                }
+            }
+            atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
+            atomic_store_explicit(done, bail ? 0xFFFFFFFFu : ep, memory_order_release, memory_scope_device);
+        } else {
+            uint v;
+            while ((v = atomic_load_explicit(done, memory_order_acquire, memory_scope_device)) != ep && v != 0xFFFFFFFFu) {}
+            if (v == 0xFFFFFFFFu) bail = 1;
+        }
+        bail_slm = bail;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (bail_slm) return;
+
+    global const float4* r0 = (global const float4*)(shared_buf + slot_base + 0L * lane_stride + row_off);
+    global const float4* r1 = (global const float4*)(shared_buf + slot_base + 1L * lane_stride + row_off);
+    global const float4* r2 = (global const float4*)(shared_buf + slot_base + 2L * lane_stride + row_off);
+    global const float4* r3 = (global const float4*)(shared_buf + slot_base + 3L * lane_stride + row_off);
+    global ushort4* out_v = (global ushort4*)(out_bf16 + row_off);
+
+    for (int v = v_start; v < n_vec; v += stride_vec) {
+        float4 s = ((r0[v] + r1[v]) + r2[v]) + r3[v];
+        if (!fold_ys) {
+            const ushort4 y = ys_v[v];
+            s.s0 += bf2f(y.s0); s.s1 += bf2f(y.s1); s.s2 += bf2f(y.s2); s.s3 += bf2f(y.s3);
+        }
+        out_v[v] = (ushort4)(f2bf(s.s0), f2bf(s.s1), f2bf(s.s2), f2bf(s.s3));
+    }
+}
+
+
