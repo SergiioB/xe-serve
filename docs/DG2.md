@@ -1,0 +1,448 @@
+# DG2 / Xe1 (Arc A770, A770M, A750, A580) port status
+
+This fork adds an `acm_g10` target so the engine can run on DG2 silicon, which
+the upstream project does not support. Work in progress.
+
+## What works
+
+- `L0Runtime` recognises DG2 (`ip 12.55/12.56/12.57`, PCI `0x5690-0x56CF`) and
+  reports `arch=acm_g10` instead of `spirv-jit`:
+  ```
+  $ xe-serve --list-devices
+    [0] Intel(R) Arc(TM) A770M Graphics | pci=0x5690 | ip=12.55.8 | arch=acm_g10 | VRAM=15.11 GiB
+  ```
+- The build system takes the target list from `KERNEL_DEVS`
+  (`KERNEL_DEVS=bmg_g21,bmg_g31,acm_g10`), passes `-DXE_TARGET_DG2` to the DG2
+  compile, and can relax the Xe2-only gates during bring-up
+  (`KERNEL_GATE_FREE_DEVS=acm_g10`, `ALLOW_MISSING_KERNELS=1`). The Dockerfile
+  forwards both, so `docker build --build-arg KERNEL_DEVS=...,acm_g10 .` works.
+- Integrated GPUs are refused outright: `L0Runtime` throws for
+  `ZE_DEVICE_PROPERTY_FLAG_INTEGRATED`, and `main` refuses a device with an
+  empty arch tag unless `--force-spirv` is passed. An Alder Lake iGPU sitting at
+  index 0 can no longer be selected by a default `--device 0`.
+- **27 of 27 kernel modules of the pre-v0.16 stack built *and loaded* for
+  `acm_g10`** (historical hardware receipt, pre-rebase; the two Xe2 targets are
+  unchanged). Loading is verified per module with a bare Level Zero probe
+  (`zeModuleCreate` + `zeModuleGetKernelNames`): 27/27 `ZE_RESULT_SUCCESS`.
+  This core PR carries the target plumbing and the compile guards/headers for
+  the new upstream v0.16.1 modules; native SG8 kernels and the matching
+  per-device build counts follow in stacked PRs.
+  Spills remain in some big-tile kernels (`hf_decode_fused_m2..m8` up to 12 KiB,
+  `qwen4_moe_w3a8_*` ~12 KiB, `qwen4_ops` 11/144, `qwen4_moe_kernels` 12/86);
+  they cost throughput, not loading. The engine's zero-spill gate rejects them
+  unless `XE_ALLOW_KERNEL_SPILLS=1` is set (diagnostics switch).
+- The server boots on an A770M and serves the HTTP API:
+  ```
+  $ curl -s http://127.0.0.1:8000/v1/models
+  {"object":"list","data":[{"id":"model","object":"model",...,"max_model_len":8192}]}
+  ```
+
+## What does NOT work yet
+
+**Native DPAS on DG2 is unusable with the current IGC** (bring-up bug 3 below):
+float DPAS is compiled away and the int8 `k32` DPAS computes half of each lane's
+accumulator in a 16-wide kernel. The SG16 DPAS builtins are therefore
+FMA-emulated for `XE_TARGET_DG2` by `kernels/dg2_dpas.h` (see the shim section
+below); native SG8 int8 DPAS kernels follow in stacked PRs.
+`tests/dg2_dpas_m1_oracle.sh` reproduces and measures the native DPAS bug on
+the device.
+
+## Bring-up bug 1 (fixed): SLM > 64 KiB rejects whole modules
+
+Symptom: `xeModuleCreate` (native *and* SPIR-V) fails for the first module the
+model needs, so the server exits:
+
+```
+[L0] AOT load failed for /kernels/xe2_ops_acm_g10.bin (zeModuleCreate(native) failed
+     for /kernels/xe2_ops_acm_g10.bin (ze_result_t=0x70000004): ); falling back to SPIR-V JIT
+Error: zeModuleCreate(SPIR-V) failed for /kernels/xe2_ops.spv (ze_result_t=0x70000004):
+```
+
+`0x70000004` is `ZE_RESULT_ERROR_MODULE_BUILD_FAILURE` and the driver's build log
+is empty (1 byte), which is why the first pass looked like a mystery. Three of the
+27 DG2 modules were affected. Isolating every entry point of each failing module
+(one kernel per SPIR-V module, assembled with `spirv-as` and loaded on the A770M)
+gave exactly the kernels that request more SLM than the device has:
+
+| module (acm_g10) | kernel | `slm_size` in `.ze_info` |
+|---|---|---|
+| `xe2_ops` | `gemma4_attn_prefill_xmx_d512` | 98304 B |
+| `xe2_ops` | `gemma4_attn_decode_xmx_d512` | 81920 B |
+| `qwen4_kv_manifold` / `_decode128` | `qwen4_qsa_xmx_prefill_v2_ki8_vmf4_g12` | 73728 B |
+
+Device limit from `zeDeviceGetComputeProperties` on the A770M:
+
+```
+compute: maxTotalGroupSize=1024 maxGroupSize=1024x1024x1024 maxSharedLocalMemory=65536 bytes subGroups=8 16 32
+```
+
+Xe2 (BMG) allows 128 KiB per workgroup; DG2/Xe1 allows 64 KiB. `ocloc` happily
+compiles these kernels for `dg2-g10-a0` (it produced the `.bin`), but the driver
+cannot build the module, so the failure is module-wide and the build log says
+nothing. No other kernel in any DG2 module exceeds 64 KiB.
+
+Fix (all under `XE_TARGET_DG2`):
+
+- `kernels/xe2_ops.cl`: `gemma4_attn_prefill_xmx_d512` (96 KiB) and
+  `gemma4_attn_decode_xmx_d512` (80 KiB) are Gemma-4 D=512 only and are excluded
+  for the DG2 build.
+- `kernels/qwen4_kv_manifold.cl`: `qwen4_qsa_xmx_prefill_v2_ki8_vmf4_g12`
+  (72 KiB) is excluded; the two-pass 8-head `qwen4_qsa_xmx_prefill_v2_ki8_vmf4`
+  stages the same operands through the same body and produces bit-identical
+  output. `src/qwen4_model.cpp` loads the g12 kernel with `try_get_kernel()`;
+  every `use_t128`/g12 decision already tests the handle for null.
+- `kernels/build_all.sh` now also emits `<stem>_<dev>.spv` next to the AOT
+  binary (ocloc's SPIR-V is per-device) and `src/l0_runtime.cpp` prefers
+  `<stem>_<arch>.spv`, so `--force-spirv` on DG2 compiles a DG2 SPIR-V instead of
+  the bmg_g21 one.
+- Engine loads that were `get_kernel()` for kernels the DG2 pack omits (flat-LSC
+  block-read kernels) are now `try_get_kernel()`, matching the null-checks that
+  already guard their use: `qwen4_moe_w4a8_dpas_tile128_bf16`,
+  `qwen4_i8_row_w8a8_prefill`.
+
+Loader diagnostics added along the way: `zeModuleCreate` failures print
+`ze_result_t` in hex plus the full build log (`zeModuleBuildLogGetString`) for
+both native and SPIR-V, `zeKernelCreate` prints its `ze_result_t`, and
+`XE_SERVE_L0_DEBUG=1` logs which module file each load used (AOT vs SPIR-V).
+
+## Bring-up bug 2 (fixed): the 2-D block IO emulation mis-mapped the x2c variants
+
+`kernels/dg2_block_io.h` emulates the Xe2 `intel_sub_group_2d_block_read_*`
+builtins with per-lane loads. The `x2c` variants (Block Count 2) were wrong in two
+ways: they treated the second block as "2 consecutive elements per lane" (a
+`uint` load at `coord.x/2 + lane`, striding 2 elements per lane) and they wrote
+the destination interleaved per row (`dst[2r]`, `dst[2r+1]`) instead of
+block-major.
+
+SPV_INTEL_2d_block_io says otherwise: _Block Width_ is the number of elements per
+block row, _Block Count_ 2 means a second block starting immediately after the
+first, and the destination holds block 0 (all rows) followed by block 1 (all
+rows). For `16b_8r16x2c` that is `dst[r] = mem[y+r][x+lane]` and
+`dst[8+r] = mem[y+r][x+16+lane]`. The tree's own 1-D fallbacks agree
+(`kernels/qwen4_ops.cl`, `qwen4_qsa_indexer_score_xmx_bf16`: `raw[r]` and
+`raw[8+r]` read columns `x+lane` and `x+16+lane`).
+
+`tests/dg2_block_io_oracle.{cl,host.cpp}` (+ `tests/Dockerfile.oracle`,
+`tests/dg2_block_io_oracle.sh`) is the numeric oracle: it fills a 2-D region with
+`v = y * 1000 + x`, calls one variant per kernel through the shim, and compares
+every lane/slot with a CPU model of that mapping, for an interior block, a
+non-16-aligned block, a right-edge block (second block out of range) and a
+bottom-edge block (partial rows). Run it with `tests/dg2_block_io_oracle.sh`.
+
+Before the fix: 12 of 32 cases failed, all in the `x2c` variants. Example
+(`16b_8r16x2c`, interior `coord=(32,8)`, lane 0):
+`slot 1 exp 0x2348 (y=9,x=32) got 0x1f61 (y=8,x=33)` - the shim returned the
+next column of the same row instead of the next row of the block.
+
+| variant | before | after |
+|---|---|---|
+| `16b_8r16x1c` | pass | pass |
+| `16b_16r16x1c` | pass | pass |
+| `16b_8r16x2c` | **4/4 fail** | pass |
+| `16b_16r16x2c` | **4/4 fail** | pass |
+| `16b_32r16x2c` | **4/4 fail** | pass |
+| `32b_8r16x1c` | pass | pass |
+| `transform_16b_16r16x1c` | pass | pass |
+| `transpose_32b_16r8x1c` | pass | pass |
+
+Fix: `dg2_2d_read_u16_x2c()` now reads both blocks separately (columns
+`x+lane` and `x+16+lane`) and stores block-major (`dst[i]`, `dst[rows+i]`), and
+every load family rejects a negative `coord.x` instead of reading before the
+buffer. The flat (`__builtin_IB_subgroup_block_read_flat_*`) variants are only
+referenced from kernels that are excluded for `XE_TARGET_DG2`, so they are dead
+code on DG2 and are not covered by the oracle.
+
+## Bring-up bug 3 (root-caused, blocked on IGC): float DPAS is silently dropped on DG2
+
+Symptom: the first **decode** step produced `NaN` and the engine failed closed
+with `{"error":"Fail-closed: router produced expert id 9999 outside [0, 256)"}`
+(`9999` is the router top-k kernel's "no candidate" sentinel).
+
+Root cause, proven with `tests/dg2_dpas_m1_oracle.sh` (runs on the A770M only,
+CPU reference, Docker): **IGC does not implement DPAS for DG2 for the shapes
+these kernels use.** It does not fail the build; it drops the instruction, so
+`intel_sub_group_*_matrix_mad_*` returns `undef` and the kernel stores
+never-written registers. Nothing in the kernels or in `kernels/dg2_block_io.h`
+is involved.
+
+### Evidence 1 - ocloc disassembly, same source, two targets
+
+`intel_sub_group_bf16_bf16_matrix_mad_k16(short a, int8 b, acc)` (`-cl-std=CL3.0`,
+`ocloc compile ... -device <dev> --format zebin` then `ocloc disasm`):
+
+- `bmg_g21` (Xe2): `dpas.8x1 (16|M0) r10:f null:f r12:bf r3.0:bf`
+- `dg2-g10-a0` (= pci 0x5690): **no `dpas` anywhere**; the kernel loads A
+  (`send.ugm ... load.ugm.d16u32.a64`) and then does
+  `send.dc0 (16|M0) null r4 r6:2 ... byte scattering write 32b` - it stores
+  `r6:2`, which nothing ever wrote.
+
+Same for every DG2 device string tried (`dg2-g10`, `dg2-g10-a0`, `dg2-g11`,
+`dg2-g12`, `acm-g10`, `dg2`): 0 `dpas`, also with
+`-cl-intel-256-GRF-per-thread`, with `-cl-std=CL2.0` and in a sub-group-8
+kernel. `pvc` (Xe-HPC) and `bmg-g21` emit it. Xe-HPG hardware *does* support
+FP16/BF16 DPAS - "16 XMX engines ... accessed using the new Dot Product
+Accumulate Systolic (DPAS) instruction. It supports FP16, BF16, INT8, INT4 and
+INT2"
+([Xe-HPG whitepaper](https://cdrdv2-public.intel.com/758302/introduction-to-the-xe-hpg-architecture-white-paper.pdf))
+- so this is a compiler gap, not a hardware limit.
+
+### Evidence 2 - numbers from the A770M, expected vs got
+
+`tests/dg2_dpas_m1_oracle.cl` (A = bf16 1.0, B = bf16 -24, so a k16 dot of ones
+must be `-384.0 = 0xC3C00000` in every slot):
+
+| case | expected | got |
+|---|---|---|
+| `t_m1_const` (M=1, B immediate `0xC1C0C1C0`) | `0xC3C00000` | `0x00000000` (all 16) |
+| `t_m1_mem` (M=1, B loaded from memory) | `0xC3C00000` | `0x00000000` (all 16) |
+| `t_m1n8_const` / `_mem` (M=1, N=8) | `0xC3C00000` | `0x00000000` (all 64) |
+| `t_m8_const` / `_mem` (M=8) | `0xC3C00000` | `0x00000000` (all 128) |
+| `t_m1_splat` (B splatted from a kernel arg) | `0xC3C00000` | `0x00000000` |
+| `qwen4_x4_bf16_dpas_m1_sk4_n2` (engine module, 128- and 256-GRF) | `0xC488` | `0x0000`, 32/32 columns |
+| `qwen4_x4_bf16_dpas_m8_sk4_n2`, `_m16_sk4_n2`, `_m8_sk16_n1` | - | 0/garbage, 256/512/128 slots |
+
+So the "-24 trick" and every operand layout are innocent: the same values
+loaded from memory behave exactly like the immediate.
+
+### Evidence 3 - int8 DPAS is only half-computed in a 16-wide kernel
+
+`intel_sub_group_i8_i8_matrix_mad_k32` in an `intel_reqd_sub_group_size(16)`
+kernel A = B = int8 1 (k32) must give 32 in all 8 int32 slots of every lane:
+
+```
+t_i8_m8      (SG16) lane 0 slots 0..7: 32 32 32 32 0 0 0 0   -> 64/128 slots wrong
+t_i8_m8_sg8  (SG8)  lane 0 slots 0..7: 32 32 32 32 32 32 32 32 -> PASS
+```
+
+and the disassembly explains it: `dpas.8x8 (8|M0)` - DG2's DPAS execution size
+is at most 8, IGC emits a single SIMD8 instruction inside a SIMD16 kernel and
+leaves the rest of the accumulator untouched. The float builtins do not even get
+that far.
+
+### What this means for the port
+
+Every rotated/quantized kernel in this tree is `intel_reqd_sub_group_size(16)`
+and the XMX families are built on the float DPAS builtins (529 call sites) or on
+the int8 k32 DPAS (161 call sites). On DG2 with IGC
+`26.05.37020.3 / libigc 2.28.4` - and already with `23.43.27642.40` from Ubuntu
+24.04, so it is not a regression - none of them can be used:
+
+- float DPAS call sites compile to nothing, so prefill *and* decode results are
+  undefined (finite garbage, or `NaN` when the stale registers happen to hold a
+  NaN pattern);
+- int8 DPAS `k32` kernels compute only half of each lane's accumulator, so the
+  XeBit3 (`bits == 3`) linears are wrong too;
+- `tests/dg2_dpas_m1_oracle.sh` is the committed reproducer. `exit 0` would mean
+  DPAS works on this device.
+
+Ruled out before the cause was known (kept for the record): KV quant, the fused
+router (`XE_NO_MOE_ROUTER_FUSE`), the fused GDN core (`XE_NO_GDN_FUSED_M1`),
+`--dpas-m1`, `XE_NO_D1B`, `XE_NO_GDN_L2_PIPE`, `XE_NO_GDN_FUSED_W4_ACTQ`,
+`XE_GDN_SSTATE`, `XE_MOE_NO_ZEX_IMPORT`, `XE_MOE_BF16_XMX=0`, 128-GRF rebuilds,
+spills (the failing GEMV has zero spill), and the MoE slot cache (the canary
+loads all 256 experts bit-identical).
+
+### Fallback configuration (finite, but not correct text)
+
+Avoiding the float-DPAS kernels is possible with existing switches:
+
+```bash
+-e XE_QWEN4_XMX_DENSE=0 -e XE_NO_MOE_DEC_FAST=1
+```
+
+That replaces the XMX GEMV with `qwen4_x4_dec_prerot_m1` and the DPAS MoE decode
+with `qwen4_moe_x4_gu_silu_prerot*` / `_grp*` (zero DPAS call sites). The server
+then serves `/v1/chat/completions` with a token stream and no `NaN`, but the text
+is degenerate - both test prompts produce `"!!!!..."` as the first token, i.e.
+the int8-DPAS XeBit3 linears still return garbage. **Do not treat this as a
+working configuration**: it is useful for throughput measurements only.
+
+## Measured throughput (fallback configuration)
+
+`XE_SERVE_PROFILE=1`, 29-token prompt ("Say hello in one short sentence."),
+`--kv-quant int8 --max-seq 8192 --moe-cache-slots auto --moe-host-gb 14
+--moe-hot-profile /hp/qwen4.xeh1`, A770M, `XE_QWEN4_XMX_DENSE=0
+XE_NO_MOE_DEC_FAST=1`, `max_tokens=32`, 3 consecutive requests. Token counts and
+timings from the OpenAI `timings`/`usage` block; prefill/decode split from it.
+
+| run | prompt_n | prompt_ms | prefill tok/s | decode tok/s (32 tok) |
+|---|---|---|---|---|
+| 1 (cold) | 29 | 701.2 | 41.4 | 19.88 |
+| 2 (warm) | 29 | 647.4 | 44.8 | 19.86 |
+| 3 (warm) | 29 | 641.5 | 45.2 | 19.90 |
+
+```
+[PROFILE M=29 b=0] tot=700.94ms | PLE=4.48 HC=75.41 GDN=68.75 QSA=18.30 MoE=533.70 LMH=0.30
+[PROFILE M=29 b=0] tot=647.13ms | PLE=4.51 HC=73.71 GDN=64.38 QSA=18.32 MoE=485.91 LMH=0.31
+[PROFILE M=29 b=0] tot=641.26ms | PLE=4.18 HC=73.61 GDN=64.24 QSA=18.29 MoE=480.65 LMH=0.28
+```
+
+MoE still dominates (75% of prefill) but the non-DPAS grouped kernels cut it from
+1155 ms to ~485 ms, so prefill is 41-45 tok/s now instead of 18.5-22. The decode
+step costs ~50 ms (`PLE=0.27 HC=11.5 GDN=10.3 QSA=4.1 MoE=23.5 LMH=0.3`).
+These numbers describe a **numerically wrong** model on DG2 (see above); they
+measure the harness, not a working port.
+
+### Next steps to make DG2 actually compute
+
+1. IGC bug: minimal reproducer is `tests/dg2_dpas_m1_oracle.sh`; the missing
+   piece is `GenXDPAS` lowering for float DPAS on XeHPG, and the SIMD16 int8
+   `dpas.8x8` needs to be split into two SIMD8 instructions. Until a fixed IGC
+   ships, SG16 DPAS is covered by the FMA shim below and native kernels use
+   sub-group 8.
+2. Port-side alternative (implemented): emulate the six
+   `intel_sub_group_*_matrix_mad_*` builtins with FMA for `XE_TARGET_DG2`
+   (`kernels/dg2_dpas.h`, same shape as `kernels/dg2_block_io.h`), and/or move
+   the hot linears to sub-group-8 kernels (the int8 DPAS *is* correct at
+   sub-group 8, measured above; native SG8 Qwen4 kernels follow in stacked
+   PRs), or route XeBit3/XeBit4 linears to the existing non-DPAS `_prerot`
+   family and keep DPAS out of the DG2 pack entirely.
+3. The 2-D block-IO shim, module loading, 27/27 kernels (pre-rebase), the HTTP
+   server and the MoE slot cache are all fine; the native DPAS gap is closed
+   for SG16 by the shim.
+
+## Xe2 LSC 2-D block I/O (how the kernels compile at all)
+
+DG2 has no `intel_sub_group_2d_block_read_*` (LSC 2-D block loads). The tree has
+213 read sites and 195 prefetch sites in 18 modules; `ocloc` fails with
+`use of undeclared identifier 'intel_sub_group_2d_block_read_...'`.
+
+`kernels/dg2_block_io.h` emulates the API for `XE_TARGET_DG2` (and the flat
+variants `__builtin_IB_subgroup_block_read_flat_*` that the big prefill kernels
+call directly) following the
+mapping rules of `SPV_INTEL_2d_block_io` (padded width vs subgroup size,
+out-of-bounds reads zero) using per-lane loads:
+
+| builtin family | emulation |
+|---|---|
+| `32b_*r16x1c` | one uint per invocation per row |
+| `16b_*r16x2c` | two ushorts (one uint) per invocation per row |
+| `16b_*r16x1c` | one ushort per invocation per row |
+| `transform_16b_16r16x1c` | VNNI pack of two rows into one uint |
+| `transpose_32b_16r8x1c` | lane = row, register = column of the transposed block |
+| `*_prefetch_*` | no-op (cache hint only) |
+
+What it took to get past IGC's `malloc(): invalid size (unsorted)` crash:
+
+1. the helpers are `noinline` - inlining them into a whole module reproduces
+   the crash,
+2. kernels written directly against the Xe2 flat block-read builtins crash
+   codegen on DG2 even when unused, so they are excluded for `acm_g10`
+   (`xebit3`'s 256M prefill kernel and the flat-only prefill kernels in
+   `hf_int4`, `qwen4_i8_tiers`, `qwen4_moe_kernels`); the remaining kernels
+   cover decode and the smaller prefill tiles,
+3. `#if !defined(XE_TARGET_DG2)` guards must include the kernel's
+   `intel_reqd_sub_group_size` attribute line, or the attribute lands on the
+   next declaration.
+
+## Prior art worth knowing
+
+`p3psi-boo/ucor-xe` is a DG2-targeted Level Zero/OpenCL engine (OCR model) whose
+18 kernel files *all* compile for `dg2_g10` because it never uses 2-D block IO:
+it keeps weights in a layout built for 1-D `intel_sub_group_block_read*` plus
+SLM staging. That validates the approach here; the repository has no license, so
+only the idea is reusable, not the code.
+
+## Build and run
+
+```bash
+docker build -t xe-serve:dg2 \
+  --build-arg KERNEL_DEVS=bmg_g21,bmg_g31,acm_g10 \
+  --build-arg KERNEL_GATE_FREE_DEVS=acm_g10 \
+  --build-arg ALLOW_MISSING_KERNELS=1 .
+
+docker run --rm --device /dev/dri --group-add "$(getent group render | cut -d: -f3)" \
+  xe-serve:dg2 --list-devices
+```
+
+`--device <n>` must name the discrete Arc card; iGPUs are rejected.
+
+XeBit3 (16.24 GiB) on one 15.11 GiB A770M, streaming cold experts and with the
+host PLE table:
+
+```bash
+docker run -d --name xe --network host --device /dev/dri \
+  --group-add "$(getent group render | cut -d: -f3)" \
+  --group-add "$(getent group video | cut -d: -f3)" \
+  -e XE_ALLOW_KERNEL_SPILLS=1 -e XE_SERVE_L0_DEBUG=1 \
+  -v /path/to/xebit3-qwen4:/model:ro -v /path/to/xebit3-ple:/ple:ro -v /path/to/hot-profile:/hp \
+  -v $PWD/kernels:/kernels:ro \
+  xe-serve:dg2 serve --model /model --kernels /kernels --device 0 \
+  --ngram-table /ple/ngram_lm4_row128.bin \
+  --moe-cache-slots auto --moe-host-gb 14 --moe-hot-profile /hp/qwen4.xeh1 \
+  --kv-quant int8 --max-seq 8192 --no-vision --port 8000
+```
+
+`--device 0` must be the discrete card - the log line
+`[L0] Device 0: ... (pci=0x5690, ... arch=acm_g10 ...)` confirms it. Do not run
+another GPU client (llama.cpp/ollama) at the same time.
+
+The FMA DPAS shim is active by default for `acm_g10`. Add
+`-e XE_QWEN4_XMX_DENSE=0 -e XE_NO_MOE_DEC_FAST=1` only to reproduce the
+pre-shim fallback measurements above.
+
+## DPAS oracle
+
+```bash
+tests/dg2_dpas_m1_oracle.sh      # A770M only, Docker, exit 0 = DPAS works
+```
+
+It compiles the probes and a real `qwen4_ops.cl` module for `dg2-g10-a0` inside
+the image, dispatches on the discrete card (pci 0x5690, refuses anything else)
+and compares plain DPAS k16 (B from an immediate and from memory), the engine's
+`qwen4_x4_bf16_dpas_m1/m8/m16` GEMV kernels against a CPU model of the XeBit4
+packing, and the int8 `k32` DPAS at sub-group 16 and 8.
+
+## FMA emulation shim for DPAS
+
+`kernels/dg2_dpas.h` replaces the Xe2 SG16 DPAS builtins used by the engine
+with explicit FMA/multiply-add loops over the 16 sub-group lanes. It is active
+only under `XE_TARGET_DG2` and is included by all 14 kernel sources that call
+`intel_sub_group_*_matrix_mad_*`; the `bmg_g21` / `bmg_g31` builds are
+unchanged. Covered overloads:
+
+- bf16 and fp16 `matrix_mad_k16`: M=1 (`short`/`float`), M=4
+  (`short4`/`float4`), M=8 (`short8`/`float8`), N=16, K=16.
+- int8 `matrix_mad_k32`: M=8 (`short8`/`int8`/`int8`), N=16, K=32.
+
+SG16 layout (lane c = output column c, 16 lanes cover K):
+- bf16/fp16: A lane l component m is `A[row m, k=l]`; B lane c word w
+  low/high 16-bit is `B[k=2w, c]`, `B[k=2w+1, c]`; result component m is row m.
+- int8: A lane l short component m low/high byte is `A[row m, k=2l]`,
+  `A[row m, k=2l+1]`; B lane c word w byte j is `B[k=4w+j, c]`; result word m
+  is row m.
+
+The helpers are `noinline` and keep their 16-iteration outer loop at
+`opencl_unroll_hint(1)`: IGC 2.28.4 miscompiles constant-lane
+`sub_group_broadcast` when the loop is unrolled and scalarized, yielding wrong
+byte extraction. With the loop kept rolled, the emulation matches the full
+matrix product exactly for integer data and within fp32 tolerance for random
+bf16/fp16 bit patterns.
+
+`tests/dg2_dpas_shim_oracle.sh` is the numeric oracle (A770M pci 0x5690,
+Docker). Every case compares the GPU output with a CPU GEMM model in the SG16
+layout above; both exact-integer and random-bit passes are PASS for bf16/fp16
+M=1/4/8 and int8 M=8 (0/16, 0/64, 0/128, 0/128 slots wrong).
+
+On the pre-rebase stack, all 27 kernel modules built for `bmg_g21`, `bmg_g31`
+and `acm_g10` (6m50s in the ocloc container, 0 `[SKIP]`; Xe2 0-spill gates
+still pass, DG2 spill gate relaxed); native SG8 kernels and updated per-device
+counts follow in stacked PRs. On the A770M with the shim enabled, default flags (no
+`XE_QWEN4_XMX_DENSE=0`, no `XE_NO_MOE_DEC_FAST`), prompt "Say hello in one
+short sentence.", `max_tokens=32`, `--kv-quant int8 --max-seq 8192
+--moe-cache-slots auto --moe-host-gb 14`:
+
+| run | prompt_ms | prefill tok/s | decode tok/s | output |
+|---|---|---|---|---|
+| 1 (cold) | 1718.0 | 16.88 | 13.58 (23 tok) | "Hello! It's great to meet you." |
+| 2 (warm) | 738.7 | 39.26 | 15.67 (23 tok) | same |
+| 3 (warm) | 731.4 | 39.65 | 15.61 (23 tok) | same |
+
+Prefix-cache state: all three runs report `cache_n=0`; run 1 pays the
+cold expert/L2 load. Warm prefill profile `[PROFILE M=29 b=0] tot=731.12ms |
+PLE=9.20 HC=217.37 GDN=72.38 QSA=23.74 MoE=406.03 LMH=2.41`.
+
+The numeric result is coherent, but the long-prompt `DEVICE_LOST` is NOT fixed
+by this shim: a 2556-character prompt still fails in 15 s with
+`Level Zero error 0x70000001 in sync` and poisons the context (`0x70000003` in
+`memset_zero` on the next short request).

@@ -5,6 +5,10 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
+
+// DG2/Xe1: no LSC 2-D block reads; the header shims the builtins.
+#include "dg2_block_io.h"
+#include "dg2_dpas.h"
 // Qwen4-35B-A3B Native Xe2 OpenCL Kernels (ADR-008)
 // Target: Intel Arc Pro B50/B60 (bmg_g21), B65/B70 (bmg_g31), portable SPIR-V
 // Gate: 0 register spills across all kernels.
@@ -7103,8 +7107,10 @@ kernel void qwen4_gdn_wy_recur_c64_bf16s(
 // =========================================================================
 typedef ushort q4o_ushort16 __attribute__((ext_vector_type(16)));
 typedef ushort q4o_ushort32 __attribute__((ext_vector_type(32)));
+#if !defined(XE_TARGET_DG2)
 q4o_ushort16 __builtin_IB_subgroup_block_read_flat_u16_m8k16v2(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
 q4o_ushort32 __builtin_IB_subgroup_block_read_flat_u16_m16k16v2(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
+#endif
 
 #ifndef QWEN4_OPS_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))

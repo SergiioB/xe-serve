@@ -53,6 +53,10 @@ ARG XE_SERVE_VERSION=""
 ARG KERNEL_PACK_VERSION=""
 ARG KERNELS_SHA256=""
 ARG BUILD_KERNELS="auto"
+# Comma-separated ocloc targets. Add acm_g10 (DG2/Xe1, the A770 family) for the fork.
+ARG KERNEL_DEVS="bmg_g21,bmg_g31"
+ARG KERNEL_GATE_FREE_DEVS=""
+ARG ALLOW_MISSING_KERNELS=""
 
 WORKDIR /src
 COPY kernels/*.cl kernels/*.h kernels/build_all.sh ./kernels/
@@ -70,7 +74,8 @@ RUN set -eux; \
         fi; \
     fi; \
     if [ "${used_pack}" -eq 0 ]; then \
-        bash kernels/build_all.sh; \
+        KERNEL_DEVS="${KERNEL_DEVS}" KERNEL_GATE_FREE_DEVS="${KERNEL_GATE_FREE_DEVS}" \
+        ALLOW_MISSING_KERNELS="${ALLOW_MISSING_KERNELS}" bash kernels/build_all.sh; \
     fi; \
     count="$(ls -1 kernels/*.bin kernels/*.spv 2>/dev/null | wc -l)"; \
     test "${count}" -ge 105

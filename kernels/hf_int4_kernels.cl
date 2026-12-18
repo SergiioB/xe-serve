@@ -6,6 +6,10 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
 
+// DG2/Xe1: no LSC 2-D block reads; the header shims the builtins.
+#include "dg2_block_io.h"
+#include "dg2_dpas.h"
+
 // =========================================================================
 // 1. IN-REGISTER 128-POINT FWHT ACROSS 16 SUBGROUP LANES (8 floats/lane)
 // =========================================================================
@@ -569,8 +573,12 @@ DEFINE_HF_DPAS_TALL(hf_dpas_m128_n16_wg8, 128, 1,  8, 2, 8)
 //     - Handles arbitrary M, any N % 16 == 0 (including odd N/16), any K % 64 == 0
 // =========================================================================
 typedef ushort hf_ushort64 __attribute__((ext_vector_type(64)));
+#if !defined(XE_TARGET_DG2)
 hf_ushort64 __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
+#endif
+#if !defined(XE_TARGET_DG2)
 uint8       __builtin_IB_subgroup_block_read_flat_u32_m8k16v1(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
+#endif
 
 inline int hf_s8_from_u4(const uint nib4, const ushort u) {
     return as_int((nib4 * (uint)u + (0x80808080u - (uint)u * 0x08080808u)) ^ 0x80808080u);
@@ -591,6 +599,7 @@ inline ushort2 hf_load_u4x2_safe(global const ushort* row, const int N, const in
     return (ushort2)((c0 < N) ? row[c0] : (ushort)0, (c1 < N) ? row[c1] : (ushort)0);
 }
 
+#if !defined(XE_TARGET_DG2) // flat LSC block read: Xe2 only
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void hf_dpas_m256_n256(
     global const char*   A_i8,
@@ -740,6 +749,7 @@ kernel void hf_dpas_m256_n256(
     HF_256_ST2(c4, d4, 32); HF_256_ST2(c5, d5, 40); HF_256_ST2(c6, d6, 48); HF_256_ST2(c7, d7, 56);
     #undef HF_256_ST2
 }
+#endif // !XE_TARGET_DG2
 #endif // HF_INT4_DECODE128_ONLY
 
 // =========================================================================

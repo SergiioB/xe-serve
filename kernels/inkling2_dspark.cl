@@ -6,6 +6,10 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 
+// DG2/Xe1: Xe2 SG16 DPAS builtins are FMA-emulated on DG2.
+#include "dg2_block_io.h"
+#include "dg2_dpas.h"
+
 // ============================================================================
 // Inkling-2-Mini Native Built-in DSpark (DFlare 3L + MarkovRNNHead) Xe2 Kernels
 // Zero spills, Graph-Replayable (meta_ptr), INT8 Draft Head & Folded Markov!
