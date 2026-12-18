@@ -34,6 +34,7 @@ namespace xe2 {
 
 // Split-D mHC mixes (dsv41_hc_mix_split_p1/p2): G = 32 work-groups fills all 32 Xe2 cores even at 1 row.
 constexpr uint32_t kDsHcSplitG = 32;
+constexpr uint32_t kDsHcSplitMaxG = 64;
 constexpr int kDsHcMixVals = 25;
 constexpr int kDsHcSplitMaxRows = 16;
 
@@ -460,7 +461,9 @@ void* DeepseekV41Model::buf(const char* name, size_t bytes, bool lendable) {
         buf_fast_[name] = &it->second;
         return it->second.p;
     }
+    size_t old_bytes = 0;
     if (it != scratch_.end()) {
+        old_bytes = it->second.bytes;
         if (use_bcs_) rt_->sync_bcs();
         rt_->sync();
         exl3_prep_ = Exl3PrepState{};   // the rotated-input scratch may be the buffer replaced here
@@ -487,7 +490,15 @@ void* DeepseekV41Model::buf(const char* name, size_t bytes, bool lendable) {
         }
         it->second = ScratchBuf{};   // keep entry in place so buf_fast_ pointers stay valid
     }
-    ScratchBuf b{nullptr, bytes, false};
+    size_t alloc_bytes = bytes;
+    if (!lendable) {
+        if (old_bytes > 0) {
+            alloc_bytes = std::max(bytes, std::min<size_t>(old_bytes * 2u, bytes + (size_t)(4u << 20)));
+        } else if (bytes < 65536u) {
+            alloc_bytes = 65536u;
+        }
+    }
+    ScratchBuf b{nullptr, alloc_bytes, false};
     if (lendable && loan_.base) {
         for (size_t hi = 0; hi < loan_.holes.size(); ++hi) {
             const size_t h_off = loan_.holes[hi].first, h_end = h_off + loan_.holes[hi].second;
@@ -517,7 +528,7 @@ void* DeepseekV41Model::buf(const char* name, size_t bytes, bool lendable) {
             }
         }
     }
-    if (!b.p) b.p = rt_->alloc_device(bytes, 256);   // freed on regrow, by drop_scratch() and in the destructor
+    if (!b.p) b.p = rt_->alloc_device(b.bytes, 256);   // freed on regrow, by drop_scratch() and in the destructor
     vram_hwm_ = std::max<uint64_t>(vram_hwm_, rt_->alloc_device_bytes_);
     ScratchBuf& slot = scratch_[name];   // in place: front-cache pointers to this entry stay valid
     slot = b;
@@ -626,8 +637,8 @@ uint64_t ds_scratch_bound_bytes(const DsScratchParams& p) {
     // stream state: ids, pm_a/pm_b, h (updated in place), window index, mHC mixes, x_a/x_n/x_sub
     b += s * (4 + hc * 8 + hc * H * 2 + win * 4 + 176 + 3 * H * 2);
     // Split-D mHC partials [16, 32, 25] FP32 (verify/backbone) + [8, 32, 25] FP32 (DSpark block).
-    b += (uint64_t)kDsHcSplitMaxRows * kDsHcSplitG * (uint64_t)kDsHcMixVals * 4 +
-         (uint64_t)8 * kDsHcSplitG * (uint64_t)kDsHcMixVals * 4;
+    b += (uint64_t)kDsHcSplitMaxRows * kDsHcSplitMaxG * (uint64_t)kDsHcMixVals * 4 +
+         (uint64_t)8 * kDsHcSplitMaxG * (uint64_t)kDsHcMixVals * 4;
     // A later prefill chunk may hold both window tables: layers that continue their ring, and decoder layers a YOCO row
     // plan starts inside it. Not at verify size: the non-loan headroom stays as it was, and two tables of at most
     // kMaxVerify rows fit the slack below.
@@ -1475,6 +1486,7 @@ void DeepseekV41Model::init(const std::string& model_dir) {
             const bool p2 = try_K("dsv41_hc_mix_split_p2") != nullptr;
             hc_split_ = p1 && p2;
         }
+        moe_host_meta_ = !(std::getenv("XE_MOE_HOST_META") && std::string(std::getenv("XE_MOE_HOST_META")) == "0");
         if (cfg_.is_exl3) load_exl3_kernels();
         use_bcs_ = rt_->init_copy_engine(kCopyEvents);
         {
@@ -4107,6 +4119,21 @@ void DeepseekV41Model::ds_linear_bf16in(const void* x, const DsLin& w, void* y, 
     }
 }
 void DeepseekV41Model::bf16_linear(const void* x, const void* w, void* y, int M, int N, int Kd, bool out_f32) {
+    static const bool use_bf16_sm8 = !(std::getenv("XE_BF16_SM8") && std::string(std::getenv("XE_BF16_SM8")) == "0");
+    // BF16 stores matched dsv41_bf16_linear_xmx on the decode shapes; FP32 stores did not.
+    // Compressor wkv/wgate request FP32, so those stay on the XMX path.
+    if (use_bf16_sm8 && !out_f32 && M >= 1 && M <= kMaxVerify && N <= 512 && (Kd % 4 == 0)) {
+        if (auto k = rt_->try_get_kernel(mod_, "dsv41_bf16_linear_sm8")) {
+            const size_t y_elem = out_f32 ? 4u : 2u;
+            for (int r0 = 0; r0 < M; r0 += 8) {
+                const int rm = std::min(8, M - r0);
+                const void* xr = static_cast<const uint8_t*>(x) + (size_t)r0 * (size_t)Kd * 2u;
+                void* yr = static_cast<uint8_t*>(y) + (size_t)r0 * (size_t)N * y_elem;
+                rt_->launch(k, (uint32_t)N, 1u, 1u, 256u, 1u, 1u, xr, w, yr, rm, N, Kd, Kd, out_f32 ? 1 : 0);
+            }
+            return;
+        }
+    }
     // M >= 1 keeps serial decode (M = 1) and verify / draft (M = 2..16) on the same XMX arithmetic (ndiff = 0).
     const int xmx_min_m = xmx_small_ ? 1 : 8;
     if (M >= xmx_min_m && (Kd % 16 == 0)) {
@@ -4732,12 +4759,13 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
     const auto tm0 = pclock::now();
     const TierCounters tc0 = tc_;
 
-    void* d_idx = buf("moe_idx", n_fetch * 4);
-    void* d_w = buf("moe_w", n_fetch * 4);
+    const bool host_meta = moe_host_meta_ && S <= 16 && phase != DsExecPhase::Prefill;
+    void* d_idx = host_meta ? static_cast<void*>(h_router_idx_) : buf("moe_idx", n_fetch * 4);
+    void* d_w = host_meta ? static_cast<void*>(h_router_w_) : buf("moe_w", n_fetch * 4);
     // Logits kernel + top-k kernel (RTR_TK = 8 tokens per work-group); both pairs are bit-identical to
     // dsv41_router. Prefill (S > 16): RTR_M = 8 tokens, 64 experts per work-group, x chunk staged in local memory.
-    // Decode, verify and DSpark drafts (S <= 16): one sub-group per expert, 4 experts per work-group, every gate
-    // row read once for all S tokens (dsv41_router ran one work-group per token: S work-groups for the 3.9 MiB gate).
+    // Decode, verify and DSpark drafts (S <= 16): 1 subgroup per expert. The 4-way K-split
+    // changed the FP32 reduction order, so this path stays on dsv41_router_sm_logits.
     void* d_score = buf("moe_router_score", (size_t)S * (size_t)E * 4);
     if (S > 16) {
         rt_->launch(K("dsv41_router_mt_logits"), (uint32_t)((E + 63) / 64), (uint32_t)((S + 7) / 8), 1, 256, 1, 1,
@@ -4749,12 +4777,14 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
     rt_->launch(K("dsv41_router_mt_topk"), (uint32_t)((S + 7) / 8), 1, 1, 128, 1, 1, d_score, y.gate_b,
                 d_idx, d_w, S, E, k_fetch, use_cache_route ? 0 : (c.norm_topk ? 1 : 0),
                 use_cache_route ? 1.0f : c.route_scale);
-    // In-order CCS: the router kernels finish before the D2H, and the D2H before the barrier that signals router_ev_.
+    // In-order CCS: the router kernels finish before the D2H (or direct Host-USM write), before signaling router_ev_.
     // The host waits for that event, not for the list, so the shared expert queued behind the barrier runs on the GPU
     // while the host wakes up, groups the pairs and makes the experts resident. Every command queued before the barrier
     // has finished when it signals, which also retires the pinned pair tables of the previous layer.
-    rt_->d2h(h_router_idx_, d_idx, n_fetch * 4);
-    rt_->d2h(h_router_w_, d_w, n_fetch * 4);
+    if (!host_meta) {
+        rt_->d2h(h_router_idx_, d_idx, n_fetch * 4);
+        rt_->d2h(h_router_w_, d_w, n_fetch * 4);
+    }
     const bool cpu_cold_eligible =
         cpu_cold_pool_ != nullptr && is_layer_exl3 && ep.vram_idx && ep.host_idx &&
         phase != DsExecPhase::Prefill && S <= kExl3CpuColdMaxTokens && S <= kGroupedMoeMaxRows &&
@@ -5377,15 +5407,17 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
             h_moe_pw_[i] = 0.0f;
         }
     }
-    void* d_tok = (!is_layer_exl3 || S > 1 || grouped) ? buf("moe_tok", (size_t)P * 4) : nullptr;
-    void* d_pid = !is_layer_exl3 ? buf("moe_pid", (size_t)P * 4) : nullptr;
-    void* d_pw = buf("moe_pw", (size_t)P * 4);
-    void* d_ord = (!is_layer_exl3 || grouped || grouped_pre) ? buf("moe_ord", (size_t)P * 4) : nullptr;
-    // Persistent pinned host buffers -> safe async H2D without rt_->sync(), overlapping shared_expert & NVMe!
-    if (d_tok) rt_->h2d(d_tok, h_moe_tok_, (size_t)P * 4);
-    if (d_pid) rt_->h2d(d_pid, h_moe_pid_, (size_t)P * 4);
-    rt_->h2d(d_pw, h_moe_pw_, (size_t)P * 4);
-    if (d_ord) rt_->h2d(d_ord, h_moe_ord_, (size_t)P * 4);
+    void* d_tok = (!is_layer_exl3 || S > 1 || grouped) ? (host_meta ? static_cast<void*>(h_moe_tok_) : buf("moe_tok", (size_t)P * 4)) : nullptr;
+    void* d_pid = !is_layer_exl3 ? (host_meta ? static_cast<void*>(h_moe_pid_) : buf("moe_pid", (size_t)P * 4)) : nullptr;
+    void* d_pw = host_meta ? static_cast<void*>(h_moe_pw_) : buf("moe_pw", (size_t)P * 4);
+    void* d_ord = (!is_layer_exl3 || grouped || grouped_pre) ? (host_meta ? static_cast<void*>(h_moe_ord_) : buf("moe_ord", (size_t)P * 4)) : nullptr;
+    // Persistent pinned host buffers -> safe async H2D (or direct Host-USM pointer when host_meta is active).
+    if (!host_meta) {
+        if (d_tok) rt_->h2d(d_tok, h_moe_tok_, (size_t)P * 4);
+        if (d_pid) rt_->h2d(d_pid, h_moe_pid_, (size_t)P * 4);
+        rt_->h2d(d_pw, h_moe_pw_, (size_t)P * 4);
+        if (d_ord) rt_->h2d(d_ord, h_moe_ord_, (size_t)P * 4);
+    }
 
     if (prof_) prof_acc_.group += pms(tg0);
     std::vector<int>& slots = moe_slots_;
@@ -5411,10 +5443,10 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
             void* gp = buf("moe_gp", (size_t)P * I * 2);
             void* up = buf("moe_up", (size_t)P * I * 2);
             void* a_d = buf("moe_a_d", (size_t)P * I * 2);
-            void* d_slot = buf("moe_pslot", (size_t)P * 4);
-            void* d_grp = buf("moe_grp", (size_t)P * 3 * 4);
             int32_t* h_slot = h_moe_grp_;
             int32_t* h_grp = h_moe_grp_ + P;
+            void* d_slot = host_meta ? static_cast<void*>(h_slot) : buf("moe_pslot", (size_t)P * 4);
+            void* d_grp = host_meta ? static_cast<void*>(h_grp) : buf("moe_grp", (size_t)P * 3 * 4);
             int split_wi = 0;
             for (size_t w0 = 0; w0 < experts.size();) {
                 const size_t w1 = (n_split_waves > 0 && split_wi < n_split_waves)
@@ -5446,8 +5478,10 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
                 }
                 void* d_slot_w = (uint8_t*)d_slot + (size_t)pa * 4;
                 void* d_grp_w = (uint8_t*)d_grp + 3 * w0 * 4;
-                rt_->h2d(d_slot_w, h_slot + pa, (size_t)np * 4);
-                rt_->h2d(d_grp_w, h_grp + 3 * w0, (size_t)ng * 3 * 4);
+                if (!host_meta) {
+                    rt_->h2d(d_slot_w, h_slot + pa, (size_t)np * 4);
+                    rt_->h2d(d_grp_w, h_grp + 3 * w0, (size_t)ng * 3 * 4);
+                }
                 void* a_g_w = (uint8_t*)a_g + (size_t)pa * H * 2;
                 void* a_u_w = (uint8_t*)a_u + (size_t)pa * H * 2;
                 const size_t routed_begin = rt_->ts_cursor_;
@@ -6778,7 +6812,7 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
     void* xn = buf("x_n", n_in * H * 2);
     void* sub = buf("x_sub", n_in * H * 2);
     // Split-D mHC partials [rows, 32, 25] FP32 for the <= 16-row decode / verify split path (51.2 KiB).
-    void* hc_part = hc_split_ ? buf("hc_split", (size_t)kDsHcSplitMaxRows * kDsHcSplitG * kDsHcMixVals * 4) : nullptr;
+    void* hc_part = hc_split_ ? buf("hc_split", (size_t)kDsHcSplitMaxRows * kDsHcSplitMaxG * kDsHcMixVals * 4) : nullptr;
 
     void* d_mean_pm = nullptr;
     void* d_mean_tmp = nullptr;
@@ -6919,11 +6953,28 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
         auto th0 = pclock::now();
         auto mix = [&](void* fn, void* scale, void* base, void* pre, void* post, void* comb) {
             if (hc_split_ && Sq > 0 && Sq <= kDsHcSplitMaxRows) {
-                // All decode, verify and DSpark row counts (1..16): split across all 32 Xe2 cores, bit-exact.
-                rt_->launch(K("dsv41_hc_mix_split_p1"), kDsHcSplitG, (uint32_t)Sq, 1, 256, 1, 1,
-                            h_q, fn, hc_part, hcH, (int)kDsHcSplitG);
+                static const bool use_hc_b8 = std::getenv("XE_HC_BATCH") && std::string(std::getenv("XE_HC_BATCH")) == "1";
+                int hc_g = (int)kDsHcSplitG;
+                if (use_hc_b8 && (hcH % 4 == 0)) {
+                    if (auto kb8 = rt_->try_get_kernel(mod_, "dsv41_hc_mix_split_p1_b8")) {
+                        hc_g = (int)kDsHcSplitG;
+                        for (int t0 = 0; t0 < Sq; t0 += 8) {
+                            const int tr = std::min(8, Sq - t0);
+                            const void* h_qr = static_cast<const uint8_t*>(h_q) + (size_t)t0 * (size_t)hcH * 2u;
+                            void* part_r = static_cast<uint8_t*>(hc_part) + (size_t)t0 * (size_t)hc_g * (size_t)kDsHcMixVals * 4u;
+                            rt_->launch(kb8, (uint32_t)hc_g, 1u, 1u, 256u, 1u, 1u,
+                                        h_qr, fn, part_r, hcH, hc_g, tr);
+                        }
+                    } else {
+                        rt_->launch(K("dsv41_hc_mix_split_p1"), kDsHcSplitG, (uint32_t)Sq, 1, 256, 1, 1,
+                                    h_q, fn, hc_part, hcH, (int)kDsHcSplitG);
+                    }
+                } else {
+                    rt_->launch(K("dsv41_hc_mix_split_p1"), kDsHcSplitG, (uint32_t)Sq, 1, 256, 1, 1,
+                                h_q, fn, hc_part, hcH, (int)kDsHcSplitG);
+                }
                 rt_->launch(K("dsv41_hc_mix_split_p2"), (uint32_t)Sq, 1, 1, 32, 1, 1,
-                            hc_part, scale, base, pre, post, comb, hcH, c.norm_eps, c.hc_eps, c.sinkhorn, (int)kDsHcSplitG);
+                            hc_part, scale, base, pre, post, comb, hcH, c.norm_eps, c.hc_eps, c.sinkhorn, hc_g);
             } else if (Sq >= 4)
                 rt_->launch(K("dsv41_hc_mix_sinkhorn_x4"), (uint32_t)((Sq + 3) / 4), 1, 1, 256, 1, 1,
                             h_q, fn, scale, base, pre, post, comb, hcH, c.norm_eps, c.hc_eps, c.sinkhorn, Sq);
@@ -7350,14 +7401,32 @@ void DeepseekV41Model::dspark_propose(int next_tok, int n_acc, int acc_start_pos
     void* lg = buf("ds_logits", (size_t)B * V * 4);
     // Split-D mHC partials for the draft block rows (all 32 Xe2 cores, bit-exact).
     void* hc_part = (hc_split_ && B > 0 && B <= kDsHcSplitMaxRows)
-        ? buf("ds_hc_split", (size_t)B * kDsHcSplitG * kDsHcMixVals * 4) : nullptr;
+        ? buf("ds_hc_split", (size_t)B * kDsHcSplitMaxG * kDsHcMixVals * 4) : nullptr;
     void* d_conf_out = read_conf ? buf("ds_xcol_dot", (size_t)B * 4) : nullptr;
     auto mix = [&](void* hcur, void* fn_, void* scale_, void* base_, void* pre_, void* post_, void* comb_) {
         if (hc_split_ && B > 0 && B <= kDsHcSplitMaxRows) {
-            rt_->launch(K("dsv41_hc_mix_split_p1"), kDsHcSplitG, (uint32_t)B, 1, 256, 1, 1,
-                        hcur, fn_, hc_part, hcH, (int)kDsHcSplitG);
+            static const bool use_hc_b8 = std::getenv("XE_HC_BATCH") && std::string(std::getenv("XE_HC_BATCH")) == "1";
+            int hc_g = (int)kDsHcSplitG;
+            if (use_hc_b8 && (hcH % 4 == 0)) {
+                if (auto kb8 = rt_->try_get_kernel(mod_, "dsv41_hc_mix_split_p1_b8")) {
+                    hc_g = (int)kDsHcSplitG;
+                    for (int t0 = 0; t0 < B; t0 += 8) {
+                        const int tr = std::min(8, B - t0);
+                        const void* h_qr = static_cast<const uint8_t*>(hcur) + (size_t)t0 * (size_t)hcH * 2u;
+                        void* part_r = static_cast<uint8_t*>(hc_part) + (size_t)t0 * (size_t)hc_g * (size_t)kDsHcMixVals * 4u;
+                        rt_->launch(kb8, (uint32_t)hc_g, 1u, 1u, 256u, 1u, 1u,
+                                    h_qr, fn_, part_r, hcH, hc_g, tr);
+                    }
+                } else {
+                    rt_->launch(K("dsv41_hc_mix_split_p1"), kDsHcSplitG, (uint32_t)B, 1, 256, 1, 1,
+                                hcur, fn_, hc_part, hcH, (int)kDsHcSplitG);
+                }
+            } else {
+                rt_->launch(K("dsv41_hc_mix_split_p1"), kDsHcSplitG, (uint32_t)B, 1, 256, 1, 1,
+                            hcur, fn_, hc_part, hcH, (int)kDsHcSplitG);
+            }
             rt_->launch(K("dsv41_hc_mix_split_p2"), (uint32_t)B, 1, 1, 32, 1, 1,
-                        hc_part, scale_, base_, pre_, post_, comb_, hcH, c.norm_eps, c.hc_eps, c.sinkhorn, (int)kDsHcSplitG);
+                        hc_part, scale_, base_, pre_, post_, comb_, hcH, c.norm_eps, c.hc_eps, c.sinkhorn, hc_g);
         } else {
             rt_->launch(K("dsv41_hc_mix_sinkhorn"), (uint32_t)B, 1, 1, 256, 1, 1,
                         hcur, fn_, scale_, base_, pre_, post_, comb_, hcH, c.norm_eps, c.hc_eps, c.sinkhorn);

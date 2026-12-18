@@ -261,6 +261,10 @@ Limits (flag / env `XE_SERVE_RESPONSE_HISTORY_*`, range, default): `--response-h
 | `XE_QWEN4_PREFILL_STREAM` | Qwen4 / Qwen3.8-Flash-Next `180B` zero-Belady prefill tail-streaming (`1` default, `0` legacy LRU): streams prefill misses through probation slots without evicting hot decode experts |
 | `XE_DSV41_TS_CALL` | DeepSeek-V4.1 profiling: `1` with `XE_SERVE_TS_PROFILE=1` prints GPU busy time, idle gaps and host prologue for each stage call |
 | `XE_SERVE_TS_MBU_GBPS` | With `XE_SERVE_TS_PROFILE=1`, set a positive reference bandwidth in decimal GB/s (`0` default, off). Prints [single-row projection weight bandwidth](EXL3-CONVERSION-GUIDE.md#projection-bandwidth), not hardware traffic counters. |
+| `XE_SERVE_TS_GAPS` | `1` with `XE_SERVE_TS_PROFILE=1`: after the per-kernel table, print inter-kernel GPU gaps under `50 ms` as `prev -> next` pairs. Default off |
+| `XE_MOE_HOST_META` | DeepSeek-V4.1 MoE: default on. Router token/expert metadata stays in host USM and the matching H2D copies are skipped; `0` restores the device copies |
+| `XE_HC_BATCH` | DeepSeek-V4.1 hyper-connections: default off. `1` runs bit-exact `dsv41_hc_mix_split_p1_b8` in `8`-row chunks at `G = 32` for `Sq = 1..16`. The default keeps the per-token split |
+| `XE_BF16_SM8` | DeepSeek-V4.1 BF16 linear: default on for BF16 output, `M = 1..16`, `N <= 512`, `K` divisible by `4` when `dsv41_bf16_linear_sm8` is present; `0` keeps the previous kernel. FP32 output stays on the XMX kernel |
 | `XE_HC_G32` | Qwen4 INT8 group-32 Hyper-Connections (`1` default; set `0` on native Arc B580 to recover `~5%` MTP-K2 decode speed while keeping `ndiff = 0`) |
 | `XE_GDN_SSTATE` | `fp32` (default) or `bf16`: Qwen4 recurrent state `60 → 30 MiB/slot` |
 | `XE_API_KEY`, `XE_SERVE_API_KEY`; `XE_NO_UPDATE_CHECK`, `XE_SERVE_NO_UPDATE_CHECK`; `XE_COMPACT_THRESHOLD` | Auth key when `--api-key` is absent (`XE_API_KEY` wins); opt out of update checks (`DO_NOT_TRACK`, `CI` too); soft compaction threshold (`--compact-threshold`) |

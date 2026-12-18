@@ -612,6 +612,7 @@ private:
     // dsv41_hc_mix_sinkhorn). The split keeps the reference lane and sub-group reduction order, so pre, post and comb
     // are bit-identical.
     bool hc_split_ = true;
+    bool moe_host_meta_ = true;
     // XE_DSV41_XMX_SMALL (0|1, default 1): Xe2 XMX for M = 1..7 in bf16_linear (e_wkv, lm_head) and indexer_score;
     // 0 restores the scalar path below 8 rows.
     bool xmx_small_ = true;
