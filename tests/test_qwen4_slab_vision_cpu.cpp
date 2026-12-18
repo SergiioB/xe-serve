@@ -175,12 +175,50 @@ void test_mrope_prev_coords() {
     CHECK(throws_containing([&] { (void)q4_slab_vision_extend_context(ctx, 9); }, "shorter"));
 }
 
+void test_vision_cache_eligibility_helpers() {
+    const Qwen4ImageKey k1 = make_key(1, 10, 4, 4, 4);
+    const Qwen4ImageKey k2 = make_key(2, 40, 6, 4, 6);
+    const std::vector<Qwen4ImageKey> two = {k1, k2};
+    const std::vector<Qwen4ImageKey> one = {k1};
+    Qwen4ImageKey k1_zero = k1;
+    k1_zero.grid_h = 0;
+
+    CHECK(q4_slab_vision_cache_exact_eligible(two, two, 100));
+    CHECK(q4_slab_vision_cache_exact_eligible(two, two, 46));
+    CHECK(!q4_slab_vision_cache_exact_eligible(two, two, 45));
+    CHECK(!q4_slab_vision_cache_exact_eligible(two, one, 100));
+    CHECK(!q4_slab_vision_cache_exact_eligible(two, two, 0));
+    CHECK(!q4_slab_vision_cache_exact_eligible({}, {}, 100));
+    CHECK(!q4_slab_vision_cache_exact_eligible(one, two, 100));
+
+    // Prefix: all request images must be identical to candidate images and contained in prefix.
+    const std::vector<Qwen4ImageKey> changed_pos = {k1, make_key(2, 41, 6, 4, 6)};
+    const std::vector<Qwen4ImageKey> changed_digest = {k1, make_key(3, 40, 6, 4, 6)};
+    const std::vector<Qwen4ImageKey> swapped = {make_key(2, 10, 4, 4, 4), make_key(1, 40, 6, 4, 6)};
+    const std::vector<Qwen4ImageKey> after_prefix = {k1, k2, make_key(4, 120, 4, 4, 4)};
+    CHECK(q4_slab_vision_cache_prefix_eligible(two, two, 46, 100));
+    CHECK(q4_slab_vision_cache_prefix_eligible(two, two, 50, 100));
+    CHECK(!q4_slab_vision_cache_prefix_eligible(two, two, 45, 100)); // k2 crosses prefix
+    CHECK(!q4_slab_vision_cache_prefix_eligible(two, two, 10, 100)); // k1 crosses prefix
+    CHECK(!q4_slab_vision_cache_prefix_eligible(two, two, 100, 100)); // not strict
+    CHECK(!q4_slab_vision_cache_prefix_eligible(two, two, 0, 100));
+    CHECK(!q4_slab_vision_cache_prefix_eligible(two, changed_pos, 100, 100));
+    CHECK(!q4_slab_vision_cache_prefix_eligible(two, changed_digest, 100, 100));
+    CHECK(!q4_slab_vision_cache_prefix_eligible(two, swapped, 100, 100));
+    CHECK(!q4_slab_vision_cache_prefix_eligible(two, after_prefix, 100, 150)); // new image after prefix
+    CHECK(!q4_slab_vision_cache_prefix_eligible(two, {}, 100, 100));
+    CHECK(!q4_slab_vision_cache_prefix_eligible({}, two, 100, 100));
+    const std::vector<Qwen4ImageKey> zero_grid = {k1_zero};
+    CHECK(!q4_slab_vision_cache_prefix_eligible(two, zero_grid, 100, 100));
+}
+
 } // namespace
 
 int main() {
     test_residency_and_reserve();
     test_image_keys_and_live_suffix();
     test_mrope_prev_coords();
+    test_vision_cache_eligibility_helpers();
     std::printf("test_qwen4_slab_vision_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

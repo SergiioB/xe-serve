@@ -111,6 +111,29 @@ inline bool q4_slab_vision_live_suffix_eligible(
     return true;
 }
 
+// Vision snapshot cache eligibility (host-only, shared with CPU tests):
+//   - exact: cached and request image keys are identical and every image span lies
+//     within the prompt (so no new/changed image can be restored under a stale key).
+//   - prefix: candidate tokens are a strict prefix of the request (prefix < n_prompt),
+//     cached image keys equal all request image keys, and every image is fully
+//     contained in the cached prefix (no image span crosses/after the boundary).
+inline bool q4_slab_vision_cache_exact_eligible(std::span<const Qwen4ImageKey> cached_images,
+                                                std::span<const Qwen4ImageKey> request_images,
+                                                int n_prompt) {
+    if (n_prompt <= 0 || request_images.empty()) return false;
+    if (!q4_slab_vision_keys_equal(cached_images, request_images)) return false;
+    return q4_slab_vision_images_covered(request_images, n_prompt);
+}
+
+inline bool q4_slab_vision_cache_prefix_eligible(std::span<const Qwen4ImageKey> cached_images,
+                                                 std::span<const Qwen4ImageKey> request_images,
+                                                 int prefix_len, int n_prompt) {
+    if (prefix_len <= 0 || prefix_len >= n_prompt) return false;
+    if (request_images.empty()) return false;
+    if (!q4_slab_vision_keys_equal(cached_images, request_images)) return false;
+    return q4_slab_vision_images_covered(request_images, prefix_len);
+}
+
 inline int q4_slab_mrope_pool_prev_pos(int pos0) {
     if (pos0 < 0) {
         throw std::runtime_error("Fail-closed: mRoPE previous position must be non-negative");

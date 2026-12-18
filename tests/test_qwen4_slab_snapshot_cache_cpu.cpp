@@ -1461,6 +1461,7 @@ void clear_cache_env() {
         "XE_KV_SLAB_SNAPSHOT_CACHE_OVERLAP",
         "XE_KV_SLAB_SNAPSHOT_CACHE_SYSTEM_MAP", "XE_KV_SLAB_SNAPSHOT_CACHE_MAX_M1_SUFFIX",
         "XE_KV_SLAB_SNAPSHOT_CACHE_DELTA", "XE_KV_SLAB_SNAPSHOT_CACHE_DELTA_MAX_DEPTH",
+        "XE_KV_SLAB_SNAPSHOT_CACHE_VISION",
     };
     for (const char* n : names) ::unsetenv(n);
 }
@@ -3508,6 +3509,688 @@ void test_delta_preview_ticket_overlap() {
     }
 }
 
+
+Qwen4ImageKey make_vision_image(uint8_t digest_tag, int pos, int num_tokens, int gh = 4, int gw = 4) {
+    Qwen4ImageKey k;
+    k.digest.fill(0);
+    k.digest[0] = digest_tag;
+    k.digest[31] = static_cast<uint8_t>(digest_tag ^ 0x5au);
+    k.prompt_pos = pos;
+    k.num_tokens = num_tokens;
+    k.grid_h = gh;
+    k.grid_w = gw;
+    return k;
+}
+
+std::shared_ptr<Q4SlabSnapshot> make_vision_snap(const std::vector<int32_t>& tokens,
+                                                 const std::vector<Qwen4ImageKey>& images,
+                                                 uint8_t seed,
+                                                 Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched) {
+    std::shared_ptr<Q4SlabSnapshot> s;
+    if (tokens.size() >= (size_t)Q4CowBuf::kBlockTokens) {
+        s = make_cow_snap(tokens, seed, origin, 0);
+    } else {
+        s = make_snap(tokens, seed);
+        s->origin = origin;
+        s->prefill_split = 0;
+        s->pinned_base = false;
+    }
+    s->images = images;
+    return s;
+}
+
+Q4SlabSnapshotCacheConfig vision_disk_cfg(const std::string& dir, int mem_entries, size_t mem_bytes,
+                                          int disk_entries, size_t disk_bytes, bool sync = true) {
+    auto cfg = disk_cfg(dir, mem_entries, mem_bytes, disk_entries, disk_bytes, sync);
+    cfg.vision_cache = true;
+    return cfg;
+}
+
+std::vector<uint8_t> read_whole_file(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("read_whole_file failed: " + path);
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+void write_whole_file(const std::string& path, const std::vector<uint8_t>& data) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) throw std::runtime_error("write_whole_file failed: " + path);
+    out.write(reinterpret_cast<const char*>(data.data()), (std::streamsize)data.size());
+    if (!out) throw std::runtime_error("write_whole_file write failed: " + path);
+}
+
+void rewrite_vision_crcs(const std::string& path) {
+    auto data = read_whole_file(path);
+    if (data.size() < kQ4SlabVisionHeaderBytes) throw std::runtime_error("short vision file");
+    const uint64_t payload_bytes = (uint64_t)data.size() - kQ4SlabVisionHeaderBytes;
+    if (payload_bytes > (1ULL << 40)) throw std::runtime_error("huge vision file");
+    for (int i = 0; i < 8; ++i) data[64 + i] = (uint8_t)(payload_bytes >> (8 * i));
+    const uint32_t pcrc = xe_crc32c(data.data() + kQ4SlabVisionHeaderBytes, (size_t)payload_bytes, 0);
+    put_u32_le(data, 72, pcrc);
+    put_u32_le(data, 76, 0u);
+    const uint32_t hcrc = xe_crc32c(data.data(), kQ4SlabVisionHeaderBytes, 0);
+    put_u32_le(data, 76, hcrc);
+    write_whole_file(path, data);
+}
+
+void test_env_vision_parse() {
+    clear_cache_env();
+    {
+        auto e = q4_slab_snapshot_cache_env_from_env();
+        CHECK(!e.cache.vision_cache);
+    }
+    for (const char* val : {"0", "1"}) {
+        clear_cache_env();
+        ::setenv("XE_KV_SLAB_SNAPSHOT_CACHE_VISION", val, 1);
+        CHECK(throws_containing([] { (void)q4_slab_snapshot_cache_env_from_env(); },
+                                "requires XE_KV_SLAB_SNAPSHOT_CACHE=1"));
+    }
+    clear_cache_env();
+    ::setenv("XE_KV_SLAB_SNAPSHOT_CACHE_VISION", "2", 1);
+    CHECK(throws_containing([] { (void)q4_slab_snapshot_cache_env_from_env(); }, "must be 0 or 1"));
+    clear_cache_env();
+    ::setenv("XE_KV_SLAB_SNAPSHOT_CACHE", "1", 1);
+    {
+        auto e = q4_slab_snapshot_cache_env_from_env();
+        CHECK(!e.cache.vision_cache);
+    }
+    ::setenv("XE_KV_SLAB_SNAPSHOT_CACHE_VISION", "0", 1);
+    {
+        auto e = q4_slab_snapshot_cache_env_from_env();
+        CHECK(!e.cache.vision_cache);
+    }
+    ::setenv("XE_KV_SLAB_SNAPSHOT_CACHE_VISION", "1", 1);
+    {
+        auto e = q4_slab_snapshot_cache_env_from_env();
+        CHECK(e.cache.vision_cache);
+    }
+    for (const char* bad : {"true", "false", "2", "-1", " 1"}) {
+        ::setenv("XE_KV_SLAB_SNAPSHOT_CACHE_VISION", bad, 1);
+        CHECK(throws_containing([] { (void)q4_slab_snapshot_cache_env_from_env(); }, "must be 0 or 1"));
+    }
+    clear_cache_env();
+    {
+        const std::vector<int32_t> tok = delta_tokens(300, 600);
+        const std::vector<Qwen4ImageKey> imgs = {make_vision_image(1, 10, 20)};
+        auto snap = make_vision_snap(tok, imgs, 1);
+        auto cfg = mem_cfg(2, q4_slab_snapshot_cache_entry_bytes(*snap) * 4);
+        CHECK(!cfg.vision_cache);
+        Q4SlabSnapshotCache c(cfg);
+        CHECK(!c.vision_cache_enabled());
+        CHECK(throws_containing([&] { (void)c.store(snap, false); }, "disabled"));
+        CHECK(throws_containing([&] { (void)c.store_vision(snap, false); }, "disabled"));
+        CHECK(throws_containing([&] { (void)c.find_exact_vision(tok, imgs); }, "disabled"));
+        CHECK(throws_containing([&] { (void)c.find_longest_prefix_vision(tok, imgs); }, "disabled"));
+        CHECK(throws_containing([&] { (void)c.preview_exact_vision(tok, imgs); }, "disabled"));
+        CHECK(throws_containing([&] { (void)c.preview_longest_prefix_vision(tok, imgs); }, "disabled"));
+        cfg.vision_cache = true;
+        Q4SlabSnapshotCache vc(cfg);
+        CHECK(vc.vision_cache_enabled());
+        CHECK(vc.store(snap, false)); // generic store dispatches vision snapshots
+        CHECK(vc.find_exact_vision(tok, imgs) == snap);
+        CHECK(throws_containing([&] { (void)vc.store_vision(make_cow_snap(tok, 2), false); }, "image metadata"));
+    }
+}
+
+void test_vision_key_domains_and_format() {
+    const std::vector<int32_t> tok = delta_tokens(300, 700);
+    const Qwen4ImageKey ia = make_vision_image(1, 10, 20, 4, 4);
+    const Qwen4ImageKey ib = make_vision_image(2, 10, 20, 4, 6);
+    const std::vector<Qwen4ImageKey> imgs_a = {ia};
+    const std::vector<Qwen4ImageKey> imgs_b = {ib};
+    const std::vector<Qwen4ImageKey> two_ab = {ia, make_vision_image(3, 100, 12, 4, 4)};
+    const std::vector<Qwen4ImageKey> two_ba = {make_vision_image(3, 10, 20, 4, 4), make_vision_image(1, 100, 12, 4, 4)};
+
+    const Sha256Digest ka = q4_slab_snapshot_cache_key_vision(tok, imgs_a);
+    CHECK(sha256_hex(ka) == sha256_hex(q4_slab_snapshot_cache_key_vision(tok, imgs_a)));
+    CHECK(sha256_hex(ka) != sha256_hex(q4_slab_snapshot_cache_key_vision(tok, imgs_b)));
+    CHECK(sha256_hex(ka) != sha256_hex(q4_slab_snapshot_cache_key(tok)));
+    CHECK(sha256_hex(q4_slab_snapshot_cache_key_for_origin_vision(tok, imgs_a,
+                                                                  Q4SlabSnapshotOrigin::PrefillBatched)) !=
+          sha256_hex(q4_slab_snapshot_cache_key_for_origin_vision(tok, imgs_a,
+                                                                  Q4SlabSnapshotOrigin::SlabSerial)));
+    CHECK(sha256_hex(q4_slab_snapshot_cache_key_vision(tok, two_ab)) !=
+          sha256_hex(q4_slab_snapshot_cache_key_vision(tok, two_ba)));
+    CHECK(q4_slab_snapshot_cache_key_hex_vision(tok, imgs_a) == sha256_hex(ka));
+    CHECK(q4_slab_snapshot_cache_key_hex_for_origin_vision(tok, imgs_a,
+                                                           Q4SlabSnapshotOrigin::SlabSerial) != sha256_hex(ka));
+
+    const std::vector<Qwen4ImageKey> no_digest = {[&] {
+        Qwen4ImageKey k = ia;
+        k.digest.fill(0);
+        return k;
+    }()};
+    const std::vector<Qwen4ImageKey> overlap = {make_vision_image(1, 10, 20),
+                                                make_vision_image(2, 20, 20)};
+    const std::vector<Qwen4ImageKey> unordered = {make_vision_image(1, 100, 20),
+                                                  make_vision_image(2, 10, 20)};
+    const std::vector<Qwen4ImageKey> beyond = {make_vision_image(1, 290, 20)};
+    const std::vector<Qwen4ImageKey> bad_pos = {make_vision_image(1, -1, 20)};
+    const std::vector<Qwen4ImageKey> bad_num = {make_vision_image(1, 10, 0)};
+    const std::vector<Qwen4ImageKey> bad_grid = {make_vision_image(1, 10, 20, 0, 4)};
+    const std::vector<std::vector<Qwen4ImageKey>> bad_sets = {
+        {}, no_digest, overlap, unordered, beyond, bad_pos, bad_num, bad_grid};
+    for (const auto& set : bad_sets) {
+        CHECK(throws_containing([&] { (void)q4_slab_snapshot_cache_key_vision(tok, set); }, "Fail-closed"));
+        auto bad = make_vision_snap(tok, set, 1);
+        if (!set.empty()) {
+            CHECK(throws_containing([&] { q4_slab_snapshot_cache_validate(*bad); }, "Fail-closed"));
+        } else {
+            q4_slab_snapshot_cache_validate(*bad); // images empty is a valid text snapshot
+        }
+    }
+
+    TempDir td;
+    const std::string path = td.path + "/snap.q4sv";
+    auto snap = make_vision_snap(tok, imgs_a, 7);
+    save_q4_slab_snapshot_vision(path, *snap);
+    CHECK((int)std::filesystem::file_size(path) == (int)q4_slab_snapshot_vision_file_bytes(*snap));
+    {
+        auto raw = read_whole_file(path);
+        CHECK(raw.size() >= kQ4SlabVisionHeaderBytes);
+        CHECK(std::memcmp(raw.data(), "Q4SV1", 5) == 0);
+        CHECK(slab_snapshot_cache_detail::get_u32_local(raw.data(), 8) == 1u);
+        CHECK(slab_snapshot_cache_detail::get_u32_local(raw.data(), 12) == 512u);
+        CHECK(slab_snapshot_cache_detail::get_u32_local(raw.data(), 88) == 1u);
+        CHECK(slab_snapshot_cache_detail::get_u32_local(raw.data(), 92) == 48u);
+        bool reserved_zero = true;
+        for (size_t i = 96; i < kQ4SlabVisionHeaderBytes; ++i) reserved_zero &= (raw[i] == 0u);
+        CHECK(reserved_zero);
+    }
+    auto loaded = load_q4_slab_snapshot_vision(path);
+    CHECK(loaded.tokens == snap->tokens);
+    CHECK(loaded.prefill_logits == snap->prefill_logits);
+    CHECK(loaded.images == snap->images);
+    CHECK(loaded.origin == Q4SlabSnapshotOrigin::PrefillBatched);
+    CHECK(loaded.prefill_split == 0 && !loaded.pinned_base && !loaded.has_mtp);
+    CHECK(loaded.snap.len == snap->snap.len && loaded.snap.bytes() == snap->snap.bytes());
+    {
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        CHECK(fd >= 0);
+        auto meta = read_q4_slab_vision_meta_from_fd(fd, path);
+        ::close(fd);
+        CHECK(meta.header.image_count == 1 && meta.header.images_bytes == 48);
+        CHECK(meta.images == snap->images);
+        CHECK(meta.tokens == snap->tokens);
+    }
+    const std::string path1 = td.path + "/snap1.q4sv";
+    auto snap1 = make_vision_snap(tok, imgs_a, 7, Q4SlabSnapshotOrigin::SlabSerial);
+    save_q4_slab_snapshot_vision(path1, *snap1);
+    auto loaded1 = load_q4_slab_snapshot_vision(path1);
+    CHECK(loaded1.origin == Q4SlabSnapshotOrigin::SlabSerial);
+    CHECK(loaded1.tokens == tok && loaded1.images == imgs_a);
+
+    {
+        auto s = make_vision_snap(tok, no_digest, 1);
+        CHECK(throws_containing([&] { save_q4_slab_snapshot_vision(td.path + "/bad.q4sv", *s); }, "image metadata"));
+        auto s2 = make_vision_snap(tok, imgs_a, 1);
+        s2->pinned_base = true;
+        CHECK(throws_containing([&] { save_q4_slab_snapshot_vision(td.path + "/bad.q4sv", *s2); }, "pinned"));
+        s2->pinned_base = false;
+        s2->prefill_split = 64;
+        CHECK(throws_containing([&] { save_q4_slab_snapshot_vision(td.path + "/bad.q4sv", *s2); }, "prefill_split"));
+        s2->prefill_split = 0;
+        s2->origin = static_cast<Q4SlabSnapshotOrigin>(2);
+        CHECK(throws_containing([&] { save_q4_slab_snapshot_vision(td.path + "/bad.q4sv", *s2); }, "origin"));
+        s2->origin = Q4SlabSnapshotOrigin::PrefillBatched;
+        s2->prefill_logits.pop_back();
+        CHECK(throws_containing([&] { save_q4_slab_snapshot_vision(td.path + "/bad.q4sv", *s2); }, "logits"));
+        auto s3 = make_vision_snap(tok, imgs_a, 1);
+        s3->has_mtp = true;
+        CHECK(throws_containing([&] { save_q4_slab_snapshot_vision(td.path + "/bad.q4sv", *s3); }, "MTP"));
+    }
+    {
+        auto s = make_vision_snap(tok, imgs_a, 3);
+        CHECK(throws_containing([&] { save_q4_slab_snapshot(td.path + "/legacy.q4sl", *s); }, "image metadata"));
+        Q4SlabDeltaParentInfo pi;
+        pi.parent_key = q4_slab_snapshot_cache_key(delta_tokens(10, 1));
+        pi.parent_token_count = 10;
+        pi.shared_full_blocks = 0;
+        pi.chain_depth = 1;
+        CHECK(throws_containing([&] {
+            save_q4_slab_snapshot_delta(td.path + "/legacy.q4sld", *s, pi, delta_tokens(10, 1));
+        }, "image metadata"));
+        auto text = make_snap(tok, 4);
+        save_q4_slab_snapshot(td.path + "/text.q4sl", *text);
+        auto lt = load_q4_slab_snapshot(td.path + "/text.q4sl");
+        CHECK(lt.images.empty() && lt.tokens == tok);
+    }
+
+    auto corrupted = [&](const std::string& what, auto mutator, bool recalc, const std::string& needle) {
+        const std::string cp = td.path + "/corrupt_" + what + ".q4sv";
+        save_q4_slab_snapshot_vision(cp, *snap);
+        auto raw = read_whole_file(cp);
+        mutator(raw);
+        write_whole_file(cp, raw);
+        if (recalc) rewrite_vision_crcs(cp);
+        CHECK(throws_containing([&] { (void)load_q4_slab_snapshot_vision(cp); }, needle));
+    };
+    corrupted("magic", [](auto& r) { r[0] = 'X'; }, false, "bad magic");
+    corrupted("version", [](auto& r) { put_u32_le(r, 8, 2); }, false, "unsupported version");
+    corrupted("hcrc", [](auto& r) { r[16] ^= 1; }, false, "header CRC");
+    corrupted("flags", [](auto& r) { put_u32_le(r, 60, 0); }, true, "flags");
+    corrupted("pinned", [](auto& r) { r[81] = 1; }, true, "metadata flags");
+    corrupted("split", [](auto& r) { put_u32_le(r, 84, 64); }, true, "prefill_split");
+    corrupted("reserved", [](auto& r) { r[100] = 1; }, true, "reserved");
+    corrupted("imgcount", [](auto& r) { put_u32_le(r, 88, 0); }, true, "image_count");
+    corrupted("imgbytes", [](auto& r) { put_u32_le(r, 92, 64); }, true, "image metadata bytes");
+    corrupted("truncated", [](auto& r) { r.resize(r.size() / 2); }, false, "Fail-closed");
+    corrupted("appended", [](auto& r) { r.push_back(0); }, false, "file size");
+    {
+        const std::string cp = td.path + "/corrupt_meta_digest.q4sv";
+        save_q4_slab_snapshot_vision(cp, *snap);
+        auto raw = read_whole_file(cp);
+        for (size_t i = 0; i < 32; ++i) raw[kQ4SlabVisionHeaderBytes + 8 + i] = 0;
+        write_whole_file(cp, raw);
+        rewrite_vision_crcs(cp);
+        CHECK(throws_containing([&] { (void)load_q4_slab_snapshot_vision(cp); }, "invalid image metadata"));
+        const int fd = ::open(cp.c_str(), O_RDONLY);
+        CHECK(fd >= 0);
+        CHECK(throws_containing([&] { (void)read_q4_slab_vision_meta_from_fd(fd, cp); }, "invalid image metadata"));
+        ::close(fd);
+    }
+    {
+        const std::string cp = td.path + "/corrupt_meta_overlap.q4sv";
+        auto s2 = make_vision_snap(tok, two_ab, 5);
+        save_q4_slab_snapshot_vision(cp, *s2);
+        auto raw = read_whole_file(cp);
+        const size_t rec1 = kQ4SlabVisionHeaderBytes + 8 + 48;
+        put_u32_le(raw, rec1 + 32, 10);
+        write_whole_file(cp, raw);
+        rewrite_vision_crcs(cp);
+        CHECK(throws_containing([&] { (void)load_q4_slab_snapshot_vision(cp); }, "invalid image metadata"));
+    }
+    {
+        const std::string cp = td.path + "/corrupt_payload.q4sv";
+        save_q4_slab_snapshot_vision(cp, *snap);
+        auto raw = read_whole_file(cp);
+        raw[kQ4SlabVisionHeaderBytes + 8 + 48 + 8 + 20] ^= 0x40;
+        write_whole_file(cp, raw);
+        CHECK(throws_containing([&] { (void)load_q4_slab_snapshot_vision(cp); }, "CRC"));
+    }
+}
+
+void test_vision_cache_memory_exact_prefix_and_budget() {
+    const std::vector<int32_t> base = delta_tokens(2050, 1000);
+    const Qwen4ImageKey ia = make_vision_image(1, 100, 256);
+    const Qwen4ImageKey ib = make_vision_image(2, 100, 256);
+    const std::vector<Qwen4ImageKey> imgs_a = {ia};
+    const std::vector<Qwen4ImageKey> imgs_b = {ib};
+    auto snap_a = make_vision_snap(base, imgs_a, 11);
+    auto snap_b = make_vision_snap(base, imgs_b, 12);
+    auto snap_a1 = make_vision_snap(base, imgs_a, 11, Q4SlabSnapshotOrigin::SlabSerial);
+    const size_t ent = std::max(q4_slab_snapshot_cache_entry_bytes(*snap_a),
+                                q4_slab_snapshot_cache_entry_bytes(*snap_b));
+    auto cfg = mem_cfg(4, ent * 8);
+    cfg.vision_cache = true;
+    Q4SlabSnapshotCache cache(cfg);
+    CHECK(cache.store_vision(snap_a, false));
+    CHECK(cache.find_exact_vision(base, imgs_a) == snap_a);
+    CHECK(cache.find_exact_vision(base, imgs_b) == nullptr);
+    CHECK(cache.find_exact(base) == nullptr);
+    CHECK(cache.find_longest_prefix(base.data(), (int)base.size(), 1).snapshot == nullptr);
+    std::vector<int32_t> ext = base;
+    ext.push_back(99);
+    ext.push_back(100);
+    auto pm = cache.find_longest_prefix_vision(ext, imgs_a, 1);
+    CHECK(pm.snapshot == snap_a && pm.prefix_len == (int)base.size());
+    CHECK(pm.images == imgs_a && pm.memory && pm.origin == Q4SlabSnapshotOrigin::PrefillBatched);
+    CHECK(pm.prefill_split == 0 && !pm.pinned_base);
+    CHECK(cache.find_longest_prefix_vision(ext, imgs_b, 1).snapshot == nullptr);
+    const std::vector<Qwen4ImageKey> imgs_a_plus = {ia, make_vision_image(5, 2050, 2)};
+    std::vector<int32_t> ext_img = ext;
+    ext_img.push_back(7);
+    CHECK(cache.find_longest_prefix_vision(ext_img, imgs_a_plus, 1).snapshot == nullptr);
+    CHECK(cache.find_longest_prefix_vision(ext, imgs_a, (int)base.size() + 1).snapshot == nullptr);
+    CHECK(cache.store_vision(snap_a1, false));
+    auto hit = cache.find_exact_vision(base, imgs_a);
+    CHECK(hit == snap_a && hit->origin == Q4SlabSnapshotOrigin::PrefillBatched);
+    cache.clear_memory();
+    CHECK(cache.store_vision(snap_a1, false));
+    auto hit1 = cache.find_exact_vision(base, imgs_a);
+    CHECK(hit1 == snap_a1 && hit1->origin == Q4SlabSnapshotOrigin::SlabSerial);
+    cache.clear_memory();
+    {
+        cfg.max_entries = 2;
+        cfg.max_bytes = ent * 8;
+        Q4SlabSnapshotCache ec(cfg);
+        CHECK(ec.store_vision(snap_a, false));
+        CHECK(ec.store_vision(snap_b, false));
+        CHECK(ec.memory_entries() == 2);
+        CHECK(ec.find_exact_vision(base, imgs_a) == snap_a); // touch A; B becomes LRU
+        CHECK(ec.store_vision(snap_a1, false));
+        CHECK(ec.memory_entries() == 2);
+        CHECK(ec.find_exact_vision(base, imgs_b) == nullptr);
+        auto h = ec.find_exact_vision(base, imgs_a);
+        CHECK(h == snap_a && h->origin == Q4SlabSnapshotOrigin::PrefillBatched);
+    }
+    cache.clear_memory();
+    {
+        cfg.max_entries = 4;
+        cfg.max_bytes = ent * 2 + ent / 2;
+        Q4SlabSnapshotCache bc(cfg);
+        CHECK(bc.store_vision(snap_a, false));
+        CHECK(bc.store_vision(snap_b, false));
+        CHECK(bc.memory_entries() == 2);
+        CHECK(bc.find_exact_vision(base, imgs_b) == snap_b); // touch B; A becomes LRU
+        CHECK(bc.store_vision(snap_a1, false));
+        CHECK(bc.memory_entries() == 2);
+        CHECK(bc.memory_bytes() <= cfg.max_bytes);
+        CHECK(bc.find_exact_vision(base, imgs_b) == snap_b);
+        auto h = bc.find_exact_vision(base, imgs_a);
+        CHECK(h == snap_a1 && h->origin == Q4SlabSnapshotOrigin::SlabSerial);
+        cfg.max_bytes = ent - 1;
+        Q4SlabSnapshotCache tiny(cfg);
+        CHECK(!tiny.store_vision(snap_a, false));
+        CHECK(tiny.memory_entries() == 0);
+        CHECK(!tiny.make_room_for(ent));
+    }
+}
+
+void test_vision_cache_disk_restart_delta_and_rollback() {
+    const std::vector<int32_t> vtok = delta_tokens(3100, 200);
+    const std::vector<Qwen4ImageKey> imgs = {make_vision_image(1, 100, 256)};
+    auto vsnap = make_vision_snap(vtok, imgs, 21);
+    const std::string vkey = q4_slab_snapshot_cache_key_hex_vision(vtok, imgs);
+    const size_t ent = q4_slab_snapshot_cache_entry_bytes(*vsnap);
+    TempDir td;
+    auto cfg = vision_disk_cfg(td.path, 4, ent * 32, 8, 64ULL << 20, true);
+    cfg.delta_enabled = true;
+    const std::vector<int32_t> pt = delta_tokens(2050, 100);
+    const std::vector<int32_t> ct = delta_tokens(3100, 100);
+    const std::string pk = q4_slab_snapshot_cache_key_hex(pt);
+    const std::string ck = q4_slab_snapshot_cache_key_hex_for_origin(ct, Q4SlabSnapshotOrigin::PrefillBatched);
+    {
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.store_vision(vsnap, true));
+        CHECK(std::filesystem::exists(td.path + "/" + vkey + ".q4sv"));
+        CHECK(!std::filesystem::exists(td.path + "/" + vkey + ".q4sl"));
+        CHECK(!std::filesystem::exists(td.path + "/" + vkey + ".q4sld"));
+        CHECK(cache.disk_entries() == 1 && cache.disk_vision_entries() == 1);
+        CHECK(cache.disk_full_entries() == 0 && cache.disk_delta_entries() == 0);
+        CHECK(cache.vision_disk_writes() == 1 && cache.full_disk_writes() == 0);
+        CHECK(cache.delta_disk_writes() == 0);
+        CHECK(cache.disk_vision_bytes() == q4_slab_snapshot_vision_file_bytes(*vsnap));
+        auto parent = make_cow_snap(pt, 11);
+        auto child = make_cow_snap(ct, 11);
+        CHECK(cache.store(parent, true));
+        CHECK(cache.store(child, true));
+        CHECK(std::filesystem::exists(td.path + "/" + pk + ".q4sl"));
+        CHECK(std::filesystem::exists(td.path + "/" + ck + ".q4sld"));
+        CHECK(cache.disk_entries() == 3);
+        CHECK(cache.disk_vision_entries() == 1 && cache.disk_full_entries() == 1 &&
+              cache.disk_delta_entries() == 1);
+        CHECK(cache.delta_disk_writes() == 1 && cache.full_disk_writes() == 1);
+        CHECK(cache.vision_disk_writes() == 1);
+    }
+    {
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.disk_entries() == 3);
+        CHECK(cache.disk_vision_entries() == 1 && cache.disk_vision_bytes() ==
+              q4_slab_snapshot_vision_file_bytes(*vsnap));
+        CHECK(cache.disk_full_entries() == 1 && cache.disk_delta_entries() == 1);
+        auto hit = cache.find_exact_vision(vtok, imgs);
+        CHECK(hit && hit->tokens == vtok && hit->images == imgs &&
+              hit->origin == Q4SlabSnapshotOrigin::PrefillBatched);
+        CHECK(cache.find_exact_vision(vtok, {make_vision_image(7, 100, 256)}) == nullptr);
+        CHECK(cache.find_exact(pt) != nullptr);
+        CHECK(cache.find_exact(ct) != nullptr);
+        CHECK(cache.find_longest_prefix(vtok.data(), (int)vtok.size(), 1).snapshot == nullptr);
+    }
+    // Default-off scan ignores .q4sv and .q4sv.tmp.*; vision-on cleans tmp and loads entries.
+    {
+        TempDir td2;
+        save_q4_slab_snapshot_vision(td2.path + "/" + vkey + ".q4sv", *vsnap);
+        write_whole_file(td2.path + "/" + vkey + ".q4sv.tmp.123", {1, 2, 3});
+        {
+            auto cfg0 = disk_cfg(td2.path, 4, ent * 8, 8, 64ULL << 20, true);
+            Q4SlabSnapshotCache c(cfg0);
+            CHECK(c.disk_entries() == 0);
+            CHECK(std::filesystem::exists(td2.path + "/" + vkey + ".q4sv"));
+            CHECK(std::filesystem::exists(td2.path + "/" + vkey + ".q4sv.tmp.123"));
+            CHECK(throws_containing([&] { (void)c.find_exact_vision(vtok, imgs); }, "disabled"));
+        }
+        {
+            auto cfg1 = vision_disk_cfg(td2.path, 4, ent * 8, 8, 64ULL << 20, true);
+            Q4SlabSnapshotCache c(cfg1);
+            CHECK(c.disk_vision_entries() == 1);
+            CHECK(!std::filesystem::exists(td2.path + "/" + vkey + ".q4sv.tmp.123"));
+            auto hit = c.find_exact_vision(vtok, imgs);
+            CHECK(hit && hit->tokens == vtok && hit->images == imgs);
+        }
+    }
+    // Disk budget eviction includes vision entries (LRU leaf).
+    {
+        TempDir td3;
+        auto vstamp = make_vision_snap(delta_tokens(2050, 500), {make_vision_image(4, 50, 64)}, 31);
+        auto vlast = make_vision_snap(delta_tokens(2050, 600), {make_vision_image(4, 50, 64)}, 32);
+        auto text = make_snap(delta_tokens(300, 900), 33);
+        const std::string kv1 = q4_slab_snapshot_cache_key_hex_vision(
+            delta_tokens(2050, 500), {make_vision_image(4, 50, 64)});
+        const std::string kv2 = q4_slab_snapshot_cache_key_hex_vision(
+            delta_tokens(2050, 600), {make_vision_image(4, 50, 64)});
+        const std::string kt = q4_slab_snapshot_cache_key_hex(delta_tokens(300, 900));
+        auto cfg3 = vision_disk_cfg(td3.path, 4, ent * 16, 2, 64ULL << 20, true);
+        Q4SlabSnapshotCache c(cfg3);
+        CHECK(c.store_vision(vstamp, true));
+        CHECK(c.store_vision(vlast, true));
+        CHECK(c.store(text, true));
+        CHECK(c.disk_entries() == 2);
+        CHECK(c.disk_vision_entries() == 1 && c.disk_full_entries() == 1);
+        CHECK(!std::filesystem::exists(td3.path + "/" + kv1 + ".q4sv"));
+        CHECK(std::filesystem::exists(td3.path + "/" + kv2 + ".q4sv"));
+        CHECK(std::filesystem::exists(td3.path + "/" + kt + ".q4sl"));
+    }
+    // Disk origin preference: origin 0 wins over origin 1 for identical tokens+images.
+    {
+        TempDir td4;
+        const std::vector<int32_t> st = delta_tokens(300, 950);
+        const std::vector<Qwen4ImageKey> simgs = {make_vision_image(6, 10, 20)};
+        auto v1 = make_vision_snap(st, simgs, 34, Q4SlabSnapshotOrigin::SlabSerial);
+        auto v0 = make_vision_snap(st, simgs, 35, Q4SlabSnapshotOrigin::PrefillBatched);
+        const size_t sent = q4_slab_snapshot_cache_entry_bytes(*v0);
+        auto cfg4 = vision_disk_cfg(td4.path, 4, sent * 8, 8, 64ULL << 20, true);
+        {
+            Q4SlabSnapshotCache c(cfg4);
+            CHECK(c.store_vision(v1, true));
+            CHECK(c.store_vision(v0, true));
+            CHECK(c.disk_vision_entries() == 2);
+        }
+        Q4SlabSnapshotCache c(cfg4);
+        CHECK(c.disk_vision_entries() == 2);
+        auto hit = c.find_exact_vision(st, simgs);
+        CHECK(hit && hit->origin == Q4SlabSnapshotOrigin::PrefillBatched);
+    }
+    // Vision snapshots never use the base+delta writer even when a text parent exists.
+    {
+        TempDir td5;
+        auto pt = delta_tokens(2050, 100);
+        auto ct = delta_tokens(3100, 100);
+        auto cfg5 = vision_disk_cfg(td5.path, 4, ent * 32, 8, 64ULL << 20, true);
+        cfg5.delta_enabled = true;
+        Q4SlabSnapshotCache c(cfg5);
+        CHECK(c.store(make_cow_snap(pt, 11), true));
+        CHECK(c.store(make_cow_snap(ct, 11), true));
+        CHECK(c.delta_disk_writes() == 1);
+        const std::vector<int32_t> vt2 = delta_tokens(4150, 100);
+        const std::vector<Qwen4ImageKey> vi2 = {make_vision_image(4, 100, 256)};
+        auto v2 = make_vision_snap(vt2, vi2, 36);
+        const std::string vk2 = q4_slab_snapshot_cache_key_hex_vision(vt2, vi2);
+        CHECK(c.store_vision(v2, true));
+        CHECK(std::filesystem::exists(td5.path + "/" + vk2 + ".q4sv"));
+        CHECK(!std::filesystem::exists(td5.path + "/" + vk2 + ".q4sld"));
+        CHECK(!std::filesystem::exists(td5.path + "/" + vk2 + ".q4sl"));
+        CHECK(c.delta_disk_writes() == 1 && c.vision_disk_writes() == 1);
+    }
+}
+
+void test_vision_cache_cow_dedup_and_pinned_text() {
+    const std::vector<int32_t> ta = delta_tokens(2200, 300);
+    const std::vector<int32_t> tb = delta_tokens(2300, 300);
+    const std::vector<Qwen4ImageKey> imgs = {make_vision_image(1, 100, 256)};
+    auto a = make_vision_snap(ta, imgs, 31);
+    auto b = make_vision_snap(tb, imgs, 41);
+    auto ent = q4_slab_snapshot_cache_entry_bytes(*a);
+    auto cfg = mem_cfg(4, ent * 10);
+    cfg.vision_cache = true;
+    Q4SlabSnapshotCache cache(cfg);
+    CHECK(cache.store_vision(a, false));
+    CHECK(cache.store_vision(b, false));
+    CHECK(a->snap.k_cache[0].blocks.size() >= 2 && b->snap.k_cache[0].blocks.size() >= 2);
+    CHECK(a->snap.k_cache[0].blocks[0].get() == b->snap.k_cache[0].blocks[0].get());
+    CHECK(a->snap.k_cache[0].blocks[1].get() == b->snap.k_cache[0].blocks[1].get());
+    CHECK(a->snap.v_cache[0].blocks[0].get() == b->snap.v_cache[0].blocks[0].get());
+    CHECK(cache.memory_bytes() <
+          q4_slab_snapshot_cache_entry_bytes(*a) + q4_slab_snapshot_cache_entry_bytes(*b));
+    auto c = make_vision_snap(ta, {make_vision_image(9, 100, 256)}, 51);
+    CHECK(cache.store_vision(c, false));
+    CHECK(c->snap.k_cache[0].blocks[0].get() != a->snap.k_cache[0].blocks[0].get());
+    auto d = make_cow_snap(ta, 61);
+    CHECK(cache.store(d, false));
+    CHECK(d->snap.k_cache[0].blocks[0].get() != a->snap.k_cache[0].blocks[0].get());
+
+    // Pinned text system base + vision cache coexist; vision snapshots are never pinned.
+    TempDir td;
+    const std::vector<int32_t> pinned_tokens = delta_tokens(2112, 700);
+    auto pinned = make_cow_snap(pinned_tokens, 71, Q4SlabSnapshotOrigin::PrefillBatched, 2112);
+    pinned->pinned_base = true;
+    const std::vector<int32_t> vtok = delta_tokens(300, 800);
+    const std::vector<Qwen4ImageKey> vimgs = {make_vision_image(2, 10, 20)};
+    auto vsnap = make_vision_snap(vtok, vimgs, 72);
+    const size_t vent = q4_slab_snapshot_cache_entry_bytes(*vsnap);
+    auto cfg2 = vision_disk_cfg(td.path, 4, vent * 16, 8, 64ULL << 20, true);
+    cfg2.system_map = 1;
+    {
+        Q4SlabSnapshotCache c(cfg2);
+        CHECK(c.store(pinned, true));
+        CHECK(c.pinned_entries() == 1 && c.disk_pinned_entries() == 1);
+        CHECK(c.store_vision(vsnap, true));
+        CHECK(c.pinned_entries() == 1 && c.disk_pinned_entries() == 1);
+        CHECK(c.disk_vision_entries() == 1);
+        CHECK(std::filesystem::exists(td.path + "/" + q4_slab_snapshot_cache_key_hex(pinned_tokens) + ".q4sl"));
+        CHECK(std::filesystem::exists(td.path + "/" +
+                                      q4_slab_snapshot_cache_key_hex_vision(vtok, vimgs) + ".q4sv"));
+        auto ph = c.find_exact(pinned_tokens);
+        CHECK(ph && ph->pinned_base && ph->images.empty());
+        CHECK(c.find_exact_vision(vtok, vimgs) == vsnap);
+        auto bad = make_vision_snap(vtok, vimgs, 73);
+        bad->pinned_base = true;
+        CHECK(throws_containing([&] { (void)c.store_vision(bad, false); }, "pinned"));
+    }
+    {
+        Q4SlabSnapshotCache c(cfg2);
+        CHECK(c.disk_pinned_entries() == 1);
+        CHECK(c.disk_vision_entries() == 1);
+        CHECK(c.find_exact_vision(vtok, vimgs) != nullptr);
+        CHECK(c.find_exact(pinned_tokens) != nullptr);
+    }
+}
+
+void test_vision_cache_preview_ticket_and_corrupt_scan() {
+    const std::vector<int32_t> vtok = delta_tokens(2050, 400);
+    const std::vector<Qwen4ImageKey> imgs = {make_vision_image(1, 100, 256)};
+    auto vsnap = make_vision_snap(vtok, imgs, 81);
+    const std::string vkey = q4_slab_snapshot_cache_key_hex_vision(vtok, imgs);
+    const size_t ent = q4_slab_snapshot_cache_entry_bytes(*vsnap);
+    TempDir td;
+    auto cfg = vision_disk_cfg(td.path, 4, ent * 16, 8, 64ULL << 20, true);
+    {
+        Q4SlabSnapshotCache seed(cfg);
+        CHECK(seed.store_vision(vsnap, true));
+    }
+    // Preview -> gate -> unlink -> ticket wait still loads pinned fd bytes.
+    {
+        auto gate = std::make_shared<CondGate>();
+        cfg.disk_load_test_hook = [gate] { (*gate)(); };
+        Q4SlabSnapshotCache cache(cfg);
+        auto p = cache.preview_exact_vision(vtok, imgs);
+        CHECK(p.disk_match && p.has_open_fd() && p.vision_layout());
+        CHECK(p.images == imgs && p.prefix_len == (int)vtok.size());
+        gate->arm();
+        auto t = cache.start_load(p);
+        gate->wait_entered();
+        std::filesystem::remove(td.path + "/" + vkey + ".q4sv");
+        gate->release();
+        auto snap = t.wait();
+        CHECK(snap && snap->tokens == vtok && snap->images == imgs &&
+              snap->prefill_logits == vsnap->prefill_logits);
+        CHECK(cache.memory_entries() == 1);
+        auto hit = cache.find_exact_vision(vtok, imgs);
+        CHECK(hit != nullptr);
+    }
+    // Disk prefix preview/load.
+    {
+        TempDir td2;
+        auto cfg2 = vision_disk_cfg(td2.path, 4, ent * 16, 8, 64ULL << 20, true);
+        {
+            Q4SlabSnapshotCache seed(cfg2);
+            CHECK(seed.store_vision(vsnap, true));
+        }
+        Q4SlabSnapshotCache cache(cfg2);
+        std::vector<int32_t> ext = vtok;
+        ext.push_back(12345);
+        auto p = cache.preview_longest_prefix_vision(ext, imgs, 1);
+        CHECK(p.disk_match && p.has_open_fd() && p.vision_layout());
+        CHECK(p.prefix_len == (int)vtok.size() && p.images == imgs);
+        auto t = cache.start_load(p);
+        auto snap = t.wait();
+        CHECK(snap && snap->tokens == vtok && snap->images == imgs);
+        CHECK(cache.memory_entries() == 1);
+        auto m = cache.find_longest_prefix_vision(ext, imgs, 1);
+        CHECK(m.snapshot == snap && m.prefix_len == (int)vtok.size() && m.memory);
+    }
+    // Corrupt rank payload byte: metadata scan succeeds, full load fails CRC closed.
+    {
+        TempDir td3;
+        const std::string path = td3.path + "/" + vkey + ".q4sv";
+        save_q4_slab_snapshot_vision(path, *vsnap);
+        auto raw = read_whole_file(path);
+        const size_t rank_start = kQ4SlabVisionHeaderBytes + 8 + 48 + 8 +
+                                  vtok.size() * sizeof(int32_t) + 8 +
+                                  (size_t)vsnap->vocab_size * sizeof(float);
+        CHECK(rank_start + 20 < raw.size());
+        raw[rank_start + 20] ^= 0x55;
+        write_whole_file(path, raw);
+        auto cfg3 = vision_disk_cfg(td3.path, 4, ent * 16, 8, 64ULL << 20, true);
+        Q4SlabSnapshotCache cache(cfg3);
+        CHECK(cache.disk_vision_entries() == 1);
+        auto p = cache.preview_exact_vision(vtok, imgs);
+        CHECK(p.disk_match && p.has_open_fd());
+        auto t = cache.start_load(p);
+        CHECK(throws_containing([&] { (void)t.wait(); }, "CRC"));
+        CHECK(cache.memory_entries() == 0);
+    }
+    // Startup fail-closed: wrong filename key, invalid image metadata, corrupt header CRC.
+    {
+        TempDir td4;
+        const std::string wrong = std::string(64, '0');
+        save_q4_slab_snapshot_vision(td4.path + "/" + wrong + ".q4sv", *vsnap);
+        auto cfg4 = vision_disk_cfg(td4.path, 4, ent * 16, 8, 64ULL << 20, true);
+        CHECK(throws_containing([&] { Q4SlabSnapshotCache c(cfg4); }, "key mismatch"));
+    }
+    {
+        TempDir td5;
+        const std::string path = td5.path + "/" + vkey + ".q4sv";
+        save_q4_slab_snapshot_vision(path, *vsnap);
+        auto raw = read_whole_file(path);
+        for (size_t i = 0; i < 32; ++i) raw[kQ4SlabVisionHeaderBytes + 8 + i] = 0;
+        write_whole_file(path, raw);
+        rewrite_vision_crcs(path);
+        auto cfg5 = vision_disk_cfg(td5.path, 4, ent * 16, 8, 64ULL << 20, true);
+        CHECK(throws_containing([&] { Q4SlabSnapshotCache c(cfg5); }, "invalid image metadata"));
+    }
+    {
+        TempDir td6;
+        const std::string path = td6.path + "/" + vkey + ".q4sv";
+        save_q4_slab_snapshot_vision(path, *vsnap);
+        auto raw = read_whole_file(path);
+        raw[76] ^= 1;
+        write_whole_file(path, raw);
+        auto cfg6 = vision_disk_cfg(td6.path, 4, ent * 16, 8, 64ULL << 20, true);
+        CHECK(throws_containing([&] { Q4SlabSnapshotCache c(cfg6); }, "header CRC"));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -3536,6 +4219,12 @@ int main() {
     test_delta_eviction_replacement_and_budget();
     test_delta_async_parent_protection_and_failures();
     test_delta_preview_ticket_overlap();
+    test_env_vision_parse();
+    test_vision_key_domains_and_format();
+    test_vision_cache_memory_exact_prefix_and_budget();
+    test_vision_cache_disk_restart_delta_and_rollback();
+    test_vision_cache_cow_dedup_and_pinned_text();
+    test_vision_cache_preview_ticket_and_corrupt_scan();
     std::printf("test_qwen4_slab_snapshot_cache_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

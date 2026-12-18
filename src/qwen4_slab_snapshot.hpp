@@ -29,7 +29,9 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <limits>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
@@ -74,6 +76,9 @@ struct Q4SlabSnapshot {
     Q4RankSnapshot snap;
     std::vector<int32_t> tokens;
     std::vector<float> prefill_logits;
+    // Optional image identity metadata for vision snapshots (.q4sv). Text snapshots keep this empty
+    // and legacy .q4sl/.q4sld formats never serialize images.
+    std::vector<Qwen4ImageKey> images;
 };
 
 namespace slab_snapshot_detail {
@@ -94,6 +99,47 @@ inline void validate_snapshot_metadata(uint8_t origin, uint32_t split, bool pinn
         if (split != token_count) fail("pinned base requires tokens.size()==prefill_split");
     } else if (split != 0u && split >= token_count) {
         fail("prefill_split must be < token_count");
+    }
+}
+
+inline constexpr size_t kQ4SlabVisionMaxImages = 64;
+inline constexpr size_t kQ4SlabVisionImageKeyWireBytes = 48;
+
+// Strict validation of image identity metadata serialized in .q4sv snapshots. The snapshot format
+// does not know the model's image-token id, so it validates spans/order/geometry/digests only; the
+// vision stack already validated prompt/token alignment before capture.
+inline void validate_snapshot_images(std::span<const Qwen4ImageKey> images, uint32_t token_count,
+                                     const std::string& context) {
+    const auto fail = [&](const std::string& why) {
+        throw std::runtime_error("Fail-closed: " + context + " invalid image metadata (" + why + ")");
+    };
+    if (token_count == 0u) fail("zero token_count");
+    if (images.empty()) fail("vision snapshot requires at least one image");
+    if (images.size() > kQ4SlabVisionMaxImages) {
+        fail("image_count=" + std::to_string(images.size()));
+    }
+    long long prev_end = 0;
+    bool first = true;
+    for (size_t i = 0; i < images.size(); ++i) {
+        const auto& k = images[i];
+        bool digest_nonzero = false;
+        for (uint8_t b : k.digest) digest_nonzero |= (b != 0u);
+        if (!digest_nonzero) fail("image[" + std::to_string(i) + "] zero digest");
+        if (k.prompt_pos < 0) fail("image[" + std::to_string(i) + "] negative prompt_pos");
+        if (k.num_tokens <= 0) fail("image[" + std::to_string(i) + "] non-positive num_tokens");
+        if (k.grid_h <= 0 || k.grid_w <= 0 || k.grid_h > 1048576 || k.grid_w > 1048576) {
+            fail("image[" + std::to_string(i) + "] invalid grid");
+        }
+        const long long end = static_cast<long long>(k.prompt_pos) +
+                              static_cast<long long>(k.num_tokens);
+        if (end > static_cast<long long>(token_count)) {
+            fail("image[" + std::to_string(i) + "] span exceeds token_count");
+        }
+        if (!first && static_cast<long long>(k.prompt_pos) < prev_end) {
+            fail("image[" + std::to_string(i) + "] unordered/overlapping span");
+        }
+        prev_end = end;
+        first = false;
     }
 }
 
@@ -339,6 +385,8 @@ inline void save_q4_slab_snapshot(const std::string& path, const Q4SlabSnapshot&
     if (path.empty()) throw std::runtime_error("Fail-closed: Q4SL131K empty snapshot path");
     if (s.tokens.empty() || s.token_count != static_cast<int>(s.tokens.size()))
         throw std::runtime_error("Fail-closed: Q4SL131K token count mismatch on save");
+    if (!s.images.empty())
+        throw std::runtime_error("Fail-closed: Q4SL131K save does not support vision image metadata");
     if (s.snap.len != static_cast<int>(s.tokens.size()))
         throw std::runtime_error("Fail-closed: Q4SL131K snapshot len/token count mismatch on save");
     if (s.snap.has_mtp || s.has_mtp)
@@ -658,6 +706,7 @@ inline void validate_delta_snapshot_layout(const Q4SlabSnapshot& s, uint32_t sha
     }
     if (s.snap.len != static_cast<int>(s.tokens.size())) fail("snapshot len");
     if (s.has_mtp || s.snap.has_mtp) fail("MTP state is not supported in deltas");
+    if (!s.images.empty()) fail("vision image metadata is not supported in deltas");
     if (static_cast<int>(s.prefill_logits.size()) != s.vocab_size || s.vocab_size <= 0) {
         fail("prefill logits count");
     }
@@ -1311,6 +1360,487 @@ inline Q4SlabSnapshot load_q4_slab_snapshot_delta(const std::string& path, const
     }
     try {
         auto out = load_q4_slab_snapshot_delta_from_fd(fd, path, parent);
+        ::close(fd);
+        return out;
+    } catch (...) {
+        ::close(fd);
+        throw;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Image-keyed vision snapshot format (.q4sv, Q4SV1 v1)
+// ---------------------------------------------------------------------------
+// A vision snapshot stores the complete tokens, prefill_logits, rank state and image identity
+// metadata (Qwen4ImageKey records) so an exact/prefix restore can safely reconstruct the mRoPE
+// vision context and skip image encoding. It is deliberately a new extension/format: old binaries
+// ignore .q4sv files on rollback and never rewrite/delete them. Legacy .q4sl/.q4sld bytes are
+// unchanged.
+inline constexpr size_t kQ4SlabVisionHeaderBytes = 512;
+inline constexpr uint32_t kQ4SlabVisionVersion = 1;
+inline constexpr std::array<uint8_t, 8> kQ4SlabVisionMagic = {'Q', '4', 'S', 'V', '1', 0, 0, 0};
+
+struct Q4SlabVisionHeader {
+    int max_seq = 0;
+    int num_layers = 0;
+    int state_layers = 0;
+    int hidden_size = 0;
+    int head_dim = 0;
+    int num_kv_heads = 0;
+    int vocab_size = 0;
+    int token_count = 0;
+    int snap_len = 0;
+    int logits_count = 0;
+    GdnStateDtype gdn_state_dtype = GdnStateDtype::F32;
+    uint8_t kv_k_quant_wire = 0;
+    uint8_t kv_v_quant_wire = 0;
+    bool has_mtp = false;
+    Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched;
+    int prefill_split = 0;
+    bool pinned_base = false;
+    uint32_t image_count = 0;
+    uint32_t images_bytes = 0;
+    uint64_t payload_bytes = 0;
+    uint32_t payload_crc = 0;
+    uint32_t header_crc = 0;
+    uint64_t file_bytes = 0;
+};
+
+struct Q4SlabVisionMeta {
+    Q4SlabVisionHeader header;
+    std::vector<Qwen4ImageKey> images;
+    std::vector<int32_t> tokens;
+};
+
+namespace slab_snapshot_detail {
+
+inline void put_u32_vision(uint8_t* b, size_t off, uint32_t v) {
+    b[off + 0] = static_cast<uint8_t>(v);
+    b[off + 1] = static_cast<uint8_t>(v >> 8);
+    b[off + 2] = static_cast<uint8_t>(v >> 16);
+    b[off + 3] = static_cast<uint8_t>(v >> 24);
+}
+
+inline void serialize_vision_image_key(const Qwen4ImageKey& k, uint8_t out[kQ4SlabVisionImageKeyWireBytes]) {
+    std::memcpy(out, k.digest.data(), k.digest.size());
+    put_u32_vision(out, 32, static_cast<uint32_t>(k.prompt_pos));
+    put_u32_vision(out, 36, static_cast<uint32_t>(k.num_tokens));
+    put_u32_vision(out, 40, static_cast<uint32_t>(k.grid_h));
+    put_u32_vision(out, 44, static_cast<uint32_t>(k.grid_w));
+}
+
+inline Qwen4ImageKey parse_vision_image_key(const uint8_t in[kQ4SlabVisionImageKeyWireBytes],
+                                            const std::string& context) {
+    const auto fail = [&](const std::string& why) {
+        throw std::runtime_error("Fail-closed: " + context + " invalid image metadata (" + why + ")");
+    };
+    auto take_i32 = [&](size_t off, const char* what) {
+        const uint32_t v = get_u32(in, off);
+        if (v > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+            fail(std::string(what) + " out of range");
+        }
+        return static_cast<int32_t>(v);
+    };
+    Qwen4ImageKey k;
+    std::memcpy(k.digest.data(), in, k.digest.size());
+    k.prompt_pos = take_i32(32, "prompt_pos");
+    k.num_tokens = take_i32(36, "num_tokens");
+    k.grid_h = take_i32(40, "grid_h");
+    k.grid_w = take_i32(44, "grid_w");
+    return k;
+}
+
+} // namespace slab_snapshot_detail
+
+inline Q4SlabVisionHeader read_q4_slab_vision_header_from_fd(int fd, const std::string& path) {
+    using namespace slab_snapshot_detail;
+    if (path.empty()) throw std::runtime_error("Fail-closed: Q4SV1 empty snapshot path");
+    if (fd < 0) {
+        throw std::runtime_error("Fail-closed: cannot open vision snapshot file '" + path + "': " +
+                                 std::strerror(EBADF));
+    }
+    if (::lseek(fd, 0, SEEK_SET) != 0) {
+        throw std::runtime_error("Fail-closed: Q4SV1 seek failed on '" + path + "': " + std::strerror(errno));
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        throw std::runtime_error("Fail-closed: Q4SV1 fstat failed: " + std::string(std::strerror(errno)));
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(kQ4SlabVisionHeaderBytes)) {
+        throw std::runtime_error("Fail-closed: Q4SV1 snapshot file is not a regular complete file");
+    }
+    std::array<uint8_t, kQ4SlabVisionHeaderBytes> hdr{};
+    read_all_fd(fd, hdr.data(), hdr.size(), path.c_str());
+    if (std::memcmp(hdr.data(), kQ4SlabVisionMagic.data(), kQ4SlabVisionMagic.size()) != 0) {
+        throw std::runtime_error("Fail-closed: Q4SV1 bad magic");
+    }
+    const auto fail = [&](const std::string& why) {
+        throw std::runtime_error("Fail-closed: Q4SV1 " + why + " in '" + path + "'");
+    };
+    const uint32_t version = get_u32(hdr.data(), 8);
+    const uint32_t header_bytes = get_u32(hdr.data(), 12);
+    if (version != kQ4SlabVisionVersion) fail("unsupported version " + std::to_string(version));
+    if (header_bytes != kQ4SlabVisionHeaderBytes) fail("bad header size " + std::to_string(header_bytes));
+    const uint32_t stored_hcrc = get_u32(hdr.data(), 76);
+    put_u32(hdr, 76, 0u);
+    const uint32_t calc_hcrc = xe_crc32c(hdr.data(), hdr.size(), 0);
+    if (stored_hcrc != calc_hcrc) fail("header CRC mismatch");
+    const uint64_t payload_bytes = get_u64(hdr.data(), 64);
+    if (payload_bytes > (1ULL << 40) ||
+        static_cast<uint64_t>(st.st_size) !=
+            static_cast<uint64_t>(kQ4SlabVisionHeaderBytes) + payload_bytes) {
+        fail("file size does not match header payload size");
+    }
+    const uint32_t flags = get_u32(hdr.data(), 60);
+    if (flags != 1u) fail("invalid header flags");
+    if (hdr[55] != 0u) fail("MTP snapshot is not supported");
+    if (hdr[81] != 0u) fail("invalid metadata flags (vision snapshots cannot be pinned)");
+    if (hdr[82] != 0u || hdr[83] != 0u) fail("non-zero reserved header field");
+    for (size_t i = 96; i < hdr.size(); ++i) {
+        if (hdr[i] != 0u) fail("non-zero reserved header bytes");
+    }
+    if (hdr[52] > 1u) fail("invalid GDN dtype");
+    auto take_i32 = [&](size_t off, const char* what, bool allow_zero) {
+        const uint32_t v = get_u32(hdr.data(), off);
+        if (v > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) fail(std::string(what) + " out of range");
+        if (!allow_zero && v == 0u) fail(std::string("invalid ") + what);
+        return static_cast<int>(v);
+    };
+    Q4SlabVisionHeader out;
+    out.max_seq = take_i32(16, "max_seq", false);
+    out.num_layers = take_i32(20, "num_layers", false);
+    out.state_layers = take_i32(24, "state_layers", false);
+    out.hidden_size = take_i32(28, "hidden_size", false);
+    out.head_dim = take_i32(32, "head_dim", false);
+    out.num_kv_heads = take_i32(36, "num_kv_heads", false);
+    out.vocab_size = take_i32(40, "vocab_size", false);
+    out.token_count = take_i32(44, "token_count", false);
+    out.snap_len = take_i32(48, "snap_len", false);
+    out.logits_count = take_i32(56, "logits_count", false);
+    if (out.token_count > 10000000) fail("token_count out of range");
+    if (out.snap_len != out.token_count) fail("token/snapshot length mismatch");
+    if (out.logits_count != out.vocab_size) fail("token/logits header mismatch");
+    out.gdn_state_dtype = hdr[52] == 1u ? GdnStateDtype::BF16 : GdnStateDtype::F32;
+    out.kv_k_quant_wire = hdr[53];
+    out.kv_v_quant_wire = hdr[54];
+    out.has_mtp = false;
+    out.prefill_split = 0;
+    out.pinned_base = false;
+    const uint8_t origin_u8 = hdr[80];
+    const uint32_t split_u32 = get_u32(hdr.data(), 84);
+    validate_snapshot_metadata(origin_u8, split_u32, false, static_cast<uint32_t>(out.token_count),
+                               "Q4SV1 load");
+    if (split_u32 != 0u) fail("vision snapshot prefill_split must be 0");
+    if (origin_u8 > 1u) fail("invalid origin");
+    out.origin = origin_u8 == 1u ? Q4SlabSnapshotOrigin::SlabSerial : Q4SlabSnapshotOrigin::PrefillBatched;
+    out.image_count = get_u32(hdr.data(), 88);
+    out.images_bytes = get_u32(hdr.data(), 92);
+    if (out.image_count == 0u || out.image_count > kQ4SlabVisionMaxImages) {
+        fail("invalid image_count " + std::to_string(out.image_count));
+    }
+    if (out.images_bytes != out.image_count * kQ4SlabVisionImageKeyWireBytes) {
+        fail("invalid image metadata bytes");
+    }
+    const uint64_t min_payload = 8ULL + out.images_bytes + 8ULL +
+                                 static_cast<uint64_t>(out.token_count) * sizeof(int32_t) + 8ULL +
+                                 static_cast<uint64_t>(out.logits_count) * sizeof(float) + 8ULL;
+    if (payload_bytes < min_payload) fail("payload too short");
+    out.payload_bytes = payload_bytes;
+    out.payload_crc = get_u32(hdr.data(), 72);
+    out.header_crc = stored_hcrc;
+    out.file_bytes = static_cast<uint64_t>(st.st_size);
+    return out;
+}
+
+inline Q4SlabVisionMeta read_q4_slab_vision_meta_from_fd(int fd, const std::string& path) {
+    using namespace slab_snapshot_detail;
+    Q4SlabVisionMeta out;
+    out.header = read_q4_slab_vision_header_from_fd(fd, path);
+    const Q4SlabVisionHeader& hdr = out.header;
+    uint64_t remaining = hdr.payload_bytes;
+    const auto read_exact = [&](void* dst, size_t n, const char* what) {
+        if (n > remaining) {
+            throw std::runtime_error(std::string("Fail-closed: Q4SV1 payload overrun reading ") + what + " in '" + path + "'");
+        }
+        read_all_fd(fd, dst, n, path.c_str());
+        remaining -= n;
+    };
+    uint64_t img_n = 0;
+    read_exact(&img_n, sizeof(img_n), "image count");
+    if (img_n != static_cast<uint64_t>(hdr.image_count)) {
+        throw std::runtime_error("Fail-closed: Q4SV1 payload image count mismatch in '" + path + "'");
+    }
+    std::vector<uint8_t> img_buf(hdr.images_bytes);
+    if (!img_buf.empty()) read_exact(img_buf.data(), img_buf.size(), "image metadata");
+    out.images.reserve(hdr.image_count);
+    for (uint32_t i = 0; i < hdr.image_count; ++i) {
+        out.images.push_back(parse_vision_image_key(img_buf.data() + static_cast<size_t>(i) * kQ4SlabVisionImageKeyWireBytes,
+                                                     "Q4SV1 metadata"));
+    }
+    try {
+        validate_snapshot_images(out.images, static_cast<uint32_t>(hdr.token_count), "Q4SV1 metadata");
+    } catch (const std::exception& e) {
+        throw std::runtime_error(std::string(e.what()) + " in '" + path + "'");
+    }
+    uint64_t tok_n = 0;
+    read_exact(&tok_n, sizeof(tok_n), "token count");
+    if (tok_n != static_cast<uint64_t>(hdr.token_count)) {
+        throw std::runtime_error("Fail-closed: Q4SV1 payload token count mismatch in '" + path + "'");
+    }
+    out.tokens.resize(static_cast<size_t>(tok_n));
+    if (tok_n != 0) {
+        read_exact(out.tokens.data(), static_cast<size_t>(tok_n) * sizeof(int32_t), "tokens");
+    }
+    return out;
+}
+
+inline size_t q4_slab_snapshot_vision_file_bytes(const Q4SlabSnapshot& s) {
+    using namespace slab_snapshot_detail;
+    const auto add = [](size_t& a, size_t b, const char* what) {
+        if (a > SIZE_MAX - b) {
+            throw std::runtime_error(std::string("Fail-closed: Q4SV1 size overflow (") + what + ")");
+        }
+        a += b;
+    };
+    size_t payload = 8;
+    add(payload, s.images.size() * kQ4SlabVisionImageKeyWireBytes, "images");
+    add(payload, 8, "tokens count");
+    add(payload, s.tokens.size() * sizeof(int32_t), "tokens");
+    add(payload, 8, "logits count");
+    add(payload, s.prefill_logits.size() * sizeof(float), "logits");
+    visit_rank_snapshot_payload(s.snap, [&](const void*, size_t n) { add(payload, n, "rank payload"); });
+    add(payload, kQ4SlabVisionHeaderBytes, "header");
+    return payload;
+}
+
+inline void save_q4_slab_snapshot_vision(const std::string& path, const Q4SlabSnapshot& s) {
+    using namespace slab_snapshot_detail;
+    if (path.empty()) throw std::runtime_error("Fail-closed: Q4SV1 empty snapshot path");
+    if (s.tokens.empty() || s.token_count != static_cast<int>(s.tokens.size()) ||
+        s.tokens.size() > 10000000u) {
+        throw std::runtime_error("Fail-closed: Q4SV1 token count mismatch on save");
+    }
+    if (s.snap.len != static_cast<int>(s.tokens.size())) {
+        throw std::runtime_error("Fail-closed: Q4SV1 snapshot len/token count mismatch on save");
+    }
+    if (s.snap.has_mtp || s.has_mtp) {
+        throw std::runtime_error("Fail-closed: Q4SV1 save does not support MTP state");
+    }
+    if (static_cast<int>(s.prefill_logits.size()) != s.vocab_size || s.vocab_size <= 0) {
+        throw std::runtime_error("Fail-closed: Q4SV1 prefill logits count must equal vocab_size");
+    }
+    if (static_cast<uint8_t>(s.origin) > 1u) {
+        throw std::runtime_error("Fail-closed: Q4SV1 invalid snapshot origin on save");
+    }
+    if (s.pinned_base) throw std::runtime_error("Fail-closed: Q4SV1 vision snapshot cannot be pinned");
+    if (s.prefill_split != 0) throw std::runtime_error("Fail-closed: Q4SV1 vision snapshot prefill_split must be 0");
+    if (s.max_seq <= 0 || s.num_layers <= 0 || s.state_layers <= 0 || s.hidden_size <= 0 ||
+        s.head_dim <= 0 || s.num_kv_heads <= 0 || s.vocab_size <= 0) {
+        throw std::runtime_error("Fail-closed: Q4SV1 invalid snapshot geometry on save");
+    }
+    if (s.snap.gdn_state_dtype != s.gdn_state_dtype) {
+        throw std::runtime_error("Fail-closed: Q4SV1 save rank GDN dtype mismatch");
+    }
+    validate_snapshot_metadata(static_cast<uint8_t>(s.origin), 0u, false,
+                               static_cast<uint32_t>(s.tokens.size()), "Q4SV1 save");
+    validate_snapshot_images(s.images, static_cast<uint32_t>(s.tokens.size()), "Q4SV1 save");
+    if (s.images.size() > kQ4SlabVisionMaxImages) {
+        throw std::runtime_error("Fail-closed: Q4SV1 too many images on save");
+    }
+
+    const std::string tmp = path + ".tmp." + std::to_string(::getpid());
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        throw std::runtime_error("Fail-closed: cannot create vision snapshot file '" + tmp + "': " + std::strerror(errno));
+    }
+    bool ok = false;
+    bool fd_closed = false;
+    try {
+        std::array<uint8_t, kQ4SlabVisionHeaderBytes> hdr{};
+        std::memcpy(hdr.data(), kQ4SlabVisionMagic.data(), kQ4SlabVisionMagic.size());
+        put_u32(hdr, 8, kQ4SlabVisionVersion);
+        put_u32(hdr, 12, static_cast<uint32_t>(kQ4SlabVisionHeaderBytes));
+        put_u32(hdr, 16, static_cast<uint32_t>(s.max_seq));
+        put_u32(hdr, 20, static_cast<uint32_t>(s.num_layers));
+        put_u32(hdr, 24, static_cast<uint32_t>(s.state_layers));
+        put_u32(hdr, 28, static_cast<uint32_t>(s.hidden_size));
+        put_u32(hdr, 32, static_cast<uint32_t>(s.head_dim));
+        put_u32(hdr, 36, static_cast<uint32_t>(s.num_kv_heads));
+        put_u32(hdr, 40, static_cast<uint32_t>(s.vocab_size));
+        put_u32(hdr, 44, static_cast<uint32_t>(s.token_count));
+        put_u32(hdr, 48, static_cast<uint32_t>(s.snap.len));
+        hdr[52] = s.gdn_state_dtype == GdnStateDtype::BF16 ? 1u : 0u;
+        hdr[53] = s.kv_k_quant_wire;
+        hdr[54] = s.kv_v_quant_wire;
+        hdr[55] = 0u;
+        put_u32(hdr, 56, static_cast<uint32_t>(s.prefill_logits.size()));
+        put_u32(hdr, 60, 1u);
+        hdr[80] = static_cast<uint8_t>(s.origin);
+        hdr[81] = 0u;
+        put_u32(hdr, 84, 0u);
+        put_u32(hdr, 88, static_cast<uint32_t>(s.images.size()));
+        put_u32(hdr, 92, static_cast<uint32_t>(s.images.size() * kQ4SlabVisionImageKeyWireBytes));
+        write_all_fd(fd, hdr.data(), hdr.size(), tmp.c_str());
+
+        CrcWriter w{fd, tmp.c_str(), 0, 0};
+        emit_u64(w, static_cast<uint64_t>(s.images.size()));
+        for (const auto& img : s.images) {
+            uint8_t rec[kQ4SlabVisionImageKeyWireBytes];
+            serialize_vision_image_key(img, rec);
+            w.write(rec, sizeof(rec));
+        }
+        emit_u64(w, static_cast<uint64_t>(s.tokens.size()));
+        w.write(s.tokens.data(), s.tokens.size() * sizeof(int32_t));
+        emit_u64(w, static_cast<uint64_t>(s.prefill_logits.size()));
+        w.write(s.prefill_logits.data(), s.prefill_logits.size() * sizeof(float));
+        visit_rank_snapshot_payload(s.snap, [&](const void* p, size_t n) { w.write(p, n); });
+        if (w.bytes > (1ULL << 40)) throw std::runtime_error("Fail-closed: Q4SV1 snapshot too large");
+        put_u64(hdr, 64, w.bytes);
+        put_u32(hdr, 72, w.crc);
+        put_u32(hdr, 76, 0u);
+        put_u32(hdr, 76, xe_crc32c(hdr.data(), hdr.size(), 0));
+        if (::lseek(fd, 0, SEEK_SET) != 0) {
+            throw std::runtime_error("Fail-closed: Q4SV1 seek failed: " + std::string(std::strerror(errno)));
+        }
+        write_all_fd(fd, hdr.data(), hdr.size(), tmp.c_str());
+        if (::fsync(fd) != 0) {
+            throw std::runtime_error("Fail-closed: Q4SV1 fsync failed: " + std::string(std::strerror(errno)));
+        }
+        if (::close(fd) != 0) {
+            throw std::runtime_error("Fail-closed: Q4SV1 close failed: " + std::string(std::strerror(errno)));
+        }
+        fd_closed = true;
+        if (::rename(tmp.c_str(), path.c_str()) != 0) {
+            throw std::runtime_error("Fail-closed: Q4SV1 rename failed: " + std::string(std::strerror(errno)));
+        }
+        const std::filesystem::path parent = std::filesystem::path(path).parent_path();
+        const std::string dir_path = parent.empty() ? std::string(".") : parent.string();
+        const int dfd = ::open(dir_path.c_str(), O_RDONLY | O_DIRECTORY);
+        if (dfd < 0) {
+            throw std::runtime_error("Fail-closed: Q4SV1 parent directory open failed for '" + dir_path +
+                                     "': " + std::strerror(errno));
+        }
+        bool dir_ok = false;
+        std::string dir_err;
+        if (::fsync(dfd) != 0) dir_err = std::strerror(errno);
+        else dir_ok = true;
+        if (::close(dfd) != 0 && dir_err.empty()) dir_err = std::strerror(errno);
+        if (!dir_ok || !dir_err.empty()) {
+            throw std::runtime_error("Fail-closed: Q4SV1 parent directory fsync failed for '" + dir_path +
+                                     "': " + dir_err);
+        }
+        ok = true;
+    } catch (...) {
+        if (!ok) {
+            if (!fd_closed) ::close(fd);
+            ::unlink(tmp.c_str());
+        }
+        throw;
+    }
+}
+
+inline Q4SlabSnapshot load_q4_slab_snapshot_vision_from_fd(int fd, const std::string& path) {
+    using namespace slab_snapshot_detail;
+    const Q4SlabVisionHeader hdr = read_q4_slab_vision_header_from_fd(fd, path);
+    if (::lseek(fd, static_cast<off_t>(kQ4SlabVisionHeaderBytes), SEEK_SET) !=
+        static_cast<off_t>(kQ4SlabVisionHeaderBytes)) {
+        throw std::runtime_error("Fail-closed: Q4SV1 seek payload failed on '" + path + "': " +
+                                 std::strerror(errno));
+    }
+    CrcReader r{fd, path.c_str(), hdr.payload_bytes, 0, 0};
+    const uint64_t img_n = take_u64(r);
+    if (img_n != static_cast<uint64_t>(hdr.image_count)) {
+        throw std::runtime_error("Fail-closed: Q4SV1 payload image count mismatch");
+    }
+    std::vector<uint8_t> img_buf(hdr.images_bytes);
+    if (!img_buf.empty()) r.read(img_buf.data(), img_buf.size());
+    Q4SlabSnapshot out;
+    out.images.reserve(hdr.image_count);
+    for (uint32_t i = 0; i < hdr.image_count; ++i) {
+        out.images.push_back(parse_vision_image_key(
+            img_buf.data() + static_cast<size_t>(i) * kQ4SlabVisionImageKeyWireBytes, "Q4SV1 load"));
+    }
+    validate_snapshot_images(out.images, static_cast<uint32_t>(hdr.token_count), "Q4SV1 load");
+    const uint64_t tok_n = take_u64(r);
+    if (tok_n != static_cast<uint64_t>(hdr.token_count)) {
+        throw std::runtime_error("Fail-closed: Q4SV1 payload token count mismatch");
+    }
+    out.tokens.resize(static_cast<size_t>(tok_n));
+    if (tok_n != 0) r.read(out.tokens.data(), static_cast<size_t>(tok_n) * sizeof(int32_t));
+    const uint64_t logits_n = take_u64(r);
+    if (logits_n != static_cast<uint64_t>(hdr.logits_count)) {
+        throw std::runtime_error("Fail-closed: Q4SV1 payload logits count mismatch");
+    }
+    out.prefill_logits.resize(static_cast<size_t>(logits_n));
+    if (logits_n != 0) r.read(out.prefill_logits.data(), static_cast<size_t>(logits_n) * sizeof(float));
+
+    auto& rk = out.snap;
+    rk.len = static_cast<int>(take_u32(r));
+    rk.has_mtp = take_u8(r) != 0u;
+    const uint8_t payload_gdn_dtype = take_u8(r);
+    const uint16_t payload_reserved = take_u16(r);
+    if (payload_reserved != 0u) throw std::runtime_error("Fail-closed: Q4SV1 rank payload reserved field non-zero");
+    if (payload_gdn_dtype > 1u) throw std::runtime_error("Fail-closed: Q4SV1 rank payload GDN dtype invalid");
+    rk.gdn_state_dtype = payload_gdn_dtype == 1u ? GdnStateDtype::BF16 : GdnStateDtype::F32;
+    if (rk.gdn_state_dtype != hdr.gdn_state_dtype) {
+        throw std::runtime_error("Fail-closed: Q4SV1 header/payload GDN dtype mismatch");
+    }
+    rk.ple_conv_ring = read_vec(r);
+    rk.S_state = read_vvec(r);
+    rk.conv_ring = read_vvec(r);
+    rk.k_cache = read_vcow(r, "k_cache");
+    rk.v_cache = read_vcow(r, "v_cache");
+    rk.k_scale = read_vcow(r, "k_scale");
+    rk.v_scale = read_vcow(r, "v_scale");
+    rk.k_sink = read_vvec(r);
+    rk.v_sink = read_vvec(r);
+    rk.idx_raw_k_ring = read_vvec(r);
+    rk.idx_k_pool = read_vcow(r, "idx_k_pool");
+    rk.mtp_k_cache = read_cow(r, "mtp_k_cache");
+    rk.mtp_v_cache = read_cow(r, "mtp_v_cache");
+    rk.mtp_k_scale = read_cow(r, "mtp_k_scale");
+    rk.mtp_v_scale = read_cow(r, "mtp_v_scale");
+    rk.mtp_k_sink = read_vec(r);
+    rk.mtp_v_sink = read_vec(r);
+    rk.mtp_idx_raw_k_ring = read_vec(r);
+    rk.mtp_idx_k_pool = read_cow(r, "mtp_idx_k_pool");
+    if (r.bytes != hdr.payload_bytes || r.crc != hdr.payload_crc) {
+        throw std::runtime_error("Fail-closed: Q4SV1 payload CRC/size mismatch");
+    }
+    if (rk.len != static_cast<int>(tok_n) || rk.len != hdr.snap_len) {
+        throw std::runtime_error("Fail-closed: Q4SV1 rank snapshot length mismatch");
+    }
+    if (rk.has_mtp) throw std::runtime_error("Fail-closed: Q4SV1 rank snapshot has MTP state");
+    if (rk.gdn_state_dtype != hdr.gdn_state_dtype) {
+        throw std::runtime_error("Fail-closed: Q4SV1 rank snapshot GDN dtype mismatch");
+    }
+    out.max_seq = hdr.max_seq;
+    out.num_layers = hdr.num_layers;
+    out.state_layers = hdr.state_layers;
+    out.hidden_size = hdr.hidden_size;
+    out.head_dim = hdr.head_dim;
+    out.num_kv_heads = hdr.num_kv_heads;
+    out.vocab_size = hdr.vocab_size;
+    out.gdn_state_dtype = hdr.gdn_state_dtype;
+    out.kv_k_quant_wire = hdr.kv_k_quant_wire;
+    out.kv_v_quant_wire = hdr.kv_v_quant_wire;
+    out.has_mtp = false;
+    out.token_count = hdr.token_count;
+    out.origin = hdr.origin;
+    out.prefill_split = 0;
+    out.pinned_base = false;
+    return out;
+}
+
+inline Q4SlabSnapshot load_q4_slab_snapshot_vision(const std::string& path) {
+    if (path.empty()) throw std::runtime_error("Fail-closed: Q4SV1 empty snapshot path");
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        throw std::runtime_error("Fail-closed: cannot open vision snapshot file '" + path + "': " +
+                                 std::strerror(errno));
+    }
+    try {
+        auto out = load_q4_slab_snapshot_vision_from_fd(fd, path);
         ::close(fd);
         return out;
     } catch (...) {
