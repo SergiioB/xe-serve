@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <istream>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -506,4 +507,135 @@ inline std::string json_stringify_py(const JsonVal& v) {
         }
     }
     return "null";
+}
+
+// Streaming top-level scalar extractor for large JSON objects (e.g., 10+ MiB EXL3 quantization_config.json).
+// Parses only top-level string/number/bool/null entries into `out` and skips nested `{...}` / `[...]` values
+// in O(1) memory regardless of key ordering. Tolerates truncated nested tails (e.g., head-only buffers) by
+// returning all top-level scalars parsed before EOF; returns false only if the input does not begin with '{'.
+inline bool json_parse_top_level_scalars(std::istream& is, JsonVal& out) {
+    out = JsonVal{};
+    out.type = JsonVal::Object;
+    char buf[65536];
+    size_t pos = 0, len = 0;
+    auto refill = [&]() -> bool {
+        is.read(buf, sizeof(buf));
+        len = static_cast<size_t>(is.gcount());
+        pos = 0;
+        return len > 0;
+    };
+    auto peek_ch = [&](char& c) -> bool {
+        if (pos >= len && !refill()) return false;
+        c = buf[pos];
+        return true;
+    };
+    auto next_ch = [&](char& c) -> bool {
+        if (pos >= len && !refill()) return false;
+        c = buf[pos++];
+        return true;
+    };
+    auto skip_ws = [&]() {
+        char c = 0;
+        while (peek_ch(c) && (c == ' ' || c == '\t' || c == '\r' || c == '\n')) ++pos;
+    };
+    auto read_raw_string = [&](std::string& raw) -> bool {
+        raw.clear();
+        char c = 0;
+        if (!next_ch(c) || c != '"') return false;
+        raw.push_back('"');
+        while (next_ch(c)) {
+            raw.push_back(c);
+            if (c == '\\') {
+                if (!next_ch(c)) return false;
+                raw.push_back(c);
+            } else if (c == '"') {
+                return true;
+            }
+            if (raw.size() > (1u << 20)) return false;
+        }
+        return false;
+    };
+    auto skip_string = [&]() -> bool {
+        char c = 0;
+        if (!next_ch(c) || c != '"') return false;
+        while (next_ch(c)) {
+            if (c == '\\') {
+                if (!next_ch(c)) return false;
+            } else if (c == '"') {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto skip_nested = [&]() -> bool {
+        char open = 0;
+        if (!next_ch(open) || (open != '{' && open != '[')) return false;
+        int depth = 1;
+        char c = 0;
+        while (depth > 0 && peek_ch(c)) {
+            if (c == '"') {
+                if (!skip_string()) return false;
+            } else {
+                ++pos;
+                if (c == '{' || c == '[') ++depth;
+                else if (c == '}' || c == ']') --depth;
+            }
+        }
+        return depth == 0;
+    };
+
+    skip_ws();
+    char ch = 0;
+    if (!next_ch(ch) || ch != '{') return false;
+    skip_ws();
+    if (peek_ch(ch) && ch == '}') { ++pos; return true; }
+
+    std::string raw_key, raw_val;
+    for (;;) {
+        skip_ws();
+        if (!peek_ch(ch)) return true;
+        if (ch == '}') { ++pos; return true; }
+        if (!read_raw_string(raw_key)) return true;
+        JsonVal kv;
+        if (!JsonParser::try_parse_strict(raw_key, kv) || kv.type != JsonVal::String) return true;
+        skip_ws();
+        if (!next_ch(ch) || ch != ':') return true;
+        skip_ws();
+        if (!peek_ch(ch)) return true;
+        if (ch == '{' || ch == '[') {
+            if (!skip_nested()) return true;
+        } else if (ch == '"') {
+            if (!read_raw_string(raw_val)) return true;
+            JsonVal v;
+            if (JsonParser::try_parse_strict(raw_val, v)) out.obj.try_emplace(std::move(kv.str), std::move(v));
+        } else {
+            raw_val.clear();
+            while (peek_ch(ch) && ch != ',' && ch != '}' && ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
+                raw_val.push_back(ch);
+                ++pos;
+                if (raw_val.size() > 128) return true;
+            }
+            JsonVal v;
+            if (!raw_val.empty() && JsonParser::try_parse_strict(raw_val, v)) {
+                out.obj.try_emplace(std::move(kv.str), std::move(v));
+            }
+        }
+        skip_ws();
+        if (!peek_ch(ch)) return true;
+        if (ch == ',') { ++pos; continue; }
+        if (ch == '}') { ++pos; return true; }
+        return true;
+    }
+}
+
+inline bool json_parse_top_level_scalars_str(std::string_view text, JsonVal& out) {
+    struct ViewBuf : std::streambuf {
+        ViewBuf(const char* data, size_t n) {
+            char* p = const_cast<char*>(data);
+            setg(p, p, p + n);
+        }
+    };
+    ViewBuf sb(text.data(), text.size());
+    std::istream is(&sb);
+    return json_parse_top_level_scalars(is, out);
 }

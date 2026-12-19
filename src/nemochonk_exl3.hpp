@@ -184,6 +184,111 @@ inline void nemochonk_exl3_unpack_linear_bf16(const uint16_t* trellis_u16,
                                  full_K, full_N, out_K, out_N, bits2, out_bf16, num_threads);
 }
 
+// Unpacks a 128-row-aligned slice [row_start, row_start + row_cnt) of an EXL3 mul1 matrix into
+// [row_cnt, out_K] BF16 (RTNE), skipping out-of-range N-blocks (3x lower peak RAM & 2x faster on --tp 2).
+// Bit-for-bit identical to slicing the output of nemochonk_exl3_unpack_linear_bf16.
+inline void nemochonk_exl3_unpack_linear_bf16_row_slice(const uint16_t* trellis_u16,
+                                                        const uint16_t* suh_f16,
+                                                        const uint16_t* svh_f16,
+                                                        int full_K, int full_N,
+                                                        int out_K, int out_N,
+                                                        int row_start, int row_cnt,
+                                                        int bits2,
+                                                        uint16_t* out_bf16,
+                                                        int num_threads = 0) {
+    if (!exl3_valid_bits2(bits2) ||
+        full_K <= 0 || (full_K & 127) != 0 || full_N <= 0 || (full_N & 127) != 0 ||
+        out_K <= 0 || out_K > full_K || out_N <= 0 || out_N > full_N ||
+        row_start < 0 || (row_start & 127) != 0 || row_cnt <= 0 || row_start + row_cnt > out_N) {
+        throw std::runtime_error("NemoChonk EXL3: invalid geometry/slice in unpack_linear_bf16_row_slice");
+    }
+    if (!trellis_u16 || !suh_f16 || !svh_f16 || !out_bf16) {
+        throw std::runtime_error("NemoChonk EXL3: null pointer in unpack_linear_bf16_row_slice");
+    }
+    std::vector<float> suh(static_cast<size_t>(full_K));
+    std::vector<float> svh(static_cast<size_t>(full_N));
+    nemochonk_exl3_f16_to_f32(suh_f16, static_cast<size_t>(full_K), suh.data());
+    nemochonk_exl3_f16_to_f32(svh_f16, static_cast<size_t>(full_N), svh.data());
+
+    const auto& lut = exl3_mul1_lut();
+    const auto win = exl3_make_bit_windows(bits2);
+    const int n_kblk = (out_K + 127) / 128;
+    const int nb_start = row_start / 128;
+    const int nb_cnt = (row_cnt + 127) / 128;
+    const int full_tn = full_N / 16;
+    const int nw16 = 8 * bits2;
+    const int nwords = 4 * bits2;
+
+    auto run_nblks = [&](int rel0, int rel1) {
+        alignas(64) float tile128[128 * 128];
+        const float inv_s128 = 1.0f / std::sqrt(128.0f);
+        for (int rnb = rel0; rnb < rel1; ++rnb) {
+            const int nb = nb_start + rnb;
+            const int n0 = nb * 128;
+            const int dst_n0 = n0 - row_start;
+            const int n_lim = std::min(128, row_start + row_cnt - n0);
+            const float* sv_blk = svh.data() + n0;
+            for (int kb = 0; kb < n_kblk; ++kb) {
+                const int k0 = kb * 128;
+                const int k_lim = std::min(128, out_K - k0);
+                const float* su_blk = suh.data() + k0;
+                for (int kt = 0; kt < 8; ++kt) {
+                    const size_t tr_row = static_cast<size_t>(kb * 8 + kt) * static_cast<size_t>(full_tn) +
+                                          static_cast<size_t>(nb * 8);
+                    for (int nt = 0; nt < 8; ++nt) {
+                        const uint16_t* tsrc = trellis_u16 + (tr_row + static_cast<size_t>(nt)) * static_cast<size_t>(nw16);
+                        exl3_decode_tile16_fast(tsrc, nwords, win, lut,
+                                                tile128 + static_cast<size_t>(kt * 16) * 128u + static_cast<size_t>(nt * 16),
+                                                128u);
+                    }
+                }
+                for (int len = 1; len < 128; len <<= 1) {
+                    for (int i = 0; i < 128; i += 2 * len) {
+                        for (int j = 0; j < len; ++j) {
+                            float* r0 = tile128 + static_cast<size_t>(i + j) * 128u;
+                            float* r1 = tile128 + static_cast<size_t>(i + j + len) * 128u;
+                            for (int c = 0; c < 128; ++c) {
+                                const float a = r0[c];
+                                const float b = r1[c];
+                                r0[c] = a + b;
+                                r1[c] = a - b;
+                            }
+                        }
+                    }
+                }
+                for (int k = 0; k < k_lim; ++k) {
+                    float* row = tile128 + static_cast<size_t>(k) * 128u;
+                    const float su = su_blk[k];
+                    for (int c = 0; c < 128; ++c) row[c] = (row[c] * inv_s128) * su;
+                    exl3_fwht_inplace(row, 128);
+                    const size_t k_col = static_cast<size_t>(k0 + k);
+                    for (int c = 0; c < n_lim; ++c) {
+                        out_bf16[static_cast<size_t>(dst_n0 + c) * static_cast<size_t>(out_K) + k_col] =
+                            exl3_f32_to_bf16_rtne(row[c] * sv_blk[c]);
+                    }
+                }
+            }
+        }
+    };
+
+    const int hw = static_cast<int>(std::thread::hardware_concurrency());
+    int nt = (num_threads > 0) ? num_threads : std::max(1, std::min(16, hw > 0 ? hw : 4));
+    nt = std::max(1, std::min(nt, nb_cnt));
+    if (nt <= 1 || static_cast<size_t>(out_K) * static_cast<size_t>(row_cnt) < (1ULL << 18)) {
+        run_nblks(0, nb_cnt);
+        return;
+    }
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(nt - 1));
+    for (int t = 1; t < nt; ++t) {
+        const int r0 = (t * nb_cnt) / nt;
+        const int r1 = ((t + 1) * nb_cnt) / nt;
+        workers.emplace_back([=]() { run_nblks(r0, r1); });
+    }
+    run_nblks(0, nb_cnt / nt);
+    for (auto& w : workers) w.join();
+}
+
 // =========================================================================
 // 2-Matrix Shortcut-Latent MoE EXL3 Slab Layout (256B-aligned sub-pieces)
 //   Slot layout: [w1_supertile | w1_suh | w1_svh | w2_supertile | w2_suh | w2_svh]
@@ -240,6 +345,20 @@ inline Exl3NcExpertLayout exl3_nc_make_expert_layout(int L, int I, int w1_bits2,
     lay.w2_svh_off = off; off = exl3_nc_align_up(off + lay.w2_svh_bytes);
     lay.slot_bytes = off;
     return lay;
+}
+
+// Expected raw safetensors byte lengths for the 6 expert pieces:
+//   [0] w1.trellis (U16/I16), [1] w1.suh (F16), [2] w1.svh (F16),
+//   [3] w2.trellis (U16/I16), [4] w2.suh (F16), [5] w2.svh (F16).
+inline void exl3_nc_expected_piece_bytes(const Exl3NcExpertLayout& lay, uint64_t out[6]) noexcept {
+    out[0] = static_cast<uint64_t>(lay.L / 16) * static_cast<uint64_t>(lay.I / 16) *
+             static_cast<uint64_t>(lay.w1_bits2 * 8) * sizeof(uint16_t);
+    out[1] = static_cast<uint64_t>(lay.w1_suh_bytes);
+    out[2] = static_cast<uint64_t>(lay.w1_svh_bytes);
+    out[3] = static_cast<uint64_t>(lay.I / 16) * static_cast<uint64_t>(lay.L / 16) *
+             static_cast<uint64_t>(lay.w2_bits2 * 8) * sizeof(uint16_t);
+    out[4] = static_cast<uint64_t>(lay.w2_suh_bytes);
+    out[5] = static_cast<uint64_t>(lay.w2_svh_bytes);
 }
 
 inline void exl3_nc_pack_expert_slot(const Exl3NcExpertLayout& lay,
@@ -357,8 +476,9 @@ inline NemoChonkSchemaReport nemochonk_exl3_validate_schema(const NemoChonkConfi
                                              "' bits2=" + std::to_string(bits2));
                 }
             } else {
-                if (full_K < out_K || full_N < out_N || (full_K % 128) != 0 || (full_N % 128) != 0 ||
-                    !exl3_valid_bits2(bits2)) {
+                const int64_t pad_K = static_cast<int64_t>(exl3_nc_align_up(static_cast<size_t>(out_K), 128));
+                const int64_t pad_N = static_cast<int64_t>(exl3_nc_align_up(static_cast<size_t>(out_N), 128));
+                if (full_K != pad_K || full_N != pad_N || !exl3_valid_bits2(bits2)) {
                     throw std::runtime_error("NemoChonk EXL3 schema: invalid dense/head trellis at '" + t_name +
                                              "' bits2=" + std::to_string(bits2));
                 }
@@ -607,6 +727,13 @@ struct Exl3NcMoeWaveGroupPlan {
     //   dec outputs occupy [0, n_dec_pairs), q outputs occupy [n_dec_pairs, n_pairs).
     std::vector<int32_t> sorted_mk;   // [n_pairs] original mk for each row of wave output
 
+    // Reusable planner scratch (zero per-wave heap allocations on decode/prefill hot path).
+    struct SliceItem { int sl; int base; int count; };
+    std::vector<SliceItem> scratch_slices;
+    std::vector<size_t> scratch_dec_idx;
+    std::vector<size_t> scratch_i8_idx;
+    std::vector<size_t> scratch_strip_idx;
+
     void clear() noexcept {
         n_pairs = n_dec_pairs = n_dec_grp = n_q_pairs = n_i8_tiles = n_strip_items = n_strip_rt = 0;
         dec_tok.clear();
@@ -639,9 +766,8 @@ inline int exl3_nc_plan_moe_wave_chunks(const std::vector<std::pair<int, int>>& 
                                         Exl3NcMoeWaveGroupPlan& plan,
                                         ChunkFn&& on_chunk) {
     if (exp_slots.empty() || max_pairs <= 0) return 0;
-    struct SliceItem { int sl; int base; int count; };
-    std::vector<SliceItem> slices;
-    slices.reserve(exp_slots.size() + 8);
+    auto& slices = plan.scratch_slices;
+    slices.clear();
     for (const auto& es : exp_slots) {
         const int c = exp_counts[static_cast<size_t>(es.first)];
         const int base = exp_offs[static_cast<size_t>(es.first)];
@@ -651,7 +777,9 @@ inline int exl3_nc_plan_moe_wave_chunks(const std::vector<std::pair<int, int>>& 
     }
     int produced = 0;
     size_t s0 = 0;
-    std::vector<size_t> dec_idx, i8_idx, strip_idx;
+    auto& dec_idx = plan.scratch_dec_idx;
+    auto& i8_idx = plan.scratch_i8_idx;
+    auto& strip_idx = plan.scratch_strip_idx;
     while (s0 < slices.size()) {
         size_t s1 = s0;
         int acc = 0;

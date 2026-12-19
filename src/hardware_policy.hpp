@@ -638,14 +638,15 @@ inline Recommendation recommend(const Topology& t, const ModelProfile& m, const 
                        " --mtp-k 3" + hot_flag + " --max-seq 65536";
             }
         } else if (is_exl3) {
-            if (gpus == 2 && total_vram >= 56) {
+            if (gpus == 2 && (!m.expert_offload || total_vram >= 56)) {
                 cmd += " --tp 2 --mtp-k 3 --max-seq 262144";
             } else if (!m.expert_offload) {
+                if (gpus > 1) cmd += " --pp auto --devices all";
                 cmd += " --mtp-k 3 --max-seq 262144";
             } else {
                 if (gpus > 1) cmd += " --pp auto --devices all";
                 const uint64_t need_gb = std::max<uint64_t>(8ULL, (m.cold_expert_bytes + (2ULL << 30)) >> 30);
-                const uint64_t max_h = ram_gib > 16 ? ram_gib - 14 : 8;
+                const uint64_t max_h = std::max<uint64_t>(4ULL, std::max<uint64_t>(ram_gib / 2, (ram_gib > 14) ? (ram_gib - 14) : 0ULL));
                 const uint64_t rec_h = std::min<uint64_t>(need_gb, max_h);
                 cmd += " --moe-host-gb " + std::to_string(rec_h) + " --mtp-k 3 --max-seq 262144";
             }

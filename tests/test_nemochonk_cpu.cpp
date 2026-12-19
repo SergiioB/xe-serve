@@ -533,6 +533,57 @@ void test_exl3_hf_config_parsing() {
         assert(cfg_qh.exl3_head_bits == 4 && cfg_qh.exl3_mtp_bits == 2);
     }
 
+    // Large "tensor_storage" (>8 KiB) placed BEFORE "quant_method"/"bits"/"codebook",
+    // containing nested "bits"/"codebook" keys and escaped quotes — must still parse via streaming top-level scanner.
+    {
+        std::string no_qc = hf_nano_260;
+        const size_t qpos = no_qc.find("\"quantization_config\"");
+        const size_t qend = no_qc.find("},", qpos);
+        no_qc.erase(qpos, (qend + 2) - qpos);
+
+        std::string big_qc = "{\"tensor_storage\": {";
+        for (int i = 0; i < 160; ++i) {
+            if (i > 0) big_qc += ", ";
+            big_qc += "\"layers." + std::to_string(i) + "\": {\"bits\": 99, \"codebook\": \"bogus\", \"note\": \"\\\"bits\\\": 77\"}";
+        }
+        big_qc += "}, \"quant_method\": \"exl3\", \"bits\": 2.5, \"head_bits\": 4, \"mtp_bits\": 2, \"codebook\": \"mul1\"}";
+        assert(big_qc.size() > 8192);
+
+        const auto tmp_dir = std::filesystem::temp_directory_path() /
+                             ("xe_test_nc_exl3_bigqc_" + std::to_string((long long)::getpid()));
+        std::filesystem::create_directories(tmp_dir);
+        {
+            std::ofstream f1(tmp_dir / "config.json", std::ios::binary);
+            f1 << no_qc;
+            std::ofstream f2(tmp_dir / "quantization_config.json", std::ios::binary);
+            f2 << big_qc;
+        }
+        auto cfg_dir = xe2::NemoChonkConfig::from_dir(tmp_dir.string());
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        assert(cfg_dir.is_exl3());
+        assert(std::fabs(cfg_dir.exl3_bits - 2.5) < 1e-6);
+        assert(cfg_dir.exl3_head_bits == 4 && cfg_dir.exl3_mtp_bits == 2);
+        assert(cfg_dir.exl3_codebook == "mul1");
+    }
+
+    // Empty "dsa_sharing": "" must NOT break DSA block indexer detection (has_indexer stays true).
+    {
+        std::string empty_sh = hf_nano_260;
+        const size_t p = empty_sh.find("\"dsa_fp8_kv_cache\"");
+        assert(p != std::string::npos);
+        empty_sh.insert(p, "\"dsa_sharing\": \"\", ");
+        auto cfg_sh = xe2::NemoChonkConfig::from_hf_config_json(empty_sh);
+        bool saw_dsa = false;
+        for (const auto& b : cfg_sh.blocks) {
+            if (!b.is_gdp) {
+                saw_dsa = true;
+                assert(b.has_indexer);
+            }
+        }
+        assert(saw_dsa);
+    }
+
     // Fail-closed: non-mul1 codebook rejected
     bool threw_cb = false;
     try {
@@ -736,6 +787,23 @@ void test_exl3_tensor_names_and_schema() {
     } catch (const std::runtime_error&) { threw_mix = true; }
     assert(threw_mix);
 
+    // Fail-closed: oversized dense/head trellis padding rejected (must be exact align_up(dim, 128))
+    bool threw_pad = false;
+    try {
+        auto bad = make_mini_tensors();
+        for (auto& t : bad) {
+            if (t.name == hf.lm_head_base() + ".trellis") {
+                t.shape[0] = 384 / 16; // 384 != align_up(256, 128)
+                t.nbytes = (uint64_t)t.shape[0] * (uint64_t)t.shape[1] * (uint64_t)t.shape[2] * 2ULL;
+            } else if (t.name == hf.lm_head_base() + ".suh") {
+                t.shape[0] = 384;
+                t.nbytes = 384 * 2ULL;
+            }
+        }
+        (void)xe2::nemochonk_exl3_validate_schema(cfg, bad);
+    } catch (const std::runtime_error&) { threw_pad = true; }
+    assert(threw_pad);
+
     // Fail-closed: bad mul1 constant
     bool threw_m1 = false;
     try {
@@ -790,6 +858,43 @@ void test_exl3_pack_unpack_and_layout() {
         xe2::nemochonk_exl3_unpack_linear_bf16(tr3.data(), suh.data(), svh.data(), 128, 128, 128, 128, 3, out.data(), 1);
     } catch (const std::runtime_error&) { threw_b3 = true; }
     assert(threw_b3);
+
+    // Row-slice unpack bit-exact parity against full unpack (aligned + tail-cropped + fail-closed unaligned)
+    {
+        const int out_K = 256, out_N = 300;
+        const int full_K = 256, full_N = 384;
+        std::mt19937 rng(42);
+        std::vector<uint16_t> s_suh(full_K), s_svh(full_N);
+        for (auto& v : s_suh) v = (rng() & 1u) ? 0x3C00u : 0xBC00u; // +-1.0 FP16
+        for (auto& v : s_svh) v = (rng() & 1u) ? 0x3800u : 0xB800u; // +-0.5 FP16
+        for (int b2 : {5, 6}) {
+            std::vector<uint16_t> tr((size_t)(full_K / 16) * (size_t)(full_N / 16) * (size_t)(b2 * 8));
+            for (auto& w : tr) w = static_cast<uint16_t>(rng() & 0xFFFFu);
+            std::vector<uint16_t> full_bf((size_t)out_N * (size_t)out_K, 0);
+            xe2::nemochonk_exl3_unpack_linear_bf16(tr.data(), s_suh.data(), s_svh.data(),
+                                                   full_K, full_N, out_K, out_N, b2, full_bf.data(), 2);
+
+            // Slice 0: [0, 128)
+            std::vector<uint16_t> sl0((size_t)128 * (size_t)out_K, 0);
+            xe2::nemochonk_exl3_unpack_linear_bf16_row_slice(tr.data(), s_suh.data(), s_svh.data(),
+                                                             full_K, full_N, out_K, out_N, 0, 128, b2, sl0.data(), 2);
+            assert(std::memcmp(sl0.data(), full_bf.data(), sl0.size() * 2) == 0);
+
+            // Slice 1 (tail-cropped): [128, 300)
+            std::vector<uint16_t> sl1((size_t)172 * (size_t)out_K, 0);
+            xe2::nemochonk_exl3_unpack_linear_bf16_row_slice(tr.data(), s_suh.data(), s_svh.data(),
+                                                             full_K, full_N, out_K, out_N, 128, 172, b2, sl1.data(), 2);
+            assert(std::memcmp(sl1.data(), full_bf.data() + (size_t)128 * (size_t)out_K, sl1.size() * 2) == 0);
+        }
+        bool threw_unaligned = false;
+        try {
+            std::vector<uint16_t> tr((size_t)(full_K / 16) * (size_t)(full_N / 16) * (size_t)(5 * 8), 0x1234u);
+            std::vector<uint16_t> dummy((size_t)64 * (size_t)out_K, 0);
+            xe2::nemochonk_exl3_unpack_linear_bf16_row_slice(tr.data(), s_suh.data(), s_svh.data(),
+                                                             full_K, full_N, out_K, out_N, 64, 64, 5, dummy.data(), 1);
+        } catch (const std::runtime_error&) { threw_unaligned = true; }
+        assert(threw_unaligned);
+    }
 
     // Ring embed_tokens unpack sanity (vocab=4, dim=256, ring K=2 => 33 words/row)
     std::vector<uint16_t> etr(4 * 33, 0x3333u);
@@ -940,6 +1045,81 @@ void test_exl3_disk_reader_and_mul1() {
     } catch (const std::runtime_error&) { threw_bad_mul1 = true; }
     assert(threw_bad_mul1);
 
+    // Fail-closed: mismatched piece byte length rejected (prevents heap over-read in pack)
+    {
+        xe2::NemoChonkExl3ReadJob bad_sz = job;
+        bad_sz.bytes[0] -= 4;
+        bool threw_sz = false;
+        try {
+            reader.submit({bad_sz});
+            reader.wait();
+        } catch (const std::runtime_error&) { threw_sz = true; }
+        assert(threw_sz);
+    }
+
+    // Coalesced span with .mul1 interleaved between w1 and w2, plus >64 KiB gap split
+    {
+        const auto tmp2 = std::filesystem::temp_directory_path() / "xe_test_nc_exl3_coalesce.bin";
+        uint64_t o2[6] = {}, b2[6] = {}, mg0 = 0, mg1 = 0, mb1 = 0;
+        std::vector<uint8_t> gap(72 * 1024, 0xCCu);
+        {
+            std::ofstream ofs(tmp2, std::ios::binary | std::ios::trunc);
+            assert(ofs.good());
+            auto append = [&](const void* ptr, size_t n) -> uint64_t {
+                const uint64_t pos = static_cast<uint64_t>(ofs.tellp());
+                ofs.write(reinterpret_cast<const char*>(ptr), static_cast<std::streamsize>(n));
+                return pos;
+            };
+            o2[0] = append(w1_tr.data(), b2[0] = w1_tr.size() * 2);
+            mg0 = append(&good_m1, sizeof(good_m1));
+            o2[1] = append(suh.data(),   b2[1] = suh.size() * 2);
+            o2[2] = append(svh.data(),   b2[2] = svh.size() * 2);
+            append(gap.data(), gap.size()); // force second coalesced span (>64 KiB gap)
+            o2[3] = append(w2_tr.data(), b2[3] = w2_tr.size() * 2);
+            mg1 = append(&good_m1, sizeof(good_m1));
+            mb1 = append(&bad_m1, sizeof(bad_m1));
+            o2[4] = append(suh.data(),   b2[4] = suh.size() * 2);
+            o2[5] = append(svh.data(),   b2[5] = svh.size() * 2);
+        }
+        int fd2 = ::open(tmp2.c_str(), O_RDONLY);
+        assert(fd2 >= 0);
+        std::vector<uint8_t> io2(lay.slot_bytes, 0x33u);
+        xe2::NemoChonkExl3ReadJob j2;
+        for (int p = 0; p < 6; ++p) {
+            j2.fd[p] = fd2;
+            j2.dfd[p] = -1;
+            j2.off[p] = o2[p];
+            j2.bytes[p] = b2[p];
+        }
+        j2.mul1_fd[0] = j2.mul1_fd[1] = fd2;
+        j2.mul1_off[0] = mg0;
+        j2.mul1_off[1] = mg1;
+        j2.verify_mul1 = true;
+        j2.lay = lay;
+        j2.dst_slot = io2.data();
+        j2.dst_stride_bytes = lay.slot_bytes;
+        reader.submit({j2});
+        reader.wait();
+        assert(std::memcmp(ref_slot.data(), io2.data(), lay.slot_bytes) == 0);
+
+        // Bad .mul1 inside coalesced span must fail closed too
+        j2.mul1_off[1] = mb1;
+        bool threw_coalesced_m1 = false;
+        try {
+            reader.submit({j2});
+            reader.wait();
+        } catch (const std::runtime_error&) { threw_coalesced_m1 = true; }
+        assert(threw_coalesced_m1);
+
+        // drain_nothrow() swallows errors safely for RAII unwind
+        reader.submit({j2});
+        reader.drain_nothrow();
+
+        ::close(fd2);
+        std::error_code ec2;
+        std::filesystem::remove(tmp2, ec2);
+    }
+
     ::close(fd);
     std::error_code ec;
     std::filesystem::remove(tmp, ec);
@@ -989,6 +1169,43 @@ void test_exl3_hardware_policy() {
     assert(r3.profile == "nemochonk-flash-422b");
     assert(r3.quant == "EXL3 mul1");
     assert(r3.command.find("--moe-hot-profile") == std::string::npos);
+
+    // Multi-GPU resident EXL3 Nano: 2x B60 (48 GiB total) -> --tp 2; 3x B50 (48 GiB total) -> --pp auto --devices all
+    {
+        xe2::hwpolicy::Topology t2 = topo;
+        t2.gpu.count = 2;
+        t2.gpu.vram_bytes = 24ULL << 30;
+        auto r2g = xe2::hwpolicy::recommend(t2, res_212, cold);
+        assert(r2g.command.find("--tp 2") != std::string::npos);
+
+        xe2::hwpolicy::Topology t3 = topo;
+        t3.gpu.count = 3;
+        t3.gpu.vram_bytes = 16ULL << 30;
+        auto r3g = xe2::hwpolicy::recommend(t3, res_212, cold);
+        assert(r3g.command.find("--pp auto --devices all") != std::string::npos);
+    }
+
+    // Monotonic --moe-host-gb cap across 16..30 GiB RAM (no dip at 24 GiB)
+    {
+        auto parse_host_gb = [](const std::string& cmd) -> int {
+            const size_t p = cmd.find("--moe-host-gb ");
+            assert(p != std::string::npos);
+            return std::atoi(cmd.c_str() + p + 14);
+        };
+        xe2::hwpolicy::ModelProfile big_cold = off_260;
+        big_cold.cold_expert_bytes = 24ULL << 30;
+        int prev_h = 0;
+        for (uint64_t ram_g : {16ULL, 18ULL, 20ULL, 22ULL, 24ULL, 30ULL}) {
+            xe2::hwpolicy::Topology tr = topo;
+            tr.mem.total = ram_g << 30;
+            tr.mem.available = (ram_g - 2) << 30;
+            tr.mem.budget = (ram_g - 2) << 30;
+            auto rr = xe2::hwpolicy::recommend(tr, big_cold, cold);
+            const int h = parse_host_gb(rr.command);
+            assert(h >= prev_h);
+            prev_h = h;
+        }
+    }
 }
 
 } // namespace

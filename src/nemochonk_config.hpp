@@ -179,9 +179,8 @@ struct NemoChonkConfig {
                j.at("residual").type == JsonVal::Object && j.at("residual").has("wide_residual");
     }
 
-    static bool is_nemochonk_hf_config_json(const std::string& json_text) {
-        JsonVal j;
-        if (!JsonParser::try_parse_strict(json_text, j) || j.type != JsonVal::Object) return false;
+    static bool is_nemochonk_hf_config_obj(const JsonVal& j) {
+        if (j.type != JsonVal::Object) return false;
         std::string top_mt;
         if (j.has("model_type") && j.at("model_type").type == JsonVal::String) top_mt = j.at("model_type").str;
         const bool has_tc = j.has("text_config") && j.at("text_config").type == JsonVal::Object;
@@ -193,56 +192,27 @@ struct NemoChonkConfig {
                (tc.has("moe_num_experts") || tc.has("wide_residual_num_streams"));
     }
 
-    static std::string read_file_head(const std::string& path, size_t max_bytes = 8192) {
-        std::ifstream ifs(path, std::ios::binary);
-        if (!ifs) return {};
-        std::string out(max_bytes, '\0');
-        ifs.read(out.data(), static_cast<std::streamsize>(max_bytes));
-        out.resize(static_cast<size_t>(ifs.gcount()));
-        return out;
+    static bool is_nemochonk_hf_config_json(const std::string& json_text) {
+        JsonVal j;
+        if (!JsonParser::try_parse_strict(json_text, j)) return false;
+        return is_nemochonk_hf_config_obj(j);
     }
 
-    static bool extract_json_top_string(const std::string& head, const char* key, std::string& out) {
-        const size_t ts = head.find("\"tensor_storage\"");
-        const size_t limit = (ts != std::string::npos) ? ts : head.size();
-        const std::string pat = std::string("\"") + key + "\"";
-        size_t pos = head.find(pat);
-        if (pos == std::string::npos || pos >= limit) return false;
-        pos = head.find(':', pos + pat.size());
-        if (pos == std::string::npos || pos >= limit) return false;
-        ++pos;
-        while (pos < limit && (head[pos] == ' ' || head[pos] == '\t' || head[pos] == '\r' || head[pos] == '\n')) ++pos;
-        if (pos >= limit || head[pos] != '"') return false;
-        const size_t q0 = pos;
-        const size_t q1 = head.find('"', q0 + 1);
-        if (q1 == std::string::npos || q1 >= limit) return false;
-        out = head.substr(q0 + 1, q1 - q0 - 1);
+    static bool extract_json_top_string(const std::string& text, const char* key, std::string& out) {
+        JsonVal top;
+        if (!json_parse_top_level_scalars_str(text, top) || !top.has(key)) return false;
+        const auto& v = top.at(key);
+        if (v.type != JsonVal::String) return false;
+        out = v.str;
         return true;
     }
 
-    static bool extract_json_top_number(const std::string& head, const char* key, double& out) {
-        const size_t ts = head.find("\"tensor_storage\"");
-        const size_t limit = (ts != std::string::npos) ? ts : head.size();
-        const std::string pat = std::string("\"") + key + "\"";
-        size_t pos = head.find(pat);
-        if (pos == std::string::npos || pos >= limit) return false;
-        pos = head.find(':', pos + pat.size());
-        if (pos == std::string::npos || pos >= limit) return false;
-        ++pos;
-        while (pos < limit && (head[pos] == ' ' || head[pos] == '\t' || head[pos] == '\r' || head[pos] == '\n')) ++pos;
-        if (pos >= limit) return false;
-        const char ch = head[pos];
-        if (!((ch >= '0' && ch <= '9') || ch == '-' || ch == '+')) return false;
-        size_t end = pos + 1;
-        while (end < limit && ((head[end] >= '0' && head[end] <= '9') || head[end] == '.' ||
-                               head[end] == 'e' || head[end] == 'E' || head[end] == '+' || head[end] == '-')) {
-            ++end;
-        }
-        char* ep = nullptr;
-        const std::string tok = head.substr(pos, end - pos);
-        const double v = std::strtod(tok.c_str(), &ep);
-        if (ep != tok.c_str() + tok.size() || !std::isfinite(v)) return false;
-        out = v;
+    static bool extract_json_top_number(const std::string& text, const char* key, double& out) {
+        JsonVal top;
+        if (!json_parse_top_level_scalars_str(text, top) || !top.has(key)) return false;
+        const auto& v = top.at(key);
+        if (v.type != JsonVal::Number || !std::isfinite(v.num)) return false;
+        out = v.num;
         return true;
     }
 
@@ -276,9 +246,12 @@ struct NemoChonkConfig {
             std::ifstream ifs(model_dir + "/config.json");
             if (ifs) {
                 std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-                if (is_nemochonk_hf_config_json(txt)) {
-                    const std::string qhead = read_file_head(model_dir + "/quantization_config.json", 8192);
-                    return from_hf_config_json(txt, qhead);
+                JsonVal j;
+                if (JsonParser::try_parse_strict(txt, j) && is_nemochonk_hf_config_obj(j)) {
+                    JsonVal qtop;
+                    std::ifstream qf(model_dir + "/quantization_config.json", std::ios::binary);
+                    const bool has_q = qf && json_parse_top_level_scalars(qf, qtop);
+                    return from_hf_config_obj(j, has_q ? &qtop : nullptr);
                 }
                 throw std::runtime_error("NemoChonk: " + model_dir + "/config.json is not a NemoChonk HF config");
             }
@@ -287,12 +260,18 @@ struct NemoChonkConfig {
     }
 
     static NemoChonkConfig from_hf_config_json(const std::string& config_json_text,
-                                                const std::string& quant_json_head = "") {
+                                                const std::string& quant_json_text = "") {
         JsonVal j;
         if (!JsonParser::try_parse_strict(config_json_text, j) || j.type != JsonVal::Object) {
             throw std::runtime_error("NemoChonk: malformed HF config.json");
         }
-        if (!is_nemochonk_hf_config_json(config_json_text)) {
+        JsonVal qtop;
+        const bool has_q = !quant_json_text.empty() && json_parse_top_level_scalars_str(quant_json_text, qtop);
+        return from_hf_config_obj(j, has_q ? &qtop : nullptr);
+    }
+
+    static NemoChonkConfig from_hf_config_obj(const JsonVal& j, const JsonVal* quant_top = nullptr) {
+        if (!is_nemochonk_hf_config_obj(j)) {
             throw std::runtime_error("NemoChonk: HF config.json is not a supported NemoChonk model");
         }
         auto req_int = [&](const JsonVal& o, const char* k) -> int {
@@ -352,31 +331,34 @@ struct NemoChonkConfig {
             c.exl3_head_bits = opt_int(qc, "head_bits", 0);
             c.exl3_mtp_bits = opt_int(qc, "mtp_bits", 0);
         }
-        if (!quant_json_head.empty()) {
-            std::string hm, hc;
-            if (extract_json_top_string(quant_json_head, "quant_method", hm)) {
+        if (quant_top != nullptr && quant_top->type == JsonVal::Object) {
+            if (quant_top->has("quant_method") && quant_top->at("quant_method").type == JsonVal::String) {
+                const std::string& hm = quant_top->at("quant_method").str;
                 if (!q_method.empty() && q_method != hm) {
                     throw std::runtime_error("NemoChonk HF: quantization_config.json quant_method='" + hm +
                                              "' disagrees with config.json '" + q_method + "'");
                 }
                 q_method = hm;
             }
-            if (extract_json_top_string(quant_json_head, "codebook", hc)) {
+            if (quant_top->has("codebook") && quant_top->at("codebook").type == JsonVal::String) {
+                const std::string& hc = quant_top->at("codebook").str;
                 if (!q_codebook.empty() && q_codebook != hc) {
                     throw std::runtime_error("NemoChonk HF: quantization_config.json codebook='" + hc +
                                              "' disagrees with config.json '" + q_codebook + "'");
                 }
                 q_codebook = hc;
             }
-            double num = 0.0;
-            if (c.exl3_bits == 0.0 && extract_json_top_number(quant_json_head, "bits", num) && num > 0.0) {
-                c.exl3_bits = num;
+            if (c.exl3_bits == 0.0 && quant_top->has("bits") && quant_top->at("bits").type == JsonVal::Number &&
+                quant_top->at("bits").num > 0.0) {
+                c.exl3_bits = quant_top->at("bits").num;
             }
-            if (c.exl3_head_bits == 0 && extract_json_top_number(quant_json_head, "head_bits", num) && num > 0.0) {
-                c.exl3_head_bits = (int)std::llround(num);
+            if (c.exl3_head_bits == 0 && quant_top->has("head_bits") &&
+                quant_top->at("head_bits").type == JsonVal::Number && quant_top->at("head_bits").num > 0.0) {
+                c.exl3_head_bits = (int)std::llround(quant_top->at("head_bits").num);
             }
-            if (c.exl3_mtp_bits == 0 && extract_json_top_number(quant_json_head, "mtp_bits", num) && num > 0.0) {
-                c.exl3_mtp_bits = (int)std::llround(num);
+            if (c.exl3_mtp_bits == 0 && quant_top->has("mtp_bits") &&
+                quant_top->at("mtp_bits").type == JsonVal::Number && quant_top->at("mtp_bits").num > 0.0) {
+                c.exl3_mtp_bits = (int)std::llround(quant_top->at("mtp_bits").num);
             }
         }
         if (q_method != "exl3") {
@@ -436,12 +418,14 @@ struct NemoChonkConfig {
         c.dsa_fp8_kv_cache = opt_bool(tc, "dsa_fp8_kv_cache", true);
         if (tc.has("dsa_sharing") && tc.at("dsa_sharing").type == JsonVal::String) {
             const std::string& sh = tc.at("dsa_sharing").str;
-            size_t pos = 0;
-            while (pos <= sh.size()) {
-                size_t comma = sh.find(',', pos);
-                c.dsa_sharing.push_back(comma == std::string::npos ? sh.substr(pos) : sh.substr(pos, comma - pos));
-                if (comma == std::string::npos) break;
-                pos = comma + 1;
+            if (!sh.empty()) {
+                size_t pos = 0;
+                while (pos <= sh.size()) {
+                    size_t comma = sh.find(',', pos);
+                    c.dsa_sharing.push_back(comma == std::string::npos ? sh.substr(pos) : sh.substr(pos, comma - pos));
+                    if (comma == std::string::npos) break;
+                    pos = comma + 1;
+                }
             }
         }
 
@@ -584,12 +568,14 @@ struct NemoChonkConfig {
         c.dsa_fp8_kv_cache = opt_bool(dsa, "fp8_kv_cache", true);
         if (dsa.has("sharing") && dsa.at("sharing").type == JsonVal::String) {
             const std::string& sh = dsa.at("sharing").str;
-            size_t pos = 0;
-            while (pos <= sh.size()) {
-                size_t comma = sh.find(',', pos);
-                c.dsa_sharing.push_back(comma == std::string::npos ? sh.substr(pos) : sh.substr(pos, comma - pos));
-                if (comma == std::string::npos) break;
-                pos = comma + 1;
+            if (!sh.empty()) {
+                size_t pos = 0;
+                while (pos <= sh.size()) {
+                    size_t comma = sh.find(',', pos);
+                    c.dsa_sharing.push_back(comma == std::string::npos ? sh.substr(pos) : sh.substr(pos, comma - pos));
+                    if (comma == std::string::npos) break;
+                    pos = comma + 1;
+                }
             }
         }
 
