@@ -41,7 +41,15 @@ struct MuseGlimmerOptions {
     Dsv41EpPeer* tp_peer = nullptr;
     std::string dflash_dir; // optional path to Muse DFlash-2 assistant directory
     int dflash_k = 15;      // default K=15 (block_size=16)
+    int max_slots = 1;      // concurrent KV cache slots (>1 enables continuous batching)
     bool verbose = false;
+};
+
+struct MuseBatchSeg {
+    int slot_id = 0;
+    int start_pos = 0;
+    int row_offset = 0;
+    int len = 0;
 };
 
 struct MuseGlimmerStageState {
@@ -99,6 +107,13 @@ public:
                              std::vector<int>& out_toks, std::vector<float>* out_vals = nullptr);
     void forward_topk(const std::vector<int32_t>& tokens, int start_pos, MuseGlimmerStageState* io,
                       bool all_rows, std::vector<MuseGlimmerTopKRow>& out_rows);
+    void forward_batch_topk(const std::vector<int32_t>& tokens,
+                            const std::vector<int32_t>& slot_ids,
+                            const std::vector<int32_t>& pos_ids,
+                            const std::vector<MuseBatchSeg>& segs,
+                            const std::vector<int32_t>& out_rows,
+                            std::vector<MuseGlimmerTopKRow>& out_topk_rows,
+                            bool capture_taps = false);
     void read_last_logits_row(int row, float* dst_shard);
 
     // Engine interface convenience helpers (decode_step / decode_verify_block / reset_kv / rollback_kv)
@@ -134,15 +149,20 @@ public:
     void restore_prefix_snapshot(const StagePrefixSnap& snap);
     void rollback_kv(int keep_pos);
     void rollback(int keep_pos) { rollback_kv(keep_pos); }
+    void rollback_slot_kv(int slot_id, int keep_pos);
     void reset_kv();
     void reset() { reset_kv(); }
+    void reset_slot_kv(int slot_id);
+    int max_slots() const { return opt_.max_slots; }
 
     // Native DFlash-2 assistant API (attached on last stage / 1x GPU / TP2 ranks)
     bool has_dflash() const;
     int dflash_max_k() const;
     int dflash_block_size() const;
     void dflash_reset();
+    void dflash_reset_slot(int slot_id);
     void dflash_ingest_last(int pos0, int n_rows, int row_offset = 0);
+    void dflash_ingest_slot(int slot_id, int pos0, int n_rows, int row_offset = 0);
     void dflash_ingest_host_taps(int pos0, int n_rows,
                                  const std::vector<std::pair<int, std::vector<uint16_t>>>& taps_host);
     // Proposes K draft tokens after anchor_tok at anchor_pos.
@@ -152,9 +172,16 @@ public:
                        const SamplingParams* sp = nullptr, Sampler* sampler = nullptr,
                        std::vector<std::vector<int>>* out_q_ids = nullptr,
                        std::vector<std::vector<float>>* out_q_probs = nullptr);
+    int dflash_propose_slot(int slot_id, int anchor_tok, int anchor_pos, int k, std::vector<int32_t>& out_drafts,
+                            const SamplingParams* sp = nullptr, Sampler* sampler = nullptr,
+                            std::vector<std::vector<int>>* out_q_ids = nullptr,
+                            std::vector<std::vector<float>>* out_q_probs = nullptr);
     void dflash_propose_shard(int anchor_tok, int anchor_pos, int k,
                               std::vector<MuseGlimmerTopKRow>& out_unary_shards,
                               std::vector<uint16_t>& out_mask_hidden);
+    void dflash_propose_slot_shard(int slot_id, int anchor_tok, int anchor_pos, int k,
+                                   std::vector<MuseGlimmerTopKRow>& out_unary_shards,
+                                   std::vector<uint16_t>& out_mask_hidden);
     int dflash_finish_selector(int anchor_tok, int k,
                                const std::vector<MuseGlimmerTopKRow>& merged_unary,
                                const std::vector<uint16_t>& mask_hidden,
@@ -239,20 +266,36 @@ public:
     void forward_argmax_rows(const std::vector<int32_t>& tokens, int pos, std::vector<int>& out_toks);
     void forward_topk(const std::vector<int32_t>& tokens, int pos, bool all_rows,
                       std::vector<MuseGlimmerTopKRow>& out_rows);
+    void forward_batch_topk(const std::vector<int32_t>& tokens,
+                            const std::vector<int32_t>& slot_ids,
+                            const std::vector<int32_t>& pos_ids,
+                            const std::vector<MuseBatchSeg>& segs,
+                            const std::vector<int32_t>& out_rows,
+                            std::vector<MuseGlimmerTopKRow>& out_topk_rows,
+                            bool capture_taps = false);
     void read_last_logits_row(int row, std::vector<float>& out_row);
     void rollback_kv(int keep_pos);
     void rollback(int keep_pos) { rollback_kv(keep_pos); }
+    void rollback_slot_kv(int slot_id, int keep_pos);
     void reset_kv();
     void reset() { reset_kv(); }
+    void reset_slot_kv(int slot_id);
+    int max_slots() const { return opt_.model.max_slots; }
 
     // DFlash-2 speculative helpers
     bool has_dflash() const;
     int dflash_max_k() const;
+    void dflash_reset_slot(int slot_id);
     void dflash_ingest_committed(int pos0, int n_rows, int row_offset = 0);
+    void dflash_ingest_slot(int slot_id, int pos0, int n_rows, int row_offset = 0);
     int dflash_propose(int anchor_tok, int anchor_pos, int k, std::vector<int32_t>& out_drafts,
                        const SamplingParams* sp = nullptr, Sampler* sampler = nullptr,
                        std::vector<std::vector<int>>* out_q_ids = nullptr,
                        std::vector<std::vector<float>>* out_q_probs = nullptr);
+    int dflash_propose_slot(int slot_id, int anchor_tok, int anchor_pos, int k, std::vector<int32_t>& out_drafts,
+                            const SamplingParams* sp = nullptr, Sampler* sampler = nullptr,
+                            std::vector<std::vector<int>>* out_q_ids = nullptr,
+                            std::vector<std::vector<float>>* out_q_probs = nullptr);
 
     // Self-contained speculative decode round with SpecAdaptiveBackoff + clamp_spec_accepted_tokens.
     MuseSpecStepResult dflash_spec_step(int anchor_tok, int anchor_pos, int k_cap,
