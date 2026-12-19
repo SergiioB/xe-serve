@@ -7162,7 +7162,7 @@ public:
                               xe2::MuseGlimmerVisionEncoder* vision_enc, bool prefix_cache_on)
         : pipe_(pipe), max_slots_(max_slots), dflash_k_(dflash_k), eos_ids_(eos_ids),
           vision_enc_(vision_enc), prefix_cache_on_(prefix_cache_on) {
-        seg_max_len_ = (max_slots_ <= 4) ? 2048 : ((max_slots_ <= 16) ? 1024 : 512);
+        seg_max_len_ = (max_slots_ <= 16) ? 2048 : 1024;
         if (const char* ec = std::getenv("XE_MG_PREFILL_CHUNK")) {
             const int v = std::atoi(ec);
             if (v >= 64 && v <= xe2::MuseGlimmerModel::kMaxPrefill) seg_max_len_ = v;

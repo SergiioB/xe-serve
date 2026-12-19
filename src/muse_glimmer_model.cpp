@@ -853,8 +853,12 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_q4_gemv_2r_i8_f32 = nullptr;
     ze_kernel_handle_t k_q4_xmx_m16_i8_bf16 = nullptr;
     ze_kernel_handle_t k_q4_xmx_m16_i8_f32 = nullptr;
+    ze_kernel_handle_t k_q4_xmx_m16_sk4_i8_bf16 = nullptr;
+    ze_kernel_handle_t k_q4_xmx_m16_sk8_i8_bf16 = nullptr;
     ze_kernel_handle_t k_q4_xmx_m32_i8_bf16 = nullptr;
     ze_kernel_handle_t k_q4_xmx_m32_i8_f32 = nullptr;
+    ze_kernel_handle_t k_q4_xmx_m32_sk8_i8_bf16 = nullptr;
+    ze_kernel_handle_t k_q4_xmx_m32_sk4_i8_f32 = nullptr;
     ze_kernel_handle_t k_q4_strip_dequant_i8 = nullptr;
     ze_kernel_handle_t k_silu_mul = nullptr;
     ze_kernel_handle_t k_silu_mul_split = nullptr;
@@ -1043,8 +1047,12 @@ struct MuseGlimmerModel::Impl {
         k_q4_gemv_2r_i8_f32          = rt->get_kernel(mod128, "mg_q4_gemv_2r_i8_f32");
         k_q4_xmx_m16_i8_bf16         = rt->get_kernel(mod128, "mg_q4_xmx_m16_i8_bf16");
         k_q4_xmx_m16_i8_f32          = rt->get_kernel(mod128, "mg_q4_xmx_m16_i8_f32");
+        k_q4_xmx_m16_sk4_i8_bf16     = rt->get_kernel(mod128, "mg_q4_xmx_m16_sk4_i8_bf16");
+        k_q4_xmx_m16_sk8_i8_bf16     = rt->get_kernel(mod128, "mg_q4_xmx_m16_sk8_i8_bf16");
         k_q4_xmx_m32_i8_bf16         = rt->get_kernel(mod128, "mg_q4_xmx_m32_i8_bf16");
         k_q4_xmx_m32_i8_f32          = rt->get_kernel(mod128, "mg_q4_xmx_m32_i8_f32");
+        k_q4_xmx_m32_sk8_i8_bf16     = rt->get_kernel(mod128, "mg_q4_xmx_m32_sk8_i8_bf16");
+        k_q4_xmx_m32_sk4_i8_f32      = rt->get_kernel(mod128, "mg_q4_xmx_m32_sk4_i8_f32");
         k_q4_strip_dequant_i8        = rt->get_kernel(mod128, "mg_q4_strip_dequant_i8");
         k_silu_mul                   = rt->get_kernel(mod128, "mg_silu_mul_bf16");
         k_silu_mul_split             = rt->get_kernel(mod128, "mg_silu_mul_split_bf16");
@@ -1500,15 +1508,28 @@ struct MuseGlimmerModel::Impl {
                             rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
                                        x, d_xi8, d_xsc, d_xgsum, M, K);
                         }
-                        rt->launch(k_q4_xmx_m16_i8_bf16, ceil_div_u32(N, 64), ceil_div_u32(M, 16), 1, 64, 1, 1,
-                                   d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
+                        if (K >= 6656 && N >= 16384 && (K / 256) >= 8) {
+                            rt->launch(k_q4_xmx_m16_sk8_i8_bf16, ceil_div_u32(N, 16), ceil_div_u32(M, 16), 1, 128, 1, 1,
+                                       d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
+                        } else if ((K / 256) >= 4) {
+                            rt->launch(k_q4_xmx_m16_sk4_i8_bf16, ceil_div_u32(N, 16), ceil_div_u32(M, 16), 1, 64, 1, 1,
+                                       d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
+                        } else {
+                            rt->launch(k_q4_xmx_m16_i8_bf16, ceil_div_u32(N, 64), ceil_div_u32(M, 16), 1, 64, 1, 1,
+                                       d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
+                        }
                     } else if (M <= xmx_m32_max) {
                         if (!reuse_act_i8) {
                             rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
                                        x, d_xi8, d_xsc, d_xgsum, M, K);
                         }
-                        rt->launch(k_q4_xmx_m32_i8_bf16, ceil_div_u32(N, 64), ceil_div_u32(M, 32), 1, 64, 1, 1,
-                                   d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
+                        if ((K / 256) >= 8) {
+                            rt->launch(k_q4_xmx_m32_sk8_i8_bf16, ceil_div_u32(N, 16), ceil_div_u32(M, 32), 1, 128, 1, 1,
+                                       d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
+                        } else {
+                            rt->launch(k_q4_xmx_m32_i8_bf16, ceil_div_u32(N, 64), ceil_div_u32(M, 32), 1, 64, 1, 1,
+                                       d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
+                        }
                     } else {
                         launch_q4_l2strip_bf16(lin, x, y, M, reuse_act_i8);
                     }
@@ -1558,7 +1579,7 @@ struct MuseGlimmerModel::Impl {
                                    d_xi8, d_xsc, d_xgsum, lm_head.w_dev, lm_head.sc_dev, lm_head.off_dev,
                                    logits_out, M, K, N, out_mult, softcap);
                     } else {
-                        rt->launch(k_q4_xmx_m32_i8_f32, ceil_div_u32(N, 64), ceil_div_u32(M, 32), 1, 64, 1, 1,
+                        rt->launch(k_q4_xmx_m32_sk4_i8_f32, ceil_div_u32(N, 16), ceil_div_u32(M, 32), 1, 64, 1, 1,
                                    d_xi8, d_xsc, d_xgsum, lm_head.w_dev, lm_head.sc_dev, lm_head.off_dev,
                                    logits_out, M, K, N, out_mult, softcap);
                     }
@@ -3124,7 +3145,7 @@ MuseGlimmerModel::MuseGlimmerModel(const std::string& model_dir, const MuseGlimm
     //   2) Speculative verify (M <= 16) never overwrites live SWA keys -> O(1) zero-copy bit-exact rollback!
     d.prefill_chunk_cap = (rt_->total_vram_bytes_ >= (20ULL << 30)) ? 4096 : 2048;
     if (opt_.max_slots > 1) {
-        d.prefill_chunk_cap = (opt_.max_slots <= 4) ? 2048 : ((opt_.max_slots <= 16) ? 1024 : 512);
+        d.prefill_chunk_cap = (opt_.max_slots <= 16) ? 2048 : 1024;
     }
     if (const char* ec = std::getenv("XE_MG_PREFILL_CHUNK")) {
         const int v = std::atoi(ec);
@@ -3191,7 +3212,7 @@ MuseGlimmerModel::MuseGlimmerModel(L0Runtime& rt, const std::string& model_dir, 
     }
     d.prefill_chunk_cap = (rt_->total_vram_bytes_ >= (20ULL << 30)) ? 4096 : 2048;
     if (opt_.max_slots > 1) {
-        d.prefill_chunk_cap = (opt_.max_slots <= 4) ? 2048 : ((opt_.max_slots <= 16) ? 1024 : 512);
+        d.prefill_chunk_cap = (opt_.max_slots <= 16) ? 2048 : 1024;
     }
     if (const char* ec = std::getenv("XE_MG_PREFILL_CHUNK")) {
         const int v = std::atoi(ec);
