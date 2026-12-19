@@ -7339,7 +7339,7 @@ private:
         j->finish_with_stats(st);
     }
 
-    int pick_slot_for(const Job& j, int& out_cached) {
+    int pick_slot_for(const Job& j, int& out_cached, bool dflash_room) {
         out_cached = 0;
         if (j.has_vision) {
             return slot_active_[0] ? -1 : 0;
@@ -7352,15 +7352,14 @@ private:
                 if (best_slot < 0) best_slot = s;
                 continue;
             }
-            if (j.spec_on && !slot_spec_valid_[(size_t)s]) {
-                if (best_slot < 0) best_slot = s;
-                continue;
-            }
             const auto& hist = slot_history_[(size_t)s];
             const int lim = (int)std::min(hist.size(), j.req.prompt_ids.size() - 1);
             int m = 0;
             while (m < lim && hist[(size_t)m] == j.req.prompt_ids[(size_t)m]) ++m;
-            if (m > best_match) {
+            // Prefer slots with a valid DFlash ring when DFlash is active; never discard a large KV hit
+            // solely because DFlash previously stepped down at high concurrency.
+            const bool valid_ok = !dflash_room || !j.spec_on || slot_spec_valid_[(size_t)s];
+            if (m > best_match || (m == best_match && valid_ok && best_slot >= 0 && !slot_spec_valid_[(size_t)best_slot])) {
                 best_match = m;
                 best_slot = s;
                 out_cached = m;
@@ -7379,7 +7378,8 @@ private:
                 continue;
             }
             int cached = 0;
-            const int s = pick_slot_for(*j, cached);
+            const bool dflash_room = (int)active.size() < std::min(batch_dflash_max_slots_, xe2::kSwarmMaxSlots);
+            const int s = pick_slot_for(*j, cached, dflash_room);
             if (s < 0) { pending_.push_front(j); break; }
             slot_active_[(size_t)s] = true;
             j->slot_id = s;
@@ -7390,6 +7390,11 @@ private:
             if (cached > 0) {
                 pipe_.rollback_slot_kv(s, cached);
                 j->kv_tokens.assign(j->req.prompt_ids.begin(), j->req.prompt_ids.begin() + cached);
+                // Keep the KV cache hit even if the slot's DFlash ring was invalidated above 6 slots:
+                // just run this turn without DFlash instead of re-prefilling the whole prompt.
+                if (j->spec_on && !slot_spec_valid_[(size_t)s]) {
+                    j->spec_on = false;
+                }
             } else {
                 pipe_.reset_slot_kv(s);
                 slot_history_[(size_t)s].clear();
