@@ -778,10 +778,29 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
     std::string quant;
     std::ifstream qf(fs::path(dir) / "quantization_config.json");
     if (qf) {
-        std::stringstream qb;
-        qb << qf.rdbuf();
-        JsonVal q;
-        if (JsonParser::try_parse_strict(qb.str(), q) && q.type == JsonVal::Object) quant = str_of(q, "quant_method");
+        std::string qhead(4096, '\0');
+        qf.read(qhead.data(), static_cast<std::streamsize>(qhead.size()));
+        qhead.resize(static_cast<size_t>(qf.gcount()));
+        const auto ts = qhead.find("\"tensor_storage\"");
+        const auto limit = (ts != std::string::npos) ? ts : qhead.size();
+        const auto pos = qhead.find("\"quant_method\"");
+        if (pos != std::string::npos && pos < limit) {
+            auto colon = qhead.find(':', pos + 14);
+            if (colon != std::string::npos && colon < limit) {
+                ++colon;
+                while (colon < limit && (qhead[colon] == ' ' || qhead[colon] == '\t' ||
+                                         qhead[colon] == '\r' || qhead[colon] == '\n')) {
+                    ++colon;
+                }
+                if (colon < limit && qhead[colon] == '"') {
+                    const auto q1 = qhead.find('"', colon + 1);
+                    if (q1 != std::string::npos && q1 < limit) quant = qhead.substr(colon + 1, q1 - colon - 1);
+                }
+            }
+        }
+    }
+    if (quant.empty() && cfg.has("quantization_config") && cfg.at("quantization_config").type == JsonVal::Object) {
+        quant = str_of(cfg.at("quantization_config"), "quant_method");
     }
     const hwpolicy::Engine eng = hwpolicy::engine_from_model_type(m.model_type);
     if (quant == "exl3") m.format = hwpolicy::ModelFormat::Exl3Mul1;

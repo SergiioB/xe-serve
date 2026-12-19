@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
@@ -18,6 +19,11 @@
 #include <vector>
 
 namespace xe2 {
+
+enum class NemoChonkCheckpointFormat : uint8_t {
+    MistralMxfp4 = 0,
+    HfExl3 = 1,
+};
 
 enum class NemoChonkFfnKind : uint8_t {
     None = 0,
@@ -49,12 +55,29 @@ struct NemoChonkSchemaReport {
     size_t mxfp4_expert_tensors = 0;
     size_t bf16_linear_tensors = 0;
     size_t fp8_qscale_tensors = 0;
+    size_t exl3_linear_groups = 0;
+    size_t exl3_expert_groups = 0;
+    bool embed_is_exl3 = false;
+    int expert_w1_bits2 = 0;
+    int expert_w2_bits2 = 0;
+    int mtp_w1_bits2 = 0;
+    int mtp_w2_bits2 = 0;
+    std::vector<int> moe_w1_bits2;
+    std::vector<int> moe_w2_bits2;
     uint64_t text_bytes = 0;
     uint64_t mtp_bytes = 0;
+    uint64_t expert_bytes = 0;
+    uint64_t max_expert_slot_bytes = 0;
     bool has_mtp = false;
 };
 
 struct NemoChonkConfig {
+    NemoChonkCheckpointFormat format = NemoChonkCheckpointFormat::MistralMxfp4;
+    std::string exl3_codebook;
+    double exl3_bits = 0.0;
+    int exl3_head_bits = 0;
+    int exl3_mtp_bits = 0;
+
     // Core dimensions
     int dim = 0;
     int n_sublayers = 0;
@@ -141,6 +164,7 @@ struct NemoChonkConfig {
     bool mtp_dsa_fp8_indexer = true;
     bool mtp_dsa_fp8_kv_cache = false;
 
+    bool is_exl3() const { return format == NemoChonkCheckpointFormat::HfExl3; }
     int num_blocks() const { return (int)blocks.size(); }
     int gdp_q_dim() const { return gdp_n_qk_heads * gdp_qk_head_dim; }
     int gdp_k_dim() const { return gdp_n_qk_heads * gdp_num_householder * gdp_qk_head_dim; }
@@ -155,11 +179,313 @@ struct NemoChonkConfig {
                j.at("residual").type == JsonVal::Object && j.at("residual").has("wide_residual");
     }
 
+    static bool is_nemochonk_hf_config_json(const std::string& json_text) {
+        JsonVal j;
+        if (!JsonParser::try_parse_strict(json_text, j) || j.type != JsonVal::Object) return false;
+        std::string top_mt;
+        if (j.has("model_type") && j.at("model_type").type == JsonVal::String) top_mt = j.at("model_type").str;
+        const bool has_tc = j.has("text_config") && j.at("text_config").type == JsonVal::Object;
+        const JsonVal& tc = has_tc ? j.at("text_config") : j;
+        std::string tc_mt;
+        if (tc.has("model_type") && tc.at("model_type").type == JsonVal::String) tc_mt = tc.at("model_type").str;
+        const bool mt_ok = (top_mt == "nemochonk" || top_mt == "nemochonk_text" || tc_mt == "nemochonk_text");
+        return mt_ok && tc.has("hybrid_layer_pattern") &&
+               (tc.has("moe_num_experts") || tc.has("wide_residual_num_streams"));
+    }
+
+    static std::string read_file_head(const std::string& path, size_t max_bytes = 8192) {
+        std::ifstream ifs(path, std::ios::binary);
+        if (!ifs) return {};
+        std::string out(max_bytes, '\0');
+        ifs.read(out.data(), static_cast<std::streamsize>(max_bytes));
+        out.resize(static_cast<size_t>(ifs.gcount()));
+        return out;
+    }
+
+    static bool extract_json_top_string(const std::string& head, const char* key, std::string& out) {
+        const size_t ts = head.find("\"tensor_storage\"");
+        const size_t limit = (ts != std::string::npos) ? ts : head.size();
+        const std::string pat = std::string("\"") + key + "\"";
+        size_t pos = head.find(pat);
+        if (pos == std::string::npos || pos >= limit) return false;
+        pos = head.find(':', pos + pat.size());
+        if (pos == std::string::npos || pos >= limit) return false;
+        ++pos;
+        while (pos < limit && (head[pos] == ' ' || head[pos] == '\t' || head[pos] == '\r' || head[pos] == '\n')) ++pos;
+        if (pos >= limit || head[pos] != '"') return false;
+        const size_t q0 = pos;
+        const size_t q1 = head.find('"', q0 + 1);
+        if (q1 == std::string::npos || q1 >= limit) return false;
+        out = head.substr(q0 + 1, q1 - q0 - 1);
+        return true;
+    }
+
+    static bool extract_json_top_number(const std::string& head, const char* key, double& out) {
+        const size_t ts = head.find("\"tensor_storage\"");
+        const size_t limit = (ts != std::string::npos) ? ts : head.size();
+        const std::string pat = std::string("\"") + key + "\"";
+        size_t pos = head.find(pat);
+        if (pos == std::string::npos || pos >= limit) return false;
+        pos = head.find(':', pos + pat.size());
+        if (pos == std::string::npos || pos >= limit) return false;
+        ++pos;
+        while (pos < limit && (head[pos] == ' ' || head[pos] == '\t' || head[pos] == '\r' || head[pos] == '\n')) ++pos;
+        if (pos >= limit) return false;
+        const char ch = head[pos];
+        if (!((ch >= '0' && ch <= '9') || ch == '-' || ch == '+')) return false;
+        size_t end = pos + 1;
+        while (end < limit && ((head[end] >= '0' && head[end] <= '9') || head[end] == '.' ||
+                               head[end] == 'e' || head[end] == 'E' || head[end] == '+' || head[end] == '-')) {
+            ++end;
+        }
+        char* ep = nullptr;
+        const std::string tok = head.substr(pos, end - pos);
+        const double v = std::strtod(tok.c_str(), &ep);
+        if (ep != tok.c_str() + tok.size() || !std::isfinite(v)) return false;
+        out = v;
+        return true;
+    }
+
     static bool is_nemochonk_dir(const std::string& model_dir) {
-        std::ifstream ifs(model_dir + "/params.json");
-        if (!ifs) return false;
-        std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        return is_nemochonk_params_json(txt);
+        {
+            std::ifstream ifs(model_dir + "/params.json");
+            if (ifs) {
+                std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                if (is_nemochonk_params_json(txt)) return true;
+            }
+        }
+        {
+            std::ifstream ifs(model_dir + "/config.json");
+            if (ifs) {
+                std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                if (is_nemochonk_hf_config_json(txt)) return true;
+            }
+        }
+        return false;
+    }
+
+    static NemoChonkConfig from_dir(const std::string& model_dir) {
+        {
+            std::ifstream ifs(model_dir + "/params.json");
+            if (ifs) {
+                std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                if (is_nemochonk_params_json(txt)) return from_json_text(txt);
+            }
+        }
+        {
+            std::ifstream ifs(model_dir + "/config.json");
+            if (ifs) {
+                std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                if (is_nemochonk_hf_config_json(txt)) {
+                    const std::string qhead = read_file_head(model_dir + "/quantization_config.json", 8192);
+                    return from_hf_config_json(txt, qhead);
+                }
+                throw std::runtime_error("NemoChonk: " + model_dir + "/config.json is not a NemoChonk HF config");
+            }
+        }
+        throw std::runtime_error("NemoChonk: neither params.json nor HF config.json found in " + model_dir);
+    }
+
+    static NemoChonkConfig from_hf_config_json(const std::string& config_json_text,
+                                                const std::string& quant_json_head = "") {
+        JsonVal j;
+        if (!JsonParser::try_parse_strict(config_json_text, j) || j.type != JsonVal::Object) {
+            throw std::runtime_error("NemoChonk: malformed HF config.json");
+        }
+        if (!is_nemochonk_hf_config_json(config_json_text)) {
+            throw std::runtime_error("NemoChonk: HF config.json is not a supported NemoChonk model");
+        }
+        auto req_int = [&](const JsonVal& o, const char* k) -> int {
+            if (!o.has(k) || o.at(k).type != JsonVal::Number)
+                throw std::runtime_error(std::string("NemoChonk HF: missing integer field '") + k + "'");
+            return (int)o.at(k).as_int();
+        };
+        auto opt_int = [&](const JsonVal& o, const char* k, int def) -> int {
+            if (!o.has(k) || o.at(k).type == JsonVal::Null) return def;
+            if (o.at(k).type != JsonVal::Number)
+                throw std::runtime_error(std::string("NemoChonk HF: expected integer for '") + k + "'");
+            return (int)o.at(k).as_int();
+        };
+        auto req_float = [&](const JsonVal& o, const char* k) -> float {
+            if (!o.has(k) || o.at(k).type != JsonVal::Number)
+                throw std::runtime_error(std::string("NemoChonk HF: missing numeric field '") + k + "'");
+            return (float)o.at(k).num;
+        };
+        auto opt_float = [&](const JsonVal& o, const char* k, float def) -> float {
+            if (!o.has(k) || o.at(k).type == JsonVal::Null) return def;
+            if (o.at(k).type != JsonVal::Number)
+                throw std::runtime_error(std::string("NemoChonk HF: expected number for '") + k + "'");
+            return (float)o.at(k).num;
+        };
+        auto req_str = [&](const JsonVal& o, const char* k) -> std::string {
+            if (!o.has(k) || o.at(k).type != JsonVal::String)
+                throw std::runtime_error(std::string("NemoChonk HF: missing string field '") + k + "'");
+            return o.at(k).str;
+        };
+        auto opt_str = [&](const JsonVal& o, const char* k, const std::string& def) -> std::string {
+            if (!o.has(k) || o.at(k).type == JsonVal::Null) return def;
+            if (o.at(k).type != JsonVal::String)
+                throw std::runtime_error(std::string("NemoChonk HF: expected string for '") + k + "'");
+            return o.at(k).str;
+        };
+        auto opt_bool = [&](const JsonVal& o, const char* k, bool def) -> bool {
+            if (!o.has(k) || o.at(k).type == JsonVal::Null) return def;
+            if (o.at(k).type != JsonVal::Bool)
+                throw std::runtime_error(std::string("NemoChonk HF: expected bool for '") + k + "'");
+            return o.at(k).b;
+        };
+
+        const JsonVal& tc = (j.has("text_config") && j.at("text_config").type == JsonVal::Object)
+                                ? j.at("text_config") : j;
+
+        NemoChonkConfig c;
+        c.format = NemoChonkCheckpointFormat::HfExl3;
+
+        // Parse quantization metadata from config.json['quantization_config'] and/or quantization_config.json head.
+        std::string q_method;
+        std::string q_codebook;
+        if (j.has("quantization_config") && j.at("quantization_config").type == JsonVal::Object) {
+            const auto& qc = j.at("quantization_config");
+            q_method = opt_str(qc, "quant_method", "");
+            q_codebook = opt_str(qc, "codebook", "");
+            if (qc.has("bits") && qc.at("bits").type == JsonVal::Number) c.exl3_bits = qc.at("bits").num;
+            c.exl3_head_bits = opt_int(qc, "head_bits", 0);
+            c.exl3_mtp_bits = opt_int(qc, "mtp_bits", 0);
+        }
+        if (!quant_json_head.empty()) {
+            std::string hm, hc;
+            if (extract_json_top_string(quant_json_head, "quant_method", hm)) {
+                if (!q_method.empty() && q_method != hm) {
+                    throw std::runtime_error("NemoChonk HF: quantization_config.json quant_method='" + hm +
+                                             "' disagrees with config.json '" + q_method + "'");
+                }
+                q_method = hm;
+            }
+            if (extract_json_top_string(quant_json_head, "codebook", hc)) {
+                if (!q_codebook.empty() && q_codebook != hc) {
+                    throw std::runtime_error("NemoChonk HF: quantization_config.json codebook='" + hc +
+                                             "' disagrees with config.json '" + q_codebook + "'");
+                }
+                q_codebook = hc;
+            }
+            double num = 0.0;
+            if (c.exl3_bits == 0.0 && extract_json_top_number(quant_json_head, "bits", num) && num > 0.0) {
+                c.exl3_bits = num;
+            }
+            if (c.exl3_head_bits == 0 && extract_json_top_number(quant_json_head, "head_bits", num) && num > 0.0) {
+                c.exl3_head_bits = (int)std::llround(num);
+            }
+            if (c.exl3_mtp_bits == 0 && extract_json_top_number(quant_json_head, "mtp_bits", num) && num > 0.0) {
+                c.exl3_mtp_bits = (int)std::llround(num);
+            }
+        }
+        if (q_method != "exl3") {
+            throw std::runtime_error("NemoChonk HF: unsupported quant_method '" + q_method +
+                                     "' (only EXL3 'exl3' with codebook='mul1' is supported for HF NemoChonk)");
+        }
+        if (q_codebook != "mul1") {
+            throw std::runtime_error("NemoChonk HF: unsupported EXL3 codebook '" + q_codebook +
+                                     "' (only 'mul1' 0x83DCD12D is supported)");
+        }
+        c.exl3_codebook = q_codebook;
+        c.experts_fake_quant = "exl3";
+        c.packed_mxfp4_routed_experts = false;
+
+        c.dim = req_int(tc, "hidden_size");
+        c.hidden_dim = req_int(tc, "intermediate_size");
+        c.head_dim = req_int(tc, "head_dim");
+        c.n_heads = req_int(tc, "num_attention_heads");
+        c.n_kv_heads = req_int(tc, "num_key_value_heads");
+        c.norm_eps = opt_float(tc, "rms_norm_eps", 1e-5f);
+        c.vocab_size = req_int(tc, "vocab_size");
+        c.tied_embeddings = opt_bool(tc, "tie_word_embeddings", opt_bool(j, "tie_word_embeddings", false));
+        c.max_position_embeddings = req_int(tc, "max_position_embeddings");
+        c.unemb_logits_in_fp32 = opt_bool(tc, "unemb_logits_in_fp32", true);
+        c.nope = opt_str(tc, "nope", "nope");
+        c.ffn_type = req_str(tc, "ffn_type");
+        c.squared_relu_tanh_clamp_scale = req_float(tc, "squared_relu_tanh_clamp_scale");
+        c.hybrid_layer_pattern = req_str(tc, "hybrid_layer_pattern");
+        c.n_sublayers = (int)c.hybrid_layer_pattern.size();
+
+        c.gdp_n_qk_heads = req_int(tc, "gdp_n_qk_heads");
+        c.gdp_n_v_heads = req_int(tc, "gdp_n_v_heads");
+        c.gdp_qk_head_dim = req_int(tc, "gdp_qk_head_dim");
+        c.gdp_v_head_dim = req_int(tc, "gdp_v_head_dim");
+        c.gdp_conv_kernel = req_int(tc, "gdp_conv_kernel_size");
+        c.gdp_num_householder = req_int(tc, "gdp_num_householder");
+        c.gdp_output_gate = opt_str(tc, "gdp_output_gate", "mamba2");
+        c.gdp_decay_activation = opt_str(tc, "gdp_decay_activation", "softplus");
+        if (tc.has("gdp_decay_lower_bound") && tc.at("gdp_decay_lower_bound").type == JsonVal::Number) {
+            c.gdp_has_decay_lower_bound = true;
+            c.gdp_decay_lower_bound = (float)tc.at("gdp_decay_lower_bound").num;
+        }
+
+        c.num_residuals = req_int(tc, "wide_residual_num_streams");
+        c.wide_embedding = opt_bool(tc, "wide_embedding", false);
+        c.wide_residual_max_forget = tc.has("wide_residual_retention_max_forget")
+            ? opt_float(tc, "wide_residual_retention_max_forget", 0.1f)
+            : opt_float(tc, "wide_residual_max_forget", 0.1f);
+
+        c.dsa_topk = req_int(tc, "dsa_topk");
+        c.dsa_n_heads = req_int(tc, "dsa_n_heads");
+        c.dsa_head_dim = req_int(tc, "dsa_head_dim");
+        c.dsa_rope_head_dim = opt_int(tc, "dsa_rope_head_dim", 0);
+        c.dsa_match_nope = opt_bool(tc, "dsa_match_nope", true);
+        c.dsa_norm_eps = opt_float(tc, "dsa_norm_eps", 1e-6f);
+        c.dsa_fp8_indexer = opt_bool(tc, "dsa_fp8_indexer", true);
+        c.dsa_fp8_kv_cache = opt_bool(tc, "dsa_fp8_kv_cache", true);
+        if (tc.has("dsa_sharing") && tc.at("dsa_sharing").type == JsonVal::String) {
+            const std::string& sh = tc.at("dsa_sharing").str;
+            size_t pos = 0;
+            while (pos <= sh.size()) {
+                size_t comma = sh.find(',', pos);
+                c.dsa_sharing.push_back(comma == std::string::npos ? sh.substr(pos) : sh.substr(pos, comma - pos));
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+        }
+
+        c.num_experts = req_int(tc, "moe_num_experts");
+        c.num_experts_per_tok = req_int(tc, "moe_num_experts_per_tok");
+        c.num_shared_experts = req_int(tc, "moe_num_shared_experts");
+        c.expert_latent_dim = req_int(tc, "moe_expert_latent_dim");
+        c.expert_latent_rms_norm = opt_bool(tc, "moe_expert_latent_rms_norm", true);
+        c.shortcut_moe_pos1 = opt_bool(tc, "moe_shortcut_pos1", true);
+        c.expert_hidden_dim = req_int(tc, "moe_expert_hidden_dim");
+        c.routed_scale = req_float(tc, "moe_routed_scale");
+        c.renorm_strategy = opt_str(tc, "moe_renorm_strategy", "NORMALIZED_SIGMOID");
+        c.use_load_balancing_bias = opt_bool(tc, "moe_use_load_balancing_bias", true);
+        const std::string bias_space = req_str(tc, "moe_router_bias_space");
+        if (bias_space == "logit") c.router_bias_on_logits = true;
+        else if (bias_space == "score") c.router_bias_on_logits = false;
+        else throw std::runtime_error("NemoChonk HF: unsupported moe_router_bias_space '" + bias_space + "'");
+
+        c.mtp_n_layers = opt_int(tc, "mtp_num_hidden_layers", 0);
+        c.mtp_depth = opt_int(tc, "mtp_depth", 0);
+        c.has_mtp = (c.mtp_n_layers > 0 && c.mtp_depth > 0);
+        if (c.has_mtp) {
+            c.mtp_is_moe = opt_bool(tc, "mtp_is_moe", false);
+            c.mtp_shortcut_moe = opt_bool(tc, "mtp_shortcut_moe", false);
+            c.mtp_norm_strategy = opt_str(tc, "mtp_norm_strategy", "megatron");
+            c.mtp_dsa_topk = opt_int(tc, "mtp_dsa_topk", 0);
+            c.mtp_dsa_n_heads = opt_int(tc, "mtp_dsa_n_heads", 0);
+            c.mtp_dsa_head_dim = opt_int(tc, "mtp_dsa_head_dim", 0);
+            c.mtp_dsa_norm_eps = opt_float(tc, "mtp_dsa_norm_eps", 1e-6f);
+            c.mtp_dsa_fp8_indexer = opt_bool(tc, "mtp_dsa_fp8_indexer", true);
+            c.mtp_dsa_fp8_kv_cache = opt_bool(tc, "mtp_dsa_fp8_kv_cache", false);
+        }
+
+        c.parse_blocks();
+        if (tc.has("num_hidden_layers") && tc.at("num_hidden_layers").type == JsonVal::Number) {
+            const int want_blocks = (int)tc.at("num_hidden_layers").as_int();
+            if (c.num_blocks() != want_blocks) {
+                throw std::runtime_error("NemoChonk HF: parsed " + std::to_string(c.num_blocks()) +
+                                         " blocks from hybrid_layer_pattern != num_hidden_layers=" +
+                                         std::to_string(want_blocks));
+            }
+        }
+        c.validate();
+        return c;
     }
 
     static NemoChonkConfig from_file(const std::string& params_json_path) {
@@ -402,8 +728,15 @@ struct NemoChonkConfig {
             throw std::runtime_error("NemoChonk: MoE latent/hidden dims must be multiples of 32");
         if (!expert_latent_rms_norm || renorm_strategy != "NORMALIZED_SIGMOID")
             throw std::runtime_error("NemoChonk: MoE requires expert_latent_rms_norm=true and NORMALIZED_SIGMOID");
-        if (experts_fake_quant != "mxfp4" || !packed_mxfp4_routed_experts)
-            throw std::runtime_error("NemoChonk: routed experts must be packed MXFP4 (PackMxfp4RoutedExperts=true)");
+        if (format == NemoChonkCheckpointFormat::HfExl3) {
+            if (exl3_codebook != "mul1")
+                throw std::runtime_error("NemoChonk EXL3: only codebook='mul1' is supported (got '" + exl3_codebook + "')");
+            if ((expert_latent_dim % 128) != 0 || (expert_hidden_dim % 128) != 0)
+                throw std::runtime_error("NemoChonk EXL3: expert_latent_dim and expert_hidden_dim must be multiples of 128");
+        } else {
+            if (experts_fake_quant != "mxfp4" || !packed_mxfp4_routed_experts)
+                throw std::runtime_error("NemoChonk: routed experts must be packed MXFP4 (PackMxfp4RoutedExperts=true)");
+        }
         if (has_mtp) {
             if (mtp_n_layers != 1 || mtp_depth < 1 || !mtp_is_moe || mtp_norm_strategy != "megatron")
                 throw std::runtime_error("NemoChonk: unsupported MTP configuration");
