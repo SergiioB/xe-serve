@@ -1134,10 +1134,10 @@ kernel void mg_qk_norm_rope_kv_bf16(
             float x0 = mg_bf2f(qr[i]) * inv;
             float x1 = mg_bf2f(qr[i + half_d]) * inv;
             if (use_rope) {
-                const float inv_freq = native_exp2(-(float)(2 * i) * log2(rope_theta) / (float)D);
+                const float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
                 const float ang = (float)pos * inv_freq;
-                const float c = native_cos(ang);
-                const float s = native_sin(ang);
+                const float c = cos(ang);
+                const float s = sin(ang);
                 const float r0 = fma(x0, c, -x1 * s);
                 const float r1 = fma(x1, c,  x0 * s);
                 x0 = r0;
@@ -1172,10 +1172,10 @@ kernel void mg_qk_norm_rope_kv_bf16(
             float x0 = mg_bf2f(kr[i]) * inv;
             float x1 = mg_bf2f(kr[i + half_d]) * inv;
             if (use_rope) {
-                const float inv_freq = native_exp2(-(float)(2 * i) * log2(rope_theta) / (float)D);
+                const float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
                 const float ang = (float)pos * inv_freq;
-                const float c = native_cos(ang);
-                const float s = native_sin(ang);
+                const float c = cos(ang);
+                const float s = sin(ang);
                 const float r0 = fma(x0, c, -x1 * s);
                 const float r1 = fma(x1, c,  x0 * s);
                 x0 = r0;
@@ -1235,10 +1235,10 @@ kernel void mg_qk_norm_rope_kv_qkvg_bf16(
             float x0 = mg_bf2f(qr[i]) * inv;
             float x1 = mg_bf2f(qr[i + half_d]) * inv;
             if (use_rope) {
-                const float inv_freq = native_exp2(-(float)(2 * i) * log2(rope_theta) / (float)D);
+                const float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
                 const float ang = (float)pos * inv_freq;
-                const float c = native_cos(ang);
-                const float s = native_sin(ang);
+                const float c = cos(ang);
+                const float s = sin(ang);
                 const float r0 = fma(x0, c, -x1 * s);
                 const float r1 = fma(x1, c,  x0 * s);
                 x0 = r0;
@@ -1272,10 +1272,10 @@ kernel void mg_qk_norm_rope_kv_qkvg_bf16(
             float x0 = mg_bf2f(kr[i]) * inv;
             float x1 = mg_bf2f(kr[i + half_d]) * inv;
             if (use_rope) {
-                const float inv_freq = native_exp2(-(float)(2 * i) * log2(rope_theta) / (float)D);
+                const float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
                 const float ang = (float)pos * inv_freq;
-                const float c = native_cos(ang);
-                const float s = native_sin(ang);
+                const float c = cos(ang);
+                const float s = sin(ang);
                 const float r0 = fma(x0, c, -x1 * s);
                 const float r1 = fma(x1, c,  x0 * s);
                 x0 = r0;
@@ -4124,10 +4124,10 @@ kernel void mg_qk_norm_rope_kv_qkvg_batch_bf16(
             float x0 = mg_bf2f(qr[i]) * inv;
             float x1 = mg_bf2f(qr[i + half_d]) * inv;
             if (use_rope) {
-                const float inv_freq = native_exp2(-(float)(2 * i) * log2(rope_theta) / (float)D);
+                const float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
                 const float ang = (float)pos * inv_freq;
-                const float c = native_cos(ang);
-                const float s = native_sin(ang);
+                const float c = cos(ang);
+                const float s = sin(ang);
                 const float r0 = fma(x0, c, -x1 * s);
                 const float r1 = fma(x1, c,  x0 * s);
                 x0 = r0;
@@ -4162,10 +4162,10 @@ kernel void mg_qk_norm_rope_kv_qkvg_batch_bf16(
             float x0 = mg_bf2f(kr[i]) * inv;
             float x1 = mg_bf2f(kr[i + half_d]) * inv;
             if (use_rope) {
-                const float inv_freq = native_exp2(-(float)(2 * i) * log2(rope_theta) / (float)D);
+                const float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
                 const float ang = (float)pos * inv_freq;
-                const float c = native_cos(ang);
-                const float s = native_sin(ang);
+                const float c = cos(ang);
+                const float s = sin(ang);
                 const float r0 = fma(x0, c, -x1 * s);
                 const float r1 = fma(x1, c,  x0 * s);
                 x0 = r0;
@@ -4226,10 +4226,10 @@ kernel void mg_qk_norm_rope_kv_batch_bf16(
             float x0 = mg_bf2f(qr[i]) * inv;
             float x1 = mg_bf2f(qr[i + half_d]) * inv;
             if (use_rope) {
-                const float inv_freq = native_exp2(-(float)(2 * i) * log2(rope_theta) / (float)D);
+                const float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
                 const float ang = (float)pos * inv_freq;
-                const float c = native_cos(ang);
-                const float s = native_sin(ang);
+                const float c = cos(ang);
+                const float s = sin(ang);
                 const float r0 = fma(x0, c, -x1 * s);
                 const float r1 = fma(x1, c,  x0 * s);
                 x0 = r0;
@@ -4265,10 +4265,10 @@ kernel void mg_qk_norm_rope_kv_batch_bf16(
             float x0 = mg_bf2f(kr[i]) * inv;
             float x1 = mg_bf2f(kr[i + half_d]) * inv;
             if (use_rope) {
-                const float inv_freq = native_exp2(-(float)(2 * i) * log2(rope_theta) / (float)D);
+                const float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
                 const float ang = (float)pos * inv_freq;
-                const float c = native_cos(ang);
-                const float s = native_sin(ang);
+                const float c = cos(ang);
+                const float s = sin(ang);
                 const float r0 = fma(x0, c, -x1 * s);
                 const float r1 = fma(x1, c,  x0 * s);
                 x0 = r0;
@@ -5758,9 +5758,11 @@ kernel void mg_gqa_prefill_xmx_d128(
             lp += p;
             const ushort8 ph = intel_convert_bfloat168_as_ushort8(p);
             const short8 pb = as_short8(ph);
+            const short8 pl = as_short8(intel_convert_bfloat168_as_ushort8(p - as_float8(convert_uint8(ph) << 16)));
             local const uint* vb_ = v_slm + cur * MGX_VT;
             #define MGX_PV(N) { const int8 _nvb = as_int8(intel_sub_group_block_read8(vb_ + 128 * N)); \
-                o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, _nvb, o##N); }
+                o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, _nvb, o##N); \
+                o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pl, _nvb, o##N); }
             MGX_PV(0) MGX_PV(1) MGX_PV(2) MGX_PV(3) MGX_PV(4) MGX_PV(5) MGX_PV(6) MGX_PV(7)
             #undef MGX_PV
         }
@@ -5956,9 +5958,11 @@ kernel void mg_gqa_prefill_q4_xmx_d128(
             lp += p;
             const ushort8 ph = intel_convert_bfloat168_as_ushort8(p);
             const short8 pb = as_short8(ph);
+            const short8 pl = as_short8(intel_convert_bfloat168_as_ushort8(p - as_float8(convert_uint8(ph) << 16)));
             local const uint* vb_ = v_slm + cur * MGX_VT;
             #define MGX_PV(N) { const int8 _nvb = as_int8(intel_sub_group_block_read8(vb_ + 128 * N)); \
-                o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, _nvb, o##N); }
+                o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, _nvb, o##N); \
+                o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pl, _nvb, o##N); }
             MGX_PV(0) MGX_PV(1) MGX_PV(2) MGX_PV(3) MGX_PV(4) MGX_PV(5) MGX_PV(6) MGX_PV(7)
             #undef MGX_PV
         }
