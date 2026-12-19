@@ -907,6 +907,7 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_q4_gemm_xmx_bf16 = nullptr;
     ze_kernel_handle_t k_q4_gemm_xmx_f32 = nullptr;
     ze_kernel_handle_t k_dp_gemm_i8 = nullptr;
+    ze_kernel_handle_t k_dp_gemm_i8_sm = nullptr;
     ze_kernel_handle_t k_nvfp4_gemm_xmx_bf16 = nullptr;
     ze_kernel_handle_t k_bf16_gemm_xmx_bf16 = nullptr;
     ze_kernel_handle_t k_gqa_prefill_xmx = nullptr;
@@ -1099,6 +1100,7 @@ struct MuseGlimmerModel::Impl {
         k_q4_gemm_xmx_bf16          = rt->get_kernel(mod256, "mg_q4_gemm_xmx_bf16");
         k_q4_gemm_xmx_f32           = rt->get_kernel(mod256, "mg_q4_gemm_xmx_f32");
         k_dp_gemm_i8                = rt->get_kernel(mod256, "mg_dp_gemm_i8");
+        k_dp_gemm_i8_sm             = rt->get_kernel(mod256, "mg_dp_gemm_i8_sm");
         k_nvfp4_gemm_xmx_bf16       = rt->get_kernel(mod256, "mg_nvfp4_gemm_xmx_bf16");
         k_bf16_gemm_xmx_bf16        = rt->get_kernel(mod256, "mg_bf16_gemm_xmx_bf16");
         k_gqa_prefill_xmx           = rt->get_kernel(mod256, "mg_gqa_prefill_xmx_d128");
@@ -1475,8 +1477,13 @@ struct MuseGlimmerModel::Impl {
             const int nc = std::min(strip_n, N - nb);
             rt->launch(k_q4_strip_dequant_i8, ceil_div_u32(nc, 64), gy_dq, 1, 64, 1, 1,
                        lin.w_dev, d_q4_strip, nb, nc, K);
-            rt->launch(k_dp_gemm_i8, ceil_div_u32(nc, 128), ceil_div_u32(M, 128), 1, 256, 1, 1,
-                       d_xi8, d_xsc, d_xgsum, d_q4_strip, lin.sc_dev, lin.off_dev, y, M, nc, K, N, nb);
+            if (M <= 768 && nc <= 768) {
+                rt->launch(k_dp_gemm_i8_sm, ceil_div_u32(nc, 128), ceil_div_u32(M, 64), 1, 128, 1, 1,
+                           d_xi8, d_xsc, d_xgsum, d_q4_strip, lin.sc_dev, lin.off_dev, y, M, nc, K, N, nb);
+            } else {
+                rt->launch(k_dp_gemm_i8, ceil_div_u32(nc, 128), ceil_div_u32(M, 128), 1, 256, 1, 1,
+                           d_xi8, d_xsc, d_xgsum, d_q4_strip, lin.sc_dev, lin.off_dev, y, M, nc, K, N, nb);
+            }
         }
     }
 
@@ -2174,7 +2181,7 @@ struct MuseGlimmerModel::Impl {
 
             // 4. Sigmoid output gate + o_proj + optional TP2 AllReduce
             if (lw.fused_qkvg) {
-                rt->launch(k_attn_sigmoid_gate_strided, ceil_div_u32(q_dim, 256), (uint32_t)M, 1, 256, 1, 1,
+                rt->launch(k_attn_sigmoid_gate_strided, ceil_div_u32(q_dim, 2048), (uint32_t)M, 1, 256, 1, 1,
                            d_attn_o, d_qkvg, M, q_dim, gate_off, qkvg_stride);
             } else {
                 const int q_elems = M * q_dim;
@@ -2555,7 +2562,7 @@ struct MuseGlimmerModel::Impl {
 
             // 3. Sigmoid output gate + o_proj
             if (lw.fused_qkvg) {
-                rt->launch(k_attn_sigmoid_gate_strided, ceil_div_u32(q_dim, 256), (uint32_t)M, 1, 256, 1, 1,
+                rt->launch(k_attn_sigmoid_gate_strided, ceil_div_u32(q_dim, 2048), (uint32_t)M, 1, 256, 1, 1,
                            d_attn_o, d_qkvg, M, q_dim, gate_off, qkvg_stride);
             } else {
                 const int q_elems = M * q_dim;

@@ -1057,8 +1057,9 @@ kernel void mg_attn_sigmoid_gate_bf16(
     attn_out[i] = mg_f2bf(a * mg_sigmoid(g));
 }
 
-// 10b. Zero-copy strided gate consumer: attn_out[m, d] *= sigmoid(qkvg[m * qkvg_stride + gate_off + d]).
-// Grid: (ceil(Q_dim / 256), M, 1), Local: (256, 1, 1)
+// 10b. Zero-copy strided gate consumer (uint4 vectorized 8 BF16/thread when aligned):
+//      attn_out[m, d] *= sigmoid(qkvg[m * qkvg_stride + gate_off + d]).
+// Grid: (ceil(Q_dim / 2048), M, 1), Local: (256, 1, 1)
 __attribute__((reqd_work_group_size(256, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(MG_SG)))
 kernel void mg_attn_sigmoid_gate_strided_bf16(
@@ -1067,14 +1068,23 @@ kernel void mg_attn_sigmoid_gate_strided_bf16(
     const int M, const int Q_dim,
     const int gate_off, const int qkvg_stride
 ) {
-    const int d = (int)get_global_id(0);
-    const int m = (int)get_group_id(1);
-    if (d >= Q_dim || m >= M) return;
-    const size_t a_idx = (size_t)m * (size_t)Q_dim + (size_t)d;
-    const size_t g_idx = (size_t)m * (size_t)qkvg_stride + (size_t)gate_off + (size_t)d;
-    const float a = mg_bf2f(attn_out[a_idx]);
-    const float g = mg_bf2f(qkvg[g_idx]);
-    attn_out[a_idx] = mg_f2bf(a * mg_sigmoid(g));
+    const int d0 = (int)get_global_id(0) * 8;
+    const int m  = (int)get_group_id(1);
+    if (d0 >= Q_dim || m >= M) return;
+    const size_t a_idx = (size_t)m * (size_t)Q_dim + (size_t)d0;
+    const size_t g_idx = (size_t)m * (size_t)qkvg_stride + (size_t)gate_off + (size_t)d0;
+    if (d0 + 8 <= Q_dim && ((Q_dim | gate_off | qkvg_stride) & 7) == 0) {
+        const float8 av = mg_unpack_bf16_8(*(const global uint4*)(attn_out + a_idx));
+        const float8 gv = mg_unpack_bf16_8(*(const global uint4*)(qkvg + g_idx));
+        const float8 ov = av / (1.0f + native_exp(-gv));
+        *(global uint4*)(attn_out + a_idx) = mg_pack_bf16_8(ov);
+    } else {
+        for (int i = 0; i < 8 && d0 + i < Q_dim; ++i) {
+            const float a = mg_bf2f(attn_out[a_idx + (size_t)i]);
+            const float g = mg_bf2f(qkvg[g_idx + (size_t)i]);
+            attn_out[a_idx + (size_t)i] = mg_f2bf(a * mg_sigmoid(g));
+        }
+    }
 }
 
 // ============================================================================================================
@@ -1124,10 +1134,10 @@ kernel void mg_qk_norm_rope_kv_bf16(
             float x0 = mg_bf2f(qr[i]) * inv;
             float x1 = mg_bf2f(qr[i + half_d]) * inv;
             if (use_rope) {
-                const float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
+                const float inv_freq = native_exp2(-(float)(2 * i) * log2(rope_theta) / (float)D);
                 const float ang = (float)pos * inv_freq;
-                const float c = cos(ang);
-                const float s = sin(ang);
+                const float c = native_cos(ang);
+                const float s = native_sin(ang);
                 const float r0 = fma(x0, c, -x1 * s);
                 const float r1 = fma(x1, c,  x0 * s);
                 x0 = r0;
@@ -1162,10 +1172,10 @@ kernel void mg_qk_norm_rope_kv_bf16(
             float x0 = mg_bf2f(kr[i]) * inv;
             float x1 = mg_bf2f(kr[i + half_d]) * inv;
             if (use_rope) {
-                const float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
+                const float inv_freq = native_exp2(-(float)(2 * i) * log2(rope_theta) / (float)D);
                 const float ang = (float)pos * inv_freq;
-                const float c = cos(ang);
-                const float s = sin(ang);
+                const float c = native_cos(ang);
+                const float s = native_sin(ang);
                 const float r0 = fma(x0, c, -x1 * s);
                 const float r1 = fma(x1, c,  x0 * s);
                 x0 = r0;
@@ -1225,10 +1235,10 @@ kernel void mg_qk_norm_rope_kv_qkvg_bf16(
             float x0 = mg_bf2f(qr[i]) * inv;
             float x1 = mg_bf2f(qr[i + half_d]) * inv;
             if (use_rope) {
-                const float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
+                const float inv_freq = native_exp2(-(float)(2 * i) * log2(rope_theta) / (float)D);
                 const float ang = (float)pos * inv_freq;
-                const float c = cos(ang);
-                const float s = sin(ang);
+                const float c = native_cos(ang);
+                const float s = native_sin(ang);
                 const float r0 = fma(x0, c, -x1 * s);
                 const float r1 = fma(x1, c,  x0 * s);
                 x0 = r0;
@@ -1262,10 +1272,10 @@ kernel void mg_qk_norm_rope_kv_qkvg_bf16(
             float x0 = mg_bf2f(kr[i]) * inv;
             float x1 = mg_bf2f(kr[i + half_d]) * inv;
             if (use_rope) {
-                const float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
+                const float inv_freq = native_exp2(-(float)(2 * i) * log2(rope_theta) / (float)D);
                 const float ang = (float)pos * inv_freq;
-                const float c = cos(ang);
-                const float s = sin(ang);
+                const float c = native_cos(ang);
+                const float s = native_sin(ang);
                 const float r0 = fma(x0, c, -x1 * s);
                 const float r1 = fma(x1, c,  x0 * s);
                 x0 = r0;
@@ -4114,10 +4124,10 @@ kernel void mg_qk_norm_rope_kv_qkvg_batch_bf16(
             float x0 = mg_bf2f(qr[i]) * inv;
             float x1 = mg_bf2f(qr[i + half_d]) * inv;
             if (use_rope) {
-                const float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
+                const float inv_freq = native_exp2(-(float)(2 * i) * log2(rope_theta) / (float)D);
                 const float ang = (float)pos * inv_freq;
-                const float c = cos(ang);
-                const float s = sin(ang);
+                const float c = native_cos(ang);
+                const float s = native_sin(ang);
                 const float r0 = fma(x0, c, -x1 * s);
                 const float r1 = fma(x1, c,  x0 * s);
                 x0 = r0;
@@ -4152,10 +4162,10 @@ kernel void mg_qk_norm_rope_kv_qkvg_batch_bf16(
             float x0 = mg_bf2f(kr[i]) * inv;
             float x1 = mg_bf2f(kr[i + half_d]) * inv;
             if (use_rope) {
-                const float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
+                const float inv_freq = native_exp2(-(float)(2 * i) * log2(rope_theta) / (float)D);
                 const float ang = (float)pos * inv_freq;
-                const float c = cos(ang);
-                const float s = sin(ang);
+                const float c = native_cos(ang);
+                const float s = native_sin(ang);
                 const float r0 = fma(x0, c, -x1 * s);
                 const float r1 = fma(x1, c,  x0 * s);
                 x0 = r0;
@@ -4216,10 +4226,10 @@ kernel void mg_qk_norm_rope_kv_batch_bf16(
             float x0 = mg_bf2f(qr[i]) * inv;
             float x1 = mg_bf2f(qr[i + half_d]) * inv;
             if (use_rope) {
-                const float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
+                const float inv_freq = native_exp2(-(float)(2 * i) * log2(rope_theta) / (float)D);
                 const float ang = (float)pos * inv_freq;
-                const float c = cos(ang);
-                const float s = sin(ang);
+                const float c = native_cos(ang);
+                const float s = native_sin(ang);
                 const float r0 = fma(x0, c, -x1 * s);
                 const float r1 = fma(x1, c,  x0 * s);
                 x0 = r0;
@@ -4255,10 +4265,10 @@ kernel void mg_qk_norm_rope_kv_batch_bf16(
             float x0 = mg_bf2f(kr[i]) * inv;
             float x1 = mg_bf2f(kr[i + half_d]) * inv;
             if (use_rope) {
-                const float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
+                const float inv_freq = native_exp2(-(float)(2 * i) * log2(rope_theta) / (float)D);
                 const float ang = (float)pos * inv_freq;
-                const float c = cos(ang);
-                const float s = sin(ang);
+                const float c = native_cos(ang);
+                const float s = native_sin(ang);
                 const float r0 = fma(x0, c, -x1 * s);
                 const float r1 = fma(x1, c,  x0 * s);
                 x0 = r0;
@@ -5748,11 +5758,9 @@ kernel void mg_gqa_prefill_xmx_d128(
             lp += p;
             const ushort8 ph = intel_convert_bfloat168_as_ushort8(p);
             const short8 pb = as_short8(ph);
-            const short8 pl = as_short8(intel_convert_bfloat168_as_ushort8(p - as_float8(convert_uint8(ph) << 16)));
             local const uint* vb_ = v_slm + cur * MGX_VT;
             #define MGX_PV(N) { const int8 _nvb = as_int8(intel_sub_group_block_read8(vb_ + 128 * N)); \
-                o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, _nvb, o##N); \
-                o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pl, _nvb, o##N); }
+                o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, _nvb, o##N); }
             MGX_PV(0) MGX_PV(1) MGX_PV(2) MGX_PV(3) MGX_PV(4) MGX_PV(5) MGX_PV(6) MGX_PV(7)
             #undef MGX_PV
         }
@@ -5948,11 +5956,9 @@ kernel void mg_gqa_prefill_q4_xmx_d128(
             lp += p;
             const ushort8 ph = intel_convert_bfloat168_as_ushort8(p);
             const short8 pb = as_short8(ph);
-            const short8 pl = as_short8(intel_convert_bfloat168_as_ushort8(p - as_float8(convert_uint8(ph) << 16)));
             local const uint* vb_ = v_slm + cur * MGX_VT;
             #define MGX_PV(N) { const int8 _nvb = as_int8(intel_sub_group_block_read8(vb_ + 128 * N)); \
-                o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, _nvb, o##N); \
-                o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pl, _nvb, o##N); }
+                o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, _nvb, o##N); }
             MGX_PV(0) MGX_PV(1) MGX_PV(2) MGX_PV(3) MGX_PV(4) MGX_PV(5) MGX_PV(6) MGX_PV(7)
             #undef MGX_PV
         }
@@ -6040,6 +6046,120 @@ kernel void mg_dp_gemm_i8(
     const int sgm    = sg >> 2;                       // 0..3
     const int sgn    = sg & 3;                        // 0..3
     const int rm0    = wg_y * 128 + sgm * 32;
+    const int nt_tot = n_cnt >> 4;
+    const int nt0    = wg_x * 8 + sgn * 2;
+    if (rm0 >= M || nt0 >= nt_tot) return;
+
+    const bool live_n1 = (nt0 + 1 < nt_tot);
+    const int ntc1     = live_n1 ? (nt0 + 1) : 0;
+    const int kb_tot   = K >> 5;
+    const int G        = K >> 8;
+    const global uint* wt0 = Wq_strip + (long)nt0  * (long)kb_tot * 128L;
+    const global uint* wt1 = Wq_strip + (long)ntc1 * (long)kb_tot * 128L;
+
+    const int colx0 = n_begin + nt0 * 16;
+    const int colx1 = colx0 + 16;
+    const int wcol0 = min(colx0 + lane, N_full - 1);
+    const int wcol1 = min(colx1 + lane, N_full - 1);
+
+    const bool m_full = (rm0 + 32 <= M);
+    const bool has_m1 = (rm0 + 8  < M);
+    const bool has_m2 = (rm0 + 16 < M);
+    const bool has_m3 = (rm0 + 24 < M);
+    const float8 sa0 = mg_load_half8_bounded(A_sc + rm0, M - rm0);
+    const float8 sa1 = has_m1 ? mg_load_half8_bounded(A_sc + rm0 + 8,  M - (rm0 + 8))  : (float8)(0.0f);
+    const float8 sa2 = has_m2 ? mg_load_half8_bounded(A_sc + rm0 + 16, M - (rm0 + 16)) : (float8)(0.0f);
+    const float8 sa3 = has_m3 ? mg_load_half8_bounded(A_sc + rm0 + 24, M - (rm0 + 24)) : (float8)(0.0f);
+
+    float8 f0 = (float8)(0.0f), f1 = f0, f2 = f0, f3 = f0, f4 = f0, f5 = f0, f6 = f0, f7 = f0;
+
+    for (int g = 0; g < G; ++g) {
+        const int kb = g << 3;
+        int8 c0 = (int8)(0), c1 = c0, c2 = c0, c3 = c0, d0 = c0, d1 = c0, d2 = c0, d3 = c0;
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const int kbh = kb + 2 * h;
+            const int kp  = kbh + 4;
+            if (kp < kb_tot) {
+                if (sgn == 0) {
+                    intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i8, K, M, K, (int2)(kp * 16, rm0));
+                }
+                if (sgm == 0) {
+                    intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, kb_tot * 8, 64, (int2)(0, kp * 8));
+                    intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, kp * 8));
+                }
+            }
+            const mg_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
+                (long)A_i8, K - 1, M - 1, K - 1, (int2)(kbh * 16, rm0));
+            const int8 b00 = MG_DP_LDB(wt0, kbh),     b01 = MG_DP_LDB(wt1, kbh);
+            const int8 b10 = MG_DP_LDB(wt0, kbh + 1), b11 = MG_DP_LDB(wt1, kbh + 1);
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 0), b00, c0); d0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 0), b01, d0);
+            c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 1), b00, c1); d1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 1), b01, d1);
+            c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), b00, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), b01, d2);
+            c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), b00, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 3), b01, d3);
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 4), b10, c0); d0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 4), b11, d0);
+            c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 5), b10, c1); d1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 5), b11, d1);
+            c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 6), b10, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 6), b11, d2);
+            c3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 7), b10, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 7), b11, d3);
+        }
+        const size_t goff_n = (size_t)g * (size_t)N_full;
+        const float sc_w0   = (float)Wsc_T[goff_n + (size_t)wcol0];
+        const float sc_off0 = sc_w0 * (float)Woff_T[goff_n + (size_t)wcol0];
+        const float sc_w1   = (float)Wsc_T[goff_n + (size_t)wcol1];
+        const float sc_off1 = sc_w1 * (float)Woff_T[goff_n + (size_t)wcol1];
+        const global float* gsg = A_gsum_T + (long)g * (long)M + rm0;
+        float8 gs0, gs1, gs2, gs3;
+        if (m_full) {
+            gs0 = vload8(0, gsg);      gs1 = vload8(0, gsg + 8);
+            gs2 = vload8(0, gsg + 16); gs3 = vload8(0, gsg + 24);
+        } else {
+            gs0 = mg_load_f8_bounded(gsg, M - rm0);
+            gs1 = has_m1 ? mg_load_f8_bounded(gsg + 8,  M - (rm0 + 8))  : (float8)(0.0f);
+            gs2 = has_m2 ? mg_load_f8_bounded(gsg + 16, M - (rm0 + 16)) : (float8)(0.0f);
+            gs3 = has_m3 ? mg_load_f8_bounded(gsg + 24, M - (rm0 + 24)) : (float8)(0.0f);
+        }
+        f0 = fma(convert_float8(c0) * sc_w0, sa0, fma(gs0, (float8)(sc_off0), f0));
+        f1 = fma(convert_float8(c1) * sc_w0, sa1, fma(gs1, (float8)(sc_off0), f1));
+        f2 = fma(convert_float8(c2) * sc_w0, sa2, fma(gs2, (float8)(sc_off0), f2));
+        f3 = fma(convert_float8(c3) * sc_w0, sa3, fma(gs3, (float8)(sc_off0), f3));
+        f4 = fma(convert_float8(d0) * sc_w1, sa0, fma(gs0, (float8)(sc_off1), f4));
+        f5 = fma(convert_float8(d1) * sc_w1, sa1, fma(gs1, (float8)(sc_off1), f5));
+        f6 = fma(convert_float8(d2) * sc_w1, sa2, fma(gs2, (float8)(sc_off1), f6));
+        f7 = fma(convert_float8(d3) * sc_w1, sa3, fma(gs3, (float8)(sc_off1), f7));
+    }
+
+    MG_DP_STORE8_BF16(colx0, rm0 +  0, f0);
+    MG_DP_STORE8_BF16(colx0, rm0 +  8, f1);
+    MG_DP_STORE8_BF16(colx0, rm0 + 16, f2);
+    MG_DP_STORE8_BF16(colx0, rm0 + 24, f3);
+    if (live_n1) {
+        MG_DP_STORE8_BF16(colx1, rm0 +  0, f4);
+        MG_DP_STORE8_BF16(colx1, rm0 +  8, f5);
+        MG_DP_STORE8_BF16(colx1, rm0 + 16, f6);
+        MG_DP_STORE8_BF16(colx1, rm0 + 24, f7);
+    }
+}
+
+// 28b. Small-M / narrow-strip variant: WG_TM=64, WG_TN=128 (8 SGs = 2x4) to double WGs on mlp_down @ M<=768.
+// Grid: (ceil(n_cnt / 128), ceil(M / 64), 1), Local: (128, 1, 1)
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_dp_gemm_i8_sm(
+    const global char*  restrict A_i8,
+    const global half*  restrict A_sc,
+    const global float* restrict A_gsum_T,
+    const global uint*  restrict Wq_strip,
+    const global half*  restrict Wsc_T,
+    const global half*  restrict Woff_T,
+    global ushort*      restrict C,
+    const int M, const int n_cnt, const int K, const int N_full, const int n_begin
+) {
+    MG_DP_WG_SWIZZLE(wg_x, wg_y)
+    const int sg     = (int)get_sub_group_id();       // 0..7
+    const int lane   = (int)get_sub_group_local_id(); // 0..15
+    const int sgm    = sg >> 2;                       // 0..1
+    const int sgn    = sg & 3;                        // 0..3
+    const int rm0    = wg_y * 64 + sgm * 32;
     const int nt_tot = n_cnt >> 4;
     const int nt0    = wg_x * 8 + sgn * 2;
     if (rm0 >= M || nt0 >= nt_tot) return;
