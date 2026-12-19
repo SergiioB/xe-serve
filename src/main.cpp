@@ -7058,6 +7058,742 @@ static xe2::MuseGlimmerVisionContext build_muse_glimmer_vision_context(
     return align_muse_glimmer_vision_spans(encoder->image_token_id(), prompt, encoded_storage);
 }
 
+// Meta Muse Glimmer 1.5 continuous-batching scheduler (1x GPU):
+//   - Packs all ready decode/verify jobs + waiting prefill chunks into ONE forward_batch_topk() pass
+//   - Per-slot live-slot prefix reuse (zero-copy warm TTFT across multi-turn agent sessions)
+//   - Batched DFlash-2 speculative verification via plan_swarm_round up to XE_MG_BATCH_DFLASH_MAX_SLOTS
+//   - Decoupled per-job token queue so slow SSE sockets never stall the GPU thread
+class MuseGlimmerBatchScheduler {
+public:
+    struct Job {
+        GenerateRequest req;
+        TokenCallback on_token;
+        std::vector<xe2::MuseGlimmerImageInput> vis_encoded;
+        xe2::MuseGlimmerVisionContext vctx;
+        bool has_vision = false;
+
+        int slot_id = -1;
+        int cached_tokens = 0;
+        int prefill_pos = 0;
+        int cur_pos = 0;
+        int cur_tok = 0;
+        int completion_tokens = 0;
+        int spec_drafted = 0;
+        int spec_accepted = 0;
+        int spec_rounds = 0;
+        int spec_batched_steps = 0;
+        bool spec_on = false;
+        bool prefilling = true;
+        bool full_vocab = false;
+        bool hit_eos = false;
+        std::string finish_reason = "stop";
+        std::vector<int> kv_tokens;
+        xe2::Sampler sampler;
+        xe2::SpecAdaptiveBackoff backoff;
+        xe2::ThinkingBudget thinking_budget;
+        std::chrono::steady_clock::time_point t_enqueued;
+        std::chrono::steady_clock::time_point t_start;
+        std::chrono::steady_clock::time_point t_dec0;
+        double prefill_ms = 0.0;
+
+        std::mutex q_mu;
+        std::condition_variable q_cv;
+        struct ReportedToken {
+            int id = -1;
+            std::optional<xe2::TokenLogprobInfo> logprobs;
+        };
+        std::deque<ReportedToken> tok_queue;
+        bool stream_closed = false;
+        std::atomic<bool> cancelled{false};
+        std::exception_ptr err;
+        GenerateStats final_stats;
+
+        Job(const GenerateRequest& r, TokenCallback cb, int dflash_k, bool has_dflash,
+            std::vector<xe2::MuseGlimmerImageInput> ve, xe2::MuseGlimmerVisionContext vc)
+            : req(r), on_token(std::move(cb)), vis_encoded(std::move(ve)), vctx(vc),
+              has_vision(vc.active()), sampler(r.sampling, r.prompt_ids),
+              backoff([&] {
+                  xe2::SpecBackoffConfig bcfg = xe2::SpecAdaptiveBackoff::default_config();
+                  if (dflash_k >= 4) {
+                      bcfg.collapse_rate = 0.04;
+                      bcfg.recover_rate = 0.065;
+                  }
+                  return bcfg;
+              }()),
+              thinking_budget(r.thinking_budget) {
+            const auto& sp = r.sampling;
+            const bool gpu_topk_eligible = !sp.needs_cpu_selection() ||
+                (!r.structured && !r.thinking_budget.enabled() && !sp.has_penalties() && !sp.reports_logprobs() &&
+                 sp.suppressed_token_id < 0 && sp.temperature > 0.0f &&
+                 ((sp.top_k > 0 && sp.top_k <= xe2::MuseGlimmerTopKRow::kShardK) || sp.min_p > 0.0f));
+            full_vocab = !gpu_topk_eligible;
+            spec_on = has_dflash && (dflash_k > 0) && !has_vision && !r.structured && !r.thinking_budget.enabled() &&
+                      !sp.reports_logprobs() && !sp.has_penalties() && sp.suppressed_token_id < 0 &&
+                      (!sp.needs_cpu_selection() ||
+                       (sp.temperature > 0.0f && sp.top_k > 0 && sp.top_k <= xe2::MuseGlimmerTopKRow::kShardK));
+        }
+
+        bool enqueue_token(int tid) {
+            if (cancelled.load(std::memory_order_relaxed)) return false;
+            std::lock_guard<std::mutex> lk(q_mu);
+            if (cancelled.load(std::memory_order_relaxed)) return false;
+            auto& item = tok_queue.emplace_back();
+            item.id = tid;
+            if (const auto* rep = sampler.logprobs(req.sampling)) item.logprobs = *rep;
+            q_cv.notify_one();
+            return true;
+        }
+        void finish_with_stats(const GenerateStats& st) {
+            std::lock_guard<std::mutex> lk(q_mu);
+            final_stats = st;
+            stream_closed = true;
+            q_cv.notify_one();
+        }
+        void finish_with_error(std::exception_ptr ep) {
+            std::lock_guard<std::mutex> lk(q_mu);
+            err = ep;
+            stream_closed = true;
+            q_cv.notify_one();
+        }
+    };
+
+    MuseGlimmerBatchScheduler(xe2::MuseGlimmerPipeline& pipe, int max_slots, int prefill_chunk,
+                              int dflash_k, const std::set<int>& eos_ids,
+                              xe2::MuseGlimmerVisionEncoder* vision_enc, bool prefix_cache_on)
+        : pipe_(pipe), max_slots_(max_slots), dflash_k_(dflash_k), eos_ids_(eos_ids),
+          vision_enc_(vision_enc), prefix_cache_on_(prefix_cache_on) {
+        seg_max_len_ = (max_slots_ <= 4) ? 2048 : ((max_slots_ <= 16) ? 1024 : 512);
+        if (const char* ec = std::getenv("XE_MG_PREFILL_CHUNK")) {
+            const int v = std::atoi(ec);
+            if (v >= 64 && v <= xe2::MuseGlimmerModel::kMaxPrefill) seg_max_len_ = v;
+        }
+        if (prefill_chunk > 0) seg_max_len_ = std::min(seg_max_len_, prefill_chunk);
+        mixed_prefill_cap_ = std::min(seg_max_len_, 512);
+        if (const char* em = std::getenv("XE_MG_MIXED_PREFILL_CHUNK")) {
+            const int v = std::atoi(em);
+            if (v >= 64 && v <= seg_max_len_) mixed_prefill_cap_ = v;
+        }
+        batch_prefill_budget_ = xe2::MuseGlimmerModel::kMaxPrefill;
+        if (const char* eb = std::getenv("XE_MG_BATCH_PREFILL_BUDGET")) {
+            const int v = std::atoi(eb);
+            if (v >= 64 && v <= xe2::MuseGlimmerModel::kMaxPrefill) batch_prefill_budget_ = v;
+        }
+        batch_row_budget_ = 32;
+        if (const char* er = std::getenv("XE_MG_BATCH_ROW_BUDGET")) {
+            const int v = std::atoi(er);
+            if (v >= 1 && v <= xe2::kMaxMultiSlotVerifyM) batch_row_budget_ = v;
+        }
+        batch_dflash_max_slots_ = 6;
+        if (const char* ed = std::getenv("XE_MG_BATCH_DFLASH_MAX_SLOTS")) {
+            const int v = std::atoi(ed);
+            if (v >= 0 && v <= xe2::kSwarmMaxSlots) batch_dflash_max_slots_ = v;
+        }
+        slot_active_.assign((size_t)max_slots_, false);
+        slot_history_.resize((size_t)max_slots_);
+        slot_spec_valid_.assign((size_t)max_slots_, false);
+        worker_ = std::thread([this]() { run_loop(); });
+    }
+
+    ~MuseGlimmerBatchScheduler() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
+    }
+
+    GenerateStats submit(const GenerateRequest& req, TokenCallback cb) {
+        const int max_seq = pipe_.max_seq_len();
+        if (req.prompt_ids.empty() || (int)req.prompt_ids.size() >= max_seq) {
+            throw std::runtime_error("muse_glimmer: prompt must be 1.." + std::to_string(max_seq - 1) + " tokens");
+        }
+        std::vector<xe2::MuseGlimmerImageInput> vis_enc;
+        xe2::MuseGlimmerVisionContext vctx;
+        if (!req.images.empty()) {
+            vctx = build_muse_glimmer_vision_context(vision_enc_, req.prompt_ids, req.images, vis_enc);
+        }
+        auto job = std::make_shared<Job>(req, std::move(cb), dflash_k_, pipe_.has_dflash(),
+                                         std::move(vis_enc), vctx);
+        job->t_enqueued = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            pending_.push_back(job);
+        }
+        cv_.notify_one();
+
+        auto cancel_and_wait = [&]() -> GenerateStats {
+            job->cancelled.store(true, std::memory_order_relaxed);
+            std::unique_lock<std::mutex> lk(job->q_mu);
+            job->q_cv.wait(lk, [&]() { return job->stream_closed; });
+            if (job->err) std::rethrow_exception(job->err);
+            return job->final_stats;
+        };
+        while (true) {
+            Job::ReportedToken token;
+            bool got_tok = false;
+            {
+                std::unique_lock<std::mutex> lk(job->q_mu);
+                bool ready = job->q_cv.wait_for(lk, std::chrono::milliseconds(50),
+                                                [&]() { return !job->tok_queue.empty() || job->stream_closed; });
+                if (!ready && job->tok_queue.empty() && !job->stream_closed) {
+                    std::function<bool()> probe = req.abort_probe;
+                    lk.unlock();
+                    bool gone = false;
+                    try { gone = probe && probe(); } catch (...) { gone = true; }
+                    if (gone) return cancel_and_wait();
+                    continue;
+                }
+                if (!job->tok_queue.empty()) {
+                    token = std::move(job->tok_queue.front());
+                    job->tok_queue.pop_front();
+                    got_tok = true;
+                } else if (job->stream_closed) {
+                    if (job->err) std::rethrow_exception(job->err);
+                    return job->final_stats;
+                }
+            }
+            if (got_tok && job->on_token) {
+                bool keep = false;
+                try { keep = job->on_token(token.id, token.logprobs ? &*token.logprobs : nullptr); }
+                catch (...) {
+                    job->cancelled.store(true, std::memory_order_relaxed);
+                    cancel_and_wait();
+                    throw;
+                }
+                if (!keep) return cancel_and_wait();
+            }
+        }
+    }
+
+private:
+    bool is_eos(int tid) const { return eos_ids_.count(tid) > 0; }
+
+    static bool topk_row_is_exact(const xe2::SamplingParams& sp, const xe2::MuseGlimmerTopKRow& row) {
+        if (row.count <= 0) return false;
+        if (!sp.needs_cpu_selection()) return true;
+        if (sp.temperature > 0.0f && sp.top_k > 0 && sp.top_k <= xe2::MuseGlimmerTopKRow::kShardK) return true;
+        if (sp.temperature > 0.0f && sp.min_p > 0.0f) {
+            float mx = -std::numeric_limits<float>::infinity();
+            for (int i = 0; i < row.count; ++i) {
+                if (std::isfinite(row.val[i]) && row.val[i] > mx) mx = row.val[i];
+            }
+            if (!std::isfinite(mx) || !std::isfinite(row.tail_bound)) return false;
+            const float cutoff = mx - 30.0f * sp.temperature;
+            const float thresh = std::max(cutoff, mx + sp.temperature * std::log(sp.min_p));
+            return row.tail_bound < thresh;
+        }
+        return false;
+    }
+
+    int sample_from_out_row(Job& j, int out_idx, const xe2::MuseGlimmerTopKRow& tr) {
+        const auto& sp = j.req.sampling;
+        const int V = pipe_.config().vocab_size;
+        int tok = 0;
+        if (!j.full_vocab && topk_row_is_exact(sp, tr)) {
+            tok = sp.needs_cpu_selection() ? j.sampler.sample_from_topk(tr.val, tr.idx, tr.count, sp) : tr.idx[0];
+        } else {
+            std::vector<float> logits;
+            pipe_.read_last_logits_row(out_idx, logits);
+            if (j.thinking_budget.enabled() && j.thinking_budget.must_force_close()) {
+                tok = j.thinking_budget.apply_step(0);
+            } else {
+                tok = sp.needs_cpu_selection()
+                          ? xe2::sample_structured_target(j.sampler, logits.data(), V, sp, j.req.structured.get(), eos_ids_)
+                          : (int)(std::max_element(logits.begin(), logits.end()) - logits.begin());
+                if (j.thinking_budget.enabled()) tok = j.thinking_budget.apply_step(tok);
+            }
+        }
+        return tok;
+    }
+
+    void finish_job(const std::shared_ptr<Job>& j, bool preserve_cache) {
+        const auto now = std::chrono::steady_clock::now();
+        GenerateStats st;
+        st.prompt_tokens = (int)j->req.prompt_ids.size();
+        st.cached_tokens = j->cached_tokens;
+        st.prefill_tokens = std::max(0, j->prefill_pos - j->cached_tokens);
+        st.completion_tokens = j->completion_tokens;
+        st.prefill_ms = j->prefill_ms;
+        st.decode_ms = (j->completion_tokens > 1)
+                           ? std::chrono::duration<double, std::milli>(now - j->t_dec0).count()
+                           : 0.0;
+        st.finish_reason = j->hit_eos ? "stop" : "length";
+        st.spec_drafted = j->spec_drafted;
+        st.spec_accepted = j->spec_accepted;
+        st.spec_rounds = j->spec_rounds;
+        st.spec_batched_steps = j->spec_batched_steps;
+        st.prefix_result = (j->cached_tokens > 0) ? PrefixCacheResult::Live
+                         : (prefix_cache_on_ ? PrefixCacheResult::Miss : PrefixCacheResult::Disabled);
+
+        if (j->slot_id >= 0 && j->slot_id < max_slots_) {
+            if (preserve_cache && prefix_cache_on_ && !j->has_vision && !j->cancelled.load(std::memory_order_relaxed)) {
+                slot_history_[(size_t)j->slot_id] = std::move(j->kv_tokens);
+                slot_spec_valid_[(size_t)j->slot_id] = j->spec_on;
+            } else {
+                slot_history_[(size_t)j->slot_id].clear();
+                slot_spec_valid_[(size_t)j->slot_id] = false;
+            }
+            slot_active_[(size_t)j->slot_id] = false;
+        }
+        j->finish_with_stats(st);
+    }
+
+    int pick_slot_for(const Job& j, int& out_cached) {
+        out_cached = 0;
+        if (j.has_vision) {
+            return slot_active_[0] ? -1 : 0;
+        }
+        int best_slot = -1;
+        int best_match = -1;
+        for (int s = 0; s < max_slots_; ++s) {
+            if (slot_active_[(size_t)s]) continue;
+            if (!prefix_cache_on_ || j.has_vision || slot_history_[(size_t)s].empty()) {
+                if (best_slot < 0) best_slot = s;
+                continue;
+            }
+            if (j.spec_on && !slot_spec_valid_[(size_t)s]) {
+                if (best_slot < 0) best_slot = s;
+                continue;
+            }
+            const auto& hist = slot_history_[(size_t)s];
+            const int lim = (int)std::min(hist.size(), j.req.prompt_ids.size() - 1);
+            int m = 0;
+            while (m < lim && hist[(size_t)m] == j.req.prompt_ids[(size_t)m]) ++m;
+            if (m > best_match) {
+                best_match = m;
+                best_slot = s;
+                out_cached = m;
+            }
+        }
+        return best_slot;
+    }
+
+    void admit_pending(std::vector<std::shared_ptr<Job>>& active) {
+        std::lock_guard<std::mutex> lk(mu_);
+        while (!pending_.empty() && (int)active.size() < max_slots_) {
+            auto j = pending_.front();
+            pending_.pop_front();
+            if (j->cancelled.load(std::memory_order_relaxed)) {
+                j->finish_with_stats(GenerateStats{});
+                continue;
+            }
+            int cached = 0;
+            const int s = pick_slot_for(*j, cached);
+            if (s < 0) { pending_.push_front(j); break; }
+            slot_active_[(size_t)s] = true;
+            j->slot_id = s;
+            j->cached_tokens = cached;
+            j->prefill_pos = cached;
+            j->t_start = std::chrono::steady_clock::now();
+            if (j->req.on_start) j->req.on_start();
+            if (cached > 0) {
+                pipe_.rollback_slot_kv(s, cached);
+                j->kv_tokens.assign(j->req.prompt_ids.begin(), j->req.prompt_ids.begin() + cached);
+            } else {
+                pipe_.reset_slot_kv(s);
+                slot_history_[(size_t)s].clear();
+                slot_spec_valid_[(size_t)s] = false;
+                j->kv_tokens.clear();
+            }
+            active.push_back(std::move(j));
+        }
+    }
+
+    void run_loop() {
+        std::vector<std::shared_ptr<Job>> active;
+        while (true) {
+            admit_pending(active);
+            if (active.empty()) {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&]() { return stop_ || !pending_.empty(); });
+                if (stop_ && pending_.empty()) return;
+                continue;
+            }
+            try {
+                // Drop cancelled jobs immediately before launching GPU work.
+                for (auto it = active.begin(); it != active.end(); ) {
+                    if ((*it)->cancelled.load(std::memory_order_relaxed)) {
+                        finish_job(*it, /*preserve_cache=*/false);
+                        it = active.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                if (active.empty()) continue;
+
+                // Separate vision prefills (rare; run alone on their slot using vision embeds).
+                bool ran_vision = false;
+                for (auto it = active.begin(); it != active.end(); ) {
+                    auto j = *it;
+                    if (j->prefilling && j->has_vision) {
+                        const int s = j->slot_id;
+                        // Run vision prefill on slot s (if slot s != 0, wait — vision uses standard prefill_from on slot 0)
+                        if (s != 0) { ++it; continue; }
+                        std::vector<float> logits;
+                        const bool need_l = j->full_vocab;
+                        auto abort_cb = [&]() { return j->cancelled.load(std::memory_order_relaxed); };
+                        int tok = pipe_.prefill_from(j->req.prompt_ids, 0, seg_max_len_,
+                                                     need_l ? &logits : nullptr, false, abort_cb, false, &j->vctx);
+                        if (j->cancelled.load(std::memory_order_relaxed)) {
+                            finish_job(j, false);
+                            it = active.erase(it);
+                            ran_vision = true;
+                            break;
+                        }
+                        if (need_l) {
+                            tok = xe2::sample_structured_target(j->sampler, logits.data(), pipe_.config().vocab_size,
+                                                                j->req.sampling, j->req.structured.get(), eos_ids_);
+                        }
+                        j->prefill_pos = (int)j->req.prompt_ids.size();
+                        j->cur_pos = j->prefill_pos;
+                        j->cur_tok = tok;
+                        j->prefilling = false;
+                        j->prefill_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - j->t_start).count();
+                        j->t_dec0 = std::chrono::steady_clock::now();
+                        j->completion_tokens = 1;
+                        j->hit_eos = j->req.stop_on_eos && is_eos(tok);
+                        j->enqueue_token(tok);
+                        if (j->hit_eos || j->completion_tokens >= j->req.max_tokens || j->cur_pos >= pipe_.max_seq_len()) {
+                            finish_job(j, false);
+                            it = active.erase(it);
+                        } else {
+                            ++it;
+                        }
+                        ran_vision = true;
+                        break;
+                    }
+                    ++it;
+                }
+                if (ran_vision) continue;
+
+                // Partition active jobs into decode and prefill.
+                std::vector<std::shared_ptr<Job>> dec_jobs, pre_jobs;
+                for (auto& j : active) {
+                    if (j->prefilling) pre_jobs.push_back(j);
+                    else dec_jobs.push_back(j);
+                }
+
+                // Decide whether to run batched DFlash-2 drafting for eligible decode slots.
+                std::vector<int> dec_spec_idx;
+                for (size_t i = 0; i < dec_jobs.size(); ++i) {
+                    if (dec_jobs[i]->spec_on) dec_spec_idx.push_back((int)i);
+                }
+                const bool use_dflash = pipe_.has_dflash() && !dec_spec_idx.empty() &&
+                                        (int)active.size() <= std::min(batch_dflash_max_slots_, xe2::kSwarmMaxSlots) &&
+                                        (int)dec_jobs.size() <= batch_row_budget_;
+
+                // If concurrency exceeds DFlash crossover, drop drafting cleanly on active decode slots
+                // so they run pure weight-amortized batch decode with zero stale DFlash-2 state.
+                if (!use_dflash && !dec_spec_idx.empty()) {
+                    for (int idx : dec_spec_idx) {
+                        dec_jobs[(size_t)idx]->spec_on = false;
+                        slot_spec_valid_[(size_t)dec_jobs[(size_t)idx]->slot_id] = false;
+                    }
+                    dec_spec_idx.clear();
+                }
+
+                // Plan draft lengths for batched DFlash-2 round using xe2::plan_swarm_round.
+                struct DecEntry {
+                    std::shared_ptr<Job> job;
+                    int row_offset = 0;
+                    int k_draft = 0;
+                    int out_base = 0;
+                    std::vector<int32_t> drafts;
+                    std::vector<std::vector<int>> q_ids;
+                    std::vector<std::vector<float>> q_probs;
+                };
+                std::vector<DecEntry> dec_entries;
+                dec_entries.reserve(dec_jobs.size());
+
+                std::vector<int32_t> tokens, slot_ids, pos_ids, out_rows;
+                std::vector<xe2::MuseBatchSeg> segs;
+                bool need_taps = false;
+
+                if (use_dflash) {
+                    std::array<int8_t, xe2::kSwarmMaxSlots> k_want;
+                    k_want.fill(-1);
+                    uint16_t mask = 0;
+                    for (size_t lane = 0; lane < dec_jobs.size() && lane < (size_t)xe2::kSwarmMaxSlots; ++lane) {
+                        auto& j = *dec_jobs[lane];
+                        mask |= (uint16_t)(1u << lane);
+                        if (j.spec_on) {
+                            const int room = std::min({dflash_k_, j.req.max_tokens - j.completion_tokens - 1,
+                                                       pipe_.max_seq_len() - j.cur_pos - 2});
+                            k_want[lane] = (int8_t)std::max(0, j.backoff.choose_k(std::max(0, room)));
+                        }
+                    }
+                    xe2::SwarmCaps caps;
+                    caps.max_active_slots = xe2::kSwarmMaxSlots;
+                    caps.max_verify_rows = std::min(batch_row_budget_, xe2::kMaxMultiSlotVerifyM);
+                    caps.max_draft_k = std::min(dflash_k_, xe2::kSwarmMaxDraftK);
+                    const xe2::RoundPlan plan = xe2::plan_swarm_round(caps, caps.max_verify_rows, mask, k_want, swarm_state_);
+
+                    for (size_t lane = 0; lane < dec_jobs.size(); ++lane) {
+                        DecEntry e;
+                        e.job = dec_jobs[lane];
+                        e.row_offset = (int)tokens.size();
+                        const int kp = (plan.rows > 0 && lane < (size_t)xe2::kSwarmMaxSlots) ? std::max(0, (int)plan.k_plan[lane]) : 0;
+                        if (e.job->spec_on && kp > 0) {
+                            const bool greedy = !e.job->req.sampling.needs_cpu_selection();
+                            e.k_draft = pipe_.dflash_propose_slot(
+                                e.job->slot_id, e.job->cur_tok, e.job->cur_pos, kp, e.drafts,
+                                greedy ? nullptr : &e.job->req.sampling,
+                                greedy ? nullptr : &e.job->sampler,
+                                greedy ? nullptr : &e.q_ids,
+                                greedy ? nullptr : &e.q_probs);
+                        } else if (e.job->spec_on) {
+                            e.job->backoff.tick();
+                        }
+                        if (e.job->spec_on) need_taps = true;
+                        e.out_base = (int)out_rows.size();
+                        tokens.push_back(e.job->cur_tok);
+                        slot_ids.push_back(e.job->slot_id);
+                        pos_ids.push_back(e.job->cur_pos);
+                        out_rows.push_back(e.row_offset);
+                        for (int d = 0; d < e.k_draft; ++d) {
+                            tokens.push_back(e.drafts[(size_t)d]);
+                            slot_ids.push_back(e.job->slot_id);
+                            pos_ids.push_back(e.job->cur_pos + 1 + d);
+                            out_rows.push_back(e.row_offset + 1 + d);
+                        }
+                        segs.push_back({e.job->slot_id, e.job->cur_pos, e.row_offset, 1 + e.k_draft});
+                        dec_entries.push_back(std::move(e));
+                    }
+                } else {
+                    for (auto& j : dec_jobs) {
+                        DecEntry e;
+                        e.job = j;
+                        e.row_offset = (int)tokens.size();
+                        e.out_base = (int)out_rows.size();
+                        tokens.push_back(j->cur_tok);
+                        slot_ids.push_back(j->slot_id);
+                        pos_ids.push_back(j->cur_pos);
+                        out_rows.push_back(e.row_offset);
+                        segs.push_back({j->slot_id, j->cur_pos, e.row_offset, 1});
+                        dec_entries.push_back(std::move(e));
+                    }
+                }
+
+                // Append waiting prefill chunks (packed into the SAME weight pass!).
+                struct PreEntry {
+                    std::shared_ptr<Job> job;
+                    int row_offset = 0;
+                    int start_pos = 0;
+                    int len = 0;
+                    bool is_last = false;
+                    int out_idx = -1;
+                    int df_keep_from = 0;
+                };
+                std::vector<PreEntry> pre_entries;
+                const int pre_budget = dec_entries.empty() ? batch_prefill_budget_
+                                     : ((int)active.size() > batch_dflash_max_slots_ ? std::min(batch_prefill_budget_, 1024)
+                                                                                      : mixed_prefill_cap_);
+                int pre_used = 0;
+                const int df_win = pipe_.has_dflash() ? pipe_.config().sliding_window : 0;
+                for (auto& j : pre_jobs) {
+                    if (pre_used >= pre_budget) break;
+                    const int total = (int)j->req.prompt_ids.size();
+                    const int rem = total - j->prefill_pos;
+                    if (rem <= 0) continue;
+                    const int take = std::min({rem, seg_max_len_, pre_budget - pre_used});
+                    if (take <= 0) continue;
+                    PreEntry pe;
+                    pe.job = j;
+                    pe.row_offset = (int)tokens.size();
+                    pe.start_pos = j->prefill_pos;
+                    pe.len = take;
+                    pe.is_last = (j->prefill_pos + take >= total);
+                    pe.df_keep_from = std::max(j->cached_tokens, total - df_win);
+                    if (j->spec_on && pe.start_pos + pe.len > pe.df_keep_from) need_taps = true;
+                    if (pe.is_last) {
+                        pe.out_idx = (int)out_rows.size();
+                        out_rows.push_back(pe.row_offset + pe.len - 1);
+                    }
+                    for (int t = 0; t < take; ++t) {
+                        tokens.push_back(j->req.prompt_ids[(size_t)(pe.start_pos + t)]);
+                        slot_ids.push_back(j->slot_id);
+                        pos_ids.push_back(pe.start_pos + t);
+                    }
+                    segs.push_back({j->slot_id, pe.start_pos, pe.row_offset, pe.len});
+                    pre_entries.push_back(std::move(pe));
+                    pre_used += take;
+                }
+
+                // ONE forward pass across ALL active decode + verify + prefill rows!
+                std::vector<xe2::MuseGlimmerTopKRow> topk_rows;
+                pipe_.forward_batch_topk(tokens, slot_ids, pos_ids, segs, out_rows, topk_rows, need_taps);
+
+                // Count multi-request speculative verification steps for observability.
+                int n_drafting = 0;
+                for (const auto& e : dec_entries) {
+                    if (e.k_draft > 0) ++n_drafting;
+                }
+
+                // Process decode/verify outputs.
+                std::vector<std::shared_ptr<Job>> finished;
+                for (auto& e : dec_entries) {
+                    auto& j = *e.job;
+                    const int prev_tok = j.cur_tok;
+                    if (e.k_draft > 0) {
+                        ++j.spec_rounds;
+                        j.spec_drafted += e.k_draft;
+                        if (n_drafting >= 2) ++j.spec_batched_steps;
+                        const bool greedy = !j.req.sampling.needs_cpu_selection();
+                        int n_acc = 0;
+                        int bonus = 0;
+                        if (greedy) {
+                            while (n_acc < e.k_draft && topk_rows[(size_t)(e.out_base + n_acc)].idx[0] == e.drafts[(size_t)n_acc]) {
+                                ++n_acc;
+                            }
+                            bonus = topk_rows[(size_t)(e.out_base + n_acc)].idx[0];
+                        } else {
+                            bool rejected = false;
+                            for (int d = 0; d < e.k_draft; ++d) {
+                                int repl = 0;
+                                const auto& tr = topk_rows[(size_t)(e.out_base + d)];
+                                if (j.sampler.verify_draft_token_dist_topk(
+                                        tr.val, tr.idx, tr.count, e.drafts[(size_t)d],
+                                        e.q_ids[(size_t)d].data(), e.q_probs[(size_t)d].data(),
+                                        (int)e.q_ids[(size_t)d].size(), j.req.sampling, repl)) {
+                                    ++n_acc;
+                                } else {
+                                    bonus = repl;
+                                    rejected = true;
+                                    break;
+                                }
+                            }
+                            if (!rejected) {
+                                const auto& tr = topk_rows[(size_t)(e.out_base + e.k_draft)];
+                                bonus = j.sampler.sample_from_topk(tr.val, tr.idx, tr.count, j.req.sampling);
+                            }
+                        }
+                        j.backoff.on_round(e.k_draft, n_acc);
+                        j.spec_accepted += n_acc;
+                        const int n_commit = n_acc + 1;
+                        j.kv_tokens.push_back(prev_tok);
+                        std::vector<int> emitted;
+                        emitted.reserve((size_t)n_commit);
+                        for (int i = 0; i < n_acc; ++i) emitted.push_back(e.drafts[(size_t)i]);
+                        emitted.push_back(bonus);
+                        int actually_committed = 0;
+                        for (int i = 0; i < (int)emitted.size(); ++i) {
+                            const int et = emitted[(size_t)i];
+                            ++actually_committed;
+                            if (i + 1 < n_commit) j.kv_tokens.push_back(et);
+                            ++j.completion_tokens;
+                            if (j.req.on_generated_token) j.req.on_generated_token();
+                            j.hit_eos = j.req.stop_on_eos && is_eos(et);
+                            j.cur_tok = et;
+                            if (!j.enqueue_token(et)) j.cancelled.store(true, std::memory_order_relaxed);
+                            if (j.hit_eos || j.completion_tokens >= j.req.max_tokens ||
+                                j.cancelled.load(std::memory_order_relaxed)) {
+                                break;
+                            }
+                        }
+                        // Ingest committed rows into this slot's DFlash-2 context ring before rolling back.
+                        if (j.spec_on && actually_committed > 0) {
+                            pipe_.dflash_ingest_slot(j.slot_id, j.cur_pos, actually_committed, e.row_offset);
+                        }
+                        if (actually_committed < 1 + e.k_draft) {
+                            pipe_.rollback_slot_kv(j.slot_id, j.cur_pos + actually_committed);
+                        }
+                        j.cur_pos += actually_committed;
+                        if ((int)j.kv_tokens.size() > j.cur_pos) j.kv_tokens.resize((size_t)j.cur_pos);
+                    } else {
+                        const int next_tok = sample_from_out_row(j, e.out_base, topk_rows[(size_t)e.out_base]);
+                        if (j.spec_on) {
+                            pipe_.dflash_ingest_slot(j.slot_id, j.cur_pos, 1, e.row_offset);
+                        }
+                        j.kv_tokens.push_back(prev_tok);
+                        j.cur_pos += 1;
+                        j.cur_tok = next_tok;
+                        ++j.completion_tokens;
+                        if (j.req.on_generated_token) j.req.on_generated_token();
+                        j.hit_eos = j.req.stop_on_eos && is_eos(next_tok);
+                        if (!j.enqueue_token(next_tok)) j.cancelled.store(true, std::memory_order_relaxed);
+                    }
+                    if (j.hit_eos || j.completion_tokens >= j.req.max_tokens ||
+                        j.cur_pos >= pipe_.max_seq_len() || j.cancelled.load(std::memory_order_relaxed)) {
+                        finished.push_back(e.job);
+                    }
+                }
+
+                // Process prefill chunk outputs & ingest DFlash-2 context taps for trailing window.
+                for (auto& pe : pre_entries) {
+                    auto& j = *pe.job;
+                    if (j.spec_on && pe.start_pos + pe.len > pe.df_keep_from) {
+                        const int r0 = std::max(0, pe.df_keep_from - pe.start_pos);
+                        pipe_.dflash_ingest_slot(j.slot_id, pe.start_pos + r0, pe.len - r0, pe.row_offset + r0);
+                    }
+                    for (int t = 0; t < pe.len; ++t) {
+                        j.kv_tokens.push_back(j.req.prompt_ids[(size_t)(pe.start_pos + t)]);
+                    }
+                    j.prefill_pos += pe.len;
+                    if (pe.is_last) {
+                        const int tok = sample_from_out_row(j, pe.out_idx, topk_rows[(size_t)pe.out_idx]);
+                        j.cur_pos = j.prefill_pos;
+                        j.cur_tok = tok;
+                        j.prefilling = false;
+                        j.prefill_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - j.t_start).count();
+                        j.t_dec0 = std::chrono::steady_clock::now();
+                        j.completion_tokens = 1;
+                        if (j.req.on_generated_token) j.req.on_generated_token();
+                        j.hit_eos = j.req.stop_on_eos && is_eos(tok);
+                        if (!j.enqueue_token(tok)) j.cancelled.store(true, std::memory_order_relaxed);
+                        if (j.hit_eos || j.completion_tokens >= j.req.max_tokens ||
+                            j.cur_pos >= pipe_.max_seq_len() || j.cancelled.load(std::memory_order_relaxed)) {
+                            finished.push_back(pe.job);
+                        }
+                    }
+                }
+
+                for (auto& fj : finished) {
+                    const bool ok = !fj->cancelled.load(std::memory_order_relaxed);
+                    finish_job(fj, ok);
+                    active.erase(std::remove(active.begin(), active.end(), fj), active.end());
+                }
+            } catch (...) {
+                auto ep = std::current_exception();
+                for (auto& j : active) {
+                    if (j->slot_id >= 0 && j->slot_id < max_slots_) {
+                        slot_history_[(size_t)j->slot_id].clear();
+                        slot_spec_valid_[(size_t)j->slot_id] = false;
+                        slot_active_[(size_t)j->slot_id] = false;
+                    }
+                    j->finish_with_error(ep);
+                }
+                active.clear();
+            }
+        }
+    }
+
+    xe2::MuseGlimmerPipeline& pipe_;
+    int max_slots_ = 1;
+    int dflash_k_ = 0;
+    int seg_max_len_ = 1024;
+    int mixed_prefill_cap_ = 512;
+    int batch_prefill_budget_ = 4096;
+    int batch_row_budget_ = 32;
+    int batch_dflash_max_slots_ = 8;
+    std::set<int> eos_ids_;
+    xe2::MuseGlimmerVisionEncoder* vision_enc_ = nullptr;
+    bool prefix_cache_on_ = true;
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::shared_ptr<Job>> pending_;
+    bool stop_ = false;
+    std::thread worker_;
+
+    std::vector<bool> slot_active_;
+    std::vector<std::vector<int>> slot_history_;
+    std::vector<bool> slot_spec_valid_;
+    xe2::SwarmRoundState swarm_state_;
+};
+
 // Meta Muse Glimmer 1.5 session (30B dense hybrid SWA-2048/Global-NoPE + DFlash-2 assistant):
 // lineage prefix caching (ndiff=0), GPU Top-64 exact sampling, ThinkingBudget, native vision, and DFlash-2 K=1..15.
 static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
@@ -9002,8 +9738,8 @@ static int run_main(int argc, char** original_argv) {
     if (nemochonk_type && (tp_size > 2 || (tp_size > 1 && (ep_size > 1 || (pp_set && pp_size > 1))) || moe_cache.enabled || max_concurrent > 1 || suffix_k > 0 || want_loop || want_dflash || !pp_split_arg.empty())) {
         throw std::runtime_error("nemochonk supports --tp 2, --pp N|auto, or --ep 2 (exclusive), batch 1, no --pp-split / --moe-cache-slots / --dflash / --loop");
     }
-    if (muse_glimmer_type && (tp_size > 2 || (tp_size > 1 && (pp_set && pp_size > 1)) || ep_size > 1 || moe_cache.enabled || max_concurrent > 1 || suffix_k > 0 || want_loop || mtp_k > 0 || !pp_split_arg.empty())) {
-        throw std::runtime_error("muse_glimmer supports 1x GPU, --tp 2, or --pp N|auto (exclusive), --dflash [dir], --kv-quant bf16|int4, batch 1, no --ep / --pp-split / --moe-cache-slots / --mtp-k / --loop");
+    if (muse_glimmer_type && (tp_size > 2 || (tp_size > 1 && (pp_set && pp_size > 1)) || ep_size > 1 || moe_cache.enabled || (max_concurrent > 1 && (tp_size > 1 || (pp_set && pp_size > 1) || pp_auto)) || suffix_k > 0 || want_loop || mtp_k > 0 || !pp_split_arg.empty())) {
+        throw std::runtime_error("muse_glimmer supports 1x GPU (--max-concurrent 1..32), --tp 2 (batch 1), or --pp N|auto (batch 1), --dflash [dir], --kv-quant bf16|int4, no --ep / --pp-split / --moe-cache-slots / --mtp-k / --loop");
     }
     if (!glm5_type && (solospec_flag || solospec_k_set)) {
         throw std::runtime_error("--solospec / --solospec-k are supported on glm5_next only (got model_type=" + model_type + ")");
@@ -9141,8 +9877,8 @@ static int run_main(int argc, char** original_argv) {
     } else if (!qwen4_moe_type && !dsv41_type && !glm5_type && !nemochonk_type && moe_cache.host_gb >= 0.0) {
         throw std::runtime_error("--moe-host-gb is Qwen4 MoE / DeepSeek-V4.1 / GLM-5.3 / NemoChonk only (got model_type=" + model_type + ")");
     }
-    if (max_concurrent > 1 && !qwen4_full_type) {
-        throw std::runtime_error("--max-concurrent > 1 is currently supported on qwen4_moe only (got model_type=" +
+    if (max_concurrent > 1 && !qwen4_full_type && !muse_glimmer_type) {
+        throw std::runtime_error("--max-concurrent > 1 is currently supported on qwen4_moe and muse_glimmer only (got model_type=" +
                                  model_type + "); it would be silently ignored");
     }
     if (max_concurrent > 8 && moe_cache.enabled) {
@@ -10083,6 +10819,7 @@ static int run_main(int argc, char** original_argv) {
         po.model.kernel_dir = kernel_dir;
         po.model.max_seq_len = max_seq;
         po.model.kv_quant = (kv_quant == xe2::Q4KvQuant::Int4) ? xe2::MuseKvQuant::Q4 : xe2::MuseKvQuant::BF16;
+        po.model.max_slots = serve_mode ? std::max(1, max_concurrent) : 1;
         if (want_dflash && !dflash_dir.empty()) {
             po.model.dflash_dir = dflash_dir;
             po.model.dflash_k = dflash_k;
@@ -10127,6 +10864,7 @@ static int run_main(int argc, char** original_argv) {
             hc.model_family = model_type;
             hc.device_name = (pipe.tp2() ? "tp2 x" : "pipeline x") + std::to_string(pipe.num_stages());
             hc.max_seq = pipe.max_seq_len();
+            hc.max_concurrent = max_concurrent;
             hc.default_max_tokens = default_max_tokens;
             hc.compact_threshold = compact_threshold;
             hc.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
@@ -10154,6 +10892,16 @@ static int run_main(int argc, char** original_argv) {
                 hc.vision_probe = [vp](const uint8_t* b, size_t n, int& gh, int& gw, int& nt, std::string& e) {
                     return vp->probe_image(b, n, gh, gw, nt, e);
                 };
+            }
+            if (max_concurrent > 1) {
+                hc.prefix_cache = prefix_cache_enabled;
+                std::printf("[batch] MuseGlimmer continuous batching enabled: max_concurrent=%d slots=%d prefix_cache=%s dflash_k=%d\n",
+                            max_concurrent, pipe.max_slots(), prefix_cache_enabled ? "live-slot" : "off", eff_dflash_k);
+                MuseGlimmerBatchScheduler sched(pipe, max_concurrent, prefill_chunk, eff_dflash_k,
+                                                eos_ids, mg_vision.get(), prefix_cache_enabled);
+                return serve_or_repl(hc, tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                    return sched.submit(req, std::move(cb));
+                });
             }
             const uint64_t mg_pc_budget = (prefix_cache_mb >= 0) ? ((uint64_t)prefix_cache_mb << 20) : (1024ULL << 20);
             MuseLineageCache mg_pc(prefix_cache_enabled, mg_pc_budget);
