@@ -861,6 +861,7 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_silu_mul = nullptr;
     ze_kernel_handle_t k_silu_mul_split = nullptr;
     ze_kernel_handle_t k_silu_mul_split_quant_i8 = nullptr;
+    ze_kernel_handle_t k_silu_mul_split_quant_i8_slm = nullptr; // M <= 16 verify variant (null on older packs)
     ze_kernel_handle_t k_attn_sigmoid_gate = nullptr;
     ze_kernel_handle_t k_attn_sigmoid_gate_strided = nullptr;
     ze_kernel_handle_t k_qk_norm_rope_kv_bf16 = nullptr;
@@ -1031,6 +1032,7 @@ struct MuseGlimmerModel::Impl {
         k_silu_mul                   = rt->get_kernel(mod128, "mg_silu_mul_bf16");
         k_silu_mul_split             = rt->get_kernel(mod128, "mg_silu_mul_split_bf16");
         k_silu_mul_split_quant_i8    = rt->get_kernel(mod128, "mg_silu_mul_split_quant_i8_bf16");
+        k_silu_mul_split_quant_i8_slm = rt->try_get_kernel(mod128, "mg_silu_mul_split_quant_i8_slm_bf16");
         k_attn_sigmoid_gate          = rt->get_kernel(mod128, "mg_attn_sigmoid_gate_bf16");
         k_attn_sigmoid_gate_strided  = rt->get_kernel(mod128, "mg_attn_sigmoid_gate_strided_bf16");
         k_qk_norm_rope_kv_bf16       = rt->get_kernel(mod128, "mg_qk_norm_rope_kv_bf16");
@@ -2178,7 +2180,9 @@ struct MuseGlimmerModel::Impl {
                                         lw.mlp_down.fmt == MuseQuantFormat::FRACTIONAL_Q4 &&
                                         (inter_local % 256) == 0 && (D % 16) == 0;
                 if (down_q4_i8) {
-                    rt->launch(k_silu_mul_split_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
+                    rt->launch((k_silu_mul_split_quant_i8_slm && M <= 16 && inter_local <= 20480)
+                                   ? k_silu_mul_split_quant_i8_slm : k_silu_mul_split_quant_i8,
+                               (uint32_t)M, 1, 1, 256, 1, 1,
                                d_mlp_g, d_xi8, d_xsc, d_xgsum, M, inter_local);
                     launch_linear_bf16(lw.mlp_down, d_mlp_act, d_sub_out, M, l, "mlp_down", true, target_allow_xmx);
                 } else {
@@ -2635,7 +2639,9 @@ struct MuseGlimmerModel::Impl {
                                            dl.mlp_down.fmt == MuseQuantFormat::FRACTIONAL_Q4 &&
                                            (I % 256) == 0 && (D % 16) == 0;
                 if (df_down_q4_i8) {
-                    rt->launch(k_silu_mul_split_quant_i8, (uint32_t)B, 1, 1, 256, 1, 1,
+                    rt->launch((k_silu_mul_split_quant_i8_slm && B <= 16 && I <= 20480)
+                                   ? k_silu_mul_split_quant_i8_slm : k_silu_mul_split_quant_i8,
+                               (uint32_t)B, 1, 1, 256, 1, 1,
                                df.d_mlp_g, d_xi8, d_xsc, d_xgsum, B, I);
                     launch_linear_bf16(dl.mlp_down, df.d_mlp_act, df.d_mlp_out, B, -1, "df_mlp_down", true);
                 } else {

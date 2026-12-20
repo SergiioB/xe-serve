@@ -1045,6 +1045,86 @@ kernel void mg_silu_mul_split_quant_i8_bf16(
     }
 }
 
+// 9d. SLM-cached variant of 9c for small M (verify): BF16 silu*up kept in 40 KiB SLM between amax and quant passes
+//     (one global read + one silu evaluation per element instead of two). Bit-identical output. Requires inter <= 20480.
+// (9c) Wave-6 Fused Split-Row SwiGLU + Dynamic Per-Token INT8 ActQuant (128-GRF, 0 B spill, 0-ULP bit-exact!).
+//     Eliminates d_mlp_act global write/read + 52 act_quant launches/step; rounds silu(gate)*up to BF16
+//     before amax/quant so output is 0-ULP identical to unfused mg_silu_mul_bf16 + mg_act_quant_i8.
+//     Requires inter % 256 == 0.
+// Grid: (M, 1, 1), Local: (256, 1, 1)
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_silu_mul_split_quant_i8_slm_bf16(
+    const global ushort* restrict gu,
+    global char*         restrict x_i8,
+    global half*         restrict x_sc,
+    global float*        restrict x_gsum_T,
+    const int M, const int inter
+) {
+    const int m = (int)get_group_id(0);
+    if (m >= M) return;
+    const int tid  = (int)get_local_id(0);
+    const int sg   = tid >> 4;
+    const int lane = tid & 15;
+    const int n8   = inter >> 3;
+    const int G    = inter >> 8;
+
+    const global ushort* gate_r = gu + (size_t)m * (size_t)(2 * inter);
+    const global ushort* up_r   = gate_r + (size_t)inter;
+    global char*         dr     = x_i8 + (size_t)m * (size_t)inter;
+
+    local uint4 sm_act[2560];
+    const global uint4* gv = (const global uint4*)gate_r;
+    const global uint4* uv = (const global uint4*)up_r;
+
+    // Pass 1: per-token amax of exact BF16-rounded silu(gate) * up
+    float lmax = 0.0f;
+    for (int i = tid; i < n8; i += 256) {
+        const float8 a = mg_silu_mul_bfr8(gv[i], uv[i]);
+        sm_act[i] = mg_pack_bf16_8(a);
+        const float m0 = fmax(fmax(fabs(a.s0), fabs(a.s1)), fmax(fabs(a.s2), fabs(a.s3)));
+        const float m1 = fmax(fmax(fabs(a.s4), fabs(a.s5)), fmax(fabs(a.s6), fabs(a.s7)));
+        lmax = fmax(lmax, fmax(m0, m1));
+    }
+
+    local float sg_max[16];
+    const float sm = sub_group_reduce_max(lmax);
+    if (lane == 0) sg_max[sg] = sm;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (tid < 16) {
+        const float amax = sub_group_reduce_max(sg_max[tid]);
+        if (tid == 0) {
+            const half sc_h = (half)fmax(amax * (1.0f / 127.0f), 0x1p-24f);
+            x_sc[m] = sc_h;
+            sg_max[0] = (float)sc_h;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float sc_f   = sg_max[0];
+    const float inv_sc = 1.0f / sc_f;
+
+    // Pass 2: per-256-group symmetric INT8 quant + transposed x_gsum_T[G, M]
+    for (int g = sg; g < G; g += 16) {
+        const size_t k_off = ((size_t)g << 8) + ((size_t)lane << 4);
+        const int sidx = (int)(k_off >> 3);
+        int lsum = 0;
+        uint4 qpk;
+        {
+            const float8 a0 = mg_unpack_bf16_8(sm_act[sidx]);
+            qpk.x = mg_quant4_pack(a0.s0, a0.s1, a0.s2, a0.s3, inv_sc, &lsum);
+            qpk.y = mg_quant4_pack(a0.s4, a0.s5, a0.s6, a0.s7, inv_sc, &lsum);
+        }
+        {
+            const float8 a1 = mg_unpack_bf16_8(sm_act[sidx + 1]);
+            qpk.z = mg_quant4_pack(a1.s0, a1.s1, a1.s2, a1.s3, inv_sc, &lsum);
+            qpk.w = mg_quant4_pack(a1.s4, a1.s5, a1.s6, a1.s7, inv_sc, &lsum);
+        }
+        *(global uint4*)(dr + k_off) = qpk;
+        const int gsum = sub_group_reduce_add(lsum);
+        if (lane == 0) x_gsum_T[(size_t)g * (size_t)M + (size_t)m] = (float)gsum * sc_f;
+    }
+}
+
 // 10. Elementwise attn_out *= sigmoid(gate).
 // Grid: (ceil(n / 256), 1, 1), Local: (256, 1, 1)
 __attribute__((reqd_work_group_size(256, 1, 1)))
