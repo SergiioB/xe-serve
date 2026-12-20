@@ -1531,11 +1531,6 @@ struct NemoChonkModel::Impl {
     int   emb_prefill_slot = 0;
     std::vector<std::pair<void*, size_t>> scratch_allocs;
     bool scratch_frozen = false;  // several slots: allocated once at load for the worst forward, never regrown
-    size_t scratch_bytes() const {
-        size_t b = 0;
-        for (const auto& p : scratch_allocs) b += p.second;
-        return b;
-    }
 
     // P2P stage link & EP-2/TP-2 peer buffers (separate in/out events so 4x/8x PP chains support full GPU-Direct P2P!)
     NemoChonkModel* next_stage = nullptr;
@@ -6866,9 +6861,14 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     const uint64_t dense_scratch = (cfg.dim >= 4096) ? tier_scratch : (640ULL << 20);
     const uint64_t runtime_reserve = xe2::vram_reserve_bytes();
     uint64_t scratch_reserve = xe2::nemochonk_effective_reserve_bytes(dense_scratch, runtime_reserve, opt.vram_reserve_bytes);
-    if (d.scratch_frozen) {  // the scratch is already allocated (and in used_now): keep only the rest of the reserve
-        scratch_reserve = nc_slot_vram_reserve(scratch_reserve, d.scratch_bytes(), runtime_reserve + opt.vram_reserve_bytes,
-                                               256ULL << 20);
+    // With several slots the scratch and the KV memory are already allocated (and in used_now): only the driver margin,
+    // the extra reserve and the buffers allocated below remain, checked against the allocator at the end of the load.
+    const uint64_t slot_after_experts =
+        d.scratch_frozen ? nc_slot_after_experts_bytes(stage_moe_layers, cfg.num_experts, ep_sz > 1 && opt.ep_peer != nullptr,
+                                                       cfg.dim, cfg.expert_latent_dim, NemoChonkModel::Impl::kTpArMaxRows)
+                         : 0;
+    if (d.scratch_frozen) {
+        scratch_reserve = nc_slot_vram_reserve(runtime_reserve + opt.vram_reserve_bytes, slot_after_experts);
     }
     const uint64_t used_now = rt.alloc_device_bytes_.load();
     const uint64_t avail_vram = (rt.total_vram_bytes_ > used_now + scratch_reserve)
@@ -7120,6 +7120,10 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
         d.argmax_val_pinned = static_cast<float*>(rt.alloc_host((size_t)NemoChonkModel::kMaxVerify * sizeof(float)));
     }
     d.ensure_scratch(NemoChonkModel::kMaxVerify);
+    if (d.scratch_frozen && all_resident && rt.alloc_device_bytes_.load() > used_now + all_experts_bytes + slot_after_experts) {
+        throw std::logic_error("NemoChonk: the slot-mode load allocated more device memory after the experts than its "
+                               "reserve plans for (nc_slot_after_experts_bytes)");
+    }
     st.drop_pages();
     rt.sync();
 }

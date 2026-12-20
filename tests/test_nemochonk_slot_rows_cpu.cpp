@@ -174,12 +174,17 @@ static void test_scratch_sizing() {
     CHECK(nc_slot_scratch_rows(32, 64, 16) == 64);
     CHECK(nc_slot_scratch_rows(8, 0, 16) == 16);
     const uint64_t GiB = 1ULL << 30, MiB = 1ULL << 20;
-    // Reserve after the experts: the part of the serial reserve the presized scratch did not use, but never below the
-    // driver margin plus the floor for later buffers.
-    CHECK(nc_slot_vram_reserve(1664 * MiB, 200 * MiB, GiB, 256 * MiB) == 1464 * MiB);
-    CHECK(nc_slot_vram_reserve(1664 * MiB, 1500 * MiB, GiB, 256 * MiB) == GiB + 256 * MiB);
-    CHECK(nc_slot_vram_reserve(1664 * MiB, 3 * GiB, GiB, 256 * MiB) == GiB + 256 * MiB);
-    CHECK(nc_slot_vram_reserve(0, 0, GiB, 256 * MiB) == GiB + 256 * MiB);
+    // Reserve after the experts: the driver margin once, plus the buffers the load allocates after the experts.
+    CHECK(nc_slot_vram_reserve(GiB, 0) == GiB);
+    CHECK(nc_slot_vram_reserve(2 * GiB, 61 * MiB) == 2 * GiB + 61 * MiB);
+    // One GPU: one 512-entry int32 slot map per MoE layer and the 64-byte position buffer.
+    CHECK(nc_slot_after_experts_bytes(0, 512, false, 3072, 768, 4096) == 64);
+    CHECK(nc_slot_after_experts_bytes(33, 512, false, 3072, 768, 4096) == 33ULL * 2048 + 64);
+    // Nano on --tp 2: two 4096-row all-reduce slots of max(3072 BF16, 768 F32) = 6144 B, the INT8 pack of
+    // 4096 x 3072 B plus 4096 F32 scales, 64 B flags, 256 B sync word, two 16 B peer tables: ~60 MiB.
+    const uint64_t peer = 2ULL * 4096 * 6144 + (4096ULL * 3072 + 4096 * 4) + 64 + 256 + 16 + 16;
+    CHECK(nc_slot_after_experts_bytes(33, 512, true, 3072, 768, 4096) == 33ULL * 2048 + 64 + peer);
+    CHECK(peer < 61 * MiB);
     // The load error names what to lower.
     const std::string e = nc_slots_residency_error(16, false, true, 20.5, 19.75);
     CHECK(e.find("20.50 GiB") != std::string::npos && e.find("19.75 GiB") != std::string::npos);

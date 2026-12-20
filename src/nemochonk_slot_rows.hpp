@@ -106,14 +106,27 @@ inline int nc_slot_scratch_rows(int prefill_step, int mtp_catchup_rows, int step
     return r;
 }
 
-// Device memory a slot-mode load keeps free after the experts. The serial reserve `serial_reserve` covers the scratch
-// growth of later prefills; with the scratch already allocated (`presized` bytes) only the rest remains, but never less
-// than the driver margin plus `rest_floor` for the buffers allocated after the experts (TP all-reduce slots, staging).
-inline uint64_t nc_slot_vram_reserve(uint64_t serial_reserve, uint64_t presized, uint64_t driver_margin,
-                                     uint64_t rest_floor) {
-    const uint64_t floor = driver_margin + rest_floor;
-    const uint64_t left = serial_reserve > presized ? serial_reserve - presized : 0;
-    return left > floor ? left : floor;
+// Device bytes a slot-mode load still allocates after the routed experts are sized, with every expert resident: one
+// int32 slot map of `num_experts` per MoE layer (MTP's included), the peer buffers of --tp 2 / --ep (two all-reduce
+// slots of `ar_rows` rows, the INT8 pack buffer, flags, sync word and the two peer tables) and the 64-byte position
+// buffer. The scratch and the whole KV memory are taken before the experts, so no request allocates afterwards.
+inline uint64_t nc_slot_after_experts_bytes(int moe_layers, int num_experts, bool peer_bufs, int dim, int latent,
+                                            int ar_rows) {
+    uint64_t b = (uint64_t)moe_layers * (uint64_t)num_experts * sizeof(int32_t) + 64;
+    if (peer_bufs) {
+        const uint64_t row_b = ((uint64_t)dim * 2 > (uint64_t)latent * 4) ? (uint64_t)dim * 2 : (uint64_t)latent * 4;
+        const uint64_t wide = (uint64_t)(dim > latent ? dim : latent);
+        const uint64_t pack = ((((uint64_t)ar_rows * wide) + 15ULL) & ~15ULL) + (uint64_t)ar_rows * sizeof(float);
+        b += 2ULL * (uint64_t)ar_rows * row_b + pack + 64 + 256 + 2 * sizeof(uint64_t) + 2 * sizeof(uint64_t);
+    }
+    return b;
+}
+
+// Device memory a slot-mode load keeps free after the experts: the driver margin (--vram-reserve-mb /
+// XE_VRAM_RESERVE_MB, which L0Runtime also enforces on every allocation) plus any extra reserve, each counted once, plus
+// what the load allocates after the experts. The scratch is already allocated, so no scratch term remains.
+inline uint64_t nc_slot_vram_reserve(uint64_t driver_margin, uint64_t after_experts) {
+    return driver_margin + after_experts;
 }
 
 // Grows the KV memory of one slot on every rank before a parallel forward. `fits(rank)` maps the memory on that rank
