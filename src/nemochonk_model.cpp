@@ -333,8 +333,13 @@ struct DevLinear {
     bool is_fp8 = false;
     bool is_i8_row = false;
     bool is_i4_g32 = false;
-    void* w_dev = nullptr;      // BF16 [N, K], FP8 E4M3 [N, K], INT8 [N, K], or Q4_0 [N, K/2]
+    bool is_exl3 = false;
+    int exl3_bits2 = 0;
+    void* w_dev = nullptr;      // BF16 [N, K], FP8 E4M3 [N, K], INT8 [N, K], Q4_0 [N, K/2], or EXL3 supertile U32
     void* w_sc_dev = nullptr;   // UE8M0 [N, K/32] when is_fp8, FP32 [N] when is_i8_row, or BF16 [N, K/32] when is_i4_g32
+    void* exl3_suh = nullptr;   // FP16 [K] when is_exl3
+    void* exl3_svh = nullptr;   // FP16 [N] when is_exl3
+    size_t exl3_w_bytes = 0;
     size_t bytes = 0;
 };
 
@@ -1610,6 +1615,10 @@ struct NemoChonkModel::Impl {
     std::array<ze_kernel_handle_t, kExl3NumI8Bitrates> k_exl3_pre_i8_slab{};
     std::array<ze_kernel_handle_t, kExl3NumI8Bitrates> k_exl3_dp_strip_slab{};
     ze_kernel_handle_t k_exl3_dp_gemm_i8_grp = nullptr;
+    ze_kernel_handle_t k_exl3_in_f16 = nullptr;
+    std::array<ze_kernel_handle_t, 4> k_exl3_lmh_dec{}; // b8, b10, b12, b16
+    std::array<ze_kernel_handle_t, kExl3NumAllBitrates> k_exl3_lmh_sk{}; // b4..b7, b14 (SK=1 fallback)
+    ze_kernel_handle_t k_exl3_lmh_sk_reduce_f32 = nullptr;
     ze_kernel_handle_t k_topk_s1 = nullptr;
     ze_kernel_handle_t k_topk_s2 = nullptr;
     ze_kernel_handle_t k_wide_init = nullptr;
@@ -1724,8 +1733,12 @@ struct NemoChonkModel::Impl {
     std::shared_ptr<std::vector<uint16_t>> tok_emb_host_ptr; // [vocab, dim] BF16 (shared across TP2/PP2 stages!)
     void* final_read_logit = nullptr;   // [3] BF16
     void* final_norm_w = nullptr;       // [dim] BF16
-    DevLinear lm_head;                  // [vocab, dim] BF16 or INT8 (last stage, rank 0 in EP=2)
+    DevLinear lm_head;                  // [vocab, dim] BF16, INT8, or native EXL3 (last stage, rank 0 in EP=2)
     DevLinear lm_head_mtp_i4;           // [vocab, dim] Q4_0 group-32 MTP-only shadow head (226 MiB/GPU on Nano, ndiff=0!)
+    void* lm_head_exl3_a_f16 = nullptr; // [16, dim] FP16 rotated input for native EXL3 lm_head
+    size_t lm_head_exl3_a_bytes = 0;
+    void* lm_head_exl3_part = nullptr;  // [4, local_vocab] FP32 scratch (only for 2-pass SK=1 EXL3 lm_head bitrates)
+    size_t lm_head_exl3_part_bytes = 0;
 
     std::vector<BlockRuntime> blocks;
     MtpRuntime mtp;
@@ -1970,6 +1983,13 @@ struct NemoChonkModel::Impl {
         }
         tier.host_chunks.clear();
         if (tier.d_demote_stage && rt) rt->free_device(tier.d_demote_stage, tier.expert_bytes);
+        if (lm_head_exl3_a_f16 && rt) rt->free_device(lm_head_exl3_a_f16, lm_head_exl3_a_bytes);
+        if (lm_head_exl3_part && rt) rt->free_device(lm_head_exl3_part, lm_head_exl3_part_bytes);
+        if (lm_head.is_exl3 && rt) {
+            if (lm_head.w_dev) rt->free_device(lm_head.w_dev, lm_head.exl3_w_bytes);
+            if (lm_head.exl3_suh) rt->free_device(lm_head.exl3_suh, (size_t)lm_head.K * sizeof(uint16_t));
+            if (lm_head.exl3_svh) rt->free_device(lm_head.exl3_svh, (size_t)lm_head.N * sizeof(uint16_t));
+        }
     }
 
     void* alloc_scratch(size_t bytes) {
@@ -2726,7 +2746,192 @@ struct NemoChonkModel::Impl {
         return lin;
     }
 
-    // Dispatch BF16, W8A16 per-row INT8, or FP8 linear: C[M, c_stride] (at c_col_off) = A[M, a_stride] @ W[N, K]^T.
+    bool try_upload_exl3_lm_head_sharded(const SafetensorsStore& st, SafetensorsStore::H2DStream& stream,
+                                         const std::string& base_name, int row_start, int row_cnt,
+                                         int expected_N, int expected_K) {
+        if (lm_head.is_exl3 || lm_head_exl3_a_f16 != nullptr || lm_head_exl3_part != nullptr) {
+            throw std::runtime_error("NemoChonk EXL3: native lm_head already initialized");
+        }
+        if (k_exl3_in_f16 == nullptr || !st.has(base_name + ".trellis") || !st.has(base_name + ".suh") ||
+            !st.has(base_name + ".svh") || !st.has(base_name + ".mul1")) {
+            return false;
+        }
+        const auto& tr_tv = st.get(base_name + ".trellis");
+        const auto& suh_tv = st.get(base_name + ".suh");
+        const auto& svh_tv = st.get(base_name + ".svh");
+        const auto& m1_tv = st.get(base_name + ".mul1");
+        if ((tr_tv.dtype != "I16" && tr_tv.dtype != "U16") || tr_tv.shape.size() != 3 ||
+            suh_tv.dtype != "F16" || svh_tv.dtype != "F16") {
+            return false;
+        }
+        if (m1_tv.nbytes != sizeof(uint32_t)) {
+            throw std::runtime_error("NemoChonk EXL3: '" + base_name + ".mul1' must be one I32 scalar (4 bytes)");
+        }
+        uint32_t mul1_val = 0;
+        stream.read_host(st, m1_tv, &mul1_val);
+        nemochonk_exl3_check_mul1(base_name, &mul1_val, m1_tv.nbytes);
+
+        const int full_K = (int)tr_tv.shape.at(0) * 16;
+        const int full_N = (int)tr_tv.shape.at(1) * 16;
+        const int words = (int)tr_tv.shape.at(2);
+        if (words <= 0 || (words % 8) != 0 || full_K != expected_K || full_N != expected_N ||
+            suh_tv.nbytes != (size_t)full_K * sizeof(uint16_t) ||
+            svh_tv.nbytes != (size_t)full_N * sizeof(uint16_t)) {
+            return false;
+        }
+        const int bits2 = words / 8;
+        const size_t expected_tr_bytes = (size_t)(full_K / 16) * (size_t)(full_N / 16) *
+                                         (size_t)words * sizeof(uint16_t);
+        if (tr_tv.nbytes != expected_tr_bytes) {
+            throw std::runtime_error("NemoChonk EXL3: lm_head trellis byte size mismatch");
+        }
+        const Exl3NcLmHeadMode mode = nemochonk_exl3_lm_head_mode(bits2, full_K, full_N, row_start, row_cnt);
+        if (mode == Exl3NcLmHeadMode::Unsupported) {
+            std::fprintf(stderr,
+                         "[NemoChonk] EXL3 lm_head bits2=%d shape=[%d,%d] shard=[%d+%d] not eligible for native kernel; "
+                         "falling back to unpacked INT8-row\n",
+                         bits2, full_N, full_K, row_start, row_cnt);
+            return false;
+        }
+
+        if (mode == Exl3NcLmHeadMode::Direct) {
+            const int di = exl3_lmhead_bits2_index(bits2);
+            if (di < 0 || k_exl3_lmh_dec[(size_t)di] == nullptr) return false;
+        } else {
+            const int si = exl3_bits2_index(bits2);
+            ze_kernel_handle_t k1 = (si >= 0) ? k_exl3_lmh_sk[(size_t)si] : nullptr;
+            if (k1 == nullptr || k_exl3_lmh_sk_reduce_f32 == nullptr) return false;
+        }
+
+        std::vector<uint16_t> tr_raw(tr_tv.nbytes / sizeof(uint16_t));
+        std::vector<uint16_t> suh_f16((size_t)full_K);
+        std::vector<uint16_t> svh_full((size_t)full_N);
+        stream.read_host(st, tr_tv, tr_raw.data());
+        stream.read_host(st, suh_tv, suh_f16.data());
+        stream.read_host(st, svh_tv, svh_full.data());
+
+        const int n_threads = std::max(1, std::min(16, (int)std::thread::hardware_concurrency()));
+        const size_t w_words = exl3_supertile_words(full_K, row_cnt, bits2);
+        const size_t w_bytes = w_words * sizeof(uint32_t);
+        std::vector<uint32_t> w_pack(w_words);
+        exl3_pack_supertile_slice_into(tr_raw.data(), full_K, full_N, bits2,
+                                       0, full_K, row_start, row_cnt, w_pack.data(), n_threads);
+        tr_raw.clear();
+        tr_raw.shrink_to_fit();
+
+        const size_t suh_bytes = (size_t)full_K * sizeof(uint16_t);
+        const size_t svh_bytes = (size_t)row_cnt * sizeof(uint16_t);
+        DevLinear lin;
+        lin.N = row_cnt;
+        lin.K = full_K;
+        lin.is_exl3 = true;
+        lin.exl3_bits2 = bits2;
+        lin.exl3_w_bytes = w_bytes;
+        lin.bytes = exl3_weight_bytes(full_K, row_cnt, bits2);
+
+        const size_t a_bytes = (size_t)16 * (size_t)full_K * sizeof(uint16_t);
+        // Size SplitK1Pass partial scratch for 4 rows (4 MiB on Nano, covering decode + Depth-3 MTP in 1 pass;
+        // M = 5..16 chunks in 4-row passes to avoid a 16 MiB permanent scratch allocation).
+        const size_t part_bytes = (mode == Exl3NcLmHeadMode::SplitK1Pass)
+                                      ? ((size_t)4 * (size_t)row_cnt * sizeof(float))
+                                      : 0ULL;
+        void* w_dev = rt->alloc_device(w_bytes, 64);
+        void* suh_dev = nullptr;
+        void* svh_dev = nullptr;
+        void* a_dev = nullptr;
+        void* part_dev = nullptr;
+        try {
+            suh_dev = rt->alloc_device(suh_bytes, 64);
+            svh_dev = rt->alloc_device(svh_bytes, 64);
+            a_dev = rt->alloc_device(a_bytes, 64);
+            if (part_bytes > 0) part_dev = rt->alloc_device(part_bytes, 64);
+            {
+                L0Runtime::DmaUnwindGuard guard(*rt);
+                const size_t chunk = 64ULL << 20;
+                const uint8_t* w_src = reinterpret_cast<const uint8_t*>(w_pack.data());
+                for (size_t off = 0; off < w_bytes; off += chunk) {
+                    rt->h2d(static_cast<uint8_t*>(w_dev) + off, w_src + off, std::min(chunk, w_bytes - off));
+                }
+                rt->h2d(suh_dev, suh_f16.data(), suh_bytes);
+                rt->h2d(svh_dev, svh_full.data() + (size_t)row_start, svh_bytes);
+                rt->sync();
+            }
+        } catch (...) {
+            if (part_dev) rt->free_device(part_dev, part_bytes);
+            if (a_dev) rt->free_device(a_dev, a_bytes);
+            if (svh_dev) rt->free_device(svh_dev, svh_bytes);
+            if (suh_dev) rt->free_device(suh_dev, suh_bytes);
+            if (w_dev) rt->free_device(w_dev, w_bytes);
+            throw;
+        }
+
+        lin.w_dev = w_dev;
+        lin.exl3_suh = suh_dev;
+        lin.exl3_svh = svh_dev;
+        lm_head = lin;
+        lm_head_exl3_a_f16 = a_dev;
+        lm_head_exl3_a_bytes = a_bytes;
+        lm_head_exl3_part = part_dev;
+        lm_head_exl3_part_bytes = part_bytes;
+        weight_vram_bytes += lin.bytes + a_bytes + part_bytes;
+        if (part_bytes > 0) {
+            std::fprintf(stderr,
+                         "[NemoChonk] Native EXL3 lm_head: bits2=%d (%.1f bpw) shape=[%d,%d] mode=sk1-f32 (%.1f MiB, +%.1f MiB SK1 scratch)\n",
+                         bits2, bits2 * 0.5, row_cnt, full_K,
+                         (double)lin.bytes / (1024.0 * 1024.0),
+                         (double)part_bytes / (1024.0 * 1024.0));
+        } else {
+            std::fprintf(stderr,
+                         "[NemoChonk] Native EXL3 lm_head: bits2=%d (%.1f bpw) shape=[%d,%d] mode=direct-f32 (%.1f MiB)\n",
+                         bits2, bits2 * 0.5, row_cnt, full_K,
+                         (double)lin.bytes / (1024.0 * 1024.0));
+        }
+        return true;
+    }
+
+    void run_exl3_lm_head(const DevLinear& W, void* A, void* C, int M) {
+        if (M <= 0) return;
+        const int di = exl3_lmhead_bits2_index(W.exl3_bits2);
+        const bool is_direct = (di >= 0);
+        const uint32_t n_wg = (uint32_t)((W.N + 127) / 128);
+        const uint32_t k_wg = (uint32_t)(W.K / 128);
+        if (is_direct) {
+            ze_kernel_handle_t k_lmh = k_exl3_lmh_dec[(size_t)di];
+            if (k_lmh == nullptr || k_exl3_in_f16 == nullptr || lm_head_exl3_a_f16 == nullptr) {
+                throw std::runtime_error("NemoChonk: native EXL3 lm_head direct kernel/scratch missing");
+            }
+            for (int r0 = 0; r0 < M; r0 += 16) {
+                const int rm = std::min(16, M - r0);
+                void* xr = static_cast<uint8_t*>(A) + (size_t)r0 * (size_t)W.K * 2;
+                void* yr = static_cast<uint8_t*>(C) + (size_t)r0 * (size_t)W.N * sizeof(float);
+                rt->launch(k_exl3_in_f16, k_wg, (uint32_t)rm, 1u, 16u, 1u, 1u,
+                           xr, W.exl3_suh, lm_head_exl3_a_f16, rm, W.K);
+                rt->launch(k_lmh, n_wg, 1u, 1u, 512u, 1u, 1u,
+                           lm_head_exl3_a_f16, W.w_dev, W.exl3_svh, yr, rm, W.N, W.K, 1);
+            }
+            return;
+        }
+        const int si = exl3_bits2_index(W.exl3_bits2);
+        ze_kernel_handle_t k1 = (si >= 0) ? k_exl3_lmh_sk[(size_t)si] : nullptr;
+        if (k1 == nullptr || k_exl3_lmh_sk_reduce_f32 == nullptr || k_exl3_in_f16 == nullptr ||
+            lm_head_exl3_a_f16 == nullptr || lm_head_exl3_part == nullptr) {
+            throw std::runtime_error("NemoChonk: native EXL3 lm_head SK=1 kernel/scratch missing");
+        }
+        // 4-row chunks match lm_head_exl3_part capacity (1 pass for decode / Depth-3 MTP; ceil(M/4) passes for M=5..16).
+        for (int r0 = 0; r0 < M; r0 += 4) {
+            const int rm = std::min(4, M - r0);
+            void* xr = static_cast<uint8_t*>(A) + (size_t)r0 * (size_t)W.K * 2;
+            void* yr = static_cast<uint8_t*>(C) + (size_t)r0 * (size_t)W.N * sizeof(float);
+            rt->launch(k_exl3_in_f16, k_wg, (uint32_t)rm, 1u, 16u, 1u, 1u,
+                       xr, W.exl3_suh, lm_head_exl3_a_f16, rm, W.K);
+            rt->launch(k1, n_wg, 1u, 1u, 512u, 1u, 1u,
+                       lm_head_exl3_a_f16, W.w_dev, lm_head_exl3_part, rm, W.N, W.K, 1);
+            rt->launch(k_exl3_lmh_sk_reduce_f32, n_wg, (uint32_t)rm, 1u, 128u, 1u, 1u,
+                       lm_head_exl3_part, W.exl3_svh, yr, rm, W.N, 1, 1);
+        }
+    }
+
+    // Dispatch BF16, W8A16 per-row INT8, native EXL3 lm_head, or FP8 linear: C[M, c_stride] (at c_col_off) = A[M, a_stride] @ W[N, K]^T.
     // For M <= 4 (decode & Depth-3 MTP verify): uses high-bandwidth 128-GRF vectorized multi-row GEMV
     // (8 SGs/WG = 8 rows/WG; or 1 row/WG 4-SG K-split for narrow BF16 routers) reading weights ONCE across M=1..4
     // with fixed ascending K order -> bit-exact M-invariance (ndiff=0)!
@@ -2735,6 +2940,13 @@ struct NemoChonkModel::Impl {
                     int c_stride, int c_col_off = 0, bool out_f32 = false,
                     int ts_layer = -2, const char* ts_name = nullptr) {
         auto dispatch = [&]() {
+            if (W.is_exl3) {
+                if (!out_f32 || c_col_off != 0 || a_stride != W.K || c_stride != W.N) {
+                    throw std::runtime_error("NemoChonk: native EXL3 lm_head requires contiguous FP32 output");
+                }
+                run_exl3_lm_head(W, A, C, M);
+                return;
+            }
             if (W.is_i4_g32) {
                 if (M != 1 || !out_f32 || c_col_off != 0 || k_q4_0_gemv == nullptr) {
                     throw std::runtime_error("NemoChonk: Q4_0 shadow head requires M==1 FP32 output");
@@ -3875,8 +4087,8 @@ struct NemoChonkModel::Impl {
 
         const bool use_grouped = (M > 4) && (s_moe_u_sorted != nullptr);
         const int total_mk_est = M * TK;
-        const bool hoist_router = (pre_routed ||
-                                   ((!moe.resident && !use_grouped && tier.use_bcs) ||
+        const bool hoist_router = pre_routed ||
+                                  (((!moe.resident && !use_grouped && tier.use_bcs) ||
                                     (cfg.is_exl3() && moe.resident && exl3_has_ev)) &&
                                    moe_ids_pinned != nullptr && total_mk_est <= moe_pinned_cap);
         const bool want_cpu_cold = !cfg.is_exl3() && cpu_cold_enabled && cpu_cold_pool != nullptr && !moe.resident &&
@@ -7394,16 +7606,16 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
         ze_check(zeKernelSetIndirectAccess(pk, ind_flags), "zeKernelSetIndirectAccess(nc_tp2)");
     }
 
+    auto assert_zero_spill = [](ze_kernel_handle_t k, const char* name) -> ze_kernel_handle_t {
+        ze_kernel_properties_t kp{};
+        kp.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+        if (zeKernelGetProperties(k, &kp) == ZE_RESULT_SUCCESS && kp.spillMemSize > 0) {
+            throw std::runtime_error("Fail-closed: EXL3 kernel '" + std::string(name) +
+                                     "' spilled " + std::to_string(kp.spillMemSize) + " bytes");
+        }
+        return k;
+    };
     if (cfg.is_exl3()) {
-        auto assert_zero_spill = [](ze_kernel_handle_t k, const char* name) -> ze_kernel_handle_t {
-            ze_kernel_properties_t kp{};
-            kp.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
-            if (zeKernelGetProperties(k, &kp) == ZE_RESULT_SUCCESS && kp.spillMemSize > 0) {
-                throw std::runtime_error("Fail-closed: EXL3 kernel '" + std::string(name) +
-                                         "' spilled " + std::to_string(kp.spillMemSize) + " bytes");
-            }
-            return k;
-        };
         d.mod_exl3 = rt.load_module(opt.kernel_dir, "qwen4_exl3",
                                     "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread");
         d.mod_exl3_128 = rt.load_module(opt.kernel_dir, "qwen4_exl3_decode128",
@@ -7477,15 +7689,34 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
         d.final_norm_w = d.upload_tensor(st, stream, nm.final_norm_w());
         if (tp > 1 || opt.ep_size == 1 || opt.ep_rank == 0) {
             const bool bf16_head = env_flag_on("XE_NC_BF16_HEAD");
+            const bool want_exl3_head = cfg.is_exl3() && !bf16_head && !env_flag_on("XE_NC_NO_EXL3_HEAD");
             const int v0 = d.vocab_off();
             const int vc = d.local_vocab();
-            DevLinear* q4_mtp = (!bf16_head && load_mtp && cfg.dim <= 4096 && tp > 1 && !env_flag_on("XE_NC_NO_MTP_Q4_HEAD"))
-                                    ? &d.lm_head_mtp_i4 : nullptr;
-            d.lm_head = bf16_head
-                            ? d.upload_linear_sharded(st, stream, nm.lm_head_base(), /*allow_fp8=*/false,
-                                                      v0, vc, 0, cfg.dim, cfg.vocab_size, cfg.dim)
-                            : d.upload_i8_row_linear_sharded(st, stream, nm.lm_head_base(), v0, vc, q4_mtp,
-                                                             cfg.vocab_size, cfg.dim);
+            bool loaded_exl3_head = false;
+            if (want_exl3_head) {
+                d.k_exl3_in_f16 = assert_zero_spill(rt.get_kernel(d.mod_exl3_128, "exl3_input_had128_bf16"), "exl3_input_had128_bf16");
+                d.k_exl3_lmh_dec[0] = assert_zero_spill(rt.get_kernel(d.mod_exl3_128, "exl3_mul1_lmhead_dec_b8"), "exl3_mul1_lmhead_dec_b8");
+                d.k_exl3_lmh_dec[1] = assert_zero_spill(rt.get_kernel(d.mod_exl3_128, "exl3_mul1_lmhead_dec_b10"), "exl3_mul1_lmhead_dec_b10");
+                d.k_exl3_lmh_dec[2] = assert_zero_spill(rt.get_kernel(d.mod_exl3_128, "exl3_mul1_lmhead_dec_b12"), "exl3_mul1_lmhead_dec_b12");
+                d.k_exl3_lmh_dec[3] = assert_zero_spill(rt.get_kernel(d.mod_exl3_128, "exl3_mul1_lmhead_dec_b16"), "exl3_mul1_lmhead_dec_b16");
+                d.k_exl3_lmh_sk[0] = assert_zero_spill(rt.get_kernel(d.mod_exl3_128, "exl3_mul1_dense_dec_sk_b4"), "exl3_mul1_dense_dec_sk_b4");
+                d.k_exl3_lmh_sk[1] = assert_zero_spill(rt.get_kernel(d.mod_exl3_128, "exl3_mul1_dense_dec_sk_b5"), "exl3_mul1_dense_dec_sk_b5");
+                d.k_exl3_lmh_sk[2] = assert_zero_spill(rt.get_kernel(d.mod_exl3_128, "exl3_mul1_dense_dec_sk_b6"), "exl3_mul1_dense_dec_sk_b6");
+                d.k_exl3_lmh_sk[3] = assert_zero_spill(rt.get_kernel(d.mod_exl3_128, "exl3_mul1_dense_dec_sk_b7"), "exl3_mul1_dense_dec_sk_b7");
+                d.k_exl3_lmh_sk[7] = assert_zero_spill(rt.get_kernel(d.mod_exl3_128, "exl3_mul1_dense_dec_sk_b14"), "exl3_mul1_dense_dec_sk_b14");
+                d.k_exl3_lmh_sk_reduce_f32 = assert_zero_spill(rt.get_kernel(d.mod_exl3_128, "exl3_mul1_dense_dec_sk_reduce_f32"), "exl3_mul1_dense_dec_sk_reduce_f32");
+                loaded_exl3_head = d.try_upload_exl3_lm_head_sharded(st, stream, nm.lm_head_base(),
+                                                                    v0, vc, cfg.vocab_size, cfg.dim);
+            }
+            if (!loaded_exl3_head) {
+                DevLinear* q4_mtp = (!bf16_head && load_mtp && cfg.dim <= 4096 && tp > 1 && !env_flag_on("XE_NC_NO_MTP_Q4_HEAD"))
+                                        ? &d.lm_head_mtp_i4 : nullptr;
+                d.lm_head = bf16_head
+                                ? d.upload_linear_sharded(st, stream, nm.lm_head_base(), /*allow_fp8=*/false,
+                                                          v0, vc, 0, cfg.dim, cfg.vocab_size, cfg.dim)
+                                : d.upload_i8_row_linear_sharded(st, stream, nm.lm_head_base(), v0, vc, q4_mtp,
+                                                                 cfg.vocab_size, cfg.dim);
+            }
         }
     }
 

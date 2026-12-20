@@ -934,4 +934,32 @@ inline bool exl3_nc_inv_pmk_is_identity(const int32_t* inv_pmk, int total_mk) no
     return true;
 }
 
+// =========================================================================
+// Native EXL3 lm_head Helpers (Direct FP32 b8/b10/b12/b16 & 2-pass SK=1 FP32)
+// =========================================================================
+
+enum class Exl3NcLmHeadMode {
+    Unsupported = 0,
+    Direct = 1,       // exl3_mul1_lmhead_dec_b{8,10,12,16} -> direct FP32 output (0 partial scratch)
+    SplitK1Pass = 2,  // exl3_mul1_dense_dec_sk_b{4..7,14} (SK=1) + reduce_f32 -> exact FP32 output
+};
+
+inline constexpr Exl3NcLmHeadMode nemochonk_exl3_lm_head_mode(int bits2, int full_K, int full_N,
+                                                              int col_start, int col_cnt) noexcept {
+    if (full_K <= 0 || (full_K & 127) != 0 || full_N <= 0 || (full_N & 127) != 0) {
+        return Exl3NcLmHeadMode::Unsupported;
+    }
+    if (col_start < 0 || col_cnt <= 0 || (col_start & 127) != 0 || (col_cnt & 127) != 0 ||
+        col_start > full_N - col_cnt) {
+        return Exl3NcLmHeadMode::Unsupported;
+    }
+    if (exl3_lmhead_bits2_index(bits2) >= 0) {
+        return Exl3NcLmHeadMode::Direct;
+    }
+    if (exl3_valid_bits2(bits2)) {
+        return Exl3NcLmHeadMode::SplitK1Pass;
+    }
+    return Exl3NcLmHeadMode::Unsupported;
+}
+
 } // namespace xe2

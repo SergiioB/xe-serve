@@ -1208,6 +1208,73 @@ void test_exl3_hardware_policy() {
     }
 }
 
+void test_exl3_lm_head_helpers() {
+    // Mode classification across all valid and invalid bitrates + alignment/bounds checks
+    for (int b2 : {8, 10, 12, 16}) {
+        assert(xe2::nemochonk_exl3_lm_head_mode(b2, 3072, 262144, 0, 262144) == xe2::Exl3NcLmHeadMode::Direct);
+        assert(xe2::nemochonk_exl3_lm_head_mode(b2, 3072, 262144, 131072, 131072) == xe2::Exl3NcLmHeadMode::Direct);
+    }
+    for (int b2 : {4, 5, 6, 7, 14}) {
+        assert(xe2::nemochonk_exl3_lm_head_mode(b2, 3072, 262144, 0, 262144) == xe2::Exl3NcLmHeadMode::SplitK1Pass);
+        assert(xe2::nemochonk_exl3_lm_head_mode(b2, 3072, 262144, 0, 131072) == xe2::Exl3NcLmHeadMode::SplitK1Pass);
+    }
+    for (int b2 : {0, 1, 2, 3, 9, 11, 13, 15, 17, 18}) {
+        assert(xe2::nemochonk_exl3_lm_head_mode(b2, 256, 256, 0, 256) == xe2::Exl3NcLmHeadMode::Unsupported);
+    }
+    assert(xe2::nemochonk_exl3_lm_head_mode(8, 192, 256, 0, 256) == xe2::Exl3NcLmHeadMode::Unsupported);
+    assert(xe2::nemochonk_exl3_lm_head_mode(8, 256, 192, 0, 192) == xe2::Exl3NcLmHeadMode::Unsupported);
+    assert(xe2::nemochonk_exl3_lm_head_mode(8, 256, 256, 64, 128) == xe2::Exl3NcLmHeadMode::Unsupported);
+    assert(xe2::nemochonk_exl3_lm_head_mode(8, 256, 256, 128, 64) == xe2::Exl3NcLmHeadMode::Unsupported);
+    assert(xe2::nemochonk_exl3_lm_head_mode(8, 256, 256, 128, 256) == xe2::Exl3NcLmHeadMode::Unsupported);
+    assert(xe2::nemochonk_exl3_lm_head_mode(8, 256, 256, -128, 128) == xe2::Exl3NcLmHeadMode::Unsupported);
+
+    // Mathematical exactness: TP=2 column-sliced EXL3 supertile packing (zero-copy via exl3_pack_supertile_slice_into)
+    // matches the corresponding columns of the full supertile bit-for-bit across odd/even & direct/SK1 bitrates.
+    for (int bits2 : {5, 6, 8}) {
+        const int K = 128, N = 256;
+        const size_t words = (size_t)bits2 * 8;
+        std::vector<uint16_t> tr_full((size_t)(K / 16) * (size_t)(N / 16) * words);
+        uint32_t rng = 0x13579BDFu + (uint32_t)bits2;
+        auto next_u16 = [&]() -> uint16_t {
+            rng = rng * 1664525u + 1013904223u;
+            return static_cast<uint16_t>(rng >> 16);
+        };
+        for (auto& v : tr_full) v = next_u16();
+
+        std::vector<uint32_t> full_pack(xe2::exl3_supertile_words(K, N, bits2), 0);
+        xe2::exl3_pack_supertile_into(tr_full.data(), K, N, bits2, full_pack.data(), 1);
+        const size_t total_rows = (size_t)(K / 128) * (size_t)(2 * bits2);
+
+        for (int rank = 0; rank < 2; ++rank) {
+            const int c0 = rank * 128;
+            const size_t half_words = xe2::exl3_supertile_words(K, 128, bits2);
+            std::vector<uint32_t> half_pack(half_words, 0);
+            xe2::exl3_pack_supertile_slice_into(tr_full.data(), K, N, bits2, 0, K, c0, 128, half_pack.data(), 1);
+            for (size_t r = 0; r < total_rows; ++r) {
+                assert(std::memcmp(half_pack.data() + r * 128u,
+                                   full_pack.data() + r * (size_t)N + (size_t)c0,
+                                   128u * sizeof(uint32_t)) == 0);
+            }
+            const size_t w_bytes = half_words * sizeof(uint32_t);
+            assert(xe2::exl3_weight_bytes(K, 128, bits2) == w_bytes + (size_t)(K + 128) * sizeof(uint16_t));
+        }
+    }
+
+    // Fail-closed null & out-of-bounds slice throws
+    bool threw = false;
+    std::vector<uint32_t> dst(16, 0);
+    try {
+        xe2::exl3_pack_supertile_slice_into(nullptr, 128, 256, 8, 0, 128, 0, 128, dst.data(), 1);
+    } catch (const std::runtime_error&) { threw = true; }
+    assert(threw);
+    threw = false;
+    std::vector<uint16_t> dummy(16, 0);
+    try {
+        xe2::exl3_pack_supertile_slice_into(dummy.data(), 128, 256, 8, 0, 128, 192, 128, dst.data(), 1);
+    } catch (const std::runtime_error&) { threw = true; }
+    assert(threw);
+}
+
 } // namespace
 
 int main() {
@@ -1223,6 +1290,7 @@ int main() {
     test_exl3_wave_planner_and_inv_pmk();
     test_exl3_disk_reader_and_mul1();
     test_exl3_hardware_policy();
+    test_exl3_lm_head_helpers();
     std::puts("test_nemochonk_cpu: ALL PASSED");
     return 0;
 }
