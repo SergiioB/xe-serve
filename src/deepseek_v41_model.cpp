@@ -5,6 +5,7 @@
 #include "dsv41_moe_prefill.hpp"
 #include "dsv41_repack.hpp"
 #include "dsv41_woa_group.hpp"
+#include "qwen4_pp_split.hpp"
 #include "cpu_cache_info.hpp"
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
@@ -1401,7 +1402,7 @@ void DeepseekV41Model::init(const std::string& model_dir) {
     cpu_cold_max_ = exl3_cpu_cold_parse_max("XE_DSV41_CPU_COLD", std::getenv("XE_DSV41_CPU_COLD"), 0);
     dec_stripe_fixed_ = ds_parse_dec_stripe(std::getenv("XE_DSV41_DEC_STRIPE_KB"));
     dspark_pin_vram_ = ds_parse_switch("XE_DSPARK_PIN_VRAM", std::getenv("XE_DSPARK_PIN_VRAM"), false);
-    xmx_small_ = ds_parse_switch("XE_DSV41_XMX_SMALL", std::getenv("XE_DSV41_XMX_SMALL"), true);
+    xmx_small_ = ds_parse_switch("XE_DSV41_XMX_SMALL", std::getenv("XE_DSV41_XMX_SMALL"), false);
     loan_rehydrate_ = ds_parse_switch("XE_DSV41_LOAN_REHYDRATE", std::getenv("XE_DSV41_LOAN_REHYDRATE"), true);
     if (opt_.max_seq_len < 16) throw std::runtime_error("deepseek_v41: max_seq_len too small");
     for (int l = 0; l < cfg_.n_layers; ++l) {
@@ -3994,8 +3995,7 @@ void DeepseekV41Model::act_qdq(void* x, int M, int Kd) {
     rt_->launch(K("dsv41_act_quant_fp8"), (uint32_t)nb, 1, 1, 16, 1, 1, x, none, none, Kd, nb, 1);
 }
 void DeepseekV41Model::fp8_linear(const void* xq, const void* xs, const Fp8Lin& w, void* y, int M, int x_stride, int group_n, int y_stride) {
-    if (fp8_xmx_enable_ && k_fp8_xmx_ != nullptr && M >= fp8_xmx_min_m_ &&
-        (w.K % 32 == 0) && (group_n == 0 || (group_n % 64 == 0))) {
+    if (dsv41_pick_fp8_linear(M, w.K, group_n, fp8_xmx_enable_, k_fp8_xmx_ != nullptr, fp8_xmx_min_m_) == Dsv41Fp8LinKind::Xmx) {
         rt_->launch(k_fp8_xmx_, (uint32_t)((w.N + 63) / 64), (uint32_t)((M + 31) / 32), 1u,
                     128u, 1u, 1u, xq, xs, w.w, w.s, y, M, w.N, w.K, x_stride, group_n, y_stride);
         return;
@@ -4107,9 +4107,9 @@ void DeepseekV41Model::ds_linear_bf16in(const void* x, const DsLin& w, void* y, 
     }
 }
 void DeepseekV41Model::bf16_linear(const void* x, const void* w, void* y, int M, int N, int Kd, bool out_f32) {
-    // M >= 1 keeps serial decode (M = 1) and verify / draft (M = 2..16) on the same XMX arithmetic (ndiff = 0).
-    const int xmx_min_m = xmx_small_ ? 1 : 8;
-    if (M >= xmx_min_m && (Kd % 16 == 0)) {
+    // M = 1..kMaxVerify (16) stays on M-invariant dsv41_bf16_linear_r4 by default (ndiff = 0 for --dspark 0..15);
+    // dsv41_bf16_linear_xmx is gated strictly at M > kMaxVerify (unless opt-in XE_DSV41_XMX_SMALL=1).
+    if (dsv41_pick_bf16_linear(M, Kd, xmx_small_) == Dsv41Bf16LinKind::Xmx) {
         rt_->launch(K("dsv41_bf16_linear_xmx"), (uint32_t)((N + 31) / 32), (uint32_t)((M + 31) / 32), 1u,
                     128u, 1u, 1u, x, w, y, M, N, Kd, Kd, out_f32 ? 1 : 0);
         return;
@@ -4147,7 +4147,7 @@ void DeepseekV41Model::sparse_attn(const void* q, const void* kv_a, const void* 
                                    const void* idx_c, void* o, int rows, int n_a, int nw, int nc, int call_rows) {
     const int nh = cfg_.n_heads;
     const float scale = (float)std::pow((double)cfg_.head_dim, -0.5);
-    if (sa_split_ && call_rows <= kDsv41SaSplitMaxRows) {
+    if (dsv41_pick_sparse_attn(call_rows, sa_split_) == Dsv41SparseAttnKind::SplitKv) {
         const Dsv41SaSplitPlan sp = dsv41_sa_split_plan(rows, nh, cfg_.head_dim, nw + nc);
         // Allocated once for the largest call of this class: a longer verify batch or index list never regrows them
         // (a regrow drains the queue in the middle of a step).
@@ -4614,8 +4614,10 @@ void DeepseekV41Model::attention(int l, const void* x, void* out, int S, int sta
             lap(prof_acc_.a_ixq);
             const int Tc = clen;
             void* score = buf("ix_score", (size_t)qs * (size_t)Tc * 4);
-            const int causal = (S == 1 && start_pos > 0) ? 0 : (q_pos + 1);   // one decode row: every key so far
-            if (qs >= (xmx_small_ ? 1 : 8) && !dbg_attn_) {
+            // Uniform causal = q_pos + 1 for S=1 and S=2..16 (at S=1 row 0 has vis=(start_pos+1)/ratio == Tc)
+            // so single-row decode and multi-row DSpark verify take identical indexer kernel branches (#174).
+            const int causal = q_pos + 1;
+            if (dsv41_pick_indexer_score(qs, xmx_small_, dbg_attn_) == Dsv41IndexerKind::Xmx) {
                 const size_t qt_elems = (size_t)((qs + 7) / 8) * 8 * (size_t)ih * (size_t)id;
                 void* qt = buf("ix_qt", qt_elems * 2);
                 rt_->launch(K("dsv41_ix_q_tiles"), (uint32_t)((qt_elems + 255) / 256), 1u, 1u, 256u, 1u, 1u, qi, qt, qs);
@@ -4739,7 +4741,7 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
     // Decode, verify and DSpark drafts (S <= 16): one sub-group per expert, 4 experts per work-group, every gate
     // row read once for all S tokens (dsv41_router ran one work-group per token: S work-groups for the 3.9 MiB gate).
     void* d_score = buf("moe_router_score", (size_t)S * (size_t)E * 4);
-    if (S > 16) {
+    if (dsv41_pick_router(S) == Dsv41RouterKind::MtLogits) {
         rt_->launch(K("dsv41_router_mt_logits"), (uint32_t)((E + 63) / 64), (uint32_t)((S + 7) / 8), 1, 256, 1, 1,
                     x, y.gate_w, d_score, S, H, E);
     } else {
@@ -5070,15 +5072,22 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
         }
     }
 
-    // Grouped EXL3 paths: every touched expert shares the bitrates (hence the slab offsets) of the first one.
+    // Grouped EXL3 paths: for S <= kMaxVerify (16), require all experts in the layer to share bitrates so
+    // S=1 serial decode and S=2..16 DSpark verify never diverge on mixed-bitrate EXL3 layers (#174).
     bool same_bits = is_layer_exl3 && grouped_moe_ && !experts.empty();
-    for (size_t i = 1; same_bits && i < experts.size(); ++i)
-        same_bits = y.exl3_meta[(size_t)experts[i]].bits2 == y.exl3_meta[(size_t)experts[0]].bits2;
-    const bool grouped = same_bits && S <= kGroupedMoeMaxRows;
+    if (same_bits && S <= kMaxVerify) {
+        for (size_t e = 1; same_bits && e < y.exl3_meta.size(); ++e)
+            same_bits = y.exl3_meta[e].bits2 == y.exl3_meta[0].bits2;
+    } else {
+        for (size_t i = 1; same_bits && i < experts.size(); ++i)
+            same_bits = y.exl3_meta[(size_t)experts[i]].bits2 == y.exl3_meta[(size_t)experts[0]].bits2;
+    }
+    const Dsv41MoePathKind moe_path = dsv41_pick_moe_path(S, same_bits, grouped_prefill_);
+    const bool grouped = (moe_path == Dsv41MoePathKind::GroupedDecode);
     // S > 16: the per-expert path's tiles, grouped by kernel family into blocks of pairs (Dec pairs first in a block).
     Dsv41MoePlan& pplan = moe_plan_;
     bool grouped_pre = false;
-    if (same_bits && grouped_prefill_ && S > kGroupedMoeMaxRows) {
+    if (moe_path == Dsv41MoePathKind::GroupedPrefill) {
         const auto& b2 = y.exl3_meta[(size_t)experts[0]].bits2;
         const int bits[3] = {b2[0], b2[1], b2[2]};
         const int plan_hit_prefix = prefill_stream_layer ? (int)prefill_hit_prefix : 0;
@@ -5994,8 +6003,8 @@ void DeepseekV41Model::engram(int li, void* h, int S, const std::vector<int64_t>
             e_in = engram_rows(li, r);
         }
         void* kv = buf("eg_kv", (size_t)ss * y.e_wkv.N * 2);
-        // Match bf16_linear's cutoff: the two XMX variants agree, but scalar reduction differs.
-        if (ss >= (xmx_small_ ? 1 : 8) && y.e_wkv.kind == DsLin::Kind::Bf16 && (y.e_wkv.K % 32) == 0) {
+        // Match bf16_linear's cutoff (> kMaxVerify by default): keeps M=1..16 M-invariant scalar (ndiff = 0).
+        if (dsv41_pick_engram_wkv(ss, y.e_wkv.K, y.e_wkv.kind == DsLin::Kind::Bf16, xmx_small_) == Dsv41EngramWkvKind::XmxBlk) {
             // Engram wkv is BF16 (F16 in the released EXL3 checkpoints). The blocked-tiling XMX kernel is
             // bit-identical to dsv41_bf16_linear_xmx and reads each 128-column weight panel once per tile instead of
             // re-reading both operands for every 32x32 work-group.
@@ -6918,18 +6927,20 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
         // attention sub-block
         auto th0 = pclock::now();
         auto mix = [&](void* fn, void* scale, void* base, void* pre, void* post, void* comb) {
-            if (hc_split_ && Sq > 0 && Sq <= kDsHcSplitMaxRows) {
+            const Dsv41HcMixKind mk = dsv41_pick_hc_mix(Sq, hc_split_);
+            if (mk == Dsv41HcMixKind::Split) {
                 // All decode, verify and DSpark row counts (1..16): split across all 32 Xe2 cores, bit-exact.
                 rt_->launch(K("dsv41_hc_mix_split_p1"), kDsHcSplitG, (uint32_t)Sq, 1, 256, 1, 1,
                             h_q, fn, hc_part, hcH, (int)kDsHcSplitG);
                 rt_->launch(K("dsv41_hc_mix_split_p2"), (uint32_t)Sq, 1, 1, 32, 1, 1,
                             hc_part, scale, base, pre, post, comb, hcH, c.norm_eps, c.hc_eps, c.sinkhorn, (int)kDsHcSplitG);
-            } else if (Sq >= 4)
+            } else if (mk == Dsv41HcMixKind::SinkhornX4) {
                 rt_->launch(K("dsv41_hc_mix_sinkhorn_x4"), (uint32_t)((Sq + 3) / 4), 1, 1, 256, 1, 1,
                             h_q, fn, scale, base, pre, post, comb, hcH, c.norm_eps, c.hc_eps, c.sinkhorn, Sq);
-            else
+            } else {
                 rt_->launch(K("dsv41_hc_mix_sinkhorn"), (uint32_t)Sq, 1, 1, 256, 1, 1,
                             h_q, fn, scale, base, pre, post, comb, hcH, c.norm_eps, c.hc_eps, c.sinkhorn);
+            }
         };
         if (Sq > 0) mix(y.hc_attn_fn, y.hc_attn_scale, y.hc_attn_base, pre_q, post_aq, comb_aq);
         rt_->launch(K("dsv41_hc_pre"), (uint32_t)(H / 16), (uint32_t)Sx, 1, 16, 1, 1,
@@ -7739,21 +7750,35 @@ DsPipelinePlan ds_plan_pipeline(const DsPipelinePlanInput& in, int pp, int split
         }
         double total = 0;
         for (auto b : in.layer_bytes) total += (double)b;
-        // cut where the cumulative layer bytes cross each stage's cumulative capacity share; >= 1 layer per stage
-        int l = 0;
-        double acc = 0, share = 0;
-        for (int k = 0; k < N; ++k) {
-            share += eff[(size_t)k] / eff_sum;
-            const int b = l;
-            const int max_end = L - (N - 1 - k);
-            if (k == N - 1) l = L;
-            else if (split != 0) l = split;   // a forced cut always builds two stages
-            else {
-                do { acc += (double)in.layer_bytes[(size_t)l]; ++l; }
-                while (l < max_end && acc + 0.5 * (double)in.layer_bytes[(size_t)l] <= share * total);
+        bool heterogeneous = false;
+        for (int k = 1; k < N; ++k) heterogeneous = heterogeneous || in.device_cap[(size_t)k] != in.device_cap[0];
+        std::vector<int> bounds;
+        if (split == 0 && N >= 2 && heterogeneous) {
+            bounds = pp_capacity_bounds(in.layer_bytes, in.first_extra, in.last_extra,
+                                        std::vector<uint64_t>(in.device_cap.begin(), in.device_cap.begin() + N));
+        }
+        if (!bounds.empty()) {
+            for (int k = 0; k < N; ++k) {
+                p.begin.push_back(bounds[(size_t)k]);
+                p.end.push_back(bounds[(size_t)k + 1]);
             }
-            p.begin.push_back(b);
-            p.end.push_back(l);
+        } else {
+            // cut where the cumulative layer bytes cross each stage's cumulative capacity share; >= 1 layer per stage
+            int l = 0;
+            double acc = 0, share = 0;
+            for (int k = 0; k < N; ++k) {
+                share += eff[(size_t)k] / eff_sum;
+                const int b = l;
+                const int max_end = L - (N - 1 - k);
+                if (k == N - 1) l = L;
+                else if (split != 0) l = split;   // a forced cut always builds two stages
+                else {
+                    do { acc += (double)in.layer_bytes[(size_t)l]; ++l; }
+                    while (l < max_end && acc + 0.5 * (double)in.layer_bytes[(size_t)l] <= share * total);
+                }
+                p.begin.push_back(b);
+                p.end.push_back(l);
+            }
         }
         for (int k = 0; k < N; ++k) {
             uint64_t need = 0, dense = 0;

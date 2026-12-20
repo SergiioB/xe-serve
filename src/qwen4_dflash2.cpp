@@ -623,6 +623,8 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
     const bool xe_auto_inplace = is_xedraft_ && xedraft_cfg_.in_place_lm_head &&
                                  ((target_.use_int8_lmh_ && target_.vocab_start_ == 0) || exl3_compact_head_);
     head_inplace_ = env_switch_default("XE_DFLASH_HEAD_INPLACE", xe_auto_inplace);
+    // init_xedraft_head may have turned it off for the first drafter (sharded head under --tp 2): take its final value.
+    if (shared_weights && is_xedraft_) head_inplace_ = shared_weights->head_inplace_;
     if (is_xedraft_) {
         xe_hash_hist_.init(static_cast<uint32_t>(xedraft_cfg_.suffix_ring_cap));
     }
@@ -1607,6 +1609,7 @@ void Qwen4DFlash2Drafter::load_config(const std::string& draft_dir) {
     const JsonVal root = JsonParser::parse(txt);
     const auto& tc = target_.cfg_;
     const Q4DFlash2TargetGeometry geom{tc.hidden_size, tc.num_layers, tc.vocab_size, target_.max_decode_batch_};
+    validate_qwen4_dflash2_target_compatibility(root, geom);
     if (is_xedraft_config_json(root)) {
         is_xedraft_ = true;
         cfg_ = parse_qwen4_xedraft_config(root, geom, xedraft_cfg_);
@@ -4366,6 +4369,29 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
         if (conf_out) conf_out[step] = top_prob_t1(row, top_k);
         float* p_dst = q_probs_out ? (q_probs_out + (size_t)step * top_k) : local_probs;
         const int chosen = sampler.sample_small_logits(row, top_k, sp.temperature, p_dst);
+        if (step == 0) {
+            tree_d0_r2_ = -1;
+            tree_d1_cond_ = -1;
+            tree_d0_margin_ = 1.0f;
+            if (!sharded && K >= 2 && top_k >= 2) {
+                int best2 = (chosen == 0) ? 1 : 0;
+                float mx = row[0];
+                for (int j = 1; j < top_k; ++j) if (row[j] > mx) mx = row[j];
+                float sum_e = 0.0f;
+                for (int j = 0; j < top_k; ++j) {
+                    sum_e += std::exp(row[j] - mx);
+                    if (j != chosen && row[j] > row[best2]) best2 = j;
+                }
+                const float p1 = std::exp(row[chosen] - mx) / sum_e;
+                const float p2 = std::exp(row[best2]  - mx) / sum_e;
+                tree_d0_margin_ = p1 - p2;
+                tree_d0_r2_ = ids[best2];
+                const float* row1 = root.h_edge_scores_ + ((size_t)1 * top_k + best2) * top_k;
+                int b1j = 0;
+                for (int j = 1; j < top_k; ++j) if (row1[j] > row1[b1j]) b1j = j;
+                tree_d1_cond_ = cand_ids[top_k + b1j];
+            }
+        }
         draft_out[step] = ids[chosen];
         if (q_ids_out) std::memcpy(q_ids_out + (size_t)step * top_k, ids, (size_t)top_k * sizeof(int));
         prev_idx = chosen;

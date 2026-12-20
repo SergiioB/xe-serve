@@ -612,9 +612,8 @@ private:
     // dsv41_hc_mix_sinkhorn). The split keeps the reference lane and sub-group reduction order, so pre, post and comb
     // are bit-identical.
     bool hc_split_ = true;
-    // XE_DSV41_XMX_SMALL (0|1, default 1): Xe2 XMX for M = 1..7 in bf16_linear (e_wkv, lm_head) and indexer_score;
-    // 0 restores the scalar path below 8 rows.
-    bool xmx_small_ = true;
+    // XE_DSV41_XMX_SMALL (0|1, default 0): opt-in XMX for M=1..16; default keeps M=1..16 M-invariant scalar, XMX at M>16.
+    bool xmx_small_ = false;
     std::vector<int32_t> last_row_argmax_;   // dsv41_argmax_rows output of the last All-logits call
     ze_module_handle_t mod_exl3_ = nullptr;
     ze_module_handle_t mod_exl3_128_ = nullptr;
@@ -1193,6 +1192,36 @@ private:
     };
     std::vector<PrefillChunk> prefill_ring_;
 };
+
+// Pure-CPU M-invariance dispatch policy (#174): identical kernel across M=1..kMaxVerify(16), prefill at M>16.
+enum class Dsv41HcMixKind : uint8_t { Split, Sinkhorn, SinkhornX4 };
+enum class Dsv41Bf16LinKind : uint8_t { R4, Xmx };
+enum class Dsv41EngramWkvKind : uint8_t { Linear, XmxBlk };
+enum class Dsv41IndexerKind : uint8_t { Scalar, Xmx };
+enum class Dsv41Fp8LinKind : uint8_t { Scalar, Xmx };
+enum class Dsv41RouterKind : uint8_t { SmLogits, MtLogits };
+enum class Dsv41SparseAttnKind : uint8_t { SplitKv, Full16 };
+enum class Dsv41MoePathKind : uint8_t { GroupedDecode, GroupedPrefill, PerExpert };
+inline constexpr Dsv41HcMixKind dsv41_pick_hc_mix(int Sq, bool hc_split) noexcept {
+    return (Sq <= DeepseekV41Model::kMaxVerify) ? (hc_split ? Dsv41HcMixKind::Split : Dsv41HcMixKind::Sinkhorn) : Dsv41HcMixKind::SinkhornX4;
+}
+inline constexpr Dsv41Bf16LinKind dsv41_pick_bf16_linear(int M, int K, bool xmx_small) noexcept {
+    return (M >= (xmx_small ? 1 : (DeepseekV41Model::kMaxVerify + 1)) && (K % 16) == 0) ? Dsv41Bf16LinKind::Xmx : Dsv41Bf16LinKind::R4;
+}
+inline constexpr Dsv41EngramWkvKind dsv41_pick_engram_wkv(int M, int K, bool is_bf16, bool xmx_small) noexcept {
+    return (is_bf16 && M >= (xmx_small ? 1 : (DeepseekV41Model::kMaxVerify + 1)) && (K % 32) == 0) ? Dsv41EngramWkvKind::XmxBlk : Dsv41EngramWkvKind::Linear;
+}
+inline constexpr Dsv41IndexerKind dsv41_pick_indexer_score(int qs, bool xmx_small, bool dbg_attn) noexcept {
+    return (!dbg_attn && qs >= (xmx_small ? 1 : (DeepseekV41Model::kMaxVerify + 1))) ? Dsv41IndexerKind::Xmx : Dsv41IndexerKind::Scalar;
+}
+inline constexpr Dsv41Fp8LinKind dsv41_pick_fp8_linear(int M, int K, int group_n, bool enable, bool has_k, int min_m = DeepseekV41Model::kMaxVerify + 1) noexcept {
+    return (enable && has_k && M >= min_m && (K % 32) == 0 && (group_n == 0 || (group_n % 64) == 0)) ? Dsv41Fp8LinKind::Xmx : Dsv41Fp8LinKind::Scalar;
+}
+inline constexpr Dsv41RouterKind dsv41_pick_router(int S) noexcept { return S > DeepseekV41Model::kMaxVerify ? Dsv41RouterKind::MtLogits : Dsv41RouterKind::SmLogits; }
+inline constexpr Dsv41SparseAttnKind dsv41_pick_sparse_attn(int call_rows, bool sa_split) noexcept { return (sa_split && call_rows <= DeepseekV41Model::kMaxVerify) ? Dsv41SparseAttnKind::SplitKv : Dsv41SparseAttnKind::Full16; }
+inline constexpr Dsv41MoePathKind dsv41_pick_moe_path(int S, bool same_bits, bool grouped_prefill) noexcept {
+    return (same_bits && S <= DeepseekV41Model::kMaxVerify) ? Dsv41MoePathKind::GroupedDecode : ((same_bits && grouped_prefill && S > DeepseekV41Model::kMaxVerify) ? Dsv41MoePathKind::GroupedPrefill : Dsv41MoePathKind::PerExpert);
+}
 
 uint64_t ds_host_mem_available_bytes();   // /proc/meminfo MemAvailable
 

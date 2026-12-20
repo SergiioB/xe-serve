@@ -244,6 +244,7 @@ constexpr double kQ417Gib = 17.19, kQ365Gib = 15.33, kQ317Gib = 13.40;
 constexpr double kPleLm4Gib = 9.54, kPleInt8Gib = 19.37;
 constexpr double kDsEngramGib = 189.0, kDs225Gib = 148.0, kDs29Gib = 199.0;
 constexpr double kGlm53Exl3Gib = 96.74;
+constexpr double kMuseInt4DiskGib = 16.0, kMuseInt4LlmGib = 14.1, kMuseDflashGib = 1.8;
 constexpr double kDs225DiskNeed = 340.0, kDs29DiskNeed = 390.0;
 
 inline std::string fmt_gib(double v) {
@@ -687,6 +688,122 @@ inline Recipe make_nemochonk_flash_recipe(const HardwareState& hw) {
     return r;
 }
 
+inline Recipe make_muse_glimmer_recipe(const HardwareState& hw) {
+    using namespace detail;
+    Recipe r;
+    r.family = "muse_glimmer";
+    r.id = "muse-glimmer-15-30b-int4";
+    r.name = "Muse Glimmer 1.5 30B INT4";
+    r.model_subdir = "Muse-Glimmer-1.5-30B-INT4";
+    r.kv_quant_options = {"bf16", "int4"};
+    r.downloads.push_back({"model", "Muse-Glimmer-1.5-30B-INT4 (fractional_q4, gs=256)",
+                           "meta-models/Muse-Glimmer-1.5-30B-INT4", "", {}, {}, r.model_subdir, kMuseInt4DiskGib, false});
+
+    auto add_dflash = [&]() {
+        r.defaults.spec_mode = "dflash";
+        r.defaults.spec_k = 15;
+        r.spec_path = "Muse-Glimmer-1.5-30B-INT4-assistant";
+        r.downloads.push_back({"drafter", "Muse-Glimmer-1.5-30B-INT4 DFlash-2 assistant",
+                               "meta-models/Muse-Glimmer-1.5-30B-INT4-assistant", "", {}, {},
+                               r.spec_path, kMuseDflashGib, false});
+    };
+
+    const double total_vram = hw.per_gpu_vram_gb * hw.gpus;
+    if (hw.gpus >= 3) {
+        r.defaults.pp = "auto";
+        r.fixed_args = {"--pp", "auto", "--devices", "all"};
+        r.defaults.spec_mode = "none";
+        r.defaults.spec_k = 0;
+        r.defaults.max_seq = 1048576;
+        if (total_vram < 36.0) {
+            r.defaults.kv_quant = "int4";
+            r.vram_gb = 21.8;
+        } else {
+            r.vram_gb = 29.0;
+        }
+        r.fits = total_vram >= 24.0;
+        r.fit_note = r.fits
+            ? "100% VRAM resident across " + std::to_string(hw.gpus) +
+                  "x GPUs (--pp auto --devices all, 1M ctx; 13 global NoPE layers = ~13.0 GiB BF16 KV / ~3.9 GiB Q4 KV; 39 SWA-2048 layers = ~40 MiB)."
+            : "Needs >= 24 GB total VRAM across GPUs for 1M context.";
+    } else if (hw.gpus == 2) {
+        r.defaults.tp = 2;
+        r.fixed_args = {"--tp", "2"};
+        if (hw.per_gpu_vram_gb < 15.0) {
+            r.fixed_args.push_back("--no-vision");
+        }
+        add_dflash();
+        r.defaults.max_seq = 1048576;
+        if (total_vram < 36.0) {
+            r.defaults.kv_quant = "int4";
+            r.vram_gb = hw.per_gpu_vram_gb < 15.0 ? 20.0 : 21.8;
+        } else {
+            r.vram_gb = 30.8;
+        }
+        r.fits = total_vram >= 22.0;
+        r.fit_note = r.fits
+            ? "100% VRAM resident across 2x GPUs (--tp 2 + DFlash-2 K=15, 1M ctx; 13 global NoPE layers = " +
+                  std::string(total_vram < 36.0 ? "~3.9 GiB Q4 KV" : "~13.0 GiB BF16 KV") +
+                  "; 39 SWA-2048 layers = ~40 MiB)."
+            : "Needs >= 2x 12 GB (24 GB total VRAM) for --tp 2 + DFlash-2.";
+    } else if (hw.per_gpu_vram_gb >= 28.0) {
+        add_dflash();
+        r.defaults.kv_quant = "int4";
+        r.defaults.max_seq = 262144;
+        r.vram_gb = 18.8;
+        r.fits = true;
+        r.fit_note = "100% VRAM resident (~14.1 GiB LLM, 16.0 GB w/ vision + ~1.8 GiB DFlash-2 + ~1.0 GiB Q4 KV @ 256K). "
+                     "Raise --max-seq 1048576 for 1M single-card (~3.9 GiB Q4 KV).";
+    } else if (hw.per_gpu_vram_gb >= 20.0) {
+        add_dflash();
+        r.defaults.kv_quant = "int4";
+        r.defaults.max_seq = 262144;
+        r.vram_gb = 18.8;
+        r.fits = true;
+        r.fit_note = "100% VRAM resident on 24 GB (~14.1 GiB LLM, 16.0 GB w/ vision + ~1.8 GiB DFlash-2 + ~1.0 GiB Q4 KV @ 256K; "
+                     "13 global NoPE layers, 39 SWA-2048 layers = ~40 MiB).";
+    } else if (hw.per_gpu_vram_gb >= 14.5) {
+        r.defaults.spec_mode = "none";
+        r.defaults.spec_k = 0;
+        r.defaults.kv_quant = "int4";
+        r.defaults.max_seq = 65536;
+        r.fixed_args = {"--no-vision"};
+        r.vram_gb = kMuseInt4LlmGib + 0.3;
+        r.fits = true;
+        r.fit_note = "100% VRAM resident on 16 GB (~14.1 GiB INT4 LLM + ~0.25 GiB Q4 KV @ 64K; --no-vision, no DFlash-2 to fit 16 GB).";
+    } else {
+        r.defaults.spec_mode = "none";
+        r.defaults.spec_k = 0;
+        r.defaults.kv_quant = "int4";
+        r.defaults.max_seq = 65536;
+        r.fixed_args = {"--no-vision"};
+        r.vram_gb = kMuseInt4LlmGib + 0.3;
+        r.fits = false;
+        r.fit_note = "Dense ~14.1 GiB INT4 LLM (no MoE offload) needs >= 16 GB VRAM (1x Pro B50) or 2x 12 GB (2x B580 --tp 2).";
+    }
+
+    r.ram_gb = 0.0;
+    for (const auto& d : r.downloads) r.disk_gb += d.size_gb;
+    if (hw.storage.disk_free_gb > 0.0 && hw.storage.disk_free_gb < r.disk_gb + 2.0) {
+        r.fits = false;
+        r.fit_note += " Not enough free disk: needs ~" + fmt_gib(r.disk_gb) + " GiB, " +
+                      fmt_gib(hw.storage.disk_free_gb) + " GiB free.";
+    }
+
+    std::ostringstream sub;
+    sub << "Dense 30B INT4 QAT · 13 global NoPE + 39 SWA-2048 · ";
+    if (r.defaults.spec_mode == "dflash") sub << "DFlash-2 K=" << r.defaults.spec_k << " · ";
+    sub << (r.defaults.max_seq >= 1048576 ? "1M" : std::to_string(r.defaults.max_seq / 1024) + "K") << " ctx";
+    r.subtitle = sub.str();
+    r.speed_hint = "Pending live B70 measurement (real sampling T=1.0 P=0.95 K=64)";
+    r.provenance = "Fit-derived";
+    r.recommended = false;
+    r.badge = r.fits ? (r.defaults.spec_mode == "dflash" ? "Dense 30B + DFlash-2" : "Dense 30B INT4") : "Needs >= 16 GB VRAM";
+    r.notes.push_back("Dense model (no MoE offload; CPU-cold stays off). Supports reasoning_effort: low|medium|high|xhigh.");
+    r.notes.push_back("DFlash-2 assistant (Muse-Glimmer-1.5-30B-INT4-assistant, ~1.8 GiB) is optional; set spec_k=0 to run serial.");
+    return r;
+}
+
 inline Recipe make_gemma_recipe(const HardwareState& hw) {
     Recipe r;
     r.id = "gemma4-12b-exl3";
@@ -715,7 +832,7 @@ inline Recipe make_qwen38_recipe(const HardwareState& hw) {
     r.id = "qwen38-27b-exl3";
     r.family = "qwen3_hybrid";
     r.name = "Qwen3.8-27B EXL3";
-    r.subtitle = "Dense 27B hybrid · single GPU";
+    r.subtitle = "Dense 27B hybrid · single-GPU preset (CLI supports --tp 2)";
     r.badge = "Dense";
     r.model_subdir = "Qwen3.8-27B-exl3";
     r.downloads.push_back({"model", "Qwen3.8-27B EXL3 4.00 bpw", "turboderp/Qwen3.8-27B-exl3", "", {}, {},
@@ -728,8 +845,8 @@ inline Recipe make_qwen38_recipe(const HardwareState& hw) {
     r.speed_hint = "28.99 decode · 2,561 prefill at 4K (INT8 L2-Strip)";
     r.provenance = "Native 1x B70";
     r.fits = hw.per_gpu_vram_gb >= 20.0;
-    r.fit_note = r.fits ? "~15 GiB weights on one GPU." :
-        "Needs a 24-32 GB card: one GPU must hold ~15 GiB (--tp 2 / --pp are Qwen4 MoE only for this engine).";
+    r.fit_note = r.fits ? "~15 GiB weights on one GPU (or split across 2 GPUs via CLI --tp 2)." :
+        "Needs >= 20 GB per GPU for this single-GPU preset (~15 GiB weights; use CLI --tp 2 on 2x 12-16 GB cards).";
     return r;
 }
 
@@ -774,6 +891,25 @@ inline void scan_installed(Recipe& recipe, const std::string& models_dir) {
         if (fs::exists(pcfg, ec)) return has_weights && nonempty_file(pcfg);
         return has_weights;
     };
+    auto read_model_type = [&](const fs::path& dir) -> std::string {
+        std::ifstream f(dir / "config.json");
+        if (!f) return {};
+        std::stringstream ss;
+        ss << f.rdbuf();
+        JsonVal cfg;
+        if (!JsonParser::try_parse_strict(ss.str(), cfg) || cfg.type != JsonVal::Object) return {};
+        auto str_of = [](const JsonVal& v, const char* k) -> std::string {
+            return v.has(k) && v.at(k).type == JsonVal::String ? v.at(k).as_str() : std::string();
+        };
+        std::string mt = str_of(cfg, "model_type");
+        if (mt.empty() && cfg.has("text_config") && cfg.at("text_config").type == JsonVal::Object) {
+            mt = str_of(cfg.at("text_config"), "model_type");
+        }
+        return mt;
+    };
+    auto is_muse_model_type = [](const std::string& mt) {
+        return mt == "muse_glimmer" || mt == "muse_glimmer_text";
+    };
     recipe.installed_parts.clear();
     recipe.missing_parts.clear();
     const fs::path root(models_dir);
@@ -782,6 +918,30 @@ inline void scan_installed(Recipe& recipe, const std::string& models_dir) {
         if (!d.include.empty()) {
             d.installed = std::all_of(d.include.begin(), d.include.end(),
                                       [&](const std::string& f) { return nonempty_file(dir / f); });
+        } else if (recipe.family == "muse_glimmer" && d.id == "model") {
+            if (dir_has_weights(dir)) {
+                const std::string mt = read_model_type(dir);
+                d.installed = mt.empty() || is_muse_model_type(mt);
+            } else {
+                d.installed = false;
+            }
+            if (!d.installed && fs::is_directory(root, ec)) {
+                std::vector<fs::path> subdirs;
+                for (const auto& e : fs::directory_iterator(root, ec)) {
+                    if (fs::is_directory(e.path(), ec)) subdirs.push_back(e.path());
+                }
+                std::sort(subdirs.begin(), subdirs.end());
+                for (const auto& sub : subdirs) {
+                    const std::string name = sub.filename().string();
+                    if (!recipe.spec_path.empty() && name == recipe.spec_path) continue;
+                    if (dir_has_weights(sub) && is_muse_model_type(read_model_type(sub))) {
+                        recipe.model_subdir = name;
+                        d.target_subdir = name;
+                        d.installed = true;
+                        break;
+                    }
+                }
+            }
         } else {
             d.installed = dir_has_weights(dir);
         }
@@ -820,6 +980,7 @@ inline std::vector<Recipe> build_catalog(const HardwareState& hw, const std::str
     out.push_back(make_glm53_recipe(hw));
     out.push_back(make_nemochonk_nano_recipe(hw));
     out.push_back(make_nemochonk_flash_recipe(hw));
+    out.push_back(make_muse_glimmer_recipe(hw));
     out.push_back(make_gemma_recipe(hw));
     out.push_back(make_qwen38_recipe(hw));
     out.push_back(make_llama_recipe(hw));

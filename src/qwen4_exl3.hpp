@@ -119,7 +119,8 @@ enum class Exl3PrefillDtype {
     Auto = 0, // Routed MoE & Gemma-4: exact FP16 DPAS (Gemma-4 uses exact FP16 L2-strip at M >= 1536).
               // Dense EXL3 on Qwen3 hybrid & Llama (exl3_dense_prefill_plan.hpp): INT8 L2-strip prefill for bits2 <= 10, exact FP16 above.
     Int8 = 1, // Zero-Bias INT8 (W8 x g128 A8) for all bits2 <= 10 (K <= 5); exact FP16 for bits2 >= 12 and lm_head
-    Fp16 = 2  // Exact FP16 DPAS everywhere
+    Fp16 = 2, // Exact FP16 DPAS everywhere
+    Int4 = 3  // Opt-in 734 TOPS INT4xINT4 DPAS (K=64) L2-strip for dense projections bits2 <= 10 (falls back to Int8/Fp16 elsewhere)
 };
 
 inline const char* exl3_prefill_dtype_name(Exl3PrefillDtype d) noexcept {
@@ -127,6 +128,7 @@ inline const char* exl3_prefill_dtype_name(Exl3PrefillDtype d) noexcept {
         case Exl3PrefillDtype::Auto: return "auto";
         case Exl3PrefillDtype::Int8: return "int8";
         case Exl3PrefillDtype::Fp16: return "fp16";
+        case Exl3PrefillDtype::Int4: return "int4";
     }
     return "auto";
 }
@@ -136,9 +138,10 @@ inline Exl3PrefillDtype parse_exl3_prefill_dtype(const char* raw) {
         return Exl3PrefillDtype::Auto;
     }
     if (std::strcmp(raw, "int8") == 0) return Exl3PrefillDtype::Int8;
+    if (std::strcmp(raw, "int4") == 0) return Exl3PrefillDtype::Int4;
     if (std::strcmp(raw, "fp16") == 0) return Exl3PrefillDtype::Fp16;
     throw std::runtime_error(
-        "Fail-closed: --exl3-prefill-dtype / XE_EXL3_PREFILL_DTYPE must be auto, int8, or fp16 (got '" +
+        "Fail-closed: --exl3-prefill-dtype / XE_EXL3_PREFILL_DTYPE must be auto, int8, int4, or fp16 (got '" +
         std::string(raw) + "')");
 }
 
@@ -153,6 +156,7 @@ inline constexpr bool exl3_prefill_uses_int8(Exl3PrefillDtype policy, int bits2,
         case Exl3PrefillDtype::Auto:
             return false;
         case Exl3PrefillDtype::Int8:
+        case Exl3PrefillDtype::Int4:
             return bits2 <= 10;
     }
     return false;

@@ -1,191 +1,50 @@
 ---
 name: xe-serve-xe2-xmx-playbooks
-description: Hardware-ceiling optimization playbook for Intel Arc Battlemage Xe2 and XMX DPAS in xe-serve: 0-spill GRF sizing, prefill tiling, decode launch-overhead elimination, sparse/long-context attention, multi-GPU collectives, tiered memory, and measured dead ends. Use when optimizing any xe-serve engine or kernel for bmg_g21/bmg_g31.
+description: Use when diagnosing slow prefill/decode or choosing Xe2/XMX optimizations in xe-serve — covering 4 roofline regimes, [TS-MBU]/[TS-PROFILE] laws, EXL3 mul1 & dense QAT W4A8 math, SLM FlashDecoding, FP8/INT4 DPAS break-evens, and verified dead ends.
 ---
 
 # Xe2/XMX max-performance playbook
 
-This is the cross-engine performance playbook for Intel Arc Battlemage (`bmg_g21` and `bmg_g31`). Use it with `xe-serve-kernel-pr` for the PR sequence, `xe-serve-multi-gpu-and-graphs` for TP/PP/graph invariants, and the per-model playbook for the exact architecture you are touching.
+> **Jump:** §1 Four roofline regimes · §2 `[TS-MBU]`, QAT `W4A8` & DPAS break-even laws · §3 Shipped Xe2 primitives · §4 Verified dead ends
 
-Status labels matter:
+Applies to all Intel Arc Battlemage SKUs (`bmg_g21`: B570/B580/B50/B60; `bmg_g31`: Pro B65/B70). Pair with `xe-serve-kernel-pr` (build/AB-BA workflow) and `xe-serve-multi-gpu-and-graphs` (TP/PP/replay).
 
-- **Shipped** means the pattern or receipt is present in this checkout.
-- **Target** means an engineering lever to implement or verify on a bring-up branch; do not cite it as shipped.
-- **Dead end** means measured slower or incorrect on Xe2; do not repeat it without new silicon evidence.
+## 1. Four roofline regimes (classify BEFORE editing)
 
-## 0. Non-negotiable order
+| Regime | Workload | Ceiling (`B70 / B60 / B580 / B570 / B50`) | Primary lever |
+|---|---|---|---|
+| **1. DRAM-bound decode** | `M = 1..16` dense/MoE/KV | `608 / 456 / 456 / 380 / 224 GB/s` GDDR6 | Fewer weight/KV bytes (EXL3/QAT W4A8/FP8/`k8v4`), `128-GRF` occupancy, launch fusion, `[TS-MBU] >= 85–90%` |
+| **2. XMX compute prefill** | `M >= 64` dense/attn/resident MoE | `183.5 TF` BF16 · `367 TOPS` INT8/W4A8 · `734 TOPS` INT4 (`K=64`) | `256-GRF` DPAS + 2D block reads, L2-Strip, zero-sync grouped MoE (`step >= 4096`), chunkwise WY XMX |
+| **3. Offload-bound MoE** | `> VRAM` (`180B`, `318B`, `422B`, `763B`) | PCIe BCS `~15 GB/s` · NVMe `~2.4 / 6.5 / 12+ GB/s` | Exclusive 3-tier slab, 1-sweep strip-layered prefill, `io_uring` `128-QD` `PRE_COLD`, `--moe-hot-profile` |
+| **4. Host / launch-bound** | Small models, eager loops, `d2h+sync` | `~1.93 µs`/in-order boundary + host sync latency | Recorded graph replay (with in-graph top-K), `KernelDispatchCache`, `BCS1` overlap, GPU logit filter + top-64 |
 
-1. **Correctness first:** greedy serial vs speculative/batched verify must be `ndiff = 0` before speed work means anything.
-2. **0 spill always:** every dispatched kernel must report `spillMemSize == 0` on both Battlemage targets.
-3. **Count bytes & audit per-layer MBU first:** decode is usually DRAM/L2-bound; prefill is XMX/DRAM roofline-bound. Profile with `XE_SERVE_TS_PROFILE=1 XE_SERVE_TS_MBU_GBPS=<bw>` (`src/ts_mbu.hpp`) and treat any decode dense/MoE/HC/head linear below **`85%` MBU** (or narrow router below **`75%` MBU**) as a priority target.
-4. **Fix shared primitives so ALL models win by default:** never apply a decode MBU, replay, top-K readback, or prefill tiling fix to one model in isolation when it belongs in a shared kernel or runtime primitive used across all engines.
-5. **Remove host work from the step:** one recorded submit beats hundreds of eager launches; keep replay and GPU top-K ON by default across every engine.
-6. **Prove on silicon:** same-binary A/B, multiple seeds, fixed real model-card sampling (`docs/RELEASE-CONDITIONS.md`), hardware and context depth next to every number.
+Execution order: `ndiff = 0` parity → `0 B` spill (`bmg_g21`+`bmg_g31`) → `[TS-MBU]`/`[TS-PROFILE]` attribution → upgrade **shared** primitive → remove host syncs → interleaved AB/BA real-sampling proof.
 
-## 1. Hard 0-spill rule and GRF sizing
+## 2. `[TS-MBU]`, dense QAT `W4A8` & DPAS break-even laws
 
-A GRF is the per-thread register file. Xe2 offers two useful operating points:
+Profile attribution with `XE_SERVE_TS_PROFILE=1 XE_SERVE_TS_MBU_GBPS=<bw>` (`src/ts_mbu.hpp`); time E2E with TS OFF.
+- **Decode MBU floor:** **`>= 85–90%` MBU** on dense/MoE/HC/`lm_head` (`>= 75%` routers). Any major linear `< 80%` MBU or `> 25%` avoidable BF16 decode bytes blocks publication (`xe-serve-contracts §7`).
+- **EXL3 `mul1` is bandwidth-bound (`95.6%` MBU), never ALU-bound:** lookup-free shift-register `mul1` + `dp4a` runs in `3.63–4.00 ops/wt` (`0 B` SLM LUT), moving `4.96%` fewer bytes than W4A16-g64 at `4 bpw` (`564 GB/s` achieved vs `590 GB/s` L0 read roof on `1× B70`). Note: per-tile `exl3_mul1_dense_pre_f16_b*` (`M=17..1535`) uses a `128`-row / `128`-thread (`8` SG) grid `(M + 127) / 128, local_x = 128`.
+- **Three-regime `0-ULP` dense QAT `W4A8` stack (Muse Glimmer 1.5 `30B`, `gs=256`):** transpose linear scales `Wsc/Woff` to `[G, N]` at load time (keep `embed_tokens` `[V, G]`), concat `[Q|K|V|Gate]`, and match exact `int32` group dots across `M=1` (`128-GRF` 2-row uniform-branchless `dp4a` GEMV, `94.2–96.8%` MBU), `M=2..16` (single-launch `128-GRF` direct register-unpack XMX `mg_q4_xmx_m16_i8_*`, `0 B` SLM, `0` barriers, `0-ULP ndiff = 0`), and `M>16` (`12–16 MiB` L2-Strip `256-GRF` XMX `mg_dp_gemm_i8`). Pair with grouped-by-`hkv` `128-GRF` SLM Split-KV FlashDecoding (`16×` KV reuse, fixed per-layer-type `n_splits`) and on-the-fly `27 MiB` BF16 ViT dequant scratch feeding `mg_bf16_gemm_xmx_bf16`.
+- **Opt-in `734 TOPS` `INT4×INT4` (`K=64`) break-even (`xe2_common.h`, `Exl3DpPath::StripInt4`, `q4df_w4a4_dpas_k64`):** `INT8×INT4` runs at `K=32` (`367 TOPS`); `734 TOPS` requires 4-bit activations (`s4×s4`, `K=64`). Keep `--exl3-prefill-dtype int4` / `XE_EXL3_DP_INT4=1` **strictly opt-in** (never use uncalibrated `W4A4` on `W4A8`/BF16 QAT models — discard any path that degrades coherence/KL): it targets large-`(K,N)` EXL3 dense projections above $M \gtrsim 453$ GDDR6 ($M \gtrsim 64$ L2 strip) or `W4A4` drafters verified by target `ndiff = 0`, whereas on sparse MoE (`Qwen4-35B-A3B` `4K`: `8,520.7` vs `~9,617 tok/s` `StripInt8`) routed MoE dominates prefill.
+- **Large-MoE prefill invariants:** map `chunk <= 0` (`auto`) to `kMaxPrefill` before clamping; size `max_exl3_k` to include `attention_heads * v_head_dim` (`(size_t)M * l.K <= scratch_elems` fail-closed); compute `lm_head` on the last row only and tile indexer scores in `64`-row blocks.
 
-| Kernel class | GRF mode | Why |
-|---|---:|---|
-| Decode, verify, small-`M`, attention, MoE decode | **128 GRF** (`*_decode128`) | More resident threads per Xe-core; latency hiding and occupancy win. |
-| Large prefill GEMM / attention tiles | **256 GRF** (`ocloc` default module) | Bigger register tiles and fewer memory round trips win. |
+## 3. Shipped cross-engine primitives
 
-One byte of spill is not a small regression: the compiler inserts memory traffic in the hottest loop, destroys the bandwidth roofline, and can erase the benefit of an otherwise correct kernel. There is no acceptable "small spill" in a dispatched kernel.
+| Primitive | Key win & parity / rollback contract |
+|---|---|
+| **Cooperative SLM FlashDecoding** (`attn_gqa_slm_{bf16,i8}_d*`, `mg_gqa_splitkv_*`, `qwen4_qsa_sparse_attn_stage1_i8_fast`) | `128-GRF`, `0-ULP` across Llama/Qwen3.8/Gemma-4 (`2.02–3.43×` cold-L2), Muse (`5.5×` `4K` attn), and Qwen4 INT8 QSA (`XE_NO_SLM_ATTN=1` / `XE_NO_FAST_QSA_I8=1`). |
+| **Fused ViT XMX FlashAttention + `BCS1` prefetch** (`vis_sdpa_xmx_bf16`, `muse_glimmer_vision`) | `20,736 → 27` launches/image, `333 → 1` load H2D `sync()`, `BCS1` RAM block prefetch; Muse 50L ViT in `1.54 GiB` via `27 MiB` BF16 XMX scratch (`XE_VISION_LEGACY_ATTN=1`). |
+| **Multi-row FP8/MXFP4 XMX GEMM & `M=1..16` MLA XMX** (`glm5_fp8w128_xmx_bf16`, `dsv41_fp8_xmx_gemm`, `glm5_mla_*_xmx_bf16`) | `18.55–20.90 TF` FP8 (`M >= 17`); default-ON 8-row-sliced `M=1..16` GLM MLA XMX (`#199`, `3.56–5.26×`, `ndiff = 0`). |
+| **EXL3 L2-Strip prefill + paired Split-K + fused GDN `M=1`** | `2/9/12 MiB` SKU strips (`auto` = INT8 Qwen3.8/Llama, FP16 Gemma-4 12B/Muse); `-150` launches/tok on Qwen4 (`+4.51%`). |
+| **GPU grammar bitmask + sparse penalties + single-sync top-K replay** | Zero-D2H `<= 32 KiB` bitmask + `<= 4,096` penalties/bias (`xe2_logit_*_f32`, `0 ULP`) + `516 B` top-64 across all engines (`0` G5 waivers on GLM/Cascade-3); `2 → 1` sampled syncs/tok. |
+| **32-row multislot `lm_head`, 64-WG router & Split-KV sparse attn** | `-930 MiB/step` `lm_head` reads at `C=32`; `0` router stragglers; `4.4–4.7×` DeepSeek Split-KV sparse attn (`#174` `S=1..16` `M`-invariant). |
+| **Exclusive 3-tier slab + `io_uring` `PRE_COLD` + VMEM GDDR6 Radix Cache** | `<= 2 GiB` pinned chunks, `50.8×` Engram I/O, `+3.79%` route overlap, elastic whole-chunk `offset == 0` GDDR6 KV block reuse. |
 
-Verification commands:
+## 4. Verified dead ends (do NOT retry)
 
-```bash
-./kernels/build_all.sh
-python3 tests/test_kernel_manifest.py
-python3 tests/audit_static.py
-```
+- **Memory / driver:** direct Host-USM GPU cold-MoE reads (`-31%` vs BCS+VRAM); single `> 4 GiB` `alloc_imported_host()` (`DEVICE_LOST`); sub-offset (`offset > 0`) `zeVirtualMemMap` VMEM slab slicing on Intel NEO (`SIGSEGV` in `zeVirtualMemUnmap`); reusing one chunk-sized pinned `h_tok_ids` across un-synced prefill chunks (DMA overwrite race); permanent pinned host copy when `slots == E` (`0x70000003` OOM); blocking prefill host population when `l2 == 0`.
+- **Kernels / GRF / QAT:** uncalibrated `W4A4` (`INT4` activations) on `W4A8`/BF16 QAT models (false refusal on Muse Glimmer — **always discard**); `if (lane == 0)` scale loads in `mg_q4_gemv_2r_i8_*` (`-21%`); conditional software-pipelined prefetch in `128-GRF` `mg_q4_xmx_m16_i8_*` (`0x70000001` hang) or SLM-transposing 16-row Q4 weights (`+57%` verify wall) or running L2-Strip for `M <= 16` (`3,608` launches/step); transposing `embed_tokens` scales to `[G, V]`; enabling target logit transform on Muse `DFlash-2` (`4.97 → 1.54 tok/step`); SLM LUT low-bit (`QuIP#`/`HYB-256`, `236–441 GB/s` bank-conflict cap); SLM tree → subgroup exact reductions (`11.9 → 66.5 µs`); blanket `128-GRF` without `[TS-PROFILE]` Pareto check; explicit key-row prefetch in Split-KV (`-10%`); branchless `select()` replacing uniform `if (ch == 0)` (`+18%` slower); extra `+8/+16` LSC prefetches (`+11–12%` slower) or extra live register across `EXL3_I8_STEP_K64` (`2.8 KiB` spill); single-SG scalar FP8 (`~11 GB/s`); Ozaki INT8 BF16 / Blelloch GDN / 2-stage DRAM-spilling Mamba-2 SSD / non-exact verify-only BF16 WY GDN.
+- **Tiling / multi-GPU:** `WY_SUB=512` on `1×` (`Hv=32`); BF16 VNNI HC weights / `hc_m_sub=512` on TP=2; tile-order MoE Hadamard (`gu_tile_i8`); N-strip-mined MoE `down_proj + reduce`; defaulting `StripInt4` ON for sparse MoE; short `~5 ms` `--ep 2` P2P spin cap; unconditional PP micro-chunking on NVMe MoE.
 
-What the gates check:
-
-- `kernels/build_all.sh` builds 256-GRF modules and `_decode128` 128-GRF twins, then enforces the expected kernel counts and zero-spill table.
-- Static gate `VER-019` verifies that every decode-dispatched kernel loaded from a filtered `_decode128` module is covered by that module's prefix tuple.
-- The runtime spill gate inspects `zeKernelGetProperties().spillMemSize` when modules load. This catches a SPIR-V JIT spill on an unseen Xe2 SKU even when the AOT pack was clean.
-- `XE_ALLOW_KERNEL_SPILLS=1` is diagnostic-only, never a serving mode.
-
-Kernel design rules:
-
-1. Prefer value-returning Intel 2D block-read builtins over private-array forms that copy through staging registers.
-2. Load the tile in the iteration that consumes it; a tile carried into DPAS can be copied by the compiler.
-3. Double-buffer deliberately instead of relying on the compiler to prove reuse.
-4. Keep reduction order fixed across `M`, slot count, depth bucket, TP mode, and graph replay.
-5. If a kernel spills, shrink the live tile, split the loop, move a cold value to memory, or change the launch shape. Never hide the spill by widening a filter.
-
-## 2. XMX DPAS prefill tiling
-
-Prefill should be a small number of wide, coherent XMX passes, not many narrow GEMV-like passes.
-
-| Lever | Use | Correctness guard |
-|---|---|---|
-| BF16 XMX prefill | Exact default for deep residual/softcap-sensitive dense models | Compare against the FP32/BF16 reference at chunk boundaries. |
-| INT8 XMX prefill | Large dense strips when KL vs exact FP16 stays inside the declared gate | Measure quality per engine; do not copy a dtype default across architectures. |
-| EXL3 L2-Strip | Dequantize once into L2, then one XMX GEMM (`exl3_dense_prefill_l2`) with SKU-aware L2 byte caps (`2 / 9 / 12 MiB` via Level-Zero cache discovery / PCI fallback) and `b10` FP16 strip support | Keep `--exl3-prefill-dtype auto` engine-specific (`Gemma-4 12B` stays FP16, `kExl3DenseDefaultChunk = 1536`; `Inkling-2` `max_m_ = 512`). |
-| Multi-row Native FP8 XMX | `glm5_fp8w128_xmx_bf16` (`20.90 TFLOP/s`, `8.0–28.5×` vs scalar) and `dsv41_fp8_xmx_gemm` (`18.55 TFLOP/s`, `3.9–12.5×` vs scalar) with `128-GRF` double-buffered padded SLM & L2 swizzle | Gate at `M >= 17` (`> kMaxVerify`) by default to guarantee `M`-invariant `ndiff = 0` speculative parity (`tests/test_fp8_xmx_gpu.cpp`). |
-| SLM-only KDA/prefill barriers | Replace `CLK_GLOBAL_MEM_FENCE` with `CLK_LOCAL_MEM_FENCE` on purely SLM-synchronized prefill loops | Cuts GLM-5.3 `16K` `--pp 2` prefill by `-459 ms` (`+3.45%`) with zero precision change. |
-| Sliding-window XMX attention | Keep window tiles resident and reuse K/V across query rows | Validate exact boundary rows at window edges. |
-| Wide-batch prefill | Sweep `--prefill-chunk` over powers of two in the legal range (`64..2048` dense/EXL3; larger where the engine supports it) | Pick the roofline winner; bigger is not automatically faster once L2 or scratch spills. |
-
-**Measured receipt (LFM3 bring-up):** on a LiquidAI LFM3-1.7B XMX sliding-window prefill implementation measured on `1× Arc Pro B70`, `4K` prefill reached `22,758 tok/s` and `20K` prefill `15,585 tok/s`, a `2.67–3.46×` speedup over the pre-XMX path with exact parity. Treat this as an LFM3 branch receipt until the implementation and reproduction commands are present in the checkout you are using.
-
-Practical tiling loop:
-
-1. Compute the bytes moved by the candidate tile and compare with measured achieved GB/s.
-2. Sweep chunk and subchunk shapes; record waves per Xe-core, SLM bytes, and L2 reuse.
-3. Check the boundary rows (`M=1`, `M=chunk-1`, exact window boundaries, sparse/dense transition) before accepting speed.
-4. If a larger tile is slower, inspect L2 residency and scratch duplication before increasing register pressure.
-
-### 2.1 Large-MoE prefill traps (verified live on 2× B70)
-
-- **Auto-chunk trap (`chunk == 0`):** `std::max(1, std::min(chunk, kMaxPrefill))` silently clamps `chunk = 0` (`auto`) to `step = 1`, running prefill at pure decode speed (`14.8 tok/s` on a `318B` MoE). Always map `chunk <= 0` to `kMaxPrefill` before clamping.
-- **Activation scratch `max_exl3_k` overflow (`DEVICE_LOST`):** `max_exl3_k` must include `attention_heads * v_head_dim` (`64 * 256 = 16,384`), not only `dense_intermediate` (`12,288`). The overflow only trips once `M >= 32` (`M * 16384 > alloc`). Always assert `(size_t)M * l.K <= scratch_elems` fail-closed before launching `exl3_input_had128*`.
-- **Zero-D2H double-buffered `2×8` prefill streaming tail:** for `M >= 32`, stream clean RAM-resident experts through dedicated tail slots in `expert_slab` over BCS so prefill needs no D2H demotion and does not thrash the decode expert cache (`H2D + D2H` becomes H2D-only, overlapped with CCS).
-- **Last-row-only `lm_head` + `64`-row tiled `ix_score`:** only the final row needs vocab logits. Shrinking `logits_dev` to one row and tiling the indexer score buffer in `64`-row blocks cut `logits_dev` from `317 MiB` to `9.9 MiB` at `M = 512` and avoids `M - 1` wasted vocab GEMMs.
-
-## 3. Decode bandwidth and launch-overhead elimination
-
-Single-token decode is dominated by weight/KV bytes and host launch overhead. Optimize both sides.
-
-### 3.1 Shipped xe-serve patterns
-
-- **Command-list graph replay:** record decode/verify/commit when all device pointers and shape keys are stable. Scalar per-step values must live in device buffers or carefully lifetime-managed staging; they are frozen if passed as scalar kernel arguments.
-- **GPU top-64 sampling + compact D2H (including `min_p`):** keep the large vocabulary distribution on the GPU and copy only the compact candidate block needed by sampling/verify (`min_p` enabled directly in the certified top-64 fast path, `27,648` draws `ndiff = 0`, RNG-preserving fallback; 4-wide SSE2 CPU fallback `7.50×`). The full vocabulary must not make a per-token host round trip.
-- **Universal `128-GRF` cooperative SLM FlashDecoding (`attn_gqa_slm_{bf16,i8}_d{128,256,512}` in `xe2_ops_decode128`, rollback `XE_NO_SLM_ATTN=1`):** replaces 1-SG scalar GQA decode across Llama, Qwen3.8 Hybrid, and Gemma-4 (`0 B` spill, `0` ULP). Cold-L2 B70 microbench: Llama-8B BF16 `2.02×` (`491.9 GB/s`), Qwen3.8 BF16 `128K` `1.97–2.58×` (`501.8–511.6 GB/s`), Qwen3.8 INT8 `3.43×`, Gemma-4 `D=512` `2.67–2.88×`; live Gemma-4 12B `32K` decode **`+17.12%`** (`41.35→48.43`, DFlash-K4 `55.09→64.02`, `ndiff = 0`).
-- **Paired Split-K EXL3 & fused GDN `M=1` launch collapse:** pair consecutive same-input EXL3 projections (equal or unequal widths, e.g. `qkvz`) and fuse GDN `M=1` decode cores (`qwen3_gdn_decode_core_m1`, `XE_NO_GDN_FUSED_M1=1`; Qwen4 EXL3 unblocked GDN M1 `120 → 30` launches). Removed `150` launches/token on Qwen4 (`1,179 → 1,029`, `+4.51%` serial decode `117.08→122.36 tok/s`, `ndiff = 0`).
-- **8-SG-active `M <= 8` MLA XMX (`glm5_mla_{qback,vproj}_xmx`):** eliminates 50% idle subgroups at `M <= 8` (`3.56×` `qback`, `5.26×` `vproj`; `1.73×`/`2.40×` at `M=3` MTP-K2).
-- **Cached-MoE route overlap (default ON, `XE_MOE_ROUTE_OVERLAP=0`):** overlaps router metadata transfer with compute (`102.93→106.83 tok/s`, `+3.79%` on `11.2 GiB` VRAM-cap sim on B70, `31/31` greedy `ndiff = 0`).
-- **`128-GRF` `[TS-PROFILE]` Pareto filtering & lean `-D<MOD>_DECODE128_ONLY` twins:** route decode/verify helpers to `*_decode128` while keeping wide-register 256-GRF winners (e.g. `dsv41_bf16_linear_xmx`, `dsv41_hc_pre`, `dsv41_router_mt_topk`) on 256-GRF, and guard `_decode128` twins with `-D<MOD>_DECODE128_ONLY` so AOT packs stay lean (`-35.4 MiB`, `-15.8%`).
-- **Fused normalization/residual chains:** fuse repeated RMSNorm + residual + RMSNorm sandwiches when reduction order and dtype are preserved. On hybrid recurrent architectures this removes both launches and memory round trips.
-- **Runtime W8A16 head:** `--int8-lm-head` / `XE_INT8_LMH` compresses the large head where the engine supports it. `--bf16-lmh` remains the exact override.
-- **Fast small-`M` GEMV kernels:** `qwen4_bf16_gemv_s8_m1..m8` use one work-group per row-family and avoid the generic GEMM path for decode/verify widths.
-- **Independent drafter replay:** keep drafter graph replay independent of target replay when the drafter does not consume host-dependent router output.
-
-### 3.2 Bring-up discipline
-
-Unshipped decode or graph-replay ideas belong in isolated branches and must clear the full proof packet in §7 (roofline bytes, same-binary A/B, `ndiff = 0`, `0 B` spill on both Battlemage targets) before being documented as supported patterns.
-
-## 4. Long-context and sparse attention
-
-| Pattern | Where used | Performance rule |
-|---|---|---|
-| Split-KV occupancy | `dsv41_sparse_attn`, QSA sparse attention | Split long KV enough to fill Xe-cores, but keep the reduction tree fixed and cross-`M` invariant. |
-| XMX sparse/indexer scoring | `qwen4_qsa_indexer_score_xmx_small` and DeepSeek indexer kernels | Use XMX for candidate scoring; do not let index selection become a scalar bottleneck. |
-| INT8 XMX decode attention | `qwen4_attn_gqa_i8_xmx_d256` where INT8 KV is enabled | Quantization is a storage contract; validate scales, sinks and exact reference behavior. |
-| YOCO prefill truncation | DeepSeek-V4.1-Flash encoder/decoder architecture | Encoder layers can drop state outside the decoder-relevant window after shared KV extraction. `KEEP_TOKENS=140` is the verified target constant for the architecture-specific truncation experiment; validate against the checkpoint schema before enabling. |
-| Compressed KV (`int8`, `int4`, `k8v4`) | Qwen4, dense Llama/Qwen | Capacity is only useful if attention remains bandwidth-efficient and parity/quality gates pass. |
-
-Long-context optimization is an occupancy and cache problem, not merely a bigger-context allocation problem. Split KV across enough work-groups, keep indexer candidate selection on GPU, and make sure depth-dependent shapes are represented in graph keys.
-
-**Split-KV sparse attention receipt (`dsv41_sparse_attn_split` + `_s2`, 2× B70):** microbench with `64` heads, `640` indices, `4K–128K` pools: **`4.4–4.7×` faster at `M = 1`** (`62.8–87.5 µs -> 14.1–20.0 µs`, both hot and cold key rows), **`2.8–3.1×` at `M = 6`**, `0 B` spills. Two control results matter: `256`-byte block loads helped `1.4×`, while explicit key-row prefetch **hurt `~10%` at `M = 6/16`** and was removed. End-to-end on `DeepSeek-V4.1-Flash 1214 2.5bpw` (`172 GiB` + `190 GiB` Engram + `3 bpw` DSpark `--dspark 5`, cold sweep without `--moe-hot-profile`, real sampling `T = 1.0, P = 0.95`): `Warm-Dec-128` `8.30 -> 9.25 tok/s` (`+11.4%`), `23.7K` decode `11.56 -> 14.12 tok/s` (`+22.1%`), `47.3K` decode `14.18 -> 15.85 tok/s` (`+11.8%`).
-
-## 5. Multi-GPU and tiered memory
-
-### Multi-GPU
-
-- `--tp 2` uses exact BF16 for decode/verify and may use opt-in INT8 prefill collectives for `M > 32` (`--tp-collective-dtype int8`). The dtype split is deliberate: prefill bandwidth drops without changing decode arithmetic.
-- `--pp auto` / `--pp 2` split contiguous layer ranges by capacity. Pipeline microbatching overlaps prefill waves but must preserve hyper-connection/state hand-offs exactly.
-- `--ep 2..4` expert parallelism must preserve expert pairing and exact BF16 exchange. A pair-preserving exchange is required because expert output arithmetic is part of the model contract.
-- Record all ranks before submitting any rank; otherwise one rank spins at its first collective while another is still recording.
-- Host-USM relay is a supported non-P2P path, not a debug fallback. Prove both P2P and `XE_TP_NO_P2P=1` when touching collectives.
-
-### Elastic VRAM and tiered memory
-
-The memory ladder is `VRAM → pinned host RAM → O_DIRECT NVMe`:
-
-1. Keep the hottest experts/KV in VRAM.
-2. Pin host slots that can be DMAed without page faults or teardown races.
-3. Use `O_DIRECT` for cold expert/NVMe reads where alignment allows; buffered fallback must be explicit in logs.
-4. Treat Elastic KV↔MoE VRAM pool lending as a budgeted transaction: prefill may borrow memory only when decode scratch invariants remain intact.
-5. PLE/Engram residency is a quality contract as well as a memory tier. Use exact tables (`LM4`, `exl3_ngram_trellis`, `INT8`, `BF16`, or NVMe residency); never substitute a lossy count-pruned table.
-
-### 5.1 Large-MoE offload rules verified on Xe2
-
-- **Never import a single pinned slab `> 4 GiB` via `alloc_imported_host()`:** a single `18.35 GiB` imported-host slab crashes `rt.sync()` with `DEVICE_LOST (0x70000001)` on Battlemage `xe`. Split the pinned host MoE slab into `256`-slot (`<= 2 GiB`) chunks via `rt.alloc_host(..., 4096)` (the `deepseek_v41_model.cpp` pattern), and reserve `alloc_imported_host()` for small (`<= 128 MiB`) raw cold-staging buffers.
-- **Exclusive 3-tier slab, not an inclusive cache:** fixed-stride VRAM slab + zero-copy pinned host tier + `O_DIRECT` NVMe, with BCS victim demotion through a small VRAM `d_demote_stage`, GPU-side EXL3 repack on cold misses, a `5`-launch batched slab-indexed EXL3 MoE decode, and hit-first Wave 0 / miss-second Wave 1 split. On `2× Arc Pro B70` (`GLM-5.3-Flash-EXL3-2.5bpw` `97 GiB`, `318B`, real sampling `T = 1.0, P = 0.95`): naive `384`-slot `alloc/free` `0.88 tok/s` -> fixed VRAM slab `1.20` -> exclusive VRAM+RAM `4.45` (`h2d_sync = 51.8 s`) -> full DeepSeek-parity stack **`9.09 -> 11.99 tok/s`** (`13.6×`, `h2d_sync = 13.2 s`, `97.1%` resident in `49.05 GiB` VRAM + `37.35 GiB` pinned RAM).
-- See `skills/xe-serve-model-playbooks/large-moe-shared.md` for the shipped large-MoE memory and offload contracts.
-
-## 6. Measured dead ends — do not repeat
-
-These were measured on Xe2/B70-class hardware and are preserved so future work does not rediscover them:
-
-| Dead end | Measured result | Rule |
-|---|---|---|
-| Replace SLM tree reductions with subgroup exact-order reductions | `qwen4_loop` regressed `11.9 → 66.5 µs`; `qwen4_multislot` regressed `66.3 → 93.3 µs` on B70 | Keep the proven SLM tree shape unless a new implementation is measured on the same kernel. |
-| Pinned-staging full-copy async prefix restore when copy cost exceeds overlap | `5.7 → 7.9 ms` on B70 | Overlap only the part that hides latency; do not copy the whole snapshot speculatively. |
-| Verify-only BF16 DPAS WY GDN | `max_abs = 0.00195` drift vs FP32 state | Keep opt-in `XE_GDN_VERIFY_WY=0` behavior until a verified `ndiff = 0` implementation exists. |
-| `XE_L0_SPIN_SYNC=1` when already bandwidth-bound | Noise-level effect on LFM3 measurements | Spin only when launch/sync latency is the proven bottleneck; it cannot create memory bandwidth. |
-| Direct Host-USM PCIe reads for cold MoE experts | `-31%` vs BCS copy + VRAM | PCIe latency stalls Xe2 warps; stage through copy engines and VRAM. |
-| Larger prefill tiles that spill L2 or duplicate scratch | Examples in the EXL3/INT8 prefill dead-end list | Roofline arithmetic beats intuition; measure L2 residency. |
-| Explicit key-row prefetch in Split-KV sparse attention | `~-10%` at `M = 6/16` (`256`-byte block loads helped `1.4×`) | Let the split-KV load path stream key rows; do not prefetch them explicitly. |
-| Single `> 4 GiB` `alloc_imported_host()` pinned slab | `DEVICE_LOST (0x70000001)` on `xe` (`18.35 GiB` slab) | Split into `<= 2 GiB` `alloc_host(..., 4096)` chunks; keep imported host for small staging only. |
-| Clamping `chunk == 0` (`auto`) with `std::max(1, std::min(chunk, kMaxPrefill))` | `step = 1`, prefill ran at decode speed (`14.8 tok/s`) | Map `chunk <= 0` to `kMaxPrefill` before clamping. |
-| Replacing subgroup-uniform `if (ch == 0)` with branchless `select()` (`EXL3 b5` decode) | `+18%` slowdown on B70 silicon (fully recovered on revert) | Keep `if (ch == 0)` for subgroup-uniform half-SG branches (`ch = lane >> 3`); `select()` doubles shift/OR ALU. |
-| Splitting overlapped `m8` reads into `m8+m4+m8` + `+8/+16` prefetches in `EXL3_DENSE_DEC_BODY` | `+11–12%` slowdown on `shared`/`qp`/`wo` on B70 silicon | Keep overlapped `m8` reads (they hit L1 cheaply); extra prefetches flood the Xe2 LSC queue. |
-| Carrying any extra live register across `EXL3_I8_STEP_K64` | `~2.2–2.8 KiB` register spill on `bmg_g21` | Keep zero live registers carried across `EXL3_I8_STEP_K64`. |
-| Short GPU P2P spin timeout (`2097152u`, ~5 ms) under asymmetric `--ep 2` offload | Silent token divergence at token 9 when peer stalled on cold NVMe read | Widen spin cap (`0x3FFFFFFFu`) AND run a host barrier across ranks immediately before P2P AllReduce (`ndiff = 0`). |
-| Single-subgroup (`local=16`) scalar 1-byte FP8 linear kernel | `~11 GB/s` on `608 GB/s` GDDR6 (~55× underutilized; 30–50 ms/draft round) | Use 8-SG WG (`local=128`), shared `x_slm[128]`, 128 B `intel_sub_group_block_read2`, single end-of-K `sub_group_reduce_add`. |
-| Permanent pinned host RAM copy when MTP experts fit 100% in VRAM (`slots == E`) | Level-Zero TTM `0x70000003` OOM (`6.75 GiB` wasted pinned RAM) | Skip permanent host copy (`host_n = 0`) when `slots == E` and preload directly into VRAM. |
-| Blocking all prefill D2H demotions while host RAM tier is still empty | Left `48 GiB` host RAM unused (`l2 = 0`) after first prefill | Populate genuinely free host slots once (`take_free_unpinned()`), with 0 evictions and 0 D2H once full (`+50%` post-40K decode). |
-| Blindly forcing all kernels into `128-GRF` without per-kernel `[TS-PROFILE]` check | Wide-register XMX/HC/router kernels (`dsv41_bf16_linear_xmx`, `dsv41_hc_pre`, `dsv41_router_mt_topk`, Qwen4 blanket GRF reroute) regressed or added noise | Apply `[TS-PROFILE]` Pareto filtering per kernel; keep wide-register winners on `256-GRF`. |
-| Qwen4 INT8 row-decode prefetch (`i8_row_decode_pf`), HC loop peeling, argmax removal, or 33 KiB MoE SLM reduction | Measured zero or negative end-to-end gain on B70 silicon (Wave 4A) | Reject any micro-optimization that does not clear multi-seed end-to-end TS-off A/B. |
-| Unconditional PP2 prefill micro-chunking (`C = 4..8`) on NVMe-offloaded MoEs | Multiplies `~9.45 s` `70 GiB` cold NVMe sweeps across chunks | Branch on `nvme_expert_offloading()`: use `C = 4/8` only when VRAM+RAM-resident, and `C = 1/2` when streaming from NVMe. |
-
-### 6.1 Silicon-verified war-room wins (`2× Arc Pro B70`, Gen3 NVMe, real sampling `T = 1.0, P = 0.95`)
-
-- **Coalesced `io_uring` 128-QD + 512 B `O_DIRECT` Engram I/O:** `39,524`-token Engram fetch **`6,260 ms -> 123 ms` (`50.8×` faster)**; cold prefill D2H **`4,620 ms (62.8 GiB) -> 0.00 ms`**.
-- **G=32 Split-D mHC (`dsv41_hc_mix_split_p1/_p2`, bit-exact `ndiff = 0`):** **`10.64 -> 5.09 ms` (`2.09×` faster)** at `S = 6`.
-- **Bounded L0 spin-sync + cached `(lx, ly, lz)` + GPU `dsv41_argmax_rows`/`dsv41_conf_dot_rows` + XMX `M >= 1`:** warm DSpark draft **`20–30 ms -> 5.76 ms`**; DSpark `draft kv` after 40K prefill **`358.33 ms -> 0.00 ms`**.
-- **Pure Expert Parallelism (`--ep 2`, `e % 2 == rank`, P2P FP32 AllReduce + host barrier):** bit-exact greedy parity vs `--pp 2` (`ndiff = 0`, 0 spills `57/57` & `56/57`); `40K` DeepSeek prefill cold **`768 -> 1,260.61 tok/s` (`+64.1%`)**, warm **`1,314.54 tok/s`** (`30.07 s` on Gen3 NVMe), short prefill `+36–50%`. Decode tradeoff: on slow Gen3 NVMe + `48 GiB` RAM, replicating the 40L spine costs `-643` VRAM slots (`+291` NVMe misses vs `--pp 2`), while on fast Gen4/Gen5 NVMe or 0-NVMe RAM-resident MoEs (`GLM-5.3`), `--ep 2` eliminates the 50% PP bubble and doubles RAM streaming (`12.6 -> 25.2 GB/s`).
-
-## 7. Minimum proof packet for an optimization PR
-
-1. Byte/FLOP roofline estimate and measured achieved bandwidth or TOPS.
-2. Same-binary A/B command and rollback switch where practical.
-3. `ndiff = 0` greedy parity for every affected speculative path.
-4. Full kernel-pack zero-spill proof on `bmg_g21` and `bmg_g31` plus load-time `spillMemSize == 0`.
-5. Hardware, quantization, context depth, concurrency, sampling settings, sample count, and units next to every speed number.
-6. Static audit and kernel manifest receipts.
+Attach regime + `% MBU`/TOPS, AB/BA + rollback result, `ndiff = 0`, `0 B` spill, disclosure tuple, and pass **`xe-serve-contracts §8`**.

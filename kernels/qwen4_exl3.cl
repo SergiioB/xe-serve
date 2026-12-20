@@ -2319,7 +2319,16 @@ kernel void KNAME( \
                 : ((t < 24) ? ((slot_2 >> (4 * (t - 16))) & 0xFu) : ((slot_3 >> (4 * (t - 24))) & 0xFu)); \
             p0 = t * top_k + (int)sl; \
         } else { \
-            if (sg == 0 && lane == 0) { \
+            if (sg == 0 && is_m16 < 2) { \
+                /* Compact active tokens in ascending order, one lane per token. */ \
+                const uint bit = 1u << lane; \
+                const int rank = popcount(mask & (bit - 1u)); \
+                const uint slots = lane < 8 ? slot_lo : slot_hi; \
+                const int pv = lane * top_k + (int)((slots >> (4 * (lane & 7))) & 15u); \
+                const int first = sub_group_broadcast(pv, ctz(mask)); \
+                if (mask & bit) slm_pairs[rank] = pv; \
+                if (lane >= n_tok) slm_pairs[lane] = first; \
+            } else if (sg == 0 && lane == 0) { \
                 uint mb = mask; \
                 int idx = 0; \
                 int first_p = 0; \

@@ -209,6 +209,32 @@ void test_templates(const Tokenizer& tok) {
     ChatMessage img_tool = image_msg("tool", 2);
     img_tool.tool_call_id = "call_1";
     const std::vector<ChatMessage> with_image{{"user", "hi"}, call, img_tool};
+    Tokenizer::ChatEncoding prior;
+    Tokenizer::ChatReuse capture{nullptr, &prior};
+    const auto original = tok.encode_chat("qwen4_moe", with_image, opt, &capture);
+    Tokenizer::ChatReuse reuse{&prior};
+    int cold_prefix = 0, warm_prefix = 0;
+    const auto cold = tok.encode_chat_with_prefix("qwen4_moe", with_image, opt, 1, &cold_prefix);
+    const auto warm = tok.encode_chat_with_prefix("qwen4_moe", with_image, opt, 1, &warm_prefix, &reuse);
+    check(cold == warm && cold_prefix > 0 && warm_prefix == cold_prefix && reuse.reused_tokens == cold.size(),
+          "reusing spans beyond the requested prefix preserves its exact token boundary");
+    auto changed = with_image;
+    changed.back().parts.back().num_image_tokens = 6;
+    auto matches_full = [&] {
+        auto actual = tok.encode_chat("qwen4_moe", changed, opt, &reuse);
+        return actual == tok.encode_chat("qwen4_moe", changed, opt) && actual != original;
+    };
+    check(matches_full() && reuse.reused_tokens > 0 && reuse.reused_tokens < original.size(),
+          "a different image pad count ends reuse at the direct span");
+    changed = with_image;
+    changed[0].content = "abc<|image_pad|>";
+    check(matches_full(), "edited user text with a literal control token is re-encoded as plain text");
+    changed = with_image;
+    changed[1].tool_calls[0].arguments_json = R"({"a":"abc"})";
+    check(matches_full(), "changed tool arguments invalidate the suffix");
+    check(tok.encode_chat("qwen4_moe", with_image, opt, &reuse) == original &&
+              reuse.reused_tokens == original.size(), "branches leave the original encoding intact");
+
     const std::string rendered = bare.apply_chat_template("qwen4_moe", with_image, opt);
     check(rendered.find("<|im_start|>tool\nx<|vision_start|><|image_pad|><|image_pad|><|vision_end|>\n<|im_end|>\n") !=
               std::string::npos,

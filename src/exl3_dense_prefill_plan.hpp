@@ -44,20 +44,26 @@ inline constexpr size_t exl3_dp_default_max_strip_bytes(uint32_t device_id, size
     }
     return std::min(kExl3DpStripBytes, l2_cache_bytes / 2);
 }
-enum class Exl3DpPath { Legacy = 0, StripInt8 = 1, StripFp16 = 2 };
+enum class Exl3DpPath { Legacy = 0, StripInt8 = 1, StripFp16 = 2, StripInt4 = 3 };
 
 // Fewest prompt rows of a chunk for which a strip path beats the existing per-tile kernels. Measured on a B70, prefill wall
 // time of one Qwen3.8-27B chunk, per-tile -> strips: INT8 263 -> 229 ms at 256 rows and 806 -> 432 ms at 1024; exact FP16
 // 263 -> 597 ms at 256 rows, 806 -> 884 ms at 1024 and 1187 -> 1153 ms at 1536. A strip of exact FP16 weights is twice as
 // wide in bytes, so few work-groups share each strip and short chunks cannot fill the GPU.
+inline constexpr int kExl3DpMinRowsInt4 = 256;
 inline constexpr int kExl3DpMinRowsInt8 = 256;
 inline constexpr int kExl3DpMinRowsFp16 = 1536;
+
+// Optimal 65536-state EXL3 MUL1 -> signed INT4 bridge constants (exact match with kernels/exl3_dense_prefill_l2.cl).
+inline constexpr float kExl3I4ScaleF32    = 0.311207248f;
+inline constexpr float kExl3I4ZeroBiasF32 = 0.150497086f;
 
 inline const char* exl3_dp_path_name(Exl3DpPath p) noexcept {
     switch (p) {
         case Exl3DpPath::Legacy:    return "legacy";
         case Exl3DpPath::StripInt8: return "strip-int8";
         case Exl3DpPath::StripFp16: return "strip-fp16";
+        case Exl3DpPath::StripInt4: return "strip-int4";
     }
     return "legacy";
 }
@@ -67,6 +73,22 @@ inline bool exl3_dp_parse_enable_env(const char* raw) {
     if (raw == nullptr || raw[0] == '\0' || raw[0] == '1') return true;
     if (raw[0] == '0') return false;
     throw std::runtime_error("Fail-closed: XE_EXL3_DENSE_STRIP must be 0 or 1 (got '" + std::string(raw) + "')");
+}
+
+// Opt-in 734 TOPS INT4xINT4 DPAS (K=64) L2-strip switch: XE_EXL3_DP_INT4=1 (or XE_EXL3_PREFILL_DTYPE=int4).
+// Keeps default auto policy untouched (StripInt8/StripFp16) unless explicitly requested.
+inline bool exl3_dp_parse_int4_env(const char* raw_dp_int4, const char* raw_prefill_dtype = nullptr) {
+    if (raw_dp_int4 != nullptr && raw_dp_int4[0] != '\0') {
+        if (raw_dp_int4[0] == '1' && raw_dp_int4[1] == '\0') return true;
+        if (raw_dp_int4[0] == '0' && raw_dp_int4[1] == '\0') return false;
+        throw std::runtime_error("Fail-closed: XE_EXL3_DP_INT4 must be 0 or 1 (got '" + std::string(raw_dp_int4) + "')");
+    }
+    if (raw_prefill_dtype != nullptr && raw_prefill_dtype[0] != '\0') {
+        std::string s(raw_prefill_dtype);
+        for (char& ch : s) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        if (s == "int4" || s == "i4") return true;
+    }
+    return false;
 }
 
 inline constexpr bool exl3_dp_shape_ok(int N, int K) noexcept {
@@ -84,6 +106,7 @@ inline constexpr bool exl3_dp_shape_ok(int N, int K) noexcept {
 inline constexpr bool kExl3DpAutoInt8 = true;
 
 inline constexpr int exl3_dp_min_rows(Exl3DpPath p) noexcept {
+    if (p == Exl3DpPath::StripInt4) return kExl3DpMinRowsInt4;
     return p == Exl3DpPath::StripInt8 ? kExl3DpMinRowsInt8 : kExl3DpMinRowsFp16;
 }
 
@@ -95,13 +118,33 @@ inline constexpr Exl3DpPath exl3_dp_choose(Exl3PrefillDtype policy, bool auto_in
     switch (policy) {
         case Exl3PrefillDtype::Fp16: break;
         case Exl3PrefillDtype::Int8: if (i8_ok) path = Exl3DpPath::StripInt8; break;
+        case Exl3PrefillDtype::Int4: if (i8_ok) path = Exl3DpPath::StripInt4; break;
         case Exl3PrefillDtype::Auto: if (auto_int8 && i8_ok) path = Exl3DpPath::StripInt8; break;
     }
     return M >= exl3_dp_min_rows(path) ? path : Exl3DpPath::Legacy;
 }
 
+// Opt-in selector unlocking StripInt4 (0.5 B/wt, 734 TOPS K=64 INT4xINT4 DPAS) while leaving Auto unchanged
+// and honoring explicit Fp16 policy fail-closed.
+inline constexpr Exl3DpPath exl3_dp_choose_opt(Exl3PrefillDtype policy, bool auto_int8, bool want_int4,
+                                               int bits2, int M, int N, int K, bool is_lm_head = false) noexcept {
+    const bool use_i4 = want_int4 || policy == Exl3PrefillDtype::Int4;
+    if (!use_i4 || policy == Exl3PrefillDtype::Fp16) {
+        return exl3_dp_choose(policy, auto_int8, bits2, M, N, K, is_lm_head);
+    }
+    if (is_lm_head || !exl3_dp_shape_ok(N, K) || !exl3_valid_bits2(bits2)) return Exl3DpPath::Legacy;
+    const Exl3DpPath path = (bits2 <= 10) ? Exl3DpPath::StripInt4 : Exl3DpPath::StripFp16;
+    return M >= exl3_dp_min_rows(path) ? path : Exl3DpPath::Legacy;
+}
+
 inline constexpr size_t exl3_dp_bytes_per_weight(Exl3DpPath p) noexcept {
     return p == Exl3DpPath::StripInt8 ? 1 : 2;
+}
+
+// Exact L2-strip bytes per output column (K % 128 == 0): StripInt4 = K / 2 (0.5 B/wt, 2x L2 capacity vs INT8!).
+inline constexpr size_t exl3_dp_bytes_per_col(int K, Exl3DpPath p) noexcept {
+    if (p == Exl3DpPath::StripInt4) return static_cast<size_t>(K) / 2u;
+    return static_cast<size_t>(K) * exl3_dp_bytes_per_weight(p);
 }
 
 struct Exl3DpStripPlan {
@@ -124,7 +167,7 @@ inline constexpr Exl3DpStripPlan exl3_dp_plan_strips(int N, int K, Exl3DpPath pa
                                                      size_t max_bytes = kExl3DpStripBytes) noexcept {
     Exl3DpStripPlan plan;
     if (path == Exl3DpPath::Legacy || !exl3_dp_shape_ok(N, K) || M < 1 || cores < 1) return plan;
-    const size_t per_col = static_cast<size_t>(K) * exl3_dp_bytes_per_weight(path);
+    const size_t per_col = exl3_dp_bytes_per_col(K, path);
     int groups = N / kExl3DpStripAlign;
     // One H128 group is indivisible even if it exceeds the cache target.
     const int cap = static_cast<int>(std::clamp<size_t>(max_bytes / per_col / kExl3DpStripAlign, 1, groups));

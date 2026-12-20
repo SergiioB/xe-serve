@@ -137,7 +137,7 @@ static void test_geometry_and_budget() {
 
     // Only the K=int8 / V=manifold_4b mixed pair has kernels.
     const Q4KvQuant all_q[] = {Q4KvQuant::Bf16, Q4KvQuant::Int8, Q4KvQuant::Int4, Q4KvQuant::Manifold2b,
-                               Q4KvQuant::Manifold3b, Q4KvQuant::Manifold4b, Q4KvQuant::Manifold5b};
+                               Q4KvQuant::ManifoldS4d2b, Q4KvQuant::Manifold3b, Q4KvQuant::Manifold4b, Q4KvQuant::Manifold5b};
     int supported_mixed = 0;
     for (Q4KvQuant kq : all_q) {
         for (Q4KvQuant vq : all_q) {
@@ -168,9 +168,9 @@ static void test_geometry_and_budget() {
     }
     std::printf("  symmetric slot bytes == pre-split formula on %d (format, MTP, max_seq) cases\n", compared);
 
-    // Wire codes are a bijection on the 7 formats and reject everything else.
+    // Wire codes are a bijection on the 8 formats and reject everything else.
     for (Q4KvQuant q : all_q) CHECK(q4_kv_quant_from_wire(q4_kv_quant_wire(q)) == q);
-    for (int c = 7; c < 256; ++c) CHECK(!q4_kv_quant_from_wire((uint8_t)c).has_value());
+    for (int c = 8; c < 256; ++c) CHECK(!q4_kv_quant_from_wire((uint8_t)c).has_value());
 }
 
 // ------------------------------------------------------------------------------------------------------------

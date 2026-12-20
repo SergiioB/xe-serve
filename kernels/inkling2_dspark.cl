@@ -14,9 +14,7 @@
 
 inline float bf16_to_f32(ushort b) { return as_float(((uint)b) << 16); }
 inline ushort f32_to_bf16(float f) {
-    uint u = as_uint(f);
-    u += 0x7FFFu + ((u >> 16) & 1u);
-    return (ushort)(u >> 16);
+    return intel_convert_bfloat16_as_ushort(f);
 }
 inline float bf16_round(float f) { return bf16_to_f32(f32_to_bf16(f)); }
 inline float8 unpack_bf16_8(uint4 v) {

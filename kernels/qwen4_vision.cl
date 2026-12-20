@@ -9,9 +9,7 @@ inline float bf16_to_f32(ushort b) {
     return as_float(((uint)b) << 16);
 }
 inline ushort f32_to_bf16(float f) {
-    uint u = as_uint(f);
-    uint lsb = (u >> 16) & 1u;
-    return (ushort)((u + 0x7FFFu + lsb) >> 16);
+    return intel_convert_bfloat16_as_ushort(f);
 }
 inline float vis_gelu_tanh(float x) {
     float inner = 0.7978845608028654f * x * fma(0.044715f * x, x, 1.0f);
@@ -408,6 +406,204 @@ kernel void vis_pv_xmx_bf16_single(global const ushort* probabilities, global co
         for (int j = 0; j < 8; ++j) val[j] = f32_to_bf16(acc[i][j] * reciprocals[head * batch + m]);
         vstore8(val, i, dst);
     }
+}
+
+// 6b. Fused Single-Launch XMX Online-Softmax Bidirectional FlashAttention (D = 72, padded stride 96)
+//     Replaces 3 * ceil(N/64) host-looped launches per ViT block (5,184-20,736 launches/image) with
+//     1 single launch per block (27 launches/image), zero N x N DRAM score/prob traffic, ~10.2 KiB SLM,
+//     and <= 130 GRFs (0 B spill at 256-GRF on bmg_g21 & bmg_g31).
+//     Grid: (ceil(N / 64), heads, 1), Local: (128, 1, 1) [8 SGs x 8 query rows/SG = 64 queries/WG]
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void vis_sdpa_xmx_bf16(
+    global const ushort* restrict Q,        // [heads, N, 96] BF16 (cols 72..95 zeroed)
+    global const ushort* restrict K,        // [heads, N, 96] BF16 (cols 72..95 zeroed)
+    global const ushort* restrict V,        // [heads, 96, padded_n] BF16 (k >= N zeroed)
+    global ushort*       restrict out,      // [N, heads, 72] BF16
+    const int N,
+    const int padded_n,
+    const int heads
+) {
+    const int q_wg  = (int)get_group_id(0) * 64;
+    const int head  = (int)get_group_id(1);
+    const int lid   = (int)get_local_id(0);  // 0..127
+    const int sg    = lid >> 4;              // 0..7
+    const int lane  = lid & 15;              // 0..15
+    const int q_sg  = q_wg + sg * 8;
+
+    global const ushort* q_head = Q + (long)head * N * 96;
+    global const ushort* k_head = K + (long)head * N * 96;
+    global const ushort* v_head = V + (long)head * 96 * padded_n;
+
+    // Preload this SG's 8 query rows across D = 72 (5 x 16 = 80 cols; cols 72..79 are zero in Q)
+    #define VIS_LOAD_Q8(DST, KOFF) do {                                                          \
+        const int _c = (KOFF) + lane;                                                            \
+        (DST) = (short8)(                                                                        \
+            (q_sg + 0 < N) ? (short)q_head[(long)(q_sg + 0) * 96 + _c] : (short)0,               \
+            (q_sg + 1 < N) ? (short)q_head[(long)(q_sg + 1) * 96 + _c] : (short)0,               \
+            (q_sg + 2 < N) ? (short)q_head[(long)(q_sg + 2) * 96 + _c] : (short)0,               \
+            (q_sg + 3 < N) ? (short)q_head[(long)(q_sg + 3) * 96 + _c] : (short)0,               \
+            (q_sg + 4 < N) ? (short)q_head[(long)(q_sg + 4) * 96 + _c] : (short)0,               \
+            (q_sg + 5 < N) ? (short)q_head[(long)(q_sg + 5) * 96 + _c] : (short)0,               \
+            (q_sg + 6 < N) ? (short)q_head[(long)(q_sg + 6) * 96 + _c] : (short)0,               \
+            (q_sg + 7 < N) ? (short)q_head[(long)(q_sg + 7) * 96 + _c] : (short)0);              \
+    } while (0)
+    short8 qa0, qa1, qa2, qa3, qa4;
+    VIS_LOAD_Q8(qa0, 0);
+    VIS_LOAD_Q8(qa1, 16);
+    VIS_LOAD_Q8(qa2, 32);
+    VIS_LOAD_Q8(qa3, 48);
+    VIS_LOAD_Q8(qa4, 64);
+    #undef VIS_LOAD_Q8
+
+    // Bank-conflict-free SLM tiles for BK = 32 keys (~10.2 KiB total)
+    local uint K_slm[40][33]; // [40 BF16-pairs (80 dims)][32 keys + 1 pad]
+    local uint V_slm[16][81]; // [16 key-pairs (32 keys)][80 dims + 1 pad]
+
+    float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f), o2 = (float8)(0.0f), o3 = (float8)(0.0f), o4 = (float8)(0.0f);
+    float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY;
+    float m4 = -INFINITY, m5 = -INFINITY, m6 = -INFINITY, m7 = -INFINITY;
+    float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f, l3 = 0.0f;
+    float l4 = 0.0f, l5 = 0.0f, l6 = 0.0f, l7 = 0.0f;
+
+    const int k_loc  = lid >> 2; // 0..31
+    const int v_base = lid & 3;  // 0..3
+    const float inv_sqrt_d = 0.1178511301977579f;
+
+    for (int k_base = 0; k_base < N; k_base += 32) {
+        // Cooperative coalesced uint4 load of K[k_base..k_base+31, 0..79]
+        const int gk = k_base + k_loc;
+        global const uint4* krow = (global const uint4*)(k_head + (long)gk * 96);
+        #pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            const int v4 = v_base + c * 4;
+            if (v4 < 10) {
+                const uint4 kv = (gk < N) ? krow[v4] : (uint4)(0u);
+                const int p = v4 * 4;
+                K_slm[p + 0][k_loc] = kv.x;
+                K_slm[p + 1][k_loc] = kv.y;
+                K_slm[p + 2][k_loc] = kv.z;
+                K_slm[p + 3][k_loc] = kv.w;
+            }
+        }
+        // Cooperative coalesced uint4 load of V[0..79, k_base..k_base+31] (already VNNI-paired along K!)
+        #pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            const int dd = k_loc + c * 32;
+            if (dd < 80) {
+                const uint4 vv = (dd < 72)
+                    ? ((global const uint4*)(v_head + (long)dd * padded_n + k_base))[v_base]
+                    : (uint4)(0u);
+                const int kp = v_base * 4;
+                V_slm[kp + 0][dd] = vv.x;
+                V_slm[kp + 1][dd] = vv.y;
+                V_slm[kp + 2][dd] = vv.z;
+                V_slm[kp + 3][dd] = vv.w;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Q @ K^T via BF16 XMX DPAS -> s_lo (keys k_base+0..15), s_hi (keys k_base+16..31)
+        float8 s_lo = (float8)(0.0f);
+        float8 s_hi = (float8)(0.0f);
+        #define VIS_QK_STEP(QA, KB) do {                                                         \
+            const int _p = (KB) * 8;                                                             \
+            const int8 _bl = (int8)(                                                             \
+                as_int(K_slm[_p + 0][lane]),      as_int(K_slm[_p + 1][lane]),                   \
+                as_int(K_slm[_p + 2][lane]),      as_int(K_slm[_p + 3][lane]),                   \
+                as_int(K_slm[_p + 4][lane]),      as_int(K_slm[_p + 5][lane]),                   \
+                as_int(K_slm[_p + 6][lane]),      as_int(K_slm[_p + 7][lane]));                  \
+            s_lo = intel_sub_group_bf16_bf16_matrix_mad_k16((QA), _bl, s_lo);                    \
+            const int8 _bh = (int8)(                                                             \
+                as_int(K_slm[_p + 0][16 + lane]), as_int(K_slm[_p + 1][16 + lane]),              \
+                as_int(K_slm[_p + 2][16 + lane]), as_int(K_slm[_p + 3][16 + lane]),              \
+                as_int(K_slm[_p + 4][16 + lane]), as_int(K_slm[_p + 5][16 + lane]),              \
+                as_int(K_slm[_p + 6][16 + lane]), as_int(K_slm[_p + 7][16 + lane]));             \
+            s_hi = intel_sub_group_bf16_bf16_matrix_mad_k16((QA), _bh, s_hi);                    \
+        } while (0)
+        VIS_QK_STEP(qa0, 0);
+        VIS_QK_STEP(qa1, 1);
+        VIS_QK_STEP(qa2, 2);
+        VIS_QK_STEP(qa3, 3);
+        VIS_QK_STEP(qa4, 4);
+        #undef VIS_QK_STEP
+
+        // Online softmax update + rescale O + pack BF16 P tiles for P @ V DPAS
+        const int valid_lo = (k_base + lane) < N;
+        const int valid_hi = (k_base + 16 + lane) < N;
+        short8 pa_lo, pa_hi;
+        #define VIS_SOFTMAX_ROW(COMP, MVAR, LVAR) do {                                           \
+            const float _sl = valid_lo ? (s_lo.COMP * inv_sqrt_d) : -INFINITY;                   \
+            const float _sh = valid_hi ? (s_hi.COMP * inv_sqrt_d) : -INFINITY;                   \
+            const float _rm = fmax(sub_group_reduce_max(_sl), sub_group_reduce_max(_sh));        \
+            const float _mn = fmax((MVAR), _rm);                                                 \
+            const float _al = ((MVAR) > -1e30f) ? exp((MVAR) - _mn) : 0.0f;                      \
+            const float _pl = valid_lo ? exp(_sl - _mn) : 0.0f;                                  \
+            const float _ph = valid_hi ? exp(_sh - _mn) : 0.0f;                                  \
+            const float _tl = sub_group_reduce_add(_pl) + sub_group_reduce_add(_ph);             \
+            (LVAR) = fma((LVAR), _al, _tl);                                                      \
+            (MVAR) = _mn;                                                                        \
+            o0.COMP *= _al; o1.COMP *= _al; o2.COMP *= _al; o3.COMP *= _al; o4.COMP *= _al;      \
+            pa_lo.COMP = (short)f32_to_bf16(_pl);                                                \
+            pa_hi.COMP = (short)f32_to_bf16(_ph);                                                \
+        } while (0)
+        VIS_SOFTMAX_ROW(s0, m0, l0);
+        VIS_SOFTMAX_ROW(s1, m1, l1);
+        VIS_SOFTMAX_ROW(s2, m2, l2);
+        VIS_SOFTMAX_ROW(s3, m3, l3);
+        VIS_SOFTMAX_ROW(s4, m4, l4);
+        VIS_SOFTMAX_ROW(s5, m5, l5);
+        VIS_SOFTMAX_ROW(s6, m6, l6);
+        VIS_SOFTMAX_ROW(s7, m7, l7);
+        #undef VIS_SOFTMAX_ROW
+
+        // P @ V via BF16 XMX DPAS across 5 x 16 = 80 output columns
+        #define VIS_PV_STEP(OACC, DOFF) do {                                                     \
+            const int _d = (DOFF) + lane;                                                        \
+            const int8 _vl = (int8)(                                                             \
+                as_int(V_slm[0][_d]), as_int(V_slm[1][_d]),                                      \
+                as_int(V_slm[2][_d]), as_int(V_slm[3][_d]),                                      \
+                as_int(V_slm[4][_d]), as_int(V_slm[5][_d]),                                      \
+                as_int(V_slm[6][_d]), as_int(V_slm[7][_d]));                                     \
+            (OACC) = intel_sub_group_bf16_bf16_matrix_mad_k16(pa_lo, _vl, (OACC));               \
+            const int8 _vh = (int8)(                                                             \
+                as_int(V_slm[8][_d]),  as_int(V_slm[9][_d]),                                     \
+                as_int(V_slm[10][_d]), as_int(V_slm[11][_d]),                                    \
+                as_int(V_slm[12][_d]), as_int(V_slm[13][_d]),                                    \
+                as_int(V_slm[14][_d]), as_int(V_slm[15][_d]));                                   \
+            (OACC) = intel_sub_group_bf16_bf16_matrix_mad_k16(pa_hi, _vh, (OACC));               \
+        } while (0)
+        VIS_PV_STEP(o0, 0);
+        VIS_PV_STEP(o1, 16);
+        VIS_PV_STEP(o2, 32);
+        VIS_PV_STEP(o3, 48);
+        VIS_PV_STEP(o4, 64);
+        #undef VIS_PV_STEP
+
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    // Final normalization and BF16 output store to out[q, head, 0..71]
+    #define VIS_STORE_ROW(R_OFF, COMP, LVAR) do {                                                \
+        const int _qr = q_sg + (R_OFF);                                                          \
+        if (_qr < N) {                                                                           \
+            const float _inv_l = 1.0f / (LVAR);                                                  \
+            global ushort* _dst = out + ((long)_qr * heads + head) * 72;                         \
+            _dst[0  + lane] = f32_to_bf16(o0.COMP * _inv_l);                                     \
+            _dst[16 + lane] = f32_to_bf16(o1.COMP * _inv_l);                                     \
+            _dst[32 + lane] = f32_to_bf16(o2.COMP * _inv_l);                                     \
+            _dst[48 + lane] = f32_to_bf16(o3.COMP * _inv_l);                                     \
+            if (lane < 8) _dst[64 + lane] = f32_to_bf16(o4.COMP * _inv_l);                       \
+        }                                                                                        \
+    } while (0)
+    VIS_STORE_ROW(0, s0, l0);
+    VIS_STORE_ROW(1, s1, l1);
+    VIS_STORE_ROW(2, s2, l2);
+    VIS_STORE_ROW(3, s3, l3);
+    VIS_STORE_ROW(4, s4, l4);
+    VIS_STORE_ROW(5, s5, l5);
+    VIS_STORE_ROW(6, s6, l6);
+    VIS_STORE_ROW(7, s7, l7);
+    #undef VIS_STORE_ROW
 }
 
 // 7. Qwen4 QSA FullAttn QKV+Gate split + (1+w) QK-RMSNorm + Interleaved 3D M-RoPE [11, 11, 10] + KV Store

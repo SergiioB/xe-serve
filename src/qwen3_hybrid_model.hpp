@@ -120,6 +120,7 @@ public:
     std::vector<Qwen3HybridEngine*> peers_; // rank 0 only: ranks 1..N-1 of its Qwen3HybridTPGroup
 
     ze_module_handle_t mod_xe2_ = nullptr;
+    ze_module_handle_t mod_xe2_128_ = nullptr;
     ze_module_handle_t mod_gdn_ = nullptr;
     ze_module_handle_t mod_dec_ = nullptr;
     ze_module_handle_t mod_xmx_ = nullptr;
@@ -324,6 +325,7 @@ public:
     void* d_aux_taps_ = nullptr;                    // BF16 [max_batch_, num_taps * H]
     std::string model_dir_;
     std::string mtp_weights_path_;
+    bool checkpoint_mtp_ = false;
     std::vector<uint16_t> h_embed_tokens_;          // lazy-loaded host BF16 embed_tokens [vocab_size * H] (rank 0)
     void* lm_head_i8_w_ = nullptr;                  // lazy-built INT8 VNNI lm_head weights (rank 0)
     void* lm_head_i8_sc_ = nullptr;                 // lazy-built F32 lm_head scales (rank 0)

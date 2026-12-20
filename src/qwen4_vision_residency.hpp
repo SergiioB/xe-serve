@@ -4,7 +4,8 @@
 #pragma once
 // GPU-free residency planner for the Qwen4 vision encoder (qwen4_moe_vision: ViT + 2x2 spatial merger).
 //
-// --vision-residency vram (default) uploads the BF16 tensors once and keeps them in VRAM for the process lifetime.
+// --vision-residency auto (default) defers loading small-GPU auto-discovered weights until the first image, then uses
+// host-RAM residency; vram uploads the BF16 tensors once and keeps them in VRAM for the process lifetime.
 // --vision-residency ram keeps them in one pinned host-RAM buffer and copies one group at a time (stem, one
 // transformer block, merger) into a small VRAM arena while an image encodes. No vision weight stays in VRAM between
 // images, so the decoder gets those bytes (Issue #81).
@@ -52,17 +53,23 @@ struct Qwen4VisionConfig {
 };
 
 // Where the ViT weights live between two images.
-enum class VisionWeightResidency { Device, HostRam };
+enum class VisionWeightResidency { Device, HostRam, Auto };
 
 inline const char* vision_residency_name(VisionWeightResidency r) {
-    return r == VisionWeightResidency::HostRam ? "ram" : "vram";
+    switch (r) {
+    case VisionWeightResidency::Device: return "vram";
+    case VisionWeightResidency::HostRam: return "ram";
+    case VisionWeightResidency::Auto: return "auto";
+    }
+    return "?";
 }
 
-// Accepts exactly "vram" or "ram". Empty, padded, other-case and unknown values fail closed.
+// Accepts exactly "auto", "vram" or "ram". Empty, padded, other-case and unknown values fail closed.
 inline VisionWeightResidency parse_vision_residency(const std::string& text, const std::string& source) {
+    if (text == "auto") return VisionWeightResidency::Auto;
     if (text == "vram") return VisionWeightResidency::Device;
     if (text == "ram") return VisionWeightResidency::HostRam;
-    throw std::runtime_error(source + " must be vram or ram (got '" + text + "')");
+    throw std::runtime_error(source + " must be auto, vram or ram (got '" + text + "')");
 }
 
 // What resolve_vision_residency() needs to know about the command line and the checkpoint.
@@ -79,12 +86,28 @@ struct VisionResidencyInput {
 // Combines the flag, its environment default, --no-vision and the checkpoint. The flag wins over the environment.
 // Fails closed on an unknown value, on an explicit flag next to --no-vision, and on an explicit flag the checkpoint
 // cannot honour. The environment alone is a default: it is ignored when vision is off or has no weights to load.
+
+// Whether unresolved `auto` uses lazy host-RAM-on-first-image behavior. Auto-discovery on an unknown or larger
+// GPU resolves to device residency; an explicit --vision path or --image request keeps the eager device path.
+inline bool vision_lazy(VisionWeightResidency r, bool explicit_vision, uint64_t vram) {
+    return r == VisionWeightResidency::Auto && !explicit_vision && vram > 0 && vram <= (16ULL << 30);
+}
+
+// Invoke `factory` only when work needing an optional object first appears. `ready` wins after the first
+// construction, so a text-only session never calls the factory and repeated image sessions construct once.
+template <class T, class Factory>
+T* lazy_on_demand(T* ready, bool needed, Factory&& factory) {
+    if (ready) return ready;
+    if (!needed) return nullptr;
+    return factory();
+}
+
 inline VisionWeightResidency resolve_vision_residency(const VisionResidencyInput& in) {
     // No encoder will be built, so the environment default has nothing to configure.
     if (!in.flag_given && (in.no_vision || !in.model_supports_vision || !in.weights_found)) {
         return VisionWeightResidency::Device;
     }
-    std::string value = "vram";
+    std::string value = "auto";
     if (in.flag_given) value = in.flag_value;
     else if (in.env && in.env[0] != '\0') value = in.env;
     const VisionWeightResidency residency =
@@ -320,6 +343,7 @@ inline uint64_t vision_transient_vram_bytes(const Qwen4VisionConfig& cfg) {
 // VRAM auto-sizers leave free for the vision encoder. `vram` keeps the historical fixed 1 GiB (851.8 MiB of weights
 // plus scratch); `ram` only needs the transient of one encode.
 inline uint64_t vision_vram_reserve_bytes(const Qwen4VisionConfig& cfg, VisionWeightResidency residency) {
+    if (residency == VisionWeightResidency::Auto) return 0; // lazy: nothing is resident or reserved before the first image
     return residency == VisionWeightResidency::Device ? (1ULL << 30) : vision_transient_vram_bytes(cfg);
 }
 

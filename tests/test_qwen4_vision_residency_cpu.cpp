@@ -49,15 +49,18 @@ xe2::VisionResidencyInput supported() {
 
 void test_parser() {
     using xe2::VisionWeightResidency;
+    check(xe2::parse_vision_residency("auto", "--vision-residency") == VisionWeightResidency::Auto,
+          "parser: auto selects automatic residency");
     check(xe2::parse_vision_residency("vram", "--vision-residency") == VisionWeightResidency::Device,
           "parser: vram selects device residency");
     check(xe2::parse_vision_residency("ram", "--vision-residency") == VisionWeightResidency::HostRam,
           "parser: ram selects host-RAM residency");
     check(std::string(xe2::vision_residency_name(VisionWeightResidency::Device)) == "vram" &&
-              std::string(xe2::vision_residency_name(VisionWeightResidency::HostRam)) == "ram",
+              std::string(xe2::vision_residency_name(VisionWeightResidency::HostRam)) == "ram" &&
+              std::string(xe2::vision_residency_name(VisionWeightResidency::Auto)) == "auto",
           "parser: residency names round-trip to the accepted spellings");
-    for (const char* bad : {"", "VRAM", "RAM", " ram", "ram ", "host", "pinned", "nvme", "auto", "vram,ram"}) {
-        check(throws_saying([&] { xe2::parse_vision_residency(bad, "--vision-residency"); }, "--vision-residency must be vram or ram"),
+    for (const char* bad : {"", "VRAM", "RAM", "AUTO", " ram", "ram ", "host", "pinned", "nvme", "vram,ram"}) {
+        check(throws_saying([&] { xe2::parse_vision_residency(bad, "--vision-residency"); }, "--vision-residency must be auto, vram or ram"),
               std::string("parser fail-closed: rejects '") + bad + "'");
     }
     check(throws_saying([] { xe2::parse_vision_residency("nvme", "--vision-residency"); }, "(got 'nvme')"),
@@ -79,16 +82,17 @@ void test_resolver() {
         }
     };
     {
-        check(resolve({}) == VisionWeightResidency::Device, "resolver: no flag and no environment keeps vram");
+        check(resolve({}) == VisionWeightResidency::Device, "resolver: no vision weights leaves residency moot");
         xe2::VisionResidencyInput in = supported();
+        check(resolve(in) == VisionWeightResidency::Auto, "resolver: supported auto-discovered vision defaults to auto");
         in.env = "ram";
         check(resolve(in) == VisionWeightResidency::HostRam, "resolver: XE_VISION_RESIDENCY=ram applies when the flag is absent");
         in.env = "vram";
         check(resolve(in) == VisionWeightResidency::Device, "resolver: XE_VISION_RESIDENCY=vram applies when the flag is absent");
         in.env = "";
-        check(resolve(in) == VisionWeightResidency::Device, "resolver: an empty XE_VISION_RESIDENCY means vram");
+        check(resolve(in) == VisionWeightResidency::Auto, "resolver: an empty XE_VISION_RESIDENCY means auto");
         in.env = nullptr;
-        check(resolve(in) == VisionWeightResidency::Device, "resolver: an unset XE_VISION_RESIDENCY means vram");
+        check(resolve(in) == VisionWeightResidency::Auto, "resolver: an unset XE_VISION_RESIDENCY means auto");
         in.env = "vram";
         in.flag_given = true;
         in.flag_value = "ram";
@@ -105,6 +109,8 @@ void test_resolver() {
         check(resolve(in) == VisionWeightResidency::HostRam, "resolver: --vision-residency ram on a Qwen4 model with weights is accepted");
         in.flag_value = "vram";
         check(resolve(in) == VisionWeightResidency::Device, "resolver: --vision-residency vram is accepted");
+        in.flag_value = "auto";
+        check(resolve(in) == VisionWeightResidency::Auto, "resolver: --vision-residency auto is accepted");
     }
     {
         xe2::VisionResidencyInput in = supported();
@@ -141,14 +147,14 @@ void test_resolver() {
         xe2::VisionResidencyInput in = supported();
         in.flag_given = true;
         in.flag_value = "nvme";
-        check(throws_saying([&] { resolve_raw(in); }, "--vision-residency must be vram or ram (got 'nvme')"),
+        check(throws_saying([&] { resolve_raw(in); }, "--vision-residency must be auto, vram or ram (got 'nvme')"),
               "resolver fail-closed: an unknown flag value is rejected");
     }
     {
         // The environment is a default, not a request: it is ignored where vision cannot load.
         xe2::VisionResidencyInput in = supported();
         in.env = "nvme";
-        check(throws_saying([&] { resolve_raw(in); }, "XE_VISION_RESIDENCY must be vram or ram (got 'nvme')"),
+        check(throws_saying([&] { resolve_raw(in); }, "XE_VISION_RESIDENCY must be auto, vram or ram (got 'nvme')"),
               "resolver fail-closed: an unknown environment value is rejected when vision is on");
         in.no_vision = true;
         check(resolve(in) == VisionWeightResidency::Device,
@@ -329,6 +335,8 @@ void test_reserve() {
     // vram keeps the historical fixed reserve the auto-sizers used before the residency flag existed.
     check(xe2::vision::vision_vram_reserve_bytes(cfg, VisionWeightResidency::Device) == (1ULL << 30),
           "reserve: vram keeps the historical fixed 1 GiB");
+    check(xe2::vision::vision_vram_reserve_bytes(cfg, VisionWeightResidency::Auto) == 0,
+          "reserve: unresolved auto used for lazy mode reserves no startup VRAM");
     xe2::Qwen4VisionConfig small = cfg;
     small.max_pixels = 1024 * 1024;
     check(xe2::vision::vision_vram_reserve_bytes(small, VisionWeightResidency::Device) == (1ULL << 30),
@@ -359,6 +367,37 @@ void test_reserve() {
         previous = r;
     }
     check(monotone, "reserve: the transient never shrinks when XE_VISION_MAX_PIXELS grows");
+}
+
+
+void test_auto_lazy_policy() {
+    using xe2::VisionWeightResidency;
+    constexpr uint64_t gib = 1ULL << 30;
+    check(xe2::vision_lazy(VisionWeightResidency::Auto, false, 16 * gib), "lazy policy: exactly 16 GiB is lazy");
+    check(xe2::vision_lazy(VisionWeightResidency::Auto, false, 16 * gib - 1), "lazy policy: below 16 GiB is lazy");
+    check(!xe2::vision_lazy(VisionWeightResidency::Auto, false, 16 * gib + 1), "lazy policy: above 16 GiB resolves to device");
+    check(!xe2::vision_lazy(VisionWeightResidency::Auto, false, 0), "lazy policy: unknown VRAM resolves to device");
+    check(!xe2::vision_lazy(VisionWeightResidency::Auto, true, 12 * gib), "lazy policy: explicit vision/image resolves to device");
+    check(!xe2::vision_lazy(VisionWeightResidency::Device, false, 12 * gib) &&
+              !xe2::vision_lazy(VisionWeightResidency::HostRam, false, 12 * gib),
+          "lazy policy: explicit vram/ram residency is unchanged");
+}
+
+void test_lazy_on_demand() {
+    int constructed = 0;
+    int object = 7;
+    int* ready = nullptr;
+    auto factory = [&] {
+        ++constructed;
+        ready = &object;
+        return ready;
+    };
+    check(xe2::lazy_on_demand<int>(ready, false, factory) == nullptr && constructed == 0,
+          "lazy helper: a text-only session creates no encoder");
+    check(xe2::lazy_on_demand<int>(ready, true, factory) == &object && constructed == 1,
+          "lazy helper: the first image creates the encoder");
+    check(xe2::lazy_on_demand<int>(ready, true, factory) == &object && constructed == 1,
+          "lazy helper: the second image reuses the one encoder");
 }
 
 void test_copy_host_weights() {
@@ -491,6 +530,8 @@ int main() {
     test_host_ram_check();
     test_scratch_plan();
     test_reserve();
+    test_auto_lazy_policy();
+    test_lazy_on_demand();
     if (failures == 0) std::printf("all vision residency CPU checks passed\n");
     else std::fprintf(stderr, "FAILED: %d vision residency CPU check(s)\n", failures);
     return failures == 0 ? 0 : 1;

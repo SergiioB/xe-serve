@@ -35,6 +35,16 @@ struct StructuredGrammarStats {
     uint64_t mask_misses = 0;
 };
 
+struct GrammarGpuMaskView {
+    enum class Kind { Passthrough, ForcedSingle, Bitmask };
+    Kind kind = Kind::Passthrough;
+    int forced_token_id = -1;
+    int suppressed_token_id = -1;
+    const uint32_t* bitmask_words = nullptr;
+    int num_words = 0;
+    int vocab_size = 0;
+};
+
 StructuredConstraintSpec parse_response_format(const JsonVal& body);
 StructuredGrammarStats grammar_cache_stats(const StructuredConstraintSpec& spec);
 std::shared_ptr<const StructuredVocabulary> build_structured_vocabulary(const Tokenizer& tokenizer);
@@ -58,6 +68,11 @@ public:
     void restore_state(const Checkpoint& checkpoint);
 
     void mask(float* logits, int size, const std::set<int>& eos);
+    // Borrowed until the next prepare. While thinking, validate this fast top-k view
+    // with thinking_topk_unblocked before drawing. Use the EOS overload for an exact mask.
+    GrammarGpuMaskView prepare_gpu_bitmask(int suppressed_token_id = -1);
+    GrammarGpuMaskView prepare_gpu_bitmask(const std::set<int>& eos, int suppressed_token_id = -1,
+                                           int vocab_size = 0);
     void accept(int token);
     bool prefix_is_valid(std::string_view text);
     bool complete() const;

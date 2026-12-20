@@ -35,11 +35,6 @@ inline float e4m3_to_f(uint c) {
     ushort h = (ushort)(((c & 0x7Fu) << 7) | ((c & 0x80u) << 8));
     return convert_float(as_half(h)) * 256.0f;
 }
-// e2m1 code (4 bits) -> fp32 (exact): rebias by 2^14.
-inline float e2m1_to_f(uint c) {
-    ushort h = (ushort)(((c & 7u) << 9) | ((c & 8u) << 12));
-    return convert_float(as_half(h)) * 16384.0f;
-}
 // ue8m0 code -> 2^(c - 127)
 inline float e8m0_to_f(uint c) { return c == 0u ? 0x1p-127f : as_float((c & 0xFFu) << 23); }
 inline uint f_to_e8m0(float pow2) { return (as_uint(pow2) >> 23) & 0xFFu; }
@@ -408,26 +403,50 @@ inline void fp4_dot_tile(const global uchar* xq, const global uchar* xs, const i
                          const global int* rows, const int r0, const int nr, float* acc) {
     const int lane = get_sub_group_local_id();
     const int bsub = lane >> 1, hh = lane & 1;
+    // Each routed row stays fixed over K. Reuse its byte offset for the /32 scale.
+    // The last tile can contain fewer than LIN_MT row IDs.
+    size_t xoff[LIN_MT];
+    #pragma unroll
+    for (int i = 0; i < LIN_MT; ++i) {
+        const int m = i < nr ? (rows ? rows[r0 + i] : r0 + i) : 0;
+        xoff[i] = (size_t)m * x_stride;
+    }
     for (int kb0 = 0; kb0 < KB; kb0 += 8) {
         const int kb = kb0 + bsub;
         if (kb < KB) {
             const uint2 wv = *(const global uint2*)(wr + kb * 16 + hh * 8);
             const float wsc = e8m0_to_f(wsr[kb]);
+            // Nibbles b and b+4 occupy matching positions in the two halfwords.
+            // Decode both as binary16 at 2^-14, including signed zero and +/-0.5.
             float wf[16];
-            const uint wwv[2] = {wv.x, wv.y};
-            for (int j = 0; j < 2; ++j)
-                for (int b = 0; b < 8; ++b) wf[j * 8 + b] = e2m1_to_f((wwv[j] >> (4 * b)) & 0xFu);
+            for (int j = 0; j < 2; ++j) {
+                for (int b = 0; b < 4; ++b) {
+                    const uint bits = wv[j] >> (4 * b);
+                    const float2 pair = convert_float2(as_half2(((bits & 0x00070007u) << 9) | ((bits & 0x00080008u) << 12)));
+                    wf[j * 8 + b] = pair.s0;
+                    wf[j * 8 + b + 4] = pair.s1;
+                }
+            }
+            #pragma unroll
             for (int i = 0; i < LIN_MT; ++i) {
                 if (i < nr) {
-                    const int m = rows ? rows[r0 + i] : r0 + i;
-                    const global uchar* xr = xq + (size_t)m * x_stride;
+                    const global uchar* xr = xq + xoff[i];
                     const uint4 xv = *(const global uint4*)(xr + kb * 32 + hh * 16);
-                    const uint xxv[4] = {xv.x, xv.y, xv.z, xv.w};
                     float p = 0.0f;
-                    for (int j = 0; j < 4; ++j)
-                        for (int b = 0; b < 4; ++b) p += e4m3_to_f((xxv[j] >> (8 * b)) & 0xFFu) * wf[j * 4 + b];
-                    const float xsc = e8m0_to_f(xs[(size_t)m * (x_stride / 32) + kb]);
-                    acc[i] += p * (xsc * wsc);
+                    for (int j = 0; j < 4; ++j) {
+                        // E4M3 bytes 0/2 and 1/3 at 2^-8. Preserve the original dot order.
+                        const uint bits = xv[j];
+                        const float2 even = convert_float2(as_half2(((bits & 0x007f007fu) << 7) | ((bits & 0x00800080u) << 8)));
+                        const float2 odd = convert_float2(as_half2(((bits & 0x7f007f00u) >> 1) | (bits & 0x80008000u)));
+                        p += even.s0 * wf[j * 4];
+                        p += odd.s0 * wf[j * 4 + 1];
+                        p += even.s1 * wf[j * 4 + 2];
+                        p += odd.s1 * wf[j * 4 + 3];
+                    }
+                    const float xsc = e8m0_to_f(xs[(xoff[i] >> 5) + kb]);
+                    // Every nonzero partial is at least 2^-32 and below 1. Undo
+                    // both exact shifts once, before applying the original scales.
+                    acc[i] += (p * 0x1p22f) * (xsc * wsc);
                 }
             }
         }

@@ -70,6 +70,34 @@ struct NemoChonkTopKRow {
     float tail_bound = -1e38f;
 };
 
+// Strict total order for GPU top-K candidates: descending value, smaller token id on ties, NaNs last.
+inline bool nc_topk_better(float av, int aid, float bv, int bid) noexcept {
+    const bool a_nan = (av != av);
+    const bool b_nan = (bv != bv);
+    if (a_nan != b_nan) return !a_nan;
+    if (a_nan) return aid < bid;
+    if (av != bv) return av > bv;
+    return aid < bid;
+}
+
+// Sort a NemoChonkTopKRow in-place by nc_topk_better so idx[0] is guaranteed exact argmax.
+inline void nc_sort_topk_row(NemoChonkTopKRow& row) noexcept {
+    const int n = (row.count < 0) ? 0 : (row.count > NemoChonkTopKRow::kMaxCand ? NemoChonkTopKRow::kMaxCand : row.count);
+    row.count = n;
+    for (int i = 1; i < n; ++i) {
+        const float v = row.val[i];
+        const int id = row.idx[i];
+        int j = i - 1;
+        while (j >= 0 && nc_topk_better(v, id, row.val[j], row.idx[j])) {
+            row.val[j + 1] = row.val[j];
+            row.idx[j + 1] = row.idx[j];
+            --j;
+        }
+        row.val[j + 1] = v;
+        row.idx[j + 1] = id;
+    }
+}
+
 class NemoChonkModel {
 public:
     static constexpr int kMaxVerify = 16;

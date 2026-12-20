@@ -145,6 +145,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
     }
     for (const char* k : {"temperature", "top_p", "top_k", "min_p", "presence_penalty",
                           "frequency_penalty", "repetition_penalty", "penalty_last_n", "typical_p", "seed",
+                          "repetition_guard", "repetition_guard_window", "max_generation_seconds",
                           "thinking_token_budget", "reasoning_budget", "chat_template_kwargs"}) {
         if (const JsonVal* v = jget(in, k); v && v->type != JsonVal::Null) out.obj[k] = *v;
     }
@@ -497,10 +498,13 @@ public:
         return out;
     }
 
-    std::string finish(const proto::UsageCounts& u, bool truncated, const std::string& timings = "") {
+    std::string finish(const proto::UsageCounts& u, bool truncated, const std::string& timings = "",
+                       const std::string& incomplete_reason = "") {
         std::string out = finish_items();
+        const std::string eff_reason = !incomplete_reason.empty() ? incomplete_reason : (truncated ? "max_output_tokens" : "");
+        const bool is_inc = !eff_reason.empty();
         out += ev("response.completed", "\"response\":" +
-                  response_json(truncated ? "incomplete" : "completed", &u, truncated, timings));
+                  response_json(is_inc ? "incomplete" : "completed", &u, is_inc, timings, eff_reason));
         return out;
     }
 
@@ -519,7 +523,7 @@ public:
 
     // Full Response object. `u` may be null (no usage yet). Closes any open item.
     std::string response_json(const std::string& status, const proto::UsageCounts* u, bool truncated,
-                              const std::string& timings = "") {
+                              const std::string& timings = "", const std::string& incomplete_reason = "") {
         if (status != "in_progress") close_open();
         std::string output = "[";
         for (size_t i = 0; i < items_.size(); ++i) {
@@ -536,6 +540,7 @@ public:
                     ",\"output_tokens_details\":{\"reasoning_tokens\":" + std::to_string(u->reasoning_tokens) +
                     "},\"total_tokens\":" + std::to_string(u->prompt_tokens + u->completion_tokens) + "}";
         }
+        const std::string eff_reason = !incomplete_reason.empty() ? incomplete_reason : (truncated ? "max_output_tokens" : "");
         return "{\"id\":" + json_escape(id_) + ",\"object\":\"response\",\"created_at\":" + std::to_string(created_at_) +
                ",\"status\":" + json_escape(status) + ",\"model\":" + json_escape(model_) + ",\"output\":" + output +
                ",\"usage\":" + usage + ",\"previous_response_id\":" +
@@ -543,7 +548,7 @@ public:
                ",\"store\":" + (store_ ? "true" : "false") +
                (timings.empty() ? "" : ",\"timings\":" + timings) +
                ",\"error\":null,\"incomplete_details\":" +
-               (truncated ? std::string("{\"reason\":\"max_output_tokens\"}") : std::string("null")) + "}";
+               (!eff_reason.empty() ? ("{\"reason\":" + json_escape(eff_reason) + "}") : std::string("null")) + "}";
     }
 
 private:

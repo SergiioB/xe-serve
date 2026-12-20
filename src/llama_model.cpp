@@ -317,14 +317,6 @@ LlamaPackedLinear load_fused_linear(L0Runtime& l0, const SafetensorsStore& st, S
     return out;
 }
 
-int split_bucket_for_pos(int p) noexcept {
-    return llama_split_bucket_for_pos(p);
-}
-
-int num_splits_for_bucket(int b) noexcept {
-    return llama_num_splits_for_bucket(b);
-}
-
 bool llama_is_slm_attn(const L0Runtime& rt, ze_kernel_handle_t k) {
     if (!k) return false;
     auto it = rt.kernel_names_.find(k);
@@ -451,9 +443,11 @@ void LlamaDenseEngine::load_exl3_kernels(const std::string& kernel_dir) {
     // XE_EXL3_DENSE_STRIP=0 keeps every prefill projection on the per-tile kernels (same-binary A/B control).
     exl3_dp_enabled_ = exl3_dp_parse_enable_env(std::getenv("XE_EXL3_DENSE_STRIP"));
     exl3_dp_int8_ = (cfg_.exl3_prefill_dtype == Exl3PrefillDtype::Int8) ||
+                    (cfg_.exl3_prefill_dtype == Exl3PrefillDtype::Int4) ||
                     (cfg_.exl3_prefill_dtype == Exl3PrefillDtype::Auto && kLlamaExl3DpAutoInt8);
     if (exl3_dp_enabled_) {
-        exl3_dp_ = exl3_dp_load_kernels(l0_, kernel_dir, exl3_dp_int8_, k_exl3_in_f16_, k_exl3_in_i8_);
+        exl3_dp_ = exl3_dp_load_kernels(l0_, kernel_dir, exl3_dp_int8_, k_exl3_in_f16_, k_exl3_in_i8_,
+                                        cfg_.exl3_prefill_dtype == Exl3PrefillDtype::Int4);
     }
 }
 
@@ -475,19 +469,32 @@ void LlamaDenseEngine::load_config_and_weights(const std::string& model_dir, con
     cfg_.tie_word_embeddings = root.has("tie_word_embeddings") ? root.at("tie_word_embeddings").as_bool() : false;
     if (root.has("rope_theta")) {
         cfg_.rope_theta = root.at("rope_theta").as_double(10000.0);
-    } else if (root.has("rope_parameters") && root.at("rope_parameters").has("rope_theta")) {
-        cfg_.rope_theta = root.at("rope_parameters").at("rope_theta").as_double(10000.0);
+    } else if (root.has("rope_parameters") && root.at("rope_parameters").type != JsonVal::Null) {
+        const auto& rp = root.at("rope_parameters");
+        if (rp.type != JsonVal::Object) {
+            throw std::runtime_error("Unsupported non-object rope_parameters in LlamaDenseEngine (fail-closed)");
+        }
+        if (rp.has("rope_theta")) cfg_.rope_theta = rp.at("rope_theta").as_double(10000.0);
     }
 
     // Fail-closed architecture checks; support Meta Llama 3.1 piecewise RoPE scaling.
-    if (root.has("rope_scaling") && root.at("rope_scaling").type != JsonVal::Null) {
-        const auto& rs = root.at("rope_scaling");
+    auto check_rope_obj = [&](const JsonVal& rs, const char* field_name) {
         if (rs.type != JsonVal::Object) {
-            throw std::runtime_error("Unsupported non-object rope_scaling in LlamaDenseEngine (fail-closed)");
+            throw std::runtime_error(std::string("Unsupported non-object ") + field_name + " in LlamaDenseEngine (fail-closed)");
         }
+        const bool has_rt = rs.has("rope_type") && rs.at("rope_type").type != JsonVal::Null;
+        const bool has_ty = rs.has("type") && rs.at("type").type != JsonVal::Null;
+        if (!has_rt && !has_ty && std::string(field_name) == "rope_parameters") return;
         std::string rtype;
-        if (rs.has("rope_type") && rs.at("rope_type").type == JsonVal::String) rtype = rs.at("rope_type").as_str();
-        else if (rs.has("type") && rs.at("type").type == JsonVal::String) rtype = rs.at("type").as_str();
+        if (has_rt) {
+            if (rs.at("rope_type").type != JsonVal::String)
+                throw std::runtime_error("Unsupported non-string " + std::string(field_name) + ".rope_type in LlamaDenseEngine (fail-closed)");
+            rtype = rs.at("rope_type").as_str();
+        } else if (has_ty) {
+            if (rs.at("type").type != JsonVal::String)
+                throw std::runtime_error("Unsupported non-string " + std::string(field_name) + ".type in LlamaDenseEngine (fail-closed)");
+            rtype = rs.at("type").as_str();
+        }
         if (rtype == "llama3") {
             cfg_.has_llama3_rope = true;
             cfg_.rope_factor = rs.at("factor").as_double();
@@ -495,8 +502,14 @@ void LlamaDenseEngine::load_config_and_weights(const std::string& model_dir, con
             cfg_.rope_high_freq_factor = rs.at("high_freq_factor").as_double();
             cfg_.rope_orig_max_pos = (int)rs.at("original_max_position_embeddings").as_int();
         } else if (rtype != "default") {
-            throw std::runtime_error("Unsupported rope_scaling type '" + rtype + "' in LlamaDenseEngine (fail-closed)");
+            throw std::runtime_error("Unsupported " + std::string(field_name) + " type '" + rtype + "' in LlamaDenseEngine (fail-closed)");
         }
+    };
+    if (root.has("rope_parameters") && root.at("rope_parameters").type != JsonVal::Null) {
+        check_rope_obj(root.at("rope_parameters"), "rope_parameters");
+    }
+    if (root.has("rope_scaling") && root.at("rope_scaling").type != JsonVal::Null) {
+        check_rope_obj(root.at("rope_scaling"), "rope_scaling");
     }
     if (root.has("sliding_window") && root.at("sliding_window").type != JsonVal::Null) {
         throw std::runtime_error("Unsupported sliding_window in LlamaDenseEngine (fail-closed)");
@@ -524,13 +537,14 @@ void LlamaDenseEngine::load_config_and_weights(const std::string& model_dir, con
     // Bind attention kernels for exact head_dim (prefer 128-GRF cooperative SLM Split-KV decode unless XE_NO_SLM_ATTN=1)
     const bool allow_slm_attn = !env_flag_on("XE_NO_SLM_ATTN");
     ze_module_handle_t mod_xe2_128 = mod_xe2_;
-    if (allow_slm_attn) {
-        try {
-            mod_xe2_128 = l0_.load_module(kernel_dir, "xe2_ops_decode128",
-                                          "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
-        } catch (...) {
-            mod_xe2_128 = mod_xe2_;
-        }
+    try {
+        mod_xe2_128_ = l0_.load_module(kernel_dir, "xe2_ops_decode128",
+                                       "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
+    } catch (...) {
+        mod_xe2_128_ = nullptr;
+    }
+    if (allow_slm_attn && mod_xe2_128_ != nullptr) {
+        mod_xe2_128 = mod_xe2_128_;
     }
     auto require_zero_spill = [](ze_kernel_handle_t k, const char* kname) {
         if (!k) return;
@@ -846,11 +860,9 @@ void LlamaDenseEngine::load_config_and_weights(const std::string& model_dir, con
 }
 
 void LlamaDenseEngine::alloc_scratch_and_kv() {
-    const size_t rows_per_slot = (size_t)max_seq_ * (size_t)cfg_.num_kv_heads;
-    kv_data_per_slot_  = rows_per_slot * (size_t)cfg_.head_dim * (kv_int8_ ? sizeof(int8_t) : sizeof(uint16_t));
-    kv_scale_per_slot_ = kv_int8_ ? rows_per_slot * sizeof(float) : 0;
-    const size_t kv_data_per_layer  = kv_data_per_slot_ * (size_t)num_slots_;
-    const size_t kv_scale_per_layer = kv_scale_per_slot_ * (size_t)num_slots_;
+    kv_slots_ = LlamaKvSlots::for_config(cfg_, max_seq_, kv_int8_);
+    const size_t kv_data_per_layer  = kv_slots_.data_bytes * (size_t)num_slots_;
+    const size_t kv_scale_per_layer = kv_slots_.scale_bytes * (size_t)num_slots_;
     const size_t kv_per_layer = kv_data_per_layer + kv_scale_per_layer;
     const size_t total_kv = (size_t)cfg_.num_layers * 2ULL * kv_per_layer;
 
@@ -1143,7 +1155,8 @@ void LlamaDenseEngine::launch_lm_head(void* norm_in, void* logits_out, int lm_M)
                norm_in, lm_head_, logits_out, lm_M, cfg_.vocab_size, cfg_.hidden_size, softcap);
 }
 
-void LlamaDenseEngine::enqueue_step_body(int M, int num_splits, bool compute_lm_head, void* logits_ptr, int slot) {
+void LlamaDenseEngine::enqueue_step_body(int M, int num_splits, bool compute_lm_head, void* logits_ptr, int slot,
+                                         int out_mode, float mass_temp) {
     const int H = cfg_.hidden_size;
     const int Hq = cfg_.num_heads;
     const int Hkv = cfg_.num_kv_heads;
@@ -1160,10 +1173,7 @@ void LlamaDenseEngine::enqueue_step_body(int M, int num_splits, bool compute_lm_
         auto project = [&](const char* name, const auto& weight, auto launch) {
             l0_.ts_project(M, l, name, [&] { return packed_linear_bytes(weight); }, launch);
         };
-        void* kc = k_cache_ptr(lw, slot);
-        void* vc = v_cache_ptr(lw, slot);
-        void* ks = k_scale_ptr(lw, slot);
-        void* vs = v_scale_ptr(lw, slot);
+        auto [kc, vc, ks, vs] = kv_slots_.at(lw, slot);
 
         if (l == 0) {
             l0_.launch(k_rmsnorm_, (uint32_t)M, 1, 1, 256, 1, 1,
@@ -1265,10 +1275,32 @@ void LlamaDenseEngine::enqueue_step_body(int M, int num_splits, bool compute_lm_
     l0_.ts_project(M, -1, "lm_head", [&] {
         return lm_head_exl3_.is_exl3 ? exl3_parts_bytes(lm_head_exl3_.exl3_parts) : size_t(cfg_.vocab_size) * H * 2;
     }, [&] { launch_lm_head(d_norm_, lm_out, lm_M); });
-    l0_.launch(k_argmax_s1_, (uint32_t)num_lm_wg_, (uint32_t)lm_M, 1, 256, 1, 1,
-               lm_out, d_wg_max_val_, d_wg_max_idx_, cfg_.vocab_size, num_lm_wg_);
-    l0_.launch(k_argmax_s2_, (uint32_t)lm_M, 1, 1, 256, 1, 1,
-               d_wg_max_val_, d_wg_max_idx_, d_out_tok_, num_lm_wg_);
+    if (out_mode == 1 || out_mode == 2) {
+        constexpr int K = GpuTop64Mass::K;
+        constexpr int num_wg = GpuTop64Mass::kMassWorkGroups;
+        l0_.launch(k_topk_s1_, (uint32_t)num_wg, (uint32_t)lm_M, 1u, 256u, 1u, 1u,
+                   lm_out, d_topk_part_val_, d_topk_part_idx_, cfg_.vocab_size, K, num_wg);
+        l0_.launch(k_topk_s2_, 1u, (uint32_t)lm_M, 1u, 256u, 1u, 1u,
+                   d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_,
+                   num_wg * K, K, cfg_.vocab_size);
+        if (out_mode == 2) {
+            for (int r = 0; r < lm_M; ++r) {
+                void* logits_row = static_cast<float*>(lm_out) + (size_t)r * (size_t)cfg_.vocab_size;
+                void* top_row    = static_cast<float*>(d_topk_val_) + (size_t)r * K;
+                void* mpart_row  = static_cast<float*>(d_mass_part_) + (size_t)r * (size_t)(2 * num_wg);
+                void* mass_row   = static_cast<float*>(d_mass_) + (size_t)r * 2;
+                l0_.launch(k_mass_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u,
+                           logits_row, top_row, mpart_row, cfg_.vocab_size, mass_temp);
+                l0_.launch(k_mass_s2_, 1u, 1u, 1u, 256u, 1u, 1u,
+                           mpart_row, mass_row, num_wg);
+            }
+        }
+    } else {
+        l0_.launch(k_argmax_s1_, (uint32_t)num_lm_wg_, (uint32_t)lm_M, 1, 256, 1, 1,
+                   lm_out, d_wg_max_val_, d_wg_max_idx_, cfg_.vocab_size, num_lm_wg_);
+        l0_.launch(k_argmax_s2_, (uint32_t)lm_M, 1, 1, 256, 1, 1,
+                   d_wg_max_val_, d_wg_max_idx_, d_out_tok_, num_lm_wg_);
+    }
 }
 
 void LlamaDenseEngine::enqueue_slots_slice(int slice_off, int slice_cnt, const int* slot_ids, int num_splits) {
@@ -1306,10 +1338,7 @@ void LlamaDenseEngine::enqueue_slots_slice(int slice_off, int slice_cnt, const i
 
         for (int i = 0; i < slice_cnt; ++i) {
             const int slot = slot_ids[slice_off + i];
-            void* kc = k_cache_ptr(lw, slot);
-            void* vc = v_cache_ptr(lw, slot);
-            void* ks = k_scale_ptr(lw, slot);
-            void* vs = v_scale_ptr(lw, slot);
+            auto [kc, vc, ks, vs] = kv_slots_.at(lw, slot);
             void* qkv_i = static_cast<uint16_t*>(d_qkv_) + (size_t)i * qkv_n;
             void* pos_i = pos_base + i;
             void* q_i   = static_cast<uint16_t*>(d_q_) + (size_t)i * q_n;
@@ -1386,16 +1415,48 @@ void LlamaDenseEngine::record_m1_graphs() {
     }
 }
 
+ze_command_list_handle_t LlamaDenseEngine::get_or_record_m1_topk_graph(int bucket) {
+    if (graph_m1_topk_[bucket] != nullptr) return graph_m1_topk_[bucket];
+    auto cl = l0_.begin_record();
+    l0_.h2d(d_tok_ids_,   h_graph_tok_, sizeof(int));
+    l0_.h2d(d_positions_, h_graph_pos_, sizeof(int));
+    enqueue_step_body(1, num_splits_for_bucket(bucket), true, d_logits_, 0, /*out_mode=*/1, 0.0f);
+    l0_.d2h(h_topk_val_, d_topk_val_, (size_t)GpuTop64Mass::K * sizeof(float));
+    l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)GpuTop64Mass::K * sizeof(int));
+    l0_.end_record(cl);
+    graph_m1_topk_[bucket] = cl;
+    return cl;
+}
+
+ze_command_list_handle_t LlamaDenseEngine::get_or_record_m1_mass_graph(int bucket, float temperature) {
+    if (graph_m1_mass_temp_ != temperature) {
+        for (auto& cl : graph_m1_mass_) { l0_.destroy_recorded(cl); cl = nullptr; }
+        graph_m1_mass_temp_ = temperature;
+    }
+    if (graph_m1_mass_[bucket] != nullptr) return graph_m1_mass_[bucket];
+    auto cl = l0_.begin_record();
+    l0_.h2d(d_tok_ids_,   h_graph_tok_, sizeof(int));
+    l0_.h2d(d_positions_, h_graph_pos_, sizeof(int));
+    enqueue_step_body(1, num_splits_for_bucket(bucket), true, d_logits_, 0, /*out_mode=*/2, temperature);
+    l0_.d2h(h_topk_val_, d_topk_val_, (size_t)GpuTop64Mass::K * sizeof(float));
+    l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)GpuTop64Mass::K * sizeof(int));
+    l0_.d2h(h_mass_,     d_mass_,     2 * sizeof(float));
+    l0_.end_record(cl);
+    graph_m1_mass_[bucket] = cl;
+    return cl;
+}
+
 void LlamaDenseEngine::forward_batch(const int* tok_ids, const int* positions, int M,
                                      int* out_next_tokens, bool compute_lm_head,
-                                     float* dump_last_logits) {
-    prefill_slot(0, tok_ids, positions, M, out_next_tokens, compute_lm_head, dump_last_logits);
+                                     float* dump_last_logits, bool compute_topk) {
+    prefill_slot(0, tok_ids, positions, M, out_next_tokens, compute_lm_head, dump_last_logits, compute_topk);
 }
 
 void LlamaDenseEngine::prefill_slot(int slot, const int* tok_ids, const int* positions, int M,
                                     int* out_next_tokens, bool compute_lm_head,
-                                    float* dump_last_logits) {
+                                    float* dump_last_logits, bool compute_topk) {
     eval_prefill_rows_ = 0;
+    invalidate_m1_sample_cache();
     if (slot < 0 || slot >= num_slots_) {
         throw std::runtime_error("LlamaDenseEngine::prefill_slot slot out of range");
     }
@@ -1420,6 +1481,28 @@ void LlamaDenseEngine::prefill_slot(int slot, const int* tok_ids, const int* pos
         int b = split_bucket_for_pos(p);
         h_graph_tok_[0] = tok_ids[0];
         h_graph_pos_[0] = p;
+        const bool topk_ok = (dump_last_logits == nullptr) && (cfg_.vocab_size <= 128 * 256 * 12);
+        int mode = 0;
+        if (topk_ok) {
+            if (m1_sample_hint_ == 2 && m1_mass_hint_temp_ > 0.0f) mode = 2;
+            else if (compute_topk || m1_sample_hint_ == 1) mode = 1;
+        }
+        if (mode == 2) {
+            l0_.execute_recorded(get_or_record_m1_mass_graph(b, m1_mass_hint_temp_));
+            if (out_next_tokens) out_next_tokens[0] = h_topk_idx_[0];
+            m1_topk_ready_ = true;
+            m1_mass_ready_ = true;
+            m1_mass_ready_temp_ = m1_mass_hint_temp_;
+            m1_topk_consumed_ = compute_topk;
+            return;
+        }
+        if (mode == 1) {
+            l0_.execute_recorded(get_or_record_m1_topk_graph(b));
+            if (out_next_tokens) out_next_tokens[0] = h_topk_idx_[0];
+            m1_topk_ready_ = true;
+            m1_topk_consumed_ = compute_topk;
+            return;
+        }
         l0_.execute_recorded(graph_m1_[b]);
         if (out_next_tokens) out_next_tokens[0] = h_graph_out_[0];
         if (dump_last_logits != nullptr) {
@@ -1515,11 +1598,12 @@ void LlamaDenseEngine::copy_kv_prefix(int src_slot, int dst_slot, int n_tokens) 
     const size_t data_bytes = rows * (size_t)cfg_.head_dim * (kv_int8_ ? sizeof(int8_t) : sizeof(uint16_t));
     const size_t scale_bytes = kv_int8_ ? rows * sizeof(float) : 0;
     for (const auto& lw : layers_) {
-        l0_.d2d(k_cache_ptr(lw, dst_slot), k_cache_ptr(lw, src_slot), data_bytes);
-        l0_.d2d(v_cache_ptr(lw, dst_slot), v_cache_ptr(lw, src_slot), data_bytes);
+        const auto dst = kv_slots_.at(lw, dst_slot), src = kv_slots_.at(lw, src_slot);
+        l0_.d2d(dst.k, src.k, data_bytes);
+        l0_.d2d(dst.v, src.v, data_bytes);
         if (kv_int8_) {
-            l0_.d2d(k_scale_ptr(lw, dst_slot), k_scale_ptr(lw, src_slot), scale_bytes);
-            l0_.d2d(v_scale_ptr(lw, dst_slot), v_scale_ptr(lw, src_slot), scale_bytes);
+            l0_.d2d(dst.ks, src.ks, scale_bytes);
+            l0_.d2d(dst.vs, src.vs, scale_bytes);
         }
     }
     l0_.sync();
@@ -1555,6 +1639,7 @@ ze_command_list_handle_t LlamaDenseEngine::get_or_record_slots_graph(int C, int 
 void LlamaDenseEngine::decode_slots(int num_active, const int* slot_ids, const int* tok_ids,
                                     const int* positions, int* out_next_tokens,
                                     float* dump_all_logits) {
+    invalidate_m1_sample_cache();
     if (num_active < 1 || num_active > 32 || num_active > num_slots_) {
         throw std::runtime_error("LlamaDenseEngine::decode_slots num_active out of range");
     }
@@ -1577,6 +1662,24 @@ void LlamaDenseEngine::decode_slots(int num_active, const int* slot_ids, const i
     const int bucket = split_bucket_for_pos(max_pos);
     if (use_graph_replay_ && canonical) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
+        if (num_active == 1 && dump_all_logits == nullptr && cfg_.vocab_size <= 128 * 256 * 12) {
+            h_graph_tok_[0] = tok_ids[0];
+            h_graph_pos_[0] = positions[0];
+            if (m1_sample_hint_ == 2 && m1_mass_hint_temp_ > 0.0f) {
+                l0_.execute_recorded(get_or_record_m1_mass_graph(bucket, m1_mass_hint_temp_));
+                if (out_next_tokens) out_next_tokens[0] = h_topk_idx_[0];
+                m1_topk_ready_ = true;
+                m1_mass_ready_ = true;
+                m1_mass_ready_temp_ = m1_mass_hint_temp_;
+                return;
+            }
+            if (m1_sample_hint_ == 1) {
+                l0_.execute_recorded(get_or_record_m1_topk_graph(bucket));
+                if (out_next_tokens) out_next_tokens[0] = h_topk_idx_[0];
+                m1_topk_ready_ = true;
+                return;
+            }
+        }
         ze_command_list_handle_t cl = (num_active == 1) ? graph_m1_[bucket]
                                                         : get_or_record_slots_graph(num_active, bucket);
         for (int i = 0; i < num_active; ++i) {
@@ -1644,6 +1747,15 @@ void LlamaDenseEngine::read_topk_logits(int rows, int K, float* out_val, int* ou
     if (cfg_.vocab_size > 128 * 256 * 12) {
         throw std::runtime_error("GPU top-K supports vocab_size <= 393216 (got " + std::to_string(cfg_.vocab_size) + ")");
     }
+    if (rows == 1 && m1_topk_ready_) {
+        m1_topk_consumed_ = true;
+        std::memcpy(out_val, h_topk_val_, (size_t)K * sizeof(float));
+        std::memcpy(out_idx, h_topk_idx_, (size_t)K * sizeof(int));
+        return;
+    }
+    if (rows == 1 && use_graph_replay_) {
+        m1_sample_hint_ = 1;
+    }
     const int num_wg = 128;
     l0_.launch(k_topk_s1_, (uint32_t)num_wg, (uint32_t)rows, 1, 256, 1, 1,
                d_logits_, d_topk_part_val_, d_topk_part_idx_, cfg_.vocab_size, K, num_wg);
@@ -1664,12 +1776,29 @@ void LlamaDenseEngine::read_top64_and_mass_batch(int rows, float temperature, Gp
         throw std::runtime_error("GPU top-64 supports vocab_size <= 393216 (got " + std::to_string(cfg_.vocab_size) + ")");
     }
     constexpr int K = GpuTop64Mass::K;
+    if (rows == 1 && m1_mass_ready_ && m1_mass_ready_temp_ == temperature) {
+        m1_topk_consumed_ = true;
+        std::memcpy(out[0].val, h_topk_val_, K * sizeof(float));
+        std::memcpy(out[0].idx, h_topk_idx_, K * sizeof(int));
+        out[0].mass        = h_mass_[0];
+        out[0].row_has_nan = h_mass_[1] != 0.0f;
+        return;
+    }
+    if (rows == 1 && use_graph_replay_ && temperature > 0.0f) {
+        m1_sample_hint_ = 2;
+        m1_mass_hint_temp_ = temperature;
+    }
     constexpr int num_wg = GpuTop64Mass::kMassWorkGroups;
-    l0_.launch(k_topk_s1_, (uint32_t)num_wg, (uint32_t)rows, 1u, 256u, 1u, 1u,
-               d_logits_, d_topk_part_val_, d_topk_part_idx_, cfg_.vocab_size, K, num_wg);
-    l0_.launch(k_topk_s2_, 1u, (uint32_t)rows, 1u, 256u, 1u, 1u,
-               d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_,
-               num_wg * K, K, cfg_.vocab_size);
+    const bool reuse_topk = (rows == 1 && m1_topk_ready_);
+    if (!reuse_topk) {
+        l0_.launch(k_topk_s1_, (uint32_t)num_wg, (uint32_t)rows, 1u, 256u, 1u, 1u,
+                   d_logits_, d_topk_part_val_, d_topk_part_idx_, cfg_.vocab_size, K, num_wg);
+        l0_.launch(k_topk_s2_, 1u, (uint32_t)rows, 1u, 256u, 1u, 1u,
+                   d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_,
+                   num_wg * K, K, cfg_.vocab_size);
+    } else {
+        m1_topk_consumed_ = true;
+    }
     for (int r = 0; r < rows; ++r) {
         void* logits_row = static_cast<float*>(d_logits_) + (size_t)r * (size_t)cfg_.vocab_size;
         void* top_row    = static_cast<float*>(d_topk_val_) + (size_t)r * K;
@@ -1680,8 +1809,10 @@ void LlamaDenseEngine::read_top64_and_mass_batch(int rows, float temperature, Gp
         l0_.launch(k_mass_s2_, 1u, 1u, 1u, 256u, 1u, 1u,
                    mpart_row, mass_row, num_wg);
     }
-    l0_.d2h(h_topk_val_, d_topk_val_, (size_t)rows * K * sizeof(float));
-    l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)rows * K * sizeof(int));
+    if (!reuse_topk) {
+        l0_.d2h(h_topk_val_, d_topk_val_, (size_t)rows * K * sizeof(float));
+        l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)rows * K * sizeof(int));
+    }
     l0_.d2h(h_mass_,     d_mass_,     (size_t)rows * 2 * sizeof(float));
     l0_.sync();
     for (int r = 0; r < rows; ++r) {
@@ -1730,6 +1861,7 @@ void LlamaDenseEngine::read_top64_and_mass(float temperature, GpuTop64Mass& out)
 }
 
 void LlamaDenseEngine::read_prefill_logits_rows(int row0, int rows, float* dst) {
+    invalidate_m1_sample_cache();
     if (row0 < 0 || rows < 1 || row0 + rows > eval_prefill_rows_) {
         throw std::runtime_error("Fail-closed: prefill logits row range is outside the latest compute_lm_head=false forward");
     }

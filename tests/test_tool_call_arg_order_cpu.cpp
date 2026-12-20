@@ -40,6 +40,7 @@ namespace {
 
 int g_pass = 0;
 int g_fail = 0;
+const std::unordered_map<std::string, ToolParamSchema> draw_tools{{"draw", {}}};
 
 void check(bool ok, const std::string& what) {
     std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", what.c_str());
@@ -94,7 +95,7 @@ void test_measured_case_roundtrip() {
     const std::vector<std::pair<std::string, std::string>> gen{
         {"color", "red"}, {"x1", "1"}, {"y1", "2"}, {"z1", "3"}, {"x2", "4"}, {"y2", "5"}, {"z2", "6"}};
     ParsedToolCall tc;
-    check(parse_tool_call_body(xml_body(gen), {}, tc), "response: XML body parses");
+    check(parse_tool_call_body(xml_body(gen), draw_tools, tc), "response: XML body parses");
     check(tc.arguments_json == R"({"color":"red","x1":1,"y1":2,"z1":3,"x2":4,"y2":5,"z2":6})",
           "response: arguments keep the generated order: " + tc.arguments_json);
 
@@ -128,7 +129,7 @@ void test_values_nested_and_special() {
         {"opts", R"({"z":1,"a":[3,{"k":null,"b":false}]})"},
         {"alpha", "[1, 2]"}};
     ParsedToolCall tc;
-    check(parse_tool_call_body(xml_body(gen), {}, tc), "special: body parses");
+    check(parse_tool_call_body(xml_body(gen), draw_tools, tc), "special: body parses");
     JsonVal parsed;
     check(JsonParser::try_parse_strict(tc.arguments_json, parsed) && parsed.type == JsonVal::Object,
           "special: response arguments are valid JSON");
@@ -151,22 +152,22 @@ void test_values_nested_and_special() {
 
 void test_repeated_parameter() {
     ParsedToolCall tc;
-    check(parse_tool_call_body(xml_body({{"b", "1"}, {"a", "2"}, {"b", "3"}}), {}, tc), "repeat: body parses");
-    check(tc.arguments_json == R"({"b":3,"a":2})",
-          "repeat: first position, last value (like a Python dict): " + tc.arguments_json);
-    check(param_names(render(tc.arguments_json)) == std::vector<std::string>({"b", "a"}), "repeat: renders each key once");
+    check(!parse_tool_call_body(xml_body({{"b", "1"}, {"a", "2"}, {"b", "3"}}), draw_tools, tc),
+          "repeat: reject ambiguous generated parameters instead of overwriting a value");
 }
 
 void test_hermes_json_body() {
     ParsedToolCall tc;
-    check(parse_tool_call_body(R"({"name":"draw","arguments":{"y":1,"x":2,"m":{"q":1,"p":2}}})", {}, tc),
+    check(parse_tool_call_body(R"({"name":"draw","arguments":{"y":1,"x":2,"m":{"q":1,"p":2}}})", draw_tools, tc),
           "hermes: object arguments parse");
     check(tc.arguments_json == R"({"y":1,"x":2,"m":{"q":1,"p":2}})", "hermes: object arguments keep the order: " + tc.arguments_json);
     ParsedToolCall ta;
-    check(parse_tool_call_body(R"({"name":"draw","arguments":[{"b":1,"a":2}]})", {}, ta) && ta.arguments_json == R"([{"b":1,"a":2}])",
-          "hermes: arguments that are neither an object nor a string (an array of objects) keep the nested order: " + ta.arguments_json);
+    check(!parse_tool_call_body(R"({"name":"draw","arguments":[{"b":1,"a":2}]})", draw_tools, ta),
+          "hermes: reject a top-level array instead of invoking a tool with non-object arguments");
+    check(parse_tool_call_body(R"({"name":"draw","arguments":{"items":[{"b":1,"a":2}]}})", draw_tools, ta) &&
+              ta.arguments_json == R"({"items":[{"b":1,"a":2}]})", "hermes: nested arrays retain key order");
     ParsedToolCall ts;
-    check(parse_tool_call_body(R"({"name":"draw","arguments":"{\"y\":1,\"x\":2}"})", {}, ts) &&
+    check(parse_tool_call_body(R"({"name":"draw","arguments":"{\"y\":1,\"x\":2}"})", draw_tools, ts) &&
               ts.arguments_json == R"({"y":1,"x":2})",
           "hermes: string arguments keep the order");
 }
@@ -229,7 +230,7 @@ void test_parser_order_modes() {
 
 void test_empty_arguments() {
     ParsedToolCall tc;
-    check(parse_tool_call_body(xml_body({}), {}, tc) && tc.arguments_json == "{}", "empty: a call without parameters gives {}");
+    check(parse_tool_call_body(xml_body({}), draw_tools, tc) && tc.arguments_json == "{}", "empty: a call without parameters gives {}");
     const std::string prompt = render("{}");
     check(has(prompt, "<tool_call>\n<function=draw>\n</function>\n</tool_call>") && param_names(prompt).empty(),
           "empty: {} renders a call without parameters");

@@ -6,9 +6,9 @@ Always compute the Intel Xe2 silicon roofline before running multi-hour sweeps o
 
 | Hardware Path (per Xe-core per clock) | Peak Rate | Practical Role on Arc Pro B60/B70 |
 |---|---:|---|
-| **XMX FP16 / BF16 (`DPAS`)** | 2,048 ops (~157 TFLOPS) | Where every current W4A16/W8A16 decode & prefill lands after dequant (~75–85 TFLOPS practical ~50% MFU at 230 W) |
-| **XMX INT8 (`s8 x s8`)** | 4,096 ops (**367 TOPS**) | **Only fully exposed 2x prefill compute path on Xe2** (used by `exl3xpu` int8 prefill; unused by most stock paths) |
-| **XMX INT4 / INT2 (`int x int`)** | 8,192 ops | Hardware-real 2x per instruction via ESIMD only; requires 4-bit activations |
+| **XMX FP16 / BF16 (`DPAS K=16`)** | 2,048 ops (**~183.5 TFLOPS** @ 2.8 GHz) | Where W4A16/W8A16/FP8 decode & prefill land after register/SLM unpack (~75–85 TFLOPS conservative sustained floor at 230 W) |
+| **XMX INT8 (`s8 x s8` / `s8 x u8`, `K=32`)** | 4,096 ops (**367 TOPS**) | **2x prefill & exact 2-nibble `W4A8` compute path on Xe2** (`exl3_dense_prefill_l2` INT8 strips, `W8×U8` zero-bias EXL3 MoE prefill) |
+| **XMX INT4 (`s4 x s4` / `u4 x u4`, `K=64`)** | 8,192 ops (**734 TOPS**) | **4x BF16 / 2x INT8 systolic peak** (`intel_sub_group_i4_i4_matrix_mad_k64` & ESIMD); pairs naturally with `H128` Hadamard group-64 rotated 4-bit activations (`W4A4` drafters with `ndiff = 0` verify & `StripInt4` L2-Strip prefill doubling L2 column capacity) |
 | **FP8 / MXFP4 / NVFP4** | **No DPAS on Xe2** | Bandwidth-saving byte-storage formats only; unpacked in registers to FP16/BF16 |
 | **DP4A (vector)** | 1,024 ops | `llama.cpp` SYCL MMVQ decode with `Q8_1` activations (`M <= 8`) |
 
@@ -130,3 +130,21 @@ Cold experts cost whichever of these three paths is slowest for the bytes they m
 - **Decision rule:** CPU-cold on when `cpu_GB_s >= 1.25 x pcie_bcs_GB_s`, the model format supports it, and cold experts are RAM-resident. Otherwise PCIe BCS stays primary.
 - **Miss-bound decode:** `tok/s <= read_GB_s / cold_GB_per_token`. Compare against the measured `tok/s` before touching kernels; a gap to this ceiling is tier policy, a result at the ceiling needs a faster drive or more RAM.
 - **`2× Arc Pro B70` receipts (real sampling `T = 1.0, P = 0.95`):** DeepSeek-V4.1-Flash `1214` `2.5bpw`: `1,426.4 tok/s` prefill at `45.4K` with `--yoco-prefill-keep 128 --yoco-prefill-mode exact` (`+73.5%` over `822`), `15.85 tok/s` warm decode (Split-KV). `Glm5Next` `318B` `2.5bpw`: `15.20 tok/s` pure serial decode (`17.3x` over the first working build at `0.88`), `719.5 tok/s` prefill at `32K` (`48.6x` over the `14.8 tok/s` auto-chunk trap).
+
+
+## 8. `xe-serve v0.16–v0.17` Closed-Form Battlemage Xe2 Laws & Multi-GPU Ceilings
+
+1. **EXL3 `mul1` Is Bandwidth-Bound (`95.6%` MBU), Never ALU-Bound:**
+   - Lookup-free shift-register `mul1` (`uw*ud` `0x83DCD12Du` + `dot_acc_sat(..., 0x6400u)` deferred affine, `0 B` SLM LUT, `0` indirect `a0.0` shuffles) executes in `3.63–4.00 ALU1 ops/wt` — strictly below even Arc Pro B60's tightest `3.92–4.90 ops/wt` decode ALU budget (`20 Xe @ 2.40 GHz`, `456 GB/s`). On `1× B70`, `exl3_mul1_lmhead_dec_b10` sustains **`564.0 GB/s` (`95.6%` of the `590 GB/s` Level-Zero read roof)**. Any sub-85% MBU EXL3 kernel is occupancy-, Split-K-, or launch-bound, never `mul1`-ALU-bound.
+2. **Level-Zero In-Order Launch Boundary Law (`~1.93 µs/launch`) & `KernelDispatchCache`:**
+   - On `M=1` decode (`1× B70`), eliminating `114` projection launches (`931 -> 817` via paired Split-K) saved **`220.0 µs/tok`** = **`~1.93 µs/launch`** of GPU command-streamer boundary overhead; a second wave (`1,179 -> 1,029` launches/tok) lifted `4K/16K/32K` serial decode `+4.0–4.5%` (`ndiff = 0`).
+   - Host-side `KernelDispatchCache` (dirty-argument tracking across up to 32 kernel arguments, cleared automatically on USM `free_*`) cuts `zeKernelSetArgumentValue` driver calls by **`75%` (`4.0×`)**.
+3. **Little's Law Dual-GRF Occupancy (`128-GRF` `4.3×` vs `256-GRF` `2.15×`):**
+   - `bmg_g31` supports `2,048` resident threads (`32,768` lanes) at `128-GRF` vs `1,024` threads at `256-GRF`. Covering GDDR6 load latency requires `~475` in-flight cache lines (`128-GRF` provides `4.3×` latency hiding vs `2.15×` at `256-GRF`). Compile `M <= 16` decode/verify kernels into `-D<MOD>_DECODE128_ONLY`-guarded `_decode128` twins (`-35.4 MiB` leaner AOT pack) and apply per-kernel `[TS-PROFILE]` Pareto filtering so wide-register `256-GRF` XMX/HC/router winners remain on `256-GRF`.
+4. **`734 TOPS` `INT4×INT4` (`K=64`) vs `367 TOPS` `INT8×INT8` (`K=32`) Break-Even Law (Opt-In Dense Regime):**
+   - `INT8×INT4` mixed-input DPAS executes at `K=32` (`367 TOPS`), NEVER `734 TOPS`. Reaching `734 TOPS` requires true 4-bit activations (`s4×s4` / `u4×u4`, `K=64`). With 4-bit weights from `608 GB/s` GDDR6, compute-bound break-even occurs around $M \gtrsim 300\text{–}453$ rows on **large-`(K,N)` dense GEMMs** — or **$M \gtrsim 50\text{–}75$ rows** once weights sit inside `24 MiB` L2 (`~3 TB/s`) via `exl3_dp_strip_i4` (`0.5 B/wt`, doubling L2 strip width on Pro B50 `2 MiB` / B580 `9 MiB` / B70 `12 MiB` caps). Keep `StripInt4` **strictly opt-in** (`--exl3-prefill-dtype int4` / `XE_EXL3_DP_INT4=1`): on sparse MoE models (`Qwen4-35B-A3B` at `4K`, `8,520.7 tok/s` vs `~9,617 tok/s` `StripInt8` on `1× B70`), routed MoE dominates prefill and two-stage `BF16 -> Had128 -> INT8 -> INT4` activation quant adds launch/precision overhead.
+5. **Dual-BCS Full-Duplex DMA (`BCS0` + `BCS1`):**
+   - Exposing a secondary Level-Zero copy queue (`copy_cl2_`, `BCS1`) separates H2D promotions/prefetches from D2H demotions/captures, unlocking full-duplex PCIe overlap without blocking `BCS0`'s `IN_ORDER` stream.
+6. **Homogeneous `--tp` vs Heterogeneous `1..N` `--pp auto` Multi-GPU Law:**
+   - **Homogeneous `2×` / `4×` cards (`--tp 2` / `--tp 4`):** Requires matched VRAM and bandwidth; auto-select the highest-VRAM P2P clique (`--devices auto`) so an auxiliary `12 GB` card at `device 0` never throttles two `32 GB` cards at `devices 1, 2`.
+   - **Heterogeneous `2..N` cards (e.g. `2× 32 GB B70 [608 GB/s] + 1× 12 GB B580 [456 GB/s @ PCIe4 x4] = 76 GB`):** Never run symmetric TP across asymmetric VRAM or narrow `PCIe4 x4` links (`80+` collectives/tok throttle to the weakest link). Use **VRAM × Bandwidth × Head-Weighted `--pp auto`**: pin `front_extra` / `back_extra` (`lm_head` + `MTP`/`DSpark`) on the `32 GB / 608 GB/s` cards, assign the `12 GB` card its proportional layer slice (`~12–15%`), and transfer only **one activation vector (`8–16 KiB/tok` = `< 3 µs` on PCIe4 `x4`!)** per stage boundary (or partition into a dual-server fleet via `--devices 0,1` + `--devices 2`).

@@ -713,8 +713,68 @@ static void test_hybrid_sampled_exactness() {
     run_sampled_exactness_case("T=1.0 Adaptive 2-Block Chained DFlash-2", false, true, 0.5, 0.2, 54321);
 }
 
+static void test_suffix_bounded_ring() {
+    check(SuffixDrafter(2, 5).storage_bytes() <= (4u << 20), "suffix drafter storage is bounded below 4 MiB");
+    bool bad_ctor = false;
+    try { SuffixDrafter bad(6, 5); (void)bad; } catch (const std::invalid_argument&) { bad_ctor = true; }
+    check(bad_ctor, "suffix drafter rejects min_n > max_n");
+
+    SuffixDrafter sd(2, 5);
+    constexpr int N = 1 << 20;
+    std::vector<int> toks(4096);
+    for (int base = 0; base < N; base += (int)toks.size()) {
+        for (int i = 0; i < (int)toks.size(); ++i) toks[(size_t)i] = base + i + 1;
+        sd.ingest(toks.data(), toks.size());
+    }
+    const int two = 2;
+    sd.ingest(&two, 1);
+    check(sd.size() == (size_t)N + 1, "suffix drafter ingests 1M tokens through ring wrap");
+    const int old_ext[1] = {3};
+    SuffixMatch old = sd.match_tail(old_ext, 1, 4, 2);
+    check(old.num_draft == 0, "evicted/stale n-gram misses after ring wrap");
+
+    SuffixDrafter latest(2, 5);
+    const std::vector<int> rep = {11, 12, 13, 14, 15, 11, 12, 13};
+    latest.ingest(rep.data(), rep.size());
+    SuffixMatch now = latest.match_tail(nullptr, 0, 4, 2);
+    check(now.num_draft > 0 && now.tokens[0] == 14, "latest exact continuation survives ring reuse");
+
+    SuffixDrafter a(2, 5), b(2, 5);
+    const std::vector<int> seq = {9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 9, 8, 7, 6, 5, 4};
+    a.ingest(seq.data(), seq.size());
+    b.ingest(seq.data(), 1); b.ingest(seq.data() + 1, 3); b.ingest(seq.data() + 4, 2);
+    b.ingest(seq.data() + 6, 5); b.ingest(seq.data() + 11, 5);
+    const int q[2] = {8, 7};
+    SuffixMatch ma = a.match_tail(q, 2, 4, 2), mb = b.match_tail(q, 2, 4, 2);
+    check(ma.num_draft == mb.num_draft && ma.match_len == mb.match_len,
+          "suffix lookup is independent of ingestion chunking");
+
+    sd.reset();
+    check(sd.size() == 0, "suffix reset clears committed size");
+    sd.ingest(seq.data(), seq.size());
+    SuffixMatch reused = sd.match_tail(q, 2, 4, 2);
+    check(reused.num_draft == ma.num_draft, "suffix reset/reuse indexes new history");
+
+    // Greedy verification contract used by MTP+suffix: the helper sees only depth-1 continuation
+    // rows and target comparison still rejects the mismatched overridden token exactly.
+    SuffixDrafter ms(2, 5);
+    const std::vector<int> mh = {7, 8, 41, 99, 20, 7, 8};
+    ms.ingest(mh.data(), mh.size());
+    auto tail = ms.mtp_tail(41, 2, 4);
+    check(tail.num_draft == 1 && tail.tokens[0] == 99, "mtp_tail returns the single available continuation despite depth");
+    const int target[2] = {41, 42};
+    const int draft[2] = {41, tail.num_draft > 0 ? tail.tokens[0] : 99};
+    int n_acc = 0;
+    for (int d = 0; d < 2; ++d) {
+        if (target[d] == draft[d]) ++n_acc;
+        else break;
+    }
+    check(n_acc == 1 && target[n_acc] == 42, "greedy MTP+suffix target mismatch rejects overridden draft exactly");
+}
+
 int main() {
     test_suffix_match_tail();
+    test_suffix_bounded_ring();
     test_extended_cost_and_adaptive_k();
     test_chained_kv_ring_non_destructive();
     test_end_to_end_greedy_parity();

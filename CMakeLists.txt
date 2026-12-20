@@ -1,19 +1,44 @@
 cmake_minimum_required(VERSION 3.20)
-project(xe_serve VERSION 0.16.1 LANGUAGES CXX)
+project(xe_serve VERSION 0.17.1 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(CheckCXXCompilerFlag)
 
 option(XE_SERVE_USE_PCH "Use precompiled headers to accelerate C++ builds" ON)
-option(XE_SERVE_USE_CCACHE "Use ccache compiler launcher when available" ON)
+option(XE_SERVE_USE_CCACHE "Use ccache or sccache compiler launcher when available" ON)
 option(XE_SERVE_USE_FAST_LINKER "Use mold or lld linker when available" ON)
+option(XE_SERVE_LTO "Enable interprocedural optimization (LTO) for release builds" OFF)
 
 if(XE_SERVE_USE_CCACHE AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
     find_program(XE_CCACHE_PROGRAM ccache)
     if(XE_CCACHE_PROGRAM)
         set(CMAKE_CXX_COMPILER_LAUNCHER "${XE_CCACHE_PROGRAM}")
         message(STATUS "xe-serve: using ccache (${XE_CCACHE_PROGRAM})")
+    else()
+        find_program(XE_SCCACHE_PROGRAM sccache)
+        if(XE_SCCACHE_PROGRAM)
+            set(CMAKE_CXX_COMPILER_LAUNCHER "${XE_SCCACHE_PROGRAM}")
+            message(STATUS "xe-serve: using sccache (${XE_SCCACHE_PROGRAM})")
+        endif()
+    endif()
+endif()
+
+set(XE_LTO_FLAG "")
+if(XE_SERVE_LTO)
+    check_cxx_compiler_flag("-flto=auto" XE_HAS_FLTO_AUTO)
+    if(XE_HAS_FLTO_AUTO)
+        set(XE_LTO_FLAG "-flto=auto")
+    else()
+        check_cxx_compiler_flag("-flto" XE_HAS_FLTO)
+        if(XE_HAS_FLTO)
+            set(XE_LTO_FLAG "-flto")
+        endif()
+    endif()
+    if(XE_LTO_FLAG)
+        message(STATUS "xe-serve: using LTO (${XE_LTO_FLAG})")
+    else()
+        message(WARNING "xe-serve: XE_SERVE_LTO=ON requested, but compiler does not support -flto")
     endif()
 endif()
 
@@ -68,18 +93,34 @@ set(XE_SERVE_PCH_HEADERS
     <level_zero/ze_api.h>
 )
 
-# Single target avoids Make inter-target barriers; longest TUs are listed first so parallel
-# builds schedule the critical path at t=0.
-add_executable(xe-serve
+# Dedicated -O2 and -Os object libraries give large CLI/HTTP/launcher glue TUs their own
+# matching precompiled headers (zero flag-mismatch overhead and no SKIP_PRECOMPILE_HEADERS).
+add_library(xe_serve_cli_os OBJECT
     src/main.cpp
+)
+target_include_directories(xe_serve_cli_os PRIVATE src)
+target_compile_options(xe_serve_cli_os PRIVATE -Os -Wall -Wextra ${XE_LTO_FLAG})
+
+add_library(xe_serve_http_o2 OBJECT
     src/http_server.cpp
     src/launcher_server.cpp
     src/checkpoint_inspect.cpp
+    src/xecores_bench.cpp
+)
+target_include_directories(xe_serve_http_o2 PRIVATE src)
+target_compile_options(xe_serve_http_o2 PRIVATE -O2 -Wall -Wextra ${XE_LTO_FLAG})
+
+# Longest TUs are listed first so parallel builds schedule the critical path at t=0.
+add_executable(xe-serve
+    $<TARGET_OBJECTS:xe_serve_cli_os>
+    $<TARGET_OBJECTS:xe_serve_http_o2>
     src/qwen4_model.cpp
     src/deepseek_v41_model.cpp
     src/glm5_next_engine.cpp
     src/glm5_next_model.cpp
     src/nemochonk_model.cpp
+    src/muse_glimmer_model.cpp
+    src/muse_glimmer_vision.cpp
     src/gemma4_model.cpp
     src/qwen3_hybrid_model.cpp
     src/nemotron_h_model.cpp
@@ -100,32 +141,23 @@ add_executable(xe-serve
     src/l0_runtime.cpp
 )
 target_include_directories(xe-serve PRIVATE src)
-target_compile_options(xe-serve PRIVATE -O3 -Wall -Wextra)
+target_compile_options(xe-serve PRIVATE -O3 -Wall -Wextra ${XE_LTO_FLAG})
 target_link_libraries(xe-serve PRIVATE ze_loader Threads::Threads)
 if(XE_FAST_LINKER_FLAG)
     target_link_options(xe-serve PRIVATE ${XE_FAST_LINKER_FLAG})
 endif()
+if(XE_LTO_FLAG)
+    target_link_options(xe-serve PRIVATE ${XE_LTO_FLAG})
+endif()
 
-# Hot inference engine TUs stay at -O3 and share the -O3 precompiled header.
-# Large CLI/HTTP/launcher glue TUs use -O2 / -Os (and skip the -O3 PCH so GCC has zero
-# flag-mismatch overhead and they begin compiling immediately at t=0).
+# Hot inference engine TUs share the -O3 PCH; CLI (-Os) and HTTP/launcher (-O2) glue TUs
+# each get a matching PCH so incremental rebuilds of src/main.cpp and src/http_server.cpp
+# skip reparsing STL and Level-Zero headers.
 if(XE_SERVE_USE_PCH)
     target_precompile_headers(xe-serve PRIVATE ${XE_SERVE_PCH_HEADERS})
+    target_precompile_headers(xe_serve_cli_os PRIVATE ${XE_SERVE_PCH_HEADERS})
+    target_precompile_headers(xe_serve_http_o2 PRIVATE ${XE_SERVE_PCH_HEADERS})
 endif()
-set_source_files_properties(
-    src/http_server.cpp
-    src/launcher_server.cpp
-    src/checkpoint_inspect.cpp
-    PROPERTIES
-        COMPILE_OPTIONS "-O2"
-        SKIP_PRECOMPILE_HEADERS ON
-)
-set_source_files_properties(
-    src/main.cpp
-    PROPERTIES
-        COMPILE_OPTIONS "-Os"
-        SKIP_PRECOMPILE_HEADERS ON
-)
 
 # Build commit for --version and /v1/capabilities. Resolved at configure time; outside a git
 # checkout (Docker context, release tarball) src/version.hpp falls back to "unknown".
@@ -142,12 +174,16 @@ if(NOT XE_SERVE_BUILD_COMMIT)
     endif()
 endif()
 if(XE_SERVE_BUILD_COMMIT MATCHES "^[0-9a-f]+$")
-    target_compile_definitions(xe-serve PRIVATE XE_SERVE_BUILD_COMMIT="${XE_SERVE_BUILD_COMMIT}")
+    foreach(_xe_tgt xe-serve xe_serve_cli_os xe_serve_http_o2)
+        target_compile_definitions(${_xe_tgt} PRIVATE XE_SERVE_BUILD_COMMIT="${XE_SERVE_BUILD_COMMIT}")
+    endforeach()
 endif()
 
 option(XE_SERVE_FAULT_INJECT "Test-only fault injection hooks (never for release builds)" OFF)
 if(XE_SERVE_FAULT_INJECT)
-    target_compile_definitions(xe-serve PRIVATE XE_SERVE_FAULT_INJECT)
+    foreach(_xe_tgt xe-serve xe_serve_cli_os xe_serve_http_o2)
+        target_compile_definitions(${_xe_tgt} PRIVATE XE_SERVE_FAULT_INJECT)
+    endforeach()
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen3_tp_gpu.cpp")

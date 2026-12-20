@@ -2,20 +2,28 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 xe-serve contributors
 
-"""Permanent static reliability & ABI gate for xe-serve.
+"""Permanent static reliability, ABI, modularity & hygiene gates for xe-serve.
 
 Catches:
 1. OpenCL macro self-shadowing UB (type var = (var);) after C preprocessing.
-2. OpenCL kernel <-> C++ l0_.launch() argument count mismatches (per-file).
-3. C++ -Wall -Wextra -Wuninitialized warnings across src/*.cpp.
-4. install.sh bash syntax errors.
-5. Private host paths or LAN addresses accidentally leaked into public files.
-6. Async h2d(.data()) host-vector lifetimes.
-7. Docker build context, LICENSE and NOTICE in the runtime image, kernel-file count and version parity.
-8. Every tests/test_*.cpp and tests/test_*.py is run by CI (via tests/cpu_suites.py) or excluded with a reason.
-9. SPDX license header on every tracked source file (fix: python3 tests/add_spdx_headers.py).
-10. VER-019 _decode128 spill-coverage gate across kernels/build_all.sh and src/*.cpp.
-11. xe-core v2 header contract: no vtable outside IDraftPipeline, no model/heavy includes, CPU suite.
+2. Full-surface OpenCL kernel <-> C++ .launch() ABI argument-count check across src/*.{cpp,hpp} (G1, >= 90% coverage).
+3. Duplicate preprocessed __kernel symbol names across distinct kernels/*.cl files (G7).
+4. VER-019 _decode128 spill-coverage gate across kernels/build_all.sh and src/*.cpp.
+5. C++ -Wall -Wextra -Wuninitialized warnings across src/*.cpp.
+6. install.sh bash syntax errors.
+7. Private host paths, LAN addresses, or coding-agent attribution leaked into public files.
+8. Async h2d(.data()) host-vector lifetimes across src/*.{cpp,hpp}.
+9. Zero-sync decode hot-path gate on recorded step bodies and xe-hot-decode regions (G2).
+10. Header modularity & mega-header ratchet budget + qwen4_model.hpp include containment (G6).
+11. Docker build context, LICENSE and NOTICE in the runtime image, kernel-file count and version parity.
+12. Every tests/test_*.cpp and tests/test_*.py is run by CI (via tests/cpu_suites.py) or excluded with a reason.
+13. SPDX license header on every tracked source file (fix: python3 tests/add_spdx_headers.py).
+14. xe-core v2 header contract: no vtable outside IDraftPipeline, no model/heavy includes, CPU suite.
+15. Doc CLI flag & XE_* environment-variable parity against src/ and tools/.
+16. Release claim, kernel-pack SHA parity, VRAM-cap provenance & release bench version-tuple ordering.
+17. Concise evergreen README.md, translations, docs/CASCADIA.md & issue-template onboarding hygiene.
+18. Intel IGC dot_acc_sat non-uniform uchar4 constant miscompile hazard.
+19. Intel IGC intel_sub_group_2d_block_{write,read} vector-pointer cast miscompile hazard (libigc2 2.28.4 / ze_info 1.73).
 """
 import ast
 import glob
@@ -46,39 +54,455 @@ def check_macro_self_shadowing():
     print("[PASS] OpenCL preprocessed macro self-shadowing check (0 issues across all kernels/*.cl)")
 
 
-def check_kernel_abi():
+_CL_KERNEL_CACHE = None
+
+
+def _collect_cl_kernels():
+    """Preprocess all kernels/*.cl across every TARGETS -D flag set (cached per process)."""
+    global _CL_KERNEL_CACHE
+    if _CL_KERNEL_CACHE is not None:
+        return _CL_KERNEL_CACHE
     k_sigs = {}
+    by_file = {}
     cl_flags = {}
     for _stem, cl_file, opts, *_ in _parse_build_all_targets():
         defs = [tok for tok in opts.split() if tok.startswith("-D")]
         cl_flags.setdefault(cl_file, set()).add(tuple(defs))
     for path in sorted(glob.glob(f"{ROOT}/kernels/*.cl")):
         bn = os.path.basename(path)
-        flag_sets = cl_flags.get(bn, {()})
-        for defs in sorted(flag_sets):
+        file_kernels = set()
+        for defs in sorted(cl_flags.get(bn, {()})):
             r = subprocess.run(["gcc", "-E", "-P", "-x", "c", *defs, path], capture_output=True, text=True)
+            if r.returncode != 0:
+                raise AssertionError(f"gcc preprocessing failed for {bn} ({defs}): {r.stderr[-500:]}")
             for m in re.finditer(r"\b(?:__)?kernel\s+void\s+([A-Za-z_]\w*)\s*\(([^)]*)\)", r.stdout):
                 args = [a.strip() for a in m.group(2).split(",") if a.strip()]
                 k_sigs[m.group(1)] = (bn, len(args))
-    mismatches = []
+                file_kernels.add(m.group(1))
+        by_file[bn] = sorted(file_kernels)
+    _CL_KERNEL_CACHE = (k_sigs, by_file)
+    return _CL_KERNEL_CACHE
+
+
+def check_duplicate_cl_kernels():
+    """G7: verify zero preprocessed __kernel symbol names collide across distinct kernels/*.cl files."""
+    k_sigs, by_file = _collect_cl_kernels()
+    seen = {}
+    collisions = []
+    for bn, knames in sorted(by_file.items()):
+        for kn in knames:
+            if kn in seen and seen[kn] != bn:
+                collisions.append((kn, seen[kn], bn))
+            else:
+                seen[kn] = bn
+    if collisions:
+        raise AssertionError(f"Duplicate preprocessed __kernel names across distinct .cl files: {collisions[:30]}")
+    print(f"[PASS] G7 OpenCL duplicate __kernel symbol check ({len(k_sigs)} unique kernels across {len(by_file)} .cl files, 0 collisions)")
+
+
+def _src_family(bn):
+    for prefix, fam in (
+        ("deepseek_v41", "dsv41"),
+        ("dsv41", "dsv41"),
+        ("glm5", "glm5"),
+        ("nemochonk", "nemochonk"),
+        ("qwen4", "qwen4"),
+        ("qwen3", "qwen3"),
+        ("gemma4", "gemma4"),
+        ("nemotron_h", "nemotron_h"),
+        ("inkling2", "inkling2"),
+        ("llama", "llama"),
+        ("exl3", "exl3"),
+    ):
+        if bn.startswith(prefix):
+            return fam
+    return bn
+
+
+def _extract_brace_block(txt, open_pos):
+    depth = 0
+    for i in range(open_pos, len(txt)):
+        ch = txt[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return txt[open_pos : i + 1], i + 1
+    return "", open_pos
+
+
+def _split_top_level(expr, sep=","):
+    parts, cur, depth = [], [], 0
+    for ch in expr:
+        if ch in "([{":
+            depth += 1
+            cur.append(ch)
+        elif ch in ")]}":
+            depth -= 1
+            cur.append(ch)
+        elif ch == sep and depth == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur).strip())
+    return parts
+
+
+def check_kernel_abi():
+    """G1: full-surface OpenCL <-> C++ kernel ABI check across src/*.cpp and src/*.hpp."""
+    k_sigs, _ = _collect_cl_kernels()
+
+    src_paths = sorted(glob.glob(f"{ROOT}/src/*.cpp") + glob.glob(f"{ROOT}/src/*.hpp"))
+    texts = {}
+    for path in src_paths:
+        texts[os.path.basename(path)] = strip_cpp_comments(open(path).read())
+
+    # Pass 1: gather per-file, family-scoped, and struct-typed kernel handle maps.
+    file_kmap = {}
+    file_amap = {}
+    file_tail_kmap = {}
+    file_tail_amap = {}
+    file_selectors = {}
+    family_member_kmap = {}
+    family_arr_kmap = {}
+    global_k_member_map = {}
+    global_k_arr_map = {}
+    struct_field_kmap = {}
+    struct_field_amap = {}
     missing_literals = []
-    checked = 0
-    for path in sorted(glob.glob(f"{ROOT}/src/*.cpp") + glob.glob(f"{ROOT}/src/*.hpp")):
-        bn = os.path.basename(path)
-        txt = open(path).read()
-        txt_nc = re.sub(r"//.*", "", txt)
-        txt_nc = re.sub(r"/\*.*?\*/", "", txt_nc, flags=re.S)
-        k_map = {}
-        for m in re.finditer(r"(\w+(?:\[\w+\])?)\s*=\s*(?:l0_|rt_|rt|l0)(?:\.|->)(?:try_)?get_kernel\s*\([^,]+,\s*\"([^\"]+)\"", txt_nc):
-            k_map[m.group(1)] = m.group(2)
-        for m in re.finditer(r"\b(?:try_)?get_kernel\s*\([^,\n]+,\s*\"([A-Za-z0-9_]+)\"\s*\)", txt_nc):
+
+    lhs_pat = r"([A-Za-z_][\w.]*(?:\[[^\]]+\])?)"
+    rt_pat = r"(?:[A-Za-z_]\w*(?:\.|->))?(?:l0_|rt_|rt|l0)(?:\.|->)"
+
+    for bn, nc in texts.items():
+        fam = _src_family(bn)
+        kmap, amap = {}, {}
+        tail_kmap, tail_amap = {}, {}
+
+        # Verify every literal get_kernel / try_get_kernel name exists in kernels/*.cl.
+        for m in re.finditer(r'\b(?:try_)?get_kernel\s*\([^,\n]+,\s*"([A-Za-z0-9_]+)"\s*\)', nc):
             if m.group(1) not in k_sigs:
-                ln = txt_nc[: m.start()].count("\n") + 1
+                ln = nc[: m.start()].count("\n") + 1
                 missing_literals.append((bn, ln, m.group(1)))
-        for m in re.finditer(r"(?:l0_|rt_|rt|l0)(?:\.|->)launch\s*\(", txt_nc):
+
+        # Map local variable types for known kernel structs (e.g. Dsv41MoePrefillKernels kp;).
+        var_struct_type = {}
+        for m in re.finditer(r"\b([A-Z]\w*Kernels)\s*(?:const\s*)?[&*]?\s*(\w+)\b", nc):
+            var_struct_type[m.group(2)] = m.group(1)
+
+        # String literal constants and prefix-concatenated string locals (kept positional so reused `nm` locals never collide).
+        str_exact_defs = []
+        str_prefix_defs = []
+        for m in re.finditer(r'\b(?:const\s+char\s*\*|constexpr\s+const\s+char\s*\*|(?:const\s+)?std::string)\s+(\w+)\s*=\s*"([A-Za-z0-9_]+)"\s*;', nc):
+            str_exact_defs.append((m.start(), m.group(1), m.group(2)))
+        for m in re.finditer(r'\b(?:const\s+)?std::string\s+(\w+)\s*=\s*(?:std::string\s*\(\s*)?"([A-Za-z0-9_]+)"\s*\)?\s*\+', nc):
+            str_prefix_defs.append((m.start(), m.group(1), m.group(2)))
+
+        def nearest_str(defs_list, vn, pos, max_dist=1000000):
+            best = None
+            for dpos, dname, dval in defs_list:
+                if dname == vn and dpos < pos and pos - dpos <= max_dist:
+                    best = dval
+            return best
+
+        # Local lambda wrappers (1- or 2-arg get_kernel helpers, and 2-arg kernel selectors like kd(k256, k128)).
+        wrappers_1arg = set()
+        wrappers_2arg = set()
+        selectors_2arg = set()
+        for m in re.finditer(r"\bauto\s+(\w+)\s*=\s*\[[^\]]*\]\s*\(([^)]*)\)\s*(?:->\s*[^{]+)?\{", nc):
+            wname = m.group(1)
+            params = [p.strip() for p in m.group(2).split(",") if p.strip()]
+            body, _ = _extract_brace_block(nc, m.end() - 1)
+            if re.search(r"\b(?:try_)?get_kernel\s*\(", body):
+                if len(params) == 1:
+                    wrappers_1arg.add(wname)
+                elif len(params) == 2:
+                    wrappers_2arg.add(wname)
+            elif len(params) == 2 and all("ze_kernel_handle_t" in p for p in params):
+                selectors_2arg.add(wname)
+        file_selectors[bn] = selectors_2arg
+
+        def reg(lhs, knames):
+            if not knames:
+                return
+            lhs = lhs.strip()
+            m_arr = re.fullmatch(r"([A-Za-z_][\w.]*)\s*\[[^\]]*\]", lhs)
+            if m_arr:
+                base = m_arr.group(1)
+                amap.setdefault(base, set()).update(knames)
+                tail = base.split(".")[-1]
+                tail_amap.setdefault(tail, set()).update(knames)
+                family_arr_kmap.setdefault((fam, tail), set()).update(knames)
+                if tail.startswith("k_") and tail.endswith("_"):
+                    global_k_arr_map.setdefault(tail, set()).update(knames)
+                if "." in base:
+                    obj, fld = base.split(".", 1)
+                    st = var_struct_type.get(obj)
+                    if st:
+                        struct_field_amap.setdefault((st, fld), set()).update(knames)
+            else:
+                kmap.setdefault(lhs, set()).update(knames)
+                tail = lhs.split(".")[-1]
+                tail_kmap.setdefault(tail, set()).update(knames)
+                family_member_kmap.setdefault((fam, tail), set()).update(knames)
+                if tail.startswith("k_") and tail.endswith("_"):
+                    global_k_member_map.setdefault(tail, set()).update(knames)
+                if "." in lhs:
+                    obj, fld = lhs.split(".", 1)
+                    st = var_struct_type.get(obj)
+                    if st:
+                        struct_field_kmap.setdefault((st, fld), set()).update(knames)
+
+        def match_prefix(pref):
+            direct = {k for k in k_sigs if k.startswith(pref) and "_" not in k[len(pref):]}
+            return direct if direct else {k for k in k_sigs if k.startswith(pref)}
+
+        # Pattern 1: direct or zero_spill-wrapped get_kernel(..., "exact")
+        for m in re.finditer(
+            lhs_pat + r'\s*=\s*(?:(?:assert_)?zero_spill\s*\(\s*)?' + rt_pat
+            + r'(?:try_)?get_kernel\s*\([^,;]+,\s*"([A-Za-z0-9_]+)"\s*\)',
+            nc,
+        ):
+            reg(m.group(1), {m.group(2)})
+
+        # Pattern 2: direct or zero_spill-wrapped get_kernel(..., "prefix" + ...)
+        for m in re.finditer(
+            lhs_pat + r'\s*=\s*(?:(?:assert_)?zero_spill\s*\(\s*)?' + rt_pat
+            + r'(?:try_)?get_kernel\s*\([^,;]+,\s*(?:std::string\s*\(\s*)?"([A-Za-z0-9_]+)"\s*\)?\s*\+',
+            nc,
+        ):
+            reg(m.group(1), match_prefix(m.group(2)))
+
+        # Pattern 3: direct or zero_spill-wrapped get_kernel(..., str_var)
+        if str_exact_defs or str_prefix_defs:
+            for m in re.finditer(
+                lhs_pat + r"\s*=\s*(?:(?:assert_)?zero_spill\s*\(\s*)?" + rt_pat
+                + r"(?:try_)?get_kernel\s*\([^,;]+,\s*(?:std::string\s*\(\s*)?([A-Za-z_]\w*)\s*\)?\s*\)",
+                nc,
+            ):
+                vn = m.group(2)
+                ex = nearest_str(str_exact_defs, vn, m.start())
+                if ex:
+                    reg(m.group(1), {ex})
+                else:
+                    pref = nearest_str(str_prefix_defs, vn, m.start(), max_dist=1200)
+                    if pref:
+                        reg(m.group(1), match_prefix(pref))
+
+        # Pattern 4: 1-arg lambda wrappers: lhs = kg("name") or lhs = kd128_try(kVar)
+        if wrappers_1arg:
+            wpat = "|".join(re.escape(w) for w in sorted(wrappers_1arg))
+            for m in re.finditer(
+                lhs_pat + r'\s*=\s*(?:' + wpat + r')\s*\(\s*(?:"([A-Za-z0-9_]+)"|([A-Za-z_]\w*))\s*\)',
+                nc,
+            ):
+                kn = m.group(2) or (nearest_str(str_exact_defs, m.group(3), m.start()) if m.group(3) else None)
+                if kn:
+                    reg(m.group(1), {kn})
+            for m in re.finditer(
+                lhs_pat + r'\s*=\s*(?:' + wpat + r')\s*\(\s*(?:std::string\s*\(\s*)?"([A-Za-z0-9_]+)"\s*\)?\s*\+',
+                nc,
+            ):
+                reg(m.group(1), match_prefix(m.group(2)))
+
+        # Pattern 5: 2-arg lambda wrappers: lhs = zero_spill(mod, "name") or zero_spill(mod, "prefix" + ...)
+        if wrappers_2arg:
+            wpat = "|".join(re.escape(w) for w in sorted(wrappers_2arg))
+            for m in re.finditer(
+                lhs_pat + r'\s*=\s*(?:' + wpat + r')\s*\([^,;]+,\s*"([A-Za-z0-9_]+)"\s*\)',
+                nc,
+            ):
+                reg(m.group(1), {m.group(2)})
+            for m in re.finditer(
+                lhs_pat + r'\s*=\s*(?:' + wpat + r')\s*\([^,;]+,\s*(?:std::string\s*\(\s*)?"([A-Za-z0-9_]+)"\s*\)?\s*\+',
+                nc,
+            ):
+                reg(m.group(1), match_prefix(m.group(2)))
+
+        # Pattern 6: field propagation for known kernel structs (e.g. kp.gemm = k_dp_gemm_grp_; or kp.actq = exk.moe_actq;)
+        for obj, st in var_struct_type.items():
+            for m in re.finditer(r"\b" + re.escape(obj) + r"\.(\w+)\s*=\s*([^;]+);", nc):
+                fld, rhs = m.group(1), m.group(2).strip()
+                if rhs in kmap:
+                    struct_field_kmap.setdefault((st, fld), set()).update(kmap[rhs])
+                elif rhs in amap:
+                    struct_field_amap.setdefault((st, fld), set()).update(amap[rhs])
+                elif "." in rhs:
+                    rtail = rhs.split(".")[-1]
+                    if rtail in tail_kmap:
+                        struct_field_kmap.setdefault((st, fld), set()).update(tail_kmap[rtail])
+                    elif rtail in tail_amap:
+                        struct_field_amap.setdefault((st, fld), set()).update(tail_amap[rtail])
+                km_lit = re.fullmatch(r'K\("(\w+)"\)', rhs)
+                if km_lit:
+                    struct_field_kmap.setdefault((st, fld), set()).add(km_lit.group(1))
+
+        file_kmap[bn] = kmap
+        file_amap[bn] = amap
+        file_tail_kmap[bn] = tail_kmap
+        file_tail_amap[bn] = tail_amap
+
+    # Pass 2: resolve every static .launch(...) site across src/*.{cpp,hpp}.
+    mismatches = []
+    checked = 0
+    total_launches = 0
+
+    def _same_arity(cands):
+        valid = {kn for kn in cands if kn in k_sigs}
+        if valid and len({k_sigs[kn][1] for kn in valid}) == 1:
+            return valid
+        return set()
+
+    def resolve_expr(bn, expr, local_aliases, var_struct_type):
+        expr = expr.strip()
+        while expr.startswith("(") and expr.endswith(")"):
+            d, ok = 0, True
+            for i, ch in enumerate(expr):
+                if ch == "(":
+                    d += 1
+                elif ch == ")":
+                    d -= 1
+                if d == 0 and i < len(expr) - 1:
+                    ok = False
+                    break
+            if ok:
+                expr = expr[1:-1].strip()
+            else:
+                break
+
+        # Ternary: cond ? a : b (if one side is nullptr/NULL/0, resolve the non-null branch).
+        d, qpos, cpos = 0, -1, -1
+        for i, ch in enumerate(expr):
+            if ch in "([{":
+                d += 1
+            elif ch in ")]}":
+                d -= 1
+            elif d == 0:
+                if ch == "?" and qpos == -1:
+                    qpos = i
+                elif ch == ":" and qpos != -1 and cpos == -1:
+                    cpos = i
+        if qpos != -1 and cpos != -1:
+            e1 = expr[qpos + 1 : cpos].strip()
+            e2 = expr[cpos + 1 :].strip()
+            nulls = {"nullptr", "NULL", "0"}
+            if e1 in nulls:
+                return resolve_expr(bn, e2, local_aliases, var_struct_type)
+            if e2 in nulls:
+                return resolve_expr(bn, e1, local_aliases, var_struct_type)
+            b1 = resolve_expr(bn, e1, local_aliases, var_struct_type)
+            b2 = resolve_expr(bn, e2, local_aliases, var_struct_type)
+            return (b1 | b2) if (b1 and b2) else set()
+
+        # K("name") macro
+        km = re.fullmatch(r'K\("(\w+)"\)', expr)
+        if km:
+            return {km.group(1)}
+
+        # Selector lambda call: kd(k256, k128)
+        m_call = re.fullmatch(r"([A-Za-z_]\w*)\s*\((.+)\)", expr)
+        if m_call and m_call.group(1) in file_selectors.get(bn, set()):
+            cargs = _split_top_level(m_call.group(2))
+            if len(cargs) == 2:
+                b1 = resolve_expr(bn, cargs[0], local_aliases, var_struct_type)
+                b2 = resolve_expr(bn, cargs[1], local_aliases, var_struct_type)
+                return (b1 | b2) if (b1 and b2) else (b1 or b2)
+
+        # Static struct array-helper call: StructKernels::i8_kernel(k.strip, bits2)
+        m_sh = re.fullmatch(r"([A-Z]\w*Kernels)::\w+\s*\(\s*([A-Za-z_][\w.]*)\s*,.*\)", expr)
+        if m_sh:
+            st = m_sh.group(1)
+            fld = m_sh.group(2).split(".")[-1]
+            if (st, fld) in struct_field_amap:
+                return struct_field_amap[(st, fld)]
+
+        # Member helper call: k.dec_kernel(bits2) -> look up struct's dec / dec_b3
+        m_mh = re.fullmatch(r"([A-Za-z_]\w*)\.dec_kernel\s*\(.*\)", expr)
+        if m_mh and m_mh.group(1) in var_struct_type:
+            st = var_struct_type[m_mh.group(1)]
+            cands = set()
+            cands.update(struct_field_amap.get((st, "dec"), set()))
+            cands.update(struct_field_kmap.get((st, "dec_b3"), set()))
+            if cands:
+                return cands
+
+        if expr in local_aliases:
+            return local_aliases[expr]
+
+        fam = _src_family(bn)
+        kmap = file_kmap[bn]
+        amap = file_amap[bn]
+
+        if expr in kmap:
+            return kmap[expr]
+
+        # Indexed array: base[idx]
+        m_arr = re.fullmatch(r"([A-Za-z_][\w.->]*)\s*\[.+\]", expr)
+        if m_arr:
+            base = m_arr.group(1).replace("->", ".")
+            if base in amap:
+                return amap[base]
+            if "." in base:
+                obj, fld = base.split(".", 1)
+                st = var_struct_type.get(obj)
+                if st and (st, fld) in struct_field_amap:
+                    return struct_field_amap[(st, fld)]
+            tail = base.split(".")[-1]
+            if tail in file_tail_amap[bn]:
+                return file_tail_amap[bn][tail]
+            if (fam, tail) in family_arr_kmap:
+                res = _same_arity(family_arr_kmap[(fam, tail)])
+                if res:
+                    return res
+            if tail in global_k_arr_map:
+                res = _same_arity(global_k_arr_map[tail])
+                if res:
+                    return res
+
+        # Member access: obj.field / obj->field
+        norm = expr.replace("->", ".")
+        if norm in kmap:
+            return kmap[norm]
+        if "." in norm:
+            obj, fld = norm.split(".", 1)
+            st = var_struct_type.get(obj)
+            if st and (st, fld) in struct_field_kmap:
+                return struct_field_kmap[(st, fld)]
+            tail = norm.split(".")[-1]
+            if tail in file_tail_kmap[bn]:
+                return file_tail_kmap[bn][tail]
+            if (fam, tail) in family_member_kmap:
+                res = _same_arity(family_member_kmap[(fam, tail)])
+                if res:
+                    return res
+            if tail in global_k_member_map:
+                res = _same_arity(global_k_member_map[tail])
+                if res:
+                    return res
+        else:
+            if (fam, expr) in family_member_kmap:
+                res = _same_arity(family_member_kmap[(fam, expr)])
+                if res:
+                    return res
+            if expr in global_k_member_map:
+                res = _same_arity(global_k_member_map[expr])
+                if res:
+                    return res
+        return set()
+
+    for bn, nc in texts.items():
+        var_struct_type = {}
+        for m in re.finditer(r"\b([A-Z]\w*Kernels)\s*(?:const\s*)?[&*]?\s*(\w+)\b", nc):
+            var_struct_type[m.group(2)] = m.group(1)
+        local_decls = list(
+            re.finditer(r"\b(?:const\s+)?(?:ze_kernel_handle_t|auto)\s+(\w+)\s*=\s*([^;]+);", nc)
+        )
+        for m in re.finditer(rt_pat + r"launch\s*\(", nc):
             pos, depth, cur, args = m.end(), 1, [], []
-            while pos < len(txt_nc) and depth > 0:
-                ch = txt_nc[pos]
+            while pos < len(nc) and depth > 0:
+                ch = nc[pos]
                 if ch in "([{":
                     depth += 1
                     cur.append(ch)
@@ -95,21 +519,38 @@ def check_kernel_abi():
                     cur.append(ch)
                 pos += 1
             if len(args) >= 7:
+                total_launches += 1
                 kh = args[0].strip()
                 n_kargs = len(args) - 7
-                km = re.fullmatch(r'K\("(\w+)"\)', kh)
-                kname = km.group(1) if km else k_map.get(kh)
-                if kname and kname in k_sigs:
+                local_aliases = {}
+                for dm in local_decls:
+                    if m.start() - 8000 <= dm.start() < m.start():
+                        res = resolve_expr(bn, dm.group(2).strip(), local_aliases, var_struct_type)
+                        if res:
+                            local_aliases[dm.group(1)] = res
+                knames = resolve_expr(bn, kh, local_aliases, var_struct_type)
+                valid_knames = {kn for kn in knames if kn in k_sigs}
+                if valid_knames:
                     checked += 1
-                    kfn, exp_n = k_sigs[kname]
-                    if n_kargs != exp_n:
-                        ln = txt_nc[: m.start()].count("\n") + 1
-                        mismatches.append((bn, ln, kh, kname, kfn, n_kargs, exp_n))
+                    exp_counts = {k_sigs[kn][1] for kn in valid_knames}
+                    if any(c != n_kargs for c in exp_counts):
+                        ln = nc[: m.start()].count("\n") + 1
+                        sample_kn = sorted(valid_knames)[0]
+                        kfn, exp_n = k_sigs[sample_kn]
+                        mismatches.append((bn, ln, kh, sample_kn, kfn, n_kargs, sorted(exp_counts)))
+
+    coverage = (100.0 * checked / total_launches) if total_launches else 0.0
     if missing_literals:
         raise AssertionError(f"Literal get_kernel/try_get_kernel names not found in kernels/*.cl: {missing_literals}")
     if mismatches:
         raise AssertionError(f"Kernel ABI arg-count mismatches: {mismatches}")
-    print(f"[PASS] OpenCL <-> C++ kernel ABI check ({checked} launches verified across {len(k_sigs)} kernels, 0 mismatches, 0 missing literal lookups)")
+    if coverage < 90.0:
+        raise AssertionError(
+            f"G1 kernel ABI verified launch coverage regressed below 90%: {checked}/{total_launches} ({coverage:.1f}%)"
+        )
+    print(
+        f"[PASS] G1 OpenCL <-> C++ kernel ABI check ({checked}/{total_launches} launches = {coverage:.1f}% verified across {len(k_sigs)} kernels, 0 mismatches, 0 missing literal lookups)"
+    )
 
 
 def strip_cpp_comments(txt):
@@ -288,7 +729,9 @@ def check_privacy():
 
 def check_h2d_lifetimes():
     bad = []
-    for p in sorted(glob.glob(f"{ROOT}/src/*.cpp")):
+    scanned = 0
+    for p in sorted(glob.glob(f"{ROOT}/src/*.cpp") + glob.glob(f"{ROOT}/src/*.hpp")):
+        scanned += 1
         lines = open(p).read().splitlines()
         for i, l in enumerate(lines, 1):
             if "h2d(" in l and ".data()" in l:
@@ -312,7 +755,151 @@ def check_h2d_lifetimes():
                     bad.append(f"{os.path.basename(p)}:{i}: {l.strip()}")
     if bad:
         raise AssertionError("Unsynced async h2d(.data()) local-vector upload(s):\n  " + "\n  ".join(bad))
-    print("[PASS] Async h2d(.data()) lifetime check (0 unsynced local-vector DMA uploads)")
+    print(f"[PASS] Async h2d(.data()) lifetime check (0 unsynced local-vector DMA uploads across {scanned} src/*.{{cpp,hpp}} files)")
+
+
+def _blank_cpp_comments_and_strings(txt):
+    """Replace comment and string/char literal contents with spaces while preserving exact length & newlines."""
+    return re.sub(
+        r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+        lambda m: "".join("\n" if c == "\n" else " " for c in m.group(0)),
+        txt,
+    )
+
+
+def check_hot_decode_no_sync():
+    """G2: reject unguarded host sync() calls inside recorded decode step bodies and xe-hot-decode regions."""
+    sync_pat = re.compile(r"(?:\.|->)(?:sync|sync_bcs)\s*\(|zeCommandQueueSynchronize|zeEventHostSynchronize")
+    recorded_step_bodies = (
+        ("gemma4_model.cpp", "Gemma4Engine::enqueue_step_body"),
+        ("inkling2_model.cpp", "Inkling2Engine::encode_forward"),
+        ("llama_model.cpp", "LlamaDenseEngine::enqueue_step_body"),
+        ("nemochonk_model.cpp", "void run_mtp_forward"),
+        ("nemotron_h_model.cpp", "NemotronHEngine::step_body"),
+        ("qwen3_hybrid_model.cpp", "Qwen3HybridEngine::enqueue_step_body"),
+        ("qwen4_model.cpp", "Qwen4Engine::enqueue_step_body"),
+    )
+    bad = []
+    checked_fns = 0
+    for fn, sym in recorded_step_bodies:
+        path = os.path.join(ROOT, "src", fn)
+        if not os.path.isfile(path):
+            continue
+        raw = open(path).read()
+        nc = _blank_cpp_comments_and_strings(raw)
+        m = re.search(r"\b" + re.escape(sym) + r"\s*\(", nc)
+        if not m:
+            continue
+        open_brace = nc.find("{", m.end())
+        if open_brace == -1:
+            continue
+        body_nc, end_brace = _extract_brace_block(nc, open_brace)
+        if not body_nc:
+            continue
+        body = raw[open_brace + 1 : end_brace]
+        checked_fns += 1
+        base_ln = raw[:open_brace].count("\n") + 1
+        body_lines = body.splitlines()
+        for off, line in enumerate(body_lines):
+            code = re.sub(r"//.*", "", line)
+            if not sync_pat.search(code):
+                continue
+            if "xe-sync-ok:" in line:
+                continue
+            # Allow profiling-only sync inside an explicit `if (!profile_enabled_) return;` guard.
+            prev_ctx = "\n".join(body_lines[max(0, off - 3) : off + 1])
+            if "profile_enabled_" in prev_ctx or "XE_SERVE_TS_PROFILE" in prev_ctx:
+                continue
+            bad.append(f"{fn}:{base_ln + off} ({sym}): unguarded host sync in hot decode body: {line.strip()[:120]}")
+
+    # Also enforce explicit `// xe-hot-decode-begin` ... `// xe-hot-decode-end` blocks across all src/*.{cpp,hpp}.
+    annotated_regions = 0
+    for p in sorted(glob.glob(f"{ROOT}/src/*.cpp") + glob.glob(f"{ROOT}/src/*.hpp")):
+        bn = os.path.basename(p)
+        in_hot = False
+        for ln, line in enumerate(open(p).read().splitlines(), 1):
+            if "xe-hot-decode-begin" in line:
+                in_hot = True
+                annotated_regions += 1
+                continue
+            if "xe-hot-decode-end" in line:
+                in_hot = False
+                continue
+            if in_hot and "xe-sync-ok:" not in line:
+                code = re.sub(r"//.*", "", line)
+                if sync_pat.search(code):
+                    bad.append(f"{bn}:{ln}: unguarded host sync in xe-hot-decode region: {line.strip()[:120]}")
+
+    if checked_fns != len(recorded_step_bodies):
+        raise AssertionError(
+            f"G2 hot-decode sync gate matched only {checked_fns}/{len(recorded_step_bodies)} step bodies (gate is blind)"
+        )
+    if bad:
+        raise AssertionError("G2 zero-sync decode hot-path violation(s):\n  " + "\n  ".join(bad[:30]))
+    print(
+        f"[PASS] G2 zero-sync decode hot-path gate ({checked_fns} recorded step bodies + {annotated_regions} annotated regions, 0 unguarded syncs)"
+    )
+
+
+def check_header_modularity_budget():
+    """G6: ratchet header size ceilings (no new src/*.hpp > 900 LOC) and contain #include \"qwen4_model.hpp\"."""
+    max_new_header_lines = 900
+    # Existing >900-line headers grandfathered at baseline + 40 lines slack (can only shrink over time).
+    grandfathered_headers = {
+        "qwen4_model.hpp": 2387 + 40,
+        "qwen4_moe_cpu_cold.hpp": 2138 + 40,
+        "qwen4_nvme_prefix_cache.hpp": 2102 + 40,
+        "hardware_doctor.hpp": 1743 + 40,
+        "qwen4_exl3.hpp": 1575 + 40,
+        "agent_launcher.hpp": 1509 + 40,
+        "dsv41_engram_coalesce.hpp": 1271 + 40,
+        "deepseek_v41_model.hpp": 1199 + 40,
+        "dsv41_async_expert_prefetch.hpp": 1158 + 40,
+        "qwen4_pd_protocol.hpp": 1149 + 40,
+        "qwen4_prefix_cache.hpp": 1484 + 40,
+        "qwen4_moe_tiers.hpp": 1116 + 40,
+        "launcher_catalog.hpp": 1240 + 40,
+        "qwen4_ngram.hpp": 1070 + 40,
+        "exl3_cpu_cold_moe.hpp": 1067 + 40,
+        "qwen4_moe_residency.hpp": 1056 + 40,
+        "xedraft_ar32.hpp": 1025 + 40,
+    }
+    allowed_qwen4_model_includers = {
+        "main.cpp",
+        "qwen4_model.cpp",
+        "qwen4_dflash2.cpp",
+        "qwen3_hybrid_model.cpp",
+        "gemma4_dflash.cpp",
+        "nemotron_h_dflash.cpp",
+    }
+
+    bad = []
+    headers = sorted(glob.glob(f"{ROOT}/src/*.hpp"))
+    for path in headers:
+        bn = os.path.basename(path)
+        n_lines = len(open(path).read().splitlines())
+        limit = grandfathered_headers.get(bn, max_new_header_lines)
+        if n_lines > limit:
+            kind = "grandfathered ceiling" if bn in grandfathered_headers else f"new-header limit ({max_new_header_lines})"
+            bad.append(f"src/{bn}: {n_lines} lines exceeds {kind} of {limit} lines")
+
+    q4_inc_pat = re.compile(r'^\s*#\s*include\s*"qwen4_model\.hpp"', re.M)
+    cpps = sorted(glob.glob(f"{ROOT}/src/*.cpp"))
+    q4_includers = []
+    for path in cpps:
+        bn = os.path.basename(path)
+        code = strip_cpp_comments(open(path).read())
+        if q4_inc_pat.search(code):
+            q4_includers.append(bn)
+            if bn not in allowed_qwen4_model_includers:
+                bad.append(f"src/{bn}: forbidden #include \"qwen4_model.hpp\" (outside grandfathered set)")
+
+    if bad:
+        raise AssertionError("G6 header modularity budget violation(s):\n  " + "\n  ".join(bad[:30]))
+    print(
+        f"[PASS] G6 header modularity budget ({len(headers)} headers within limits, "
+        f"{len(q4_includers)}/{len(cpps)} .cpp files include qwen4_model.hpp)"
+    )
 
 
 def check_docker_and_release_parity():
@@ -548,7 +1135,7 @@ def check_doc_cli_flags_and_env():
             if not m:
                 continue
             prefix = cmd[:m.start()]
-            if re.search(r'--bin\s+\S*$', prefix) or "xe_release_bench.py" in prefix:
+            if re.search(r'--(?:bin|engine)\s+\S*$', prefix) or "xe_release_bench.py" in prefix or "xecores-runner.py" in prefix:
                 continue
             tail = re.split(r'\s(?:&&|\|\||;)\s|`', m.group(1))[0]
             for fl in re.findall(r'(?<![\w-])--([a-z0-9][a-z0-9-]*)', tail):
@@ -764,14 +1351,100 @@ def check_igc_dot_acc_sat_bug():
     print("[PASS] IGC dot_acc_sat non-uniform uchar4 hazard gate")
 
 
+def check_igc_2d_block_vector_ptr_bug():
+    """Block vector-pointer casts on intel_sub_group_2d_block_{write,read}* (IGC 2.28.4 / ze_info 1.73 P0 bug).
+
+    On Intel Battlemage libigc2 2.28.4 (ze_info 1.73), passing `(private ushort*)&vec` (the address of an
+    OpenCL vector such as `ushort8` or `short8`) instead of a scalar C array (`ushort arr[8]`) to
+    `intel_sub_group_2d_block_write_*` silently miscompiles per-lane register layout and corrupts M >= 32
+    prefill outputs (`[tokens] 0 0 0 0` / NaN). Always pass a scalar array (`ushort arr[8]` or `&arr[idx]`).
+    """
+    call_pat = re.compile(r"\b(intel_sub_group_2d_block_(?:write|read)\w*)\s*\(")
+    vec_decl_pat = re.compile(r"\b((?:u?short|u?int|u?char|u?long|float|half)(?:2|3|4|8|16))\s+([^;]+);")
+    arr_decl_pat = re.compile(r"\b(?:u?short|u?int|u?char|u?long|float|half)\s+([A-Za-z_]\w*)\s*\[")
+    bad = []
+    for cl_path in sorted(glob.glob(f"{ROOT}/kernels/*.cl") + glob.glob(f"{ROOT}/kernels/*.h")):
+        txt = open(cl_path).read()
+        lines = txt.splitlines()
+        rel = os.path.relpath(cl_path, ROOT)
+        for m in call_pat.finditer(txt):
+            fn_name = m.group(1)
+            i = m.end() - 1
+            depth = 0
+            end = i
+            while end < len(txt):
+                ch = txt[end]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        end += 1
+                        break
+                end += 1
+            call = txt[m.start():end]
+            line_no = txt.count("\n", 0, m.start()) + 1
+            # Split top-level arguments
+            args = []
+            d = 0
+            cur = []
+            for ch in call[call.find("(") + 1:-1]:
+                if ch == "(":
+                    d += 1
+                elif ch == ")":
+                    d -= 1
+                if ch == "," and d == 0:
+                    args.append("".join(cur).strip())
+                    cur = []
+                else:
+                    cur.append(ch)
+            if cur:
+                args.append("".join(cur).strip())
+            # Value-returning 2d_block_read has 5 args; pointer-taking 2d_block_{write,read} has 6 args.
+            if len(args) < 6:
+                continue
+            tile_arg = re.sub(r"\\\s*\n", " ", args[-1]).strip()
+            # 1. Ban any pointer cast `(private ...)*` or `&ident` without `[...]` array subscript
+            if re.search(r"\(\s*(?:__)?(?:private\s+)?(?:const\s+)?(?:u?short|u?int|u?char|void)\s*\*\s*\)", tile_arg):
+                bad.append(f"{rel}:{line_no}: banned pointer cast `{tile_arg}` in {fn_name} (use scalar array `ushort arr[N]`)")
+                continue
+            if "&" in tile_arg and "[" not in tile_arg:
+                bad.append(f"{rel}:{line_no}: banned address-of scalar/vector `{tile_arg}` in {fn_name} (use scalar array `ushort arr[N]`)")
+                continue
+            # 2. Verify identifier is not declared as an OpenCL vector in the enclosing window
+            ident_m = re.match(r"^[(&\s]*([A-Za-z_]\w*)", tile_arg)
+            if ident_m:
+                ident = ident_m.group(1)
+                ctx = "\n".join(lines[max(0, line_no - 35):line_no])
+                # Closest declaration before line_no wins (handles inner array shadowing outer vector)
+                last_vec = None
+                for dm in vec_decl_pat.finditer(ctx):
+                    vtype, decls = dm.group(1), dm.group(2)
+                    names = [x.split("=")[0].strip().lstrip("*") for x in decls.split(",")]
+                    if ident in names:
+                        last_vec = (dm.start(), vtype)
+                last_arr = None
+                for am in arr_decl_pat.finditer(ctx):
+                    if am.group(1) == ident:
+                        last_arr = am.start()
+                if last_vec is not None and (last_arr is None or last_vec[0] > last_arr):
+                    bad.append(f"{rel}:{line_no}: vector `{last_vec[1]} {ident}` passed to {fn_name} (use scalar array)")
+    if bad:
+        raise AssertionError("IGC 2D block read/write vector-pointer miscompile hazard detected:\n  " + "\n  ".join(bad))
+    print("[PASS] IGC intel_sub_group_2d_block_{write,read} scalar-array argument gate")
+
+
 if __name__ == "__main__":
     check_macro_self_shadowing()
     check_kernel_abi()
+    check_duplicate_cl_kernels()
     check_decode128_spill_coverage()
     check_cpp_warnings()
     check_install_sh()
     check_privacy()
     check_h2d_lifetimes()
+    check_hot_decode_no_sync()
+    check_header_modularity_budget()
     check_docker_and_release_parity()
     check_tests_wired_into_ci()
     check_spdx_headers()
@@ -780,4 +1453,5 @@ if __name__ == "__main__":
     check_release_claim_and_sha_hygiene()
     check_readme_hygiene()
     check_igc_dot_acc_sat_bug()
+    check_igc_2d_block_vector_ptr_bug()
     print("ALL STATIC STABILITY GATES PASSED!")

@@ -27,20 +27,33 @@
 namespace xe2 {
 
 // Storage format of the QSA KV cache (--kv-quant).
-enum class Q4KvQuant { Bf16, Int8, Int4, Manifold2b, Manifold3b, Manifold4b, Manifold5b };
+enum class Q4KvQuant { Bf16, Int8, Int4, Manifold2b, ManifoldS4d2b, Manifold3b, Manifold4b, Manifold5b };
 
 constexpr bool q4_kv_is_manifold(Q4KvQuant quant) {
-    return quant == Q4KvQuant::Manifold2b || quant == Q4KvQuant::Manifold3b ||
-           quant == Q4KvQuant::Manifold4b || quant == Q4KvQuant::Manifold5b;
+    return quant == Q4KvQuant::Manifold2b || quant == Q4KvQuant::ManifoldS4d2b ||
+           quant == Q4KvQuant::Manifold3b || quant == Q4KvQuant::Manifold4b ||
+           quant == Q4KvQuant::Manifold5b;
 }
 
 constexpr int q4_kv_manifold_bits(Q4KvQuant quant) {
     switch (quant) {
-        case Q4KvQuant::Manifold2b: return 2;
+        case Q4KvQuant::Manifold2b:
+        case Q4KvQuant::ManifoldS4d2b: return 2;
         case Q4KvQuant::Manifold3b: return 3;
         case Q4KvQuant::Manifold4b: return 4;
         case Q4KvQuant::Manifold5b: return 5;
         default: return 0;
+    }
+}
+
+constexpr const char* q4_kv_manifold_suffix(Q4KvQuant quant) {
+    switch (quant) {
+        case Q4KvQuant::Manifold2b:    return "2";
+        case Q4KvQuant::ManifoldS4d2b: return "s4d2";
+        case Q4KvQuant::Manifold3b:    return "3";
+        case Q4KvQuant::Manifold4b:    return "4";
+        case Q4KvQuant::Manifold5b:    return "5";
+        default: return "";
     }
 }
 
@@ -54,7 +67,8 @@ constexpr Q4KvRow q4_kv_row(Q4KvQuant quant, int head_dim) {
     switch (quant) {
         case Q4KvQuant::Int8:       return {(size_t)head_dim, sizeof(float)};                                // one FP32 per head
         case Q4KvQuant::Int4:       return {(size_t)head_dim / 2, (size_t)head_dim / 32 * sizeof(uint16_t)}; // one FP16 per 32 dims
-        case Q4KvQuant::Manifold2b: return {(size_t)head_dim / 4, sizeof(float)};                            // 64 B + 4 B FP32 scale
+        case Q4KvQuant::Manifold2b:
+        case Q4KvQuant::ManifoldS4d2b: return {(size_t)head_dim / 4, sizeof(float)};                         // 64 B + 4 B FP32 scale
         case Q4KvQuant::Manifold3b: return {(size_t)head_dim * 3 / 8, sizeof(float)};                        // 96 B + 4 B FP32 scale
         case Q4KvQuant::Manifold4b: return {(size_t)head_dim / 2, sizeof(float)};                            // 128 B + 4 B FP32 scale
         case Q4KvQuant::Manifold5b: return {(size_t)head_dim * 5 / 8, sizeof(float)};                        // 160 B + 4 B FP32 scale
@@ -65,12 +79,13 @@ constexpr Q4KvRow q4_kv_row(Q4KvQuant quant, int head_dim) {
 
 constexpr const char* q4_kv_quant_name(Q4KvQuant quant) {
     switch (quant) {
-        case Q4KvQuant::Int8:       return "int8";
-        case Q4KvQuant::Int4:       return "int4";
-        case Q4KvQuant::Manifold2b: return "manifold_2b";
-        case Q4KvQuant::Manifold3b: return "manifold_3b";
-        case Q4KvQuant::Manifold4b: return "manifold_4b";
-        case Q4KvQuant::Manifold5b: return "manifold_5b";
+        case Q4KvQuant::Int8:          return "int8";
+        case Q4KvQuant::Int4:          return "int4";
+        case Q4KvQuant::Manifold2b:    return "manifold_2b";
+        case Q4KvQuant::ManifoldS4d2b: return "manifold_s4d2b";
+        case Q4KvQuant::Manifold3b:    return "manifold_3b";
+        case Q4KvQuant::Manifold4b:    return "manifold_4b";
+        case Q4KvQuant::Manifold5b:    return "manifold_5b";
         case Q4KvQuant::Bf16: break;
     }
     return "bf16";
@@ -79,13 +94,14 @@ constexpr const char* q4_kv_quant_name(Q4KvQuant quant) {
 // Serialized format codes. Explicit, so reordering the enum cannot silently change what a stored snapshot means.
 constexpr uint8_t q4_kv_quant_wire(Q4KvQuant quant) {
     switch (quant) {
-        case Q4KvQuant::Bf16:       return 0;
-        case Q4KvQuant::Int8:       return 1;
-        case Q4KvQuant::Int4:       return 2;
-        case Q4KvQuant::Manifold2b: return 3;
-        case Q4KvQuant::Manifold3b: return 4;
-        case Q4KvQuant::Manifold4b: return 5;
-        case Q4KvQuant::Manifold5b: return 6;
+        case Q4KvQuant::Bf16:          return 0;
+        case Q4KvQuant::Int8:          return 1;
+        case Q4KvQuant::Int4:          return 2;
+        case Q4KvQuant::Manifold2b:    return 3;
+        case Q4KvQuant::Manifold3b:    return 4;
+        case Q4KvQuant::Manifold4b:    return 5;
+        case Q4KvQuant::Manifold5b:    return 6;
+        case Q4KvQuant::ManifoldS4d2b: return 7;
     }
     return 0xFF;
 }
@@ -99,6 +115,7 @@ constexpr std::optional<Q4KvQuant> q4_kv_quant_from_wire(uint8_t code) {
         case 4: return Q4KvQuant::Manifold3b;
         case 5: return Q4KvQuant::Manifold4b;
         case 6: return Q4KvQuant::Manifold5b;
+        case 7: return Q4KvQuant::ManifoldS4d2b;
         default: return std::nullopt;
     }
 }
@@ -147,10 +164,10 @@ static_assert(q4_kv_row(kQ4KvLayoutKInt8VM4b.k_quant, 256).scale == q4_kv_row(kQ
 inline Q4KvLayout q4_kv_layout_from_cli(const std::string& s) {
     if (s == "k8v4" || s == "asym") return kQ4KvLayoutKInt8VM4b;
     for (Q4KvQuant q : {Q4KvQuant::Bf16, Q4KvQuant::Int8, Q4KvQuant::Int4, Q4KvQuant::Manifold2b,
-                        Q4KvQuant::Manifold3b, Q4KvQuant::Manifold4b, Q4KvQuant::Manifold5b}) {
+                        Q4KvQuant::ManifoldS4d2b, Q4KvQuant::Manifold3b, Q4KvQuant::Manifold4b, Q4KvQuant::Manifold5b}) {
         if (s == q4_kv_quant_name(q)) return Q4KvLayout::symmetric(q);
     }
-    throw std::runtime_error("--kv-quant must be bf16, int8, int4, manifold_2b, manifold_3b, manifold_4b, manifold_5b "
+    throw std::runtime_error("--kv-quant must be bf16, int8, int4, manifold_2b, manifold_s4d2b, manifold_3b, manifold_4b, manifold_5b "
                              "or k8v4 (got " + s + ")");
 }
 

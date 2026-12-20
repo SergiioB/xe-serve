@@ -13,8 +13,10 @@
 #include "kv_pool_admission.hpp"
 
 #include <cstdint>
+#include <climits>
 #include <cstdio>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <random>
 #include <string>
@@ -244,6 +246,56 @@ int main() {
               "message names chunks needed, chunks free and the largest request");
     }
 
+
+    // Rolling admission targets: strict keeps the historical full-envelope reservation, rolling uses the
+    // 2K horizon, retains a high-water mark until nearly reached, and clamps oversized max_tokens safely.
+    check(xe2::kv_admit_mode(nullptr) == xe2::KvAdmitMode::Rolling && xe2::kv_admit_mode("0") == xe2::KvAdmitMode::Rolling &&
+          xe2::kv_admit_mode("1") == xe2::KvAdmitMode::Strict, "XE_KV_ADMIT_STRICT defaults to rolling and parses 0/1");
+    bool bad_env = false;
+    try { (void)xe2::kv_admit_mode("yes"); } catch (const std::invalid_argument&) { bad_env = true; }
+    check(bad_env, "malformed XE_KV_ADMIT_STRICT is rejected");
+    check(xe2::kv_admit_target(xe2::KvAdmitMode::Strict, 128, INT_MAX, 4096, 128) == 4096,
+          "strict target is the full sequence envelope even for INT_MAX max_tokens");
+    check(xe2::kv_admit_target(xe2::KvAdmitMode::Rolling, 128, INT_MAX, 4096, 128) == 2176,
+          "rolling target initially reserves prompt plus a 2048-token horizon");
+    check(xe2::kv_admit_target(xe2::KvAdmitMode::Rolling, 128, 10000, 4096, 3000, 2048) == 4096,
+          "rolling target grows to the sequence limit after the watermark");
+    check(xe2::kv_admit_target(xe2::KvAdmitMode::Rolling, 128, 10000, 10000, 1000, 4096) == 4096,
+          "rolling keeps a distant reserved watermark");
+    check(xe2::kv_admit_target(xe2::KvAdmitMode::Rolling, 128, 10000, 10000, 4070, 4096) == 6118,
+          "rolling advances within 32 tokens of the watermark");
+    check(xe2::kv_admit_target(xe2::KvAdmitMode::Rolling, 128, 100, 10000, 4070, 4096) == 228,
+          "rolling never grows past prompt plus clamped generation");
+
+    // Thirty-two short concurrent requests with absurdly large requested max_tokens fit under rolling
+    // admission using the real chunk-exact commit shape, while strict full-envelope admission cannot fit.
+    {
+        const int rolling_target = xe2::kv_admit_target(xe2::KvAdmitMode::Rolling, 128, INT_MAX, 8192, 128);
+        const int strict_target = xe2::kv_admit_target(xe2::KvAdmitMode::Strict, 128, INT_MAX, 8192, 128);
+        const uint64_t rolling_need = xe2::kv_slot_commit_chunks(bf16, {}, (uint64_t)rolling_target, kChunk);
+        const uint64_t strict_need = xe2::kv_slot_commit_chunks(bf16, {}, (uint64_t)strict_target, kChunk);
+        const uint64_t pool_chunks = 32 * rolling_need;
+        check(32 * rolling_need <= pool_chunks && 32 * strict_need > pool_chunks,
+              "32 concurrent short rolling requests fit where strict oversized envelopes cannot");
+        uint64_t committed = 0;
+        int rolling_admitted = 0, strict_admitted = 0;
+        for (int i = 0; i < 32; ++i) {
+            if (xe2::kv_admit(committed, rolling_need, pool_chunks).kind == xe2::KvAdmit::Fits) {
+                committed += rolling_need;
+                ++rolling_admitted;
+            }
+        }
+        committed = 0;
+        for (int i = 0; i < 32; ++i) {
+            if (xe2::kv_admit(committed, strict_need, pool_chunks).kind == xe2::KvAdmit::Fits) {
+                committed += strict_need;
+                ++strict_admitted;
+            }
+        }
+        check(rolling_admitted == 32 && strict_admitted < 32,
+              "kv_admit admits all 32 rolling requests but not the strict envelopes");
+    }
+
     // Shared prefix credit: a live slot keeps the pages it has. Reusing a slot that once held 6,000
     // tokens for a 1,000-token job costs the 6,000-token pages; reusing a 3,000-token slot for 3,500 costs
     // no more than a fresh 3,500-token slot.
@@ -357,6 +409,105 @@ int main() {
         const SimResult r_capped = simulate(pool_capped, jobs_capped, 4096, max_seq);
         check(r_capped.exhausted == 0 && r_capped.finished == 6 && r_capped.peak_running >= 5,
               "Issue #98 fix: --default-max-tokens 32768 admits >=5 concurrent 20K-prompt jobs with 0 exhaustion");
+    }
+
+
+    // Production growth-arbitration seam: reservations grow one watermark at a time, pressure selects the
+    // newest decoder, prefilling jobs are never victims, and a sole active job keeps making progress.
+    {
+        struct GJob {
+            bool prefilling = false;
+            int slot_id = 0;
+            int kv_reserved = 0;
+            int prompt = 1;
+            int pos = 1;
+            int max_tokens = 8192;
+            bool done = false;
+        };
+        const int initial = xe2::kv_admit_target(xe2::KvAdmitMode::Rolling, 1, 8192, 8192, 1);
+        const int grown = xe2::kv_admit_target(xe2::KvAdmitMode::Rolling, 1, 8192, 8192, initial);
+        const uint64_t c_initial = xe2::kv_slot_commit_chunks(bf16, {}, (uint64_t)initial, kChunk);
+        const uint64_t c_grown = xe2::kv_slot_commit_chunks(bf16, {}, (uint64_t)grown, kChunk);
+        const uint64_t capacity = c_initial + c_grown;
+        bool double_counted_self = false;
+        auto admit_pool = [&](const std::vector<xe2::KvSlotTarget>& others, const xe2::KvSlotTarget& incoming) {
+            for (const auto& t : others) {
+                if (t.slot_id == incoming.slot_id) double_counted_self = true;
+            }
+            uint64_t committed = 0;
+            for (const auto& t : others) committed += xe2::kv_slot_commit_chunks(bf16, {}, (uint64_t)t.tokens, kChunk);
+            const uint64_t need = xe2::kv_slot_commit_chunks(bf16, {}, (uint64_t)incoming.tokens, kChunk);
+            return xe2::kv_admit(committed, need, capacity);
+        };
+        auto target_of = [](const GJob& j) {
+            return xe2::kv_admit_target(xe2::KvAdmitMode::Rolling, j.prompt, j.max_tokens, 8192, j.pos, j.kv_reserved);
+        };
+        auto a = std::make_shared<GJob>(), b = std::make_shared<GJob>();
+        a->slot_id = 0; b->slot_id = 1;
+        a->kv_reserved = b->kv_reserved = initial;
+        std::vector<std::shared_ptr<GJob>> active{a, b}, parked;
+        a->pos = b->pos = initial;
+        const size_t victim = xe2::kv_growth_victim(active, target_of, admit_pool);
+        check(victim == 1 && active[0]->kv_reserved == grown && active[1]->kv_reserved == initial,
+              "rolling growth pressure parks the newest decoder and preserves the oldest");
+        parked.push_back(active[1]);
+        active.erase(active.begin() + 1);
+
+        int steps = 0;
+        while ((!active.empty() || !parked.empty()) && steps++ < 100) {
+            if (active.empty() && !parked.empty()) {
+                active.push_back(parked.front());
+                parked.erase(parked.begin());
+                active[0]->kv_reserved = target_of(*active[0]);
+            }
+            const size_t v = xe2::kv_growth_victim(active, target_of, admit_pool);
+            if (v != active.size()) {
+                check(active.size() > 1, "one active decoder is never parked by growth pressure");
+                parked.push_back(active[v]);
+                active.erase(active.begin() + (ptrdiff_t)v);
+                continue;
+            }
+            for (size_t i = 0; i < active.size();) {
+                active[i]->pos += 16;
+                if (active[i]->pos >= 2300) {
+                    active[i]->done = true;
+                    active.erase(active.begin() + (ptrdiff_t)i);
+                } else {
+                    ++i;
+                }
+            }
+        }
+        check(steps < 100 && active.empty() && parked.empty() && a->done && b->done,
+              "parked rolling jobs resume one at a time and all complete without exceeding capacity");
+
+        auto pre = std::make_shared<GJob>(), dec = std::make_shared<GJob>();
+        pre->prefilling = true; pre->slot_id = 2; pre->kv_reserved = initial;
+        dec->slot_id = 3; dec->kv_reserved = grown; dec->pos = grown;
+        std::vector<std::shared_ptr<GJob>> mixed{dec, pre};
+        check(xe2::kv_growth_victim(mixed, target_of, admit_pool) == 0,
+              "mixed prefill/decode pressure parks the decoder rather than the prefiller");
+        std::vector<std::shared_ptr<GJob>> only_pre{pre};
+        check(xe2::kv_growth_victim(only_pre, target_of, admit_pool) == only_pre.size(),
+              "growth arbitration never selects a prefilling victim");
+        std::vector<std::shared_ptr<GJob>> single{dec};
+        const int before_single = dec->kv_reserved;
+        check(xe2::kv_growth_victim(single, target_of, admit_pool) == single.size() && dec->kv_reserved > before_single,
+              "one active decoder grows its watermark and remains progress-capable");
+
+        auto rank_admit = [&](const std::vector<xe2::KvSlotTarget>& others, const xe2::KvSlotTarget& incoming) {
+            const auto a0 = admit_pool(others, incoming);
+            const auto a1 = xe2::kv_admit(0, 1, 0); // bottleneck rank: Never
+            return xe2::kv_admit_worse(a0, a1);
+        };
+        std::vector<std::shared_ptr<GJob>> ranks{std::make_shared<GJob>(), std::make_shared<GJob>()};
+        ranks[0]->slot_id = 4; ranks[1]->slot_id = 5;
+        ranks[0]->kv_reserved = ranks[1]->kv_reserved = initial;
+        ranks[0]->pos = ranks[1]->pos = initial;
+        check(xe2::kv_growth_victim(ranks, target_of, rank_admit) == 1,
+              "rank bottleneck through kv_admit_worse selects the newest decoder");
+        check(!double_counted_self, "growth admission excludes the growing slot rather than double-counting it");
+        check(xe2::kv_admit_target(xe2::KvAdmitMode::Strict, 1, 8192, 8192, 1, initial) == 8192,
+              "strict admission target remains the full envelope");
     }
 
     std::printf("%d passed, %d failed\n", passes, failures);

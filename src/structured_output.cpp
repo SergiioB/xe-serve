@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <bitset>
 #include <cmath>
 #include <limits>
@@ -247,6 +248,8 @@ public:
         std::vector<std::pair<int, uint8_t>> entries;
         // Dense: full vocabulary status mask (only for non-free-string states with >kSparseLimit allowed).
         std::vector<uint8_t> dense;
+        std::vector<uint32_t> packed;
+        std::vector<int> conditional;
     };
     static constexpr size_t kSparseLimit = 4096;
     static constexpr size_t kMaxCompactMasks = 4096;
@@ -504,13 +507,15 @@ public:
     std::vector<Edge> edges;
     std::vector<std::string> raw_tokens;
     std::vector<uint8_t> string_body_mask;
+    std::vector<uint32_t> string_body_words;
     std::vector<int> non_string_body_ids;
     std::vector<std::pair<int, std::string>> closing_strings;
     std::vector<std::pair<int, std::string>> reasoning_tails;
     std::unordered_map<int, std::string_view> reasoning_tail_by_id;
 
     explicit StructuredVocabulary(const Tokenizer& tok)
-        : raw_tokens(tok.vocab_size()), string_body_mask(tok.vocab_size()) {
+        : raw_tokens(tok.vocab_size()), string_body_mask(tok.vocab_size()),
+          string_body_words((tok.vocab_size() + 31) / 32, 0) {
         non_string_body_ids.reserve(tok.vocab_size() / 4);
         for (int i = 0; i < (int)tok.vocab_size(); ++i) {
             if (tok.is_special_token(i)) {
@@ -529,6 +534,7 @@ public:
             const int end_of_string = string_token_end(bytes);
             if (end_of_string == 0) {
                 string_body_mask[i] = 1;
+                string_body_words[i >> 5] |= 1u << (i & 31);
             } else {
                 non_string_body_ids.push_back(i);
                 if (end_of_string > 0) closing_strings.emplace_back(i, bytes.substr(end_of_string));
@@ -701,15 +707,24 @@ std::shared_ptr<const JsonGrammar::CachedMask> JsonGrammar::candidates_locked(
         }
     }
     if (is_dense) {
-        if (vc.dense_mask_count >= kMaxDenseMasks) {
-            for (auto it = vc.mask_cache.begin(); it != vc.mask_cache.end();) {
-                if (it->second->kind == CachedMask::Kind::Dense) it = vc.mask_cache.erase(it);
-                else ++it;
+        size_t dense_total = 0;
+        for (const auto& cache : vocab_caches_) dense_total += cache.dense_mask_count;
+        if (dense_total >= kMaxDenseMasks) {
+            for (auto& cache : vocab_caches_) {
+                for (auto it = cache.mask_cache.begin(); it != cache.mask_cache.end();) {
+                    if (it->second->kind == CachedMask::Kind::Dense) it = cache.mask_cache.erase(it);
+                    else ++it;
+                }
+                cache.dense_mask_count = 0;
             }
-            vc.dense_mask_count = 0;
         }
         entry->kind = CachedMask::Kind::Dense;
         entry->dense = std::move(dense);
+        entry->packed.resize((entry->dense.size() + 31) / 32);
+        for (int id = 0; id < (int)entry->dense.size(); ++id) {
+            if (entry->dense[id] == 1) entry->packed[id >> 5] |= 1u << (id & 31);
+            if (entry->dense[id] == 2) entry->conditional.push_back(id);
+        }
         ++vc.dense_mask_count;
     } else {
         entry->kind = CachedMask::Kind::Sparse;
@@ -795,13 +810,21 @@ struct StructuredOutput::State {
     std::string text;
     mutable std::string status2_scratch_;
     int current;
+    std::vector<uint32_t> gpu_base, gpu_words;
+    // A resolved base belongs to one prefix on this request, not merely to its syntax DFA state:
+    // text-dependent schema validation and reasoning suffixes make the same DFA prefix-specific.
+    int gpu_base_vocab = -1;
+    bool gpu_done = false;
+    std::string gpu_joined;
 
     State(std::shared_ptr<const JsonGrammar> g, const Tokenizer& t, std::shared_ptr<const StructuredVocabulary> v,
           bool think, std::string_view end, int start)
         : owner(std::move(g)), grammar(*owner), tok(t),
           vocabulary(v ? std::move(v) : build_structured_vocabulary(t)),
           thinking(think), thinking_start(start), delimiter(end),
-          current(grammar.initial_state()) {}
+          current(grammar.initial_state()),
+          gpu_base((vocabulary->raw_tokens.size() + 31) / 32),
+          gpu_words((vocabulary->raw_tokens.size() + 31) / 32) {}
 
     bool status2_matches(int token, std::unordered_map<std::string_view, bool>& memo) const {
         const std::string_view trimmed = trim_json_ws_right(vocabulary->raw_tokens[token]);
@@ -941,6 +964,7 @@ StructuredOutput::Checkpoint StructuredOutput::save_state() const {
 
 void StructuredOutput::restore_state(const Checkpoint& checkpoint) {
     auto& s = *state_;
+    s.gpu_base_vocab = -1;
     s.thinking = checkpoint.thinking;
     s.thinking_start = checkpoint.thinking_start;
     s.current = checkpoint.current;
@@ -1090,6 +1114,93 @@ void StructuredOutput::mask(float* logits, int size, const std::set<int>& eos) {
         throw std::runtime_error("no valid token can continue the structured response");
 }
 
+GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(int suppressed) {
+    if (state_->thinking) return {GrammarGpuMaskView::Kind::Passthrough, -1, suppressed};
+    return prepare_gpu_bitmask(std::set<int>{}, suppressed);
+}
+
+GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(const std::set<int>& eos, int suppressed, int vocab_size) {
+    using Kind = GrammarGpuMaskView::Kind;
+    auto& s = *state_;
+    const int V = vocab_size > 0 ? vocab_size : (int)s.vocabulary->raw_tokens.size();
+    const size_t words = (static_cast<size_t>(V) + 31) / 32;
+    const auto put = [V](auto& dst, int id, bool allow) {
+        if (id < 0 || id >= V) return;
+        const uint32_t bit = 1u << (id & 31);
+        if (allow) dst[id >> 5] |= bit;
+        else dst[id >> 5] &= ~bit;
+    };
+    if (s.gpu_base_vocab != V) {
+        s.gpu_base_vocab = -1;
+        s.gpu_base.assign(words, s.thinking ? ~0u : 0u);
+        s.gpu_done = false;
+        if (s.thinking) {
+            for (const auto& [id, bytes] : s.vocabulary->reasoning_tails) {
+                if (id >= V) continue;
+                std::string_view span = bytes;
+                if (!s.pending.empty()) {
+                    s.gpu_joined.assign(s.pending).append(bytes);
+                    span = s.gpu_joined;
+                }
+                const auto end = span.find(s.delimiter);
+                if (end != std::string_view::npos && !prefix_is_valid(span.substr(end + s.delimiter.size())))
+                    put(s.gpu_base, id, false);
+            }
+        } else {
+            const auto flags = s.grammar.state_flags(s.current);
+            s.gpu_done = flags.accepting && s.grammar.documents_match(s.text);
+            if (!s.gpu_done || !flags.single_stack) {
+                const auto cm = s.grammar.candidates(s.vocabulary, s.current);
+                const auto copy_base = [&](const auto& packed) {
+                    std::copy_n(packed.begin(), std::min(words, packed.size()), s.gpu_base.begin());
+                };
+                std::unordered_map<std::string_view, bool> doc_memo;
+                const auto allow = [&](int id, uint8_t status) {
+                    if (id < V && (status == 1 || id == s.thinking_start || s.status2_matches(id, doc_memo)))
+                        put(s.gpu_base, id, true);
+                };
+                if (cm->kind == JsonGrammar::CachedMask::Kind::Dense) {
+                    copy_base(cm->packed);
+                    for (int id : cm->conditional) allow(id, 2);
+                } else {
+                    if (cm->kind == JsonGrammar::CachedMask::Kind::FreeString)
+                        copy_base(s.vocabulary->string_body_words);
+                    for (const auto& [id, status] : cm->entries) allow(id, status);
+                }
+                if (s.thinking_start < (int)s.vocabulary->raw_tokens.size()) put(s.gpu_base, s.thinking_start, true);
+            }
+        }
+        if (V & 31) s.gpu_base.back() &= (1u << (V & 31)) - 1u;
+        s.gpu_base_vocab = V;
+    }
+    s.gpu_words = s.gpu_base;
+    for (int id : eos) put(s.gpu_words, id, s.gpu_done);
+    put(s.gpu_words, suppressed, false);
+    int n = 0, last = -1;
+    for (size_t i = 0; i < words; ++i) {
+        const uint32_t word = s.gpu_words[i];
+        if (!word) continue;
+        last = (int)(i * 32 + std::countr_zero(word));
+        n += std::popcount(word);
+        if (!s.thinking && n > 1) break;
+    }
+    if (!n) throw std::runtime_error("no valid token can continue the structured response");
+    if (s.thinking && n > 1 && n >= V - 1) {
+        int veto = -1;
+        if (n == V - 1) {
+            for (size_t i = 0; i < words; ++i) {
+                if (~s.gpu_words[i]) {
+                    veto = (int)(i * 32 + std::countr_zero(~s.gpu_words[i]));
+                    break;
+                }
+            }
+        }
+        return {Kind::Passthrough, -1, veto, nullptr, 0, V};
+    }
+    return {n == 1 ? Kind::ForcedSingle : Kind::Bitmask, n == 1 ? last : -1, suppressed,
+            s.gpu_words.data(), (int)words, V};
+}
+
 bool StructuredOutput::can_jump_forward(bool reports_logprobs) const {
     return !reports_logprobs && !state_->thinking && state_->thinking_start < 0;
 }
@@ -1127,6 +1238,7 @@ void StructuredOutput::commit_forced_run(std::span<const int> tokens, const std:
 
 void StructuredOutput::accept(int token) {
     auto& s = *state_;
+    s.gpu_base_vocab = -1;
     const int thinking_start = std::exchange(s.thinking_start, -1);
     if (thinking_start >= 0 && token == thinking_start) {
         s.thinking = true;

@@ -44,6 +44,7 @@ Tokenizer make_tokenizer() {
 struct Outcome {
     bool ok = false;
     std::string error;
+    std::vector<std::pair<int32_t, float>> bias;
 };
 
 Outcome prepare(const Tokenizer& tok, bool chat, const std::string& logit_bias_json) {
@@ -63,22 +64,37 @@ Outcome prepare(const Tokenizer& tok, bool chat, const std::string& logit_bias_j
     Outcome o;
     o.ok = prepare_openai_request(cfg, tok, JsonParser::parse(body), chat, /*count_only=*/false, p, e);
     o.error = e.message;
+    o.bias = p.greq.sampling.logit_bias;
     return o;
 }
 
 void test_endpoint(const Tokenizer& tok, bool chat, const char* name) {
     const Outcome missing = prepare(tok, chat, "");
-    check(missing.ok, std::string(name) + ": missing logit_bias is accepted (" + missing.error + ")");
+    check(missing.ok && missing.bias.empty(),
+          std::string(name) + ": missing logit_bias is accepted (" + missing.error + ")");
     const Outcome null_bias = prepare(tok, chat, "null");
-    check(null_bias.ok, std::string(name) + ": null logit_bias is accepted (" + null_bias.error + ")");
+    check(null_bias.ok && null_bias.bias.empty(),
+          std::string(name) + ": null logit_bias is accepted (" + null_bias.error + ")");
     const Outcome empty = prepare(tok, chat, "{}");
-    check(empty.ok, std::string(name) + ": empty logit_bias object is accepted (" + empty.error + ")");
-    const Outcome nonempty = prepare(tok, chat, "{\"0\":1.5}");
-    check(!nonempty.ok && nonempty.error == "logit_bias is not supported",
-          std::string(name) + ": non-empty logit_bias fails closed with the contract error");
+    check(empty.ok && empty.bias.empty(),
+          std::string(name) + ": empty logit_bias object is accepted (" + empty.error + ")");
+    const Outcome valid = prepare(tok, chat, "{\"1\":-100,\"0\":1.5}");
+    check(valid.ok && valid.bias.size() == 2 &&
+              valid.bias[0] == std::make_pair(int32_t(0), 1.5f) &&
+              valid.bias[1] == std::make_pair(int32_t(1), -100.0f),
+          std::string(name) + ": valid logit_bias parses and sorts entries (" + valid.error + ")");
     const Outcome wrong_type = prepare(tok, chat, "[]");
-    check(!wrong_type.ok && wrong_type.error == "logit_bias is not supported",
-          std::string(name) + ": typed logit_bias input cannot silently bypass validation");
+    check(!wrong_type.ok && wrong_type.error == "logit_bias must be an object with at most 1024 entries",
+          std::string(name) + ": non-object logit_bias fails closed");
+    const Outcome bad_id = prepare(tok, chat, "{\"999999\":1.0}");
+    check(!bad_id.ok && bad_id.error == "logit_bias keys must be decimal token IDs in the vocabulary",
+          std::string(name) + ": out-of-vocab token ID fails closed");
+    const Outcome bad_leading_zero = prepare(tok, chat, "{\"01\":1.0}");
+    check(!bad_leading_zero.ok && bad_leading_zero.error == "logit_bias keys must be decimal token IDs in the vocabulary",
+          std::string(name) + ": leading-zero token ID fails closed");
+    const Outcome bad_range = prepare(tok, chat, "{\"0\":101}");
+    check(!bad_range.ok && bad_range.error == "logit_bias values must be finite numbers in [-100, 100]",
+          std::string(name) + ": out-of-range bias value fails closed");
 }
 
 } // namespace

@@ -411,12 +411,12 @@ kernel void NAME(                                                               
             }                                                                                    \
         }                                                                                        \
         float8 fv = convert_float8(acc[i]) * (sx_v * dc) + bc;                                   \
-        ushort8 out_bf;                                                                          \
+        ushort out_bf[8];                                                                        \
         _Pragma("unroll")                                                                        \
         for (int r = 0; r < 8; r++) out_bf[r] = intel_convert_bfloat16_as_ushort(fv[r]);         \
         if (n0 + 16 <= N && m0 + 8 * i + 8 <= M) {                                               \
             intel_sub_group_2d_block_write_16b_8r16x1c(                                          \
-                (global void*)C_bf16, N * 2, M, N * 2, (int2)(n0, m0 + 8 * i), (private ushort*)&out_bf); \
+                (global void*)C_bf16, N * 2, M, N * 2, (int2)(n0, m0 + 8 * i), out_bf);          \
         } else if (col < N) {                                                                    \
             _Pragma("unroll")                                                                    \
             for (int r = 0; r < 8; r++) {                                                        \
@@ -530,12 +530,12 @@ kernel void NAME(                                                               
             _Pragma("unroll")                                                                    \
             for (int r = 0; r < 8; r++) sx_v[r] = (m0 + 8 * i + r < M) ? Sx[m0 + 8 * i + r] : 0.0f; \
             float8 fv = convert_float8(tot) * (sx_v * dc) + bc;                                  \
-            ushort8 out_bf;                                                                      \
+            ushort out_bf[8];                                                                    \
             _Pragma("unroll")                                                                    \
             for (int r = 0; r < 8; r++) out_bf[r] = intel_convert_bfloat16_as_ushort(fv[r]);     \
             if (n0 + 16 <= N && m0 + 8 * i + 8 <= M) {                                           \
                 intel_sub_group_2d_block_write_16b_8r16x1c(                                      \
-                    (global void*)C_bf16, N * 2, M, N * 2, (int2)(n0, m0 + 8 * i), (private ushort*)&out_bf); \
+                    (global void*)C_bf16, N * 2, M, N * 2, (int2)(n0, m0 + 8 * i), out_bf);      \
             } else if (col < N) {                                                                \
                 _Pragma("unroll")                                                                \
                 for (int r = 0; r < 8; r++) {                                                    \

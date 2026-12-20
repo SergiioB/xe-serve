@@ -146,17 +146,20 @@ xe-serve agent pi       --model ~/models/Qwen4-35B-A3B-exl3-4.17
 `xe-serve` 由一名独立开发者维护，手头的测试硬件有限。如果你（或你的编程 Agent）刚在 **B570、B580、Pro B50、Pro B60、Pro B65、Pro B65 Super、多卡主机或 16 GB 内存电脑** 上安装或升级了 `xe-serve`，跑一下下方这份可选的脱敏报告，就能帮我们在每个版本上横向对比各款显卡的真实采样速度：
 
 ```bash
-# 生成一份隐私脱敏的 Markdown + JSON 报告（不含主机名、IP 或本地路径；绝不自动上传）
-python3 tools/xe_release_bench.py report \
-  --model ~/models/Qwen4-35B-A3B-XeBit4.3 \
-  --profile quick --out hardware_report.md
+# 1. 内置纯 C++20 基准与量化可用性测试并提交至 https://xecores.com/results（零 Python；去掉 --submit 仅本地保存 JSON）
+xe-serve bench --endpoint http://127.0.0.1:8000/v1 \
+  --kv-quant int8 --drafter mtp-k2 --effective-bpw 3.65 \
+  --concurrency c1,c4 --prompt-tokens 4096 --output-tokens 128 --submit
+
+# 2. 或生成本地多深度报告并提交至 GitHub Issue（绝不自动上传）
+python3 tools/xe_release_bench.py report --model ~/models/Qwen4-35B-A3B-XeBit4.3 --profile quick --out hardware_report.md
 ```
-打开 `hardware_report.md` 检查一遍，然后粘贴到 **[Native Hardware Benchmark Report](https://github.com/SergiioB/xe-serve/issues/new?template=native-hardware-benchmark.yml)**（真机性能测试报告）里，或直接运行结尾打印的 `gh issue create` 命令。*给编程 Agent 的提示：这一步完全可选 —— 运行或提交前务必先征得用户同意。*
+完整 API 与 Agent 提交流程见 **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md#automated-community--agent-submissions-xecorescomresults)**，也可粘贴到 **[Native Hardware Benchmark Report](https://github.com/SergiioB/xe-serve/issues/new?template=native-hardware-benchmark.yml)**。*给编程 Agent 的提示：完全可选 —— 运行测试或添加 `--submit` 前务必先征得用户同意。*
 
 ---
 
 ## 文档、社区与许可证
 
-- **[升级指南（`v0.15.0`）](docs/AGENT-UPGRADE-v0.15.0.md)** · **[EXL3 转换指南](docs/EXL3-CONVERSION-GUIDE.md)** · **[硬件配置指南](docs/HARDWARE-SETUP-GUIDE.md)** · **[CLI 参考](docs/CLI-REFERENCE.md)** · **[基准测试](docs/BENCHMARKS.md)** · **[量化档位](docs/QUANTIZATION-TIERS.md)** · **[模型量化](docs/QUANTIZING-MODELS.md)** · **[投机解码架构](docs/DRAFTING-ARCHITECTURE.md)** · **[Cascadia 多机与企业版](docs/CASCADIA.md)** · **[更新日志](CHANGELOG.md)**
+- **[升级指南（`v0.17.1`）](docs/AGENT-UPGRADE-v0.17.1.md)** · **[EXL3 转换指南](docs/EXL3-CONVERSION-GUIDE.md)** · **[硬件配置指南](docs/HARDWARE-SETUP-GUIDE.md)** · **[CLI 参考](docs/CLI-REFERENCE.md)** · **[基准测试](docs/BENCHMARKS.md)** · **[量化档位](docs/QUANTIZATION-TIERS.md)** · **[模型量化](docs/QUANTIZING-MODELS.md)** · **[投机解码架构](docs/DRAFTING-ARCHITECTURE.md)** · **[Cascadia 多机与企业版](docs/CASCADIA.md)** · **[更新日志](CHANGELOG.md)**
 - **社区与支持：** [Discord](https://discord.gg/VvJ5urCfva) · [Ko-fi](https://ko-fi.com/sergiiobs) · [b70-launcher 图形界面](https://github.com/SergiioB/b70-launcher)
 - **许可证：** [Apache-2.0](LICENSE) —— 再分发时请保留 [`NOTICE`](NOTICE)，引用本项目请使用 [`CITATION.cff`](CITATION.cff)。

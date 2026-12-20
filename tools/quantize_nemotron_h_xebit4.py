@@ -220,6 +220,11 @@ class Geo:
         g = lambda k: int(c[k]) if isinstance(c.get(k), int) else fail(f"config.{k} missing or not an integer")
         self.H, self.V, self.L = g("hidden_size"), g("vocab_size"), g("num_hidden_layers")
         self.types = c.get("layers_block_type")
+        if self.types is None and isinstance(c.get("hybrid_override_pattern"), str):
+            _pm = {"M": "mamba", "E": "moe", "*": "attention"}
+            pat = c["hybrid_override_pattern"]
+            if len(pat) == self.L and all(ch in _pm for ch in pat):
+                self.types = [_pm[ch] for ch in pat]
         if not isinstance(self.types, list) or len(self.types) != self.L or \
                 any(t not in ("mamba", "attention", "moe") for t in self.types):
             fail("layers_block_type must list mamba / attention / moe for every layer")

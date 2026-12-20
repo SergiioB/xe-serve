@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+env:
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 1G
+  CCACHE_COMPRESS: "1"
+
 jobs:
   static-and-cpu:
     runs-on: ubuntu-latest
@@ -15,22 +20,33 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/ccache
+            ${{ env.CCACHE_DIR }}
+          key: ccache-static-cpu-${{ runner.os }}-${{ hashFiles('src/**', 'tests/**', 'CMakeLists.txt') }}
+          restore-keys: |
+            ccache-static-cpu-${{ runner.os }}-
+
       - name: Install toolchain & Level-Zero headers
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq g++ cmake libze-dev python3
+          sudo apt-get install -y -qq g++ cmake ninja-build ccache lld libze-dev python3
 
-      - name: Run 8 static stability, ABI, DMA, Docker-context & hygiene gates
+      - name: Run static stability, ABI, modularity, DMA, Docker-context & hygiene gates
         run: |
           python3 tests/audit_static.py
           python3 tests/test_kernel_manifest.py
           python3 tests/test_async_prefix_snapshot_protocol.py
           python3 tests/test_kernel_spill_gate.py
           python3 tests/test_install_pack_pin.py
+          python3 tests/test_engine_parity_matrix.py
 
       - name: Build & run all C++20 CPU unit suites (-Werror)
-        # The list of suites lives in tests/cpu_suites.py; audit_static.py gate 8 fails when a test file is in neither
-        # SUITES nor EXCLUDED, so a new suite cannot be left out of CI.
+        # The list of suites lives in tests/cpu_suites.py; audit_static.py enforces that every
+        # tests/test_*.cpp and tests/test_*.py is in SUITES or EXCLUDED, so a new suite cannot be forgotten.
         run: python3 tests/cpu_suites.py --group cpp --jobs "$(nproc)"
 
   python-and-binary:
@@ -39,18 +55,59 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/ccache
+            ${{ env.CCACHE_DIR }}
+          key: ccache-binary-${{ runner.os }}-${{ hashFiles('src/**', 'CMakeLists.txt') }}
+          restore-keys: |
+            ccache-binary-${{ runner.os }}-
+
       - name: Install toolchain & Level-Zero headers
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq g++ cmake libze-dev python3
+          sudo apt-get install -y -qq g++ cmake ninja-build ccache lld libze-dev python3
 
       - name: Build xe-serve (no GPU needed; the binary is only started for its CLI startup checks)
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j "$(nproc)" --target xe-serve
 
-      - name: Run GPU-free Python suites (API-key HTTP tests and startup checks)
+      - name: Run GPU-free Python suites (API-key HTTP tests, parity matrix, and startup checks)
         run: python3 tests/cpu_suites.py --group py
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/ccache
+            ${{ env.CCACHE_DIR }}
+          key: ccache-sanitizers-${{ runner.os }}-${{ hashFiles('src/**', 'tests/**') }}
+          restore-keys: |
+            ccache-sanitizers-${{ runner.os }}-
+
+      - name: Install toolchain & Level-Zero headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++ cmake ninja-build ccache lld libze-dev python3
+
+      - name: Run speculative, sampler, protocol, prefix-cache & structured-output suites under ASan+UBSan
+        run: |
+          python3 tests/cpu_suites.py --group cpp --sanitizer asan --jobs "$(nproc)" \
+            --only test_spec_adaptive_backoff_cpu,test_structured_output_cpu,test_sampler_nucleus_topk_cpu,test_sampler_partial_sort_cpu,test_http_frame_sse_cpu,test_protocols_and_agent,test_lineage_prefix_cache_cpu,test_xe_core_cpu,test_nvme_prefix_cache_cpu,test_dsv41_spec_hybrid_cpu,test_qwen4_pd_protocol_cpu,test_thinking_budget_cpu
+
+      - name: Run lock-free, pool, pipeline & concurrent cache suites under TSan
+        run: |
+          python3 tests/cpu_suites.py --group cpp --sanitizer tsan --jobs "$(nproc)" \
+            --only test_kv_pool_concurrency_cpu,test_glm5_cold_read_pool_cpu,test_host_pipeline_cpu,test_queue_wait_stats,test_ngram_nvme_cpu,test_moe_tiers_cpu,test_nvme_prefix_cache_cpu,test_dsv41_io_coalesce_prefetch_cpu,test_moe_cpu_cold_cpu,test_dsv41_engram_prefetch_cpu
 
   python-torch-cpu:
     runs-on: ubuntu-latest

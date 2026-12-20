@@ -1198,6 +1198,308 @@ kernel void glm5_mla_vproj_xmx_bf16(
 }
 
 // ------------------------------------------------------------------------------------------------------------
+// Certified 2-stage GPU top-64 + exp-mass reduction for sampled decode & verify (128-GRF, 0 B spill).
+// Order: value descending, ties broken by smaller token ID; non-finite values sort strictly last (-INF, INT_MAX)
+// and any NaN in the row flags row_has_nan (encoded as negative mass = -1.0f in the 516 B packed output row).
+// Matches Sampler::sample_nucleus_from_topk / GpuTop64Mass (128 chunks -> logit_mass_rel_bound(V, 128)).
+// ------------------------------------------------------------------------------------------------------------
+inline bool g5_tk_better(const float av, const int ai, const float bv, const int bi) {
+    return av > bv || (av == bv && ai < bi);
+}
+
+inline void g5_tk_stage(float v[4], int ix[4], const int k, const int d, const int lane) {
+    if (d >= 4) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float ov = sub_group_shuffle_xor(v[j], d >> 2);
+            const int   oi = sub_group_shuffle_xor(ix[j], d >> 2);
+            const int p = 4 * lane + j;
+            const bool keep_better = ((p & d) == 0) == ((p & k) == 0);
+            const bool take = keep_better ? g5_tk_better(ov, oi, v[j], ix[j]) : g5_tk_better(v[j], ix[j], ov, oi);
+            if (take) { v[j] = ov; ix[j] = oi; }
+        }
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if ((j & d) == 0) {
+                const int q = j | d;
+                const bool desc = ((4 * lane + j) & k) == 0;
+                const bool swap = desc ? g5_tk_better(v[q], ix[q], v[j], ix[j]) : g5_tk_better(v[j], ix[j], v[q], ix[q]);
+                if (swap) {
+                    const float tv = v[j]; v[j] = v[q]; v[q] = tv;
+                    const int   ti = ix[j]; ix[j] = ix[q]; ix[q] = ti;
+                }
+            }
+        }
+    }
+}
+
+inline void g5_tk_sort64(float v[4], int ix[4], const int lane) {
+    #pragma unroll
+    for (int k = 2; k <= 64; k <<= 1) {
+        #pragma unroll
+        for (int d = k >> 1; d >= 1; d >>= 1) g5_tk_stage(v, ix, k, d, lane);
+    }
+}
+
+inline void g5_tk_merge64(float av[4], int ai[4], const float bv[4], const int bi[4], const int lane) {
+    const int rev = 15 - lane;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float ov = sub_group_shuffle(bv[3 - j], rev);
+        const int   oi = sub_group_shuffle(bi[3 - j], rev);
+        if (g5_tk_better(ov, oi, av[j], ai[j])) { av[j] = ov; ai[j] = oi; }
+    }
+    #pragma unroll
+    for (int d = 32; d >= 1; d >>= 1) g5_tk_stage(av, ai, 128, d, lane);
+}
+
+// Stage 1: per-chunk exact top-64 + chunk max + L1-hot exp-mass + NaN flag.
+// Grid: (n_chunks, M, 1) [n_chunks = 128], Local: (256, 1, 1).
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void glm5_topk64_mass_s1(
+    global const float* restrict logits,    // [M, V]
+    global float*       restrict part_val,  // [M, n_chunks * 64]
+    global int*         restrict part_idx,  // [M, n_chunks * 64]
+    global float*       restrict part_cmax, // [M, n_chunks]
+    global float*       restrict part_mass, // [M, n_chunks]
+    global int*         restrict part_nan,  // [M, n_chunks]
+    const int V,
+    const int n_chunks,
+    const float temperature
+) {
+    local float s_v[8][64];
+    local int   s_i[8][64];
+    local float s_m[16];
+    local int   s_nan[16];
+    local float s_cmax;
+
+    const int chunk = (int)get_group_id(0);
+    const int m     = (int)get_group_id(1);
+    const int lid   = (int)get_local_id(0);
+    const int sg    = (int)get_sub_group_id();
+    const int lane  = (int)get_sub_group_local_id();
+
+    global const float* row = logits + (long)m * V;
+    const int chunk_sz = (((V + n_chunks - 1) / n_chunks) + 63) & ~63;
+    const int c0 = min(chunk * chunk_sz, V);
+    const int c1 = min(c0 + chunk_sz, V);
+
+    float lv[4];
+    int   li[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) { lv[j] = -INFINITY; li[j] = INT_MAX; }
+    int sg_nan = 0;
+
+    for (int b0 = c0 + sg * 64; b0 < c1; b0 += 16 * 64) {
+        const int i0 = b0 + 4 * lane;
+        float bv[4];
+        int   bi[4];
+        if (i0 + 3 < c1) {
+            const float4 x = vload4(0, row + i0);
+            bv[0] = x.s0; bv[1] = x.s1; bv[2] = x.s2; bv[3] = x.s3;
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) bv[j] = (i0 + j < c1) ? row[i0 + j] : -INFINITY;
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int idx = i0 + j;
+            const bool in_b = idx < c1;
+            const float raw = bv[j];
+            if (in_b && isnan(raw)) sg_nan = 1;
+            if (in_b && isfinite(raw)) {
+                bi[j] = idx;
+            } else {
+                bv[j] = -INFINITY;
+                bi[j] = INT_MAX;
+            }
+        }
+        const float tv = sub_group_broadcast(lv[3], 15);
+        const int   ti = sub_group_broadcast(li[3], 15);
+        const bool enters = g5_tk_better(bv[0], bi[0], tv, ti) || g5_tk_better(bv[1], bi[1], tv, ti) ||
+                            g5_tk_better(bv[2], bi[2], tv, ti) || g5_tk_better(bv[3], bi[3], tv, ti);
+        if (sub_group_any(enters)) {
+            g5_tk_sort64(bv, bi, lane);
+            g5_tk_merge64(lv, li, bv, bi, lane);
+        }
+    }
+
+    sg_nan = sub_group_reduce_max(sg_nan);
+    if (lane == 0) s_nan[sg] = sg_nan;
+
+    for (int step = 1; step < 16; step <<= 1) {
+        if ((sg & (2 * step - 1)) == step) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                s_v[sg >> 1][4 * lane + j] = lv[j];
+                s_i[sg >> 1][4 * lane + j] = li[j];
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if ((sg & (2 * step - 1)) == 0) {
+            const int src = (sg + step) >> 1;
+            float bv[4];
+            int   bi[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                bv[j] = s_v[src][4 * lane + j];
+                bi[j] = s_i[src][4 * lane + j];
+            }
+            g5_tk_merge64(lv, li, bv, bi, lane);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    const long cslot = (long)m * n_chunks + chunk;
+    if (sg == 0) {
+        const long o = cslot * 64 + 4 * lane;
+        vstore4((float4)(lv[0], lv[1], lv[2], lv[3]), 0, part_val + o);
+        vstore4((int4)(li[0], li[1], li[2], li[3]), 0, part_idx + o);
+        const int wg_nan = sub_group_reduce_max(s_nan[lane]);
+        if (lane == 0) {
+            s_cmax = lv[0];
+            s_nan[0] = wg_nan;
+            part_cmax[cslot] = lv[0];
+            part_nan[cslot] = wg_nan;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const float cmax = s_cmax;
+    const int wg_nan = s_nan[0];
+    const float inv_t = (temperature > 0.0f) ? (1.0f / temperature) : 0.0f;
+    float ms = 0.0f;
+    if (!wg_nan && inv_t > 0.0f && isfinite(inv_t) && isfinite(cmax)) {
+        const float cutoff = cmax - 30.0f * temperature;
+        for (int i = c0 + lid; i < c1; i += 256) {
+            const float v = row[i];
+            if (isfinite(v) && v > cutoff) ms += exp((v - cmax) * inv_t);
+        }
+    }
+    ms = sub_group_reduce_add(ms);
+    if (lane == 0) s_m[sg] = ms;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        const float tot = sub_group_reduce_add(s_m[lane]);
+        if (lane == 0) part_mass[cslot] = tot;
+    }
+}
+
+// Stage 2: merge n_chunks top-64 lists and rescale chunk exp-masses to the global max.
+// Writes compact 516 B row [float val[64], int idx[64], float mass_or_neg_nan] into out_packed[m * 129].
+// Grid: (1, M, 1), Local: (256, 1, 1).
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void glm5_topk64_mass_s2(
+    global const float* restrict part_val,   // [M, n_chunks * 64]
+    global const int*   restrict part_idx,   // [M, n_chunks * 64]
+    global const float* restrict part_cmax,  // [M, n_chunks]
+    global const float* restrict part_mass,  // [M, n_chunks]
+    global const int*   restrict part_nan,   // [M, n_chunks]
+    global uint*        restrict out_packed, // [M, 129] = 516 B/row
+    const int n_chunks,
+    const float temperature
+) {
+    local float s_v[8][64];
+    local int   s_i[8][64];
+    local float s_m[16];
+    local int   s_nan[16];
+    local float s_mx;
+
+    const int m    = (int)get_group_id(1);
+    const int lid  = (int)get_local_id(0);
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const long cbase = (long)m * n_chunks;
+
+    float lv[4];
+    int   li[4];
+    if (sg < n_chunks) {
+        const long o = (cbase + sg) * 64 + 4 * lane;
+        const float4 x = vload4(0, part_val + o);
+        const int4   y = vload4(0, part_idx + o);
+        lv[0] = x.s0; lv[1] = x.s1; lv[2] = x.s2; lv[3] = x.s3;
+        li[0] = y.s0; li[1] = y.s1; li[2] = y.s2; li[3] = y.s3;
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) { lv[j] = -INFINITY; li[j] = INT_MAX; }
+    }
+    for (int c = sg + 16; c < n_chunks; c += 16) {
+        const long o = (cbase + c) * 64 + 4 * lane;
+        const float4 x = vload4(0, part_val + o);
+        const int4   y = vload4(0, part_idx + o);
+        const float bv[4] = { x.s0, x.s1, x.s2, x.s3 };
+        const int   bi[4] = { y.s0, y.s1, y.s2, y.s3 };
+        g5_tk_merge64(lv, li, bv, bi, lane);
+    }
+
+    for (int step = 1; step < 16; step <<= 1) {
+        if ((sg & (2 * step - 1)) == step) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                s_v[sg >> 1][4 * lane + j] = lv[j];
+                s_i[sg >> 1][4 * lane + j] = li[j];
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if ((sg & (2 * step - 1)) == 0) {
+            const int src = (sg + step) >> 1;
+            float bv[4];
+            int   bi[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                bv[j] = s_v[src][4 * lane + j];
+                bi[j] = s_i[src][4 * lane + j];
+            }
+            g5_tk_merge64(lv, li, bv, bi, lane);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (sg == 0 && lane == 0) s_mx = lv[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const float mx = s_mx;
+    const float inv_t = (temperature > 0.0f) ? (1.0f / temperature) : 0.0f;
+    int ln = 0;
+    float lw = 0.0f;
+    for (int c = lid; c < n_chunks; c += 256) {
+        ln |= part_nan[cbase + c] ? 1 : 0;
+        if (inv_t > 0.0f && isfinite(inv_t) && isfinite(mx)) {
+            const float pm = part_mass[cbase + c];
+            const float cm = part_cmax[cbase + c];
+            if (pm > 0.0f && isfinite(cm)) {
+                if (cm == mx) {
+                    lw += pm;
+                } else {
+                    const float diff = (cm - mx) * inv_t;
+                    if (diff > -80.0f) lw += pm * exp(diff);
+                }
+            }
+        }
+    }
+    ln = sub_group_reduce_max(ln);
+    lw = sub_group_reduce_add(lw);
+    if (lane == 0) { s_nan[sg] = ln; s_m[sg] = lw; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (sg == 0) {
+        const int any_nan = sub_group_reduce_max(s_nan[lane]);
+        const float total_mass = sub_group_reduce_add(s_m[lane]);
+        global uint* dst = out_packed + (long)m * 129;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int p = 4 * lane + j;
+            dst[p]      = as_uint(lv[j]);
+            dst[64 + p] = as_uint((lv[j] > -INFINITY) ? li[j] : 0);
+        }
+        if (lane == 0) dst[128] = as_uint(any_nan ? -1.0f : total_mass);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
 // Prefill-only kernels, 256-GRF build only: chunkwise WY Kimi delta attention and the batched mHC mix. The bodies are
 // plain C in glm5_next_ops_prefill.h so tests/test_glm5_kda_chunk_cpu.cpp runs the same code work-item by work-item.
 // ------------------------------------------------------------------------------------------------------------

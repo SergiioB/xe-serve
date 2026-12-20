@@ -36,7 +36,7 @@ inline std::string nemotron_h_cli_refusal(const NemotronHCliRequest& r) {
     if (r.images) return "--image is not supported (text-only model)";
     if (r.suffix_k > 0) return "--suffix-draft is not supported (the Mamba state cannot rewind a rejected draft)";
     if (r.moe_cache) return "--moe-cache-slots is not supported yet (every expert is resident)";
-    if (r.prefix_cache) return "--prefix-cache and --prefix-cache-mb > 0 are not supported (no prefix cache; --no-prefix-cache is accepted)";
+    if (r.prefix_cache && (!r.serve || r.dflash)) return "--prefix-cache and --prefix-cache-mb > 0 need serial serve mode (no prefix cache with --dflash or CLI; --no-prefix-cache is accepted)";
     if (r.kv_dtype != "bf16" || r.kv_quant != "bf16") return "only BF16 KV is supported (--kv-dtype bf16, no --kv-quant)";
     if (r.tp != 1 || r.pp != 1 || r.max_concurrent != 1) {
         return std::string("one GPU, one sequence only (--tp, --pp and --max-concurrent are refused") +
@@ -84,7 +84,8 @@ inline int nemotron_h_dflash_round_k(int k_max, int max_tokens, int n_gen, int m
 // choose each token with the call serial decode makes at that position (NemotronH: top-k, top-p from the GPU top-64
 // with a full-row fallback, or the full row; rows are bit-identical to serial steps, tests/test_nemotron_h_verify_gpu).
 inline bool dflash_sampled_needs_topk64(const std::string& model_type, float temperature, bool penalties, int top_k) {
-    if (model_type == "gemma4" || model_type == "gemma4_text" || model_type == "nemotron_h") return false;
+    if (model_type == "gemma4" || model_type == "gemma4_text" || model_type == "nemotron_h" ||
+        model_type == "muse_glimmer" || model_type == "muse_glimmer_text") return false;
     return temperature > 0.0f && !penalties && (top_k < 1 || top_k > 64);
 }
 

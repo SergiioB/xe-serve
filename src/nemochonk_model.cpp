@@ -5215,6 +5215,8 @@ struct NemoChonkModel::Impl {
             rt->d2h(topk_idx_pinned, s_topk_oi, n_el * sizeof(int));
             rt->sync();
             out_rows.resize((size_t)nrows);
+            int over_rows[kMaxVerify];
+            int n_over = 0;
             for (int r = 0; r < nrows; ++r) {
                 auto& dst = out_rows[(size_t)r];
                 const int cnt = minp_cnt_pinned[r];
@@ -5226,15 +5228,14 @@ struct NemoChonkModel::Impl {
                         dst.val[i] = vp[i];
                         dst.idx[i] = ip[i] + v_off;
                     }
+                    nc_sort_topk_row(dst);
                     dst.tail_bound = argmax_val_pinned[r] - kMargin;
                 } else {
-                    // > K logits within margin: report exact shard argmax as tight upper bound
-                    // (zero fallback if this shard's max < global min_p threshold; exact fallback otherwise!)
-                    dst.count = 1;
-                    dst.val[0] = argmax_val_pinned[r];
-                    dst.idx[0] = argmax_tok_pinned[r] + v_off;
-                    dst.tail_bound = argmax_val_pinned[r];
+                    over_rows[n_over++] = r;
                 }
+            }
+            if (n_over > 0) {
+                run_topk64_overflow_rows(V_loc, v_off, over_rows, n_over, out_rows);
             }
             return;
         }
@@ -5280,6 +5281,37 @@ struct NemoChonkModel::Impl {
                 }
                 dst.tail_bound = dst.val[K - 1];
             }
+        }
+    }
+
+    void run_topk64_overflow_rows(int V_loc, int v_off, const int* rows, int n_over,
+                                  std::vector<NemoChonkTopKRow>& out_rows) {
+        constexpr int K = NemoChonkTopKRow::kShardK;
+        constexpr int num_wg = 128;
+        for (int i = 0; i < n_over; ++i) {
+            const int r = rows[i];
+            void* row_logits = static_cast<uint8_t*>(s_logits) + (size_t)r * (size_t)V_loc * sizeof(float);
+            void* dst_v = static_cast<uint8_t*>(s_topk_ov) + (size_t)r * (size_t)K * sizeof(float);
+            void* dst_i = static_cast<uint8_t*>(s_topk_oi) + (size_t)r * (size_t)K * sizeof(int);
+            rt->launch(k_topk_s1, (uint32_t)num_wg, 1, 1, 256, 1, 1,
+                       row_logits, s_topk_pv, s_topk_pi, V_loc, K, num_wg);
+            rt->launch(k_topk_s2, 1, 1, 1, 256, 1, 1,
+                       s_topk_pv, s_topk_pi, dst_v, dst_i, num_wg * K, K, V_loc);
+            rt->d2h(topk_val_pinned + (size_t)r * (size_t)K, dst_v, (size_t)K * sizeof(float));
+            rt->d2h(topk_idx_pinned + (size_t)r * (size_t)K, dst_i, (size_t)K * sizeof(int));
+        }
+        rt->sync();
+        for (int i = 0; i < n_over; ++i) {
+            const int r = rows[i];
+            auto& dst = out_rows[(size_t)r];
+            const float* vp = topk_val_pinned + (size_t)r * (size_t)K;
+            const int* ip = topk_idx_pinned + (size_t)r * (size_t)K;
+            dst.count = K;
+            for (int j = 0; j < K; ++j) {
+                dst.val[j] = vp[j];
+                dst.idx[j] = ip[j] + v_off;
+            }
+            dst.tail_bound = vp[K - 1];
         }
     }
 
@@ -5377,6 +5409,8 @@ struct NemoChonkModel::Impl {
             out_topk->resize((size_t)nrows);
             if (use_fast_minp_gather(V_loc, nrows)) {
                 constexpr float kMargin = 8.0f;
+                int over_rows[kMaxVerify];
+                int n_over = 0;
                 for (int r = 0; r < nrows; ++r) {
                     auto& dst = (*out_topk)[(size_t)r];
                     const int cnt = minp_cnt_pinned[r];
@@ -5388,13 +5422,14 @@ struct NemoChonkModel::Impl {
                             dst.val[i] = vp[i];
                             dst.idx[i] = ip[i] + v_off;
                         }
+                        nc_sort_topk_row(dst);
                         dst.tail_bound = argmax_val_pinned[r] - kMargin;
                     } else {
-                        dst.count = 1;
-                        dst.val[0] = argmax_val_pinned[r];
-                        dst.idx[0] = argmax_tok_pinned[r] + v_off;
-                        dst.tail_bound = argmax_val_pinned[r];
+                        over_rows[n_over++] = r;
                     }
+                }
+                if (n_over > 0) {
+                    run_topk64_overflow_rows(V_loc, v_off, over_rows, n_over, *out_topk);
                 }
             } else {
                 for (int r = 0; r < nrows; ++r) {
@@ -8421,7 +8456,7 @@ void NemoChonkModel::read_last_logits_row(int row, float* dst_shard) {
 NemoChonkModel::StagePrefixSnap NemoChonkModel::capture_prefix_snapshot() {
     auto& d = *impl_;
     d.commit_pending_verify_if_needed();
-    rt_->sync();
+    // All D2H copies below enqueue onto the IN_ORDER immediate list and complete at the single final rt_->sync().
     StagePrefixSnap snap;
     snap.bb = bb_;
     snap.be = be_;
@@ -9317,6 +9352,7 @@ static NemoChonkTopKRow merge_tp2_topk_row(const NemoChonkTopKRow& r0, const Nem
     for (int i = 0; i < n0; ++i) { m.val[i] = r0.val[i]; m.idx[i] = r0.idx[i]; }
     for (int i = 0; i < n1; ++i) { m.val[n0 + i] = r1.val[i]; m.idx[n0 + i] = r1.idx[i]; }
     m.count = n0 + n1;
+    nc_sort_topk_row(m);
     m.tail_bound = std::max(r0.tail_bound, r1.tail_bound);
     return m;
 }

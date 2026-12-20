@@ -11,9 +11,12 @@
 // is interpreted.
 
 #include "dsv41_ep.hpp"
+#include "sampler.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -581,5 +584,108 @@ void glm5_index_compress4_reference(const float* keys, const float* gates, const
 // Expand compressed-group selections into physical token ids and append the unfinished tail.
 // pos is the absolute query position; out has kg*group+group-1 entries.
 void glm5_index_expand_reference(const int* groups, int kg, int group, int pos, int* out);
+
+// Compact 516 B GPU top-64 + exp-mass transfer record written by glm5_topk64_mass_s2:
+// 64 descending (val, idx) pairs (val[0] = max finite logit, ties by smaller token id) + total exp-mass
+// (negative encodes row_has_nan = true so the full row is read cleanly on fallback).
+struct Glm5Top64Packed {
+    static constexpr int K = 64;
+    static constexpr int kChunks = 128; // matches GpuTop64Mass::kMassWorkGroups
+    static constexpr int kWords = 129;  // 64 val + 64 idx + 1 mass/nan
+    float val[K];
+    int32_t idx[K];
+    float mass;
+};
+static_assert(sizeof(Glm5Top64Packed) == 516, "Glm5Top64Packed must be exactly 516 bytes");
+
+inline void glm5_unpack_top64_mass(const Glm5Top64Packed& src, GpuTop64Mass& dst) noexcept {
+    static_assert(Glm5Top64Packed::K == GpuTop64Mass::K, "top-64 width mismatch");
+    std::memcpy(dst.val, src.val, sizeof(dst.val));
+    std::memcpy(dst.idx, src.idx, sizeof(dst.idx));
+    dst.row_has_nan = (src.mass < 0.0f) || std::isnan(src.mass);
+    dst.mass = dst.row_has_nan ? 0.0f : src.mass;
+}
+
+// Whether a SamplingParams configuration is eligible for the certified GPU top-64 + exp-mass path
+// (either exact top_k in 1..64 or certified nucleus top_p < 1.0 without penalties/logprobs/grammar/suppress).
+inline bool glm5_can_use_gpu_topk64(const SamplingParams& sp, bool structured_active = false) noexcept {
+    if (structured_active || sp.suppressed_token_id >= 0) return false;
+    return sp.uses_gpu_topk() || Sampler::nucleus_from_topk_ok(sp);
+}
+
+// Whether the 64 GPU top-k pairs hold the exact unfiltered/pre-top-p support needed by
+// Sampler::sample_topk_with_probs / Sampler::verify_draft_token_dist_topk.
+inline bool glm5_top64_exact_support(const GpuTop64Mass& g, int V, const SamplingParams& sp) noexcept {
+    if (g.row_has_nan || sp.temperature <= 0.0f || sp.has_penalties() || sp.reports_logprobs() ||
+        sp.suppressed_token_id >= 0) {
+        return false;
+    }
+    if (sp.top_k > 0 && sp.top_k <= GpuTop64Mass::K) {
+        const int need = (V < sp.top_k) ? V : sp.top_k;
+        for (int i = 0; i < need; ++i) {
+            if (!std::isfinite(g.val[i])) return false;
+        }
+        return true;
+    }
+    if (sp.top_k == 0 && sp.min_p > 0.0f && sp.min_p <= 1.0f && std::isfinite(g.val[0])) {
+        const float mx = g.val[0];
+        const float threshold = std::max(mx - 30.0f * sp.temperature, mx + sp.temperature * std::log(sp.min_p));
+        return V <= GpuTop64Mass::K || (std::isfinite(g.val[GpuTop64Mass::K - 1]) && g.val[GpuTop64Mass::K - 1] < threshold);
+    }
+    return false;
+}
+
+// Certified single-token sampling from a GpuTop64Mass record; returns false without touching Sampler RNG
+// when full-row fallback is required (NaN, overflow beyond top-64, penalties/grammar/logprobs).
+inline bool glm5_try_sample_top64(const GpuTop64Mass& g, int V, Sampler& sampler,
+                                  const SamplingParams& sp, int& out_token, bool structured_active = false) {
+    if (!glm5_can_use_gpu_topk64(sp, structured_active) || g.row_has_nan) return false;
+    if (sp.uses_gpu_topk()) {
+        if (!glm5_top64_exact_support(g, V, sp)) return false;
+        const int k = (V < GpuTop64Mass::K) ? V : GpuTop64Mass::K;
+        out_token = sampler.sample_from_topk(g.val, g.idx, k, sp);
+        return true;
+    }
+    if (Sampler::nucleus_from_topk_ok(sp)) {
+        return sampler.sample_nucleus_from_topk(g, V, sp, out_token);
+    }
+    return false;
+}
+
+// Default minimum row count for GLM-5.3 absorbed-MLA XMX (glm5_mla_{qback,vproj}_xmx_bf16).
+// M = 1..16 all slice into 8-row XMX launches so M = 1 serial and M = 2..16 verify execute
+// bit-identical DPAS accumulation per row (ndiff = 0, +9.6% decode).
+inline constexpr int kGlm5MlaXmxDefaultMinM = 1;
+inline constexpr int kGlm5MlaXmxSliceRows = 8;
+
+struct Glm5MlaSlice {
+    int m_off = 0;
+    int m_sub = 0;
+};
+
+struct Glm5MlaXmxDispatchPlan {
+    bool use_xmx = false;
+    bool sliced = false;
+    int n_slices = 0;
+    Glm5MlaSlice slices[2]{};
+};
+
+// Pure-CPU MLA XMX dispatch planner shared by Glm5NextModel and CPU unit tests.
+inline constexpr Glm5MlaXmxDispatchPlan glm5_plan_mla_xmx(int M, int min_m, int max_verify,
+                                                          bool enabled, bool has_kernels) noexcept {
+    Glm5MlaXmxDispatchPlan plan{};
+    if (!enabled || !has_kernels || M < 1 || M < min_m) return plan;
+    plan.use_xmx = true;
+    if (M <= max_verify) {
+        plan.sliced = true;
+        int off = 0;
+        while (off < M && plan.n_slices < 2) {
+            const int sub = (M - off) < kGlm5MlaXmxSliceRows ? (M - off) : kGlm5MlaXmxSliceRows;
+            plan.slices[plan.n_slices++] = Glm5MlaSlice{off, sub};
+            off += sub;
+        }
+    }
+    return plan;
+}
 
 } // namespace xe2

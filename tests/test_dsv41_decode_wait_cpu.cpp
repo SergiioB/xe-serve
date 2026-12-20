@@ -142,10 +142,13 @@ void test_xmx_small_and_kernels() {
     CHECK(!model.empty() && !cl.empty(), "model and kernel source found");
     if (model.empty() || cl.empty()) return;
 
-    CHECK(model.find("xmx_small_ = ds_parse_switch(\"XE_DSV41_XMX_SMALL\", std::getenv(\"XE_DSV41_XMX_SMALL\"), true);") !=
+    CHECK(model.find("xmx_small_ = ds_parse_switch(\"XE_DSV41_XMX_SMALL\", std::getenv(\"XE_DSV41_XMX_SMALL\"), false);") !=
               std::string::npos,
-          "XE_DSV41_XMX_SMALL parsed (default 1, fail-closed)");
-    CHECK(count_of(model, "xmx_small_ ? 1 : 8") == 3, "bf16_linear, indexer_score and engram e_wkv use the M >= 1 threshold");
+          "XE_DSV41_XMX_SMALL parsed (default 0 for #174 S<=16 M-invariance, fail-closed)");
+    CHECK(model.find("dsv41_pick_bf16_linear(") != std::string::npos &&
+              model.find("dsv41_pick_indexer_score(") != std::string::npos &&
+              model.find("dsv41_pick_engram_wkv(") != std::string::npos,
+          "bf16_linear, indexer_score and engram e_wkv route through M-invariant dsv41_pick_* selectors");
     CHECK(cl.find("kernel void dsv41_argmax_rows(") != std::string::npos && cl.find("isfinite(v)") != std::string::npos,
           "dsv41_argmax_rows kernel present and skips non-finite logits");
     CHECK(cl.find("kernel void dsv41_conf_dot_rows(") != std::string::npos, "dsv41_conf_dot_rows kernel present");

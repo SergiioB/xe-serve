@@ -1638,6 +1638,11 @@ public:
 
     ~CpuColdMoePool() {
         drain_noexcept();
+        if (n_workers_ > 0) {
+            while (epoch_workers_rem_.load(std::memory_order_acquire) != 0) {
+                cpu_pause();
+            }
+        }
         {
             std::lock_guard<std::mutex> lk(sleep_mtx_);
             stop_.store(true, std::memory_order_seq_cst);
@@ -1670,6 +1675,12 @@ public:
         }
         if (x_rot_bf16 == nullptr || tasks == nullptr || out_bf16 == nullptr) {
             throw std::invalid_argument("CpuColdMoePool: null input/output pointer");
+        }
+
+        if (n_workers_ > 0) {
+            while (epoch_workers_rem_.load(std::memory_order_acquire) != 0) {
+                cpu_pause();
+            }
         }
 
         t_submit_ = std::chrono::steady_clock::now();
@@ -1738,6 +1749,7 @@ public:
             pair_next_.store(0, std::memory_order_relaxed);
             pair_rem_.store(n_tasks, std::memory_order_relaxed);
         }
+        epoch_workers_rem_.store(n_workers_, std::memory_order_relaxed);
 
         // Dekker publish: increment epoch (seq_cst), then check sleeping_workers_ (seq_cst).
         job_epoch_.fetch_add(1, std::memory_order_seq_cst);
@@ -1890,9 +1902,10 @@ private:
     }
 
     void run_pairs_worker(int slot_id) noexcept {
+        const int n_tasks = job_n_tasks_;
         for (;;) {
             const int idx = pair_next_.fetch_add(1, std::memory_order_relaxed);
-            if (idx >= job_n_tasks_) break;
+            if (idx >= n_tasks) break;
             run_single_pair(slot_id, idx);
             if (pair_rem_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                 finalize_pairs();
@@ -2063,6 +2076,7 @@ private:
             } else {
                 run_pairs_worker(wid);
             }
+            epoch_workers_rem_.fetch_sub(1, std::memory_order_release);
         }
     }
 
@@ -2114,6 +2128,7 @@ private:
     std::atomic<int>      sleeping_workers_{0};
     std::atomic<int>      pair_next_{0};
     std::atomic<int>      pair_rem_{0};
+    std::atomic<int>      epoch_workers_rem_{0};
     std::atomic<int>      ks_phase1_rem_{0};
     std::atomic<int>      ks_phase2_rem_{0};
     std::atomic<uint64_t> ks_phase2_ready_{0};
