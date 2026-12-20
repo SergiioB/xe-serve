@@ -8,6 +8,9 @@ Requires an E4B XeBit4 checkpoint and an Intel GPU. The control uses
 --prefill-chunk 128 plus XE_G4_PREFILL_SIMT=1, XE_G4_DECODE_SIMT=1,
 XE_G4_DEC_W4A8=0 and XE_G4_DEC_FUSE=0. The candidate unsets those switches and
 uses the E4B default 1024-row prefill chunk. Greedy token IDs must have ndiff=0.
+
+With --mtp-model, a second arm runs short chat prompts target-only and with the
+Assistant, both on defaults: loading the drafter must not change the output.
 """
 import argparse
 import json
@@ -20,6 +23,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SWITCHES = ["XE_G4_PREFILL_SIMT", "XE_G4_DECODE_SIMT", "XE_G4_DEC_W4A8", "XE_G4_DEC_FUSE", "XE_G4_TS_DECODE"]
+# Short chat prompts whose greedy continuation has a near-tie within 128 tokens: they gave different text
+# target-only and with the Assistant while the drafter switched the target's linear path.
+DRAFTER_PROMPTS = [
+    "Write a complete Python CSV reader that reports malformed escapes and bad row widths. Include tests.",
+    "Erkläre in einfachen Worten, wie eine Wärmepumpe funktioniert.",
+    "Write a Rust function that parses an IPv4 address without using the standard library parser.",
+]
+DRAFTER_TOKENS = 128
 CONTROL_ENV = {
     "XE_G4_PREFILL_SIMT": "1",
     "XE_G4_DECODE_SIMT": "1",
@@ -55,15 +66,16 @@ def is_e4b_checkpoint(model):
             text.get("attention_k_eq_v") is False)
 
 
-def run_case(args, prompt, env_extra, extra_cli, timeout):
+def run_case(args, prompt, env_extra, extra_cli, timeout, chat=False, max_tokens=None):
     env = os.environ.copy()
     for key in SWITCHES:
         env.pop(key, None)
     env.update(env_extra)
     cmd = [
         str(args.bin), "--model", str(args.model), "--kernels", str(args.kernels),
-        "--device", str(args.device), "--max-seq", str(args.max_seq), "--prompt", prompt,
-        "--max-tokens", str(args.max_tokens), "--greedy", "--print-tokens", "--no-update-check",
+        "--device", str(args.device), "--max-seq", str(args.max_seq),
+    ] + (["--no-think", "--chat", prompt] if chat else ["--prompt", prompt]) + [
+        "--max-tokens", str(max_tokens or args.max_tokens), "--greedy", "--print-tokens", "--no-update-check",
     ] + extra_cli
     t0 = time.time()
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
@@ -99,6 +111,27 @@ def compare(args, label, prompt, extra_cli, timeout):
     return True
 
 
+def compare_drafter(args, index, prompt, mtp_cli, timeout):
+    label = f"target-only vs mtp, chat prompt {index}"
+    rc0, serial, out0, dt0 = run_case(args, prompt, {}, [], timeout, chat=True, max_tokens=DRAFTER_TOKENS)
+    rc1, drafted, out1, dt1 = run_case(args, prompt, {}, mtp_cli, timeout, chat=True, max_tokens=DRAFTER_TOKENS)
+    if rc0 != 0:
+        raise RuntimeError(f"{label} target-only failed rc={rc0}: {out0[-1000:]}")
+    if rc1 != 0:
+        raise RuntimeError(f"{label} mtp failed rc={rc1}: {out1[-1000:]}")
+    if not serial or not drafted:
+        raise RuntimeError(f"{label}: no token output target-only={len(serial)} mtp={len(drafted)}")
+    diff = ndiff(serial, drafted)
+    ok = diff == 0
+    print(f"[{'PASS' if ok else 'FAIL'}] {label}: ndiff={diff}/{len(serial)} "
+          f"target-only={dt0:.1f}s mtp={dt1:.1f}s", flush=True)
+    if not ok:
+        first = next((i for i, (a, b) in enumerate(zip(serial, drafted)) if a != b), min(len(serial), len(drafted)))
+        print(f"first_diff_index={first} target_only_token={serial[first] if first < len(serial) else 'EOF'} "
+              f"mtp_token={drafted[first] if first < len(drafted) else 'EOF'}", flush=True)
+    return ok
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True, help="Gemma-4 E4B XeBit4 checkpoint directory")
@@ -126,10 +159,12 @@ def main():
 
     ok = compare(args, "serial xmx-vs-scalar", prompt, [], args.timeout)
     if args.mtp_model:
-        ok = compare(args, "mtp xmx/w4a8-vs-scalar", prompt,
-                     ["--mtp-model", args.mtp_model, "--mtp-k", str(args.mtp_k)], args.timeout) and ok
+        mtp_cli = ["--mtp-model", args.mtp_model, "--mtp-k", str(args.mtp_k)]
+        ok = compare(args, "mtp xmx/w4a8-vs-scalar", prompt, mtp_cli, args.timeout) and ok
+        for index, chat_prompt in enumerate(DRAFTER_PROMPTS):
+            ok = compare_drafter(args, index, chat_prompt, mtp_cli, args.timeout) and ok
     else:
-        print("[SKIP] mtp xmx/w4a8-vs-scalar: pass --mtp-model <E4B Assistant directory>", flush=True)
+        print("[SKIP] mtp xmx/w4a8-vs-scalar, target-only vs mtp: pass --mtp-model <E4B Assistant directory>", flush=True)
     print("GEMMA4_E4B_XMX_PARITY_PASS" if ok else "GEMMA4_E4B_XMX_PARITY_FAIL", flush=True)
     return 0 if ok else 1
 
