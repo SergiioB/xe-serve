@@ -900,6 +900,8 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_nvfp4_gemm_xmx_bf16 = nullptr;
     ze_kernel_handle_t k_bf16_gemm_xmx_bf16 = nullptr;
     ze_kernel_handle_t k_gqa_prefill_xmx = nullptr;
+    ze_kernel_handle_t k_gqa_splitkv_xmx = nullptr; // XMX split-KV verify attention (BF16 KV, M <= 16); null on older packs
+    bool use_xmx_verify_attn = false;
     ze_kernel_handle_t k_gqa_prefill_q4_xmx = nullptr;
 
     // Shared EXL3 (mul1) modules & runtime (loaded lazily when cfg.quant_format == EXL3_MUL1)
@@ -1065,6 +1067,8 @@ struct MuseGlimmerModel::Impl {
         k_nvfp4_gemm_xmx_bf16       = rt->get_kernel(mod256, "mg_nvfp4_gemm_xmx_bf16");
         k_bf16_gemm_xmx_bf16        = rt->get_kernel(mod256, "mg_bf16_gemm_xmx_bf16");
         k_gqa_prefill_xmx           = rt->get_kernel(mod256, "mg_gqa_prefill_xmx_d128");
+        k_gqa_splitkv_xmx           = rt->try_get_kernel(mod256, "mg_gqa_splitkv_xmx_d128");
+        { const char* e = std::getenv("XE_MG_XMX_VERIFY_ATTN"); use_xmx_verify_attn = k_gqa_splitkv_xmx && !(e && e[0] == '0' && e[1] == 0); }
         k_gqa_prefill_q4_xmx        = rt->get_kernel(mod256, "mg_gqa_prefill_q4_xmx_d128");
     }
 
@@ -2108,6 +2112,12 @@ struct MuseGlimmerModel::Impl {
                                d_q, kc, ks, ko, vc, vs, vo, d_attn_o,
                                M, hq_local, hkv_local, start_pos, attn_scale);
                 }
+            } else if (M <= kMaxVerify && use_xmx_verify_attn) {
+                rt->launch(k_gqa_splitkv_xmx, ceil_div_u32(M, 8), (uint32_t)hkv_local, (uint32_t)n_splits, 256, 1, 1,
+                           d_q, kc, vc, d_skv_m, d_skv_l, d_skv_o,
+                           M, hq_local, hkv_local, start_pos, lw.ring_cap, swa_win, attn_scale, n_splits);
+                rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)M, 1, 16, 1, 1,
+                           d_skv_m, d_skv_l, d_skv_o, d_attn_o, M, hq_local, n_splits);
             } else if (M == 1) {
                 rt->launch(k_gqa_splitkv_s1_bf16, (uint32_t)hkv_local, (uint32_t)n_splits, 1u, 256, 1, 1,
                            d_q, kc, vc, d_skv_m, d_skv_l, d_skv_o,
@@ -3096,9 +3106,19 @@ void MuseGlimmerModel::forward_topk(const std::vector<int32_t>& tokens, int star
                                     std::vector<MuseGlimmerTopKRow>& out_rows,
                                     const MuseGlimmerVisionContext* vision) {
     auto& d = *impl_;
+    // Per-kernel GPU timestamps for speculative verify steps (M <= 16): XE_SERVE_TS_PROFILE=1 XE_MG_TS_ALL=1.
+    const bool ts_verify = tokens.size() <= 16 && env_flag_on("XE_MG_TS_ALL") && rt_->ts_enabled_;
+    std::chrono::steady_clock::time_point ts_t0;
+    if (ts_verify) { rt_->ts_begin(); ts_t0 = std::chrono::steady_clock::now(); }
     auto completed = d.run_layers(tokens, start_pos, io, nullptr, vision);
     (void)d.run_head_and_readback((int)tokens.size(), nullptr, all_rows, /*skip_logits=*/false,
                                   nullptr, nullptr, &out_rows);
+    if (ts_verify) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts_t0).count();
+        char tag[64];
+        std::snprintf(tag, sizeof(tag), "muse_topk M=%zu pos=%d", tokens.size(), start_pos);
+        rt_->ts_dump(tag, ms);
+    }
     if (d.slots > 1) d.last = std::move(completed);
 }
 
