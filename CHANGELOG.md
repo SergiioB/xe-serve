@@ -13,6 +13,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Hardware-coverage detection & opt-in Hugging Face auth in `xe-serve bench` (`src/xecores_bench.{hpp,cpp}`, `tests/test_xecores_bench_cpu.cpp`):** queries `xecores.com/api/v1/results` before running (`--check-coverage` default ON, offline-safe) to detect uncovered `(model, gpu_count x gpu_model)` rigs and prompt for submission, and adds opt-in `--hf-auth` / `--hf-token` (passed strictly via `X-HF-Token` header on `--submit`, never persisted to JSON or logs).
 - **Image & Video Generation ADR & Phase 1A Foundation (`docs/adr/ADR-008-media-generation-image-video.md`, `src/media/media_registry.hpp`, `src/media/media_residency.hpp`, `tests/test_media_residency_cpu.cpp`) & streamlined README/Discord onboarding (`README.md`, `docs/CLI-REFERENCE.md`):** documents and scaffolds the phased integration of `@Danmoreng/xe-imagen` (Ideogram 4.6 Dev, FLUX.3 Image Klein, Anima Turbo 1.2B) and future video generation under a unified `MediaRegistry` + `MediaResidencyManager` (single-GPU automatic LLM ↔ Media sleep/swap and 2× GPU dedicated device pinning), and elevates Discord + everyday commands in `README.md`.
 
+### Fixed
+- **Muse Glimmer 1.5 honors `tool_choice: "required"` (`src/tokenizer.cpp`, `tests/test_muse_glimmer_cpu.cpp`, `tests/test_muse_glimmer_tokenizer.py`):** the generation prompt now opens the recipient header (`<|start|>assistant to=`) so the model has to name one of the declared tools, as the `function` choice and the other families already do; before, `required` behaved like `auto` and the model could answer in plain text. The Muse reasoning splitter reads the bare recipient the model writes after that prefill (`self` still routes to reasoning).
+
 ---
 
 ## [0.18.0] - 2026-12-20

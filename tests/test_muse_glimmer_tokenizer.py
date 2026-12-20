@@ -294,6 +294,8 @@ def render_muse_oracle(case: dict) -> str:
                 f' to={py_esc_header(tc_name)}<|message|><atem:function_calls>\n'
                 f'<atem:invoke name="{py_esc_attr(tc_name)}">\n'
             )
+        elif tools and tc_mode == "required":
+            out.append(" to=")
         elif thinking_off and not tools and tc_mode != "required":
             out.append(" to=user<|message|>")
     return "".join(out)
@@ -488,6 +490,25 @@ TEST_CASES = [
         "tools": [WEATHER_TOOL],
         "reasoning_effort": "off",
         "add_generation_prompt": True,
+    },
+    # 14: tool_choice "required" (xe-serve extension: opens the recipient header, the model names the tool)
+    {
+        "name": "required_tool_choice_extension",
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "tools": [WEATHER_TOOL, SEARCH_TOOL],
+        "tool_choice_mode": "required",
+        "add_generation_prompt": True,
+        "xe_extension": True,
+    },
+    # 15: tool_choice "required" with thinking off still opens the recipient header, never to=user
+    {
+        "name": "required_tool_choice_thinking_off",
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "tools": [WEATHER_TOOL],
+        "tool_choice_mode": "required",
+        "reasoning_effort": "off",
+        "add_generation_prompt": True,
+        "xe_extension": True,
     },
 ]
 
