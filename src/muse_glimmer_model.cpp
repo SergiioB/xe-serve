@@ -880,6 +880,8 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_df_gconv = nullptr;
     ze_kernel_handle_t k_df_qk_norm_rope = nullptr;
     ze_kernel_handle_t k_df_bidir_attn_slm_s1 = nullptr;
+    ze_kernel_handle_t k_df_bidir_attn_xmx = nullptr; // XMX drafter attention (B <= 16); null on older packs
+    bool use_xmx_draft_attn = false;
     ze_kernel_handle_t k_tp2_ar_add = nullptr;
     ze_kernel_handle_t k_tp2_ar_p2p_bf16 = nullptr;
     ze_kernel_handle_t k_tp2_barrier_peer = nullptr;
@@ -1068,6 +1070,8 @@ struct MuseGlimmerModel::Impl {
         k_bf16_gemm_xmx_bf16        = rt->get_kernel(mod256, "mg_bf16_gemm_xmx_bf16");
         k_gqa_prefill_xmx           = rt->get_kernel(mod256, "mg_gqa_prefill_xmx_d128");
         k_gqa_splitkv_xmx           = rt->try_get_kernel(mod256, "mg_gqa_splitkv_xmx_d128");
+        k_df_bidir_attn_xmx         = rt->try_get_kernel(mod256, "mg_dflash_bidir_attn_xmx_d128");
+        { const char* e = std::getenv("XE_MG_XMX_DRAFT_ATTN"); use_xmx_draft_attn = k_df_bidir_attn_xmx && !(e && e[0] == '0' && e[1] == 0); }
         { const char* e = std::getenv("XE_MG_XMX_VERIFY_ATTN"); use_xmx_verify_attn = k_gqa_splitkv_xmx && !(e && e[0] == '0' && e[1] == 0); }
         k_gqa_prefill_q4_xmx        = rt->get_kernel(mod256, "mg_gqa_prefill_q4_xmx_d128");
     }
@@ -2590,6 +2594,12 @@ struct MuseGlimmerModel::Impl {
 
                 const int tot_keys = ctx_len + B;
                 const int df_splits = (tot_keys >= 4096) ? 32 : ((tot_keys >= 512) ? 16 : 4);
+                if (use_xmx_draft_attn && B <= 16 && (Hq / Hkv) * ((B + 7) / 8) <= 16) {
+                    rt->launch(k_df_bidir_attn_xmx, (uint32_t)Hkv, (uint32_t)df_splits, 1u, 256, 1, 1,
+                               q, ring(dl.k_cache, job.span.slot), ring(dl.v_cache, job.span.slot), keys, values,
+                               df.d_skv_m, df.d_skv_l, df.d_skv_o,
+                               B, ctx_len, df.ring_cap, ctx_start, Hq, Hkv, attn_scale, df_splits);
+                } else
                 rt->launch(k_df_bidir_attn_slm_s1, (uint32_t)Hkv, (uint32_t)df_splits, ceil_div_u32(B, 4), 256, 1, 1,
                            q, ring(dl.k_cache, job.span.slot), ring(dl.v_cache, job.span.slot), keys, values,
                            df.d_skv_m, df.d_skv_l, df.d_skv_o,
