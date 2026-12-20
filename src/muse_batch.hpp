@@ -132,10 +132,17 @@ struct Job {
     Clock::time_point start, decode;
     Job(const GenerateRequest &r, int k) : req(r), sampler(r.sampling, r.prompt_ids), backoff(config(k)) {}
     int depth(int active, int K, bool adaptive) const {
-        // Three decoders can share 15 verification rows, four need all 16.
+        if (K <= 0) return 0;
         int cap = K;
-        if (adaptive)
-            cap = reduced ? 3 : active == 1 ? 7 : active == 3 ? 4 : 3;
+        if (adaptive) {
+            if (active > 6) return 0;
+            if (active <= 4)
+                cap = reduced ? min(K, 3) : active == 1 ? min(K, 7) : active == 3 ? min(K, 4) : min(K, 3);
+            else
+                cap = min(K, (16 / active) - 1);
+        } else if (active * (cap + 1) > 64) {
+            cap = max(0, (64 / active) - 1);
+        }
         return backoff.choose_k(min(cap, req.max_tokens - stats.completion_tokens - 1));
     }
     void observe(int k, int accepted) {
@@ -195,15 +202,17 @@ struct NoEvents {
 template<class Device, class Serve, class Events = NoEvents>
 int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
         int K, bool adaptive, Serve&& serve, const Events& events = {}) {
-    if (cfg.max_concurrent < 2 || cfg.max_concurrent > 4 || K < 0 || K > 7 ||
-        (adaptive && K != 7) || (!adaptive && (1 + K) * cfg.max_concurrent > 16))
+    if (cfg.max_concurrent < 2 || cfg.max_concurrent > 32 || K < 0 || K > 15 ||
+        (adaptive && K == 0) || (!adaptive && K > 0 && (1 + K) * cfg.max_concurrent > 64))
         throw invalid_argument("invalid Muse slot or draft budget");
+    const int n_slots = cfg.max_concurrent;
+    const size_t max_pending = size_t(max(16, n_slots * 2));
     mutex mu;
     condition_variable wake;
     deque<shared_ptr<Job>> pending;
     bool done = false;
     thread gpu([&] {
-        shared_ptr<Job> slots[4] = {};
+        vector<shared_ptr<Job>> slots(n_slots);
 
         auto complete = [&](int i, const char* err = nullptr) {
             auto j = exchange(slots[i], nullptr);
@@ -272,8 +281,8 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                 int short_remaining = cfg.max_seq;
                 int64_t backlog = 0;
                 int remaining = cfg.max_seq;
-                for (int a = 0; a < 4; a++) {
-                    int i = (cursor + a) % 4;
+                for (int a = 0; a < n_slots; a++) {
+                    int i = (cursor + a) % n_slots;
                     if (!slots[i])
                         continue;
                     auto &j = *slots[i];
@@ -339,7 +348,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     const auto now = events.window_now();
                     window.after_chunk(pre != short_job, last, pressure, now);
                     if (!gave_priority)
-                        cursor = last || (!pressure && !decoding.empty()) ? (pre + 1) % 4 : pre;
+                        cursor = last || (!pressure && !decoding.empty()) ? (pre + 1) % n_slots : pre;
                     if (last) {
                         if (r.muse_vision) r.muse_vision->release();
                         const auto &row = rows.at(0);
@@ -487,7 +496,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
         };
         {
             lock_guard lock(mu);
-            if (done || pending.size() >= 16)
+            if (done || pending.size() >= max_pending)
                 throw runtime_error("scheduler unavailable");
             pending.push_back(j);
         }

@@ -10342,11 +10342,12 @@ static int run_main(int argc, char** original_argv) {
     const bool muse_batch_mode = muse_glimmer_type && max_concurrent > 1;
     if (muse_batch_mode && (cli_sampling.repetition_guard || cli_sampling.max_generation_seconds > 0))
         throw std::runtime_error("Muse batching does not support --repetition-guard or --max-generation-seconds");
-    if (muse_batch_mode && (!serve_mode || repl_mode || max_concurrent > 4 || tp_size != 1 ||
+    if (muse_batch_mode && (!serve_mode || repl_mode || max_concurrent > 32 || tp_size != 1 ||
                             pp_auto || (pp_set && pp_size != 1) || prefix_cache_enabled ||
-                            kv_quant_str != "int4" || thinking_token_budget > 0 || prefill_chunk > 0)) {
-        throw std::runtime_error("Muse EXL3 batching requires serve, 1 GPU, --max-concurrent 2..4, "
-                                 "--kv-quant int4 --no-prefix-cache, automatic prefill and no thinking budget");
+                            (kv_quant_str != "int4" && kv_quant_str != "bf16") ||
+                            thinking_token_budget > 0 || prefill_chunk > 0)) {
+        throw std::runtime_error("Muse batching requires serve, 1 GPU, --max-concurrent 2..32, "
+                                 "--kv-quant int4|bf16 --no-prefix-cache, automatic prefill and no thinking budget");
     }
     if (muse_glimmer_type && (tp_size > 2 || (tp_size > 1 && (pp_set && pp_size > 1)) || ep_size > 1 || moe_cache.enabled || suffix_k > 0 || want_loop || mtp_k > 0 || !pp_split_arg.empty())) {
         throw std::runtime_error("muse_glimmer supports 1x GPU, --tp 2, or --pp N|auto (exclusive), --dflash [dir], --kv-quant bf16|int4, no --ep / --pp-split / --moe-cache-slots / --mtp-k / --loop");
@@ -10590,7 +10591,7 @@ static int run_main(int argc, char** original_argv) {
         throw std::runtime_error("nemochonk: --max-concurrent must be 1..4 and needs serve mode");
     }
     if (max_concurrent > 1 && !qwen4_full_type && !dense_batch && !muse_batch_mode && !nemochonk_type) {
-        throw std::runtime_error("--max-concurrent > 1 is currently supported on qwen4_moe, serve-mode llama/qwen3, Muse EXL3, serve-mode inkling2_loop, and serve-mode nemochonk only (got model_type=" +
+        throw std::runtime_error("--max-concurrent > 1 is currently supported on qwen4_moe, serve-mode llama/qwen3, Muse Glimmer, serve-mode inkling2_loop, and serve-mode nemochonk only (got model_type=" +
                                  model_type + "); it would be silently ignored");
     }
     if (max_concurrent > 8 && moe_cache.enabled) {
@@ -10742,8 +10743,8 @@ static int run_main(int argc, char** original_argv) {
                 }
             }
             if (!set_dflash_k) dflash_k = muse_batch_mode ? 7 : 15;
-            if (muse_batch_mode && set_dflash_k && (dflash_k > 7 || (dflash_k + 1) * max_concurrent > 16))
-                throw std::runtime_error("Muse batching requires K <= 7 and (K+1) * max-concurrent <= 16");
+            if (muse_batch_mode && set_dflash_k && (dflash_k > 15 || (dflash_k + 1) * max_concurrent > 64))
+                throw std::runtime_error("Muse batching requires K <= 15 and (K+1) * max-concurrent <= 64");
             if (dflash_k < 1 || dflash_k > 15) {
                 std::fprintf(stderr, "Error: --dflash-k on Muse Glimmer must be in 1..15 (got %d)\n", dflash_k);
                 return 1;
@@ -10795,7 +10796,7 @@ static int run_main(int argc, char** original_argv) {
             return 1;
         }
         if (serve_mode && max_concurrent > 1) {
-            const int slot_cap = (tp_size == 1 && moe_cache.enabled) ? 2 : xe2::kSwarmMaxSlots;
+            const int slot_cap = muse_glimmer_type ? 32 : ((tp_size == 1 && moe_cache.enabled) ? 2 : xe2::kSwarmMaxSlots);
             const bool tp2_swarm_off = xe2::env_flag_on("XE_NO_TP2_SWARM") ||
                 (std::getenv("XE_EXPERIMENTAL_TP2_SWARM") != nullptr && !xe2::env_flag_on("XE_EXPERIMENTAL_TP2_SWARM"));
             const char* bad = nullptr;
@@ -11960,8 +11961,9 @@ static int run_main(int argc, char** original_argv) {
                 hc.prefix_cache = false;
                 hc.thinking_budget_enforced = false;
                 const bool adaptive = eff_dflash_k > 0 && !set_dflash_k;
-                std::printf("[Muse] %d EXL3 slots, shared DFlash K=%d%s, prefix cache off\n",
-                            max_concurrent, eff_dflash_k, adaptive ? " adaptive" : "");
+                std::printf("[Muse] %d slots (%s, kv=%s), shared DFlash K=%d%s, prefix cache off\n",
+                            max_concurrent, xe2::muse_quant_format_name(pipe.config().quant_format),
+                            kv_quant_str.c_str(), eff_dflash_k, adaptive ? " adaptive" : "");
                 return xe2::muse_batch::run(pipe.batch_model(), hc, eos_ids, eff_dflash_k, adaptive,
                     [&](GenerateFn generate) { return serve_or_repl(hc, tok, std::move(generate)); });
             }

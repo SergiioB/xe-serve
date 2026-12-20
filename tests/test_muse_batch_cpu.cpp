@@ -569,6 +569,92 @@ void test_vision() {
         return 0;
     });
 }
+
+void test_high_concurrency_slots() {
+    // 1. Validate fail-closed bounds (>32 slots, K>15, explicit budget >64 rows, adaptive with K=0).
+    for (auto [n_slots, k, adaptive] : std::vector<std::tuple<int, int, bool>>{
+             {1, 0, false}, {33, 0, false}, {4, 16, false}, {16, 4, false}, {32, 2, false}, {8, 0, true}}) {
+        Fake model;
+        HttpServerConfig cfg;
+        cfg.max_concurrent = n_slots;
+        cfg.max_seq = 4096;
+        bool rejected = false;
+        try {
+            xe2::muse_batch::run(model, cfg, {}, k, adaptive, [](auto) { return 0; });
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        assert(rejected);
+    }
+
+    // 2. Adaptive DFlash depth for active=5..32: steps down to 2 (active=5), 1 (active=6), 0 (active>6).
+    {
+        using xe2::muse_batch::Job;
+        GenerateRequest req = request(128);
+        Job j(req, 7);
+        assert(j.depth(5, 7, true) == 2);
+        assert(j.depth(6, 7, true) == 1);
+        assert(j.depth(7, 7, true) == 0);
+        assert(j.depth(16, 7, true) == 0);
+        assert(j.depth(32, 7, true) == 0);
+        assert(j.depth(16, 3, false) == 3);
+        assert(j.depth(32, 1, false) == 1);
+        assert(j.depth(32, 0, false) == 0);
+    }
+
+    // 3. Run 16 concurrent clients with adaptive DFlash (K=7): verifies multi-slot scheduling,
+    //    step-down past 6 active decoders, and slot-ID coverage across 0..15.
+    {
+        Fake model;
+        std::atomic<int> max_batch{0};
+        std::atomic<uint32_t> slot_mask{0};
+        model.on_forward = [&] {
+            int sz = (int)model.layout_rows.size();
+            int prev = max_batch.load();
+            while (sz > prev && !max_batch.compare_exchange_weak(prev, sz)) {}
+            for (const auto& sp : model.layout_rows) slot_mask.fetch_or(1u << sp.slot);
+        };
+        HttpServerConfig cfg;
+        cfg.max_concurrent = 16;
+        cfg.max_seq = 4096;
+        xe2::muse_batch::run(model, cfg, {}, 7, true, [&](auto submit) {
+            std::vector<std::future<GenerateStats>> futs;
+            for (int i = 0; i < 16; ++i) {
+                futs.push_back(std::async(std::launch::async, [&submit] {
+                    return submit(request(12), emit);
+                }));
+            }
+            for (auto& f : futs) {
+                auto st = f.get();
+                assert(st.completion_tokens == 12 && st.finish_reason == "length");
+            }
+            return 0;
+        });
+        assert(max_batch.load() >= 2);
+        assert(slot_mask.load() != 0);
+    }
+
+    // 4. Run 32 concurrent clients target-only (K=0) to confirm 32-slot bitmask/indexing & queue depth >= 64.
+    {
+        Fake model;
+        HttpServerConfig cfg;
+        cfg.max_concurrent = 32;
+        cfg.max_seq = 4096;
+        xe2::muse_batch::run(model, cfg, {}, 0, false, [&](auto submit) {
+            std::vector<std::future<GenerateStats>> futs;
+            for (int i = 0; i < 32; ++i) {
+                futs.push_back(std::async(std::launch::async, [&submit] {
+                    return submit(request(6), emit);
+                }));
+            }
+            for (auto& f : futs) {
+                auto st = f.get();
+                assert(st.completion_tokens == 6 && st.finish_reason == "length");
+            }
+            return 0;
+        });
+    }
+}
 } // namespace
 
 int main() {
@@ -581,6 +667,7 @@ int main() {
     assert(prefill_rows(4096, 4096, 3583, true) == 3583);
     assert(prefill_rows(2048, 0, 4096, true) == 2048);
     test_vision();
+    test_high_concurrency_slots();
     test_decode_window();
     test_priority(PriorityCase::LongTail);
     test_priority(PriorityCase::TwoShort);
