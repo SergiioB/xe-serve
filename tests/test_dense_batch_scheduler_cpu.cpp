@@ -441,6 +441,22 @@ void test_graph_cache_inkling() {
     assert(no_handle.decode_calls == 1 && no_handle.l0_.executes == 0);
 }
 
+// A finished job must not stay referenced by the scheduler: its request carries the HTTP metrics handle (in
+// on_start), and a held reference kept xe_serve_num_requests_running above 0 while the server was idle.
+void test_finished_job_released() {
+    FakeInkling eng(1);
+    xe2::DenseBatchScheduler sched(eng, 4, {99}, 1);
+    auto token = std::make_shared<int>(0);
+    {
+        GenerateRequest r = req({1, 2}, 3);
+        r.on_start = [token] {};
+        auto st = sched.submit(std::move(r), [](int32_t, const xe2::TokenLogprobInfo*) { return true; });
+        assert(st.completion_tokens == 3);
+    }
+    for (int i = 0; i < 200 && token.use_count() > 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    assert(token.use_count() == 1);
+}
+
 } // namespace
 
 int main() {
@@ -450,6 +466,7 @@ int main() {
     test_sampled_logits();
     test_graph_cache_llama();
     test_graph_cache_inkling();
+    test_finished_job_released();
     std::puts("test_dense_batch_scheduler_cpu: PASS");
     return 0;
 }

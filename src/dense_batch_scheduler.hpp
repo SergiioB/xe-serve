@@ -539,6 +539,10 @@ class DenseBatchScheduler {
             const std::exception_ptr shared = std::current_exception();
             for (auto& j : decode_jobs_) finish_job(j, shared);
         }
+        // Drop this step's job references now: a finished job held here until the next step kept its request (and
+        // the HTTP metrics handle in its on_start closure) alive, so xe_serve_num_requests_running stayed above 0.
+        decode_finish_.clear();
+        decode_jobs_.clear();
         return true;
     }
 
