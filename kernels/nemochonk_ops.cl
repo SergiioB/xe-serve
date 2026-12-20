@@ -2408,7 +2408,9 @@ kernel void nc_gdp_wy_prep_c16(
     barrier(CLK_LOCAL_MEM_FENCE);
 
     // 4b. Parallel 4-SG T10 = -T11 @ A10 @ T00 (sg 0..1) and T21 = -T22 @ A21 @ T11 (sg 2..3)
-    if (sg < 4) {
+    // T10 overwrites A10 in place, and sg 1 reads all 16 rows of A10 that sg 0 overwrites: every subgroup finishes
+    // its reads (tmp) before any writes, with a barrier in uniform control flow between the two phases.
+    {
         const int is_21 = sg >> 1;
         const int r_lo = (sg & 1) * 8;
         const int br = is_21 ? 32 : 16;
@@ -2417,29 +2419,33 @@ kernel void nc_gdp_wy_prep_c16(
         #pragma unroll
         for (int r = 0; r < 16; ++r) {
             float s = 0.0f;
-            if (r < r_lo + 8) {
+            if (sg < 4 && r < r_lo + 8) {
                 for (int m = 0; m < 16; ++m) s = fma(T_mat[br + r][bc + m], T_mat[bc + m][bc + lane], s);
             }
             tmp[r] = s;
         }
-        #pragma unroll
-        for (int r = r_lo; r < r_lo + 8; ++r) {
-            float s = 0.0f;
-            for (int m = 0; m <= r; ++m) s = fma(-T_mat[br + r][br + m], tmp[m], s);
-            if (!is_21) T_mat[br + r][bc + lane] = s;
-            else        sh.X21_tmp[r][lane] = s;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg < 4) {
+            #pragma unroll
+            for (int r = r_lo; r < r_lo + 8; ++r) {
+                float s = 0.0f;
+                for (int m = 0; m <= r; ++m) s = fma(-T_mat[br + r][br + m], tmp[m], s);
+                if (!is_21) T_mat[br + r][bc + lane] = s;
+                else        sh.X21_tmp[r][lane] = s;
+            }
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
     // 4c. Parallel 2-SG T20 = -T22 @ (A20 @ T00 + A21 @ T10) (sg 0..1)
-    if (sg < 2) {
-        const int r_lo = sg * 8;
+    // T20 overwrites A20 in place and sg 1 reads the rows sg 0 overwrites: reads, barrier, then writes.
+    {
+        const int r_lo = (sg & 1) * 8;
         float tmp[16];
         #pragma unroll
         for (int r = 0; r < 16; ++r) {
             float s = 0.0f;
-            if (r < r_lo + 8) {
+            if (sg < 2 && r < r_lo + 8) {
                 for (int m = 0; m < 16; ++m) {
                     s = fma(T_mat[32 + r][m], T_mat[m][lane], s);
                     s = fma(T_mat[32 + r][16 + m], T_mat[16 + m][lane], s);
@@ -2447,11 +2453,14 @@ kernel void nc_gdp_wy_prep_c16(
             }
             tmp[r] = s;
         }
-        #pragma unroll
-        for (int r = r_lo; r < r_lo + 8; ++r) {
-            float s = 0.0f;
-            for (int m = 0; m <= r; ++m) s = fma(-T_mat[32 + r][32 + m], tmp[m], s);
-            T_mat[32 + r][lane] = s;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg < 2) {
+            #pragma unroll
+            for (int r = r_lo; r < r_lo + 8; ++r) {
+                float s = 0.0f;
+                for (int m = 0; m <= r; ++m) s = fma(-T_mat[32 + r][32 + m], tmp[m], s);
+                T_mat[32 + r][lane] = s;
+            }
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
