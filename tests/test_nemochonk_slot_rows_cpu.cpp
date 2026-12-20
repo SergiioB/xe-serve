@@ -6,6 +6,7 @@
 
 #include "../src/nemochonk_slot_rows.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -193,12 +194,86 @@ static void test_scratch_sizing() {
     }
 }
 
+// The slots' KV layout: every array of a slot in one range, in 128-token blocks.
+static void test_kv_layout() {
+    const uint64_t MiB = 1ULL << 20, page = 2 * MiB;
+    // Nano: 8 DSA layers (FP8 KV 528 B, indexer keys 128 B, key scales 4 B), MTP (BF16 KV 1024 B, 128, 4).
+    std::vector<uint64_t> rows;
+    for (int l = 0; l < 8; ++l) rows.insert(rows.end(), {528, 128, 4});
+    const NcKvLayout no_mtp = nc_kv_layout(rows);
+    rows.insert(rows.end(), {1024, 128, 4});
+    const NcKvLayout lay = nc_kv_layout(rows);
+    CHECK(no_mtp.row_sum() == 8 * 660);
+    CHECK(lay.row_sum() == 8 * 660 + 1156);
+    CHECK(lay.block == 128ULL * (8 * 660 + 1156));
+    // Every array of every block starts 512-byte aligned.
+    for (size_t a = 0; a < rows.size(); ++a) CHECK(lay.off[a] % 512 == 0);
+    CHECK(lay.bytes_for(0) == 0 && lay.bytes_for(1) == lay.block && lay.bytes_for(128) == lay.block &&
+          lay.bytes_for(129) == 2 * lay.block);
+    // An array of its own (block = 128 * row) is addressed exactly as [max_seq, row].
+    for (uint64_t row : {4ULL, 128ULL, 528ULL, 1024ULL}) {
+        for (int pos : {0, 1, 127, 128, 129, 4095, 32767, 1048575}) CHECK(nc_kv_off(pos, 128 * row, row) == (uint64_t)pos * row);
+    }
+    // In the grouped range the arrays never overlap and every row stays inside bytes_for(pos + 1).
+    {
+        const int T = 1000;
+        std::vector<uint8_t> owner(lay.bytes_for(T), 0xFF);
+        bool overlap = false, outside = false;
+        for (int pos = 0; pos < T; ++pos) {
+            for (size_t a = 0; a < rows.size(); ++a) {
+                const uint64_t at = lay.off[a] + nc_kv_off(pos, lay.block, rows[a]);
+                if (at + rows[a] > lay.bytes_for(pos + 1)) outside = true;
+                for (uint64_t b = 0; b < rows[a]; ++b) {
+                    overlap = overlap || owner[at + b] != 0xFF;
+                    owner[at + b] = (uint8_t)a;
+                }
+            }
+        }
+        CHECK(!overlap && !outside);
+    }
+    // Fail-closed rows.
+    bool threw = false;
+    try { (void)nc_kv_layout({528, 6}); } catch (const std::runtime_error&) { threw = true; }
+    CHECK(threw);
+    // The pool guarantee: pool_tokens tokens fit in the pool's pages however the slots split them.
+    {
+        const int slots = 16, T = 32768;
+        const uint64_t pool_tokens = (uint64_t)T * slots;
+        const uint64_t chunks = nc_kv_pool_bytes(pool_tokens, lay, slots, page) / page;
+        uint32_t x = 12345;
+        for (int trial = 0; trial < 2000; ++trial) {
+            uint64_t left = pool_tokens, used = 0;
+            for (int s = 0; s < slots; ++s) {
+                x = x * 1664525u + 1013904223u;
+                const uint64_t t = (s == slots - 1) ? std::min<uint64_t>(left, T) : std::min<uint64_t>({left, (uint64_t)T, x % (T + 1)});
+                left -= t;
+                used += nc_kv_slot_pages(lay, (int)t, page);
+            }
+            CHECK(used <= chunks);
+        }
+        // Every slot full at once (the default pool of a 32K context).
+        CHECK((uint64_t)slots * nc_kv_slot_pages(lay, T, page) <= chunks);
+    }
+    // Pages of 16 full 32K slots, separate arrays (each rounded to 2 MiB) vs one range per slot.
+    auto separate = [&](const std::vector<uint64_t>& r, int T) {
+        uint64_t p = 0;
+        for (uint64_t row : r) p += ((uint64_t)T * row + page - 1) / page;
+        return p;
+    };
+    std::vector<uint64_t> rows_no_mtp(rows.begin(), rows.begin() + 24);
+    CHECK(16 * separate(rows_no_mtp, 32768) == 1536);              // 3.00 GiB (--mtp-k 0)
+    CHECK(16 * nc_kv_slot_pages(no_mtp, 32768, page) == 1328);       // 2.59 GiB: 416 MiB less
+    CHECK(16 * separate(rows, 32768) == 1840);                       // 3.59 GiB (MTP on)
+    CHECK(16 * nc_kv_slot_pages(lay, 32768, page) == 1616);          // 3.16 GiB: 448 MiB less
+}
+
 int main() {
     test_scratch_sizing();
     test_chunks();
     test_draft_policy();
     test_config_gate();
     test_reserve();
+    test_kv_layout();
     if (g_fail) {
         std::fprintf(stderr, "test_nemochonk_slot_rows_cpu: %d failures\n", g_fail);
         return 1;

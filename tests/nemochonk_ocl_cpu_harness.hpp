@@ -192,6 +192,11 @@ struct TabArg {
     cl_mem m;
 };
 
+// A raw SVM address passed as a kernel pointer argument (an array inside a slot's range).
+struct SvmArg {
+    void* p;
+};
+
 struct Kern {
     cl_kernel k = nullptr;
     explicit Kern(cl_kernel x) : k(x) {}
@@ -214,6 +219,8 @@ private:
     void set(cl_uint i, int v) { CL_OK(clSetKernelArg(k, i, sizeof(int), &v)); }
     void set(cl_uint i, const TabArg& t) { CL_OK(clSetKernelArg(k, i, sizeof(cl_mem), &t.m)); }
     void set(cl_uint i, float v) { CL_OK(clSetKernelArg(k, i, sizeof(float), &v)); }
+    void set(cl_uint i, uint32_t v) { CL_OK(clSetKernelArg(k, i, sizeof(uint32_t), &v)); }
+    void set(cl_uint i, const SvmArg& a) { CL_OK(clSetKernelArgSVMPointer(k, i, a.p)); }
 };
 
 // Per-slot state the way the engine holds it: every slot owns its own range (here inside one SVM allocation, in a

@@ -292,6 +292,9 @@ struct DsaWeights {
     void* kv_cache = nullptr;   // [max_seq, 528] U8 (FP8) or [max_seq, 512] BF16
     void* idx_k_fp8 = nullptr;  // [max_seq, 128] U8
     void* idx_k_sc = nullptr;   // [max_seq] F32
+    // Bytes per 128-row block of each array (the kernels' nc_kv_off): 128 * row for an array of its own, the slot's
+    // whole block when the slots' KV arrays share one range (NcKvLayout). The same for every slot.
+    uint32_t kv_blk = 0, idx_blk = 0, sc_blk = 0;
 };
 
 struct BlockRuntime {
@@ -1773,78 +1776,93 @@ struct NemoChonkModel::Impl {
         seq_load(seqs[(size_t)active_seq]);
     }
     // --- shared KV memory of the slots ------------------------------------------------------------------------------
-    // With several slots every KV array reserves addresses for the full context, but gets memory only for the tokens it
-    // holds, from one pool for all slots. The memory saved holds experts.
-    struct KvRange {
-        int id;
-        size_t row_bytes;
+    // With several slots every slot keeps all its KV arrays in one virtual range (NcKvLayout) that reserves addresses
+    // for the full context but gets memory only for the tokens it holds, from one pool for all slots. The memory saved
+    // holds experts; one range per slot rounds up to whole pages once, not once per array.
+    struct KvSlot {
+        int id = -1;
+        uint8_t* va = nullptr;
     };
-    std::vector<std::vector<KvRange>> kv_ranges;  // per slot
+    NcKvLayout kv_lay;
+    std::vector<KvSlot> kv_slots;                 // per slot; empty = one device array per KV array
     std::vector<int> kv_mapped;                   // per slot: tokens with memory
     int kv_pool_tokens = 0;
     std::function<bool()> kv_make_room;           // frees memory of an idle slot; false when there is none
 
-    void kv_pool_init() {
+    // Array index in the layout: three per DSA block (KV rows, indexer keys, key scales), then MTP's three.
+    static constexpr int kKvRows = 0, kKvIdxK = 1, kKvIdxSc = 2;
+    int kv_arr(int dsa_idx, int part) const { return 3 * dsa_idx + part; }
+    int kv_arr_mtp(int part) const { return 3 * cfg.num_dsa_layers + part; }
+
+    void kv_pool_init(bool with_mtp) {
         if (opt.slots < 2) return;
         const size_t T = (size_t)opt.max_seq_len;
         size_t pool = T + (size_t)(opt.slots - 1) * 32768ULL;
         if (const char* ev = std::getenv("XE_NC_KV_POOL_TOKENS")) pool = (size_t)std::max(0, std::atoi(ev));
         kv_pool_tokens = (int)std::clamp(pool, T, T * (size_t)opt.slots);
-        size_t row = 0, arrays = 0;
+        std::vector<uint64_t> rows;
         for (const auto& b : cfg.blocks) {
             if (b.is_gdp) continue;
-            row += (cfg.dsa_fp8_kv_cache ? 528ULL : 1024ULL) + 128 + sizeof(float);
-            arrays += 3;
+            if ((int)rows.size() != 3 * b.dsa_idx) throw std::logic_error("NemoChonk: DSA blocks out of order");
+            rows.push_back(cfg.dsa_fp8_kv_cache ? 528ULL : 1024ULL);
+            rows.push_back(b.has_indexer ? 128ULL : 0ULL);
+            rows.push_back(b.has_indexer ? sizeof(float) : 0ULL);
         }
-        if (cfg.has_mtp && !opt.mtp_disable) {
-            row += (cfg.mtp_dsa_fp8_kv_cache ? 528ULL : 1024ULL) + 128 + sizeof(float);
-            arrays += 3;
+        if (with_mtp) {
+            rows.push_back(cfg.mtp_dsa_fp8_kv_cache ? 528ULL : 1024ULL);
+            rows.push_back(128ULL);
+            rows.push_back(sizeof(float));
         }
-        // One page more per array: every array rounds up to whole pages.
-        if (!rt->vmem_init((size_t)kv_pool_tokens * row + arrays * (size_t)opt.slots * (2ULL << 20))) {
+        kv_lay = nc_kv_layout(rows);
+        if (!rt->vmem_init(nc_kv_pool_bytes((uint64_t)kv_pool_tokens, kv_lay, opt.slots, 2ULL << 20))) {
             throw std::runtime_error("NemoChonk: the driver refused the shared KV memory of the slots");
         }
-        kv_ranges.resize((size_t)opt.slots);
+        kv_slots.resize((size_t)opt.slots);
+        for (auto& k : kv_slots) {
+            void* va = nullptr;
+            k.id = rt->vmem_reserve(kv_lay.bytes_for(opt.max_seq_len), &va);
+            k.va = static_cast<uint8_t*>(va);
+        }
         kv_mapped.assign((size_t)opt.slots, 0);
     }
-    void* kv_alloc(size_t row_bytes, int slot) {
-        const size_t bytes = (size_t)opt.max_seq_len * row_bytes;
-        if (kv_ranges.empty()) {
+    // KV array `arr` (kv_arr / kv_arr_mtp) of `slot`, `row_bytes` per token; *blk = its bytes per 128-row block.
+    void* kv_alloc(size_t row_bytes, int slot, int arr, uint32_t* blk) {
+        if (kv_slots.empty()) {
+            const size_t bytes = (size_t)opt.max_seq_len * row_bytes;
             kv_vram_bytes += bytes;
+            *blk = (uint32_t)(row_bytes * (size_t)kNcKvBlockTokens);
             return rt->alloc_device(bytes);
         }
-        void* va = nullptr;
-        kv_ranges[(size_t)slot].push_back({rt->vmem_reserve(bytes, &va), row_bytes});
-        return va;
+        if (arr < 0 || (size_t)arr >= kv_lay.row.size() || kv_lay.row[(size_t)arr] != row_bytes) {
+            throw std::logic_error("NemoChonk: KV array outside the slots' layout");
+        }
+        *blk = (uint32_t)kv_lay.block;
+        return kv_slots[(size_t)slot].va + kv_lay.off[(size_t)arr];
     }
     // Takes the whole pool from the driver once, so that the expert tier is sized around it and growth cannot fail later.
     void kv_pool_fill() {
-        if (kv_ranges.empty()) return;
-        for (auto& slot : kv_ranges) {
-            for (auto& k : slot) {
-                const size_t page = rt->vmem_chunk_bytes();
-                const size_t want = std::min(rt->vmem_available_chunks(),
-                                             ((size_t)opt.max_seq_len * k.row_bytes + page - 1) / page);
-                if (want > 0 && !rt->vmem_ensure_mapped(k.id, std::min(want * page, (size_t)opt.max_seq_len * k.row_bytes))) {
-                    throw std::runtime_error("NemoChonk: not enough VRAM for the shared KV memory" + rt->vmem_last_failure());
-                }
+        if (kv_slots.empty()) return;
+        const size_t full = kv_lay.bytes_for(opt.max_seq_len);
+        for (auto& k : kv_slots) {
+            const size_t page = rt->vmem_chunk_bytes();
+            const size_t want = std::min(rt->vmem_available_chunks(), (full + page - 1) / page);
+            if (want > 0 && !rt->vmem_ensure_mapped(k.id, std::min(want * page, full))) {
+                throw std::runtime_error("NemoChonk: not enough VRAM for the shared KV memory" + rt->vmem_last_failure());
             }
         }
         kv_vram_bytes += rt->vmem_physical_chunks() * rt->vmem_chunk_bytes();
-        for (int s = 0; s < (int)kv_ranges.size(); ++s) kv_release(s);
+        for (int s = 0; s < (int)kv_slots.size(); ++s) kv_release(s);
     }
     void kv_release(int slot) {
-        if (kv_ranges.empty()) return;
+        if (kv_slots.empty()) return;
         rt->sync();
-        for (auto& k : kv_ranges[(size_t)slot]) (void)rt->vmem_trim(k.id, 0);
+        (void)rt->vmem_trim(kv_slots[(size_t)slot].id, 0);
         kv_mapped[(size_t)slot] = 0;
     }
     bool kv_fits(int slot, int tokens) {
-        if (kv_ranges.empty() || tokens <= kv_mapped[(size_t)slot]) return true;
+        if (kv_slots.empty() || tokens <= kv_mapped[(size_t)slot]) return true;
         auto grow = [&](int want) {
-            std::vector<L0Runtime::VmemGrow> g;
-            for (auto& k : kv_ranges[(size_t)slot]) g.push_back({k.id, (size_t)want * k.row_bytes});
-            if (!rt->vmem_ensure_mapped_all(g)) return false;
+            if (!rt->vmem_ensure_mapped(kv_slots[(size_t)slot].id, kv_lay.bytes_for(want))) return false;
             kv_mapped[(size_t)slot] = want;
             return true;
         };
@@ -1852,7 +1870,7 @@ struct NemoChonkModel::Impl {
     }
     // Before a forward that writes positions below `tokens` (and the drafts right behind them).
     void kv_need(int slot, int tokens) {
-        if (kv_ranges.empty()) return;
+        if (kv_slots.empty()) return;
         tokens = std::min(opt.max_seq_len, tokens + 16);
         while (!kv_fits(slot, tokens)) {
             if (!kv_make_room || !kv_make_room()) {
@@ -1884,13 +1902,16 @@ struct NemoChonkModel::Impl {
                     rt->memset_zero(q.blk[i][0], s_b);
                     rt->memset_zero(q.blk[i][1], c_b);
                 }
-                if (b.dsa.kv_cache) q.blk[i][2] = kv_alloc(cfg.dsa_fp8_kv_cache ? 528ULL : 1024ULL, (int)s);
-                if (b.dsa.idx_k_fp8) q.blk[i][3] = kv_alloc(128, (int)s);
-                if (b.dsa.idx_k_sc) q.blk[i][4] = kv_alloc(sizeof(float), (int)s);
+                uint32_t blk = 0;  // the same block as slot 0's (kept in b.dsa)
+                const int di = b.spec.dsa_idx;
+                if (b.dsa.kv_cache) q.blk[i][2] = kv_alloc(cfg.dsa_fp8_kv_cache ? 528ULL : 1024ULL, (int)s, kv_arr(di, kKvRows), &blk);
+                if (b.dsa.idx_k_fp8) q.blk[i][3] = kv_alloc(128, (int)s, kv_arr(di, kKvIdxK), &blk);
+                if (b.dsa.idx_k_sc) q.blk[i][4] = kv_alloc(sizeof(float), (int)s, kv_arr(di, kKvIdxSc), &blk);
             }
             if (!mtp.loaded) continue;
-            q.mtp_p = {kv_alloc(cfg.mtp_dsa_fp8_kv_cache ? 528ULL : 1024ULL, (int)s), kv_alloc(128, (int)s),
-                       kv_alloc(sizeof(float), (int)s),
+            uint32_t blk = 0;
+            q.mtp_p = {kv_alloc(cfg.mtp_dsa_fp8_kv_cache ? 528ULL : 1024ULL, (int)s, kv_arr_mtp(kKvRows), &blk),
+                       kv_alloc(128, (int)s, kv_arr_mtp(kKvIdxK), &blk), kv_alloc(sizeof(float), (int)s, kv_arr_mtp(kKvIdxSc), &blk),
                        take((size_t)MtpRuntime::kRecentHCap * (size_t)cfg.dim * 2), take((size_t)cfg.dim * 2)};
         }
     }
@@ -2843,11 +2864,11 @@ struct NemoChonkModel::Impl {
         if (fp8_kv) {
             rt->launch(k_dsa_kv_store_fp8, (uint32_t)M, 4, 1, 128, 1, 1,
                        qkv_p, qkv_p, kv_c, start_pos,
-                       qkv_stride, H256, qkv_stride, H256 + 256, pos_p);
+                       qkv_stride, H256, qkv_stride, H256 + 256, pos_p, dsa.kv_blk);
         } else {
             rt->launch(k_dsa_kv_store_bf16, (uint32_t)M, 1, 1, 256, 1, 1,
                        qkv_p, qkv_p, kv_c, start_pos,
-                       qkv_stride, H256, qkv_stride, H256 + 256, pos_p);
+                       qkv_stride, H256, qkv_stride, H256 + 256, pos_p, dsa.kv_blk);
         }
 
         // 3. Always update Indexer K cache so future long-context steps (> topk) have exact keys (zero d2d_2d!).
@@ -2857,7 +2878,7 @@ struct NemoChonkModel::Impl {
             run_linear(dsa.idx_wk_wproj, x_norm, kw_p, M, D, kw_stride, 0, false);
             rt->launch(k_dsa_idx_k_store_fp8, (uint32_t)M, 1, 1, 128, 1, 1,
                        kw_p, dsa.idx_k_ln_w, dsa.idx_k_ln_b, idx_k_c, idx_sc_c,
-                       start_pos, kw_stride, cfg.dsa_norm_eps, pos_p);
+                       start_pos, kw_stride, cfg.dsa_norm_eps, pos_p, dsa.idx_blk, dsa.sc_blk);
         }
 
         // 4. Only run indexer Q + scoring + radix top-k on rows where (start_pos + m + 1) > topk!
@@ -2887,11 +2908,11 @@ struct NemoChonkModel::Impl {
                 if ((n_idx_heads % 4 == 0) && nm >= 8 && !env_flag_on("XE_NC_NO_IDX_XMX")) {
                     rt->launch(k_dsa_idx_score_fp8_xmx, score_gx, (uint32_t)((nm + 15) / 16), 1, 128, 1, 1,
                                q_ptr, w_ptr, idx_k_c, idx_sc_c, s_idx_scores,
-                               nm, start_pos + dense_m + m0, seq_len, n_idx_heads);
+                               nm, start_pos + dense_m + m0, seq_len, n_idx_heads, dsa.idx_blk, dsa.sc_blk);
                 } else {
                     rt->launch(k_dsa_idx_score_fp8, score_gx, (uint32_t)nm, 1, 128, 1, 1,
                                q_ptr, w_ptr, idx_k_c, idx_sc_c, s_idx_scores,
-                               start_pos + dense_m + m0, seq_len, n_idx_heads, pos_p);
+                               start_pos + dense_m + m0, seq_len, n_idx_heads, pos_p, dsa.idx_blk, dsa.sc_blk);
                 }
                 if (nm <= 16 && seq_len >= 24576 && s_idx_hist != nullptr && !env_flag_on("XE_NC_SINGLE_TOPK")) {
                     for (int pass = 0; pass < 3; ++pass) {
@@ -2919,29 +2940,29 @@ struct NemoChonkModel::Impl {
             if (fp8_kv) {
                 rt->launch(k_dsa_attn_fp8_splitk, (uint32_t)((H + 3) / 4), (uint32_t)M, (uint32_t)n_splits, 64, 1, 1,
                            qkv_p, kv_c, s_idx_topk, s_dsa_part_max, s_dsa_part_sum, s_dsa_part_out,
-                           start_pos, H, qkv_stride, topk, is_sparse ? 1 : 0, attn_scale, n_splits, pos_p);
+                           start_pos, H, qkv_stride, topk, is_sparse ? 1 : 0, attn_scale, n_splits, pos_p, dsa.kv_blk);
             } else {
                 rt->launch(k_dsa_attn_bf16_splitk, (uint32_t)((H + 3) / 4), (uint32_t)M, (uint32_t)n_splits, 64, 1, 1,
                            qkv_p, kv_c, s_idx_topk, s_dsa_part_max, s_dsa_part_sum, s_dsa_part_out,
-                           start_pos, H, qkv_stride, topk, is_sparse ? 1 : 0, attn_scale, n_splits, pos_p);
+                           start_pos, H, qkv_stride, topk, is_sparse ? 1 : 0, attn_scale, n_splits, pos_p, dsa.kv_blk);
             }
             rt->launch(k_dsa_splitk_reduce, (uint32_t)H, (uint32_t)M, 1, 64, 1, 1,
                        s_dsa_part_max, s_dsa_part_sum, s_dsa_part_out, attn_p, H, n_splits);
         } else if (fp8_kv && !is_sparse && (H % 8 == 0)) {
             if (s_w_bf16 != nullptr && (size_t)seq_len * 512ULL <= s_w_bf16_elems && !env_flag_on("XE_NC_NO_KV_DEQUANT")) {
                 rt->launch(k_dsa_kv_dequant_bf16, (uint32_t)seq_len, 1, 1, 64, 1, 1,
-                           kv_c, s_w_bf16, seq_len);
+                           kv_c, s_w_bf16, seq_len, dsa.kv_blk);
                 rt->launch(k_dsa_attn_bf16_xmx_m4, (uint32_t)(H / 8), (uint32_t)((M + 3) / 4), 1, 128, 1, 1,
                            qkv_p, s_w_bf16, attn_p, M, start_pos, H, qkv_stride, attn_scale);
             } else {
                 rt->launch(k_dsa_attn_fp8_xmx_m4, (uint32_t)(H / 8), (uint32_t)((M + 3) / 4), 1, 128, 1, 1,
-                           qkv_p, kv_c, attn_p, M, start_pos, H, qkv_stride, attn_scale);
+                           qkv_p, kv_c, attn_p, M, start_pos, H, qkv_stride, attn_scale, dsa.kv_blk);
             }
         } else if (fp8_kv && (H % 8 == 0)) {
             const bool use_deq_kv = (s_w_bf16 != nullptr && (size_t)seq_len * 512ULL <= s_w_bf16_elems && !env_flag_on("XE_NC_NO_KV_DEQUANT"));
             if (use_deq_kv) {
                 rt->launch(k_dsa_kv_dequant_bf16, (uint32_t)seq_len, 1, 1, 64, 1, 1,
-                           kv_c, s_w_bf16, seq_len);
+                           kv_c, s_w_bf16, seq_len, dsa.kv_blk);
             }
             if (dense_m > 0) {
                 if (use_deq_kv) {
@@ -2949,7 +2970,7 @@ struct NemoChonkModel::Impl {
                                qkv_p, s_w_bf16, attn_p, dense_m, start_pos, H, qkv_stride, attn_scale);
                 } else {
                     rt->launch(k_dsa_attn_fp8_xmx_m4, (uint32_t)(H / 8), (uint32_t)((dense_m + 3) / 4), 1, 128, 1, 1,
-                               qkv_p, kv_c, attn_p, dense_m, start_pos, H, qkv_stride, attn_scale);
+                               qkv_p, kv_c, attn_p, dense_m, start_pos, H, qkv_stride, attn_scale, dsa.kv_blk);
                 }
             }
             if (sparse_m > 0) {
@@ -2963,14 +2984,14 @@ struct NemoChonkModel::Impl {
                 } else {
                     rt->launch(k_dsa_attn_fp8_xmx, (uint32_t)(H / 8), (uint32_t)sparse_m, 1, 64, 1, 1,
                                q_sp, kv_c, tk_sp, o_sp,
-                               start_pos + dense_m, H, qkv_stride, topk, is_sparse ? 1 : 0, attn_scale);
+                               start_pos + dense_m, H, qkv_stride, topk, is_sparse ? 1 : 0, attn_scale, dsa.kv_blk);
                 }
             }
         } else {
             ze_kernel_handle_t k_attn = fp8_kv ? k_dsa_attn_fp8 : k_dsa_attn_bf16;
             rt->launch(k_attn, (uint32_t)((H + 3) / 4), (uint32_t)M, 1, 64, 1, 1,
                        qkv_p, kv_c, s_idx_topk, attn_p,
-                       start_pos, H, qkv_stride, topk, is_sparse ? 1 : 0, attn_scale);
+                       start_pos, H, qkv_stride, topk, is_sparse ? 1 : 0, attn_scale, dsa.kv_blk);
         }
 
         // 6. Output projection (+ TP-2 AllReduce unless deferred to fused AR+wide_write_read!)
@@ -2997,14 +3018,15 @@ struct NemoChonkModel::Impl {
             throw std::logic_error("NemoChonk: shared DSA step outside its row tables");
         }
         rt->launch(k_dsa_kv_store_fp8_slots, (uint32_t)M, 4, 1, 128, 1, 1,
-                   s_dsa_qkv, s_dsa_qkv, slot_tab(bi, 2), rs, rp, opt.max_seq_len, qkv_stride, H256, qkv_stride, H256 + 256);
+                   s_dsa_qkv, s_dsa_qkv, slot_tab(bi, 2), rs, rp, opt.max_seq_len, qkv_stride, H256, qkv_stride, H256 + 256,
+                   dsa.kv_blk);
         const int n_idx_heads = dsa.idx_wq_b.N / 128;
         const int kw_stride = 128 + n_idx_heads;
         if (dsa.has_indexer) {
             run_linear(dsa.idx_wk_wproj, s_x, s_idx_kw, M, D, kw_stride, 0, false);
             rt->launch(k_dsa_idx_k_store_fp8_slots, (uint32_t)M, 1, 1, 128, 1, 1,
                        s_idx_kw, dsa.idx_k_ln_w, dsa.idx_k_ln_b, slot_tab(bi, 3), slot_tab(bi, 4),
-                       rs, rp, opt.max_seq_len, kw_stride, cfg.dsa_norm_eps);
+                       rs, rp, opt.max_seq_len, kw_stride, cfg.dsa_norm_eps, dsa.idx_blk, dsa.sc_blk);
         }
         if (dsa.has_indexer && max_sl > topk) {  // some row is sparse; dense rows' top-k is never read
             if (M > idx_score_rows_cap) throw std::logic_error("NemoChonk: shared DSA step exceeds the indexer scratch");
@@ -3015,7 +3037,8 @@ struct NemoChonkModel::Impl {
             rt->launch(k_dsa_idx_q_quant_fp8, (uint32_t)M, (uint32_t)n_idx_heads, 1, 128, 1, 1,
                        s_idx_q, s_idx_kw, s_idx_q_fp8, s_idx_w_sc, n_idx_heads, kw_stride, 128, w_scale);
             rt->launch(k_dsa_idx_score_fp8_slots, (uint32_t)((max_sl + 127) / 128), (uint32_t)M, 1, 128, 1, 1,
-                       s_idx_q_fp8, s_idx_w_sc, slot_tab(bi, 3), slot_tab(bi, 4), s_idx_scores, rs, rp, max_sl, n_idx_heads);
+                       s_idx_q_fp8, s_idx_w_sc, slot_tab(bi, 3), slot_tab(bi, 4), s_idx_scores, rs, rp, max_sl, n_idx_heads,
+                       dsa.idx_blk, dsa.sc_blk);
             rt->launch(k_dsa_topk_sorted_slots, (uint32_t)M, 1, 1, 256, 1, 1,
                        s_idx_scores, s_idx_topk, rs, rp, max_sl, topk);
         }
@@ -3027,7 +3050,7 @@ struct NemoChonkModel::Impl {
         const float attn_scale = 1.0f / std::sqrt((float)cfg.head_dim);
         rt->launch(k_dsa_attn_fp8_splitk_slots, (uint32_t)((H + 3) / 4), (uint32_t)M, (uint32_t)n_splits, 64, 1, 1,
                    s_dsa_qkv, slot_tab(bi, 2), s_idx_topk, s_dsa_part_max, s_dsa_part_sum, s_dsa_part_out,
-                   rs, rp, H, qkv_stride, topk, dsa.has_indexer ? 1 : 0, attn_scale, n_splits);
+                   rs, rp, H, qkv_stride, topk, dsa.has_indexer ? 1 : 0, attn_scale, n_splits, dsa.kv_blk);
         rt->launch(k_dsa_splitk_reduce, (uint32_t)H, (uint32_t)M, 1, 64, 1, 1,
                    s_dsa_part_max, s_dsa_part_sum, s_dsa_part_out, s_dsa_attn, H, n_splits);
     }
@@ -4052,11 +4075,11 @@ struct NemoChonkModel::Impl {
                 if (cfg.mtp_dsa_fp8_kv_cache) {
                     rt->launch(k_dsa_kv_store_fp8, (uint32_t)M, 4, 1, 128, 1, 1,
                                s_dsa_qkv, s_dsa_qkv, mtp.dsa.kv_cache, start_pos,
-                               512, 0, 512, 256, null_pos);
+                               512, 0, 512, 256, null_pos, mtp.dsa.kv_blk);
                 } else {
                     rt->launch(k_dsa_kv_store_bf16, (uint32_t)M, 1, 1, 256, 1, 1,
                                s_dsa_qkv, s_dsa_qkv, mtp.dsa.kv_cache, start_pos,
-                               512, 0, 512, 256, null_pos);
+                               512, 0, 512, 256, null_pos, mtp.dsa.kv_blk);
                 }
             } else {
                 const int H = local_dsa_heads();
@@ -4066,11 +4089,11 @@ struct NemoChonkModel::Impl {
                 if (cfg.mtp_dsa_fp8_kv_cache) {
                     rt->launch(k_dsa_kv_store_fp8, (uint32_t)M, 4, 1, 128, 1, 1,
                                s_dsa_qkv, s_dsa_qkv, mtp.dsa.kv_cache, start_pos,
-                               qkv_stride, H256, qkv_stride, H256 + 256, null_pos);
+                               qkv_stride, H256, qkv_stride, H256 + 256, null_pos, mtp.dsa.kv_blk);
                 } else {
                     rt->launch(k_dsa_kv_store_bf16, (uint32_t)M, 1, 1, 256, 1, 1,
                                s_dsa_qkv, s_dsa_qkv, mtp.dsa.kv_cache, start_pos,
-                               qkv_stride, H256, qkv_stride, H256 + 256, null_pos);
+                               qkv_stride, H256, qkv_stride, H256 + 256, null_pos, mtp.dsa.kv_blk);
                 }
             }
             if (mtp.dsa.has_indexer) {
@@ -4079,7 +4102,7 @@ struct NemoChonkModel::Impl {
                 run_linear(mtp.dsa.idx_wk_wproj, s_x, s_idx_kw, M, D, kw_stride, 0, false);
                 rt->launch(k_dsa_idx_k_store_fp8, (uint32_t)M, 1, 1, 128, 1, 1,
                            s_idx_kw, mtp.dsa.idx_k_ln_w, mtp.dsa.idx_k_ln_b, mtp.dsa.idx_k_fp8, mtp.dsa.idx_k_sc,
-                           start_pos, kw_stride, cfg.dsa_norm_eps, null_pos);
+                           start_pos, kw_stride, cfg.dsa_norm_eps, null_pos, mtp.dsa.idx_blk, mtp.dsa.sc_blk);
             }
             imm_dirty = true;
             return;
@@ -6514,6 +6537,20 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     d.k_dsa_attn_fp8_splitk = rt.get_kernel(d.mod128, "nc_dsa_mqa_attn_fp8_splitk");
     d.k_dsa_attn_bf16_splitk = rt.get_kernel(d.mod128, "nc_dsa_mqa_attn_bf16_splitk");
     d.k_dsa_splitk_reduce = rt.get_kernel(d.mod128, "nc_dsa_mqa_splitk_reduce");
+    // Every KV kernel takes the 128-row block stride (nc_kv_off) as its last argument. A kernel pack built before it
+    // would fail at the first DSA launch: refuse it at load.
+    for (const auto& [k, n_args, name] : {std::tuple<ze_kernel_handle_t, uint32_t, const char*>{
+                                              d.k_dsa_kv_store_fp8, 10u, "nc_dsa_kv_store_fp8"},
+                                          {d.k_dsa_kv_dequant_bf16, 4u, "nc_dsa_kv_dequant_fp8_to_bf16"}}) {
+        ze_kernel_properties_t kp{};
+        kp.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+        ze_check(zeKernelGetProperties(k, &kp), "zeKernelGetProperties(nc_dsa)");
+        if (kp.numKernelArgs != n_args) {
+            throw std::runtime_error(std::string("NemoChonk: kernel ") + name + " of an older kernel pack (" +
+                                     std::to_string(kp.numKernelArgs) + " arguments, " + std::to_string(n_args) +
+                                     " expected): install the matching kernel pack");
+        }
+    }
     d.k_add_bf16 = rt.get_kernel(d.mod128, "nc_add_bf16");
     d.k_argmax_s1 = rt.get_kernel(d.mod128, "nc_argmax_f32_s1");
     d.k_argmax_s2 = rt.get_kernel(d.mod128, "nc_argmax_f32_s2");
@@ -6601,7 +6638,7 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     const int I_sh = d.local_shared_i();
     const int L_loc = d.local_lat_k();
 
-    d.kv_pool_init();
+    d.kv_pool_init(load_mtp);
     d.blocks.resize((size_t)(d.be - d.bb));
     int stage_moe_layers = 0;
     const char* fp8_all_env = std::getenv("XE_NC_FP8_ALL");
@@ -6697,10 +6734,10 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
                     {mp + "attention.indexer.wk", mp + "attention.indexer.weights_proj"}, false);
                 a.idx_k_ln_w = d.upload_tensor(st, stream, mp + "attention.indexer.k_norm.weight");
                 a.idx_k_ln_b = d.upload_tensor(st, stream, mp + "attention.indexer.k_norm.bias");
-                a.idx_k_fp8 = d.kv_alloc(128, 0);
-                a.idx_k_sc = d.kv_alloc(sizeof(float), 0);
+                a.idx_k_fp8 = d.kv_alloc(128, 0, d.kv_arr(sp.dsa_idx, d.kKvIdxK), &a.idx_blk);
+                a.idx_k_sc = d.kv_alloc(sizeof(float), 0, d.kv_arr(sp.dsa_idx, d.kKvIdxSc), &a.sc_blk);
             }
-            a.kv_cache = d.kv_alloc(cfg.dsa_fp8_kv_cache ? 528ULL : 1024ULL, 0);
+            a.kv_cache = d.kv_alloc(cfg.dsa_fp8_kv_cache ? 528ULL : 1024ULL, 0, d.kv_arr(sp.dsa_idx, d.kKvRows), &a.kv_blk);
         }
 
         if (sp.ffn == NemoChonkFfnKind::Dense) {
@@ -6781,9 +6818,9 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
             {mp + "attention.indexer.wk", mp + "attention.indexer.weights_proj"}, false);
         d.mtp.dsa.idx_k_ln_w = d.upload_tensor(st, stream, mp + "attention.indexer.k_norm.weight");
         d.mtp.dsa.idx_k_ln_b = d.upload_tensor(st, stream, mp + "attention.indexer.k_norm.bias");
-        d.mtp.dsa.idx_k_fp8 = d.kv_alloc(128, 0);
-        d.mtp.dsa.idx_k_sc = d.kv_alloc(sizeof(float), 0);
-        d.mtp.dsa.kv_cache = d.kv_alloc(cfg.mtp_dsa_fp8_kv_cache ? 528ULL : 1024ULL, 0);
+        d.mtp.dsa.idx_k_fp8 = d.kv_alloc(128, 0, d.kv_arr_mtp(d.kKvIdxK), &d.mtp.dsa.idx_blk);
+        d.mtp.dsa.idx_k_sc = d.kv_alloc(sizeof(float), 0, d.kv_arr_mtp(d.kKvIdxSc), &d.mtp.dsa.sc_blk);
+        d.mtp.dsa.kv_cache = d.kv_alloc(cfg.mtp_dsa_fp8_kv_cache ? 528ULL : 1024ULL, 0, d.kv_arr_mtp(d.kKvRows), &d.mtp.dsa.kv_blk);
 
         d.mtp.moe.gate = d.upload_linear(st, stream, mp + "gate", false);
         d.mtp.moe.router_bias = d.upload_tensor(st, stream, mp + "router_biases");

@@ -16,6 +16,7 @@
 // operation order; GPU (IGC) code generation still needs the live ndiff = 0 check.
 
 #include "nemochonk_ocl_cpu_harness.hpp"
+#include "../src/nemochonk_slot_rows.hpp"
 
 #include <array>
 #include <functional>
@@ -66,6 +67,65 @@ std::vector<T> gather_rows(const std::vector<T>& in, size_t row_elems, const Can
     }
     return out;
 }
+
+// Bytes per 128-row block of an array of its own ([max_seq, row]): nc_kv_off then gives pos * row.
+uint32_t own_blk(uint32_t row) { return row * (uint32_t)xe2::kNcKvBlockTokens; }
+
+// The slots' KV memory as the engine lays it out (xe2::NcKvLayout): all KV arrays of a slot in one range, in blocks of
+// 128 tokens with each array's rows contiguous inside a block. Slots are SlotPool ranges (shuffled, sentinel gaps);
+// tab(a) is the device table of array a's address in every slot. Arrays are read and written in logical
+// [seq, row] order through xe2::nc_kv_off, the host twin of the kernels' addressing.
+struct GroupedKv {
+    xe2::NcKvLayout lay;
+    int seq;
+    SlotPool pool;
+    std::vector<cl_mem> tabs;
+    GroupedKv(Cl& cl, int slots, int seq_, const std::vector<uint64_t>& rows, uint32_t seed)
+        : lay(xe2::nc_kv_layout(rows)), seq(seq_), pool(cl, slots, lay.bytes_for(seq_), seed) {
+        for (size_t a = 0; a < rows.size(); ++a) {
+            std::vector<uint64_t> addr((size_t)slots);
+            for (int sl = 0; sl < slots; ++sl) addr[(size_t)sl] = (uint64_t)(uintptr_t)pool.slot_ptr(sl, lay.off[a]);
+            tabs.push_back(cl.buf(addr.size() * 8, addr.data()));
+        }
+    }
+    ~GroupedKv() {
+        for (cl_mem t : tabs) clReleaseMemObject(t);
+    }
+    GroupedKv(const GroupedKv&) = delete;
+    GroupedKv& operator=(const GroupedKv&) = delete;
+    uint32_t blk() const { return (uint32_t)lay.block; }
+    TabArg tab(int a) const { return TabArg{tabs[(size_t)a]}; }
+    SvmArg arr(int sl, int a) const { return SvmArg{pool.slot_ptr(sl, lay.off[(size_t)a])}; }
+    template <class F>
+    void runs(int a, F&& f) const {  // f(first row, rows, byte offset inside the slot range) per 128-row run
+        const size_t row = lay.row[(size_t)a];
+        for (int p0 = 0; p0 < seq; p0 += xe2::kNcKvBlockTokens) {
+            f(p0, std::min(xe2::kNcKvBlockTokens, seq - p0), lay.off[(size_t)a] + xe2::nc_kv_off(p0, lay.block, row));
+        }
+    }
+    void write_arr(int sl, int a, const void* logical) {
+        const size_t row = lay.row[(size_t)a];
+        runs(a, [&](int p0, int n, size_t at) {
+            pool.write(sl, static_cast<const uint8_t*>(logical) + (size_t)p0 * row, (size_t)n * row, at);
+        });
+    }
+    void read_arr(int sl, int a, void* logical) {
+        const size_t row = lay.row[(size_t)a];
+        runs(a, [&](int p0, int n, size_t at) {
+            pool.read(sl, static_cast<uint8_t*>(logical) + (size_t)p0 * row, (size_t)n * row, at);
+        });
+    }
+    // True when array a of slot sl still holds only the pool's sentinel (no kernel wrote into it).
+    bool untouched(int sl, int a) {
+        std::vector<uint8_t> v((size_t)seq * lay.row[(size_t)a]);
+        read_arr(sl, a, v.data());
+        return std::all_of(v.begin(), v.end(), [](uint8_t b) { return b == SlotPool::kSentinel; });
+    }
+};
+// Two DSA layers: the arrays under test are the second layer's (non-zero offsets inside the block); the first
+// layer's must stay untouched. kGrpKv / kGrpIdxK / kGrpIdxSc index them.
+const std::vector<uint64_t> kGrpRows = {528, 128, 4, 528, 128, 4};
+constexpr int kGrpKv = 3, kGrpIdxK = 4, kGrpIdxSc = 5;
 
 // ---- GDP conv + recurrence ------------------------------------------------------------------------------------
 void test_gdp(Cl& cl, int n_heads, int num_slots, int steps, uint32_t seed, bool has_lb, bool pad = false) {
@@ -238,7 +298,10 @@ void test_conv_matches_scalar(Cl& cl) {
 }
 
 // ---- DSA FP8 KV store + indexer K store -----------------------------------------------------------------------
-void test_dsa_store(Cl& cl, int num_slots, int slot_seq, int steps, uint32_t seed, bool pad = false) {
+// grouped: the slots' KV memory in the engine's grouped layout (GroupedKv); additionally the single-sequence kernels
+// store every row once more into a second grouped copy (the engine prefills a slot with them), which must match too.
+void test_dsa_store(Cl& cl, int num_slots, int slot_seq, int steps, uint32_t seed, bool pad = false, bool grouped = false,
+                    int pos0 = 1) {
     std::mt19937 rng(seed);
     const int k_stride = 600, k_off = 40, v_off = 300;     // K and V inside a wider qkv row
     const int kw_stride = 136;                              // indexer K (128) + weights
@@ -250,7 +313,7 @@ void test_dsa_store(Cl& cl, int num_slots, int slot_seq, int steps, uint32_t see
     std::vector<std::vector<uint8_t>> ref_ik((size_t)num_slots, std::vector<uint8_t>((size_t)slot_seq * 128, 0));
     std::vector<std::vector<float>> ref_isc((size_t)num_slots, std::vector<float>((size_t)slot_seq, 0.0f));
     std::vector<int> next_pos((size_t)num_slots);
-    for (auto& p : next_pos) p = 1 + (int)(rng() % 4);
+    for (auto& p : next_pos) p = pos0 + (int)(rng() % 4);
 
     Kern k_kv1(cl.kernel("nc_dsa_kv_store_fp8"));
     Kern k_ik1(cl.kernel("nc_dsa_idx_k_store_fp8"));
@@ -263,16 +326,21 @@ void test_dsa_store(Cl& cl, int num_slots, int slot_seq, int steps, uint32_t see
     SlotPool kv_pool(cl, num_slots, (size_t)slot_seq * 528, seed * 5u + 1u);
     SlotPool ik_pool(cl, num_slots, (size_t)slot_seq * 128, seed * 5u + 2u);
     SlotPool isc_pool(cl, num_slots, (size_t)slot_seq * 4, seed * 5u + 3u);
+    GroupedKv grp(cl, num_slots, slot_seq, kGrpRows, seed * 5u + 4u);   // candidate of the *_slots kernels
+    GroupedKv grp1(cl, num_slots, slot_seq, kGrpRows, seed * 5u + 5u);  // candidate of the single-sequence kernels
     {
         std::vector<uint8_t> z((size_t)slot_seq * 528, 0);
         for (int s = 0; s < num_slots; ++s) {
             kv_pool.write(s, z.data(), (size_t)slot_seq * 528);
             ik_pool.write(s, z.data(), (size_t)slot_seq * 128);
             isc_pool.write(s, z.data(), (size_t)slot_seq * 4);
+            for (GroupedKv* g : {&grp, &grp1}) {
+                for (int a : {kGrpKv, kGrpIdxK, kGrpIdxSc}) g->write_arr(s, a, z.data());
+            }
         }
     }
-    k_kv_n.svm_ptrs({kv_pool.base});
-    k_ik_n.svm_ptrs({ik_pool.base, isc_pool.base});
+    k_kv_n.svm_ptrs({grouped ? grp.pool.base : kv_pool.base});
+    k_ik_n.svm_ptrs(grouped ? std::vector<void*>{grp.pool.base} : std::vector<void*>{ik_pool.base, isc_pool.base});
     Mem d_kv1(cl.buf((size_t)slot_seq * 528)), d_ik1(cl.buf((size_t)slot_seq * 128)), d_isc1(cl.buf((size_t)slot_seq * 4));
     Mem d_row1(cl.buf((size_t)k_stride * 2)), d_kw1(cl.buf((size_t)kw_stride * 2));
 
@@ -297,17 +365,24 @@ void test_dsa_store(Cl& cl, int num_slots, int slot_seq, int steps, uint32_t see
             const int pos = row_pos[(size_t)m];
             cl.write(d_kv1.m, ref_kv[(size_t)s].data(), ref_kv[(size_t)s].size());
             cl.write(d_row1.m, qkv.data() + (size_t)m * k_stride, (size_t)k_stride * 2);
-            k_kv1.args(d_row1, d_row1, d_kv1, pos, k_stride, k_off, k_stride, v_off, d_null_pos);
+            k_kv1.args(d_row1, d_row1, d_kv1, pos, k_stride, k_off, k_stride, v_off, d_null_pos, own_blk(528));
             cl.run(k_kv1.k, 1, 4, 128);
             cl.read(d_kv1.m, ref_kv[(size_t)s].data(), ref_kv[(size_t)s].size());
 
             cl.write(d_ik1.m, ref_ik[(size_t)s].data(), ref_ik[(size_t)s].size());
             cl.write(d_isc1.m, ref_isc[(size_t)s].data(), ref_isc[(size_t)s].size() * 4);
             cl.write(d_kw1.m, kw.data() + (size_t)m * kw_stride, (size_t)kw_stride * 2);
-            k_ik1.args(d_kw1, d_lnw, d_lnb, d_ik1, d_isc1, pos, kw_stride, eps, d_null_pos);
+            k_ik1.args(d_kw1, d_lnw, d_lnb, d_ik1, d_isc1, pos, kw_stride, eps, d_null_pos, own_blk(128), own_blk(4));
             cl.run(k_ik1.k, 1, 1, 128);
             cl.read(d_ik1.m, ref_ik[(size_t)s].data(), ref_ik[(size_t)s].size());
             cl.read(d_isc1.m, ref_isc[(size_t)s].data(), ref_isc[(size_t)s].size() * 4);
+            if (grouped) {  // the same single-sequence kernels on the grouped layout
+                k_kv1.args(d_row1, d_row1, grp1.arr(s, kGrpKv), pos, k_stride, k_off, k_stride, v_off, d_null_pos, grp1.blk());
+                cl.run(k_kv1.k, 1, 4, 128);
+                k_ik1.args(d_kw1, d_lnw, d_lnb, grp1.arr(s, kGrpIdxK), grp1.arr(s, kGrpIdxSc), pos, kw_stride, eps, d_null_pos,
+                           grp1.blk(), grp1.blk());
+                cl.run(k_ik1.k, 1, 1, 128);
+            }
         }
 
         const Cand cd = make_cand(rng, rows, pad);
@@ -318,29 +393,60 @@ void test_dsa_store(Cl& cl, int num_slots, int slot_seq, int steps, uint32_t see
         const auto kw_c = gather_rows(kw, (size_t)kw_stride, cd);
         Mem d_rs(cl.buf((size_t)MC * 4, cd.slot.data())), d_rp(cl.buf((size_t)MC * 4, pos_c.data()));
         Mem d_qkv(cl.buf(qkv_c.size() * 2, qkv_c.data())), d_kw(cl.buf(kw_c.size() * 2, kw_c.data()));
-        k_kv_n.args(d_qkv, d_qkv, TabArg{kv_pool.tab}, d_rs, d_rp, slot_seq, k_stride, k_off, k_stride, v_off);
-        cl.run(k_kv_n.k, (size_t)MC, 4, 128);
-        k_ik_n.args(d_kw, d_lnw, d_lnb, TabArg{ik_pool.tab}, TabArg{isc_pool.tab}, d_rs, d_rp, slot_seq, kw_stride, eps);
-        cl.run(k_ik_n.k, (size_t)MC, 1, 128);
+        if (grouped) {
+            k_kv_n.args(d_qkv, d_qkv, grp.tab(kGrpKv), d_rs, d_rp, slot_seq, k_stride, k_off, k_stride, v_off, grp.blk());
+            cl.run(k_kv_n.k, (size_t)MC, 4, 128);
+            k_ik_n.args(d_kw, d_lnw, d_lnb, grp.tab(kGrpIdxK), grp.tab(kGrpIdxSc), d_rs, d_rp, slot_seq, kw_stride, eps,
+                        grp.blk(), grp.blk());
+            cl.run(k_ik_n.k, (size_t)MC, 1, 128);
+        } else {
+            k_kv_n.args(d_qkv, d_qkv, TabArg{kv_pool.tab}, d_rs, d_rp, slot_seq, k_stride, k_off, k_stride, v_off, own_blk(528));
+            cl.run(k_kv_n.k, (size_t)MC, 4, 128);
+            k_ik_n.args(d_kw, d_lnw, d_lnb, TabArg{ik_pool.tab}, TabArg{isc_pool.tab}, d_rs, d_rp, slot_seq, kw_stride, eps,
+                        own_blk(128), own_blk(4));
+            cl.run(k_ik_n.k, (size_t)MC, 1, 128);
+        }
 
         std::vector<uint8_t> kv((size_t)slot_seq * 528), ik((size_t)slot_seq * 128);
         std::vector<float> isc((size_t)slot_seq);
         for (int s = 0; s < num_slots; ++s) {
-            kv_pool.read(s, kv.data(), kv.size());
-            ik_pool.read(s, ik.data(), ik.size());
-            isc_pool.read(s, isc.data(), isc.size() * 4);
-            expect_same("dsa kv pool", ref_kv[(size_t)s].data(), kv.data(), kv.size(), step);
-            expect_same("dsa idx k pool", ref_ik[(size_t)s].data(), ik.data(), ik.size(), step);
-            expect_same("dsa idx scale pool", ref_isc[(size_t)s].data(), isc.data(), isc.size() * 4, step);
+            for (GroupedKv* g : {(GroupedKv*)nullptr, &grp1}) {
+                if (g && !grouped) continue;
+                if (g == nullptr && grouped) {
+                    grp.read_arr(s, kGrpKv, kv.data());
+                    grp.read_arr(s, kGrpIdxK, ik.data());
+                    grp.read_arr(s, kGrpIdxSc, isc.data());
+                } else if (g == nullptr) {
+                    kv_pool.read(s, kv.data(), kv.size());
+                    ik_pool.read(s, ik.data(), ik.size());
+                    isc_pool.read(s, isc.data(), isc.size() * 4);
+                } else {
+                    g->read_arr(s, kGrpKv, kv.data());
+                    g->read_arr(s, kGrpIdxK, ik.data());
+                    g->read_arr(s, kGrpIdxSc, isc.data());
+                }
+                const bool serial = g != nullptr;
+                expect_same(serial ? "dsa kv grouped (serial kernel)" : "dsa kv pool", ref_kv[(size_t)s].data(), kv.data(), kv.size(), step);
+                expect_same(serial ? "dsa idx k grouped (serial kernel)" : "dsa idx k pool", ref_ik[(size_t)s].data(), ik.data(),
+                            ik.size(), step);
+                expect_same(serial ? "dsa idx scale grouped (serial kernel)" : "dsa idx scale pool", ref_isc[(size_t)s].data(),
+                            isc.data(), isc.size() * 4, step);
+            }
         }
-        if (kv_pool.gap_damage() || ik_pool.gap_damage() || isc_pool.gap_damage()) {
-            if (!g_quiet) std::printf("  [FAIL] dsa store step %d: write outside the slot ranges\n", step);
+        bool damage = kv_pool.gap_damage() || ik_pool.gap_damage() || isc_pool.gap_damage() || grp.pool.gap_damage() ||
+                      grp1.pool.gap_damage();
+        for (int s = 0; s < num_slots; ++s) {
+            for (int a = 0; a < kGrpKv; ++a) damage = damage || !grp.untouched(s, a) || !grp1.untouched(s, a);
+        }
+        if (damage) {
+            if (!g_quiet) std::printf("  [FAIL] dsa store step %d: write outside the slot ranges or arrays\n", step);
             ++g_fail;
         }
         for (int m = 0; m < M; ++m) ++next_pos[(size_t)rows[(size_t)m]];
         checked += M;
     }
-    std::printf("  dsa store slots=%d slot_seq=%d pad=%d: %d rows checked\n", num_slots, slot_seq, pad ? 1 : 0, checked);
+    std::printf("  dsa store slots=%d slot_seq=%d pad=%d grouped=%d: %d rows checked\n", num_slots, slot_seq, pad ? 1 : 0,
+                grouped ? 1 : 0, checked);
 }
 
 // ---- DSA indexer score + top-k + split-K attention + reduce ----------------------------------------------------
@@ -355,6 +461,9 @@ struct AttnCase {
     bool ties = false;           // indexer keys from 3 patterns with equal scales: massive score ties
     bool pad = false;            // candidate gets a padding row
     std::vector<int> edge_pos;   // positions drawn half of the time (e.g. topk-2 .. topk+1)
+    // The slots' KV in the engine's grouped layout (GroupedKv); the single-sequence score and attention kernels then
+    // also run on that layout for every row and must give the reference's bytes.
+    bool grouped = false;
 };
 
 void test_dsa_attn(Cl& cl, const AttnCase& tc) {
@@ -390,14 +499,28 @@ void test_dsa_attn(Cl& cl, const AttnCase& tc) {
             isc_pool[r] = 0.25f;
         }
     }
-    SlotPool kv_slots(cl, num_slots, (size_t)slot_seq * 528, seed * 7u + 1u);
-    SlotPool ik_slots(cl, num_slots, (size_t)slot_seq * 128, seed * 7u + 2u);
-    SlotPool isc_slots(cl, num_slots, (size_t)slot_seq * 4, seed * 7u + 3u);
+    // Separate arrays (one range per array and slot) or the grouped layout, never both: each copy costs memory.
+    const size_t sep_seq = tc.grouped ? 1 : (size_t)slot_seq;
+    SlotPool kv_slots(cl, num_slots, sep_seq * 528, seed * 7u + 1u);
+    SlotPool ik_slots(cl, num_slots, sep_seq * 128, seed * 7u + 2u);
+    SlotPool isc_slots(cl, num_slots, sep_seq * 4, seed * 7u + 3u);
+    GroupedKv grp(cl, num_slots, tc.grouped ? slot_seq : 1, kGrpRows, seed * 7u + 4u);
     for (int s = 0; s < num_slots; ++s) {
+        if (tc.grouped) {
+            grp.write_arr(s, kGrpKv, kv_pool.data() + (size_t)s * slot_seq * 528);
+            grp.write_arr(s, kGrpIdxK, ik_pool.data() + (size_t)s * slot_seq * 128);
+            grp.write_arr(s, kGrpIdxSc, isc_pool.data() + (size_t)s * slot_seq);
+            continue;
+        }
         kv_slots.write(s, kv_pool.data() + (size_t)s * slot_seq * 528, (size_t)slot_seq * 528);
         ik_slots.write(s, ik_pool.data() + (size_t)s * slot_seq * 128, (size_t)slot_seq * 128);
         isc_slots.write(s, isc_pool.data() + (size_t)s * slot_seq, (size_t)slot_seq * 4);
     }
+    const TabArg tab_kv = tc.grouped ? grp.tab(kGrpKv) : TabArg{kv_slots.tab};
+    const TabArg tab_ik = tc.grouped ? grp.tab(kGrpIdxK) : TabArg{ik_slots.tab};
+    const TabArg tab_isc = tc.grouped ? grp.tab(kGrpIdxSc) : TabArg{isc_slots.tab};
+    const uint32_t blk_kv = tc.grouped ? grp.blk() : own_blk(528), blk_ik = tc.grouped ? grp.blk() : own_blk(128),
+                   blk_isc = tc.grouped ? grp.blk() : own_blk(4);
 
     Kern k_score1(cl.kernel("nc_dsa_idx_score_fp8"));
     Kern k_topk1(cl.kernel("nc_dsa_topk_sorted"));
@@ -410,8 +533,8 @@ void test_dsa_attn(Cl& cl, const AttnCase& tc) {
     Kern k_score_n(cl.kernel("nc_dsa_idx_score_fp8_slots"));
     Kern k_topk_n(cl.kernel("nc_dsa_topk_sorted_slots"));
     Kern k_attn_n(cl.kernel("nc_dsa_mqa_attn_fp8_splitk_slots"));
-    k_score_n.svm_ptrs({ik_slots.base, isc_slots.base});
-    k_attn_n.svm_ptrs({kv_slots.base});
+    k_score_n.svm_ptrs(tc.grouped ? std::vector<void*>{grp.pool.base} : std::vector<void*>{ik_slots.base, isc_slots.base});
+    k_attn_n.svm_ptrs({tc.grouped ? grp.pool.base : kv_slots.base});
 
     const int32_t null_pos[2] = {-1, -1};
     Mem d_null_pos(cl.buf(8, null_pos));
@@ -469,8 +592,18 @@ void test_dsa_attn(Cl& cl, const AttnCase& tc) {
             std::vector<int32_t> tk_fill((size_t)topk, -7);
             cl.write(d_tk1.m, tk_fill.data(), tk_fill.size() * 4);
             if (sparse) {
-                k_score1.args(d_q1, d_w1, d_ik1, d_isc1, d_sc1, pos, seq, n_idx_heads, d_null_pos);
+                k_score1.args(d_q1, d_w1, d_ik1, d_isc1, d_sc1, pos, seq, n_idx_heads, d_null_pos, own_blk(128), own_blk(4));
                 cl.run(k_score1.k, (size_t)(seq + 127) / 128, 1, 128);
+                if (tc.grouped) {  // the single-sequence scorer on the grouped layout
+                    Mem d_sc2(cl.buf((size_t)seq * 4));
+                    k_score1.args(d_q1, d_w1, grp.arr(s, kGrpIdxK), grp.arr(s, kGrpIdxSc), d_sc2, pos, seq, n_idx_heads,
+                                  d_null_pos, grp.blk(), grp.blk());
+                    cl.run(k_score1.k, (size_t)(seq + 127) / 128, 1, 128);
+                    std::vector<float> a((size_t)seq), b((size_t)seq);
+                    cl.read(d_sc1.m, a.data(), a.size() * 4);
+                    cl.read(d_sc2.m, b.data(), b.size() * 4);
+                    expect_same("dsa idx scores grouped (serial kernel)", a.data(), b.data(), a.size() * 4, step);
+                }
                 if (seq >= kRadixSeq) {
                     for (int pass = 0; pass < 3; ++pass) {
                         k_hist.args(d_sc1, d_meta, d_hist, pos, seq, pass, d_null_pos);
@@ -496,16 +629,22 @@ void test_dsa_attn(Cl& cl, const AttnCase& tc) {
             Mem d_pm(cl.buf((size_t)H * n_splits * 4)), d_ps(cl.buf((size_t)H * n_splits * 4)),
                 d_po(cl.buf((size_t)H * n_splits * 256 * 4)), d_o1(cl.buf((size_t)H * 256 * 2));
             k_attn1.args(d_qr, d_kv1, d_tk1, d_pm, d_ps, d_po, pos, H, q_stride, topk, sparse ? 1 : 0, attn_scale,
-                         n_splits, d_null_pos);
-            {  // 3-D grid: (heads / 4, rows, n_splits)
-                const size_t g[3] = {(size_t)((H + 3) / 4) * 64, 1, (size_t)n_splits};
-                const size_t l[3] = {64, 1, 1};
-                CL_OK(clEnqueueNDRangeKernel(cl.q, k_attn1.k, 3, nullptr, g, l, 0, nullptr, nullptr));
-                CL_OK(clFinish(cl.q));
-            }
+                         n_splits, d_null_pos, own_blk(528));
+            cl.run3(k_attn1.k, (size_t)(H + 3) / 4, 1, (size_t)n_splits, 64);
             k_red.args(d_pm, d_ps, d_po, d_o1, H, n_splits);
             cl.run(k_red.k, (size_t)H, 1, 64);
             cl.read(d_o1.m, ref_out.data() + (size_t)m * H * 256, (size_t)H * 256 * 2);
+            if (tc.grouped) {  // the single-sequence split-K attention on the grouped layout
+                k_attn1.args(d_qr, grp.arr(s, kGrpKv), d_tk1, d_pm, d_ps, d_po, pos, H, q_stride, topk, sparse ? 1 : 0,
+                             attn_scale, n_splits, d_null_pos, grp.blk());
+                cl.run3(k_attn1.k, (size_t)(H + 3) / 4, 1, (size_t)n_splits, 64);
+                k_red.args(d_pm, d_ps, d_po, d_o1, H, n_splits);
+                cl.run(k_red.k, (size_t)H, 1, 64);
+                std::vector<uint16_t> o((size_t)H * 256);
+                cl.read(d_o1.m, o.data(), o.size() * 2);
+                expect_same("dsa attn out grouped (serial kernel)", ref_out.data() + (size_t)m * H * 256, o.data(),
+                            o.size() * 2, step);
+            }
         }
 
         // ---- candidate, all rows at once (plus an optional padding row); scratch pre-poisoned with NaN / -1 ----
@@ -528,7 +667,7 @@ void test_dsa_attn(Cl& cl, const AttnCase& tc) {
         Mem d_q(cl.buf(q_fp8_c.size(), q_fp8_c.data())), d_w(cl.buf(w_sc_c.size() * 4, w_sc_c.data()));
         Mem d_sc(poisoned((size_t)MC * score_stride * 4)), d_tk(poisoned((size_t)MC * topk * 4));
         if (tc.has_indexer && max_seq > topk) {
-            k_score_n.args(d_q, d_w, TabArg{ik_slots.tab}, TabArg{isc_slots.tab}, d_sc, d_rs, d_rp, score_stride, n_idx_heads);
+            k_score_n.args(d_q, d_w, tab_ik, tab_isc, d_sc, d_rs, d_rp, score_stride, n_idx_heads, blk_ik, blk_isc);
             cl.run(k_score_n.k, (size_t)(max_seq + 127) / 128, (size_t)MC, 128);
             k_topk_n.args(d_sc, d_tk, d_rs, d_rp, score_stride, topk);
             cl.run(k_topk_n.k, (size_t)MC, 1, 256);
@@ -536,8 +675,8 @@ void test_dsa_attn(Cl& cl, const AttnCase& tc) {
         Mem d_qb(cl.buf(q_bf16_c.size() * 2, q_bf16_c.data()));
         Mem d_pm(poisoned((size_t)MC * H * max_splits * 4)), d_ps(poisoned((size_t)MC * H * max_splits * 4)),
             d_po(poisoned((size_t)MC * H * max_splits * 256 * 4)), d_o(poisoned((size_t)MC * H * 256 * 2));
-        k_attn_n.args(d_qb, TabArg{kv_slots.tab}, d_tk, d_pm, d_ps, d_po, d_rs, d_rp, H, q_stride, topk,
-                      tc.has_indexer ? 1 : 0, attn_scale, max_splits);
+        k_attn_n.args(d_qb, tab_kv, d_tk, d_pm, d_ps, d_po, d_rs, d_rp, H, q_stride, topk,
+                      tc.has_indexer ? 1 : 0, attn_scale, max_splits, blk_kv);
         cl.run3(k_attn_n.k, (size_t)(H + 3) / 4, (size_t)MC, (size_t)max_splits, 64);
         k_red.args(d_pm, d_ps, d_po, d_o, H, max_splits);
         cl.run(k_red.k, (size_t)H, (size_t)MC, 64);
@@ -563,11 +702,135 @@ void test_dsa_attn(Cl& cl, const AttnCase& tc) {
         }
         checked += M;
     }
-    std::printf("  dsa attn slots=%d slot_seq=%d topk=%d idx_heads=%d H=%d indexer=%d ties=%d pad=%d: %d rows (%d sparse, %d radix)\n",
+    if (tc.grouped) {
+        bool damage = grp.pool.gap_damage() != 0;
+        for (int s = 0; s < num_slots; ++s) {
+            for (int a = 0; a < kGrpKv; ++a) damage = damage || !grp.untouched(s, a);
+        }
+        if (damage) {
+            if (!g_quiet) std::printf("  [FAIL] dsa attn: write into the grouped KV memory\n");
+            ++g_fail;
+        }
+    }
+    std::printf("  dsa attn slots=%d slot_seq=%d topk=%d idx_heads=%d H=%d indexer=%d ties=%d pad=%d grouped=%d: %d rows (%d sparse, %d radix)\n",
                 num_slots, slot_seq, topk, n_idx_heads, H, tc.has_indexer ? 1 : 0, tc.ties ? 1 : 0, tc.pad ? 1 : 0,
-                checked, sparse_rows, radix_rows);
+                tc.grouped ? 1 : 0, checked, sparse_rows, radix_rows);
 }
 
+
+// ---- single-sequence DSA kernels on the grouped layout -------------------------------------------------------
+// A slot's prefill and MTP run the single-sequence kernels on the slot's grouped KV memory. Every one of them that
+// the OpenCL CPU runtime can build (the XMX prefill kernels need the GPU) runs on separate arrays and on the grouped
+// layout with the same inputs: multi-row stores that cross 128-token blocks, the BF16 KV of MTP, dense and sparse
+// attention, the multi-row indexer score. Outputs and stored bytes must match, other arrays must stay untouched.
+void test_dsa_serial_grouped(Cl& cl, uint32_t seed) {
+    std::mt19937 rng(seed);
+    const int seq = 300, H = 8, q_stride = H * 256 + 512, topk = 64, kw_stride = 136;
+    const float eps = 1e-6f, attn_scale = 1.0f / 16.0f;
+    enum { kBf = 0, kBfIk = 1, kBfIsc = 2, kF8 = 3, kIk = 4, kIsc = 5 };  // MTP-like BF16 layer first, then FP8
+    GroupedKv grp(cl, 1, seq, {1024, 128, 4, 528, 128, 4}, seed * 3u + 1u);
+    const uint32_t gb = grp.blk();
+    std::vector<uint8_t> z((size_t)seq * 1024, 0);
+    for (int a : {kBf, kF8, kIk, kIsc}) grp.write_arr(0, a, z.data());
+    Mem d_f8(cl.buf((size_t)seq * 528, z.data())), d_bf(cl.buf((size_t)seq * 1024, z.data()));
+    Mem d_ik(cl.buf((size_t)seq * 128, z.data())), d_isc(cl.buf((size_t)seq * 4, z.data()));
+    const int32_t null_pos[2] = {-1, -1};
+    Mem d_null_pos(cl.buf(8, null_pos));
+    const auto ln_w = rand_vec(rng, 128, 1.0f, false), ln_b = rand_vec(rng, 128, 0.1f, false);
+    Mem d_lnw(cl.buf(256, ln_w.data())), d_lnb(cl.buf(256, ln_b.data()));
+    Kern k_f8(cl.kernel("nc_dsa_kv_store_fp8")), k_bf(cl.kernel("nc_dsa_kv_store_bf16")), k_ik(cl.kernel("nc_dsa_idx_k_store_fp8"));
+    int checked = 0;
+    auto compare_arrays = [&](const char* what) {
+        std::vector<uint8_t> a((size_t)seq * 1024), b((size_t)seq * 1024);
+        const struct { int arr; Mem* m; size_t row; } all[4] = {{kF8, &d_f8, 528}, {kBf, &d_bf, 1024}, {kIk, &d_ik, 128}, {kIsc, &d_isc, 4}};
+        for (const auto& x : all) {
+            cl.read(x.m->m, a.data(), (size_t)seq * x.row);
+            grp.read_arr(0, x.arr, b.data());
+            expect_same(what, a.data(), b.data(), (size_t)seq * x.row, x.arr);
+        }
+        if (!grp.untouched(0, kBfIk) || !grp.untouched(0, kBfIsc) || grp.pool.gap_damage()) {
+            if (!g_quiet) std::printf("  [FAIL] %s: write outside its arrays\n", what);
+            ++g_fail;
+        }
+        ++checked;
+    };
+    // Stores: rows [0, 5), [120, 140) and [250, 300) in three forwards, each crossing a block edge but the first.
+    const int k_stride = q_stride;
+    for (const auto& [start, M] : std::vector<std::pair<int, int>>{{0, 5}, {120, 20}, {250, 50}}) {
+        const auto qkv = rand_vec(rng, (size_t)M * k_stride, 2.0f, true);
+        const auto kw = rand_vec(rng, (size_t)M * kw_stride, 1.5f, true);
+        Mem d_qkv(cl.buf(qkv.size() * 2, qkv.data())), d_kw(cl.buf(kw.size() * 2, kw.data()));
+        const int k_off = H * 256, v_off = H * 256 + 256;
+        k_f8.args(d_qkv, d_qkv, d_f8, start, k_stride, k_off, k_stride, v_off, d_null_pos, own_blk(528));
+        cl.run(k_f8.k, (size_t)M, 4, 128);
+        k_f8.args(d_qkv, d_qkv, grp.arr(0, kF8), start, k_stride, k_off, k_stride, v_off, d_null_pos, gb);
+        cl.run(k_f8.k, (size_t)M, 4, 128);
+        k_bf.args(d_qkv, d_qkv, d_bf, start, k_stride, k_off, k_stride, v_off, d_null_pos, own_blk(1024));
+        cl.run(k_bf.k, (size_t)M, 1, 256);
+        k_bf.args(d_qkv, d_qkv, grp.arr(0, kBf), start, k_stride, k_off, k_stride, v_off, d_null_pos, gb);
+        cl.run(k_bf.k, (size_t)M, 1, 256);
+        k_ik.args(d_kw, d_lnw, d_lnb, d_ik, d_isc, start, kw_stride, eps, d_null_pos, own_blk(128), own_blk(4));
+        cl.run(k_ik.k, (size_t)M, 1, 128);
+        k_ik.args(d_kw, d_lnw, d_lnb, grp.arr(0, kIk), grp.arr(0, kIsc), start, kw_stride, eps, d_null_pos, gb, gb);
+        cl.run(k_ik.k, (size_t)M, 1, 128);
+        compare_arrays("dsa serial stores grouped");
+    }
+    // Reads: 3 query rows at the end of the context, dense and sparse (top-k positions spread over every block,
+    // with -1 padding), through each attention kernel and the indexer score.
+    const int M = 3, start = seq - M;
+    const auto q = rand_vec(rng, (size_t)M * q_stride, 1.0f, false);
+    Mem d_q(cl.buf(q.size() * 2, q.data()));
+    std::vector<int32_t> tk((size_t)M * topk);
+    for (auto& t : tk) t = (rng() % 11 == 0) ? -1 : (int32_t)(rng() % (uint32_t)(start + 1));
+    Mem d_tk(cl.buf(tk.size() * 4, tk.data()));
+    auto both = [&](const char* name, auto&& launch, size_t out_bytes) {
+        Mem o1(cl.buf(out_bytes)), o2(cl.buf(out_bytes));
+        launch(o1, false);
+        launch(o2, true);
+        std::vector<uint8_t> a(out_bytes), b(out_bytes);
+        cl.read(o1.m, a.data(), out_bytes);
+        cl.read(o2.m, b.data(), out_bytes);
+        expect_same(name, a.data(), b.data(), out_bytes, 0);
+        ++checked;
+    };
+    for (int sparse = 0; sparse < 2; ++sparse) {
+        for (const char* kn : {"nc_dsa_mqa_attn_fp8_bf16", "nc_dsa_mqa_attn_bf16_bf16"}) {
+            const bool bf = std::string(kn).find("bf16_bf16") != std::string::npos;
+            Kern k(cl.kernel(kn));
+            both(kn, [&](Mem& o, bool g) {
+                if (g) k.args(d_q, grp.arr(0, bf ? kBf : kF8), d_tk, o, start, H, q_stride, topk, sparse, attn_scale, gb);
+                else k.args(d_q, bf ? d_bf : d_f8, d_tk, o, start, H, q_stride, topk, sparse, attn_scale, own_blk(bf ? 1024 : 528));
+                cl.run(k.k, (size_t)(H + 3) / 4, (size_t)M, 64);
+            }, (size_t)M * H * 256 * 2);
+        }
+        Kern k_sp(cl.kernel("nc_dsa_mqa_attn_bf16_splitk")), k_red(cl.kernel("nc_dsa_mqa_splitk_reduce"));
+        const int n_splits = ((sparse ? topk : seq) + 31) / 32;
+        both("nc_dsa_mqa_attn_bf16_splitk", [&](Mem& o, bool g) {
+            Mem pm(cl.buf((size_t)M * H * n_splits * 4)), ps(cl.buf((size_t)M * H * n_splits * 4)),
+                po(cl.buf((size_t)M * H * n_splits * 256 * 4));
+            if (g) k_sp.args(d_q, grp.arr(0, kBf), d_tk, pm, ps, po, start, H, q_stride, topk, sparse, attn_scale, n_splits, d_null_pos, gb);
+            else k_sp.args(d_q, d_bf, d_tk, pm, ps, po, start, H, q_stride, topk, sparse, attn_scale, n_splits, d_null_pos, own_blk(1024));
+            cl.run3(k_sp.k, (size_t)(H + 3) / 4, (size_t)M, (size_t)n_splits, 64);
+            k_red.args(pm, ps, po, o, H, n_splits);
+            cl.run(k_red.k, (size_t)H, (size_t)M, 64);
+        }, (size_t)M * H * 256 * 2);
+    }
+    {
+        const int n_idx = 4;
+        std::vector<uint8_t> qf((size_t)M * n_idx * 128);
+        for (auto& b : qf) b = rand_fp8(rng);
+        std::vector<float> w((size_t)M * n_idx);
+        for (auto& x : w) x = (float)(rng() % 2001) / 1000.0f - 1.0f;
+        Mem d_qf(cl.buf(qf.size(), qf.data())), d_w(cl.buf(w.size() * 4, w.data()));
+        Kern k_sc(cl.kernel("nc_dsa_idx_score_fp8"));
+        both("nc_dsa_idx_score_fp8", [&](Mem& o, bool g) {
+            if (g) k_sc.args(d_qf, d_w, grp.arr(0, kIk), grp.arr(0, kIsc), o, start, seq, n_idx, d_null_pos, gb, gb);
+            else k_sc.args(d_qf, d_w, d_ik, d_isc, o, start, seq, n_idx, d_null_pos, own_blk(128), own_blk(4));
+            cl.run(k_sc.k, (size_t)(seq + 127) / 128, (size_t)M, 128);
+        }, (size_t)M * seq * 4);
+    }
+    std::printf("  dsa single-sequence kernels on the grouped layout: %d comparisons\n", checked);
+}
 
 // In-test negative controls: each perturbed kernel must make its parity test fail. Without this a future change
 // could leave the comparisons green without exercising anything.
@@ -580,6 +843,9 @@ void run_negative_controls(Cl& cl, const std::string& src) {
     AttnCase small;
     small.num_slots = 4; small.slot_seq = 120; small.topk = 32; small.steps = 4; small.seed = 77u;
     small.edge_pos = {30, 31, 32, 33};
+    AttnCase grouped;  // rows over three 128-token blocks, sparse past 64
+    grouped.num_slots = 3; grouped.slot_seq = 300; grouped.topk = 64; grouped.steps = 3; grouped.seed = 78u;
+    grouped.min_pos = 130; grouped.grouped = true;
     const std::vector<Ctl> ctls = {
         {"recurrence decay x(1+1e-7)", {{"nc_gdp_recur_h3_slots_bf16", "float dec = exp(g);", "float dec = exp(g) * 1.0000001f;"}},
          [&] { test_gdp(cl, 2, 5, 4, 91u, true); }},
@@ -596,9 +862,31 @@ void run_negative_controls(Cl& cl, const std::string& src) {
          [&] { test_dsa_attn(cl, small); }},
         {"top-k span one short", {{"nc_dsa_topk_sorted_slots", "const int lim = row_pos[m] + 1;", "const int lim = row_pos[m];"}},
          [&] { test_dsa_attn(cl, small); }},
-        {"indexer score x(1+1e-7)", {{"nc_dsa_idx_score_fp8_slots", "s_dst[s] = total * (k_scale[s] * 65536.0f);",
-                                        "s_dst[s] = total * (k_scale[s] * 65536.0f) * 1.0000001f;"}},
+        {"indexer score x(1+1e-7)", {{"nc_dsa_idx_score_fp8_slots", "* 65536.0f);", "* 65536.0f) * 1.0000001f;"}},
          [&] { test_dsa_attn(cl, small); }},
+        // The grouped KV layout: a kernel that ignores the block stride (addresses rows as an array of its own) must
+        // fail as soon as a row leaves the first 128-token block.
+        {"grouped kv store ignores the block", {{"nc_dsa_kv_store_fp8_slots", "nc_kv_off(pos, kv_blk, 528u)",
+                                                  "nc_kv_off(pos, 128u * 528u, 528u)"}},
+         [&] { test_dsa_store(cl, 3, 300, 4, 95u, false, true, 125); }},
+        {"grouped idx scale store ignores the block", {{"nc_dsa_idx_k_store_fp8_slots", "nc_kv_off(dst, sc_blk, 4u)",
+                                                         "nc_kv_off(dst, 128u * 4u, 4u)"}},
+         [&] { test_dsa_store(cl, 3, 300, 4, 96u, false, true, 125); }},
+        {"grouped split-K attention ignores the block", {{"nc_dsa_mqa_attn_fp8_splitk_slots", "nc_kv_off(pos, kv_blk, 528u)",
+                                                           "nc_kv_off(pos, 128u * 528u, 528u)"}},
+         [&] { test_dsa_attn(cl, grouped); }},
+        {"grouped indexer keys ignore the block", {{"nc_dsa_idx_score_fp8_slots", "nc_kv_off(s, k_blk, 128u)",
+                                                     "nc_kv_off(s, 128u * 128u, 128u)"}},
+         [&] { test_dsa_attn(cl, grouped); }},
+        {"serial split-K attention ignores the block", {{"nc_dsa_mqa_attn_fp8_splitk", "nc_kv_off(pos, kv_blk, 528u)",
+                                                          "nc_kv_off(pos, 128u * 528u, 528u)"}},
+         [&] { test_dsa_attn(cl, grouped); }},
+        {"serial BF16 KV store ignores the block", {{"nc_dsa_kv_store_bf16", "nc_kv_off(sp + m, kv_blk, 1024u)",
+                                                      "nc_kv_off(sp + m, 128u * 1024u, 1024u)"}},
+         [&] { test_dsa_serial_grouped(cl, 97u); }},
+        {"serial BF16 attention ignores the block", {{"nc_dsa_mqa_attn_bf16_bf16", "nc_kv_off(pos, kv_blk, 1024u)",
+                                                       "nc_kv_off(pos, 128u * 1024u, 1024u)"}},
+         [&] { test_dsa_serial_grouped(cl, 98u); }},
     };
     for (const auto& c : ctls) {
         std::string mutated = src;
@@ -655,6 +943,10 @@ int main(int argc, char** argv) {
         test_gdp(cl, 12, 9, 5, 14u, true, true); // real TP=2 Nano head count (Hv = 12)
         test_dsa_store(cl, 6, 12, 10, 21u);
         test_dsa_store(cl, 16, 8, 8, 22u, /*pad=*/true);
+        // The grouped KV layout of the engine's slots: positions cross the 128-token blocks.
+        test_dsa_store(cl, 6, 300, 10, 23u, /*pad=*/false, /*grouped=*/true, /*pos0=*/122);
+        test_dsa_store(cl, 16, 300, 8, 24u, /*pad=*/true, /*grouped=*/true, /*pos0=*/250);
+        test_dsa_serial_grouped(cl, 25u);
         {   // Nano indexer heads (4), TP=2 local DSA heads (8), small top-k, padding row
             AttnCase c; c.num_slots = 6; c.slot_seq = 200; c.topk = 64; c.H = 8; c.steps = 6; c.seed = 31u; c.pad = true;
             c.edge_pos = {62, 63, 64, 65};
@@ -676,6 +968,16 @@ int main(int argc, char** argv) {
         {   // massive score ties at the radix boundary: radix and sorted top-k must pick the same positions
             AttnCase c; c.num_slots = 3; c.slot_seq = 26000; c.topk = 2048; c.steps = 2; c.seed = 35u; c.min_pos = 24700;
             c.ties = true;
+            test_dsa_attn(cl, c);
+        }
+        {   // grouped layout: Nano heads, rows over several 128-token blocks, padding row, block-edge positions
+            AttnCase c; c.num_slots = 6; c.slot_seq = 400; c.topk = 64; c.H = 8; c.steps = 5; c.seed = 37u; c.pad = true;
+            c.grouped = true; c.edge_pos = {127, 128, 255, 256};
+            test_dsa_attn(cl, c);
+        }
+        {   // grouped layout with the real top-k 2048: sparse rows read keys from 20+ blocks
+            AttnCase c; c.num_slots = 3; c.slot_seq = 3000; c.topk = 2048; c.steps = 3; c.seed = 38u; c.grouped = true;
+            c.edge_pos = {2047, 2048, 2559, 2560};
             test_dsa_attn(cl, c);
         }
         {   // DSA block without indexer: dense attention past top-k (the kernel supports it; the engine caps the context)
