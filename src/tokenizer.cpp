@@ -3771,9 +3771,11 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                 sp("<|message|><atem:function_calls>\n<atem:invoke name=\"");
                 dt(muse_esc_attr(opt.tool_choice_name));
                 sp("\">\n");
-            } else if (!opt.tools_json.empty() && opt.tool_choice_mode == "required") {
-                // tool_choice "required" (xe-serve extension): open the recipient header so the model must name one
-                // of the declared tools; it writes `<name><|message|><atem:function_calls>...` itself.
+            } else if (!thinking && !opt.tools_json.empty() && opt.tool_choice_mode == "required") {
+                // tool_choice "required" (xe-serve extension), thinking off only: open the recipient header so the
+                // model names one of the declared tools and writes `<name><|message|><atem:function_calls>...`.
+                // The vocabulary merges "=user" and "=self", so after the bare "=" token neither is reachable.
+                // With thinking on that would also cut the to=self reasoning block, so that prompt stays as it was.
                 sp(" to=");
             } else if (!thinking && opt.tools_json.empty() && opt.tool_choice_mode != "required") {
                 sp(" to=user<|message|>");
@@ -4329,7 +4331,7 @@ std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family,
         if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
             return "<atem:function_calls>\n<atem:invoke name=\"" + muse_esc_attr(opt.tool_choice_name) + "\">\n";
         }
-        // "required" only opens the recipient header in the prompt; the whole call body is generated.
+        // "required" (thinking off) only opens the recipient header in the prompt; the whole call body is generated.
         return "";
     }
     if (model_family == "nemochonk" || model_family == "nemochonk_text" ||

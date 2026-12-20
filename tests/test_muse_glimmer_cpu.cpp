@@ -847,18 +847,25 @@ void test_muse_reasoning_splitter_and_atem_parser() {
         assert(prefill == "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n");
         assert(tok.prompt_reasoning("muse_glimmer", ids_fn, prefill) == PromptReasoning::Closed);
 
-        // tool_choice "required": the prompt ends with the open recipient header, no parser prefill
+        // tool_choice "required", thinking off: the prompt ends with the open recipient header, no parser prefill
         ChatTemplateOptions opt_req = opt_fn;
         opt_req.tool_choice_mode = "required";
         opt_req.tool_choice_name.clear();
+        opt_req.enable_thinking = false;
+        opt_req.effort = ThinkEffort::Off;
         auto ids_req = tok.encode_chat("muse_glimmer", {{"user", "Madrid?"}}, opt_req);
         assert(tok.chat_tool_choice_prefill("muse_glimmer", opt_req).empty());
         assert(tok.prompt_reasoning("muse_glimmer", ids_req, "") == PromptReasoning::None);
         assert(tok.decode(ids_req, /*skip_special=*/false).ends_with("<|start|>assistant to="));
-        opt_req.enable_thinking = false;
-        opt_req.effort = ThinkEffort::Off;
-        auto ids_req_off = tok.encode_chat("muse_glimmer", {{"user", "Madrid?"}}, opt_req);
-        assert(tok.decode(ids_req_off, /*skip_special=*/false).ends_with("<|start|>assistant to="));
+        // Thinking on: the prompt stays the plain "auto" prompt, so the to=self reasoning block is still reachable.
+        ChatTemplateOptions opt_req_think = opt_req;
+        opt_req_think.enable_thinking = true;
+        opt_req_think.effort = opt_fn.effort;
+        ChatTemplateOptions opt_auto_think = opt_req_think;
+        opt_auto_think.tool_choice_mode = "auto";
+        auto ids_req_think = tok.encode_chat("muse_glimmer", {{"user", "Madrid?"}}, opt_req_think);
+        assert(ids_req_think == tok.encode_chat("muse_glimmer", {{"user", "Madrid?"}}, opt_auto_think));
+        assert(tok.decode(ids_req_think, /*skip_special=*/false).ends_with("<|start|>assistant"));
 
         const auto rb = tok.reasoning_block("muse_glimmer");
         assert(rb.open_id == 200002 && rb.close_id == 200008 && rb.reopens);
@@ -934,8 +941,8 @@ void test_muse_reasoning_splitter_and_atem_parser() {
         assert(d1.content + d2.content + d3.content == "Direct answer!");
     }
 
-    // ReasoningSplitter after a tool_choice "required" prompt (ends with " to="): the generated header is the bare
-    // recipient. "self" must still route to reasoning, a tool name to the ATEM parser.
+    // ReasoningSplitter after a prompt that ends with " to=" (tool_choice "required", thinking off): the generated
+    // header is the bare recipient. A tool name goes to the ATEM parser; a bare "self" still routes to reasoning.
     {
         struct Out {
             std::string reasoning, content;
