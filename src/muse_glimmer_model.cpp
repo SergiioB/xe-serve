@@ -3322,8 +3322,24 @@ void MuseGlimmerModel::dflash_reset() {
     impl_->df.last_tap_rows = 0;
     impl_->df.last_tap_pos0 = 0;
 }
+namespace {
+// Per-kernel GPU timestamps for the DFlash drafter calls: XE_SERVE_TS_PROFILE=1 XE_MG_TS_DRAFT=1.
+struct MuseDraftTs {
+    L0Runtime* rt; const char* tag; bool on; std::chrono::steady_clock::time_point t0;
+    MuseDraftTs(L0Runtime* r, const char* t) : rt(r), tag(t), on(r && r->ts_enabled_ && env_flag_on("XE_MG_TS_DRAFT")) {
+        if (on) { rt->ts_begin(); t0 = std::chrono::steady_clock::now(); }
+    }
+    ~MuseDraftTs() {
+        if (!on) return;
+        rt->sync();
+        rt->ts_dump(tag, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
+};
+}  // namespace
+
 void MuseGlimmerModel::dflash_ingest_last(int pos0, int n_rows, int row_offset) {
     if (impl_->slots > 1) throw std::logic_error("single-slot operation unavailable on batch model");
+    MuseDraftTs ts(rt_, "draft_ingest");
     impl_->dflash_ingest_last(pos0, n_rows, row_offset);
 }
 void MuseGlimmerModel::dflash_ingest_host_taps(int pos0, int n_rows,
@@ -3356,7 +3372,10 @@ int MuseGlimmerModel::dflash_propose(int anchor_tok, int anchor_pos, int k, std:
                                      std::vector<std::vector<float>>* out_q_probs) {
     std::vector<MuseGlimmerTopKRow> unary;
     std::vector<uint16_t> sel_h;
-    impl_->dflash_propose_shard(anchor_tok, anchor_pos, k, unary, sel_h);
+    {
+        MuseDraftTs ts(rt_, "draft_propose");
+        impl_->dflash_propose_shard(anchor_tok, anchor_pos, k, unary, sel_h);
+    }
     return impl_->dflash_finish_selector(anchor_tok, k, unary, sel_h, out_drafts, sp, sampler, out_q_ids, out_q_probs);
 }
 
