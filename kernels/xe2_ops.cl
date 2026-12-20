@@ -2213,6 +2213,9 @@ kernel void gemma4_qkv_norm_rope_store_shared_u_int8(
 
     local float buf[512];
     local float sg_sums[16];
+    // One slot per reduction result: the next pass writes its partial sums to sg_sums[] while slower
+    // sub-groups may still be reading the previous result, so a result must not live in sg_sums[0].
+    local float sg_res[1];
 
     if (blk < Hq) {
         int hq = blk;
@@ -2265,10 +2268,10 @@ kernel void gemma4_qkv_norm_rope_store_shared_u_int8(
         barrier(CLK_LOCAL_MEM_FENCE);
         if (sg == 0) {
             float t = sub_group_reduce_add(sg_sums[lane]);
-            if (lane == 0) sg_sums[0] = rsqrt(t / (float)D + eps);
+            if (lane == 0) sg_res[0] = rsqrt(t / (float)D + eps);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
-        float k_inv_rms = sg_sums[0];
+        float k_inv_rms = sg_res[0];
         float amax = 0.0f;
         for (int i = lid; i < D; i += 256) {
             float u = buf[i] * k_inv_rms;

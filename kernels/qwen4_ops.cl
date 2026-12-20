@@ -2087,6 +2087,9 @@ kernel void qwen4_mtp_pre_fc_norms_bf16(
     int sg   = lid >> 4;
     int lane = lid & 15;
     local float sg_sq[16];
+    // One slot per reduction result: the next pass writes its partial sums to sg_sq[] while slower
+    // sub-groups may still be reading the previous result, so a result must not live in sg_sq[0].
+    local float sg_res[3];
 
     global const ushort* er = emb_in + (long)m * H;
     global ushort* eo = emb_out + (long)m * H;
@@ -2100,10 +2103,10 @@ kernel void qwen4_mtp_pre_fc_norms_bf16(
     barrier(CLK_LOCAL_MEM_FENCE);
     if (sg == 0) {
         float t = sub_group_reduce_add(sg_sq[lane]);
-        if (lane == 0) sg_sq[0] = rsqrt(t / (float)H + eps);
+        if (lane == 0) sg_res[0] = rsqrt(t / (float)H + eps);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    float inv_e = sg_sq[0];
+    float inv_e = sg_res[0];
     for (int i = lid; i < H; i += 256) {
         eo[i] = f32_to_bf16(bf16_to_f32(er[i]) * inv_e * (1.0f + bf16_to_f32(w_emb[i])));
     }
@@ -2122,10 +2125,10 @@ kernel void qwen4_mtp_pre_fc_norms_bf16(
             barrier(CLK_LOCAL_MEM_FENCE);
             if (sg == 0) {
                 float t = sub_group_reduce_add(sg_sq[lane]);
-                if (lane == 0) sg_sq[0] = rsqrt(t / (float)H + eps);
+                if (lane == 0) sg_res[1] = rsqrt(t / (float)H + eps);
             }
             barrier(CLK_LOCAL_MEM_FENCE);
-            float inv_h = sg_sq[0];
+            float inv_h = sg_res[1];
             for (int i = lid; i < H; i += 256) {
                 int idx = s * H + i;
                 ho[idx] = f32_to_bf16(bf16_to_f32(hr[idx]) * inv_h * (1.0f + bf16_to_f32(w_hid[idx])));
@@ -2142,10 +2145,10 @@ kernel void qwen4_mtp_pre_fc_norms_bf16(
         barrier(CLK_LOCAL_MEM_FENCE);
         if (sg == 0) {
             float t = sub_group_reduce_add(sg_sq[lane]);
-            if (lane == 0) sg_sq[0] = rsqrt(t / (float)(4 * H) + eps);
+            if (lane == 0) sg_res[2] = rsqrt(t / (float)(4 * H) + eps);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
-        float inv_h = sg_sq[0];
+        float inv_h = sg_res[2];
         for (int i = lid; i < 4 * H; i += 256) {
             ho[i] = f32_to_bf16(bf16_to_f32(hr[i]) * inv_h * (1.0f + bf16_to_f32(w_hid[i])));
         }

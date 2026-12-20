@@ -1434,6 +1434,56 @@ def check_igc_2d_block_vector_ptr_bug():
     print("[PASS] IGC intel_sub_group_2d_block_{write,read} scalar-array argument gate")
 
 
+def check_slm_reduction_result_slot():
+    """Block a reduction result that lives in a slot the next pass overwrites without a barrier in between.
+
+    Pattern: partial sums go to `arr[sub_group]`, the total is written back to `arr[0]` and every work-item
+    reads it after a barrier. If the kernel then starts another reduction and sub-group 0 writes its next
+    partial sum to `arr[0]` before a further barrier, a sub-group that resumes late reads that partial sum
+    instead of the result. On Battlemage this made Muse Glimmer prefill differ from run to run for the same
+    prompt. Keep each result in its own slot (`local float sg_res[N]`).
+
+    Textual order per function: a `barrier` or a `return` between the read and the next write ends the window.
+    """
+    fn_pat = re.compile(r"^(?:__kernel\s+|kernel\s+|static\s+|inline\s+)*void\s+(\w+)\s*\(", re.M)
+    bad = []
+    for cl_path in sorted(glob.glob(f"{ROOT}/kernels/*.cl") + glob.glob(f"{ROOT}/kernels/*.h")):
+        txt = re.sub(r"//[^\n]*", lambda m: " " * len(m.group(0)), open(cl_path).read())
+        rel = os.path.relpath(cl_path, ROOT)
+        for fm in fn_pat.finditer(txt):
+            open_pos = txt.find("{", fm.end())
+            semi_pos = txt.find(";", fm.end())
+            if open_pos < 0 or (0 <= semi_pos < open_pos):
+                continue
+            body, _ = _extract_brace_block(txt, open_pos)
+            arrays = set(re.findall(r"\blocal\s+\w+\s*\*?\s*(\w+)\s*(?:\[|,|\))", txt[fm.start():open_pos] + body))
+            for arr in sorted(arrays):
+                events = []
+                ev_pat = re.compile(r"\bbarrier\s*\(|\breturn\b|\b" + re.escape(arr) + r"\s*\[([^\]]+)\]\s*(=(?!=))?")
+                for m in ev_pat.finditer(body):
+                    if m.group(1) is None:
+                        events.append(("stop", m.start()))
+                    elif m.group(2):
+                        events.append(("write0" if m.group(1).strip() == "0" else "write", m.start()))
+                    elif m.group(1).strip() == "0":
+                        events.append(("read0", m.start()))
+                for i, (kind, pos) in enumerate(events):
+                    if kind != "read0" or not any(k == "write0" for k, _ in events[:i]):
+                        continue
+                    for kind2, pos2 in events[i + 1:]:
+                        if kind2 == "stop":
+                            break
+                        if kind2 in ("write", "write0"):
+                            l1 = txt.count("\n", 0, open_pos + pos) + 1
+                            l2 = txt.count("\n", 0, open_pos + pos2) + 1
+                            bad.append(f"{rel}:{l1}: {fm.group(1)} reads the result in {arr}[0]; line {l2} writes {arr}[] "
+                                       f"again with no barrier in between (give the result its own slot)")
+                            break
+    if bad:
+        raise AssertionError("SLM reduction result overwritten before a barrier:\n  " + "\n  ".join(bad))
+    print("[PASS] SLM reduction result slot gate (no result slot rewritten before the next barrier)")
+
+
 if __name__ == "__main__":
     check_macro_self_shadowing()
     check_kernel_abi()
@@ -1454,4 +1504,5 @@ if __name__ == "__main__":
     check_readme_hygiene()
     check_igc_dot_acc_sat_bug()
     check_igc_2d_block_vector_ptr_bug()
+    check_slm_reduction_result_slot()
     print("ALL STATIC STABILITY GATES PASSED!")
