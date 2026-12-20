@@ -3452,7 +3452,7 @@ kernel void mg_q4_xmx_m16_i8_bf16(
 
     for (int g = 0; g < G; ++g) {
         int8 c0 = (int8)(0), c1 = (int8)(0);
-        #pragma unroll 1
+        #pragma unroll 4
         for (int s = 0; s < 4; ++s) {
             const int k0 = (g << 8) + (s << 6);
             const uint4 wq0 = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
