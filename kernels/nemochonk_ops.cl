@@ -662,6 +662,7 @@ kernel void nc_layernorm_bf16(
         s2 += diff * diff;
     }
     float sgs2 = sub_group_reduce_add(s2);
+    barrier(CLK_LOCAL_MEM_FENCE);  // every subgroup has read the previous partials before sg_red is reused
     if (get_sub_group_local_id() == 0) sg_red[get_sub_group_id()] = sgs2;
     barrier(CLK_LOCAL_MEM_FENCE);
     float tot2 = (tid < 16) ? sg_red[tid] : 0.0f;
@@ -4405,6 +4406,7 @@ kernel void nc_dsa_idx_k_store_fp8(
 
     float diff = x - mean;
     float s2 = sub_group_reduce_add(diff * diff);
+    barrier(CLK_LOCAL_MEM_FENCE);  // every subgroup has read the previous partials before sg_red is reused
     if (get_sub_group_local_id() == 0) sg_red[get_sub_group_id()] = s2;
     barrier(CLK_LOCAL_MEM_FENCE);
     float var = 0.0f;
@@ -4414,6 +4416,7 @@ kernel void nc_dsa_idx_k_store_fp8(
 
     float normed = nc_bfr(diff * rstd * nc_bf2f(ln_w[tid]) + nc_bf2f(ln_b[tid]));
     float sm = sub_group_reduce_max(fabs(normed));
+    barrier(CLK_LOCAL_MEM_FENCE);  // every subgroup has read the previous partials before sg_red is reused
     if (get_sub_group_local_id() == 0) sg_red[get_sub_group_id()] = sm;
     barrier(CLK_LOCAL_MEM_FENCE);
     float amax = 1e-10f;
