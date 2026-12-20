@@ -10589,6 +10589,10 @@ static int run_main(int argc, char** original_argv) {
     if (nemochonk_type && max_concurrent > 1 && (!serve_mode || max_concurrent > 4)) {
         throw std::runtime_error("nemochonk: --max-concurrent must be 1..4 and needs serve mode");
     }
+    if (nemochonk_type && max_concurrent > 1 && (tp_size > 1 || ep_size > 1)) {
+        throw std::runtime_error("nemochonk: shared-step --max-concurrent > 1 needs one GPU; --tp 2/--ep 2 support "
+                                 "--max-concurrent 1");
+    }
     if (max_concurrent > 1 && !qwen4_full_type && !dense_batch && !muse_batch_mode && !nemochonk_type) {
         throw std::runtime_error("--max-concurrent > 1 is currently supported on qwen4_moe, serve-mode llama/qwen3, Muse EXL3, serve-mode inkling2_loop, and serve-mode nemochonk only (got model_type=" +
                                  model_type + "); it would be silently ignored");
@@ -11703,7 +11707,7 @@ static int run_main(int argc, char** original_argv) {
         // Vision: reserve the encoder's peak VRAM before the expert tier sizes itself.
         const bool nc_vision_resident = vision_residency_requested == xe2::VisionWeightResidency::Device;
         if (nc_vision_avail && po.model.slots == 1) {
-            po.model.vram_reserve_bytes += xe2::NemoChonkVisionEncoder::planned_vram_bytes(
+            po.primary_vram_reserve_bytes = xe2::NemoChonkVisionEncoder::planned_vram_bytes(
                 xe2::NcVisionConfig::from_dir(model_dir), nc_vision_resident);
         } else if (!cli_image_paths.empty()) {
             throw std::runtime_error("Fail-closed: --image on nemochonk needs the checkpoint's vision encoder and the "

@@ -2401,20 +2401,27 @@ struct NemoChonkModel::Impl {
         return lin;
     }
 
-    // EXL3 output head as stored: half the bytes of the INT8 copy and no second rounding.
-    DevLinear upload_exl3_head(const SafetensorsStore& st, const std::string& base) {
+    // EXL3 output head as stored: half the bytes of the INT8 copy and no second rounding. With --tp 2 each rank packs
+    // only its vocab rows, so the head stays vocab-sharded like the INT8/BF16 heads.
+    DevLinear upload_exl3_head(const SafetensorsStore& st, const std::string& base,
+                               int row_start = 0, int row_cnt = -1) {
         const auto& tr = st.get(base + ".trellis");
         const auto& su = st.get(base + ".suh");
         const auto& sv = st.get(base + ".svh");
         DevLinear lin;
+        const int full_N = (int)sv.shape.at(0);
+        if (row_cnt < 0) row_cnt = full_N - row_start;
         lin.K = (int)su.shape.at(0);
-        lin.N = (int)sv.shape.at(0);
+        lin.N = row_cnt;
         lin.exl3_bits2 = (int)tr.shape.at(2) / 8;
-        if (lin.K != cfg.dim || lin.N != cfg.vocab_size || lin.K % 128 || lin.N % 128 || su.dtype != "F16" || sv.dtype != "F16") {
+        if (lin.K != cfg.dim || full_N != cfg.vocab_size || row_start < 0 || row_cnt <= 0 ||
+            row_start + row_cnt > full_N || (row_start & 15) || (row_cnt & 127) ||
+            lin.K % 128 || su.dtype != "F16" || sv.dtype != "F16") {
             throw std::runtime_error("NemoChonk EXL3: unexpected output head layout");
         }
         std::vector<uint32_t> w;
-        exl3_pack_supertile(reinterpret_cast<const uint16_t*>(tr.data), lin.K, lin.N, lin.exl3_bits2, w);
+        exl3_pack_supertile_slice(reinterpret_cast<const uint16_t*>(tr.data), lin.K, full_N, lin.exl3_bits2,
+                                  0, lin.K, row_start, row_cnt, w);
         lin.w_dev = rt->alloc_device(w.size() * 4);
         lin.suh = rt->alloc_device((size_t)lin.K * 2);
         lin.svh = rt->alloc_device((size_t)lin.N * 2);
@@ -2422,7 +2429,7 @@ struct NemoChonkModel::Impl {
             L0Runtime::DmaUnwindGuard guard(*rt);
             rt->h2d(lin.w_dev, w.data(), w.size() * 4);
             rt->h2d(lin.suh, su.data, (size_t)lin.K * 2);
-            rt->h2d(lin.svh, sv.data, (size_t)lin.N * 2);
+            rt->h2d(lin.svh, reinterpret_cast<const uint8_t*>(sv.data) + (size_t)row_start * 2, (size_t)lin.N * 2);
             rt->sync();
         }
         ze_module_handle_t m128 = rt->load_module(opt.kernel_dir, "qwen4_exl3_decode128", "-cl-std=CL3.0 -cl-mad-enable");
@@ -6115,7 +6122,7 @@ void NemoChonkModel::Impl::x3_load_experts(SafetensorsStore& st, bool with_mtp) 
     }
     auto prepare = [&](MoeLayerWeights& m) {
         m.resident = false;
-        m.local_E = cfg.num_experts;
+        m.local_E = dsv41_ep_local_count(cfg.num_experts, eff_ep_rank(), eff_ep_size());
         m.disk.assign((size_t)cfg.num_experts, ExpertDiskLoc{});
         m.slot_map_dev = rt->alloc_device((size_t)cfg.num_experts * sizeof(int32_t));
     };
@@ -6125,6 +6132,7 @@ void NemoChonkModel::Impl::x3_load_experts(SafetensorsStore& st, bool with_mtp) 
     std::vector<Src> all;
     all.reserve(layers.size() * (size_t)cfg.num_experts);
     auto add = [&](const std::pair<int, std::string>& l, int e) {
+        if (!dsv41_ep_owns(e, eff_ep_rank(), eff_ep_size())) return;
         const uint64_t key = ExpertTierPool::make_key(l.first, e);
         const auto it = prof.find(key);
         all.push_back({key, nc_exl3_expert_base(l.second, e), it == prof.end() ? 0u : it->second});
@@ -6378,8 +6386,8 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
             const int vc = d.local_vocab();
             DevLinear* q4_mtp = (!bf16_head && load_mtp && cfg.dim <= 4096 && tp > 1 && !env_flag_on("XE_NC_NO_MTP_Q4_HEAD"))
                                     ? &d.lm_head_mtp_i4 : nullptr;
-            const bool exl3_head = cfg.exl3_mul1 && !bf16_head && opt.tp_size <= 1 && !env_flag_on("XE_NC_HEAD_I8");
-            d.lm_head = exl3_head ? d.upload_exl3_head(st, "lm_head")
+            const bool exl3_head = cfg.exl3_mul1 && !bf16_head && tp <= 2 && !env_flag_on("XE_NC_HEAD_I8");
+            d.lm_head = exl3_head ? d.upload_exl3_head(st, "lm_head", v0, vc)
                         : bf16_head ? d.upload_linear_sharded(st, stream, "output", /*allow_fp8=*/false, v0, vc, 0, cfg.dim)
                                   : d.upload_i8_row_linear_sharded(st, stream, "output", v0, vc, q4_mtp);
         }
@@ -6606,8 +6614,8 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     const size_t L = (size_t)cfg.expert_latent_dim;
     const bool x3 = cfg.exl3_mul1;
     if (x3) {
-        if (d.eff_ep_size() > 1 || d.bb != 0 || d.be != cfg.num_blocks()) {
-            throw std::runtime_error("NemoChonk EXL3 runs on one GPU (--pp 1, --tp 1, --ep 1)");
+        if (d.bb != 0 || d.be != cfg.num_blocks() || (d.tp_size() <= 1 && d.eff_ep_size() > 1)) {
+            throw std::runtime_error("NemoChonk EXL3 runs on one GPU or --tp 2 (--pp 1, --ep 1)");
         }
         std::vector<std::string> moe_prefixes;
         for (const auto& b : d.blocks) {
@@ -6648,7 +6656,7 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
         int slots = (opt.expert_vram_slots > 0) ? opt.expert_vram_slots
                                                 : (int)((avail_3tier > one_exp_b ? avail_3tier - one_exp_b : avail_3tier) / one_exp_b);
         slots = std::max(slots, cfg.num_experts_per_tok * 4);
-        const int total_experts = stage_moe_layers * cfg.num_experts;
+        const int total_experts = stage_moe_layers * local_E;
         // EXL3: 96 probation slots, so that all 40 experts of a verify step fit beside the previous ones, and two prefill
         // stripes of 48 experts.
         constexpr int kX3ProbSlots = 96;
@@ -6681,10 +6689,13 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
             d.tier.prefill_stage[0] = static_cast<uint8_t*>(rt.alloc_host_cached(st_b, 4096));
             d.tier.prefill_stage[1] = static_cast<uint8_t*>(rt.alloc_host_cached(st_b, 4096));
         }
-        // EXL3: exactly the experts that VRAM cannot hold, plus spare slots for the swaps in flight
+        // EXL3: exactly the local experts that VRAM cannot hold, plus spare slots for the swaps in flight. With all
+        // local experts resident the host tier is unnecessary, so --moe-host-gb off stays valid.
         constexpr int kX3SpareHostSlots = 64;
-        const uint64_t x3_host_b = x3 ? (uint64_t)(std::max(0, total_experts - d.tier.main_slots) + kX3SpareHostSlots) * hslot_b : 0;
-        if (x3) {
+        const int x3_missing = std::max(0, total_experts - d.tier.main_slots);
+        const int x3_spare = opt.host_tier_disabled ? 0 : kX3SpareHostSlots;
+        const uint64_t x3_host_b = x3 ? (uint64_t)(x3_missing + x3_spare) * hslot_b : 0;
+        if (x3 && x3_host_b > 0) {
             uint64_t avail_kb = 0;
             std::ifstream mi("/proc/meminfo");
             for (std::string line; std::getline(mi, line);) {
@@ -7694,6 +7705,7 @@ NemoChonkPipeline::NemoChonkPipeline(const std::string& model_dir, const NemoCho
             mo.tp_rank = is_tp ? r : 0;
             mo.ep_peer = &ep_peer_;
             mo.host_tier_disabled = opt_.host_tier_disabled;
+            if (r == 0) mo.vram_reserve_bytes += opt_.primary_vram_reserve_bytes;
             if (opt_.host_budget_bytes > 0) mo.expert_host_bytes = opt_.host_budget_bytes / 2;
             stages_.push_back(std::make_unique<NemoChonkModel>(*runtimes_[(size_t)r], model_dir, mo));
         }
@@ -7764,6 +7776,7 @@ NemoChonkPipeline::NemoChonkPipeline(const std::string& model_dir, const NemoCho
         mo.block_begin = cuts[(size_t)s];
         mo.block_end = cuts[(size_t)(s + 1)];
         mo.host_tier_disabled = opt_.host_tier_disabled;
+        if (s == 0) mo.vram_reserve_bytes += opt_.primary_vram_reserve_bytes;
         if (opt_.host_budget_bytes > 0) mo.expert_host_bytes = opt_.host_budget_bytes / (uint64_t)n_stages;
         stages_.push_back(std::make_unique<NemoChonkModel>(*runtimes_[(size_t)s], model_dir, mo));
     }

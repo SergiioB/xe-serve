@@ -245,6 +245,7 @@ struct NemoChonkPipelineOptions {
     bool force_spirv = false;
     uint64_t host_budget_bytes = 0;
     bool host_tier_disabled = false;
+    uint64_t primary_vram_reserve_bytes = 0;  // vision encoder reserve, charged to the first/primary GPU only
     NemoChonkOptions model;
 };
 
