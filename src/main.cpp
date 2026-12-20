@@ -7490,8 +7490,9 @@ private:
         std::exception_ptr error;
         try {
             for (auto* r : reqs) if (r->keep >= 0) pipe_.rollback_slot(r->slot, r->keep);
-            // A step takes four rows at the price of its large linear layers, so two writers get a draft each.
-            if (2 * reqs.size() <= (size_t)xe2::kNemoChonkMaxSlotRows) {
+            // A step takes four rows at the price of its large linear layers (more rows run in chunks of four), so up
+            // to two writers get a draft each.
+            if (xe2::nc_slot_step_drafts(reqs.size())) {
                 std::vector<xe2::NemoChonkSlotDraft> ask;
                 std::vector<StepReq*> who;
                 for (auto* r : reqs) {
@@ -9072,6 +9073,7 @@ static void print_usage() {
         "  --max-body-mb N               Max HTTP request body size in MiB (default: 64)\n"
         "  --max-concurrent N           Qwen4 serve: continuous-batching slots (1..32). Llama/Qwen3 dense serve: batching up to 32\n"
         "                                (with live idle-slot prefix reuse); Inkling-2 serve: dense batching up to 16 (no prefix cache).\n"
+        "                                NemoChonk serve: shared decode steps up to 16 (one GPU, or --tp 2 with resident experts).\n"
         "                                Dense multi mode disables suffix/DSpark drafting. Qwen4 unified KV uses rolling admission by\n"
         "                                default; XE_KV_ADMIT_STRICT=1 restores strict prompt+max_tokens admission.\n"
         "  --kv-unified / --no-kv-unified  Qwen4 MoE: hardware-MMU 2 MiB paged unified KV pool shared across all\n"
@@ -10586,8 +10588,11 @@ static int run_main(int argc, char** original_argv) {
             throw std::runtime_error("Dense batching supports live Llama/Qwen3 prefixes only; no host budget");
         }
     }
-    if (nemochonk_type && max_concurrent > 1 && (!serve_mode || max_concurrent > 4)) {
-        throw std::runtime_error("nemochonk: --max-concurrent must be 1..4 and needs serve mode");
+    if (nemochonk_type && max_concurrent > 1 && (!serve_mode || max_concurrent > xe2::kNemoChonkSlotRowsMax)) {
+        throw std::runtime_error("nemochonk: --max-concurrent must be 1..16 and needs serve mode");
+    }
+    if (nemochonk_type && max_concurrent > 1 && (ep_size > 1 || (pp_set && pp_size > 1))) {
+        throw std::runtime_error("nemochonk: --max-concurrent > 1 runs on one GPU or --tp 2 (no --ep / --pp)");
     }
     if (max_concurrent > 1 && !qwen4_full_type && !dense_batch && !muse_batch_mode && !nemochonk_type) {
         throw std::runtime_error("--max-concurrent > 1 is currently supported on qwen4_moe, serve-mode llama/qwen3, Muse EXL3, serve-mode inkling2_loop, and serve-mode nemochonk only (got model_type=" +
@@ -11699,6 +11704,7 @@ static int run_main(int argc, char** original_argv) {
         po.model.rollback = (nc_mtp_k > 0);
         po.model.mtp_disable = nc_no_mtp;
         po.model.slots = serve_mode ? std::max(1, max_concurrent) : 1;
+        po.model.prefill_chunk = prefill_chunk;  // the slot-mode scratch is sized for the prefill chunk at load
         // Vision: reserve the encoder's peak VRAM before the expert tier sizes itself.
         const bool nc_vision_resident = vision_residency_requested == xe2::VisionWeightResidency::Device;
         if (nc_vision_avail && po.model.slots == 1) {

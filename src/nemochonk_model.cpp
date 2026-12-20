@@ -1251,6 +1251,14 @@ struct NemoChonkModel::Impl {
     ze_kernel_handle_t k_dsa_idx_score_fp8 = nullptr;
     ze_kernel_handle_t k_dsa_idx_score_fp8_xmx = nullptr;
     ze_kernel_handle_t k_dsa_topk_sorted = nullptr;
+    // Shared decode step of several slots (kernels/nemochonk_ops.cl *_slots; tests/test_nemochonk_slots_ocl_cpu.cpp).
+    ze_kernel_handle_t k_gdp_conv_silu_slots = nullptr;
+    ze_kernel_handle_t k_gdp_recur_h3_slots = nullptr;
+    ze_kernel_handle_t k_dsa_kv_store_fp8_slots = nullptr;
+    ze_kernel_handle_t k_dsa_idx_k_store_fp8_slots = nullptr;
+    ze_kernel_handle_t k_dsa_idx_score_fp8_slots = nullptr;
+    ze_kernel_handle_t k_dsa_topk_sorted_slots = nullptr;
+    ze_kernel_handle_t k_dsa_attn_fp8_splitk_slots = nullptr;
     ze_kernel_handle_t k_dsa_topk_hist_wg = nullptr;
     ze_kernel_handle_t k_dsa_topk_pick = nullptr;
     ze_kernel_handle_t k_dsa_topk_wg_count = nullptr;
@@ -1522,6 +1530,12 @@ struct NemoChonkModel::Impl {
     bool  emb_prefill_busy[2] = {false, false};
     int   emb_prefill_slot = 0;
     std::vector<std::pair<void*, size_t>> scratch_allocs;
+    bool scratch_frozen = false;  // several slots: allocated once at load for the worst forward, never regrown
+    size_t scratch_bytes() const {
+        size_t b = 0;
+        for (const auto& p : scratch_allocs) b += p.second;
+        return b;
+    }
 
     // P2P stage link & EP-2/TP-2 peer buffers (separate in/out events so 4x/8x PP chains support full GPU-Direct P2P!)
     NemoChonkModel* next_stage = nullptr;
@@ -1586,6 +1600,56 @@ struct NemoChonkModel::Impl {
     };
     std::vector<SeqState> seqs;
     int active_seq = 0;
+    // True during a shared step of several slots: run_linear / run_moe cut M > kNemoChonkRowChunk into chunks that
+    // dispatch exactly what a step of <= 4 rows dispatches, so every row keeps the bits of its serial decode.
+    bool slot_step = false;
+    struct SlotStepScope {
+        bool& flag;
+        explicit SlotStepScope(bool& f) : flag(f) { flag = true; }
+        ~SlotStepScope() { flag = false; }
+        SlotStepScope(const SlotStepScope&) = delete;
+        SlotStepScope& operator=(const SlotStepScope&) = delete;
+    };
+    // Device tables of the *_slots kernels. slot_tab_dev: [block][kSlotTabKinds][slots] base pointers of every slot's
+    // GDP state ring, conv ring, DSA KV, indexer keys and key scales (fixed after alloc_slots: each slot owns its
+    // allocation or virtual KV range, so slots are not contiguous). slot_rows_dev: [3][kMaxVerify] int32 per step
+    // (slot, position, live GDP ring entry of every row), uploaded from slot_rows_pinned.
+    static constexpr int kSlotTabKinds = 5;
+    void* slot_tab_dev = nullptr;
+    size_t slot_tab_bytes = 0;
+    void* slot_rows_dev = nullptr;
+    int32_t* slot_rows_pinned = nullptr;
+    bool slot_kernels_step = false;  // this shared step runs GDP/DSA through the *_slots kernels
+    int slot_rows_max_seq = 0;       // largest (position + 1) of the step's rows
+    void* slot_tab(int bi, int kind) const {
+        return static_cast<uint8_t*>(slot_tab_dev) + ((size_t)bi * kSlotTabKinds + (size_t)kind) * (size_t)opt.slots * 8ULL;
+    }
+    void* slot_rows_part(int part) const {
+        return static_cast<uint8_t*>(slot_rows_dev) + (size_t)part * (size_t)kMaxVerify * sizeof(int32_t);
+    }
+    bool have_slot_kernels() const {
+        return k_gdp_conv_silu_slots && k_gdp_recur_h3_slots && k_dsa_kv_store_fp8_slots && k_dsa_idx_k_store_fp8_slots &&
+               k_dsa_idx_score_fp8_slots && k_dsa_topk_sorted_slots && k_dsa_attn_fp8_splitk_slots;
+    }
+    // Builds the slot pointer table once every slot's state exists. The table never changes afterwards.
+    void build_slot_tables() {
+        slot_tab_bytes = blocks.size() * (size_t)kSlotTabKinds * (size_t)opt.slots * 8ULL;
+        std::vector<uint64_t> tab(blocks.size() * (size_t)kSlotTabKinds * (size_t)opt.slots, 0ULL);
+        for (size_t bi = 0; bi < blocks.size(); ++bi) {
+            for (int sl = 0; sl < opt.slots; ++sl) {
+                const auto& q = seqs[(size_t)sl].blk[bi];
+                for (int k = 0; k < kSlotTabKinds; ++k) {
+                    tab[(bi * kSlotTabKinds + (size_t)k) * (size_t)opt.slots + (size_t)sl] = (uint64_t)(uintptr_t)q[(size_t)k];
+                }
+            }
+        }
+        slot_tab_dev = rt->alloc_device(slot_tab_bytes);
+        slot_rows_dev = rt->alloc_device(3ULL * kMaxVerify * sizeof(int32_t));
+        slot_rows_pinned = static_cast<int32_t*>(rt->alloc_host(3ULL * kMaxVerify * sizeof(int32_t), 4096));
+        L0Runtime::DmaUnwindGuard guard(*rt);
+        rt->h2d(slot_tab_dev, tab.data(), slot_tab_bytes);
+        rt->sync();
+    }
 
     void seq_store(SeqState& q) const {
         q.blk.resize(blocks.size());
@@ -1641,15 +1705,18 @@ struct NemoChonkModel::Impl {
     // KV cache and attention per sequence.
     void forward_slots(const std::vector<NemoChonkSlotRow>& rows, std::vector<NemoChonkTopKRow>& out_rows) {
         if (rows.empty() || (int)rows.size() > kNemoChonkMaxSlotRows || seqs.size() < 2) {
-            throw std::runtime_error("NemoChonk: shared step needs 1..4 rows and several slots");
+            throw std::runtime_error("NemoChonk: shared step needs 1.." + std::to_string(kNemoChonkMaxSlotRows) +
+                                     " rows and several slots");
         }
         std::vector<int32_t> toks;
         int top = 0;
         uint32_t used = 0;
+        bool has_drafts = false;
         seq_store(seqs[(size_t)active_seq]);
         for (size_t i = 0; i < rows.size(); ++i) {
             const auto& r = rows[i];
             if (i > 0 && rows[i - 1].slot == r.slot) {  // a draft after the slot's pending token
+                has_drafts = true;
                 SeqState& q = seqs[(size_t)r.slot];
                 if (!opt.rollback || r.pos != rows[i - 1].pos + 1) {
                     throw std::runtime_error("NemoChonk: shared step got an invalid draft row");
@@ -1685,6 +1752,27 @@ struct NemoChonkModel::Impl {
         }
         const int M = (int)rows.size();
         if (top + M > opt.max_seq_len) top = opt.max_seq_len - M;  // only a bound here, every row has its own position
+        // One token per slot: GDP and DSA run once for all rows through the *_slots kernels. Drafts (several rows of a
+        // slot, only with <= 2 writers) and XE_NC_SLOTS_PER_ROW=1 keep #225's per-slot loop over the serial kernels.
+        struct KernelsStepScope {
+            bool& flag;
+            ~KernelsStepScope() { flag = false; }
+        } kernels_scope{slot_kernels_step};
+        slot_kernels_step = !has_drafts && slot_tab_dev != nullptr && have_slot_kernels() && cfg.dsa_fp8_kv_cache &&
+                            !env_flag_on("XE_NC_SLOTS_PER_ROW");
+        if (slot_kernels_step) {
+            rt->sync();  // the previous step's upload of slot_rows_pinned is done before it is overwritten
+            slot_rows_max_seq = 0;
+            for (int i = 0; i < M; ++i) {
+                const SeqState& q = seqs[(size_t)rows[(size_t)i].slot];
+                slot_rows_pinned[i] = rows[(size_t)i].slot;
+                slot_rows_pinned[kMaxVerify + i] = rows[(size_t)i].pos;
+                slot_rows_pinned[2 * kMaxVerify + i] = q.gdp_cur_slot;
+                slot_rows_max_seq = std::max(slot_rows_max_seq, rows[(size_t)i].pos + 1);
+            }
+            rt->h2d(slot_rows_dev, slot_rows_pinned, 3ULL * kMaxVerify * sizeof(int32_t));
+        }
+        SlotStepScope step_scope(slot_step);
         forward_stage(toks, top, nullptr, nullptr, /*all_logits=*/true, false, nullptr, OutputMode::TopK, nullptr, nullptr,
                       &out_rows, &rows);
         seq_load(seqs[(size_t)active_seq]);
@@ -1833,6 +1921,9 @@ struct NemoChonkModel::Impl {
         clear_replay_cache();
         if (rt) rt->sync();
         if (dev_pos_buf && rt) rt->free_device(dev_pos_buf, 64);
+        if (slot_tab_dev && rt) rt->free_device(slot_tab_dev, slot_tab_bytes);
+        if (slot_rows_dev && rt) rt->free_device(slot_rows_dev, 3ULL * kMaxVerify * sizeof(int32_t));
+        if (slot_rows_pinned && rt) rt->free_host(slot_rows_pinned);
         if (pos_pinned_host && rt) rt->free_host(pos_pinned_host);
         for (auto& p : scratch_allocs) {
             if (p.first && rt) rt->free_device(p.first, p.second);
@@ -1878,6 +1969,10 @@ struct NemoChonkModel::Impl {
     void ensure_scratch(int rows) {
         const int want = std::max(rows, kMaxVerify);
         if (want <= scratch_rows) return;
+        if (scratch_frozen) {  // never allocate device memory in the middle of a request with several slots
+            throw std::runtime_error("NemoChonk: a forward of " + std::to_string(rows) + " rows exceeds the " +
+                                     std::to_string(scratch_rows) + " rows of scratch reserved at load for the slots");
+        }
         clear_replay_cache();
         rt->sync();
         for (auto& p : scratch_allocs) rt->free_device(p.first, p.second);
@@ -2495,6 +2590,15 @@ struct NemoChonkModel::Impl {
     void run_linear(const DevLinear& W, void* A, void* C, int M, int a_stride,
                     int c_stride, int c_col_off = 0, bool out_f32 = false,
                     int ts_layer = -2, const char* ts_name = nullptr) {
+        if (slot_step && M > kNemoChonkRowChunk) {
+            const size_t c_elem = out_f32 ? 4 : 2;
+            for (const NcRowChunk& ch : nc_row_chunks(M)) {
+                run_linear(W, static_cast<uint8_t*>(A) + (size_t)ch.r0 * (size_t)a_stride * 2,
+                           static_cast<uint8_t*>(C) + (size_t)ch.r0 * (size_t)c_stride * c_elem,
+                           ch.n, a_stride, c_stride, c_col_off, out_f32, ts_layer, ts_name);
+            }
+            return;
+        }
         auto dispatch = [&]() {
             if (W.exl3_bits2 != 0) {
                 if (!out_f32 || c_col_off != 0 || a_stride != W.K || c_stride != W.N) {
@@ -2882,6 +2986,57 @@ struct NemoChonkModel::Impl {
         }
     }
 
+    // Shared step, one token per slot: the part of run_dsa between the two batched projections (s_dsa_qkv in, s_dsa_attn
+    // out) for all rows at once. Row m is slot row_slot[m] at row_pos[m]; each kernel repeats run_dsa's M = 1 arithmetic
+    // for that row: the sorted top-k equals the serial radix top-k at >= 24576 keys, and the batch's largest n_splits
+    // reduces to the same bytes because empty splits are skipped by the reduce.
+    void run_dsa_slots(DsaWeights& dsa, int bi, int M, int topk) {
+        const int D = cfg.dim;
+        const int H = local_dsa_heads();
+        const int H256 = H * cfg.head_dim;
+        const int qkv_stride = H256 + 512;
+        void* rs = slot_rows_part(0);
+        void* rp = slot_rows_part(1);
+        const int max_sl = slot_rows_max_seq;
+        if (M > kMaxVerify || max_sl < 1 || max_sl > opt.max_seq_len) {
+            throw std::logic_error("NemoChonk: shared DSA step outside its row tables");
+        }
+        rt->launch(k_dsa_kv_store_fp8_slots, (uint32_t)M, 4, 1, 128, 1, 1,
+                   s_dsa_qkv, s_dsa_qkv, slot_tab(bi, 2), rs, rp, opt.max_seq_len, qkv_stride, H256, qkv_stride, H256 + 256);
+        const int n_idx_heads = dsa.idx_wq_b.N / 128;
+        const int kw_stride = 128 + n_idx_heads;
+        if (dsa.has_indexer) {
+            run_linear(dsa.idx_wk_wproj, s_x, s_idx_kw, M, D, kw_stride, 0, false);
+            rt->launch(k_dsa_idx_k_store_fp8_slots, (uint32_t)M, 1, 1, 128, 1, 1,
+                       s_idx_kw, dsa.idx_k_ln_w, dsa.idx_k_ln_b, slot_tab(bi, 3), slot_tab(bi, 4),
+                       rs, rp, opt.max_seq_len, kw_stride, cfg.dsa_norm_eps);
+        }
+        if (dsa.has_indexer && max_sl > topk) {  // some row is sparse; dense rows' top-k is never read
+            if (M > idx_score_rows_cap) throw std::logic_error("NemoChonk: shared DSA step exceeds the indexer scratch");
+            rt->launch(k_layernorm, (uint32_t)M, 1, 1, 256, 1, 1,
+                       s_x, dsa.idx_q_ln_w, dsa.idx_q_ln_b, s_idx_q_in, D, cfg.dsa_norm_eps);
+            run_linear(dsa.idx_wq_b, s_idx_q_in, s_idx_q, M, D, n_idx_heads * 128, 0, false);
+            const float w_scale = 1.0f / (std::sqrt(128.0f) * std::sqrt((float)n_idx_heads));
+            rt->launch(k_dsa_idx_q_quant_fp8, (uint32_t)M, (uint32_t)n_idx_heads, 1, 128, 1, 1,
+                       s_idx_q, s_idx_kw, s_idx_q_fp8, s_idx_w_sc, n_idx_heads, kw_stride, 128, w_scale);
+            rt->launch(k_dsa_idx_score_fp8_slots, (uint32_t)((max_sl + 127) / 128), (uint32_t)M, 1, 128, 1, 1,
+                       s_idx_q_fp8, s_idx_w_sc, slot_tab(bi, 3), slot_tab(bi, 4), s_idx_scores, rs, rp, max_sl, n_idx_heads);
+            rt->launch(k_dsa_topk_sorted_slots, (uint32_t)M, 1, 1, 256, 1, 1,
+                       s_idx_scores, s_idx_topk, rs, rp, max_sl, topk);
+        }
+        const int max_steps = (dsa.has_indexer && max_sl > topk) ? topk : max_sl;
+        const int n_splits = std::max(1, (max_steps + kSplitKChunk - 1) / kSplitKChunk);
+        if (n_splits > (cfg.dsa_topk + kSplitKChunk - 1) / kSplitKChunk || M > kSplitKMaxM) {
+            throw std::logic_error("NemoChonk: shared DSA step exceeds the split-K scratch");
+        }
+        const float attn_scale = 1.0f / std::sqrt((float)cfg.head_dim);
+        rt->launch(k_dsa_attn_fp8_splitk_slots, (uint32_t)((H + 3) / 4), (uint32_t)M, (uint32_t)n_splits, 64, 1, 1,
+                   s_dsa_qkv, slot_tab(bi, 2), s_idx_topk, s_dsa_part_max, s_dsa_part_sum, s_dsa_part_out,
+                   rs, rp, H, qkv_stride, topk, dsa.has_indexer ? 1 : 0, attn_scale, n_splits);
+        rt->launch(k_dsa_splitk_reduce, (uint32_t)H, (uint32_t)M, 1, 64, 1, 1,
+                   s_dsa_part_max, s_dsa_part_sum, s_dsa_part_out, s_dsa_attn, H, n_splits);
+    }
+
     void ep2_allreduce_latent(int M, int L, void* local_f32_buf, void* norm_w, void* out_bf16) {
         Dsv41EpPeer* peer = opt.ep_peer;
         const int rank = eff_ep_rank();
@@ -2953,6 +3108,21 @@ struct NemoChonkModel::Impl {
                  bool pre_down_done = false, bool pre_cpu_launched = false,
                  uint16_t* pre_y_cpu_buf = nullptr,
                  std::chrono::steady_clock::time_point pre_t_cpu0 = {}) {
+        if (slot_step && M > kNemoChonkRowChunk) {
+            // Grouped XMX experts (M > 4) reduce in another order than the per-row decode kernels: chunk instead.
+            if (pre_routed || pre_wstate != nullptr || pre_down_done || pre_cpu_launched) {
+                throw std::logic_error("NemoChonk: a shared step cannot pre-route more than 4 rows");
+            }
+            const size_t row_b = (size_t)cfg.dim * 2;
+            for (const NcRowChunk& ch : nc_row_chunks(M)) {
+                run_moe(moe, static_cast<uint8_t*>(routed_in) + (size_t)ch.r0 * row_b,
+                        static_cast<uint8_t*>(shared_in) + (size_t)ch.r0 * row_b,
+                        static_cast<uint8_t*>(out_routed) + (size_t)ch.r0 * row_b,
+                        static_cast<uint8_t*>(out_shared) + (size_t)ch.r0 * row_b,
+                        ch.n, layer_tag, defer_ar);
+            }
+            return;
+        }
         const int D = cfg.dim;
         const int E = cfg.num_experts;
         const int TK = cfg.num_experts_per_tok;
@@ -2963,6 +3133,7 @@ struct NemoChonkModel::Impl {
         const int ep_rk = eff_ep_rank();
 
         const bool use_grouped = (M > 4) && (s_moe_u_sorted != nullptr);
+        if (slot_step && use_grouped) throw std::logic_error("NemoChonk: a shared step reached the grouped expert path");
         const int total_mk_est = M * TK;
         const bool hoist_router = pre_routed || (!moe.resident && !use_grouped && tier.use_bcs &&
                                                  moe_ids_pinned != nullptr && total_mk_est <= moe_pinned_cap);
@@ -3937,6 +4108,7 @@ struct NemoChonkModel::Impl {
                         cfg.mtp_dsa_fp8_kv_cache, cfg.mtp_dsa_topk, -2, false, &dr);
             }
             run_linear(mtp.dsa.wo, s_dsa_attn, s_mixer_out, M, H256, D, 0, false);
+            if (tp_size() > 1) tp2_allreduce_bf16(M, D, s_mixer_out);  // as run_dsa does on the serial MTP path
         } else {
             run_dsa(mtp.dsa, s_x, s_mixer_out, M, start_pos, cfg.mtp_dsa_fp8_kv_cache, cfg.mtp_dsa_topk);
         }
@@ -4393,7 +4565,9 @@ struct NemoChonkModel::Impl {
         // Recorded L0 Command-List Replay for 100%-resident decode/verify (M = 1..4):
         // Collapses ~600 eager Level-Zero launches/step into ONE zeCommandQueueExecuteCommandLists call (-2.0..2.5 ms/step)!
         const bool is_prefill_chunk = !slot_rows && mtp.loaded && (M > 1) && (start_pos == 0 || mtp.synced_pos == start_pos - 1);
+        // Replay keys hold neither the slot nor M > 7: recorded pointers belong to one slot (fail-closed with several).
         const bool can_replay = !env_flag_on("XE_NC_GRAPH_REPLAY") ? false : true && !do_ts &&
+                                !slot_rows && opt.slots <= 1 &&
                                 bb == 0 && be == cfg.num_blocks() &&
                                 M >= 1 && M <= kMaxVerify && start_pos > 0 &&
                                 !tier.active && logits == nullptr && !skip_logits && !is_prefill_chunk &&
@@ -4557,7 +4731,16 @@ struct NemoChonkModel::Impl {
 
                 void* live_c = gdp_live_c(g);
                 void* live_s = gdp_live_s(g);
-                for (int r = 0, nr = 1; slot_rows && r < M; r += nr) {
+                if (slot_rows && slot_kernels_step) {
+                    rt->launch(k_gdp_conv_silu_slots, (uint32_t)((QKV + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                               s_gdp_qkvg, g.qkv_conv_w, slot_tab((int)bi, 1), s_gdp_conv,
+                               slot_rows_part(0), slot_rows_part(2), QKV, qkvg_stride, 1);
+                    rt->launch(k_gdp_recur_h3_slots, (uint32_t)(Hv * 8), (uint32_t)M, 1, 32, 1, 1,
+                               s_gdp_conv, s_gdp_qkvg, g.a_log, g.dt_bias, slot_tab((int)bi, 0), s_gdp_o,
+                               slot_rows_part(0), slot_rows_part(2), Hv, qkvg_stride, QKV + GO,
+                               cfg.gdp_has_decay_lower_bound ? 1 : 0, cfg.gdp_decay_lower_bound);
+                }
+                for (int r = 0, nr = 1; slot_rows && !slot_kernels_step && r < M; r += nr) {
                     const SeqState& q = seqs[(size_t)(*slot_rows)[(size_t)r].slot];
                     nr = std::max(1, q.verify_len);  // the pending token and its drafts
                     const int snap = nr > 1 ? ((q.gdp_cur_slot + 1) % GdpWeights::kStateRingSlots) + 1 : 0;
@@ -4615,7 +4798,9 @@ struct NemoChonkModel::Impl {
             } else if (slot_rows) {
                 const int H256 = local_dsa_heads() * cfg.head_dim;
                 run_linear(b.dsa.wqkv, s_x, s_dsa_qkv, M, D, H256 + 512, 0, false, sp.block_idx, "dsa_wqkv");
-                for (int r = 0, nr = 1; r < M; r += nr) {
+                const bool dsa_slots = slot_kernels_step && (b.dsa.has_indexer || slot_rows_max_seq <= cfg.dsa_topk);
+                if (dsa_slots) run_dsa_slots(b.dsa, (int)bi, M, cfg.dsa_topk);
+                for (int r = 0, nr = 1; !dsa_slots && r < M; r += nr) {
                     const auto& sr = (*slot_rows)[(size_t)r];
                     const auto& qb = seqs[(size_t)sr.slot].blk[bi];
                     nr = std::max(1, seqs[(size_t)sr.slot].verify_len);
@@ -4624,6 +4809,10 @@ struct NemoChonkModel::Impl {
                             cfg.dsa_fp8_kv_cache, cfg.dsa_topk, sp.block_idx, false, &dr);
                 }
                 run_linear(b.dsa.wo, s_dsa_attn, s_mixer_out, M, H256, D, 0, false, sp.block_idx, "dsa_wo");
+                // Same reduction as run_dsa's own (serial) path: fused into the block end when P2P allows it.
+                if (tp_size() > 1 && !fuse_tp2_wide && !overlap_bcs_ar) {
+                    tp2_allreduce_bf16(M, D, s_mixer_out);
+                }
             } else {
                 run_dsa(b.dsa, s_x, s_mixer_out, M, start_pos, cfg.dsa_fp8_kv_cache, cfg.dsa_topk, sp.block_idx, fuse_tp2_wide || overlap_bcs_ar);
             }
@@ -6294,6 +6483,28 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     d.k_dsa_idx_score_fp8 = rt.get_kernel(d.mod128, "nc_dsa_idx_score_fp8");
     d.k_dsa_idx_score_fp8_xmx = rt.get_kernel(d.mod256, "nc_dsa_idx_score_fp8_xmx");
     d.k_dsa_topk_sorted = rt.get_kernel(d.mod128, "nc_dsa_topk_sorted");
+    if (opt.slots > 1) {
+        d.k_gdp_conv_silu_slots = rt.try_get_kernel(d.mod128, "nc_gdp_conv_silu_slots_bf16");
+        d.k_gdp_recur_h3_slots = rt.try_get_kernel(d.mod128, "nc_gdp_recur_h3_slots_bf16");
+        d.k_dsa_kv_store_fp8_slots = rt.try_get_kernel(d.mod128, "nc_dsa_kv_store_fp8_slots");
+        d.k_dsa_idx_k_store_fp8_slots = rt.try_get_kernel(d.mod128, "nc_dsa_idx_k_store_fp8_slots");
+        d.k_dsa_idx_score_fp8_slots = rt.try_get_kernel(d.mod128, "nc_dsa_idx_score_fp8_slots");
+        d.k_dsa_topk_sorted_slots = rt.try_get_kernel(d.mod128, "nc_dsa_topk_sorted_slots");
+        d.k_dsa_attn_fp8_splitk_slots = rt.try_get_kernel(d.mod128, "nc_dsa_mqa_attn_fp8_splitk_slots");
+        if (!d.have_slot_kernels() && !env_flag_on("XE_NC_SLOTS_PER_ROW")) {
+            throw std::runtime_error("NemoChonk: several slots need the *_slots kernels of nemochonk_ops_decode128 "
+                                     "(install the matching kernel pack, or XE_NC_SLOTS_PER_ROW=1 for the per-slot path)");
+        }
+        // They read every slot's state through the pointer table: those allocations are not kernel arguments.
+        const ze_kernel_indirect_access_flags_t slot_ind = ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE |
+                                                           ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST |
+                                                           ZE_KERNEL_INDIRECT_ACCESS_FLAG_SHARED;
+        for (ze_kernel_handle_t sk : {d.k_gdp_conv_silu_slots, d.k_gdp_recur_h3_slots, d.k_dsa_kv_store_fp8_slots,
+                                      d.k_dsa_idx_k_store_fp8_slots, d.k_dsa_idx_score_fp8_slots,
+                                      d.k_dsa_attn_fp8_splitk_slots}) {
+            if (sk) ze_check(zeKernelSetIndirectAccess(sk, slot_ind), "zeKernelSetIndirectAccess(nc_slots)");
+        }
+    }
     d.k_dsa_topk_hist_wg = rt.get_kernel(d.mod128, "nc_dsa_topk_hist_wg");
     d.k_dsa_topk_pick = rt.get_kernel(d.mod128, "nc_dsa_topk_pick");
     d.k_dsa_topk_wg_count = rt.get_kernel(d.mod128, "nc_dsa_topk_wg_count");
@@ -6595,11 +6806,34 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     }
 
     if (opt.slots > 1) {
-        if (!cfg.exl3_mul1 || d.eff_ep_size() > 1 || d.bb != 0 || d.be != cfg.num_blocks()) {
-            throw std::runtime_error("NemoChonk: several slots need an EXL3 checkpoint on one GPU");
-        }
+        NcSlotsConfig sc;
+        sc.slots = opt.slots;
+        sc.tp_size = d.tp_size();
+        sc.ep_size = (opt.tp_size > 1) ? 1 : opt.ep_size;
+        sc.block_begin = d.bb;
+        sc.block_end = d.be;
+        sc.num_blocks = cfg.num_blocks();
+        sc.exl3 = cfg.exl3_mul1;
+        const std::string why = nc_slots_config_error(sc);
+        if (!why.empty()) throw std::runtime_error(why);
         d.alloc_slots();
+        d.build_slot_tables();
         d.kv_pool_fill();
+        if (!cfg.exl3_mul1) {
+            // The scratch for the largest forward a request can run (prefill chunk, MTP catch-up, shared step) is taken
+            // now, before the experts are sized around it, so no request allocates device memory later (a late
+            // allocation that fails on one --tp 2 rank leaves the group unusable). EXL3's 3-tier reserve covers it.
+            const int rows = nc_slot_scratch_rows(
+                nc_prefill_step(nc_env_prefill_chunk(), opt.prefill_chunk, /*is_3tier=*/false, d.tp_size() > 1),
+                MtpRuntime::kRecentHCap, NemoChonkModel::kMaxVerify);
+            try {
+                d.ensure_scratch(rows);
+            } catch (const std::exception& e) {
+                throw std::runtime_error(std::string("NemoChonk: the slots' scratch for ") + std::to_string(rows) +
+                                         " rows does not fit (" + e.what() + "): " + kNcSlotsFitHint);
+            }
+            d.scratch_frozen = true;
+        }
     }
 
     // 8. Decide 100%-resident vs 3-tier VRAM->RAM->NVMe LRU cache for routed MXFP4 experts!
@@ -6631,12 +6865,21 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     const uint64_t tier_scratch = (opt.max_seq_len > 36864) ? (1920ULL << 20) : (1344ULL << 20);
     const uint64_t dense_scratch = (cfg.dim >= 4096) ? tier_scratch : (640ULL << 20);
     const uint64_t runtime_reserve = xe2::vram_reserve_bytes();
-    const uint64_t scratch_reserve = xe2::nemochonk_effective_reserve_bytes(dense_scratch, runtime_reserve, opt.vram_reserve_bytes);
+    uint64_t scratch_reserve = xe2::nemochonk_effective_reserve_bytes(dense_scratch, runtime_reserve, opt.vram_reserve_bytes);
+    if (d.scratch_frozen) {  // the scratch is already allocated (and in used_now): keep only the rest of the reserve
+        scratch_reserve = nc_slot_vram_reserve(scratch_reserve, d.scratch_bytes(), runtime_reserve + opt.vram_reserve_bytes,
+                                               256ULL << 20);
+    }
     const uint64_t used_now = rt.alloc_device_bytes_.load();
     const uint64_t avail_vram = (rt.total_vram_bytes_ > used_now + scratch_reserve)
                                     ? (rt.total_vram_bytes_ - used_now - scratch_reserve) : 0ULL;
     const bool all_resident = !x3 && (opt.expert_vram_slots <= 0) && (avail_vram >= all_experts_bytes);
 
+    {
+        const std::string why = nc_slots_residency_error(opt.slots, x3, !all_resident && stage_moe_layers > 0,
+                                                         all_experts_bytes / 1073741824.0, avail_vram / 1073741824.0);
+        if (!why.empty()) throw std::runtime_error(why);
+    }
     if (!all_resident && stage_moe_layers > 0) {
         const uint64_t tier_reserve = xe2::nemochonk_effective_reserve_bytes(tier_scratch, runtime_reserve, opt.vram_reserve_bytes);
         const uint64_t avail_3tier = (rt.total_vram_bytes_ > used_now + tier_reserve)
@@ -6954,6 +7197,9 @@ void NemoChonkModel::forward_topk(const std::vector<int32_t>& tokens, int start_
                                Impl::OutputMode::TopK, nullptr, nullptr, &out_rows);
 }
 
+static_assert(kNemoChonkSlotRowsMax == NemoChonkModel::kMaxVerify,
+              "shared-step rows reuse the kMaxVerify-sized readbacks and scratch");
+
 void NemoChonkModel::forward_slots_topk(const std::vector<NemoChonkSlotRow>& rows, std::vector<NemoChonkTopKRow>& out_rows) {
     impl_->forward_slots(rows, out_rows);
 }
@@ -7079,9 +7325,12 @@ void NemoChonkModel::mtp_propose_slots(const std::vector<NemoChonkSlotDraft>& re
     }
     d.imm_dirty = true;
     d.seq_store(d.seqs[(size_t)was]);
-    d.run_mtp_forward(toks, d.s_streams, 0, /*kv_only=*/false, &rows);
     std::vector<NemoChonkTopKRow> got;
-    d.run_lm_head_and_topk(d.s_mtp_x, (int)rows.size(), /*all_rows=*/true, got, /*use_mtp_head=*/true);
+    {
+        Impl::SlotStepScope step_scope(d.slot_step);
+        d.run_mtp_forward(toks, d.s_streams, 0, /*kv_only=*/false, &rows);
+        d.run_lm_head_and_topk(d.s_mtp_x, (int)rows.size(), /*all_rows=*/true, got, /*use_mtp_head=*/true);
+    }
     for (size_t j = 0; j < src.size() && j < got.size(); ++j) {
         out_rows[src[j].first] = got[j];
         ok[src[j].first] = true;
@@ -7090,6 +7339,11 @@ void NemoChonkModel::mtp_propose_slots(const std::vector<NemoChonkSlotDraft>& re
     ++d.mtp.calls_total;
 }
 bool NemoChonkModel::slot_memory_fits(int slot, int tokens) { return impl_->kv_fits(slot, tokens); }
+int NemoChonkModel::scratch_rows_reserved() const { return impl_->scratch_frozen ? impl_->scratch_rows : 0; }
+bool NemoChonkModel::reserve_slot_memory(int slot, int tokens) {
+    if (slot < 0 || slot >= opt_.slots) throw std::runtime_error("NemoChonk: no such sequence slot");
+    return impl_->kv_fits(slot, std::min(opt_.max_seq_len, tokens + 16));  // kv_need's rounding
+}
 void NemoChonkModel::release_slot_memory(int slot) { impl_->kv_release(slot); }
 void NemoChonkModel::set_make_room(std::function<bool()> fn) { impl_->kv_make_room = std::move(fn); }
 int NemoChonkModel::slot_memory_tokens() const { return impl_->kv_pool_tokens; }
@@ -7161,7 +7415,7 @@ int NemoChonkModel::mtp_step(int32_t tok, bool from_target_h, int target_h_pos, 
         h_ptr = static_cast<uint8_t*>(d.mtp.recent_h_dev) + (size_t)idx * (size_t)cfg_.dim * 2;
         h_slot = idx;
     }
-    const bool can_replay = !env_flag_on("XE_NC_GRAPH_REPLAY") ? false : true && !d.tier.active &&
+    const bool can_replay = !env_flag_on("XE_NC_GRAPH_REPLAY") ? false : true && !d.tier.active && opt_.slots <= 1 &&
                             logits == nullptr && kv_pos >= 0 &&
                             (opt_.tp_size > 1 || opt_.ep_size == 1 || opt_.ep_rank == 0) &&
                             (opt_.tp_size == 1 || (opt_.ep_peer != nullptr && opt_.ep_peer->p2p)) &&
@@ -7235,7 +7489,7 @@ bool NemoChonkModel::mtp_step_topk(int32_t tok, bool from_target_h, int target_h
         h_ptr = static_cast<uint8_t*>(d.mtp.recent_h_dev) + (size_t)idx * (size_t)cfg_.dim * 2;
         h_slot = idx;
     }
-    const bool can_replay = !env_flag_on("XE_NC_GRAPH_REPLAY") ? false : true && !d.tier.active &&
+    const bool can_replay = !env_flag_on("XE_NC_GRAPH_REPLAY") ? false : true && !d.tier.active && opt_.slots <= 1 &&
                             kv_pos >= 0 &&
                             (opt_.tp_size > 1 || opt_.ep_size == 1 || opt_.ep_rank == 0) &&
                             (opt_.tp_size == 1 || (opt_.ep_peer != nullptr && opt_.ep_peer->p2p)) &&
@@ -7851,6 +8105,8 @@ void NemoChonkPipeline::ep_parallel(std::function<void()> rank0_job, std::functi
 int NemoChonkPipeline::forward(const std::vector<int32_t>& tokens, int pos, std::vector<float>* logits,
                                bool all_logits, bool skip_logits) {
     if (tp_mode_) {
+        check_scratch_rows((int)tokens.size());
+        tp_reserve_slot(active_slot_, pos + (int)tokens.size());
         const int nrows = all_logits ? (int)tokens.size() : 1;
         if (logits != nullptr && !skip_logits) {
             logits->resize((size_t)nrows * (size_t)config().vocab_size);
@@ -7890,6 +8146,8 @@ int NemoChonkPipeline::forward(const std::vector<int32_t>& tokens, int pos, std:
 
 void NemoChonkPipeline::forward_argmax_rows(const std::vector<int32_t>& tokens, int pos, std::vector<int>& out_toks) {
     if (tp_mode_) {
+        check_scratch_rows((int)tokens.size());
+        tp_reserve_slot(active_slot_, pos + (int)tokens.size());
         std::vector<int> t0, t1;
         std::vector<float> v0, v1;
         ep_parallel(
@@ -7938,6 +8196,8 @@ static NemoChonkTopKRow merge_tp2_topk_row(const NemoChonkTopKRow& r0, const Nem
 void NemoChonkPipeline::forward_topk(const std::vector<int32_t>& tokens, int pos, bool all_rows,
                                      std::vector<NemoChonkTopKRow>& out_rows) {
     if (tp_mode_) {
+        check_scratch_rows((int)tokens.size());
+        tp_reserve_slot(active_slot_, pos + (int)tokens.size());
         std::vector<NemoChonkTopKRow> r0, r1;
         ep_parallel(
             [&] { stages_[0]->forward_topk(tokens, pos, nullptr, all_rows, r0); },
@@ -7969,8 +8229,113 @@ void NemoChonkPipeline::forward_topk(const std::vector<int32_t>& tokens, int pos
 }
 
 void NemoChonkPipeline::forward_slots_topk(const std::vector<NemoChonkSlotRow>& rows, std::vector<NemoChonkTopKRow>& out_rows) {
-    if (stages_.size() != 1 || tp_mode_ || ep_mode_) throw std::runtime_error("NemoChonk: shared steps need one GPU");
+    if (tp_mode_) {
+        if (rows.empty() || (int)rows.size() > kNemoChonkMaxSlotRows) {
+            throw std::runtime_error("NemoChonk: shared step needs 1.." + std::to_string(kNemoChonkMaxSlotRows) + " rows");
+        }
+        // Refuse a bad row before either rank runs: a throw inside one rank after a collective would poison the group.
+        for (const auto& r : rows) {
+            if (r.slot < 0 || r.pos < 0 || r.pos >= max_seq_len()) {
+                throw std::runtime_error("NemoChonk: shared-step row outside its slot (slot " + std::to_string(r.slot) +
+                                         ", position " + std::to_string(r.pos) + ")");
+            }
+        }
+        // Both ranks hold the same slot state, so they take the same decisions; memory is mapped first, in series.
+        for (const auto& r : rows) tp_reserve_slot(r.slot, r.pos + 1);
+        std::vector<NemoChonkTopKRow> r0, r1;
+        ep_parallel([&] { stages_[0]->forward_slots_topk(rows, r0); },
+                    [&] { stages_[1]->forward_slots_topk(rows, r1); });
+        if (r0.size() != rows.size() || r1.size() != rows.size()) {
+            throw std::logic_error("NemoChonk: a rank returned the wrong number of shared-step rows");
+        }
+        out_rows.resize(rows.size());
+        for (size_t i = 0; i < rows.size(); ++i) out_rows[i] = merge_tp2_topk_row(r0[i], r1[i]);
+        return;
+    }
+    if (stages_.size() != 1 || ep_mode_) throw std::runtime_error("NemoChonk: shared steps need one GPU or --tp 2");
     stages_[0]->forward_slots_topk(rows, out_rows);
+}
+
+void NemoChonkPipeline::mtp_propose_slots(const std::vector<NemoChonkSlotDraft>& reqs, std::vector<NemoChonkTopKRow>& out_rows,
+                                          std::vector<bool>& ok) {
+    if (!tp_mode_) {
+        stages_[0]->mtp_propose_slots(reqs, out_rows, ok);
+        return;
+    }
+    out_rows.assign(reqs.size(), {});
+    ok.assign(reqs.size(), false);
+    // Drafts only change how many tokens a step accepts, never which: the shared step verifies them exactly.
+    if (reqs.empty() || env_flag_on("XE_NC_TP_NO_SLOT_MTP")) return;
+    for (const auto& r : reqs) {
+        if (r.slot < 0 || r.pos < 0 || r.pos >= max_seq_len()) return;  // no draft; the shared step refuses the row
+    }
+    for (const auto& r : reqs) tp_reserve_slot(r.slot, r.pos + 1);
+    std::vector<NemoChonkTopKRow> r0, r1;
+    std::vector<bool> ok0, ok1;
+    ep_parallel([&] { stages_[0]->mtp_propose_slots(reqs, r0, ok0); },
+                [&] { stages_[1]->mtp_propose_slots(reqs, r1, ok1); });
+    for (size_t i = 0; i < reqs.size() && i < ok0.size() && i < ok1.size(); ++i) {
+        if (!ok0[i] || !ok1[i]) continue;
+        out_rows[i] = merge_tp2_topk_row(r0[i], r1[i]);
+        ok[i] = true;
+    }
+}
+
+void NemoChonkPipeline::rollback_slot(int slot, int keep_pos) {
+    if (tp_mode_) {
+        for (int r = 0; r < 2; ++r) stages_[(size_t)r]->rollback_slot(slot, keep_pos);
+        return;
+    }
+    stages_[0]->rollback_slot(slot, keep_pos);
+}
+
+bool NemoChonkPipeline::slot_memory_fits(int slot, int tokens) {
+    if (!tp_mode_) return stages_[0]->slot_memory_fits(slot, tokens);
+    return nc_reserve_all_ranks(2, [&](int r) { return stages_[(size_t)r]->slot_memory_fits(slot, tokens); },
+                                [] { return false; });
+}
+
+void NemoChonkPipeline::release_slot_memory(int slot) {
+    if (tp_mode_) {
+        for (int r = 0; r < 2; ++r) stages_[(size_t)r]->release_slot_memory(slot);
+        return;
+    }
+    stages_[0]->release_slot_memory(slot);
+}
+
+void NemoChonkPipeline::set_make_room(std::function<bool()> fn) {
+    if (tp_mode_) {
+        make_room_ = std::move(fn);
+        for (int r = 0; r < 2; ++r) stages_[(size_t)r]->set_make_room({});
+        return;
+    }
+    stages_[0]->set_make_room(std::move(fn));
+}
+
+int NemoChonkPipeline::slot_memory_tokens() const {
+    if (tp_mode_) return std::min(stages_[0]->slot_memory_tokens(), stages_[1]->slot_memory_tokens());
+    return stages_[0]->slot_memory_tokens();
+}
+
+void NemoChonkPipeline::check_scratch_rows(int rows) const {
+    for (const auto& st : stages_) {
+        const int cap = st->scratch_rows_reserved();
+        if (cap > 0 && rows > cap) {
+            throw std::runtime_error("NemoChonk: a forward of " + std::to_string(rows) + " rows exceeds the " +
+                                     std::to_string(cap) + " rows of scratch reserved at load for the slots");
+        }
+    }
+}
+
+void NemoChonkPipeline::tp_reserve_slot(int slot, int tokens) {
+    if (!tp_mode_ || opt_.model.slots <= 1) return;
+    const bool ok = nc_reserve_all_ranks(
+        2, [&](int r) { return stages_[(size_t)r]->reserve_slot_memory(slot, tokens); },
+        [&] { return make_room_ ? make_room_() : false; });
+    if (!ok) {
+        throw std::runtime_error("NemoChonk: the shared KV memory (" + std::to_string(slot_memory_tokens()) +
+                                 " tokens for all requests) is used up");
+    }
 }
 
 void NemoChonkPipeline::read_last_logits_row(int row, std::vector<float>& out_row) {
@@ -7999,17 +8364,14 @@ int NemoChonkPipeline::prefill_from(const std::vector<int32_t>& prompt, int star
                                     const std::function<bool()>& abort_fn, bool skip_output) {
     const int total = (int)prompt.size();
     if (start_pos >= total) return -1;
+    tp_reserve_slot(active_slot_, total);
     if (capture_mtp && start_pos == 0) {
         for (auto& st : stages_) st->mtp_begin(total);
     }
     const bool is_3tier = !stages_.empty() &&
                           std::all_of(stages_.begin(), stages_.end(),
                                       [](const auto& s) { return s && s->is_3tier(); });
-    int env_chunk = 0;
-    if (const char* ev = std::getenv("XE_NC_PREFILL_CHUNK")) {
-        const int v = std::atoi(ev);
-        if (v >= 256 && v <= 32768) env_chunk = v;
-    }
+    const int env_chunk = nc_env_prefill_chunk();
     const int rem_toks = total - start_pos;
     // 1-Sweep Strip-Layered Wide Prefill for 3-tier Flash 422B (--pp 2 & --tp 2!) / 1x-GPU Nano 95B:
     // Reads all 512 experts per MoE layer ONCE across up to 32,768 tokens (parallel 256+256 on --tp 2 -> 1,000-1,800+ tok/s!).
@@ -8061,10 +8423,8 @@ int NemoChonkPipeline::prefill_from(const std::vector<int32_t>& prompt, int star
         return tok;
     }
     // Keep default TP-2 chunk at 4096 so A ([4096, D] BF16) stays L2-resident on B70 (5,250+ tok/s E2E)!
-    const int tp_def_chunk = 4096;
-    const int step = (env_chunk > 0) ? env_chunk
-                                     : ((chunk > 0) ? std::min(chunk, is_3tier ? 2048 : 4096)
-                                                    : (is_3tier ? 2048 : (tp_mode_ ? tp_def_chunk : 1024)));
+    const int step = nc_prefill_step(env_chunk, chunk, is_3tier, tp_mode_);
+    check_scratch_rows(std::min(step, total - start_pos));
     int tok = -1;
 
     // True N-GPU wave-pipelined chunk prefill for PP >= 2 (2x, 4x, 8x... GPUs!):
@@ -8189,6 +8549,7 @@ void NemoChonkPipeline::restore_prefix_snapshot(const PrefixSnap& snap) {
 void NemoChonkPipeline::activate_slot(int slot) {
     if (opt_.model.slots <= 1) return;
     for (auto& st : stages_) st->activate_slot(slot);
+    active_slot_ = slot;
 }
 
 void NemoChonkPipeline::rollback(int keep_pos) {
@@ -8222,6 +8583,7 @@ bool NemoChonkPipeline::has_mtp() const { return (ep_mode_ || tp_mode_) ? stages
 int NemoChonkPipeline::mtp_propose(const std::vector<int32_t>& hist, int pos, int k, std::vector<int32_t>& out_drafts) {
     if (!has_mtp() || k <= 0 || pos <= 0) return 0;
     if (ep_mode_ || tp_mode_) {
+        tp_reserve_slot(active_slot_, pos + k);  // MTP KV of the drafts lives in the slot memory too
         const int k_clamped = std::min(k, std::min(kNemoChonkMtpMaxK, max_seq_len() - pos - 1));
         if (k_clamped <= 0) return 0;
         int32_t cur_tok = hist.at((size_t)pos);
@@ -8257,6 +8619,7 @@ int NemoChonkPipeline::mtp_propose_sampled(const std::vector<int32_t>& hist, int
                                            std::vector<std::vector<float>>& out_q_probs) {
     if (!has_mtp() || k <= 0 || pos <= 0) return 0;
     if (ep_mode_ || tp_mode_) {
+        tp_reserve_slot(active_slot_, pos + k);  // MTP KV of the drafts lives in the slot memory too
         const int k_clamped = std::min(k, std::min(kNemoChonkMtpMaxK, max_seq_len() - pos - 1));
         if (k_clamped <= 0) return 0;
         int32_t cur_tok = hist.at((size_t)pos);
@@ -8296,6 +8659,7 @@ int NemoChonkPipeline::mtp_propose_sampled_topk(const std::vector<int32_t>& hist
                                                 std::vector<std::vector<float>>& out_q_probs) {
     if (!has_mtp() || k <= 0 || pos <= 0) return 0;
     if (ep_mode_ || tp_mode_) {
+        tp_reserve_slot(active_slot_, pos + k);  // MTP KV of the drafts lives in the slot memory too
         const int k_clamped = std::min(k, std::min(kNemoChonkMtpMaxK, max_seq_len() - pos - 1));
         if (k_clamped <= 0) return 0;
         // Confidence-Gated Adaptive MTP (100% lossless exact target distribution!):
