@@ -3,6 +3,7 @@
 
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -29,6 +30,10 @@ class SafetensorsStore {
     };
     std::vector<MappedFile> files_;
     std::unordered_map<std::string, TensorView> tensors_;
+    std::unordered_map<std::string, std::string> metadata_;
+    std::vector<std::function<void(void*)>> virtuals_;
+
+    const std::function<void(void*)>& virtual_fill(const TensorView& tv) const;
 
 public:
     SafetensorsStore() = default;
@@ -40,6 +45,13 @@ public:
     void open_file(const std::string& file_path);
     void close_all();
     void drop_pages() const;
+
+    // Virtual tensor: registered under `name`, its nbytes are produced on demand by `fill` (a decoded or renamed view
+    // of stored tensors). upload(), read_host() and read_tensor() serve it like a stored tensor; data is null.
+    static constexpr uint32_t kVirtualFile = UINT32_MAX;
+    static bool is_virtual(const TensorView& tv) { return tv.file_idx == kVirtualFile; }
+    void add_virtual(const std::string& name, const std::string& dtype, const std::vector<int64_t>& shape, size_t nbytes,
+                     std::function<void(void*)> fill);
 
     // Bounded-RAM streaming uploader for large resident tensors. Two aligned 16 MiB host banks alternate
     // pread() (O_DIRECT when the file system accepts it, POSIX_FADV_DONTNEED on buffered fallback) with
@@ -85,6 +97,7 @@ public:
     const auto& tensors() const { return tensors_; }
     size_t num_tensors() const { return tensors_.size(); }
     size_t num_files() const { return files_.size(); }
+    const std::unordered_map<std::string, std::string>& metadata() const { return metadata_; }
     const std::string& file_path(uint32_t idx) const { return files_.at(idx).path; }
 };
 

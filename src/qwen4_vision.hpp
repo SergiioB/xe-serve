@@ -311,8 +311,9 @@ private:
     ze_kernel_handle_t k_qk_ = nullptr;
     ze_kernel_handle_t k_softmax_ = nullptr;
     ze_kernel_handle_t k_pv_ = nullptr;
+    ze_kernel_handle_t k_sdpa_ = nullptr; // Single-launch fused online-softmax XMX FlashAttention
 
-    // Device weights (~852 MiB total BF16). Under `ram` they point into d_arena_ for the group staged last.
+    // Device weights (~852 MiB total BF16). Under `ram` they point into d_arena_[0/1] for the staged group.
     void* d_patch_w_ = nullptr;
     void* d_patch_b_ = nullptr;
     void* d_pos_emb_ = nullptr;
@@ -325,7 +326,7 @@ private:
     void* d_merger_fc2_b_  = nullptr;
     void* d_inv_freq_      = nullptr; // [18] FP32: persistent under `vram`, per encode under `ram`
 
-    // `ram` residency: one host buffer laid out by vision::plan_host_weights(), uploaded group by group.
+    // `ram` residency: one host buffer laid out by vision::plan_host_weights(), streamed via BCS1 double-buffer.
     VisionWeightResidency residency_ = VisionWeightResidency::Device;
     vision::HostWeightLayout host_layout_;
     uint8_t* host_weights_ = nullptr;
@@ -333,7 +334,12 @@ private:
     bool converted_weights_ = false;     // true when any F16/F32/EXL3 vision tensor was converted to BF16 at load
     std::vector<float> inv_freq_;
     void* d_arena_ = nullptr;
+    void* d_arena_alt_ = nullptr;        // optional 2nd arena for BCS1/CCS double-buffered overlap under `ram`
     size_t arena_bytes_ = 0;
+    size_t arena_alt_bytes_ = 0;
+    ze_event_pool_handle_t bcs_ev_pool_ = nullptr;
+    ze_event_handle_t ev_copy_done_[2] = {};
+    ze_event_handle_t ev_ccs_done_[2] = {};
     size_t scratch_bytes_ = 0;
     uint64_t transient_vram_bytes_ = 0;
     uint64_t transient_vram_peak_ = 0;
@@ -353,14 +359,17 @@ private:
     std::vector<void*> weight_allocs_;
     std::vector<void*> scratch_allocs_;
 
-    void* upload_bf16_tensor(const SafetensorsStore& st, const std::string& name);
+    void* upload_bf16_tensor(const SafetensorsStore& st, const std::string& name,
+                             std::vector<uint16_t>& stage_buf, size_t& stage_used);
     void upload_device_weights(const SafetensorsStore& st);
     void load_host_weights(const SafetensorsStore& st);
     void free_host_weights() noexcept;
+    bool init_bcs_events();
+    void destroy_bcs_events() noexcept;
     void account_transient();
     void ensure_scratch(int n_patches);
     void free_scratch();
-    // `ram` path: the arena and RoPE table of one encode, and the group staging that fills the arena.
+    // `ram` path: the arena(s) and RoPE table of one encode, and the group staging that fills them.
     // upload_inv_freq() serves both residencies.
     void upload_inv_freq();
     void ensure_transient();

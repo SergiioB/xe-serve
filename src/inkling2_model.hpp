@@ -6,6 +6,7 @@
 #include "exl3_dense_dec_sk.hpp"
 #include "qwen4_exl3.hpp"
 #include "safetensors.hpp"
+#include "sampler.hpp"
 #include <array>
 #include <cstdint>
 #include <string>
@@ -141,16 +142,23 @@ public:
     L0Runtime& l0_;
     Inkling2Config cfg_;
     int max_seq_ = 32768;
-    int ring_cap_ = 1216;
-    int max_m_ = 512; // >= 256 so b10 L2-Strip prefill fires and 4K prefill takes 8 sweeps instead of 64
+    // max_m_: largest forward_batch (prompt chunk). Local KV rings keep the 1024-key window plus one chunk
+    // (and DSpark slack), so ring_cap_ follows it: 1152 + max_m_ (1216 at the former max_m_ = 64).
+    int ring_cap_ = 1152 + 2048;
+    int max_m_ = 2048;
     int num_slots_ = 1;
     bool use_graph_replay_ = true;
 
     // Kernels
     ze_module_handle_t mod_ = nullptr;
     ze_module_handle_t mod_dec128_ = nullptr;
+    ze_module_handle_t mod_xe2_ = nullptr;
     ze_module_handle_t mod_exl3_ = nullptr;
     ze_module_handle_t mod_exl3_128_ = nullptr;
+    ze_kernel_handle_t k_topk_s1_ = nullptr;
+    ze_kernel_handle_t k_topk_s2_ = nullptr;
+    ze_kernel_handle_t k_mass_s1_ = nullptr;
+    ze_kernel_handle_t k_mass_s2_ = nullptr;
     bool use_dec128_ = false;
     ze_kernel_handle_t k_embed_norm_128_ = nullptr;
     ze_kernel_handle_t k_rms_norm_128_ = nullptr;
@@ -191,6 +199,16 @@ public:
     ze_kernel_handle_t k_moe_reduce_sconv_ = nullptr;
     ze_kernel_handle_t k_prologue_all_ = nullptr;
     ze_kernel_handle_t k_attn_local_1pass_ = nullptr;
+    ze_kernel_handle_t k_attn_dec_split_ = nullptr;   // decode / verify split-KV attention (M <= 16)
+    ze_kernel_handle_t k_ar_stats_ = nullptr;   // decode / verify block AttnRes (M <= 16)
+    ze_kernel_handle_t k_ar_mix_ = nullptr;
+    ze_kernel_handle_t k_ar_norm_ = nullptr;
+    ze_kernel_handle_t k_gemv_splitk_ = nullptr;    // decode / verify ctrl down + router
+    ze_kernel_handle_t k_blend_part_ = nullptr;
+    ze_kernel_handle_t k_argmax_part_ = nullptr;
+    ze_kernel_handle_t k_argmax_final_ = nullptr;
+    ze_kernel_handle_t k_ctrl_up_lane_ = nullptr;   // decode / verify ctrl up (M <= 16)
+    ze_kernel_handle_t k_wo_xmx_k4_ = nullptr;      // decode / verify wo (M <= 16)
     ze_kernel_handle_t k_sconv_attn_res_m1_ = nullptr;
     ze_kernel_handle_t k_moe_red_sconv_ar_m1_ = nullptr;
     ze_kernel_handle_t k_msg_pair_rms_ = nullptr;
@@ -204,6 +222,18 @@ public:
     ze_kernel_handle_t k_bf16_xmx_f32_ = nullptr;
     ze_kernel_handle_t k_qkv_xmx_fused_ = nullptr;
     ze_kernel_handle_t k_copy_tap_ = nullptr;
+    // Prompt-chunk MoE (M > 16): expert-sorted routes + XMX grouped GEMMs
+    ze_kernel_handle_t k_moe_sort_xmx_ = nullptr;
+    ze_kernel_handle_t k_moe_gather_rows_ = nullptr;
+    ze_kernel_handle_t k_nvfp4_w13_xmx_ = nullptr;
+    ze_kernel_handle_t k_nvfp4_w2_xmx_ = nullptr;
+    ze_kernel_handle_t k_mxfp8_w13_xmx_ = nullptr;
+    ze_kernel_handle_t k_mxfp8_w2_xmx_ = nullptr;
+    ze_kernel_handle_t k_prefill_attn_xmx_ = nullptr;  // prompt-chunk XMX flash attention (M > 16)
+    ze_kernel_handle_t k_xmx_gemm_nt_ = nullptr;       // prompt-chunk router / loop-controller GEMMs (M > 16)
+    ze_kernel_handle_t k_sconv_par_ = nullptr;         // prompt-chunk short convs in 16-row blocks (M > 16)
+    ze_kernel_handle_t k_ring_commit_ = nullptr;
+    ze_kernel_handle_t k_prologue_kv_par_ = nullptr;
     ze_kernel_handle_t k_router_topk_ = nullptr;
     ze_kernel_handle_t k_nvfp4_w13_ = nullptr;
     ze_kernel_handle_t k_mxfp8_w13_ = nullptr;
@@ -251,6 +281,11 @@ public:
     void* out_tok_dev_ = nullptr;
     void* dummy_dev_ = nullptr;
 
+    void* ar_part_ = nullptr;            // F32 [3, 16, 6, 9, 2] ink2_ar_stats slice sums
+    void* ar_norm_part_ = nullptr;       // F32 [3, 16, 9]
+    void* argmax_pv_ = nullptr;          // F32 [max_m, 64] argmax stage 1
+    void* argmax_pi_ = nullptr;
+    void* ar_mix_ = nullptr;             // F32 [3, 16, 2304]
     void* stack_buf_ = nullptr;          // BF16 [5, max_m, 2304]
     void* prelude_partial_ = nullptr;    // BF16 [max_m, 2304]
     void* bank_buf_ = nullptr;           // BF16 [2, max_m, 2304]
@@ -292,6 +327,12 @@ public:
     void* moe_w2_part_ = nullptr;        // BF16 [max_m * 8, 2304]
     void* moe_out_ = nullptr;            // BF16 [max_m, 2304]
     void* logits_buf_ = nullptr;         // F32  [16, unpadded_vocab_size]
+    void* d_topk_part_val_ = nullptr;
+    void* d_topk_part_idx_ = nullptr;
+    void* d_topk_val_ = nullptr;
+    void* d_topk_idx_ = nullptr;
+    void* d_mass_part_ = nullptr;
+    void* d_mass_ = nullptr;
     void* target_taps_buf_ = nullptr;    // BF16 [max_m, 4, 2304]
 
     // EXL3 scratch buffers
@@ -310,9 +351,26 @@ public:
     int* h_slot_toks_ = nullptr;         // pinned host [16]
     int* h_slot_pos_ = nullptr;          // pinned host [16]
     int* h_slot_out_ = nullptr;          // pinned host [16]
+    void* moe_xmx_sorted_ = nullptr;     // I32  [max_m * 8] original route per sorted row
+    void* moe_xmx_tiles_ = nullptr;      // I32x4 [max_m * 8 / 32 + 128] (expert, row0, count, 0)
+    void* moe_xmx_ntiles_ = nullptr;     // I32  [1]
+    void* moe_xmx_xg_ = nullptr;         // BF16 [max_m * 8, 2304] gathered MoE inputs (sorted order)
+    void* moe_xmx_act_ = nullptr;        // BF16 [max_m * 8, 1152] SwiGLU output (sorted order)
+    float* h_topk_val_ = nullptr;        // pinned host [16 * 64]
+    int*   h_topk_idx_ = nullptr;        // pinned host [16 * 64]
+    float* h_mass_ = nullptr;            // pinned host [16 * 2]
+    float* h_logits_pinned_ = nullptr;   // pinned host [unpadded_vocab_size] for single-sync full-logits graph replay
 
     std::unordered_map<int, ze_command_list_handle_t> replay_graphs_;
     std::unordered_map<int, ze_command_list_handle_t> slot_graphs_;
+    ze_command_list_handle_t graph_m1_mass_[2]{}; // indexed by capture_taps (0/1)
+    float graph_m1_mass_temp_ = 0.0f;
+    int   m1_sample_hint_ = 0;           // 0 = argmax, 1 = topk64, 2 = topk64+mass
+    float m1_mass_hint_temp_ = 0.0f;
+    bool  m1_topk_ready_ = false;
+    bool  m1_mass_ready_ = false;
+    float m1_mass_ready_temp_ = 0.0f;
+    bool  m1_topk_consumed_ = false;
 
     Inkling2Engine(L0Runtime& l0,
                    const std::string& kernel_dir,
@@ -325,7 +383,7 @@ public:
     void forward_batch(const int* tok_ids, const int* positions, int M,
                        int* next_toks_out, bool all_logits = false,
                        float* logits_out = nullptr, bool is_verify = false,
-                       bool capture_taps = false);
+                       bool capture_taps = false, bool compute_topk = false);
 
     // Multi-slot concurrent inference API (slots 0 .. num_slots-1, bit-exact ndiff=0 vs C=1).
     void prefill_slot(int slot, const int* tok_ids, const int* positions, int M,
@@ -335,6 +393,8 @@ public:
                       const int* positions, int* next_toks_out,
                       float* logits_out = nullptr);
 
+    void read_topk_logits(int rows, int K, float* out_val, int* out_idx);
+    void read_top64_and_mass(float temperature, GpuTop64Mass& out);
     void read_all_logits(float* dst, int rows) {
         l0_.d2h(dst, logits_buf_, (size_t)rows * cfg_.unpadded_vocab_size * sizeof(float));
         l0_.sync();
@@ -347,10 +407,18 @@ private:
     void upload_weights(const SafetensorsStore& st, const Exl3Config* ecfg);
     void alloc_state_and_scratch();
     void pre_record_m1_graph();
+    ze_command_list_handle_t get_or_record_m1_mass_graph(bool capture_taps, float temperature);
     void launch_exl3_linear(const Ink2Exl3Linear& lin, void* x, void* out, int M, int out_stride = 0);
     void launch_exl3_moe(const Inkling2LayerWeights& lw, int M);
-    void encode_forward(int M, bool compute_all_logits, bool capture_taps, int slot = 0);
+    void encode_forward(int M, bool compute_all_logits, bool capture_taps, int slot = 0,
+                        int out_mode = 0, float mass_temp = 0.0f);
     void encode_slots_forward(int C, const int* slot_ids);
+    void invalidate_m1_sample_cache() noexcept {
+        if (m1_topk_ready_ && !m1_topk_consumed_) m1_sample_hint_ = 0;
+        m1_topk_ready_ = false;
+        m1_mass_ready_ = false;
+        m1_topk_consumed_ = false;
+    }
 };
 
 } // namespace xe2

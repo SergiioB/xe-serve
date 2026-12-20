@@ -128,6 +128,7 @@ public:
 
 private:
     friend class NemotronHDFlashDrafter;
+    friend struct NemotronHPrefixAccess;
     ze_module_handle_t mod_xe2_ = nullptr, mod_moe_ = nullptr, mod_moe_pre_ = nullptr, mod_i8_ = nullptr, mod_i8_pre_ = nullptr;
     ze_kernel_handle_t k_embed_ = nullptr, k_rmsnorm_ = nullptr, k_add_rmsnorm_ = nullptr, k_fwht_ = nullptr,
                        k_i8_ = nullptr, k_conv_ = nullptr, k_ssm_ = nullptr, k_gnorm_ = nullptr, k_relu2_ = nullptr,

@@ -40,6 +40,16 @@ public:
         return entries_.front().second;
     }
 
+    // Worker recheck after queueing. Count each request only at initial lookup.
+    Embeddings recheck(const Sha256Digest& digest) {
+        if (!capacity_bytes_) return {};
+        std::lock_guard lock(mutex_);
+        const auto it = locate(digest);
+        if (it == entries_.end()) return {};
+        entries_.splice(entries_.begin(), entries_, it);
+        return entries_.front().second;
+    }
+
     void remember(const Sha256Digest& digest, Embeddings embeds) {
         if (!capacity_bytes_ || !embeds) return;
         const size_t bytes = embeds->capacity() * sizeof(uint16_t);

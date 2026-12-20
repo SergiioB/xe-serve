@@ -71,13 +71,15 @@ class Sampler {
             if (!suppress) return logits;
         }
         adjusted_logits_.assign(logits, logits + vocab);
-        penalties_.apply_to_logits(adjusted_logits_.data(), vocab, p);
-        if (suppress) adjusted_logits_[(size_t)p.suppressed_token_id] = -std::numeric_limits<float>::infinity();
+        filter_logits_in_place(adjusted_logits_.data(), vocab, p);
+        if (!p.logit_bias.empty() && std::none_of(adjusted_logits_.begin(), adjusted_logits_.end(),
+                                                  [](float v) { return std::isfinite(v); }))
+            throw std::runtime_error("no finite token remains after logit_bias");
         return adjusted_logits_.data();
     }
 
     int record(int token, const SamplingParams& p) {
-        if (p.has_penalties()) penalties_.push_generated(token, p);
+        if (p.has_history_penalties()) penalties_.push_generated(token, p);
         return token;
     }
 
@@ -430,6 +432,17 @@ public:
         return p.reports_logprobs() ? &report_ : nullptr;
     }
 
+    void filter_logits_in_place(float* logits, int vocab, const SamplingParams& p) const {
+        penalties_.apply_to_logits(logits, vocab, p);
+        if (p.suppressed_token_id >= 0 && p.suppressed_token_id < vocab)
+            logits[p.suppressed_token_id] = -std::numeric_limits<float>::infinity();
+    }
+
+    // Updates penalty history when logits were already filtered in place on GPU (same effect as sample_one's tail).
+    void record_penalties(int choice, const SamplingParams& p) {
+        (void)record(choice, p);
+    }
+
     int sample_one(const float* logits, int V, const SamplingParams& p) {
         int suppress_id = -1;
         logits = adjusted(logits, V, p, &suppress_id);
@@ -451,6 +464,8 @@ public:
     // and the penalty count of each token. Logprob reports need the row's logits, so they throw.
     void advance_forced_draws(std::span<const int> forced, const SamplingParams& p) {
         if (p.reports_logprobs()) throw std::logic_error("jump-forward cannot report logprobs for forced rows");
+        for (int token : forced) if (p.vetoes(token))
+            throw std::runtime_error("forced token is vetoed by the sampler");
         for (const int token : forced) {
             if (!(p.temperature <= 0.0f)) {
                 std::uniform_real_distribution<double> uni(0.0, 1.0);
@@ -480,19 +495,26 @@ public:
         if (!nucleus_from_topk_ok(p)) throw std::logic_error("sample_nucleus_from_topk: unsupported sampling settings");
         const float inv_t = 1.0f / p.temperature;
         if (!std::isfinite(inv_t) || g.row_has_nan || !(g.mass > 0.0f) || !std::isfinite(g.mass)) return false;
-        for (int i = 0; i < GpuTop64Mass::K; ++i) {
-            if (!std::isfinite(g.val[i])) return false;  // fewer than 64 finite logits (the top-k kernels drop non-finite ones): full row
-        }
+        if (!std::isfinite(g.val[0])) return false;
+        // Because !row_has_nan && isfinite(mass), non-finite entries in sorted top-64 can only be -inf,
+        // meaning fewer than 64 finite logits exist in the entire vocabulary and g.val holds all of them.
+        const bool complete_support = !std::isfinite(g.val[GpuTop64Mass::K - 1]);
         const float mx = g.val[0];
         const float cutoff = mx - 30.0f * p.temperature;
         active_.clear();
-        if (p.min_p > 0.0f) {
-            // GPU mass is unfiltered. Rebuild the exact nucleus only if no unseen token can survive.
-            const float threshold = std::max(cutoff, mx + p.temperature * std::log(p.min_p));
-            if (V > GpuTop64Mass::K && g.val[GpuTop64Mass::K - 1] >= threshold) return false;
-            for (int i = 0; i < GpuTop64Mass::K && g.val[i] >= threshold; ++i)
-                active_.emplace_back(g.idx[i], std::exp((g.val[i] - mx) * inv_t));
-            const float inv_sum = static_cast<float>(1.0 / keep_nucleus(p.top_p));
+        if (complete_support || p.min_p > 0.0f) {
+            const bool min_p_on = p.min_p > 0.0f;
+            const float threshold = min_p_on ? std::max(cutoff, mx + p.temperature * std::log(p.min_p)) : cutoff;
+            if (!complete_support && V > GpuTop64Mass::K && g.val[GpuTop64Mass::K - 1] >= threshold) return false;
+            for (int i = 0; i < GpuTop64Mass::K; ++i) {
+                const float v = g.val[i];
+                if (!std::isfinite(v)) break;
+                if (min_p_on ? (v >= threshold) : (v > threshold))
+                    active_.emplace_back(g.idx[i], std::exp((v - mx) * inv_t));
+            }
+            if (active_.empty()) return false;
+            const double kept = keep_nucleus(p.top_p);
+            const float inv_sum = (kept > 0.0) ? static_cast<float>(1.0 / kept) : 1.0f;
             for (auto& kv : active_) kv.second *= inv_sum;
             out_token = record(draw_from_active(), p);
             return true;
@@ -584,17 +606,18 @@ public:
                           std::vector<int>& out_ids, std::vector<float>& out_probs) {
         out_ids.clear();
         out_probs.clear();
+        const float* filtered = V > 0 ? adjusted(logits, V, p) : logits;
         if (p.temperature <= 0.0f || V <= 0) {
             int tok = 0;
             float bv = -std::numeric_limits<float>::infinity();
             for (int i = 0; i < V; ++i) {
-                if (std::isfinite(logits[i]) && logits[i] > bv) { bv = logits[i]; tok = i; }
+                if (std::isfinite(filtered[i]) && filtered[i] > bv) { bv = filtered[i]; tok = i; }
             }
             out_ids.push_back(tok);
             out_probs.push_back(1.0f);
             return tok;
         }
-        build_dist(adjusted(logits, V, p), V, p);
+        build_dist(filtered, V, p);
         out_ids.reserve(active_.size());
         out_probs.reserve(active_.size());
         for (const auto& kv : active_) {

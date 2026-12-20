@@ -1,4 +1,4 @@
-# xe-serve CLI & Environment Reference (`v0.15.0`)
+# xe-serve CLI & Environment Reference (`v0.17.0`)
 
 Defaults are compiled into the binary. When a model has a narrower limit than the parser, the narrower limit wins and unsupported combinations fail closed. CLI flags beat environment variables.
 
@@ -9,8 +9,11 @@ Defaults are compiled into the binary. When a model has a narrower limit than th
 | `xe-serve --help` / `--version` / `--list-devices` | Usage, version, visible Level-Zero GPUs |
 | `xe-serve quickstart` | Detect GPU + RAM, print exact download and launch commands |
 | `xe-serve doctor` | Diagnose Arc Battlemage Linux setup pitfalls and print the recommended launch command (`--json --kernels <dir> --models-dir <dir> --model <dir> --moe-cpu-cold auto\|on\|off --no-color`) |
+| `xe-serve update` | Check GitHub Releases and upgrade cleanly in place (`--check --prebuilt --pre --json`; weights stay 100% compatible) |
+| `xe-serve run --model <dir>` | Zero-flag alias for `xe-serve serve --auto --model <dir>`: maps local GPUs/RAM via `doctor` and applies optimal topology, KV, context, and MTP defaults (explicit CLI flags always override) |
 | `xe-serve launcher` / `ui` | Embedded zero-dep Web UI & process manager (`--host 127.0.0.1 --port 8080 --serve-port 8000 --models-dir ~/models --api-key <key> --open`) |
 | `xe-serve inspect <dir> [--verify-sha256] [--json]` | Audit a checkpoint (counts EXL3 `.trellis` groups; fails closed on legacy or non-`mul1` files) |
+| `xe-serve bench [options]` | Native C++20 real-sampling benchmark, hardware-coverage checker & quant-viability client for `xecores.com/results` (`--endpoint --concurrency --prompt-tokens --output-tokens --kv-quant --drafter --effective-bpw --check-coverage --hf-auth --hf-token --submit`) |
 | `xe-serve [serve] --model <dir>` | One generation, or the HTTP server (`serve` = `--serve`) |
 | `xe-serve repl --model <dir>` | Interactive terminal chat |
 | `xe-serve agent <harness>` / `launch <harness>` | Start or reuse a server and configure a coding harness (`--model --host --port --max-seq --tp --devices --device --max-concurrent --api-key --idle-exit --keep --sync --dry-run --list`, harness args after `--`) |
@@ -22,7 +25,7 @@ Defaults are compiled into the binary. When a model has a narrower limit than th
 
 ## Hardware and setup diagnostics
 
-`xe-serve doctor` is a zero-dependency host audit for the Linux pitfalls that most often break or slow Arc Battlemage serving. It checks the `xe`/`i915` DRM binding, `/dev/dri/renderD*` permissions and render/video groups, displays connected to the inference GPU (issue `#29`), PCIe link speed/width, Resizable BAR aperture, power-cap and thermal telemetry, Level-Zero device visibility, host RAM/swap, `vm.max_map_count`, `RLIMIT_MEMLOCK`, model-disk tier/free space/`O_DIRECT`, CPU ISA, physical cores and L3, host memory read bandwidth, NVMe link generation and drive fullness, and the required 93-file kernel pack. It ends with the `--moe-cpu-cold` decision and the exact `xe-serve serve` command for your GPU x RAM x CPU. Every warning or failure carries a one-line remediation or verification command.
+`xe-serve doctor` is a zero-dependency host audit for the Linux pitfalls that most often break or slow Arc Battlemage serving. It checks the `xe`/`i915` DRM binding, `/dev/dri/renderD*` permissions and render/video groups, displays connected to the inference GPU (issue `#29`), PCIe link speed/width, Resizable BAR aperture, power-cap and thermal telemetry, Level-Zero device visibility, host RAM/swap, `vm.max_map_count`, `RLIMIT_MEMLOCK`, model-disk tier/free space/`O_DIRECT`, CPU ISA, physical cores and L3, host memory read bandwidth, NVMe link generation and drive fullness, and the required 105-file kernel pack (`114` total incl. optional `qwen3_verify_shared_kv`, `xe2_ops_decode128`, and `qwen4_tree`). It ends with the `--moe-cpu-cold` decision and the exact `xe-serve serve` command for your GPU x RAM x CPU. Every warning or failure carries a one-line remediation or verification command.
 
 | Option | Default | Notes |
 |---|---|---|
@@ -56,20 +59,21 @@ Estimate: `0.6 GB/s` of packed expert bytes per physical core (AVX2 path; the sh
 | Option | Default | Notes |
 |---|---|---|
 | `--model <dir>` | required | Architecture detected fail-closed |
+| `--auto` | off | Map GPUs, VRAM, host RAM, and checkpoint via `xe-serve doctor` and auto-apply recommended `--tp`/`--pp`, `--kv-quant`, `--max-seq`, `--moe-host-gb`, and `--mtp-k` flags (explicit CLI flags always win; `xe-serve run` enables this automatically) |
 | `--kernels <dir>` | auto | Override kernel-pack directory |
-| `--device <id>` / `--devices <csv\|all>` | `0` | `all` alone means `--pp auto` |
-| `--tp <N>` | `1` | Tensor parallel (`2`): Qwen4 MoE (incl. EXL3), Qwen3.5/3.8 hybrid, and Mistral 5 / NemoChonk (`Nano 95B` & `Flash 422B`, GPU-Direct P2P with `XE_TP_NO_P2P=1` fallback) |
+| `--device <id>` / `--devices <csv\|all\|auto>` | `0` | Physical Level-Zero ordinals: `auto` picks the highest-VRAM P2P homogeneous clique for `--tp`; `all` alone means `--pp auto` |
+| `--tp <N>` | `1` | Tensor parallel (`2`): Qwen4 MoE & `Qwen3.8-Flash-Next 180B` (`qwen4_exp`, incl. EXL3), Meta Muse Glimmer 1.5 (`30B`, GPU-Direct P2P with `XE_TP_NO_P2P=1` fallback), Mistral 5 / NemoChonk (`Nano 95B` & `Flash 422B`), and Qwen3.5/3.8 hybrid |
 | `--tp-collective-dtype <bf16\|int8>` | `bf16` | `--tp 2` INT8 prefill collectives (`M > 32`; decode stays exact). Env `XE_TP_PREFILL_INT8=1` |
 | `--tp-ratio <A:B\|auto>` | `1:1` | Qwen4 `--tp 2` split planner (128-aligned) |
-| `--pp <N\|auto>`, `--pp-split <a,b,..>` | `1` | Pipeline parallel `1..8+` GPUs (incl. NemoChonk `N`-stage P2P wave prefill for `2×/4×/8×` cards, DeepSeek-V4.1, GLM-5.3); excludes `--tp > 1`, `--loop`, `--dflash` |
+| `--pp <N\|auto>`, `--pp-split <a,b,..>` | `1` | Pipeline parallel `1..8+` GPUs (VRAM + GDDR6 bandwidth + endpoint-weighted heterogeneous `--pp auto`; incl. Muse Glimmer 1.5 `N`-stage wave PP, NemoChonk `N`-stage P2P wave prefill, DeepSeek-V4.1, GLM-5.3); excludes `--tp > 1`, `--loop` (and `--dflash` except on Muse Glimmer 1.5) |
 | `--ep <1\|2>` | `1` | DeepSeek-V4.1-Flash and GLM-5.3-Flash pure Expert Parallelism (`XE_DSV41_EP`, or `XE_GLM5_EP` for GLM-5.3, when absent; only `1` or `2` accepted) — also supported on Mistral 5 / NemoChonk (`e % 2 == rank` routed expert ownership, zero duplication in VRAM/RAM). Excludes `--pp > 1`, `--pp-split`, `--tp > 1`, `--device` and unsupported model types |
 | `--max-seq <N>` | `32768` | Up to `1,048,576` on Qwen4 when memory fits |
-| `--prefill-chunk <N>` | `0` auto | `0..8192` (DeepSeek-V4.1: `0..49152`, auto runs prompts up to 48K in one call; GLM-5.3-Flash: `0..32768`, auto takes the widest chunk that fits VRAM, stepping down `16384 -> 8192 -> 4096 -> 2048 -> 1024 -> 512`); `> 128` only on Qwen4 MoE and Qwen3.5/3.8 hybrid; dense EXL3 caps at `2048` |
-| `--exl3-prefill-dtype <auto\|fp16\|int8>` | `auto` | EXL3 (`mul1`) prefill (`M > 16`) precision. Env `XE_EXL3_PREFILL_DTYPE`. Qwen3.8 / Llama: `auto` = INT8 L2-Strip (`<= 5 bpw`). Gemma-4: `auto` = exact FP16, `int8` opt-in. Qwen4: `auto` = INT8 experts at `<= 5 bpw` |
-| `--vision [path]` / `--no-vision` | auto | Bare `--vision` finds a sidecar or embedded weights. EXL3 Qwen4 with embedded non-BF16 vision auto-disables with a notice; explicit `--vision` / `--image` still fails closed |
-| `--vision-residency <vram\|ram>` | `vram` | `ram` keeps the `851.8 MiB` ViT in host RAM (`XE_VISION_RESIDENCY`) |
+| `--prefill-chunk <N>` | `0` auto | `0..8192` (DeepSeek-V4.1: `0..49152`, auto runs prompts up to 48K in one call; GLM-5.3-Flash: `0..32768`, auto takes the widest chunk that fits VRAM, stepping down `16384 -> 8192 -> 4096 -> 2048 -> 1024 -> 512`); `> 128` supported on Qwen4, Qwen3.5/3.8, NemotronH, Llama/Qwen3, Inkling-2 (`<= 2048`), Gemma-4 (`<= 4096`), DeepSeek-V4.1, GLM-5.3, and NemoChonk |
+| `--exl3-prefill-dtype <auto\|fp16\|int8\|int4>` | `auto` | EXL3 (`mul1`) prefill (`M > 16`) precision. Env `XE_EXL3_PREFILL_DTYPE`. Qwen3.8 / Llama: `auto` = INT8 L2-Strip (`<= 5 bpw`). Gemma-4: `auto` = exact FP16, `int8` opt-in. Qwen4: `auto` = INT8 experts at `<= 5 bpw`. `int4`: strictly opt-in `734 TOPS` `INT4×INT4` (`K=64`) L2-Strip (`0.5 B/wt`) on Qwen4, Qwen3.5/3.8, Gemma-4, and Llama |
+| `--vision [path]` / `--no-vision` | auto | Bare `--vision` finds a sidecar or embedded weights (PNG/JPEG + optional runtime `dlopen("libwebp.so.7")` WebP). EXL3 Qwen4 with embedded non-BF16 vision auto-disables with a notice; explicit `--vision` / `--image` still fails closed |
+| `--vision-residency <vram\|ram>` | `vram` | `ram` keeps the `851.8 MiB` ViT in host RAM with double-buffered `BCS1` block prefetch (`XE_VISION_RESIDENCY`). Mistral 5 / NemoChonk (Pixtral encoder in the consolidated checkpoint, needs the optional `nemochonk_vision` kernel module) defaults to `ram`: `3.05 GiB` pinned host + `0.16 GiB` VRAM layer arena; `vram` = `3.11 GiB` resident |
 | `--image <path>` | repeatable | Image for CLI `--chat` |
-| `--lora <dir>`, `--lora-scale <f>` | off, `1.0` | Qwen4 MoE FP32 PEFT LoRA, single GPU |
+| `--lora <dir>`, `--lora-scale <f>` | off, `1.0` | Qwen4 MoE FP32 PEFT LoRA, single GPU (`13` modules incl. `mlp.moe_out` & `linear_attn.in_proj_{a,b}`, rank `1..128`, bit-exact `--lora-scale 0`) |
 | `--loop [dir]`, `--loop-depth <1\|2\|3>` | off | Experimental Looped-Qwen4 add-on |
 | `--force-spirv` | off | Portable SPIR-V JIT instead of AOT pack |
 
@@ -77,36 +81,42 @@ Estimate: `0.6 GB/s` of packed expert bytes per physical core (AVX2 path; the sh
 
 | Option | Default | Notes |
 |---|---|---|
-| `--max-concurrent <1..32>` | `1` | `> 1` is Qwen4 MoE only; `> 8` cannot combine with expert caching |
+| `--max-concurrent <1..32>` | `1` | NemoChonk on one GPU (`1..4`, `serve` mode), Qwen4 MoE (`1..32`, `<= 8` with expert caching), plus `serve`-mode `Llama`/`Qwen3` dense (`1..32`, with live idle-slot prefix reuse and `--log-requests`) and `Inkling-2` (`1..16`, `--log-requests`) via `DenseBatchScheduler v2` (`> 1` dense batching excludes `--prefix-cache-mb > 0`, `--dspark`, `--suffix-draft`, `--tp`, and `--pp`) |
 | `--kv-unified` / `--no-kv-unified`, `--kv-pool-mb <N>` | auto, `0` | Qwen4 hardware-MMU paged KV pool and its cap |
 | `--kv-dtype <bf16\|bf16-shared\|int8-shared>` | `bf16` | Gemma-4 KV layout only |
-| `--kv-quant <v>` | `bf16` | Qwen4: `bf16`, `int8`, `int4`, `manifold_2b..5b`, `k8v4` (alias `asym`; `--tp 1 --pp 1 --max-concurrent 1 --no-vision`). Hybrid and dense: `bf16`, `int8` |
+| `--kv-quant <v>` | `bf16` | Qwen4: `bf16`, `int8`, `int4`, `manifold_2b..5b`, `manifold_s4d2b`, `k8v4` (alias `asym`; `--max-concurrent 1 --no-vision`). Muse Glimmer 1.5: `bf16`, `int4` (global Q4 KV; enables `1M` single-card context on 32 GB GPUs). Hybrid and dense: `bf16`, `int8` |
 | `--moe-cache-slots <N\|auto\|off>` | `off` | Routed-expert cache: Qwen4 `5..512` (per-layer `64..512`), Gemma-4 `16..128`; excludes `--tp > 1` |
 | `--moe-cache-policy <global\|per-layer\|rrip>` | `global` | Qwen4 only |
-| `--moe-host-gb <GiB\|auto\|off>` | `auto` | Pinned host expert tier (`off` disables persistent host tier on DeepSeek-V4.1-Flash). EXL3 `4.17` Qwen4 needs `16` for a full mirror |
+| `--moe-host-gb <GiB\|auto\|off>` | `auto` | Pinned host expert tier (`off` disables persistent host tier on DeepSeek-V4.1-Flash, GLM-5.3-Flash, and Mistral 5 / NemoChonk). EXL3 `4.17` Qwen4 needs `16` for a full mirror |
 | `--moe-cpu-cold <auto\|on\|off>` | not set (`XE_MOE_CPU_COLD`, else off) | Run cold RAM-resident experts on the CPU instead of PCIe: see the decision rule under `xe-serve doctor`. Fails closed on unsupported formats |
 | `--moe-hot-profile <file>` | auto-created | Persists your hottest experts across runs |
-| `--expert-vram-slots <N>`, `--engram-dir <dir>`, `--engram-format <auto\|fp8\|lm4>`, `--moe-cache-bias <0..1>` | auto, none, `auto`, `0.0` | DeepSeek-V4.1-Flash only: per-stage routed-expert VRAM slots, extra Engram directories (`ngram_embedding.safetensors` auto-discovered), Engram table format, and opt-in near-tie cache-conditional routing (`0.0` = off / exact `ndiff = 0`) |
+| `--expert-vram-slots <N>`, `--engram-dir <dir>`, `--engram-format <auto\|fp8\|lm4>`, `--moe-cache-bias <0..1>` | auto, none, `auto`, `0.0` | `--expert-vram-slots`: per-stage routed-expert VRAM slots on DeepSeek-V4.1-Flash, GLM-5.3-Flash, and Mistral 5 / NemoChonk. `--engram-*` & `--moe-cache-bias`: DeepSeek-V4.1-Flash extra Engram directories (`ngram_embedding.safetensors` auto-discovered), Engram table format, and opt-in near-tie cache-conditional routing (`0.0` = off / exact `ndiff = 0`) |
 | `--yoco-prefill-keep <N\|auto>`, `--yoco-prefill-mode <exact\|compact>` | `0`, `exact` | DeepSeek-V4.1-Flash only (DeepInfer "decoder SWA bounded replay"). Layers `20..39` come after the last kv-source layer and read only their own 128-token sliding window plus caches written at or before layer `20`, so a prompt needs them only near its end. With `N >= 128` they run only the prompt tail; layer `20` still projects every token into its compressed KV. `exact`: layer `20 + d` runs the last `N + (19 - d) * 127` tokens (`2553` down to `140` at `N = 140`), so every cache row and the logits are the ones a full prefill computes. `compact` (DeepInfer `compact`, `KEEP_TOKENS=140`): every one of those layers runs the last `N` tokens, layers `21..39` read window keys made from clipped windows, and the output differs from a full prefill. `0`: every layer runs every prompt token. `auto`: the smallest valid value, the sliding window (`128`). Any other value below the sliding window fails closed. The default stays `0`: `exact` matches a full prefill only up to the rounding a different `--prefill-chunk` already causes (a layer that runs fewer rows can pick another kernel family for a row), so it is opt-in. Env `XE_DSV41_YOCO_KEEP`, `XE_DSV41_YOCO_MODE` |
 | `--ngram-table <file>` | in `--model` | Qwen4 PLE table (`LM4` `9.54 GiB`, `INT8` `19.37 GiB`, `BF16` `38.15 GiB`) |
 | `--ngram-residency <auto\|ram\|nvme\|mmap>`, `--ngram-cache-mb <N>` | `auto`, `256` | `auto` = RAM if table + `4 GiB` margin fits `MemAvailable`, else NVMe (`O_DIRECT`); row cache applies `16..16384` only |
 | `--prefix-cache` / `--no-prefix-cache` | on | Bit-exact prefix caching ON by default across DeepSeek-V4.1-Flash & GLM-5.3-Flash (lineage live-slot + pre-think & system-prefix checkpoints), Qwen4 (live-slot + Tier-2 host LRU), Qwen3.5/3.8, Gemma-4 (live-slot + COW Tier-2 when no drafter), and Llama/Qwen3 dense |
 | `--prefix-cache-mb <0..262144>` | auto | Qwen4/Gemma-4 auto = up to `4096 MiB` (`<= 25%` `MemAvailable`, `0` below `8 GiB` free); DeepSeek-V4.1 / GLM-5.3 auto = `512 MiB` lineage checkpoints (`0` = live-slot only) |
-| `--prefix-cache-nvme-dir <dir>`, `--prefix-cache-nvme-gb <1..4096>` | off, `32` | Qwen4 Tier-3 NVMe `XEP3 v1` spill. Env `XE_PREFIX_CACHE_NVME_DIR` / `_GB` |
+| `--prefix-cache-nvme-dir <dir>` | off | Qwen4 MoE Tier-3 NVMe prefix spillover. Each server needs its own directory. A locked `xe-serve-xep3-v1/` subdirectory holds snapshots (`XEP3 v1`, `O_DIRECT` with buffered fallback, dual CRC32C). Cannot combine with `--no-prefix-cache`. Env: `XE_PREFIX_CACHE_NVME_DIR`. |
+| `--prefix-cache-nvme-gb <1..4096>` | default `32` | Shared GiB limit for all managed snapshots in the directory, across model revisions and KV layouts. Env: `XE_PREFIX_CACHE_NVME_GB`. |
+| `--prefix-cache-system-map <0..256>` | `0` (off) | Qwen4 MoE only: pin up to `N` distinct system-prompt base snapshots in Tier-2 RAM; pinned bases resist LRU eviction and spill immediately to Tier-3 when attached. Env `XE_PREFIX_CACHE_SYSTEM_MAP`; invalid/out-of-range values fail closed |
 | `--vram-cap <GiB>`, `--vram-reserve-mb <128..16384>` | off, `1024` | Simulate a smaller card (label results `VRAM-cap sim on B70`); driver headroom for sizing |
+
+**NVMe cache upgrades.** Files from older versions directly under the selected directory stay untouched and no longer load. On restart, reuse requires matching KV layout, state dtype and model identity. The identity includes input paths, Linux device and inode numbers, sizes, nanosecond change and modification times, and inference settings such as the LoRA scale and Hyper-Connection precision (`XE_HC_W8A8`, `XE_LEGACY_W8A8_HC`, `XE_BF16_HC`). This avoids rereading the entire checkpoint. Use a fresh cache directory after restoring filesystems or changing inputs on storage that cannot reliably distinguish file revisions.
+
+**Disk usage.** The server checks the shared limit on startup and before each spill. It orders snapshots by modification time on restart and updates recency on reuse during serving. Snapshots from other models or KV layouts count toward disk usage and can be evicted or cleared, even when the current model has zero indexed entries. Only files with valid XEP3 headers and matching names in the managed subdirectory join this pool. A change to the identity format causes a cold start.
 
 ## Speculative decoding
 
 | Option | Default | Notes |
 |---|---|---|
-| `--dflash [dir]`, `--dflash-k <1..15>` | off, `7` | Block drafting; Gemma-4 dense `1..7`, needs the drafter dir. Excludes `--mtp-k > 0` |
+| `--dflash [dir]`, `--dflash-k <1..15>` | off, `7` | Block drafting (`ndiff = 0`); Gemma-4 dense `1..7`, Muse Glimmer 1.5 `1..15` (`Muse-Glimmer-1.5-30B-INT4-assistant` or EXL3 `mul1` assistant, `K=11` recommended on `1×`, `K=15` on `--tp 2`), needs the drafter dir. Excludes `--mtp-k > 0` |
 | `--dflash-vocab-map <ids.i32\|auto>` | auto | Compact draft vocabulary |
 | `--dflash2 <dir>`, `--dflash2-lmhead <file>`, `--draft-k <1..15>` | off, `7` | Qwen3.5/3.8 hybrid DFlash-2 |
 | `--suffix-draft <N>` | `0` | Exact n-gram suffix drafting (Inkling `<= 13`, Qwen `<= 15`, others `<= 7`) |
 | `--dspark <0..15>` | auto (`dspark_block_size`, `5` on DeepSeek-V4.1, `0` else) | Built-in DSpark speculative drafter: DeepSeek-V4.1-Flash (`0..15`, `mtp.0..2` + Markov/Confidence head, lossless `ndiff = 0`; above `dspark_block_size` the DSpark blocks chain, see `XE_DSPARK_CHAIN`, up to the 16 exact verify rows) and Inkling-2-Mini (`1..7`) |
 | `--mtp-k <0..7>` | `0` | Native MTP depth. Excludes DFlash and `--pp > 1` |
 | `--mtp-weights <file\|dir>`, `--mtp-model <dir>`, `--no-mtp` | checkpoint, off | Sidecar MTP (Qwen4, Qwen3.5/3.8); Gemma-4 E4B assistant; `--no-mtp` drops MTP and saves its memory. Sidecars cannot combine with `--no-mtp` or `--dflash` |
-| `--solospec`, `--solospec-k <1..15>` | auto, `7` | GLM-5.3-Flash (`glm5_next`) only. SoloSpec echo-memory self-speculation (host RAM, no VRAM, no drafter weights). It is on by default (`auto`); `--solospec` forces the ungated mode (`XE_GLM5_SOLOSPEC=1`); `--solospec-k` is the most drafts per round and needs SoloSpec on. Lossless: greedy `ndiff = 0`, sampled runs emit the serial stream of the same seed |
+| `--solospec`, `--solospec-k <0..15>` | auto (`glm5_next`) / off (`Qwen4`), `7` | Supported on GLM-5.3-Flash (`glm5_next`), Qwen4 (`qwen4`, `qwen4_moe`), and Qwen3.8-Flash-Next `180B` (`qwen4_exp`). Zero-extra-weight SoloSpec multi-order `{1,2,3,4,6,8}` suffix/echo + Jacobi-carry self-speculation (`#160`; excludes `--mtp-k > 0`, `--dflash`, `--pp > 1`, and `--max-concurrent > 1` on Qwen4; greedy `ndiff = 0` and sampled RNG-exact parity) |
 | `--mtp-weights <dir>`, `--mtp-k <0..4>` on `glm5_next` | sidecar or bundled layer 45, `2` | GLM-5.3-Flash layer-45 (NextN) draft block. `--mtp-weights` takes the directory `tools/extract_glm5_mtp_sidecar.py` writes; a checkpoint that keeps layer 45 (`num_nextn_predict_layers = 1`) needs no sidecar. With a block, `--mtp-k` defaults to `2`; `--mtp-k 0` or `--no-mtp` turns drafting off; `--mtp-k > 0` without a block fails closed. Works with `--pp` (the block lives on the last stage) and stacks with SoloSpec. Requests with structured output, a thinking budget or logprobs decode serially |
 
 **GLM-5.3-Flash sidecar and summary lines.** Official `zai-org/GLM-5.3-Flash` keeps layer 45 (the draft block); community repacks usually strip it. `python3 tools/extract_glm5_mtp_sidecar.py --repo zai-org/GLM-5.3-Flash --out <dir> [--local-dir <dir>] [--dry-run] [--layer 45]` extracts just those tensors (FP8 e4m3 `[128,128]` + BF16) into a sidecar for `--mtp-weights <dir>`; `--dry-run` lists what it would fetch and validates the schema without writing. The `[decode]` block of a CLI run adds `[solospec] rounds=.. drafted=.. accepted=.. accept_rate=..%` and, when a block is loaded, `[mtp] k=.. rounds=.. drafted=.. accepted=.. accept_rate=..%` (plus the engine's draft-block counters). Speedups depend on the workload and are not published until measured on `2x B70` with real model-card sampling.
@@ -124,6 +134,10 @@ Estimate: `0.6 GB/s` of packed expert bytes per physical core (AVX2 path; the sh
 | `--top-p <P>`, `--top-k <K>`, `--min-p <P>`, `--seed <S>` | model, `42` | Sampled Qwen4 DFlash needs `--top-k 1..64` without penalties |
 | `--presence-penalty`, `--frequency-penalty`, `--repetition-penalty` | `0`, `0`, `1` | `[-2,2]`, `[-2,2]`, `(0,10]` |
 | `--penalty-last-n <N>` | `64` | Use the last `N` generated tokens for presence and frequency penalties (default `64`, matching `llama.cpp`, preventing long-output penalty drift `#115`). `0` uses the full generated response. |
+| `--repetition-guard` / `--no-repetition-guard` | off | Stop a 2..8-token block repeated 8 times in a row with `finish_reason: "repetition"` and free the slot (`#167`). Opt in with `--repetition-guard` or `"repetition_guard": true`. Leave off for repetitive code, JSON or tables. |
+| `--repetition-guard-window <N>` | `64` | Tokens remembered for the repetition guard (`>= 16`). |
+| `--max-generation-seconds <S>` | `0` | Wall-clock cap from admission to the last token; `0` = unlimited. Generations past the cap end with `finish_reason: "timeout"` (`#167`). |
+| `--tool-loop-guard <0\|3..16>` | `0` (off) | Behavioral cross-turn and same-turn tool-call loop guard (`#167`, env `XE_TOOL_LOOP_GUARD`): refuses incoming chat histories with `>= N` consecutive identical canonical tool-call turns (`HTTP 400`) and stops repeated same-turn tool calls with `finish_reason: "tool_loop"`. |
 | `--print-tokens`, `--stop-on-eos` | off | Raw IDs; EOS stop (on in chat) |
 
 OpenAI-compatible Chat Completions, Completions, and Responses accept
@@ -133,6 +147,13 @@ The window starts with the current generation and applies to presence
 and frequency. Repetition uses the prompt and generated history.
 The Messages API uses the server setting and returns HTTP 400 for a
 non-null request override.
+
+The Qwen4 batch scheduler (`--max-concurrent > 1`) enforces these limits.
+Chat Completions, Completions, Responses, and Messages accept
+`"repetition_guard": true` (boolean), `"repetition_guard_window": <N>`
+(integer `>= 16`), and `"max_generation_seconds": <S>` (nonnegative finite
+number) as request overrides. Omit them or use `null` to inherit the
+server setting.
 
 ### Thinking budget & reasoning effort
 
@@ -176,7 +197,44 @@ Per-request HTTP overrides (OpenAI Chat, Completions, Responses, and Anthropic M
 | `--prefill-layer-slice <0..40>` | `0` | Single-GPU Qwen4: yield every `N` layers; excludes `--tp > 1`, `--pp > 1`, `--loop`. Env `XE_PREFILL_LAYER_SLICE` |
 | `--max-body-mb <N>`, `--sse-keep-alive-interval <s>` | `64`, `15` | HTTP body cap; SSE heartbeat during queue waits & long prefills (`0` off) |
 | `--header-timeout <s>`, `--keep-alive-timeout <s>`, `--request-timeout <s>` | `60`, `60`, `300` | HTTP read budgets (headers, idle keep-alive reuse, full body upload); streams are unbounded |
+| `--pd-role <none\|prefill\|decode>`, `--pd-bind <host:port>`, `--pd-prefill-peer <host:port>`, `--pd-min-tokens <N>`, `--pd-key-env <ENV>` | `none`, `host:port+1`, unset, `512`, `XE_PD_KEY` | Single-GPU Qwen4 (`--max-concurrent 1`) live disaggregated Prefill -> Decode (`P4DX v1`) transport bridge: `prefill` serves `POST /v1/internal/pd_prefill` streaming CRC32C + SHA-256 verified KV/GDN/PLE frames; `decode` delegates text prompts `>= --pd-min-tokens` to `--pd-prefill-peer` authenticated via `X-Xe-PD-Key` (`$XE_PD_KEY`) |
 | `--update-check` / `--no-update-check` | on | Cached release notice |
+
+### Stop sequences and token probabilities
+
+On `/v1/completions` and `/v1/chat/completions`, requests with both `stop` and `logprobs` receive a token report once the stop filter releases the whole token. When a stop begins within a token, the response includes its visible prefix and omits that token's report. The same rule applies to streaming and buffered responses.
+
+### Local model residency
+
+A trusted local controller can release the GPU for another process while keeping the HTTP listener,
+tokenizer and stored Responses alive. This is opt-in for single-device Qwen4 (`qwen4` or `qwen4_moe`)
+with `serve --host 127.0.0.1 --max-concurrent 2` or higher concurrency. Set
+`XE_SERVE_RESIDENCY_KEY` to a random secret (32–256 printable non-space ASCII bytes) before starting
+the server. An invalid key or unsupported serving configuration fails startup. Leave it unset to
+omit these routes. The model loads at startup as usual.
+
+Send `X-XE-Residency-Key` on all three endpoints, in addition to the usual API credentials if configured.
+Keep the key out of URLs and logs. Do not proxy these endpoints to untrusted clients. Requests with
+an Origin header, query parameters or model overrides are rejected. Send no body (POST also accepts
+the literal `{}`). Enabled routes are listed in `GET /v1/capabilities` while loaded.
+
+| Request | Successful result |
+| --- | --- |
+| `GET /v1/residency` | Returns `model` and `state` (`loaded`, `unloading`, `sleeping`, `loading`, `failed`) |
+| `POST /v1/unload` | Returns `sleeping` after the scheduler exits and the device runtime confirms teardown |
+| `POST /v1/load` | Returns `loaded` after reopening the original checkpoint with the startup settings |
+
+Both POSTs are synchronous and idempotent. Allow time for device synchronization and loading.
+A competing transition or an unload during an active request returns HTTP 409. Retry after the
+request finishes. If the client times out, check the state before retrying. Inference and health
+return HTTP 503 while unavailable and never trigger a reload. Text tokenization, detokenization
+and `/metrics` remain available. Process counters and stored Responses keep their normal lifetime
+and expiry limits. In-memory model caches and GPU allocations are rebuilt. Driver caching can
+delay a change in reported VRAM usage.
+
+A failed load returns HTTP 503. Retry only from `sleeping`. If teardown cannot be confirmed the
+server enters `failed` and requires a process restart. The controller must keep the original
+checkpoint and kernel files unchanged while the server is running.
 
 ### Queue and request observability
 
@@ -197,7 +255,9 @@ With `--max-concurrent >= 2`, `/metrics` also exports these series (observation 
 
 **Stateful Responses.** `POST /v1/responses` with `"store": true` keeps history in memory; send the last ID as `previous_response_id`. Defaults are `store: false`. Errors: `404 previous_response_not_found`, `413 request_too_large`, `503 response_history_busy`.
 
-Limits (flag / env `XE_SERVE_RESPONSE_HISTORY_*`, range, default): `--response-history-mb` `0..1048576`, `512`; `--response-history-max-responses` `0..16384`, `128`; `--response-history-max-expanded-mb` `0..1048576`, `128`; `--response-history-in-flight-mb` `0..1048576`, `1024`; `--response-history-ttl` `0..31536000` s, `3600`; `--vision-image-cache-mb` (env `XE_SERVE_VISION_IMAGE_CACHE_MB`) `0..1048576`, `512`.
+Limits (flag / env `XE_SERVE_RESPONSE_HISTORY_*`, range, default): `--response-history-mb` `0..1048576`, `512`; `--response-history-max-responses` `0..16384`, `128`; `--response-history-max-expanded-mb` `0..1048576`, `128`; `--response-history-in-flight-mb` `0..1048576`, `1024`; `--response-history-ttl` `0..31536000` s, `3600`; `--response-token-cache-mb` (env `XE_SERVE_RESPONSE_TOKEN_CACHE_MB`) `0..1048576`, `0`; `--vision-image-cache-mb` (env `XE_SERVE_VISION_IMAGE_CACHE_MB`) `0..1048576`, `512`.
+
+With `--response-token-cache-mb` enabled, a stored response may retain the rendered input, including instructions and tool definitions, for the lifetime of the ID. Each continuation still renders its own template. It reuses token IDs only for identical leading spans and never inherits earlier request settings. A read-only continuation can reuse a previous encoding but does not store a new one. The separate budget includes encodings pinned by active requests. Under pressure, the server drops least recently used encodings without dropping response IDs. Monitor `xe_serve_response_token_cache_bytes` and `xe_serve_response_token_cache_reused_tokens_total` at `/metrics`. These counters are independent of GPU prefix-cache hits. Joined-span templates (DeepSeek-V4.1) bypass this cache because token boundaries can cross spans.
 
 ## Precision and validation
 
@@ -210,7 +270,17 @@ Limits (flag / env `XE_SERVE_RESPONSE_HISTORY_*`, range, default): `--response-h
 
 | Variable | Meaning |
 |---|---|
-| `XE_EXL3_PREFILL_DTYPE` | Same as `--exl3-prefill-dtype` |
+| `XE_EXL3_PREFILL_DTYPE` | Same as `--exl3-prefill-dtype` (`auto\|fp16\|int8\|int4`) |
+| `XE_EXL3_DP_INT4` | `1` enables opt-in `734 TOPS` `INT4×INT4` (`K=64`) L2-Strip dense prefill (`Exl3DpPath::StripInt4`, `0.5 B/wt`; `0` default off, fail-closed on non-`0/1`) |
+| `XE_VMEM_CHUNK_MB`, `XE_VMEM_MULTI_SLICE_SLAB` | Hardware-MMU KV pool physical chunk size override in MiB (`0` auto = `2 MiB`, auto-widening to `4/8 MiB` when `/proc/sys/vm/max_map_count < 131072` on multi-GiB pools); `XE_VMEM_MULTI_SLICE_SLAB=1` opts into sub-offset physical slab slicing (default `0` keeps 1:1 `offset == 0` physical handles for Intel NEO `zeVirtualMemUnmap` safety) |
+| `XE_KV_ADMIT_STRICT` | Qwen4 unified KV admission: `0` (default) reserves rolling `2,048`-token windows with per-step decoder parking/restore; `1` restores strict full-`max_tokens` horizon reservation (fails closed outside `0/1`) |
+| `XE_NO_VRAM_RADIX_CACHE` | `1` disables elastic VMEM-backed GDDR6 Tier-1 Qwen4 radix block caching (`Q4VramRadixCache`; default `0` borrows idle whole `offset == 0` VMEM chunks and reclaims them automatically on KV growth) |
+| `XE_NO_GPU_LOGIT_FILTER` | `1` forces CPU full-logit readback instead of in-place GPU sparse penalty + `logit_bias` + `32 KiB` JSON grammar bitmask filtering (`xe2_logit_sparse_penalties_f32` / `xe2_logit_bitmask_f32`) |
+| `XE_NO_FAST_QSA_I8` | `1` falls back from cooperative GQA + 16-token double-buffered `qwen4_qsa_sparse_attn_stage1_i8_fast` to `qwen4_qsa_sparse_attn_stage1_i8` (`0 ULP` identical) |
+| `XE_GLM5_MLA_XMX_MIN_M`, `XE_DSV41_XMX_SMALL` | GLM-5.3 `XE_GLM5_MLA_XMX_MIN_M` overrides the minimum row count for absorbed-MLA XMX (default `1` runs `M`-invariant 8-row XMX across `M=1..16`, `ndiff = 0`); DeepSeek-V4.1 `XE_DSV41_XMX_SMALL=1` opts into `S <= 16` XMX linear/indexer kernels (default `0` keeps `S=1..16` 100% `M`-invariant for DSpark greedy parity `#174`) |
+| `XE_TOOL_LOOP_GUARD`, `XE_PD_KEY` | Environment defaults for `--tool-loop-guard` (`0\|3..16`) and `--pd-key-env` shared `P4DX v1` authentication secret |
+| `XE_VISION_LEGACY_ATTN`, `XE_VISION_BCS_PREFETCH` | Qwen4 ViT: `XE_VISION_LEGACY_ATTN=1` falls back from single-launch `vis_sdpa_xmx_bf16` FlashAttention to legacy per-head launches; `XE_VISION_BCS_PREFETCH=0` disables double-buffered `BCS1` block prefetching under `--vision-residency ram` |
+| `XE_I8_DEC_M4`, `XE_MOE_ROUTER_M4` | Opt-in Qwen4 four-row INT8 decode (`XE_I8_DEC_M4=1`, incompatible with `XE_I8_DEC_KS`) and four-row MoE router (`XE_MOE_ROUTER_M4=1`) |
 | `XE_GLM5_SOLOSPEC` | GLM-5.3-Flash SoloSpec mode: `auto` (default; unset or empty) = conservative-adaptive, with or without MTP: a chain is verified only when its first draft comes from a context match of order `>= 3`, an echo entry the target confirmed at least once, or the carry once its measured hit rate is `>= 0.5`, and a drafter with 2 consecutive zero-accept rounds sits out 8 serial rounds (doubling to 64 on each further failure); `1` = the same drafter without the first-draft gate (adaptive cost model + zero-accept back-off only); `0` = off (MTP-only if a block is loaded). Anything else fails closed. `--solospec` forces `1` |
 | `XE_GLM5_SOLOSPEC_K` | GLM-5.3-Flash: most SoloSpec drafts per round, integer `1..15`, default `7`; `--solospec-k` wins |
 | `XE_GLM5_SOLOSPEC_ADAPTIVE_K` | GLM-5.3-Flash: `1` (default) lets the cost model pick the verify row count per round; `0` always verifies the whole chain |
@@ -226,6 +296,7 @@ Limits (flag / env `XE_SERVE_RESPONSE_HISTORY_*`, range, default): `--response-h
 | `XE_GLM5_HC_XMX` | GLM-5.3-Flash prefill: `1` (default) mixes the hyper-connections of row blocks of `>= 32` on the matrix engines (`glm5_hc_fn_split` + `glm5_hc_mix_xmx` + `glm5_hc_sinkhorn`), smaller blocks keep the per-token mix; `0` keeps the per-token mix everywhere. Same output to rounding; with `1` logits are likewise not bit-identical across `--prefill-chunk` sizes. Needs a kernel pack that carries the three kernels; anything but `0`/`1` fails closed |
 | `XE_EXL3_DENSE_I8` | `1` (default): unpack `>= 6 bpw` EXL3 spine to INT8 at load. `0`: keep native (makes `--tp 2` match 1 GPU token for token) |
 | `XE_EXL3_DENSE_STRIP` | `0` restores per-tile dense EXL3 prefill kernels (same-binary A/B) |
+| `XE_NO_EXL3_ROW_I8` | `1` disables pure-`int32` per-row INT8 L2-strip EXL3 prefill (`exl3_dp_gemm_i8_row`) and restores `g128` (`exl3_dp_gemm_i8`) |
 | `XE_EXL3_NO_SK` | `1` (exact string): every engine runs EXL3 dense decode (`M <= 16`) with the single-pass kernel. Default: narrow projections split their K blocks over up to 8 work-groups (Split-K), chosen from the shape and the Xe core count only, never from `M`. Serial and speculative decoding stay token-identical either way; the two modes differ in FP32 summation order |
 | `XE_EXL3_MOE_PRE_TILE` | Qwen4 EXL3 MoE prefill tile: `auto`, `32`, `128` |
 | `XE_DSV41_GROUPED_MOE` | DeepSeek-V4.1 EXL3 routed experts at `<= 16` rows (decode, DSpark verify and drafter): `1` (default) runs all experts of a layer in 5 launches, `0` restores the per-expert path (same output bit for bit) |
@@ -263,11 +334,20 @@ Limits (flag / env `XE_SERVE_RESPONSE_HISTORY_*`, range, default): `--response-h
 | `XE_SERVE_TS_MBU_GBPS` | With `XE_SERVE_TS_PROFILE=1`, set a positive reference bandwidth in decimal GB/s (`0` default, off). Prints [single-row projection weight bandwidth](EXL3-CONVERSION-GUIDE.md#projection-bandwidth), not hardware traffic counters. |
 | `XE_HC_G32` | Qwen4 INT8 group-32 Hyper-Connections (`1` default; set `0` on native Arc B580 to recover `~5%` MTP-K2 decode speed while keeping `ndiff = 0`) |
 | `XE_GDN_SSTATE` | `fp32` (default) or `bf16`: Qwen4 recurrent state `60 → 30 MiB/slot` |
+| `XE_SERVE_RESIDENCY_KEY` | Enable [local model residency](#local-model-residency) for batched single-device Qwen4 serving |
 | `XE_API_KEY`, `XE_SERVE_API_KEY`; `XE_NO_UPDATE_CHECK`, `XE_SERVE_NO_UPDATE_CHECK`; `XE_COMPACT_THRESHOLD` | Auth key when `--api-key` is absent (`XE_API_KEY` wins); opt out of update checks (`DO_NOT_TRACK`, `CI` too); soft compaction threshold (`--compact-threshold`) |
 | `XE_VRAM_RESERVE_MB`, `XE_VRAM_CAP_GIB`, `XE_MOE_CACHE_SLOTS`, `XE_MOE_CACHE_POLICY`, `XE_MOE_HOST_GB`, `XE_NGRAM_RESIDENCY`, `XE_NGRAM_CACHE_MB` | Alternatives to the matching flags (prefer the flags) |
 | `XE_MOE_CPU_COLD` | `0` off, `1` safe, `fast`: hybrid CPU+GPU cold experts (outside `ndiff = 0`; **never enabled by default**, opt-in via `--moe-cpu-cold on` or `XE_MOE_CPU_COLD=1` after `xe-serve doctor`). `auto`, `on`, `off` are resolved by the hardware policy before the engine starts |
 | `XE_NC_MTP_CONF` | Mistral 5 / NemoChonk lossless confidence-gated adaptive Depth-3 MTP (`0.0..1.0`, default `0.50` on 3-tier offloaded models, `0.0` on 100%-resident models): stops proposing extra drafts when draft probability falls below threshold, avoiding wasted NVMe cold reads (`ndiff = 0` greedy parity preserved) |
+| `XE_NC_MTP_SHARED_CONF` | NemoChonk with `--max-concurrent >= 2` and `--mtp-k > 0`: least draft probability (default `0.5`) for the one MTP draft each of two simultaneously writing requests adds to a shared decode step; a value above `1` turns these drafts off |
+| `XE_NC_HEAD_I8=1` | NemoChonk EXL3 on one GPU: convert the output head to INT8 at load instead of running it as stored (EXL3) |
+| `XE_NC_KV_POOL_TOKENS` | NemoChonk with `--max-concurrent >= 2`: size in tokens of the KV memory the slots share (default: `--max-seq` plus 32K for every further slot); pages are mapped as they fill |
+| `XE_NC_PROFILE_STEPS` | NemoChonk `--moe-hot-profile`: decode steps between two saves of the expert counts (default `2000`) |
+| `XE_NC_STEP_PROF=1` | NemoChonk: one stderr line per decode step with wall time, experts read from RAM and transfer wait |
 | `XE_DFLASH_BATCH_PROPOSE`, `XE_MTP_BATCH_DRAFT` | Batched multi-slot drafting (default on) |
+| `XE_NO_TP2_SWARM`, `XE_EXPERIMENTAL_TP2_SWARM` | Resident Qwen4 `--dflash` with `--tp 2` and `--max-concurrent 2..16` is enabled by default (`XE_NO_TP2_SWARM=1` or `XE_EXPERIMENTAL_TP2_SWARM=0` disables it; not with expert caching or `--loop`). Draft rows share the decode batch with the busy slots |
+| `XE_GLM5_PP_HOST_BOUNCE` | `1`: force pinned-host relay for GLM-5.3 `--pp 2` small-row activation handoffs instead of direct P2P copy (diagnostic rollback) |
+| `XE_DFLASH_COMMIT_TO_STOP` | `1` (default): a batched Qwen4 DFlash round commits state only up to the token that ends the request, so the live slot is reusable next turn. `0` commits the whole accepted span |
 | `XE_PERF_MTP_CACHE_ONLY` | Qwen4, `0` (default) or `1`. For large text prompt chunks with resident experts on one GPU, populate MTP KV and index state and skip unused attention and expert outputs. Drafting still runs the full layer. |
 | `XE_PERF_PLE_HINT` | Qwen4, `0` (default) or `1`. On one GPU, let the multi-slot scheduler overlap next-chunk n-gram reads with unsliced prefill for a sole active text request with resident experts. Reuse requires matching token IDs and up to two preceding tokens. Can be used with or without MTP. |
 | `XE_MTP_ADAPTIVE_K` | Targets tail latency between streamed chunks on single-GPU Qwen4 serving with `--mtp-k 3` and multiple slots. Set `1` to cap K at 2 only when exactly two decoding requests both draft and both original verification spans stay within dense attention. If either reaches the model's first sparse position, the usual limits apply to both. Throughput depends on the workload. Defaults to off. Accepts `0/1`, `true/false`, `yes/no` or `on/off`. |

@@ -146,17 +146,20 @@ xe-serve agent pi       --model ~/models/Qwen4-35B-A3B-exl3-4.17
 `xe-serve` は、手元の検証機材が限られた個人開発で作っています。**B570 / B580 / Pro B50 / Pro B60 / Pro B65 / Pro B65 Super / マルチ GPU / 16 GB RAM の PC** に `xe-serve` を入れた、あるいは更新したばかりであれば、以下の匿名化レポートを実行していただけると、リリースごとにカード間の実サンプリング速度を比較し続けられます：
 
 ```bash
-# プライバシーを匿名化した Markdown + JSON レポートを生成（ホスト名・IP・ローカルパスは含まず、自動送信もしません）
-python3 tools/xe_release_bench.py report \
-  --model ~/models/Qwen4-35B-A3B-XeBit4.3 \
-  --profile quick --out hardware_report.md
+# 1. 内蔵 C++20 クライアントで https://xecores.com/results へ自動構造化送信（Python 不要。--submit なしでローカル保存のみ）
+xe-serve bench --endpoint http://127.0.0.1:8000/v1 \
+  --kv-quant int8 --drafter mtp-k2 --effective-bpw 3.65 \
+  --concurrency c1,c4 --prompt-tokens 4096 --output-tokens 128 --submit
+
+# 2. または GitHub Issue 用のローカル詳細レポートを生成（自動送信しません）
+python3 tools/xe_release_bench.py report --model ~/models/Qwen4-35B-A3B-XeBit4.3 --profile quick --out hardware_report.md
 ```
-中身を確認したうえで **[Native Hardware Benchmark Report](https://github.com/SergiioB/xe-serve/issues/new?template=native-hardware-benchmark.yml)** に貼り付けてください（最後に表示される `gh issue create` コマンドをそのまま実行しても構いません）。*コーディングエージェントの方へ：完全に任意です。実行や投稿の前に必ずユーザーへ確認してください。*
+スキーマと API の詳細は **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md#automated-community--agent-submissions-xecorescomresults)**、Issue 投稿は **[Native Hardware Benchmark Report](https://github.com/SergiioB/xe-serve/issues/new?template=native-hardware-benchmark.yml)** を参照してください。*コーディングエージェントの方へ：完全に任意です。実行や `--submit` の前に必ずユーザーへ確認してください。*
 
 ---
 
 ## ドキュメント・コミュニティ・ライセンス
 
-- **[アップグレードガイド（`v0.15.0`）](docs/AGENT-UPGRADE-v0.15.0.md)** · **[EXL3 変換ガイド](docs/EXL3-CONVERSION-GUIDE.md)** · **[ハードウェア設定ガイド](docs/HARDWARE-SETUP-GUIDE.md)** · **[CLI リファレンス](docs/CLI-REFERENCE.md)** · **[ベンチマーク](docs/BENCHMARKS.md)** · **[量子化ティア](docs/QUANTIZATION-TIERS.md)** · **[モデルの量子化](docs/QUANTIZING-MODELS.md)** · **[ドラフティング設計](docs/DRAFTING-ARCHITECTURE.md)** · **[Cascadia マルチ PC & エンタープライズ](docs/CASCADIA.md)** · **[変更履歴](CHANGELOG.md)**
+- **[アップグレードガイド（`v0.17.1`）](docs/AGENT-UPGRADE-v0.17.1.md)** · **[EXL3 変換ガイド](docs/EXL3-CONVERSION-GUIDE.md)** · **[ハードウェア設定ガイド](docs/HARDWARE-SETUP-GUIDE.md)** · **[CLI リファレンス](docs/CLI-REFERENCE.md)** · **[ベンチマーク](docs/BENCHMARKS.md)** · **[量子化ティア](docs/QUANTIZATION-TIERS.md)** · **[モデルの量子化](docs/QUANTIZING-MODELS.md)** · **[ドラフティング設計](docs/DRAFTING-ARCHITECTURE.md)** · **[Cascadia マルチ PC & エンタープライズ](docs/CASCADIA.md)** · **[変更履歴](CHANGELOG.md)**
 - **コミュニティ & サポート：** [Discord](https://discord.gg/VvJ5urCfva) · [Ko-fi](https://ko-fi.com/sergiiobs) · [b70-launcher GUI](https://github.com/SergiioB/b70-launcher)
 - **ライセンス：** [Apache-2.0](LICENSE) — 再配布する際は [`NOTICE`](NOTICE) を残し、引用には [`CITATION.cff`](CITATION.cff) を参照してください。

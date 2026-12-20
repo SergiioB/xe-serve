@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1401,18 +1402,416 @@ static void test_qsa(Dev& d, ze_module_handle_t ops256, ze_module_handle_t ops12
     }
 }
 
+// [14] Track Q38-T4: Flash-Next 180B kernel parity (0-ULP) + BEFORE/AFTER latency & % MBU
+//      (H=2560, HC=320, GQA=12 [Hq=24, Hkv=2, D=256], E=512, top_k=10, I_moe=640).
+template <typename Fn>
+static double bench_median_us(L0Runtime& rt, Fn&& fn, int warm = 20, int iters = 60, int trials = 5) {
+    for (int i = 0; i < warm; ++i) fn();
+    rt.sync();
+    std::vector<double> samples;
+    samples.reserve(trials);
+    for (int t = 0; t < trials; ++t) {
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < iters; ++i) fn();
+        rt.sync();
+        auto t1 = std::chrono::steady_clock::now();
+        samples.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count() / (double)iters);
+    }
+    std::sort(samples.begin(), samples.end());
+    return samples[samples.size() / 2];
+}
+
+static void test_t4_flashnext(Dev& d, const std::string& kdir, ze_module_handle_t ops128,
+                              ze_module_handle_t kv_mf128, ze_module_handle_t exl3_128,
+                              double bw_gbps = 608.0) {
+    std::mt19937 rng(20261220u);
+    std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+    std::uniform_int_distribution<int> id8(-100, 100);
+    std::uniform_int_distribution<int> id4(0, 15);
+    const int Hq = 24, Hkv = 2, gqa = 12, D = 256;
+    const float scale = 1.0f / std::sqrt((float)D);
+
+    auto free_d = [&](void* p) { d.rt.free_device(p, 0); };
+    // ---- 14a. 1-pass GQA=12 QSA sparse decode (BF16, INT8, k8v4) ----
+    std::printf("  [14a] GQA=12 QSA sparse decode (pos=32768, 512 groups = 2048 selected toks/head, splits=32)\n");
+    for (int pos_val : {2053, 32767}) {
+        const int M = 1, seq = pos_val + 1, splits = 32;
+        const int comp_g = (pos_val + 1) >> 2;
+        std::vector<int> pos_v = {pos_val};
+        std::vector<int> sel(512, -1);
+        std::vector<int> gpool(comp_g);
+        for (int i = 0; i < comp_g; ++i) gpool[i] = i;
+        std::shuffle(gpool.begin(), gpool.end(), rng);
+        const int n_pick = std::min(comp_g, 512);
+        for (int i = 0; i < n_pick; ++i) sel[i] = gpool[i];
+        // For short seq, keep a few -1 holes to test skipping logic
+        if (pos_val == 2053 && n_pick > 8) sel[3] = -1, sel[7] = -1;
+        std::vector<uint16_t> q((size_t)M * Hq * D);
+        for (auto& x : q) x = f2bf(ud(rng) * 0.25f);
+        void* dq = d.up(q); void* dsel = d.up(sel); void* dpos = d.up(pos_v);
+        const size_t mo_n = (size_t)M * Hq * splits * D;
+        const size_t ml_n = (size_t)M * Hq * splits * 2;
+        void* dmo_ref = d.alloc(mo_n * 4); void* dml_ref = d.alloc(ml_n * 4);
+        void* dmo_new = d.alloc(mo_n * 4); void* dml_new = d.alloc(ml_n * 4);
+        // Active KV bytes per layer (unique selected tokens + tail)
+        const int tail_len = (pos_val + 1) - comp_g * 4;
+        const int active_toks = n_pick * 4 + tail_len;
+        const double bf16_bytes = (double)Hkv * active_toks * D * 2.0 * 2.0;  // K + V
+        const double i8_bytes   = (double)Hkv * active_toks * (D * 2.0 + 8.0);
+        const double asym_bytes = (double)Hkv * active_toks * (D + D / 2.0 + 8.0);
+
+        // BF16: 2-pass stage1 vs 1-pass stage1_g12
+        {
+            std::vector<uint16_t> k((size_t)seq * Hkv * D), v((size_t)seq * Hkv * D);
+            for (auto& x : k) x = f2bf(ud(rng) * 0.25f);
+            for (auto& x : v) x = f2bf(ud(rng) * 0.25f);
+            void* dk = d.up(k); void* dv = d.up(v);
+            auto k_ref = d.rt.get_kernel(ops128, "qwen4_qsa_sparse_attn_stage1");
+            auto k_g12 = d.rt.try_get_kernel(ops128, "qwen4_qsa_sparse_attn_stage1_g12");
+            CHECK(k_g12 != nullptr, "missing qwen4_qsa_sparse_attn_stage1_g12 in %s", kdir.c_str());
+            if (k_g12) {
+                for (int hb = 0; hb < gqa; hb += 8)
+                    d.rt.launch(k_ref, (uint32_t)Hkv, (uint32_t)splits, (uint32_t)M, 128u, 1u, 1u,
+                                dq, dk, dv, dsel, dpos, dmo_ref, dml_ref, Hq, Hkv, splits, scale, hb);
+                d.rt.launch(k_g12, (uint32_t)Hkv, (uint32_t)splits, (uint32_t)M, 192u, 1u, 1u,
+                            dq, dk, dv, dsel, dpos, dmo_new, dml_new, Hq, Hkv, splits, scale);
+                auto a_o = d.down<float>(dmo_ref, mo_n), b_o = d.down<float>(dmo_new, mo_n);
+                auto a_m = d.down<float>(dml_ref, ml_n), b_m = d.down<float>(dml_new, ml_n);
+                CHECK(std::memcmp(a_o.data(), b_o.data(), mo_n * 4) == 0, "stage1_g12 Mid_o differs pos=%d", pos_val);
+                CHECK(std::memcmp(a_m.data(), b_m.data(), ml_n * 4) == 0, "stage1_g12 Mid_ml differs pos=%d", pos_val);
+                if (pos_val == 32767) {
+                    const double t_ref = bench_median_us(d.rt, [&] {
+                        for (int hb = 0; hb < gqa; hb += 8)
+                            d.rt.launch(k_ref, (uint32_t)Hkv, (uint32_t)splits, (uint32_t)M, 128u, 1u, 1u,
+                                        dq, dk, dv, dsel, dpos, dmo_ref, dml_ref, Hq, Hkv, splits, scale, hb);
+                    });
+                    const double t_g12 = bench_median_us(d.rt, [&] {
+                        d.rt.launch(k_g12, (uint32_t)Hkv, (uint32_t)splits, (uint32_t)M, 192u, 1u, 1u,
+                                    dq, dk, dv, dsel, dpos, dmo_new, dml_new, Hq, Hkv, splits, scale);
+                    });
+                    std::printf("    BF16 pos=32768: 2-pass=%.2f us (%.1f%% MBU) -> g12=%.2f us (%.1f%% MBU, %.2fx)\n",
+                                t_ref, 100.0 * (bf16_bytes / (t_ref * 1e-6)) / (bw_gbps * 1e9),
+                                t_g12, 100.0 * (bf16_bytes / (t_g12 * 1e-6)) / (bw_gbps * 1e9), t_ref / t_g12);
+                }
+            }
+            free_d(dk); free_d(dv);
+        }
+
+        // INT8: 2-pass stage1_i8 vs stage1_i8_fast vs stage1_i8_fast_g12
+        {
+            std::vector<int8_t> k((size_t)seq * Hkv * D), v((size_t)seq * Hkv * D);
+            std::vector<float> ks((size_t)seq * Hkv), vs((size_t)seq * Hkv);
+            for (auto& x : k) x = (int8_t)id8(rng);
+            for (auto& x : v) x = (int8_t)id8(rng);
+            for (auto& x : ks) x = 0.004f + 0.002f * std::fabs(ud(rng));
+            for (auto& x : vs) x = 0.004f + 0.002f * std::fabs(ud(rng));
+            void* dk = d.up(k); void* dv = d.up(v); void* dks = d.up(ks); void* dvs = d.up(vs);
+            auto k_ref = d.rt.get_kernel(ops128, "qwen4_qsa_sparse_attn_stage1_i8");
+            auto k_f   = d.rt.try_get_kernel(ops128, "qwen4_qsa_sparse_attn_stage1_i8_fast");
+            auto k_f12 = d.rt.try_get_kernel(ops128, "qwen4_qsa_sparse_attn_stage1_i8_fast_g12");
+            CHECK(k_f12 != nullptr, "missing qwen4_qsa_sparse_attn_stage1_i8_fast_g12 in %s", kdir.c_str());
+            for (int hb = 0; hb < gqa; hb += 8)
+                d.rt.launch(k_ref, (uint32_t)Hkv, (uint32_t)splits, (uint32_t)M, 128u, 1u, 1u,
+                            dq, dk, dv, dks, dvs, dsel, dpos, dmo_ref, dml_ref, Hq, Hkv, splits, scale, hb);
+            auto a_o = d.down<float>(dmo_ref, mo_n), a_m = d.down<float>(dml_ref, ml_n);
+            if (k_f12) {
+                d.rt.launch(k_f12, (uint32_t)Hkv, (uint32_t)splits, (uint32_t)M, 192u, 1u, 1u,
+                            dq, dk, dv, dks, dvs, dsel, dpos, dmo_new, dml_new, Hq, Hkv, splits, scale);
+                auto b_o = d.down<float>(dmo_new, mo_n), b_m = d.down<float>(dml_new, ml_n);
+                CHECK(std::memcmp(a_o.data(), b_o.data(), mo_n * 4) == 0, "stage1_i8_fast_g12 Mid_o differs pos=%d", pos_val);
+                CHECK(std::memcmp(a_m.data(), b_m.data(), ml_n * 4) == 0, "stage1_i8_fast_g12 Mid_ml differs pos=%d", pos_val);
+            }
+            if (pos_val == 32767 && k_f && k_f12) {
+                const double t_ref = bench_median_us(d.rt, [&] {
+                    for (int hb = 0; hb < gqa; hb += 8)
+                        d.rt.launch(k_ref, (uint32_t)Hkv, (uint32_t)splits, (uint32_t)M, 128u, 1u, 1u,
+                                    dq, dk, dv, dks, dvs, dsel, dpos, dmo_ref, dml_ref, Hq, Hkv, splits, scale, hb);
+                });
+                const double t_f = bench_median_us(d.rt, [&] {
+                    d.rt.launch(k_f, (uint32_t)Hkv, (uint32_t)splits, (uint32_t)M, 192u, 1u, 1u,
+                                dq, dk, dv, dks, dvs, dsel, dpos, dmo_new, dml_new, Hq, Hkv, splits, scale);
+                });
+                const double t_f12 = bench_median_us(d.rt, [&] {
+                    d.rt.launch(k_f12, (uint32_t)Hkv, (uint32_t)splits, (uint32_t)M, 192u, 1u, 1u,
+                                dq, dk, dv, dks, dvs, dsel, dpos, dmo_new, dml_new, Hq, Hkv, splits, scale);
+                });
+                std::printf("    INT8 pos=32768: 2-pass=%.2f us (%.1f%% MBU) | i8_fast=%.2f us (%.1f%%) | i8_fast_g12=%.2f us (%.1f%%, %.2fx)\n",
+                            t_ref, 100.0 * (i8_bytes / (t_ref * 1e-6)) / (bw_gbps * 1e9),
+                            t_f,   100.0 * (i8_bytes / (t_f   * 1e-6)) / (bw_gbps * 1e9),
+                            t_f12, 100.0 * (i8_bytes / (t_f12 * 1e-6)) / (bw_gbps * 1e9), t_ref / t_f12);
+            }
+            free_d(dk); free_d(dv); free_d(dks); free_d(dvs);
+        }
+
+        // Asymmetric k8v4: 2-pass ki8_vmf4 vs 1-pass ki8_vmf4_g12
+        if (kv_mf128) {
+            std::vector<int8_t> k((size_t)seq * Hkv * D);
+            std::vector<uint8_t> v((size_t)seq * Hkv * (D / 2));
+            std::vector<float> ks((size_t)seq * Hkv), vs((size_t)seq * Hkv);
+            std::vector<uint16_t> vsink((size_t)4 * Hkv * D);
+            for (auto& x : k) x = (int8_t)id8(rng);
+            for (auto& x : v) x = (uint8_t)((id4(rng) << 4) | id4(rng));
+            for (auto& x : ks) x = 0.004f + 0.002f * std::fabs(ud(rng));
+            for (auto& x : vs) x = 0.05f + 0.02f * std::fabs(ud(rng));
+            for (auto& x : vsink) x = f2bf(ud(rng) * 0.25f);
+            void* dk = d.up(k); void* dv = d.up(v); void* dks = d.up(ks); void* dvs = d.up(vs); void* dvsink = d.up(vsink);
+            auto k_ref = d.rt.get_kernel(kv_mf128, "qwen4_qsa_sparse_s1_ki8_vmf4");
+            auto k_g12 = d.rt.try_get_kernel(kv_mf128, "qwen4_qsa_sparse_s1_ki8_vmf4_g12");
+            CHECK(k_g12 != nullptr, "missing qwen4_qsa_sparse_s1_ki8_vmf4_g12 in %s", kdir.c_str());
+            if (k_g12) {
+                for (int hb = 0; hb < gqa; hb += 8)
+                    d.rt.launch(k_ref, (uint32_t)Hkv, (uint32_t)splits, (uint32_t)M, 128u, 1u, 1u,
+                                dq, dk, dv, dks, dvs, dvsink, dsel, dpos, dmo_ref, dml_ref, Hq, Hkv, splits, scale, hb);
+                d.rt.launch(k_g12, (uint32_t)Hkv, (uint32_t)splits, (uint32_t)M, 192u, 1u, 1u,
+                            dq, dk, dv, dks, dvs, dvsink, dsel, dpos, dmo_new, dml_new, Hq, Hkv, splits, scale);
+                auto a_o = d.down<float>(dmo_ref, mo_n), b_o = d.down<float>(dmo_new, mo_n);
+                auto a_m = d.down<float>(dml_ref, ml_n), b_m = d.down<float>(dml_new, ml_n);
+                CHECK(std::memcmp(a_o.data(), b_o.data(), mo_n * 4) == 0, "ki8_vmf4_g12 Mid_o differs pos=%d", pos_val);
+                CHECK(std::memcmp(a_m.data(), b_m.data(), ml_n * 4) == 0, "ki8_vmf4_g12 Mid_ml differs pos=%d", pos_val);
+                if (pos_val == 32767) {
+                    const double t_ref = bench_median_us(d.rt, [&] {
+                        for (int hb = 0; hb < gqa; hb += 8)
+                            d.rt.launch(k_ref, (uint32_t)Hkv, (uint32_t)splits, (uint32_t)M, 128u, 1u, 1u,
+                                        dq, dk, dv, dks, dvs, dvsink, dsel, dpos, dmo_ref, dml_ref, Hq, Hkv, splits, scale, hb);
+                    });
+                    const double t_g12 = bench_median_us(d.rt, [&] {
+                        d.rt.launch(k_g12, (uint32_t)Hkv, (uint32_t)splits, (uint32_t)M, 192u, 1u, 1u,
+                                    dq, dk, dv, dks, dvs, dvsink, dsel, dpos, dmo_new, dml_new, Hq, Hkv, splits, scale);
+                    });
+                    std::printf("    k8v4 pos=32768: 2-pass=%.2f us (%.1f%% MBU) -> g12=%.2f us (%.1f%% MBU, %.2fx)\n",
+                                t_ref, 100.0 * (asym_bytes / (t_ref * 1e-6)) / (bw_gbps * 1e9),
+                                t_g12, 100.0 * (asym_bytes / (t_g12 * 1e-6)) / (bw_gbps * 1e9), t_ref / t_g12);
+                }
+            }
+            free_d(dk); free_d(dv); free_d(dks); free_d(dvs); free_d(dvsink);
+        }
+        free_d(dq); free_d(dsel); free_d(dpos);
+        free_d(dmo_ref); free_d(dml_ref); free_d(dmo_new); free_d(dml_new);
+    }
+
+    // ---- 14b. H=2560 fused HC actq8 & TP-HC AllReduce (simulated tp=1/2 parity vs unfused) ----
+    std::printf("  [14b] H=2560 fused HC actq8 & TP-HC AllReduce\n");
+    {
+        for (int H : {2048, 2560}) for (int M : {1, 4}) {
+            const uint32_t lsz = (uint32_t)(H / 8);
+            const float eps = 1e-6f;
+            std::vector<uint16_t> hs((size_t)M * 4 * H), pb((size_t)M * H), nw((size_t)4 * H), iw((size_t)4 * 4 * H);
+            std::vector<float> pinj((size_t)M * 4);
+            for (auto& x : hs) x = f2bf(ud(rng));
+            for (auto& x : pb) x = f2bf(ud(rng));
+            for (auto& x : nw) x = f2bf(ud(rng) * 0.2f);
+            for (auto& x : iw) x = f2bf(ud(rng) * 0.1f);
+            for (auto& x : pinj) x = ud(rng) * 0.5f;
+            // Unfused reference: qwen4_hc_comb_norm_inj_bf16
+            void* dhs0 = d.up(hs); void* dhs1 = d.up(hs);
+            void* dpb = d.up(pb); void* dpinj = d.up(pinj); void* dnw = d.up(nw); void* diw = d.up(iw);
+            void* dno0 = d.alloc((size_t)M * 4 * H * 2); void* dpi0 = d.alloc((size_t)M * 16 * 4);
+            void* dno1 = d.alloc((size_t)M * 4 * H * 2); void* dpi1 = d.alloc((size_t)M * 16 * 4);
+            void* dni1 = d.alloc((size_t)M * 4 * H); void* dsx1 = d.alloc((size_t)M * 4 * 4);
+            auto k_ref = d.rt.get_kernel(ops128, "qwen4_hc_comb_norm_inj_bf16");
+            auto k_q8  = d.rt.get_kernel(ops128, "qwen4_hc_comb_norm_actq8_inj_bf16");
+            d.rt.launch(k_ref, 4u, (uint32_t)M, 1u, lsz, 1u, 1u, dhs0, dpb, dpinj, dnw, diw, dno0, dpi0, H, 1, 1, eps, M);
+            d.rt.launch(k_q8,  4u, (uint32_t)M, 1u, lsz, 1u, 1u, dhs1, dpb, dpinj, dnw, diw, dno1, dni1, dsx1, dpi1, H, 1, 1, eps);
+            auto no0 = d.down<uint16_t>(dno0, (size_t)M * 4 * H), no1 = d.down<uint16_t>(dno1, (size_t)M * 4 * H);
+            auto hs0 = d.down<uint16_t>(dhs0, (size_t)M * 4 * H), hs1 = d.down<uint16_t>(dhs1, (size_t)M * 4 * H);
+            auto pi0 = d.down<float>(dpi0, (size_t)M * 16), pi1 = d.down<float>(dpi1, (size_t)M * 16);
+            CHECK(no0 == no1, "actq8_inj norm_out mismatch H=%d M=%d", H, M);
+            CHECK(hs0 == hs1, "actq8_inj hc_state mismatch H=%d M=%d", H, M);
+            CHECK(std::memcmp(pi0.data(), pi1.data(), pi0.size() * 4) == 0, "actq8_inj partial_inj mismatch H=%d M=%d", H, M);
+            // Verify INT8 quantization vs CPU reference
+            auto ni1 = d.down<int8_t>(dni1, (size_t)M * 4 * H);
+            auto sx1 = d.down<float>(dsx1, (size_t)M * 4);
+            int q_bad = 0;
+            for (int m = 0; m < M; ++m) for (int s = 0; s < 4; ++s) {
+                float amax = 0.0f;
+                const size_t base = ((size_t)m * 4 + s) * H;
+                for (int i = 0; i < H; ++i) amax = std::max(amax, std::fabs(bf2f(no1[base + i])));
+                amax = std::max(amax, 1e-12f);
+                // The kernel computes amax from FP32 nv0..nv7 before BF16 rounding (no1 is BF16-rounded).
+                const float ref_sx = amax / 127.0f;
+                if (std::fabs(sx1[m * 4 + s] - ref_sx) > 1e-2f * std::max(ref_sx, 1e-6f)) ++q_bad;
+                const float inv_s = 127.0f / amax;
+                for (int i = 0; i < H; ++i) {
+                    const float c = std::clamp(bf2f(no1[base + i]) * inv_s, -127.0f, 127.0f);
+                    const int ref_q = (int)std::nearbyintf(c);
+                    if (std::abs((int)ni1[base + i] - ref_q) > 1) ++q_bad;
+                }
+            }
+            CHECK(q_bad == 0, "actq8_inj INT8 quant bad=%d H=%d M=%d", q_bad, H, M);
+
+            // Simulated tp=1 P2P & Host-USM fused AR+HC at H=2048 & H=2560 (verifies full vector coverage & reductions)
+            const int tp = 1, rank = 0, slot_stride = M * H;
+            void* d_buf = d.alloc((size_t)2 * slot_stride * 2);
+            void* d_flg = d.alloc(64 * 4);
+            void* d_ep  = d.alloc(65 * 16 * 4);
+            void* d_err = d.alloc(64);
+            std::vector<uint64_t> pbufs = {(uint64_t)(uintptr_t)d_buf}, pflgs = {(uint64_t)(uintptr_t)d_flg};
+            void* d_pbufs = d.up(pbufs); void* d_pflgs = d.up(pflgs);
+            void* dhs2 = d.up(hs); void* dno2 = d.alloc((size_t)M * 4 * H * 2); void* dpi2 = d.alloc((size_t)M * 16 * 4);
+            void* d_null = nullptr;
+            auto k_ar_p2p = d.rt.get_kernel(ops128, "qwen4_hc_comb_norm_actq8_inj_ar_bf16");
+            d.rt.launch(k_ar_p2p, 4u, (uint32_t)M, 1u, lsz, 1u, 1u,
+                        dhs2, dpb, dpinj, dnw, diw, dno2, d_null, d_null, dpi2,
+                        H, 1, 1, eps, d_pbufs, d_pflgs, d_ep, d_err, rank, tp, slot_stride, 0);
+            auto no2 = d.down<uint16_t>(dno2, (size_t)M * 4 * H);
+            auto pi2 = d.down<float>(dpi2, (size_t)M * 16);
+            CHECK(no0 == no2, "ar_p2p norm_out mismatch H=%d M=%d", H, M);
+            CHECK(std::memcmp(pi0.data(), pi2.data(), pi0.size() * 4) == 0, "ar_p2p partial_inj mismatch H=%d M=%d", H, M);
+
+            auto k_ar_host = d.rt.try_get_kernel(ops128, "qwen4_hc_comb_norm_inj_ar_host_bf16");
+            if (k_ar_host) {
+                void* d_hf = d.rt.alloc_host((size_t)64 * 32 * 4, 4096);
+                void* d_hr = d.rt.alloc_host((size_t)2 * slot_stride * 2, 4096);
+                std::memset(d_hf, 0, (size_t)64 * 32 * 4);
+                void* d_ep2 = d.alloc(65 * 16 * 4);
+                void* dhs3 = d.up(hs); void* dno3 = d.alloc((size_t)M * 4 * H * 2); void* dpi3 = d.alloc((size_t)M * 16 * 4);
+                d.rt.launch(k_ar_host, 4u, (uint32_t)M, 1u, lsz, 1u, 1u,
+                            dhs3, dpb, dpinj, dnw, diw, dno3, dpi3,
+                            H, 1, 1, eps, d_hr, d_hf, d_ep2, d_err, rank, tp, slot_stride);
+                auto no3 = d.down<uint16_t>(dno3, (size_t)M * 4 * H);
+                auto pi3 = d.down<float>(dpi3, (size_t)M * 16);
+                CHECK(no0 == no3, "ar_host_4wg norm_out mismatch H=%d M=%d", H, M);
+                CHECK(std::memcmp(pi0.data(), pi3.data(), pi0.size() * 4) == 0, "ar_host_4wg partial_inj mismatch H=%d M=%d", H, M);
+                d.rt.free_host(d_hf); d.rt.free_host(d_hr); free_d(d_ep2); free_d(dhs3); free_d(dno3); free_d(dpi3);
+            }
+            if (H == 2560 && M == 1) {
+                const double t_ref = bench_median_us(d.rt, [&] {
+                    d.rt.launch(k_ref, 4u, 1u, 1u, lsz, 1u, 1u, dhs0, dpb, dpinj, dnw, diw, dno0, dpi0, H, 1, 1, eps, 1);
+                });
+                const double t_q8 = bench_median_us(d.rt, [&] {
+                    d.rt.launch(k_q8, 4u, 1u, 1u, lsz, 1u, 1u, dhs1, dpb, dpinj, dnw, diw, dno1, dni1, dsx1, dpi1, H, 1, 1, eps);
+                });
+                std::printf("    H=2560 M=1: comb_norm_inj=%.2f us | comb_norm_actq8_inj=%.2f us (Local=%u)\n", t_ref, t_q8, lsz);
+            }
+            free_d(dhs0); free_d(dhs1); free_d(dhs2);
+            free_d(dpb); free_d(dpinj); free_d(dnw); free_d(diw);
+            free_d(dno0); free_d(dno1); free_d(dno2);
+            free_d(dpi0); free_d(dpi1); free_d(dpi2);
+            free_d(dni1); free_d(dsx1);
+            free_d(d_buf); free_d(d_flg); free_d(d_ep); free_d(d_err);
+            free_d(d_pbufs); free_d(d_pflgs);
+        }
+    }
+
+    // ---- 14c. EXL3 MoE decode MBU audit at Flash-Next 180B geometry (H=2560, I=640, top_k=10, E=512) ----
+    if (exl3_128) {
+        std::printf("  [14c] EXL3 MoE decode MBU (H=2560, I_moe=640, top_k=10, M=1, synthetic weights)\n");
+        const int H = 2560, I = 640, E_sim = 16, top_k = 10, P = top_k;
+        std::vector<int> ids(P);
+        for (int i = 0; i < P; ++i) ids[i] = i;
+        void* d_ids = d.up(ids);
+        void* d_null = nullptr;
+        void* d_a_gu = d.alloc((size_t)2 * P * H * 2);
+        void* d_a_dn = d.alloc((size_t)P * I * 2);
+        void* d_gu_o = d.alloc((size_t)2 * P * I * 2);
+        void* d_dn_o = d.alloc((size_t)P * H * 2);
+        for (int b : {4, 6, 8}) {
+            const std::string kn = "exl3_mul1_moe_dec_b" + std::to_string(b);
+            const std::string kn_nk1 = "exl3_mul1_moe_dec_nk1_b" + std::to_string(b);
+            auto k_moe = d.rt.try_get_kernel(exl3_128, kn);
+            auto k_nk1 = d.rt.try_get_kernel(exl3_128, kn_nk1);
+            if (!k_moe) continue;
+            const size_t gu_w_bytes = (size_t)E_sim * (H / 128) * (2 * b) * I * 4;
+            const size_t dn_w_bytes = (size_t)E_sim * (I / 128) * (2 * b) * H * 4;
+            void* d_wg = d.alloc(gu_w_bytes); void* d_wu = d.alloc(gu_w_bytes); void* d_wd = d.alloc(dn_w_bytes);
+            void* d_sg = d.alloc((size_t)E_sim * I * 2); void* d_su = d.alloc((size_t)E_sim * I * 2); void* d_sd = d.alloc((size_t)E_sim * H * 2);
+            const double active_gu = (double)P * 2.0 * ((double)(H / 128) * (2 * b) * I * 4.0 + I * 2.0);
+            const double active_dn = (double)P * ((double)(I / 128) * (2 * b) * H * 4.0 + H * 2.0);
+            const double t_gu = bench_median_us(d.rt, [&] {
+                d.rt.launch(k_moe, (uint32_t)((I + 127) / 128), 2u, (uint32_t)P, 512u, 1u, 1u,
+                            d_a_gu, d_wg, d_sg, d_gu_o,
+                            static_cast<uint16_t*>(d_a_gu) + (size_t)P * H, d_wu, d_su, static_cast<uint16_t*>(d_gu_o) + (size_t)P * I,
+                            d_ids, d_null, P, I, H, E_sim, top_k, 0, 0, 1);
+            });
+            const double t_dn = bench_median_us(d.rt, [&] {
+                d.rt.launch(k_moe, (uint32_t)((H + 127) / 128), 1u, (uint32_t)P, 512u, 1u, 1u,
+                            d_a_dn, d_wd, d_sd, d_dn_o,
+                            d_a_dn, d_wd, d_sd, d_dn_o,
+                            d_ids, d_null, P, H, I, E_sim, top_k, 0, 0, 1);
+            });
+            if (k_nk1) {
+                // M-invariance check for exl3_mul1_moe_dec_nk1: M=1 ungrouped vs M=4 grouped (4 tokens share experts)
+                std::vector<uint32_t> wd_h(dn_w_bytes / 4);
+                for (auto& w : wd_h) w = rng();
+                std::vector<uint16_t> sd_h((size_t)E_sim * H, 0x3C00);
+                std::vector<uint16_t> ad_h((size_t)4 * P * I);
+                for (auto& a : ad_h) a = (uint16_t)(0x3800 + (rng() & 0x03FF));
+                d.rt.h2d(d_wd, wd_h.data(), dn_w_bytes);
+                d.rt.h2d(d_sd, sd_h.data(), sd_h.size() * 2);
+                void* d_ad4 = d.up(ad_h);
+                void* d_o_m1 = d.alloc((size_t)4 * P * H * 2);
+                void* d_o_grp = d.alloc((size_t)4 * P * H * 2);
+                std::vector<int> ids4(4 * P);
+                const int gs = 16;
+                std::vector<int> grp(6 * gs, 0);
+                for (int u = 0; u < gs; ++u) grp[u] = -1;
+                for (int m = 0; m < 4; ++m) {
+                    for (int j = 0; j < top_k; ++j) {
+                        const int e = (m + j) % E_sim;
+                        ids4[m * top_k + j] = e;
+                        grp[e] = e;
+                        grp[gs + e] |= (1 << m);
+                        grp[2 * gs + e] |= (j << (4 * m));
+                    }
+                }
+                void* d_ids4 = d.up(ids4);
+                void* d_grp = d.up(grp);
+                d.rt.sync();
+                d.rt.launch(k_nk1, (uint32_t)((H + 127) / 128), 1u, (uint32_t)(4 * P), 128u, 1u, 1u,
+                            d_ad4, d_wd, d_sd, d_o_m1, d_ad4, d_wd, d_sd, d_o_m1,
+                            d_ids4, d_null, 4 * P, H, I, E_sim, top_k, 0, 0, 1);
+                d.rt.launch(k_nk1, (uint32_t)((H + 127) / 128), 1u, (uint32_t)gs, 128u, 1u, 1u,
+                            d_ad4, d_wd, d_sd, d_o_grp, d_ad4, d_wd, d_sd, d_o_grp,
+                            d_ids4, d_grp, 4 * P, H, I, E_sim, top_k, gs, 0, 1);
+                auto om1 = d.down<uint16_t>(d_o_m1, (size_t)4 * P * H);
+                auto ogr = d.down<uint16_t>(d_o_grp, (size_t)4 * P * H);
+                CHECK(om1 == ogr, "%s M=1 vs grouped M=4 mismatch", kn_nk1.c_str());
+                const double t_nk1 = bench_median_us(d.rt, [&] {
+                    d.rt.launch(k_nk1, (uint32_t)((H + 127) / 128), 1u, (uint32_t)P, 128u, 1u, 1u,
+                                d_a_dn, d_wd, d_sd, d_dn_o, d_a_dn, d_wd, d_sd, d_dn_o,
+                                d_ids, d_null, P, H, I, E_sim, top_k, 0, 0, 1);
+                });
+                std::printf("    b%d (%.1f bpw): gate_up=%.2f us (%.1f%% MBU) | down ref=%.2f us (%.1f%%) -> nk1=%.2f us (%.1f%%, %.2fx)\n",
+                            b, b * 0.5,
+                            t_gu, 100.0 * (active_gu / (t_gu * 1e-6)) / (bw_gbps * 1e9),
+                            t_dn, 100.0 * (active_dn / (t_dn * 1e-6)) / (bw_gbps * 1e9),
+                            t_nk1, 100.0 * (active_dn / (t_nk1 * 1e-6)) / (bw_gbps * 1e9), t_dn / t_nk1);
+                free_d(d_ad4); free_d(d_o_m1); free_d(d_o_grp); free_d(d_ids4); free_d(d_grp);
+            } else {
+                std::printf("    b%d (%.1f bpw): gate_up=%.2f us (%.1f GB/s, %.1f%% MBU) | down=%.2f us (%.1f GB/s, %.1f%% MBU)\n",
+                            b, b * 0.5,
+                            t_gu, active_gu / (t_gu * 1e-6) / 1e9, 100.0 * (active_gu / (t_gu * 1e-6)) / (bw_gbps * 1e9),
+                            t_dn, active_dn / (t_dn * 1e-6) / 1e9, 100.0 * (active_dn / (t_dn * 1e-6)) / (bw_gbps * 1e9));
+            }
+            free_d(d_wg); free_d(d_wu); free_d(d_wd);
+            free_d(d_sg); free_d(d_su); free_d(d_sd);
+        }
+        free_d(d_ids); free_d(d_a_gu); free_d(d_a_dn); free_d(d_gu_o); free_d(d_dn_o);
+    }
+}
+
 int main(int argc, char** argv) {
-    if (argc < 3) { std::fprintf(stderr, "usage: %s <kernel_dir> <baseline_dir> [device_idx=1]\n", argv[0]); return 2; }
+    if (argc < 3) { std::fprintf(stderr, "usage: %s <kernel_dir> <baseline_dir> [device_idx=1] [mode]\n", argv[0]); return 2; }
     const std::string kdir = argv[1], bdir = argv[2];
     const int dev = argc > 3 ? std::atoi(argv[3]) : 1;
     L0Runtime rt(dev);
     Dev d{rt};
     auto mod = [&](const std::string& stem) { return rt.load_module(kdir, stem); };
     auto base = [&](const std::string& f) { return rt.load_zebin(bdir + "/" + f); };
+    auto ops128 = mod("qwen4_ops_decode128");
+    if (argc > 4 && std::string(argv[4]) == "t4") {
+        std::printf("[14] Track Q38-T4 Flash-Next 180B parity + MBU benchmark (device %d, kdir=%s)\n", dev, kdir.c_str());
+        ze_module_handle_t kv_mf128 = nullptr, exl3_128 = nullptr;
+        try { kv_mf128 = mod("qwen4_kv_manifold_decode128"); } catch (...) {}
+        try { exl3_128 = mod("qwen4_exl3_decode128"); } catch (...) {}
+        test_t4_flashnext(d, kdir, ops128, kv_mf128, exl3_128);
+        std::printf("\n%d checks passed, %d failed\n", g_pass, g_fail);
+        return g_fail == 0 ? 0 : 1;
+    }
     std::printf("device %d ok; new kernels from %s, pre-port (cae1aad) binaries from %s\n", dev, kdir.c_str(), bdir.c_str());
 
     auto moe128 = mod("qwen4_moe_kernels_decode128"), moe256 = mod("qwen4_moe_kernels");
-    auto ops128 = mod("qwen4_ops_decode128"), i8_128 = mod("qwen4_i8_tiers_decode128");
+    auto i8_128 = mod("qwen4_i8_tiers_decode128");
     auto ops256 = mod("qwen4_ops"), i8_256 = mod("qwen4_i8_tiers");
     auto moe128_old = base("qwen4_moe_kernels_decode128_bmg_g31.bin");
     auto moe256_old = base("qwen4_moe_kernels_bmg_g31.bin");

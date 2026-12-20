@@ -104,7 +104,7 @@ static void common_checks(const std::vector<Recipe>& rs, const std::string& p) {
         if (r.family == "qwen4" && r.recommended) ++recommended_qwen;
     }
     check(recommended_qwen == 1, p + ": exactly one recommended Qwen4 recipe");
-    for (const char* fam : {"qwen4", "deepseek_v41", "gemma4", "qwen3_hybrid", "llama"})
+    for (const char* fam : {"qwen4", "deepseek_v41", "muse_glimmer", "gemma4", "qwen3_hybrid", "llama"})
         check(std::any_of(rs.begin(), rs.end(), [&](const Recipe& r) { return r.family == fam; }),
               p + ": family " + fam + " present");
 }
@@ -297,6 +297,78 @@ static void test_profiles() {
         auto tiny = make_hw(1, 30.3, 0xE220, 31.0, 20.0, "nvme");
         check(!need(build_catalog(tiny, kModels, 8000, ""), "qwen4-35b-a3b-exl3-417", p).fits, p + ": 20 GB disk blocks Qwen4");
     }
+    // Muse Glimmer 1.5 scaling across 1x B580/B50/B60/B70, 2x B580/B60/B70 (--tp 2), and 4x/8x (--pp auto).
+    {
+        auto b580_1x = build_catalog(make_hw(1, 11.5, 0xE20B, 32.0, 400.0, "nvme"), kModels, 8000, "127.0.0.1");
+        check(!need(b580_1x, "muse-glimmer-15-30b-int4", "Muse 1x B580").fits, "Muse 1x B580: does not fit 12 GB");
+
+        auto b50_1x = build_catalog(make_hw(1, 15.5, 0xE212, 32.0, 400.0, "nvme"), kModels, 8000, "127.0.0.1");
+        const auto& m50 = need(b50_1x, "muse-glimmer-15-30b-int4", "Muse 1x B50");
+        const auto a50 = argv_of(m50);
+        check(m50.fits && has(a50, "--no-vision") && arg_of(a50, "--kv-quant") == "int4" &&
+                  arg_of(a50, "--max-seq") == "65536" && arg_of(a50, "--dflash").empty() && m50.downloads.size() == 1,
+              "Muse 1x Pro B50: fits 64K int4 --no-vision without DFlash-2");
+
+        auto b60_1x = build_catalog(make_hw(1, 23.5, 0xE211, 32.0, 400.0, "nvme"), kModels, 8000, "127.0.0.1");
+        const auto& m60 = need(b60_1x, "muse-glimmer-15-30b-int4", "Muse 1x B60");
+        const auto a60 = argv_of(m60);
+        check(m60.fits && arg_of(a60, "--dflash") == "/models/Muse-Glimmer-1.5-30B-INT4-assistant" &&
+                  arg_of(a60, "--dflash-k") == "15" && arg_of(a60, "--kv-quant") == "int4" &&
+                  arg_of(a60, "--max-seq") == "262144" && m60.downloads.size() == 2,
+              "Muse 1x Pro B60: fits 256K int4 + DFlash-2 K=15");
+
+        auto b70_1x = build_catalog(make_hw(1, 30.3, 0xE220, 64.0, 400.0, "nvme"), kModels, 8000, "127.0.0.1");
+        const auto& m70 = need(b70_1x, "muse-glimmer-15-30b-int4", "Muse 1x B70");
+        const auto a70 = argv_of(m70);
+        check(m70.fits && arg_of(a70, "--dflash-k") == "15" && arg_of(a70, "--max-seq") == "262144" &&
+                  arg_of(a70, "--moe-host-gb").empty(),
+              "Muse 1x Pro B70: fits 256K int4 + DFlash-2 K=15, no MoE host offload");
+        LaunchOverrides m1m;
+        m1m.max_seq = 1048576;
+        check(arg_of(argv_of(m70, m1m), "--max-seq") == "1048576", "Muse 1x B70: override allows 1M context");
+        LaunchOverrides mser;
+        mser.spec_k = 0;
+        check(arg_of(argv_of(m70, mser), "--dflash").empty(), "Muse 1x B70: spec_k=0 drops optional DFlash-2");
+
+        auto b580_2x = build_catalog(make_hw(2, 11.5, 0xE20B, 64.0, 400.0, "nvme"), kModels, 8000, "127.0.0.1");
+        const auto& m2b = need(b580_2x, "muse-glimmer-15-30b-int4", "Muse 2x B580");
+        const auto a2b = argv_of(m2b);
+        check(m2b.fits && arg_of(a2b, "--tp") == "2" && arg_of(a2b, "--dflash-k") == "15" &&
+                  arg_of(a2b, "--kv-quant") == "int4" && arg_of(a2b, "--max-seq") == "1048576" &&
+                  has(a2b, "--no-vision"),
+              "Muse 2x B580: fits --tp 2 + DFlash-2 + int4 KV + 1M + --no-vision");
+        LaunchOverrides bad_kv;
+        bad_kv.kv_quant = "int8";
+        bool rejected_i8 = false;
+        try { (void)argv_of(m2b, bad_kv); } catch (const std::invalid_argument&) { rejected_i8 = true; }
+        check(rejected_i8, "Muse Glimmer launcher rejects unsupported --kv-quant int8");
+
+        auto b570_3x = build_catalog(make_hw(3, 9.5, 0xE20C, 64.0, 400.0, "nvme"), kModels, 8000, "127.0.0.1");
+        const auto& m3b = need(b570_3x, "muse-glimmer-15-30b-int4", "Muse 3x B570");
+        check(m3b.fits && arg_of(argv_of(m3b), "--kv-quant") == "int4" && m3b.vram_gb < 28.5,
+              "Muse 3x B570 (<36 GB total): switches to int4 KV so vram_gb fits total_vram");
+
+        auto b70_2x = build_catalog(make_hw(2, 30.3, 0xE220, 64.0, 400.0, "nvme"), kModels, 8000, "127.0.0.1");
+        const auto& m2x = need(b70_2x, "muse-glimmer-15-30b-int4", "Muse 2x B70");
+        const auto a2x = argv_of(m2x);
+        check(m2x.fits && arg_of(a2x, "--tp") == "2" && arg_of(a2x, "--dflash-k") == "15" &&
+                  arg_of(a2x, "--kv-quant").empty() && arg_of(a2x, "--max-seq") == "1048576",
+              "Muse 2x B70: fits --tp 2 + DFlash-2 + 1M BF16 KV");
+
+        auto b70_4x = build_catalog(make_hw(4, 30.3, 0xE220, 128.0, 400.0, "nvme"), kModels, 8000, "127.0.0.1");
+        const auto& m4x = need(b70_4x, "muse-glimmer-15-30b-int4", "Muse 4x B70");
+        const auto a4x = argv_of(m4x);
+        check(m4x.fits && arg_of(a4x, "--pp") == "auto" && arg_of(a4x, "--devices") == "all" &&
+                  arg_of(a4x, "--max-seq") == "1048576",
+              "Muse 4x B70: fits --pp auto --devices all --max-seq 1048576");
+
+        auto b70_8x = build_catalog(make_hw(8, 30.3, 0xE220, 256.0, 400.0, "nvme"), kModels, 8000, "127.0.0.1");
+        const auto& m8x = need(b70_8x, "muse-glimmer-15-30b-int4", "Muse 8x B70");
+        const auto a8x = argv_of(m8x);
+        check(m8x.fits && arg_of(a8x, "--pp") == "auto" && arg_of(a8x, "--devices") == "all" &&
+                  arg_of(a8x, "--max-seq") == "1048576",
+              "Muse 8x B70: fits --pp auto --devices all --max-seq 1048576");
+    }
 }
 
 static void test_overrides() {
@@ -355,6 +427,10 @@ static void test_overrides() {
     expect_throw(ds, with([](LaunchOverrides& o) { o.spec_k = 3; }), 8000, "spec_k on DeepSeek 2.25 (no mtp.*)");
     const Recipe& ds29 = need(rs, "dsv41-1214-exl3-29", "overrides");
     expect_throw(ds29, with([](LaunchOverrides& o) { o.spec_k = 6; }), 8000, "DSpark spec_k 6");
+    auto rs_b70 = build_catalog(make_hw(1, 30.3, 0xE220, 64.0, 400.0, "nvme"), kModels, 8000, "127.0.0.1");
+    const Recipe& muse = need(rs_b70, "muse-glimmer-15-30b-int4", "overrides");
+    expect_throw(muse, with([](LaunchOverrides& o) { o.moe_host_gb = 8; }), 8000, "moe_host_gb on dense Muse Glimmer");
+    expect_throw(muse, with([](LaunchOverrides& o) { o.spec_k = 16; }), 8000, "DFlash spec_k 16 on Muse Glimmer");
 }
 
 static void write_file(const fs::path& p, const std::string& content) {
@@ -394,6 +470,37 @@ static void test_scan_installed(const fs::path& tmp) {
 
     auto rs2 = build_catalog(hw, models.string(), 8000, "127.0.0.1");
     check(need(rs2, "llama31-8b-exl3", "scan").installed, "scan: build_catalog runs scan_installed");
+
+    // Muse Glimmer 1.5 scan_installed: recognizes model_type "muse_glimmer" and "muse_glimmer_text".
+    const fs::path muse_models = tmp / "muse_models";
+    fs::create_directories(muse_models);
+    auto hw_b70 = make_hw(1, 30.3, 0xE220, 64.0, 400.0, "nvme");
+    Recipe m = make_muse_glimmer_recipe(hw_b70);
+    // Non-matching model_type in default dir must not match.
+    write_file(muse_models / "Muse-Glimmer-1.5-30B-INT4" / "config.json", "{\"model_type\": \"llama\"}");
+    write_file(muse_models / "Muse-Glimmer-1.5-30B-INT4" / "model.safetensors", "x");
+    scan_installed(m, muse_models.string());
+    check(!m.installed && has(m.missing_parts, "model"), "scan: wrong model_type is not detected as Muse Glimmer");
+
+    // Valid muse_glimmer model_type in default dir + DFlash-2 assistant.
+    write_file(muse_models / "Muse-Glimmer-1.5-30B-INT4" / "config.json", "{\"model_type\": \"muse_glimmer\"}");
+    scan_installed(m, muse_models.string());
+    check(!m.installed && has(m.installed_parts, "model") && has(m.missing_parts, "drafter"),
+          "scan: Muse model_type='muse_glimmer' installed, assistant missing");
+    write_file(muse_models / "Muse-Glimmer-1.5-30B-INT4-assistant" / "config.json", "{\"model_type\": \"muse_glimmer_dflash\"}");
+    write_file(muse_models / "Muse-Glimmer-1.5-30B-INT4-assistant" / "model.safetensors", "x");
+    scan_installed(m, muse_models.string());
+    check(m.installed && m.missing_parts.empty(), "scan: Muse model + DFlash-2 assistant both installed");
+
+    // Custom folder name with model_type "muse_glimmer_text" (and nested text_config).
+    const fs::path custom_models = tmp / "muse_custom";
+    fs::create_directories(custom_models);
+    write_file(custom_models / "my-glimmer-text" / "config.json", "{\"text_config\": {\"model_type\": \"muse_glimmer_text\"}}");
+    write_file(custom_models / "my-glimmer-text" / "model-00001.safetensors", "x");
+    Recipe mc = make_muse_glimmer_recipe(make_hw(1, 15.5, 0xE212, 32.0, 400.0, "nvme"));
+    scan_installed(mc, custom_models.string());
+    check(mc.installed && mc.model_subdir == "my-glimmer-text",
+          "scan: discovers custom folder with nested model_type='muse_glimmer_text'");
 }
 
 static void test_storage_probe(const fs::path& tmp) {

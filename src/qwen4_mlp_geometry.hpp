@@ -14,6 +14,15 @@
 
 namespace xe2 {
 
+struct Q4MlpSlice { int begin, width; };
+
+inline Q4MlpSlice q4_mlp_slice(int full, int rank, int tp, int layer) {
+    if (tp < 1 || rank < 0 || rank >= tp || full <= 0 || full % 128 || (full / 128 % tp && !(tp == 2 && full == 640)))
+        throw std::runtime_error("Fail-closed: invalid 128-aligned MLP shard");
+    int first = (tp == 2 && full == 640) ? ((layer & 1) ? 256 : 384) : full / tp;
+    return {rank * first, rank == 1 && tp == 2 ? full - first : first};
+}
+
 struct Q4MlpGeometry {
     int num_experts = 0;          // 0 => dense
     int top_k = 0;                // routed experts per token
@@ -57,8 +66,12 @@ inline std::vector<std::string> q4_mlp_geometry_errors(const Q4MlpGeometry& g, i
     }
     if (g.num_experts < 1 || g.num_experts > 512) bad.push_back("num_experts > 512: router/bucket kernels are specialized for E <= 512");
     if (g.top_k < 1 || g.top_k > 16 || g.top_k > g.num_experts) bad.push_back("num_experts_per_tok outside 1..16: decode reducers launch one subgroup per routed expert");
-    if (g.expert_intermediate % 128 != 0) bad.push_back("moe_intermediate_size % 128 != 0: needs a non-128-row MoE activation kernel");
-    if (tp > 1 && g.expert_intermediate % (128 * tp) != 0) bad.push_back("moe_intermediate_size is not a multiple of 128 * --tp");
+    if (g.expert_intermediate <= 0 || g.expert_intermediate % 128 != 0) bad.push_back("moe_intermediate_size % 128 != 0: needs a non-128-row MoE activation kernel");
+    if (tp > 1 && g.expert_intermediate % (128 * tp) != 0 && !(tp == 2 && g.expert_intermediate == 640))
+        bad.push_back("moe_intermediate_size is not a multiple of 128 * --tp or the supported 640-wide TP2 MLP");
+    if (g.shared_intermediate <= 0 || g.shared_intermediate % 128 != 0 ||
+        (tp > 1 && g.shared_intermediate % (128 * tp) != 0 && !(tp == 2 && g.shared_intermediate == 640)))
+        bad.push_back("shared_expert_intermediate_size cannot be split into 128-aligned shards");
     return bad;
 }
 

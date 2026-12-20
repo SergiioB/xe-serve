@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "http_server.hpp"
+#include "model_residency.hpp"
 #include "thinking_budget.hpp"
 #include "qwen4_vision.hpp"
 #include "anthropic_api.hpp"
@@ -15,6 +16,7 @@
 #include "json_mini.hpp"
 #include "response_history.hpp"
 #include "responses_api.hpp"
+#include "tool_loop_guard.hpp"
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -53,12 +55,7 @@ namespace {
 // Shutdown flag written from a signal handler and read from every connection thread. It must be a
 // lock-free atomic: that is the only object the C++ standard lets a handler and other threads share
 // without a data race, and a plain volatile integer gives no such guarantee.
-std::atomic<int> g_stop_server{0};
-static_assert(std::atomic<int>::is_always_lock_free, "stop flag must be lock-free to be signal-safe");
-
-void handle_signal(int) {
-    g_stop_server.store(1, std::memory_order_relaxed);
-}
+auto& g_stop_server = xe2::serve_stop;
 
 bool stop_requested() {
     return g_stop_server.load(std::memory_order_relaxed) != 0;
@@ -291,6 +288,16 @@ using xe2::HttpRequest;
 
 bool is_health_path(const std::string& path) { return path == "/health" || path == "/v1/health"; }
 
+bool residency_route(const std::string& path) {
+    return path == "/v1/residency" || path == "/v1/load" || path == "/v1/unload";
+}
+
+bool controller_authorized(const HttpRequest& req, const ModelResidency& model) {
+    const auto key = req.headers.find("x-xe-residency-key");
+    return !req.headers.contains("origin") && key != req.headers.end() &&
+           xe2::proto::constant_time_equal(key->second, model.key);
+}
+
 // Routes that answer without credentials even when --api-key is set: CORS preflight and the health probe.
 bool is_public_route(const HttpRequest& req) {
     return req.method == "OPTIONS" || (req.method == "GET" && is_health_path(req.path));
@@ -307,7 +314,8 @@ struct ReadLimits {
 
 // Returns 0 on success, or HTTP status code (400/408/413, 503 while the server is stopping) on error.
 int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t max_body_bytes = kMaxBodyBytes,
-                      const std::string& api_key = "", const ReadLimits& limits = {}) {
+                      const std::string& api_key = "", const ReadLimits& limits = {},
+                      const ModelResidency* residency = nullptr) {
     std::string raw;
     raw.swap(read_ahead);
     raw.reserve(16384);
@@ -361,7 +369,8 @@ int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t 
         if (version != "HTTP/1.1" && version != "HTTP/1.0") return 400;
         req.keep_alive = version == "HTTP/1.1";
         size_t qpos = req.path.find('?');
-        if (qpos != std::string::npos) req.path = req.path.substr(0, qpos);
+        req.has_query = qpos != std::string::npos;
+        if (req.has_query) req.path = req.path.substr(0, qpos);
     }
 
     size_t pos = (line_end == std::string::npos) ? hdr_block.size() : line_end + 2;
@@ -381,6 +390,12 @@ int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t 
         read_ahead.clear();
         req.keep_alive = false;
         return 0;
+    }
+
+    if (residency && residency_route(req.path)) {
+        req.keep_alive = false;
+        if (!controller_authorized(req, *residency)) return 0;
+        max_body_bytes = std::min<size_t>(64, max_body_bytes);
     }
 
     auto te_it = req.headers.find("transfer-encoding");
@@ -497,11 +512,17 @@ std::string make_request_id(const char* prefix) {
     return std::string(buf);
 }
 
-bool is_reasoning_tag_token(const std::string& raw) {
-    return raw == "<think>" || raw == "</think>"
+bool is_reasoning_tag_token(const std::string& raw, const std::string& model_family = "") {
+    if (raw == "<think>" || raw == "</think>"
         || raw == "[THINK]" || raw == "[/THINK]"
         || raw == "<|channel>" || raw == "<channel|>"
-        || raw == "<|content_thinking|>" || raw == "<|content_text|>";
+        || raw == "<|content_thinking|>" || raw == "<|content_text|>") {
+        return true;
+    }
+    if (model_family == "muse_glimmer" || model_family == "muse_glimmer_text") {
+        return raw == "<|start|>" || raw == "<|message|>" || raw == "<|eom|>";
+    }
+    return false;
 }
 
 // How a family's chat template writes tool calls, and so how the model's output is parsed back.
@@ -512,6 +533,7 @@ enum class ToolFormat {
     DeepSeekDsml, // <｜DSML｜ calls><｜DSML｜ invoke name="..."><｜DSML｜ parameter ...>...</｜DSML｜ calls>
     Glm,          // <tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value>...</tool_call>
     MistralV15,   // [TOOL_CALLS]name[ARGS]{...}
+    MuseAtem,     // <atem:function_calls><atem:invoke name="..."><atem:parameter ...>...</atem:function_calls>
 };
 
 constexpr std::string_view kDsml = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C";
@@ -524,6 +546,8 @@ ToolFormat tool_format_for(const std::string& model_family, const Tokenizer& tok
     if (model_family == "glm5_next" || model_family == "glm5_next_text") return ToolFormat::Glm;
     if (model_family == "nemochonk" || model_family == "nemochonk_text" ||
         model_family == "mistral5" || model_family == "mistral_large5") return ToolFormat::MistralV15;
+    if (model_family == "muse_glimmer" || model_family == "muse_glimmer_text") return ToolFormat::MuseAtem;
+    if (model_family == "nemotron_h" || model_family == "nemotron_h_cascade3") return ToolFormat::Qwen;
     return ToolFormat::Qwen;
 }
 
@@ -540,6 +564,8 @@ bool is_tool_tag_token(const std::string& raw, ToolFormat fmt) {
         case ToolFormat::GemmaLegacy:
             return raw == "<|tool_call>" || raw == "<tool_call|>" || raw == "<|call>" || raw == "<call|>" ||
                    raw == xe2::gemma_quote;
+        case ToolFormat::MuseAtem:
+            return false; // <atem:function_calls> is ordinary BPE text, not a special control token
     }
     return false;
 }
@@ -569,27 +595,27 @@ struct ToolParseOut {
     std::vector<ParsedToolCall> calls;
 };
 
-std::string ascii_trim(const std::string& in) {
+std::string ascii_trim(std::string_view in) {
     size_t a = 0, b = in.size();
     while (a < b && (in[a] == ' ' || in[a] == '\t' || in[a] == '\r' || in[a] == '\n')) ++a;
     while (b > a && (in[b - 1] == ' ' || in[b - 1] == '\t' || in[b - 1] == '\r' || in[b - 1] == '\n')) --b;
-    return in.substr(a, b - a);
+    return std::string(in.substr(a, b - a));
 }
 
-bool is_all_ascii_ws(const std::string& in) {
+bool is_all_ascii_ws(std::string_view in) {
     for (char c : in) {
         if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return false;
     }
     return true;
 }
 
-std::string strip_one_outer_newline(const std::string& in) {
+std::string strip_one_outer_newline(std::string_view in) {
     size_t a = 0, b = in.size();
     if (a < b && in[a] == '\r') ++a;
     if (a < b && in[a] == '\n') ++a;
     if (b > a && in[b - 1] == '\n') --b;
     if (b > a && in[b - 1] == '\r') --b;
-    return in.substr(a, b - a);
+    return std::string(in.substr(a, b - a));
 }
 
 std::string schema_type_of_prop(const JsonVal& prop) {
@@ -654,63 +680,64 @@ JsonVal coerce_tool_param_value(const std::string& raw, const std::string& decla
     return str_val;
 }
 
+// Qwen4 XML. Consume the entire body so a truncated parameter cannot turn into a zero-argument call.
+bool parse_xml_tool_call(std::string_view body,
+                         const std::unordered_map<std::string, ToolParamSchema>& schemas,
+                         ParsedToolCall& out) {
+    constexpr std::string_view fn_open = "<function=", fn_close = "</function>";
+    constexpr std::string_view param_open = "<parameter=", param_close = "</parameter>";
+    if (!body.starts_with(fn_open) || !body.ends_with(fn_close)) return false;
+    body.remove_prefix(fn_open.size());
+    body.remove_suffix(fn_close.size());
+    const size_t gt = body.find('>');
+    if (gt == std::string_view::npos) return false;
+    const auto name = ascii_trim(body.substr(0, gt));
+    const auto schema = schemas.find(name);
+    if (schema == schemas.end()) return false;
+    body.remove_prefix(gt + 1);
+
+    JsonVal args;
+    args.type = JsonVal::Object;
+    while (true) {
+        const size_t start = body.find_first_not_of(" \t\r\n");
+        if (start == std::string_view::npos) break;
+        body.remove_prefix(start);
+        if (!body.starts_with(param_open)) return false;
+        body.remove_prefix(param_open.size());
+        const size_t param_gt = body.find('>');
+        if (param_gt == std::string_view::npos) return false;
+        const auto key = ascii_trim(body.substr(0, param_gt));
+        if (key.empty() || key.find('<') != std::string::npos || args.obj.contains(key)) return false;
+        body.remove_prefix(param_gt + 1);
+        // Qwen4 has no control ID for </parameter>. Limit the search to this
+        // field, then prefer a final closing line over literal tags in its value.
+        // Keep inline syntax strict, including duplicate inline closing tags.
+        const auto field = body.substr(0, body.find(param_open));
+        const size_t end = field.rfind(param_close);
+        if (end == field.npos) return false;
+        if (field.find(param_close) != end &&
+            (!(field.starts_with('\n') || field.starts_with("\r\n")) || field[end - 1] != '\n')) return false;
+        const auto value = strip_one_outer_newline(body.substr(0, end));
+        const auto& types = schema->second.param_types;
+        const auto type = types.find(key);
+        args.key_order.push_back(key);
+        args.obj[key] = coerce_tool_param_value(value, type == types.end() ? "" : type->second);
+        body.remove_prefix(end + param_close.size());
+    }
+    out.name = name;
+    out.arguments_json = json_stringify_ordered(args);
+    return true;
+}
+
 bool parse_tool_call_body(const std::string& body,
                           const std::unordered_map<std::string, ToolParamSchema>& schemas,
                           ParsedToolCall& out) {
-    // Format 1: Qwen4 XML (<function=name><parameter=k>v</parameter></function>)
-    size_t fn_pos = body.find("<function=");
-    if (fn_pos != std::string::npos) {
-        size_t fn_gt = body.find('>', fn_pos + 10);
-        if (fn_gt == std::string::npos) return false;
-        std::string fn_name = ascii_trim(body.substr(fn_pos + 10, fn_gt - (fn_pos + 10)));
-        if (fn_name.empty()) return false;
-
-        size_t fn_end = body.find("</function>", fn_gt + 1);
-        std::string inner = (fn_end == std::string::npos)
-                                ? body.substr(fn_gt + 1)
-                                : body.substr(fn_gt + 1, fn_end - (fn_gt + 1));
-
-        const ToolParamSchema* schema = nullptr;
-        auto sit = schemas.find(fn_name);
-        if (sit != schemas.end()) schema = &sit->second;
-
-        JsonVal args_obj;
-        args_obj.type = JsonVal::Object;
-        size_t cur = 0;
-        while (true) {
-            size_t p_pos = inner.find("<parameter=", cur);
-            if (p_pos == std::string::npos) break;
-            size_t p_gt = inner.find('>', p_pos + 11);
-            if (p_gt == std::string::npos) break;
-            std::string pname = ascii_trim(inner.substr(p_pos + 11, p_gt - (p_pos + 11)));
-            size_t p_end = inner.find("</parameter>", p_gt + 1);
-            if (p_end == std::string::npos) break;
-            std::string raw_val = strip_one_outer_newline(inner.substr(p_gt + 1, p_end - (p_gt + 1)));
-            std::string declared;
-            if (schema) {
-                auto pit = schema->param_types.find(pname);
-                if (pit != schema->param_types.end()) declared = pit->second;
-            }
-            if (!pname.empty()) {
-                // Keep the order the model generated the parameters in (std::map sorts them); a repeated
-                // parameter keeps its first position and the last value (json_stringify_ordered skips a key it
-                // has already emitted, so a repeat in key_order is harmless).
-                args_obj.key_order.push_back(pname);
-                args_obj.obj[pname] = coerce_tool_param_value(raw_val, declared);
-            }
-            cur = p_end + 12;
-        }
-        out.name = std::move(fn_name);
-        out.arguments_json = json_stringify_ordered(args_obj);
-        return true;
-    }
-
-    // Format 2: Qwen3 / Hermes JSON ({"name": "...", "arguments": {...}})
-    std::string trimmed = ascii_trim(body);
+    // Qwen3 / Hermes JSON arguments may contain literal Qwen4 markup.
+    const std::string trimmed = ascii_trim(body);
     if (!trimmed.empty() && trimmed[0] == '{') {
         JsonVal jv;
-        if (!JsonParser::try_parse_strict(trimmed, jv, false, JsonParser::Order::Arguments) || jv.type != JsonVal::Object) return false;
-        if (!jv.has("name") || jv.at("name").type != JsonVal::String || jv.at("name").str.empty()) return false;
+        if (!JsonParser::try_parse_strict(trimmed, jv, /*unique_fields=*/true, JsonParser::Order::Arguments) || jv.type != JsonVal::Object) return false;
+        if (!jv.has("name") || jv.at("name").type != JsonVal::String || !schemas.contains(jv.at("name").str)) return false;
         out.name = jv.at("name").str;
         if (!jv.has("arguments") || jv.at("arguments").type == JsonVal::Null) {
             out.arguments_json = "{}";
@@ -721,17 +748,17 @@ bool parse_tool_call_body(const std::string& body,
             JsonVal parsed_args;
             if (astr.empty()) {
                 out.arguments_json = "{}";
-            } else if (JsonParser::try_parse_strict(astr, parsed_args, false, JsonParser::Order::All) && parsed_args.type == JsonVal::Object) {
+            } else if (JsonParser::try_parse_strict(astr, parsed_args, /*unique_fields=*/true, JsonParser::Order::All) && parsed_args.type == JsonVal::Object) {
                 out.arguments_json = json_stringify_ordered(parsed_args);
             } else {
-                out.arguments_json = jv.at("arguments").str;
+                return false;
             }
         } else {
-            out.arguments_json = json_stringify_ordered(jv.at("arguments"));
+            return false;
         }
         return true;
     }
-    return false;
+    return parse_xml_tool_call(trimmed, schemas, out);
 }
 
 // GLM-5.3 XML body: the function name as bare text, then alternating <arg_key>/<arg_value> pairs.
@@ -895,11 +922,53 @@ public:
                                   ToolFormat format = ToolFormat::Qwen)
         : schemas_(schemas), format_(format),
           open_(format == ToolFormat::Gemma ? "<|tool_call>" : format == ToolFormat::GemmaLegacy ? "<|call>" : "<tool_call>"),
-          close_(format == ToolFormat::Gemma ? "<tool_call|>" : format == ToolFormat::GemmaLegacy ? "<call|>" : "</tool_call>") {}
+          close_(format == ToolFormat::Gemma ? "<tool_call|>" : format == ToolFormat::GemmaLegacy ? "<call|>" : "</tool_call>") {
+        if (format_ == ToolFormat::MuseAtem) {
+            for (const auto& [name, sc] : schemas_) muse_schemas_[name] = sc.param_types;
+            muse_parser_ = std::make_unique<xe2::MuseAtemStreamParser>(&muse_schemas_);
+        }
+    }
+
+    // Enable after consuming the template's synthetic tool_choice prefix. Only
+    // generated control tokens can frame a call from here on.
+    void use_qwen_controls(const Tokenizer& tok) {
+        const auto open = tok.token_to_id(open_), close = tok.token_to_id(close_);
+        if (open < 0 || close < 0 || !tok.is_special_token(open) || !tok.is_special_token(close)) return;
+        open_id_ = open;
+        close_id_ = close;
+        visible_bytes_ = received_bytes_;
+    }
+
+    // Stop strings can delay or split a tag. Mark its end in visible UTF-8 bytes
+    // before filtering and consume it only once all its bytes cleared the filter.
+    void note_visible_token(int32_t id, std::string_view piece) {
+        if (open_id_ < 0) return;
+        visible_bytes_ += piece.size();
+        if ((id == open_id_ && piece.ends_with(open_)) || (id == close_id_ && piece.ends_with(close_))) {
+            if (next_control_ == control_ends_.size()) {
+                control_ends_.clear();
+                next_control_ = 0;
+            }
+            control_ends_.push_back(visible_bytes_);
+        }
+    }
 
     ToolParseOut push(const std::string& text) {
         ToolParseOut out;
         if (text.empty()) return out;
+        if (format_ == ToolFormat::MuseAtem) {
+            auto mo = muse_parser_->push(text);
+            out.content = std::move(mo.content);
+            for (auto& mc : mo.calls) {
+                ParsedToolCall tc;
+                tc.index = next_index_++;
+                tc.id = make_tool_call_id();
+                tc.name = std::move(mc.name);
+                tc.arguments_json = std::move(mc.arguments_json);
+                out.calls.push_back(std::move(tc));
+            }
+            return out;
+        }
         hold_ += text;
         if (format_ == ToolFormat::DeepSeekDsml) {
             push_dsml(out);
@@ -910,10 +979,11 @@ public:
             return out;
         }
         const bool gemma = format_ == ToolFormat::Gemma || format_ == ToolFormat::GemmaLegacy;
+        received_bytes_ += text.size();
 
         while (true) {
             if (!in_call_) {
-                size_t pos = hold_.find(open_);
+                size_t pos = open_id_ >= 0 ? find_control(open_) : hold_.find(open_);
                 if (pos != std::string::npos) {
                     std::string pre = hold_.substr(0, pos);
                     if (!pre.empty() && !(next_index_ > 0 && is_all_ascii_ws(pre))) {
@@ -923,22 +993,22 @@ public:
                     in_call_ = true;
                     continue;
                 }
-                // If we already emitted a tool call and only whitespace has arrived since,
-                // buffer it briefly so `</tool_call>\n<tool_call>` does not leak "\n" into content.
-                if (next_index_ > 0 && is_all_ascii_ws(hold_)) {
-                    break;
-                }
                 size_t keep = 0;
                 for (size_t k = std::min(hold_.size(), open_.size() - 1); k > 0; --k) {
                     if (hold_.compare(hold_.size() - k, k, open_, 0, k) == 0) { keep = k; break; }
                 }
+                // Also hold whitespace before a partial second opener. A stop
+                // filter can split the tag even if it was a single control ID.
+                if (next_index_ > 0 && is_all_ascii_ws(std::string_view(hold_).substr(0, hold_.size() - keep))) break;
                 if (hold_.size() > keep) {
                     out.content += hold_.substr(0, hold_.size() - keep);
                     hold_.erase(0, hold_.size() - keep);
                 }
                 break;
             } else {
-                size_t pos = gemma ? xe2::find_gemma_call_end(hold_, close_) : hold_.find(close_);
+                size_t pos = gemma ? xe2::find_gemma_call_end(hold_, close_)
+                           : format_ == ToolFormat::Glm ? hold_.find(close_)
+                           : open_id_ >= 0 ? find_control(close_) : find_text_close();
                 if (pos != std::string::npos) {
                     std::string body = hold_.substr(0, pos);
                     hold_.erase(0, pos + close_.size());
@@ -965,6 +1035,19 @@ public:
 
     ToolParseOut finish(bool length_limited = false) {
         ToolParseOut out;
+        if (format_ == ToolFormat::MuseAtem) {
+            auto mo = muse_parser_->finish(length_limited);
+            out.content = std::move(mo.content);
+            for (auto& mc : mo.calls) {
+                ParsedToolCall tc;
+                tc.index = next_index_++;
+                tc.id = make_tool_call_id();
+                tc.name = std::move(mc.name);
+                tc.arguments_json = std::move(mc.arguments_json);
+                out.calls.push_back(std::move(tc));
+            }
+            return out;
+        }
         if (format_ == ToolFormat::DeepSeekDsml) {
             finish_dsml(out);
             return out;
@@ -975,7 +1058,8 @@ public:
         }
         if (in_call_) {
             ParsedToolCall tc;
-            if (format_ == ToolFormat::Qwen && hold_.find("</function>") != std::string::npos && parse_tool_call_body(hold_, schemas_, tc)) {
+            // Recover only a complete XML function when the model omitted the outer closing tag.
+            if (format_ == ToolFormat::Qwen && parse_xml_tool_call(ascii_trim(hold_), schemas_, tc)) {
                 tc.index = next_index_++;
                 tc.id = make_tool_call_id();
                 out.calls.push_back(std::move(tc));
@@ -1095,6 +1179,16 @@ private:
         return std::string::npos;
     }
 
+    size_t find_control(std::string_view tag) {
+        while (next_control_ < control_ends_.size() && control_ends_[next_control_] <= received_bytes_) {
+            const size_t end = control_ends_[next_control_++];
+            const size_t base = received_bytes_ - hold_.size();
+            if (end >= base + tag.size() && std::string_view(hold_).substr(0, end - base).ends_with(tag))
+                return end - base - tag.size();
+        }
+        return std::string::npos;
+    }
+
     void push_mistral_v15(ToolParseOut& out) {
         static constexpr std::string_view kCalls = "[TOOL_CALLS]";
         static constexpr std::string_view kArgs = "[ARGS]";
@@ -1161,6 +1255,44 @@ private:
         in_call_ = false;
     }
 
+    // Text-only tokenizers and direct parser users have no control IDs. Ignore
+    // close spellings inside quoted JSON strings or an unfinished XML parameter.
+    size_t find_text_close() const {
+        const std::string_view text = hold_;
+        size_t pos = text.find(close_);
+        if (pos == text.npos) return pos;
+        const size_t start = text.find_first_not_of(" \t\r\n");
+        if (text.substr(start).starts_with('{')) {
+            bool quoted = false;
+            for (size_t i = start; i < text.size(); ++i) {
+                if (quoted && text[i] == '\\') ++i;
+                else if (quoted && (text[i] == '\r' || text[i] == '\n')) return pos; // malformed string
+                else if (text[i] == '"') {
+                    quoted = !quoted;
+                    // A broken string can run into the first key of the next
+                    // call. A real end quote must be followed by JSON punctuation.
+                    if (!quoted && i > pos) {
+                        const size_t next = text.find_first_not_of(" \t\r\n", i + 1);
+                        if (next != text.npos && std::string_view(":,]}").find(text[next]) == text.npos) return pos;
+                    }
+                } else if (!quoted && text.substr(i).starts_with(close_)) return i;
+            }
+            return text.npos;
+        }
+        if (!text.substr(start).starts_with("<function=")) return pos;
+        while (pos != text.npos) {
+            const size_t param = text.rfind("<parameter=", pos);
+            if (param == text.npos || text.substr(param, pos - param).find("</parameter>") != text.npos) break;
+            const size_t next = text.find(close_, pos + close_.size());
+            if (text.find(open_, pos + close_.size()) < next) break; // next call after a truncated parameter
+            pos = next;
+        }
+        return pos;
+    }
+
+    int32_t open_id_ = -1, close_id_ = -1;
+    size_t visible_bytes_ = 0, received_bytes_ = 0, next_control_ = 0;
+    std::vector<size_t> control_ends_;
     const std::unordered_map<std::string, ToolParamSchema>& schemas_;
     ToolFormat format_;
     std::string open_, close_; // DSML: open_ is the calls tag as the model wrote it, with the whitespace before it
@@ -1168,6 +1300,8 @@ private:
     std::string hold_;
     int next_index_ = 0;
     int block_out_ = 0; // DSML: invokes of the open calls block already returned (as calls, or as text)
+    xe2::MuseAtemSchemaMap muse_schemas_;
+    std::unique_ptr<xe2::MuseAtemStreamParser> muse_parser_;
 };
 
 // Families whose chat template renders OpenAI tools and whose output the tool-call parser understands.
@@ -1451,7 +1585,8 @@ bool extract_message_content(const JsonVal& content_val, bool vision_enabled,
                         }
                         img.content_hash = xe2::vision::hash_bytes_fnv1a64(img.bytes.data(), img.bytes.size());
                         images.push_back(std::move(img));
-                        parts.push_back(ChatContentPart{ChatContentPart::Kind::Image, "", images.back().num_tokens});
+                        parts.push_back(ChatContentPart{ChatContentPart::Kind::Image, "", images.back().num_tokens,
+                                                        images.back().grid_w / 2});
                         has_image = true;
                         continue;
                     }
@@ -1609,7 +1744,7 @@ std::string json_number_text(const JsonVal& v) {
 // Applies per-request sampling overrides. Returns false (with a client-facing reason) on values the
 // sampler could not honour, instead of silently substituting a different distribution.
 bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& defaults, xe2::SamplingParams& s,
-                              std::string& err, int model_card_top_k = 0) {
+                              std::string& err, size_t vocab_size, int model_card_top_k = 0) {
     s = defaults;
     for (const char* key : {"temperature", "top_p", "top_k", "seed"}) {
         if (!check_optional_number(body, key, err)) return false;
@@ -1650,7 +1785,7 @@ bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& de
         // server default had top_k=0 (e.g. started with --greedy), never altering explicit top_k=0.
         s.top_k = model_card_top_k;
     }
-    if (!xe2::parse_sampling_filters(body, s, err)) return false;
+    if (!xe2::parse_sampling_filters(body, s, err, vocab_size)) return false;
     if (body.has("typical_p") && body.at("typical_p").type != JsonVal::Null) {
         if (body.at("typical_p").type != JsonVal::Number || !std::isfinite(body.at("typical_p").as_double(1.0))) {
             err = "typical_p must be a finite number";
@@ -1866,6 +2001,7 @@ struct PreparedChat {
 };
 
 struct PrepError {
+    bool vision_busy = false;
     std::string message;
     bool context_overflow = false; // prompt does not leave room for one generated token
     bool pool_limited = false;     // the limit is the KV pool capacity, not max_seq (message names the remedies)
@@ -1910,15 +2046,9 @@ struct StructuredVocabCache {
 bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, const JsonVal& jbody, bool is_chat,
                             bool count_only, PreparedChat& p, PrepError& e,
                             StructuredVocabCache* vocab_cache = nullptr,
-                            bool allow_prompt_ids = true, bool allow_empty_prompt = false) {
+                            bool allow_prompt_ids = true, bool allow_empty_prompt = false,
+                            Tokenizer::ChatReuse* reuse = nullptr) {
     p.is_chat = is_chat;
-    if (jbody.has("logit_bias")) {
-        const JsonVal& bias = jbody.at("logit_bias");
-        if (bias.type != JsonVal::Null && (bias.type != JsonVal::Object || !bias.obj.empty())) {
-            e.message = "logit_bias is not supported";
-            return false;
-        }
-    }
     // Options that change the shape of the answer cannot be ignored: n=3 used to return one choice.
     // Only the value that matches what the server does (one plain completion) is accepted.
     for (const char* key : {"n", "best_of"}) {
@@ -2029,8 +2159,22 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                 if (jm.has("tool_call_id") && jm.at("tool_call_id").type == JsonVal::String) {
                     m.tool_call_id = jm.at("tool_call_id").str;
                 }
+                if (jm.has("name") && jm.at("name").type == JsonVal::String) {
+                    m.name = jm.at("name").str;
+                }
             }
             msgs.push_back(std::move(m));
+        }
+        if (!count_only && cfg.tool_loop_guard > 0) {
+            if (!xe2::ToolLoopGuard::valid_threshold(cfg.tool_loop_guard)) {
+                e.message = "tool_loop_guard threshold must be 0 or in [3, 16]";
+                return false;
+            }
+            xe2::ToolLoopGuard hist_guard(cfg.tool_loop_guard, xe2::ToolLoopGuard::Action::Refuse);
+            if (const auto trig = hist_guard.check_history(msgs)) {
+                e.message = std::string(trig->diagnostic);
+                return false;
+            }
         }
         int explicit_bp = -1;
         if (jbody.has("_xe_cache_breakpoint_msg_idx") && jbody.at("_xe_cache_breakpoint_msg_idx").type == JsonVal::Number) {
@@ -2045,7 +2189,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         try {
             int prefix_tokens = 0;
             greq.prompt_ids = tok.encode_chat_with_prefix(cfg.model_family, msgs, p.chat_opt,
-                                                          desired_prefix_msgs, &prefix_tokens);
+                                                          desired_prefix_msgs, &prefix_tokens, reuse);
             if (prefix_tokens == 0 && explicit_bp >= 0 && (size_t)(explicit_bp + 1) < msgs.size() && n_sys > 0 &&
                 n_sys != (size_t)(explicit_bp + 1)) {
                 prefix_tokens = chat_system_prefix_tokens(tok, cfg.model_family, msgs, p.chat_opt, greq.prompt_ids, -1);
@@ -2075,7 +2219,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         e.message = "Prompt encoded to 0 tokens";
         return false;
     }
-    if (count_only) return true;
+    if (count_only) return xe2::parse_logit_bias(jbody, greq.sampling, e.message, tok.vocab_size());
     // Room for prompt + generation: max_seq, or the unified KV pool when it is smaller. A prompt that
     // cannot prefill is the client's input (HTTP 400 here, before any SSE header), not an engine failure.
     int context = cfg.max_seq;
@@ -2118,7 +2262,8 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         return false;
     }
     greq.max_tokens = (max_tok64 > (int64_t)avail) ? avail : (int)max_tok64;
-    if (!parse_sampling_overrides(jbody, cfg.default_sampling, greq.sampling, e.message, cfg.model_card_top_k) ||
+    if (!parse_sampling_overrides(jbody, cfg.default_sampling, greq.sampling, e.message, tok.vocab_size(),
+                                  cfg.model_card_top_k) ||
         !xe2::parse_logprobs(jbody, is_chat, greq.sampling, e.message)) return false;
     if (!parse_stop_strings(jbody, greq.stop_strings, e.message)) return false;
     greq.stop_on_eos = true;
@@ -2167,6 +2312,36 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             return false;
         }
     }
+    if (cfg.model_family == "muse_glimmer" && cfg.max_concurrent > 1) {
+        const auto& sampling = greq.sampling;
+        if (sampling.repetition_guard || sampling.max_generation_seconds > 0) {
+            e.message = "Muse batching does not support repetition_guard or max_generation_seconds";
+            return false;
+        }
+        if (greq.structured || sampling.has_penalties() || sampling.reports_logprobs() ||
+            sampling.suppressed_token_id >= 0 ||
+            (sampling.temperature > 0 && (sampling.top_k <= 0 || sampling.top_k > 64))) {
+            e.message = "Muse EXL3 batching supports greedy or top_k 1..64, "
+                        "without penalties, logit bias, structured output or logprobs";
+            return false;
+        }
+        if (!greq.images.empty()) {
+            if (!cfg.vision || !cfg.prepare_muse_vision) {
+                e.message = "Muse Vision is disabled";
+                return false;
+            }
+            try {
+                if (!cfg.prepare_muse_vision(greq)) {
+                    e.vision_busy = true;
+                    e.message = "Muse vision prefill capacity exhausted, retry later";
+                    return false;
+                }
+            } catch (const std::exception& ex) {
+                e.message = ex.what();
+                return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -2176,7 +2351,7 @@ struct GenSink {
     std::function<bool(const std::string&)> on_content;
     std::function<bool(const ParsedToolCall&)> on_tool_call;
     std::function<bool()> on_wait; // polled while the request is queued or prefilling (keep-alives)
-    std::function<void(const xe2::TokenLogprobInfo*, const std::string&)> on_token_logprob;
+    xe2::HttpLogprobReports* logprobs = nullptr;
 };
 
 struct GenResult {
@@ -2201,11 +2376,14 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     Tokenizer::ReasoningSplitter rsplit(cfg.model_family, p.prompt_reasoning);
     rsplit.set_tool_call_token(p.greq.thinking_tool_call_id);
     StopStringFilter stop_filter(p.greq.stop_strings);
+    std::optional<xe2::StopLogprobBuffer> stop_reports;
+    if (sink.logprobs && stop_filter.active()) stop_reports.emplace(*sink.logprobs);
     const ToolFormat tool_format = tool_format_for(cfg.model_family, tok);
     ToolCallStreamParser tool_parser(p.tool_schemas, tool_format);
     if (tools_enabled) {
         const std::string tc_prefill = tok.chat_tool_choice_prefill(cfg.model_family, p.chat_opt);
         if (!tc_prefill.empty()) tool_parser.push(tc_prefill);
+        if (cfg.model_family.starts_with("qwen4")) tool_parser.use_qwen_controls(tok);
     }
 
     auto emit_delta = [&](const ReasoningDelta& d) -> bool {
@@ -2223,8 +2401,17 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
         return true;
     };
 
+    const int loop_thresh = (tools_enabled && xe2::ToolLoopGuard::valid_threshold(cfg.tool_loop_guard))
+        ? cfg.tool_loop_guard : 0;
+    xe2::ToolLoopGuard turn_loop_guard(loop_thresh, xe2::ToolLoopGuard::Action::Finish);
+    bool tool_loop_triggered = false;
+
     auto emit_tool_calls = [&](const std::vector<ParsedToolCall>& calls) -> bool {
         for (const auto& tc : calls) {
+            if (turn_loop_guard.observe(tc.name, tc.arguments_json)) {
+                tool_loop_triggered = true;
+                return false;
+            }
             r.tool_calls.push_back(tc);
             if (sink.on_tool_call && !sink.on_tool_call(tc)) {
                 r.client_disconnected = true;
@@ -2236,6 +2423,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
 
     auto emit_safe_content = [&](const std::string& safe) -> bool {
         if (safe.empty()) return true;
+        if (stop_reports) stop_reports->release(safe.size());
         if (!tools_enabled) {
             return emit_delta(ReasoningDelta{"", safe});
         }
@@ -2246,19 +2434,23 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     };
 
     // P1-7: Split reasoning BEFORE stop-string filtering so stop strings only match visible content!
-    auto feed_visible = [&](int32_t tid, const std::string& text) -> bool {
-        if (text.empty()) return true;
-        ReasoningDelta d = is_chat ? rsplit.push(tid, text) : ReasoningDelta{"", text};
+    auto feed_split = [&](int32_t tid, const ReasoningDelta& d) -> bool {
+        if (stop_reports) stop_reports->split(d, sdec.buffered_bytes() + rsplit.buffered_bytes());
         if (!d.reasoning.empty()) {
             if (!emit_delta(ReasoningDelta{d.reasoning, ""})) return false;
         }
         if (!d.content.empty()) {
+            if (tools_enabled) tool_parser.note_visible_token(tid, d.content);
             std::string safe = stop_filter.push(d.content);
             if (!safe.empty()) {
                 if (!emit_safe_content(safe)) return false;
             }
         }
         return !stop_filter.stopped();
+    };
+    auto feed_visible = [&](int32_t tid, const std::string& text) -> bool {
+        if (text.empty()) return true;
+        return feed_split(tid, is_chat ? rsplit.push(tid, text) : ReasoningDelta{"", text});
     };
 
     int cb_tok_count = 0;
@@ -2290,7 +2482,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
                 if (sink.on_wait && !sink.on_wait()) { r.client_disconnected = true; return false; }
             }
             std::string raw_tok = tok.decode_token_raw(tid, /*skip_special=*/false);
-            const bool keep_reason = is_reasoning_tag_token(raw_tok);
+            const bool keep_reason = is_reasoning_tag_token(raw_tok, cfg.model_family);
             const bool keep_tool = tools_enabled && is_tool_tag_token(raw_tok, tool_format);
             if (tok.is_special_token(tid) && !keep_reason && !keep_tool) {
                 return true;
@@ -2300,12 +2492,14 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
                 if (is_chat) {
                     std::string pre = sdec.finish();
                     if (!pre.empty() && !feed_visible(-1, pre)) return false;
+                    if (stop_reports) stop_reports->record(nullptr, raw_tok);
                     if (!feed_visible(tid, raw_tok)) return false;
                 }
                 return true;
             }
             std::string piece = sdec.push(tid);
-            if (sink.on_token_logprob) sink.on_token_logprob(info, raw_tok);
+            if (stop_reports) stop_reports->record(info, raw_tok);
+            else if (sink.logprobs) sink.logprobs->record(info, raw_tok);
             return feed_visible(tid, piece);
         });
     } catch (const std::exception& ex) {
@@ -2318,30 +2512,26 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
 
     if (stop_filter.stopped()) r.stats.finish_reason = "stop";
 
-    if (!r.client_disconnected) {
+    if (!r.client_disconnected && !tool_loop_triggered) {
         std::string tail = sdec.finish();
-        if (!tail.empty() && !stop_filter.stopped()) {
+        if (!tail.empty() && !stop_filter.stopped() && !tool_loop_triggered) {
             feed_visible(-1, tail);
         }
-        if (is_chat && !stop_filter.stopped()) {
-            ReasoningDelta rd = rsplit.finish();
-            if (!rd.reasoning.empty()) emit_delta(ReasoningDelta{rd.reasoning, ""});
-            if (!rd.content.empty()) {
-                std::string safe = stop_filter.push(rd.content);
-                if (!safe.empty()) emit_safe_content(safe);
-            }
+        if (is_chat && !stop_filter.stopped() && !tool_loop_triggered) {
+            feed_split(-1, rsplit.finish());
         }
         if (stop_filter.stopped()) r.stats.finish_reason = "stop";
-        if (!stop_filter.stopped()) {
+        if (!stop_filter.stopped() && !tool_loop_triggered) {
             std::string rem = stop_filter.finish();
             if (!rem.empty()) emit_safe_content(rem);
         }
-        if (tools_enabled && !r.client_disconnected) {
+        if (tools_enabled && !r.client_disconnected && !tool_loop_triggered) {
             ToolParseOut fin = tool_parser.finish(r.stats.finish_reason == "length");
             if (!fin.content.empty()) emit_delta(ReasoningDelta{"", fin.content});
             if (!fin.calls.empty()) emit_tool_calls(fin.calls);
         }
     }
+    if (tool_loop_triggered) r.stats.finish_reason = "tool_loop";
     if (stop_filter.stopped()) r.matched_stop = stop_filter.matched();
     if (r.stats.prompt_tokens <= 0) r.stats.prompt_tokens = (int)p.greq.prompt_ids.size();
     return r;
@@ -2381,13 +2571,35 @@ bool is_session_branches_path(const std::string& path) {
     return id.find('/') == std::string_view::npos;
 }
 
-std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer& tok) {
+void handle_residency(int fd, const HttpRequest& req, ModelResidency& model, const std::string& id) {
+    if (!controller_authorized(req, model))
+        return send_http_error(fd, 403, "Forbidden", "Local controller required", "");
+    const bool probe = req.path == "/v1/residency";
+    if (req.method != (probe ? "GET" : "POST"))
+        return send_http_error(fd, 405, "Method Not Allowed", "Unexpected method", "");
+    if (req.has_query || (!req.body.empty() && (probe || req.body != "{}")))
+        return send_http_error(fd, 400, "Bad Request", "Residency accepts no parameters", "");
+    const bool load = req.path == "/v1/load";
+    if (!probe) {
+        const int result = stop_requested() ? 503 : model.change(load);
+        if (result == 409)
+            return send_http_error(fd, 409, "Conflict", "Model in use or changing state", "");
+        if (result != 200)
+            return send_http_error(fd, 503, "Service Unavailable", "Model transition failed", "");
+    }
+    const char* state = probe ? model.status() : (load ? "loaded" : "sleeping");
+    send_http_json(fd, 200, "OK", std::string("{\"state\":\"") + state +
+                   "\",\"model\":" + json_escape(id) + "}", "");
+}
+
+std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer& tok, bool residency = false) {
     ChatTemplateOptions think_opt;
     think_opt.enable_thinking = true;
     think_opt.effort = ThinkEffort::High;
     const bool is_nemochonk = cfg.model_family == "nemochonk";
+    const bool is_muse = cfg.model_family == "muse_glimmer" || cfg.model_family == "muse_glimmer_text";
     const bool reasoning = (default_prompt_reasoning(tok, cfg.model_family, think_opt) == PromptReasoning::Open) ||
-                           (is_nemochonk && tok.reasoning_block(cfg.model_family).open_id >= 0);
+                           ((is_nemochonk || is_muse) && tok.reasoning_block(cfg.model_family).open_id >= 0);
     const bool tools = family_supports_tools(cfg.model_family, tok);
     char idle[32];
     std::snprintf(idle, sizeof(idle), "%.0f", cfg.idle_exit_seconds > 0 ? cfg.idle_exit_seconds : 0.0);
@@ -2403,13 +2615,17 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
     const bool is_glm5 = cfg.model_family == "glm5_next" || cfg.model_family == "glm5_next_text";
     const std::string efforts_json = !reasoning ? "[]"
         : (is_glm5 || is_nemochonk) ? "[\"off\",\"low\",\"high\",\"max\"]"
+        : (is_o11y || is_muse) ? "[\"off\",\"low\",\"medium\",\"high\",\"xhigh\"]"
         : multi_effort ? "[\"off\",\"low\",\"high\",\"xhigh\"]"
-        : is_o11y      ? "[\"off\",\"low\",\"medium\",\"high\",\"xhigh\"]"
                        : "[\"off\",\"high\"]";
     const ThinkEffort eff_def = (!reasoning || !cfg.default_thinking) ? ThinkEffort::Off : cfg.default_reasoning_effort;
-    // Without an explicit --reasoning-effort the O11y template renders its medium default; GLM renders Max; NemoChonk renders High.
+    // Without an explicit --reasoning-effort: O11y renders medium, GLM renders Max, Muse Glimmer renders xhigh, NemoChonk renders High.
     const std::string eff_def_name = (is_o11y && eff_def != ThinkEffort::Off &&
                                       (!cfg.default_effort_explicit || cfg.default_effort_medium))
+                                         ? std::string("medium")
+                                     : (is_muse && eff_def != ThinkEffort::Off && !cfg.default_effort_explicit)
+                                         ? std::string("xhigh")
+                                     : (is_muse && eff_def != ThinkEffort::Off && cfg.default_effort_medium)
                                          ? std::string("medium")
                                      : (is_glm5 && eff_def == ThinkEffort::XHigh) ||
                                        (is_glm5 && eff_def != ThinkEffort::Off && !cfg.default_effort_explicit)
@@ -2423,7 +2639,8 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
            ",\"schema_version\":" + std::to_string(XE_SERVE_CAPABILITIES_SCHEMA) +
            ",\"protocols\":[\"chat\",\"completions\",\"messages\",\"responses\"]" +
            ",\"endpoints\":[\"/v1/chat/completions\",\"/v1/completions\",\"/v1/messages\",\"/v1/messages/count_tokens\","
-           "\"/v1/responses\",\"/v1/models\",\"/v1/capabilities\",\"/health\",\"/metrics\",\"/tokenize\",\"/detokenize\"]" +
+           "\"/v1/responses\",\"/v1/models\",\"/v1/capabilities\",\"/health\",\"/metrics\",\"/tokenize\",\"/detokenize\"" +
+           (residency ? ",\"/v1/residency\",\"/v1/load\",\"/v1/unload\"]" : "]") +
            ",\"model\":" + json_escape(cfg.model_id) +
            ",\"family\":" + json_escape(cfg.model_family) +
            ",\"max_seq\":" + std::to_string(cfg.max_seq) +
@@ -2463,12 +2680,12 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
 int run_openai_http_server(
     const HttpServerConfig& cfg,
     const Tokenizer& tok,
-    GenerateFn generate_fn) {
+    GenerateFn initial_generate, ModelResidency* residency) {
     check_default_thinking_budget(cfg, tok);
-    g_stop_server.store(0, std::memory_order_relaxed);
+    struct StopReset { ~StopReset() { xe2::serve_stop.store(0, std::memory_order_relaxed); } } reset_stop;
     ::signal(SIGPIPE, SIG_IGN);
-    ::signal(SIGINT, handle_signal);
-    ::signal(SIGTERM, handle_signal);
+    xe2::install_serve_signals();
+    if (xe2::serve_stop.load(std::memory_order_relaxed)) return 0;
 
     int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (srv_fd < 0) {
@@ -2549,6 +2766,7 @@ int run_openai_http_server(
     StructuredVocabCache structured_vocab_cache;
     auto metrics = std::make_shared<xe2::HttpMetricsRegistry>(cfg.prefix_cache_bytes, cfg.prefix_cache_refusals,
                                                               cfg.kv_pool_exhausted, cfg.queue_wait);
+    const auto& listener = cfg;
     xe2::GpuRequestGate gpu_gate;
     const auto& history_limits = cfg.response_history;
     xe2::responses::ResponseHistory response_history(history_limits);
@@ -2558,6 +2776,7 @@ int run_openai_http_server(
               << " bytes=" << history_limits.bytes << " count=" << history_limits.responses
               << " expanded_bytes=" << history_limits.expanded_bytes
               << " in_flight_bytes=" << history_limits.in_flight_bytes
+              << " token_cache_bytes=" << history_limits.token_cache_bytes
               << " ttl=" << (history_limits.ttl.count() ? std::to_string(history_limits.ttl.count()) + "s" : "off")
               << " store_default=false http_workers=" << workers
               << " vision_cache_bytes=" << (cfg.vision_image_cache_stats ? cfg.vision_image_cache_bytes : 0)
@@ -2604,7 +2823,8 @@ int run_openai_http_server(
             }
         };
         try {
-            if (req.method == "OPTIONS") {
+            const bool control = residency && residency_route(req.path);
+            if (req.method == "OPTIONS" && !control) {
                 const auto requested = req.headers.find("access-control-request-headers");
                 std::string resp =
                     "HTTP/1.1 204 No Content\r\n" +
@@ -2619,6 +2839,41 @@ int run_openai_http_server(
 
             const bool is_health = is_health_path(req.path);
             if (is_health) guard.touch = false;
+            if (!is_public_route(req) && !cfg.api_key.empty() && !request_authorized(req, cfg.api_key)) {
+                if (req.path.rfind("/v1/messages", 0) == 0) {
+                    send_anthropic_error(cfd, 401, "invalid x-api-key", cfg.cors_origin);
+                } else {
+                    send_http_unauthorized(cfd, control ? "" : cfg.cors_origin);
+                }
+                return;
+            }
+
+            if (control) {
+                if (req.path == "/v1/residency") guard.touch = false;
+                handle_residency(cfd, req, *residency, cfg.model_id);
+                return;
+            }
+
+            if (req.method == "GET" && req.path == "/metrics") {
+                const auto images = cfg.vision_image_cache_stats
+                    ? cfg.vision_image_cache_stats() : xe2::Qwen4ImageCache::Stats{};
+                reused = send_http_body(cfd, 200, "OK",
+                    metrics->prometheus(response_history.stats(), images,
+                                        response_admission.used_bytes(), response_admission.rejected()), cfg.cors_origin,
+                                        "text/plain; version=0.0.4; charset=utf-8", keep_alive) && keep_alive;
+                return;
+            }
+
+            ModelResidency::Lease model(residency);
+            // Tokenizer-only requests can use the listener without any device callbacks.
+            const bool tokenize = req.path == "/tokenize" || req.path == "/v1/tokenize";
+            const bool detokenize = req.path == "/detokenize" || req.path == "/v1/detokenize";
+            if (residency && !model && !(req.method == "POST" && (tokenize || detokenize))) {
+                send_http_error(cfd, 503, "Service Unavailable", "Model unavailable", cfg.cors_origin);
+                return;
+            }
+            const auto& cfg = model ? model.config() : listener;
+            const auto& generate_fn = model ? model.generate() : initial_generate;
             if (req.method == "GET" && is_health) {
                 const double live_vram_gib = cfg.vram_bytes ? (double)cfg.vram_bytes() / 1073741824.0 : cfg.vram_gib;
                 const double kv_pool_gib = cfg.kv_pool_vram_bytes ? (double)cfg.kv_pool_vram_bytes() / 1073741824.0 : 0.0;
@@ -2643,18 +2898,6 @@ int run_openai_http_server(
                 return;
             }
 
-            // Everything below is gated by --api-key when one is set: the health probe above stays
-            // open for container healthchecks, CORS preflight never carries credentials. Unknown
-            // paths are refused here too, so an unauthenticated caller cannot enumerate routes.
-            if (!cfg.api_key.empty() && !request_authorized(req, cfg.api_key)) {
-                if (req.path.rfind("/v1/messages", 0) == 0) {
-                    send_anthropic_error(cfd, 401, "invalid x-api-key", cfg.cors_origin);
-                } else {
-                    send_http_unauthorized(cfd, cfg.cors_origin);
-                }
-                return;
-            }
-
             if (req.method == "GET" && (req.path == "/v1/models" || req.path == "/v1/models/" + cfg.model_id)) {
                 const std::string& body = req.path == "/v1/models" ? models_list : model_info;
                 reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive) && keep_alive;
@@ -2662,22 +2905,10 @@ int run_openai_http_server(
             }
 
             if (req.method == "GET" && req.path == "/v1/capabilities") {
-                reused = send_http_json(cfd, 200, "OK", build_capabilities_json(cfg, tok), cfg.cors_origin, keep_alive) && keep_alive;
+                reused = send_http_json(cfd, 200, "OK", build_capabilities_json(cfg, tok, residency != nullptr), cfg.cors_origin, keep_alive) && keep_alive;
                 return;
             }
 
-            if (req.method == "GET" && req.path == "/metrics") {
-                const auto images = cfg.vision_image_cache_stats
-                    ? cfg.vision_image_cache_stats() : xe2::Qwen4ImageCache::Stats{};
-                reused = send_http_body(cfd, 200, "OK",
-                    metrics->prometheus(response_history.stats(), images,
-                                        response_admission.used_bytes(), response_admission.rejected()), cfg.cors_origin,
-                                        "text/plain; version=0.0.4; charset=utf-8", keep_alive) && keep_alive;
-                return;
-            }
-
-            const bool tokenize = req.path == "/tokenize" || req.path == "/v1/tokenize";
-            const bool detokenize = req.path == "/detokenize" || req.path == "/v1/detokenize";
             if (req.method == "POST" && (tokenize || detokenize || req.path == "/v1/chat/completions" ||
                                          req.path == "/v1/completions")) {
                 JsonVal jbody;
@@ -2708,7 +2939,8 @@ int run_openai_http_server(
                                           cfg.cors_origin,
                                           build_context_headers(compute_context_budget(cfg), perr.prompt_tokens));
                     } else {
-                        send_http_error(cfd, 400, "Bad Request", perr.message, cfg.cors_origin);
+                        send_http_error(cfd, perr.vision_busy ? 503 : 400,
+                                        perr.vision_busy ? "Service Unavailable" : "Bad Request", perr.message, cfg.cors_origin);
                     }
                     return;
                 }
@@ -2741,14 +2973,20 @@ int run_openai_http_server(
                     sse_started = true;
                 }
 
-                if (stream && is_chat) {
+                // Defer the initial role chunk until the first generated token arrives (or finish
+                // on empty output) so streaming clients and benchmarks (e.g. llama-benchy ttfr)
+                // measure real post-prefill TTFT while SSE keepalive comments still cover prefill.
+                bool chat_init_sent = !(stream && is_chat);
+                auto emit_chat_init = [&](auto&& writer) -> bool {
+                    if (chat_init_sent) return true;
+                    chat_init_sent = true;
                     std::string init_chunk =
                         "data: {\"id\":" + json_escape(req_id) +
                         ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
                         ",\"model\":" + json_escape(cfg.model_id) +
                         ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n";
-                    if (!send_str(cfd, init_chunk)) return;
-                }
+                    return writer(init_chunk);
+                };
 
                 xe2::HttpSseHeartbeat heartbeat(cfd, heartbeat_interval);
                 if (!lease) {
@@ -2764,6 +3002,7 @@ int run_openai_http_server(
 
                 xe2::HttpLogprobReports token_reports;
                 auto chat_chunk = [&](const std::string& delta_obj) -> bool {
+                    if (!emit_chat_init(send_sse_frame)) return false;
                     const auto logprobs_field = token_reports.deliver(tok, true, true);
                     return send_sse_frame("data: {\"id\":" + json_escape(req_id) +
                                           ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
@@ -2778,9 +3017,7 @@ int run_openai_http_server(
                                           ",\"choices\":[{\"index\":0,\"text\":" + json_escape(txt) + ",\"finish_reason\":null" + logprobs_field + "}]}\n\n");
                 };
                 GenSink sink;
-                sink.on_token_logprob = [&](const xe2::TokenLogprobInfo* info, const std::string& raw_tok) {
-                    token_reports.record(info, raw_tok);
-                };
+                if (prep.greq.sampling.reports_logprobs()) sink.logprobs = &token_reports;
                 if (stream) {
                     sink.on_reasoning = [&](const std::string& st) -> bool {
                         return is_chat ? chat_chunk("{\"reasoning_content\":" + json_escape(st) + "}") : text_chunk(st);
@@ -2827,6 +3064,9 @@ int run_openai_http_server(
 
                 if (stream) {
                     if (!client_disconnected && !xe2::peer_disconnected(cfd)) {
+                        if (is_chat) {
+                            emit_chat_init([&](const std::string& s) { return send_str(cfd, s); });
+                        }
                         std::string fin_chunk;
                         if (is_chat) {
                             fin_chunk = "data: {\"id\":" + json_escape(req_id) +
@@ -2934,7 +3174,7 @@ int run_openai_http_server(
                                      " (" + perr.message + ")"
                                : xe2::anthropic::prompt_too_long_message(perr.prompt_tokens, perr.context_limit))
                         : perr.message;
-                    send_anthropic_error(cfd, 400, msg, cfg.cors_origin, ctx_hdrs);
+                    send_anthropic_error(cfd, perr.vision_busy ? 503 : 400, msg, cfg.cors_origin, ctx_hdrs);
                     return;
                 }
                 if (count_only) {
@@ -3063,17 +3303,26 @@ int run_openai_http_server(
                     send_openai_error(cfd, 400, terr, "invalid_request_error", "", cfg.cors_origin);
                     return;
                 }
+                if (jbody.has("logit_bias")) chat_body.obj["logit_bias"] = std::move(jbody.obj.at("logit_bias"));
                 jbody = {};
                 if (!history.store) {
                     history.previous.reset();
                     std::vector<JsonVal>{}.swap(history.items);
                 }
                 log_warnings("responses", warnings);
+                Tokenizer::ChatEncoding capture;
+                Tokenizer::ChatReuse reuse;
+                if (history.prior_tokens) reuse.previous = &history.prior_tokens->encoding;
+                if (history.store && history_limits.token_cache_bytes) {
+                    reuse.capture = &capture;
+                    reuse.capture_limit = history_limits.token_cache_bytes;
+                }
                 PreparedChat prep;
                 PrepError perr;
                 if (!prepare_openai_request(cfg, tok, chat_body, /*is_chat=*/true, /*count_only=*/false, prep, perr,
                                             &structured_vocab_cache, /*allow_prompt_ids=*/true,
-                                            /*allow_empty_prompt=*/false)) {
+                                            /*allow_empty_prompt=*/false,
+                                            (reuse.previous || reuse.capture) ? &reuse : nullptr)) {
                     if (perr.context_overflow) {
                         send_openai_error(cfd, 400,
                                           perr.pool_limited ? perr.message
@@ -3081,10 +3330,13 @@ int run_openai_http_server(
                                           "invalid_request_error", "context_length_exceeded", cfg.cors_origin,
                                           build_context_headers(compute_context_budget(cfg), perr.prompt_tokens));
                     } else {
-                        send_openai_error(cfd, 400, perr.message, "invalid_request_error", "", cfg.cors_origin);
+                        send_openai_error(cfd, perr.vision_busy ? 503 : 400, perr.message,
+                                          perr.vision_busy ? "server_error" : "invalid_request_error", "", cfg.cors_origin);
                     }
                     return;
                 }
+                if (reuse.previous || reuse.capture)
+                    response_history.stage_tokens(history, std::move(capture), reuse.reused_tokens);
                 chat_body = {};
                 const bool stream = prep.stream;
                 xe2::responses::ResponseAssembler asm_resp(random_response_id(), cfg.model_id,
@@ -3142,15 +3394,19 @@ int run_openai_http_server(
                     usage.reasoning_tokens = std::min(usage.completion_tokens,
                         (int)tok.encode(gen.full_reasoning, /*add_bos=*/false, /*allow_special=*/false).size());
                 }
-                const bool truncated = (gen.stats.finish_reason == "length");
+                std::string inc_reason;
+                if (gen.stats.finish_reason == "length") inc_reason = "max_output_tokens";
+                else if (gen.stats.finish_reason == "tool_loop" || gen.stats.finish_reason == "repetition" ||
+                         gen.stats.finish_reason == "timeout") inc_reason = gen.stats.finish_reason;
+                const bool incomplete = !inc_reason.empty();
                 const std::string timings = build_timings_json(gen.stats);
                 const std::string final_items = asm_resp.finish_items();
                 asm_resp.stored(response_history.remember(asm_resp.id(), std::move(history), asm_resp.output_items()));
                 if (stream) {
-                    send_str(cfd, final_items + asm_resp.finish(usage, truncated, timings));
+                    send_str(cfd, final_items + asm_resp.finish(usage, incomplete, timings, inc_reason));
                 } else {
                     const std::string json = asm_resp.response_json(
-                        truncated ? "incomplete" : "completed", &usage, truncated, timings);
+                        incomplete ? "incomplete" : "completed", &usage, incomplete, timings, inc_reason);
                     reused = send_http_json(cfd, 200, "OK", json,
                                             cfg.cors_origin, keep_alive,
                                             build_generation_headers(cfg, gen.stats, prep.greq.sampling)) && keep_alive;
@@ -3178,7 +3434,7 @@ int run_openai_http_server(
         xe2::run_http_connection(cfd, stop_requested,
             [&](int fd, HttpRequest& req, std::string& ra) {
                 return read_http_request(fd, req, ra, cfg.max_body_bytes, cfg.api_key,
-                                           ReadLimits{cfg.header_timeout_seconds, cfg.request_timeout_seconds});
+                                           ReadLimits{cfg.header_timeout_seconds, cfg.request_timeout_seconds}, residency);
             },
             handle_request, [&](int rc) {
             if (rc == 413) send_http_error(cfd, 413, "Payload Too Large", "Request exceeds size limit", cfg.cors_origin);
@@ -3235,6 +3491,7 @@ int run_openai_http_server(
     }
 
     ::close(srv_fd);
+    gpu_gate.shutdown();
     pool->stop();
     std::cout << "\n[http] Shutdown complete.\n" << std::flush;
     return 0;

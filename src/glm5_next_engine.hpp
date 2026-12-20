@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -100,7 +101,15 @@ public:
                 bool all_logits = false, bool skip_logits = false);
     int forward_stage(const std::vector<int32_t>& tokens, int start_pos, Glm5StageState* io,
                       std::vector<float>* logits, bool all_logits = false, bool skip_logits = false,
-                      const std::function<bool()>* abort_fn = nullptr);
+                      const std::function<bool()>* abort_fn = nullptr, bool skip_readback = false);
+    void forward_argmax_rows(const std::vector<int32_t>& tokens, int start_pos, Glm5StageState* io,
+                             std::vector<int>& out_argmax);
+    // Certified 2-stage GPU top-64 + exp-mass readback (516 B/row D2H vs 606 KB full-vocab D2H).
+    // Operates on the logits written by the most recent forward/forward_stage call on this stage.
+    bool has_gpu_topk64() const;
+    void read_top64_and_mass(float temperature, GpuTop64Mass& out);
+    void read_top64_and_mass_batch(int rows, float temperature, GpuTop64Mass* out);
+    void read_last_logits_row(int row, std::vector<float>& out);
     // Compact host-RAM checkpoint of the stage's recurrent/ring state (KDA states + conv rings, sparse indexer
     // partial tails, and layer-45 MTP hidden ring). Large sparse MLA KV and compressed indexer key tables stay
     // in VRAM at 0..pos-1 and are reused in place along the same token lineage.
@@ -145,6 +154,10 @@ public:
     int mtp_propose_sampled(const std::vector<int32_t>& hist, int pos, int k, const MtpSampleFn& sample_fn,
                             std::vector<int32_t>& out_drafts, std::vector<std::vector<int>>& out_q_ids,
                             std::vector<std::vector<float>>& out_q_probs);
+    int mtp_propose_sampled_topk(const std::vector<int32_t>& hist, int pos, int k, Sampler& sampler,
+                                 const SamplingParams& sp, std::vector<int32_t>& out_drafts,
+                                 std::vector<std::vector<int>>& out_q_ids,
+                                 std::vector<std::vector<float>>& out_q_probs);
     std::string mtp_stats() const;
     void prepare_prefill_rows(int rows);
     // Prefill scratch planning: whether `rows` fits in free VRAM plus a temporary loan of the
@@ -225,7 +238,20 @@ public:
     void restore_prefix_snapshot(const PrefixSnap& snap);
     // skip_logits: an intermediate prompt chunk (no LM head, returns -1); see Glm5NextModel::forward.
     int forward(const std::vector<int32_t>& tokens, int pos, std::vector<float>* logits = nullptr,
-                bool all_logits = false, bool skip_logits = false);
+                bool all_logits = false, bool skip_logits = false, bool skip_readback = false);
+    void forward_argmax_rows(const std::vector<int32_t>& tokens, int pos, std::vector<int>& out_argmax);
+    // Certified GPU top-64 + exp-mass readback & fast sampled decode/verify (516 B/row D2H, clean fallback).
+    bool has_gpu_topk64() const;
+    void read_top64_and_mass(float temperature, GpuTop64Mass& out);
+    void read_top64_and_mass_batch(int rows, float temperature, GpuTop64Mass* out);
+    void read_last_logits_row(int row, std::vector<float>& out);
+    int forward_sample_topk64(const std::vector<int32_t>& tokens, int pos, Sampler& sampler,
+                              const SamplingParams& sp, bool structured_active = false);
+    void forward_verify_dist_topk64(const std::vector<int32_t>& tokens, int pos, const int* drafts, int k,
+                                    const std::vector<std::vector<int>>& q_ids,
+                                    const std::vector<std::vector<float>>& q_probs,
+                                    Sampler& sampler, const SamplingParams& sp, const std::set<int>& eos_ids,
+                                    int& out_acc, int& out_bonus);
     void rollback(int keep_pos);
     void reset();
     const Glm5NextConfig& config() const;
@@ -238,6 +264,10 @@ public:
     int mtp_propose_sampled(const std::vector<int32_t>& hist, int pos, int k, const Glm5NextModel::MtpSampleFn& sample_fn,
                             std::vector<int32_t>& out_drafts, std::vector<std::vector<int>>& out_q_ids,
                             std::vector<std::vector<float>>& out_q_probs);
+    int mtp_propose_sampled_topk(const std::vector<int32_t>& hist, int pos, int k, Sampler& sampler,
+                                 const SamplingParams& sp, std::vector<int32_t>& out_drafts,
+                                 std::vector<std::vector<int>>& out_q_ids,
+                                 std::vector<std::vector<float>>& out_q_probs);
     std::string mtp_stats() const;
     std::string describe() const;
     std::string tier_stats() const;

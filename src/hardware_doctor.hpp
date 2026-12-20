@@ -6,6 +6,7 @@
 // Every Linux input root is injectable, so the complete diagnostic matrix is CPU-testable
 // against synthetic sysfs/procfs/dev fixtures without root, a GPU, or Level Zero.
 
+#include "device_topology.hpp"
 #include "hardware_policy.hpp"
 #include "json_mini.hpp"
 #include "version.hpp"
@@ -83,6 +84,7 @@ using ODirectProbe = std::function<bool(const std::string&, std::string&)>;
 using AccessProbe = std::function<bool(const std::string&)>; // read+write access to one device node
 using StorageTotalProbe = std::function<uint64_t(const std::string&)>; // total bytes of the filesystem at a path
 using HostReadProbe = std::function<double(int)>;             // measured host read GB/s with N threads, 0 = unavailable
+using TopologyProbe = std::function<std::vector<TopologyGpu>()>; // Level Zero ordinals, VRAM, bandwidth, displays and peers
 
 struct Options {
     FsRoots roots;
@@ -101,6 +103,7 @@ struct Options {
     AccessProbe access_probe;
     StorageTotalProbe storage_total_probe;
     HostReadProbe host_read_probe;
+    TopologyProbe topology_probe;
     std::string ngram_table;
     std::function<uint64_t(const std::string&)> block_size_probe;  // st_blksize, zero if unavailable
 };
@@ -322,6 +325,7 @@ struct GpuSysInfo {
     std::string card;
     fs::path card_path;
     fs::path device_path;
+    std::string bdf;                 // PCI domain:bus:device.function when sysfs resolves it
     uint32_t vendor = 0;
     uint32_t device = 0;
     std::string driver;
@@ -351,6 +355,9 @@ inline std::vector<GpuSysInfo> scan_intel_gpus(const std::string& sys_root) {
         g.card = name;
         g.card_path = ent.path();
         g.device_path = ent.path() / "device";
+        std::error_code canon_ec;
+        const fs::path canonical_device = fs::canonical(g.device_path, canon_ec);
+        if (!canon_ec) g.bdf = canonical_device.filename().string();
         if (!read_hex_file(g.device_path / "vendor", g.vendor)) continue;
         if (g.vendor != 0x8086U) continue;
         (void)read_hex_file(g.device_path / "device", g.device);
@@ -664,7 +671,8 @@ inline const std::vector<std::string>& required_kernel_stems() {
         "qwen4_moe_kernels", "qwen4_moe_kernels_decode128", "qwen4_i8_tiers", "qwen4_i8_tiers_decode128",
         "qwen4_multislot", "qwen4_exl3", "qwen4_exl3_decode128", "exl3_dense_prefill_l2",
         "glm5_next_ops", "glm5_next_ops_decode128", "deepseek_v41_ops", "deepseek_v41_ops_decode128",
-        "nemochonk_ops", "nemochonk_ops_decode128",
+        "nemochonk_ops", "nemochonk_ops_decode128", "nemochonk_exl3_ops",
+        "muse_glimmer_ops", "muse_glimmer_ops_decode128",
     };
     return stems;
 }
@@ -775,20 +783,54 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
     if (m.model_type.empty()) return m;
     known = true;
 
-    std::string quant;
-    std::ifstream qf(fs::path(dir) / "quantization_config.json");
-    if (qf) {
-        std::stringstream qb;
-        qb << qf.rdbuf();
-        JsonVal q;
-        if (JsonParser::try_parse_strict(qb.str(), q) && q.type == JsonVal::Object) quant = str_of(q, "quant_method");
+    std::string quant, quant_fmt, quant_algo;
+    auto inspect_quant_obj = [&](const JsonVal& q) {
+        if (q.type != JsonVal::Object) return;
+        if (quant.empty()) quant = str_of(q, "quant_method");
+        if (quant.empty()) quant = str_of(q, "quant_type");
+        if (quant.empty() && q.has("language_model") && q.at("language_model").type == JsonVal::Object)
+            quant = str_of(q.at("language_model"), "scheme");
+        if (quant_algo.empty()) quant_algo = str_of(q, "quant_algo");
+        if (quant_algo.empty() && q.has("quantization") && q.at("quantization").type == JsonVal::Object)
+            quant_algo = str_of(q.at("quantization"), "quant_algo");
+        if (quant_fmt.empty()) quant_fmt = str_of(q, "format");
+    };
+    for (const char* qname : {"quantization_config.json", "packed_quant_config.json", "hf_quant_config.json"}) {
+        std::ifstream qf(fs::path(dir) / qname);
+        if (!qf) continue;
+        std::stringstream qb; qb << qf.rdbuf(); JsonVal q;
+        if (JsonParser::try_parse_strict(qb.str(), q)) inspect_quant_obj(q);
+    }
+    if (cfg.has("quantization_config")) inspect_quant_obj(cfg.at("quantization_config"));
+    if (cfg.has("text_config") && cfg.at("text_config").type == JsonVal::Object &&
+        cfg.at("text_config").has("quantization_config")) {
+        inspect_quant_obj(cfg.at("text_config").at("quantization_config"));
     }
     const hwpolicy::Engine eng = hwpolicy::engine_from_model_type(m.model_type);
     if (quant == "exl3") m.format = hwpolicy::ModelFormat::Exl3Mul1;
     else if (quant == "fp8") m.format = hwpolicy::ModelFormat::Fp8;
     else if (quant == "mxfp4") m.format = hwpolicy::ModelFormat::Mxfp4;
-    else if (eng == hwpolicy::Engine::Qwen4Moe) m.format = hwpolicy::ModelFormat::XeBit;   // non-EXL3 Qwen4 checkpoints are XeBit
-    m.moe = eng != hwpolicy::Engine::Other || cfg.has("num_experts") || cfg.has("n_routed_experts") || cfg.has("num_local_experts");
+    else if (quant == "nvfp4" || quant_fmt.find("nvfp4") != std::string::npos ||
+             quant_algo.find("NVFP4") != std::string::npos || quant_algo.find("nvfp4") != std::string::npos)
+        m.format = hwpolicy::ModelFormat::Nvfp4;
+    else if (quant == "fractional_q4" || quant.rfind("fractional_q4 ", 0) == 0 || quant == "int4" || quant == "qat_int4" ||
+             (quant == "compressed-tensors" &&
+              (quant_fmt.find("int") != std::string::npos || quant_fmt.find("pack-quantized") != std::string::npos))) {
+        m.format = hwpolicy::ModelFormat::Int4;
+    } else if (eng == hwpolicy::Engine::Qwen4Moe) {
+        m.format = hwpolicy::ModelFormat::XeBit;   // non-EXL3 Qwen4 checkpoints are XeBit
+    } else if (eng == hwpolicy::Engine::MuseGlimmer && quant.empty() && quant_algo.empty()) {
+        std::string dt = str_of(cfg, "torch_dtype");
+        if (dt.empty()) dt = str_of(cfg, "dtype");
+        if (dt.empty() && cfg.has("text_config") && cfg.at("text_config").type == JsonVal::Object) {
+            dt = str_of(cfg.at("text_config"), "torch_dtype");
+            if (dt.empty()) dt = str_of(cfg.at("text_config"), "dtype");
+        }
+        if (dt == "bfloat16" || dt == "bf16") m.format = hwpolicy::ModelFormat::Bf16;
+    }
+    const bool moe_engine = (eng == hwpolicy::Engine::Qwen4Moe || eng == hwpolicy::Engine::DeepSeekV41 ||
+                             eng == hwpolicy::Engine::GlmFlash || eng == hwpolicy::Engine::NemoChonk);
+    m.moe = moe_engine || cfg.has("num_experts") || cfg.has("n_routed_experts") || cfg.has("num_local_experts");
 
     for (const auto& ent : fs::directory_iterator(dir, ec)) {
         if (ent.path().extension() == ".safetensors") m.weights_bytes += fs::file_size(ent.path(), ec);
@@ -800,6 +842,54 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
         m.cold_expert_bytes = m.weights_bytes - usable;
     }
     return m;
+}
+
+inline int nominal_gpu_gb(uint64_t vram_bytes) {
+    if (vram_bytes == 0) return 0;
+    static constexpr int sizes[] = {10, 12, 16, 24, 32, 48, 64};
+    const double gib = (double)vram_bytes / 1073741824.0;
+    int best = 0;
+    double best_dist = 1e100;
+    for (int s : sizes) {
+        const double d = std::abs((double)s - gib);
+        if (d < best_dist) { best_dist = d; best = s; }
+    }
+    return best;
+}
+
+// Informational mixed-rig topology recipe. `cards` uses Level Zero ordinals supplied by main;
+// it deliberately does not infer anything from DRM card numbering.
+inline void add_mixed_topology_check(Report& r, const std::vector<TopologyGpu>& cards) {
+    if (cards.size() < 3) return;
+    std::vector<TopologyGpu> ranked = topology_ranked(cards);
+    const int strongest = nominal_gpu_gb(ranked[0].vram_bytes);
+    const int weakest = nominal_gpu_gb(ranked.back().vram_bytes);
+    if (strongest == 0 || weakest == 0 || strongest == weakest) return;
+    size_t pair_end = 1;
+    while (pair_end < ranked.size() && nominal_gpu_gb(ranked[pair_end].vram_bytes) == strongest) ++pair_end;
+    if (pair_end < 2 || pair_end >= ranked.size()) return;   // need one matched pair plus at least one auxiliary card
+    std::vector<int> pair;
+    try {
+        pair = select_devices(cards, {}, 2, true);   // prefer the matched mutual-P2P pair, not merely the first two ranked cards
+    } catch (...) {
+        return;
+    }
+    if (pair.size() != 2) return;
+    const TopologyGpu& aux = ranked.back();
+    uint64_t nominal = 0;
+    for (const auto& g : cards) if (g.vram_bytes > 0) nominal += (uint64_t)nominal_gpu_gb(g.vram_bytes);
+    const std::string pair_ids = topology_ids(pair);
+    std::ostringstream detail;
+    detail << "Nominal pooled capacity: " << nominal << " GB across " << cards.size() << " GPUs. "
+           << "Keep the matched pair on the tensor-parallel endpoint and the auxiliary card free for a second serving lane.\n"
+           << "A. Unified heterogeneous pipeline\n"
+           << "  xe-serve serve --model \"$POOLED_MODEL\" --pp auto --devices all\n"
+           << "B. Dual-server split fleet (run separately)\n"
+           << "  xe-serve serve --model \"$FLAGSHIP_MODEL\" --tp 2 --devices " << pair_ids << " --port 8000\n"
+           << "  xe-serve serve --model \"$CODING_MODEL\" --devices " << aux.index << " --port 8001";
+    add_check(r, "gpu.mixed_topology", "gpu", Status::Pass,
+              "Mixed GPU host: matched pair " + pair_ids + " plus auxiliary GPU " + std::to_string(aux.index),
+              detail.str());
 }
 
 // Host topology for `serve --moe-cpu-cold auto`: CPU, memory and GPU facts from real /proc and /sys.
@@ -863,6 +953,14 @@ inline Report collect_report(const Options& input_opts) {
         add_check(r, "gpu.battlemage", "gpu", Status::Pass,
                   std::to_string(battlemage_count) + " Intel Arc Battlemage GPU" + (battlemage_count == 1 ? "" : "s") + " detected",
                   "Battlemage PCI IDs are visible in sysfs.");
+    }
+
+    if (opt.topology_probe) {
+        try {
+            add_mixed_topology_check(r, opt.topology_probe());
+        } catch (...) {
+            // Topology recipes are informational; the hard Level Zero visibility check below remains authoritative.
+        }
     }
 
     for (const auto& g : gpus) {
@@ -1589,7 +1687,7 @@ inline std::string usage() {
            "Diagnoses Intel Arc Battlemage Linux setup pitfalls: xe/i915 driver binding,\n"
            "render-node permissions, displays attached to the inference GPU (#29), PCIe link\n"
            "and Resizable BAR, power/thermal caps, host RAM/mmap/memlock hazards, model-disk\n"
-           "tier/free space/O_DIRECT, and the 99-file xe-serve kernel pack. It also reports CPU ISA,\n"
+           "tier/free space/O_DIRECT, and the xe-serve kernel pack. It also reports CPU ISA,\n"
            "cores, L3, host memory bandwidth, NVMe link generation, the --moe-cpu-cold decision and the\n"
            "recommended launch command for this GPU x RAM x CPU (--model <dir> tailors it to a checkpoint).\n"
            "Exit code is 1 when any check fails, otherwise 0 (warnings included).\n";
@@ -1616,7 +1714,8 @@ inline bool env_no_color(const EnvLookup& env) {
 }
 
 inline int run_doctor_subcommand(int argc, char** argv, const LevelZeroProbe& level_zero_probe,
-                                 std::string* captured_out = nullptr, std::string* captured_err = nullptr) {
+                                 std::string* captured_out = nullptr, std::string* captured_err = nullptr,
+                                 const TopologyProbe& topology_probe = {}) {
     auto emit_out = [&](const std::string& s) {
         if (captured_out) *captured_out += s;
         else { std::fputs(s.c_str(), stdout); std::fflush(stdout); }
@@ -1669,6 +1768,7 @@ inline int run_doctor_subcommand(int argc, char** argv, const LevelZeroProbe& le
 
     opt.kernel_dir = resolve_kernel_dir(kernel_arg);
     opt.level_zero_probe = level_zero_probe;
+    opt.topology_probe = topology_probe;
     opt.color = !no_color && !env_no_color(opt.env_lookup) && ::isatty(STDOUT_FILENO) != 0;
     const Report report = collect_report(opt);
     emit_out(opt.json ? report_json(report) : report_human(report, opt.color));

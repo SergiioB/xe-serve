@@ -141,7 +141,9 @@ static size_t probe_direct_align(int fd) {
 // destructor cancels its job and waits for finished before the Impl is destroyed.
 class DsEngramWorker {
 public:
-    DsEngramWorker() : thread_([this] { loop(); }) {}
+    DsEngramWorker() {
+        thread_ = std::thread([this] { loop(); });
+    }
     ~DsEngramWorker() {
         {
             std::lock_guard<std::mutex> g(m_);
@@ -182,11 +184,11 @@ private:
             }
         }
     }
-    std::thread thread_;
     std::mutex m_;
     std::condition_variable cv_;
     std::deque<std::function<void()>> queue_;
     bool stop_ = false;
+    std::thread thread_;
 };
 
 DsEngramStore::DsEngramStore(const std::vector<const SafetensorsStore*>& stores, const std::vector<std::string>& dirs,
@@ -526,8 +528,8 @@ struct DsEngramPrefetch::Impl {
                     {
                         std::lock_guard<std::mutex> g(m);
                         done[sl] = row0 + nrows;
+                        cv.notify_all();
                     }
-                    cv.notify_all();
                 }
                 if (store->io_stats()) {
                     const DsEngramIoTotals io = store->take_io_totals(L.li);
@@ -551,8 +553,8 @@ struct DsEngramPrefetch::Impl {
         {
             std::lock_guard<std::mutex> g(m);
             finished = true;
+            cv.notify_all();
         }
-        cv.notify_all();
     }
 };
 

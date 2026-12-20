@@ -5,6 +5,7 @@
 
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
+#include "muse_glimmer_config.hpp"
 #include "qwen4_exl3.hpp"
 #include "qwen4_ngram.hpp"
 #include "safetensors.hpp"
@@ -128,6 +129,62 @@ std::map<std::string, Group> tensor_groups(const SafetensorsStore& store) {
             }
         }
     }
+    // ModelOpt NVFP4: packed U8 weights (2 FP4 elems/byte) + weight_scale + weight_scale_2 (+ optional input_scale).
+    for (const auto& [name, t] : store.tensors()) {
+        if (components.contains(name) || !name.ends_with(".weight")) continue;
+        if (t.dtype != "U8" && t.dtype != "I8") continue;
+        const auto prefix = name.substr(0, name.size() - 7);
+        if (!store.has(prefix + ".weight_scale") || !store.has(prefix + ".weight_scale_2")) continue;
+        const double count = elements(t) * 2.0;
+        if (count < 1.0) continue;
+        Group& g = groups["NVFP4"];
+        add(g, t.nbytes, count);
+        components.insert(name);
+        for (const auto* suffix : {".weight_scale", ".weight_scale_2", ".input_scale"}) {
+            const auto part = prefix + suffix;
+            if (store.has(part)) {
+                add(g, store.get(part).nbytes, 0, 0);
+                components.insert(part);
+            }
+        }
+    }
+    // Muse Glimmer fractional_q4: packed 4-bit weights + float/bf16/f16 group scales.
+    for (const auto& [name, t] : store.tensors()) {
+        if (components.contains(name)) continue;
+        std::string prefix;
+        double pack_mul = 0.0;
+        if (name.ends_with(".qweight")) {
+            prefix = name.substr(0, name.size() - 8);
+            pack_mul = (t.dtype == "I32" || t.dtype == "U32") ? 8.0 : (t.dtype == "U8" || t.dtype == "I8") ? 2.0 : 0.0;
+        } else if (name.ends_with(".weight_packed")) {
+            prefix = name.substr(0, name.size() - 14);
+            pack_mul = (t.dtype == "I32" || t.dtype == "U32") ? 8.0 : (t.dtype == "U8" || t.dtype == "I8") ? 2.0 : 0.0;
+        } else if (name.ends_with(".weight") && (t.dtype == "U8" || t.dtype == "I8" || t.dtype == "I32" || t.dtype == "U32")) {
+            prefix = name.substr(0, name.size() - 7);
+            pack_mul = (t.dtype == "I32" || t.dtype == "U32") ? 8.0 : 2.0;
+        } else {
+            continue;
+        }
+        if (pack_mul <= 0.0) continue;
+        const std::string s1 = prefix + ".scales";
+        const std::string s2 = prefix + ".weight_scale";
+        const std::string scale_key = store.has(s1) ? s1 : (store.has(s2) ? s2 : std::string());
+        if (scale_key.empty()) continue;
+        const auto& sc = store.get(scale_key);
+        if (sc.dtype != "BF16" && sc.dtype != "F16" && sc.dtype != "F32") continue;
+        const double count = elements(t) * pack_mul;
+        if (count < 1.0) continue;
+        Group& g = groups["fractional_q4"];
+        add(g, t.nbytes, count);
+        components.insert(name);
+        for (const auto* suffix : {".scales", ".weight_scale", ".zeros", ".weight_zero_point"}) {
+            const auto part = prefix + suffix;
+            if (store.has(part)) {
+                add(g, store.get(part).nbytes, 0, 0);
+                components.insert(part);
+            }
+        }
+    }
     for (const auto& [name, t] : store.tensors()) {
         if (!components.contains(name)) add(groups[plain_dtype(t)], t.nbytes, elements(t));
     }
@@ -162,7 +219,15 @@ struct Vram {
     double tp2_per_gpu;
 };
 
-Vram estimate(const JsonVal& text, bool qwen4, double weights, unsigned context) {
+Vram estimate(const JsonVal& text, bool qwen4, double weights, unsigned context, const MuseGlimmerConfig* muse = nullptr) {
+    if (muse) {
+        const double swa_ctx = std::min<double>(context, (double)muse->sliding_window);
+        const double eff_tokens = (double)muse->num_global_layers() * (double)context +
+                                  (double)muse->num_swa_layers() * swa_ctx;
+        const double kv = 4.0 * muse->head_dim * muse->num_key_value_heads * eff_tokens / gib;
+        const double tp_kv = 4.0 * muse->head_dim * std::ceil((double)muse->num_key_value_heads / 2.0) * eff_tokens / gib;
+        return {context, weights + kv + 1.0, weights * 0.60 + tp_kv + 1.0};
+    }
     const double layers = size_field(text, "num_hidden_layers");
     const double heads = size_field(text, "num_attention_heads");
     const double head_dim = size_field(text, "head_dim", heads ? size_field(text, "hidden_size") / heads : 0);
@@ -221,10 +286,32 @@ void inspect_checkpoint(const std::string& model_dir, bool verify_hashes, bool j
         }
         exl3_quant_storage.obj["had_block"] = mk_num(128.0);
     }
+    const auto& type = config.has("model_type") ? config.at("model_type") : field(text, "model_type");
+    const bool is_muse = (type.str == "muse_glimmer" || type.str == "muse_glimmer_text");
+    MuseGlimmerConfig muse_cfg;
+    JsonVal muse_quant_storage;
+    if (is_muse) {
+        muse_cfg = MuseGlimmerConfig::from_dir(model_dir);
+        muse_quant_storage.type = JsonVal::Object;
+        auto mk_str = [](std::string s) {
+            JsonVal v;
+            v.type = JsonVal::String;
+            v.str = std::move(s);
+            return v;
+        };
+        const std::string fmt_name = muse_quant_format_name(muse_cfg.quant_format);
+        const std::string method = (muse_cfg.quant_format == MuseQuantFormat::FRACTIONAL_Q4) ? "fractional_q4"
+                                 : (muse_cfg.quant_format == MuseQuantFormat::NVFP4)         ? "modelopt"
+                                 : (muse_cfg.quant_format == MuseQuantFormat::EXL3_MUL1)     ? "exl3"
+                                                                                              : "bf16";
+        muse_quant_storage.obj["quant_method"] = mk_str(method);
+        muse_quant_storage.obj["format_version"] = mk_str(fmt_name);
+        muse_quant_storage.obj["tier"] = mk_str(fmt_name);
+    }
     const auto& quant = is_exl3 ? exl3_quant_storage
+                      : is_muse ? muse_quant_storage
                                 : (config.has("quantization_config") ? config.at("quantization_config")
                                                                      : field(text, "quantization_config"));
-    const auto& type = config.has("model_type") ? config.at("model_type") : field(text, "model_type");
     SafetensorsStore store;
     if (fs::exists(dir / "model.safetensors.index.json")) {
         store.open_dir(model_dir);
@@ -264,6 +351,22 @@ void inspect_checkpoint(const std::string& model_dir, bool verify_hashes, bool j
     } else {
         out << "Architecture: " << type.str << '\n';
         for (const char* key : keys) out << key << ": " << json_stringify(field(quant, key)) << '\n';
+        if (is_muse) {
+            out << "Quant format: " << muse_quant_format_name(muse_cfg.quant_format);
+            if (muse_cfg.weight_group_size > 0) out << " (group_size=" << muse_cfg.weight_group_size << ")";
+            out << '\n';
+            const int n_swa = muse_cfg.num_swa_layers();
+            const int n_glob = muse_cfg.num_global_layers();
+            const int n_nope = muse_cfg.num_nope_layers();
+            out << "Layers: " << muse_cfg.num_hidden_layers << " total (" << n_swa << " SWA [window="
+                << muse_cfg.sliding_window << "], " << n_glob << " Global";
+            if (n_nope == n_glob && n_nope > 0) out << " NoPE";
+            else if (n_nope > 0) out << ", " << n_nope << " NoPE";
+            out << ")\n";
+            out << "KV geometry: " << muse_cfg.num_attention_heads << " Q heads, "
+                << muse_cfg.num_key_value_heads << " KV heads, head_dim=" << muse_cfg.head_dim << '\n';
+            out << "Vision tower: " << (muse_cfg.has_vision ? "present" : "absent") << '\n';
+        }
         out << "\nFormat\tTensors\tGiB\n";
     }
     bool comma = false;
@@ -284,13 +387,32 @@ void inspect_checkpoint(const std::string& model_dir, bool verify_hashes, bool j
         } else out << name << ": " << format << " (host-resident)\n";
         comma = true;
     }
-    if (json) out << "},\"vram_estimates\":[";
-    else out << "\nEstimated BF16 KV/weights/working VRAM\n"
-             << "Context\tGiB\tB50 16\tB60 24\tB70 32\t2x B70 (GiB/GPU)\n";
+    if (json) {
+        out << "}";
+        if (is_muse) {
+            out << ",\"muse_glimmer\":{"
+                << "\"quant_format\":" << json_escape(muse_quant_format_name(muse_cfg.quant_format))
+                << ",\"weight_group_size\":" << muse_cfg.weight_group_size
+                << ",\"num_hidden_layers\":" << muse_cfg.num_hidden_layers
+                << ",\"num_swa_layers\":" << muse_cfg.num_swa_layers()
+                << ",\"num_global_layers\":" << muse_cfg.num_global_layers()
+                << ",\"num_nope_layers\":" << muse_cfg.num_nope_layers()
+                << ",\"sliding_window\":" << muse_cfg.sliding_window
+                << ",\"num_attention_heads\":" << muse_cfg.num_attention_heads
+                << ",\"num_key_value_heads\":" << muse_cfg.num_key_value_heads
+                << ",\"head_dim\":" << muse_cfg.head_dim
+                << ",\"has_vision\":" << (muse_cfg.has_vision ? "true" : "false")
+                << "}";
+        }
+        out << ",\"vram_estimates\":[";
+    } else {
+        out << "\nEstimated BF16 KV/weights/working VRAM\n"
+            << "Context\tGiB\tB50 16\tB60 24\tB70 32\t2x B70 (GiB/GPU)\n";
+    }
     comma = false;
     for (unsigned context : {8192u, 32768u, 131072u, 262144u}) {
         const bool qwen4 = type.str.starts_with("qwen4");
-        const auto e = estimate(text, qwen4, bytes / gib, context);
+        const auto e = estimate(text, qwen4, bytes / gib, context, is_muse ? &muse_cfg : nullptr);
         const auto fit = [&](double used, int capacity) { return used == 0 ? "null" : used <= capacity ? "true" : "false"; };
         const auto word = [&](double used, int capacity) { return used == 0 ? "unknown" : used <= capacity ? "fits" : "over"; };
         if (json) {

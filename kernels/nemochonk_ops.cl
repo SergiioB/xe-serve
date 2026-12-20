@@ -1022,11 +1022,11 @@ kernel void nc_bf16_xmx_gemm_nt(
     #define NC_NT256_ST_COL(HAS, NOFF, R0, V) { \
         if (HAS) { \
             const int ncol = n0 + (NOFF); \
-            ushort8 outv; \
+            ushort outv[8]; \
             _Pragma("unroll") \
             for (int r = 0; r < 8; ++r) outv[r] = intel_convert_bfloat16_as_ushort((V)[r]); \
             if (aligned_pitch && (ncol + 16 <= N) && ((R0) + 8 <= M)) { \
-                intel_sub_group_2d_block_write_16b_8r16x1c((global void*)C, c_pitch, M, c_pitch, (int2)(c_col_off + ncol, (R0)), (private ushort*)&outv); \
+                intel_sub_group_2d_block_write_16b_8r16x1c((global void*)C, c_pitch, M, c_pitch, (int2)(c_col_off + ncol, (R0)), outv); \
             } else if (ncol + lane < N) { \
                 _Pragma("unroll") \
                 for (int r = 0; r < 8; ++r) { \
@@ -2356,13 +2356,13 @@ kernel void nc_gdp_wy_prep_c16(
                 acc = intel_sub_group_bf16_bf16_matrix_mad_k16(q_a[kb], bk, acc);
             }
             const float gj = G_sub[jj];
-            ushort8 qko;
+            ushort qko[8];
             #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 const int tt = t_base + r;
                 qko[r] = (tt < L && jj <= 3 * tt + 2) ? nc_f2bf(native_exp2((G_tok[tt] - gj) * kLog2E) * acc[r]) : (ushort)0;
             }
-            intel_sub_group_2d_block_write_16b_8r16x1c((global void*)qk_base, 48 * 2, 16, 48 * 2, (int2)(jb * 16, t_base), (private ushort*)&qko);
+            intel_sub_group_2d_block_write_16b_8r16x1c((global void*)qk_base, 48 * 2, 16, 48 * 2, (int2)(jb * 16, t_base), qko);
         }
     }
 
@@ -2508,10 +2508,10 @@ kernel void nc_gdp_wy_prep_c16(
             }
             acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a_tw[jb], as_int8(vload8(0, bp)), acc);
         }
-        ushort8 wo;
+        ushort wo[8];
         #pragma unroll
         for (int r = 0; r < 8; ++r) wo[r] = (i0 + r < B_eff) ? nc_f2bf(acc[r]) : (ushort)0;
-        intel_sub_group_2d_block_write_16b_8r16x1c((global void*)w_base, 128 * 2, 48, 128 * 2, (int2)(db * 16, i0), (private ushort*)&wo);
+        intel_sub_group_2d_block_write_16b_8r16x1c((global void*)w_base, 128 * 2, 48, 128 * 2, (int2)(db * 16, i0), wo);
     }
     global ushort* u_base = wy_u + ((long)h * n_chunks + c) * (48L * 64L);
     for (int db = 0; db < 4; ++db) {
@@ -2526,10 +2526,10 @@ kernel void nc_gdp_wy_prep_c16(
             }
             acc = intel_sub_group_bf16_bf16_matrix_mad_k16(a_tu[jb], as_int8(vload8(0, bp)), acc);
         }
-        ushort8 uo;
+        ushort uo[8];
         #pragma unroll
         for (int r = 0; r < 8; ++r) uo[r] = (i0 + r < B_eff) ? nc_f2bf(acc[r]) : (ushort)0;
-        intel_sub_group_2d_block_write_16b_8r16x1c((global void*)u_base, 64 * 2, 48, 64 * 2, (int2)(db * 16, i0), (private ushort*)&uo);
+        intel_sub_group_2d_block_write_16b_8r16x1c((global void*)u_base, 64 * 2, 48, 64 * 2, (int2)(db * 16, i0), uo);
     }
 }
 
@@ -3427,10 +3427,10 @@ kernel void nc_mxfp4_moe_w1_grouped_bf16(
         const bool pitch_ok = ((h_pitch & 15) == 0);
         #define NC_W1_ST_COL(NOFF, COL, R0, V) { \
             if (pitch_ok && (n0_base + (NOFF) + 16 <= N_inter) && ((R0) + 8 <= np)) { \
-                ushort8 outv; \
+                ushort outv[8]; \
                 _Pragma("unroll") \
                 for (int r = 0; r < 8; ++r) outv[r] = nc_clamped_relu2_fast((V)[r], clamp_scale, inv_clamp_scale); \
-                intel_sub_group_2d_block_write_16b_8r16x1c((global void*)h_base, h_pitch, np, h_pitch, (int2)(n0_base + (NOFF), (R0)), (private ushort*)&outv); \
+                intel_sub_group_2d_block_write_16b_8r16x1c((global void*)h_base, h_pitch, np, h_pitch, (int2)(n0_base + (NOFF), (R0)), outv); \
             } else if ((COL) < N_inter) { \
                 _Pragma("unroll") \
                 for (int r = 0; r < 8; ++r) \
@@ -3624,10 +3624,10 @@ kernel void nc_mxfp4_moe_w1_grouped_dyn(
         const bool pitch_ok = ((h_pitch & 15) == 0);
         #define NC_W1D_ST_COL(NOFF, COL, R0, V) { \
             if (pitch_ok && (n0_base + (NOFF) + 16 <= N_inter) && ((R0) + 8 <= np)) { \
-                ushort8 outv; \
+                ushort outv[8]; \
                 _Pragma("unroll") \
                 for (int r = 0; r < 8; ++r) outv[r] = nc_clamped_relu2_fast((V)[r], clamp_scale, inv_clamp_scale); \
-                intel_sub_group_2d_block_write_16b_8r16x1c((global void*)h_base, h_pitch, np, h_pitch, (int2)(n0_base + (NOFF), (R0)), (private ushort*)&outv); \
+                intel_sub_group_2d_block_write_16b_8r16x1c((global void*)h_base, h_pitch, np, h_pitch, (int2)(n0_base + (NOFF), (R0)), outv); \
             } else if ((COL) < N_inter) { \
                 _Pragma("unroll") \
                 for (int r = 0; r < 8; ++r) \

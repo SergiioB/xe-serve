@@ -121,6 +121,7 @@ struct NemoChonkConfig {
     bool router_bias_on_logits = false; // true = "logit" (Flash), false = "score" (Nano)
     std::string experts_fake_quant;
     bool packed_mxfp4_routed_experts = false;
+    bool exl3_mul1 = false; // EXL3 mul1 checkpoint in the Hugging Face layout (nemochonk_exl3.hpp)
 
     // Optional FP8 quantization metadata (present on Nano, absent on Flash)
     bool has_fp8_qscales_config = false;
@@ -155,11 +156,126 @@ struct NemoChonkConfig {
                j.at("residual").type == JsonVal::Object && j.at("residual").has("wide_residual");
     }
 
+    // EXL3 conversions carry the Hugging Face layout (config.json, per-tensor trellis) instead of params.json.
+    static bool is_hf_exl3_json(const std::string& json_text) {
+        JsonVal j;
+        if (!JsonParser::try_parse_strict(json_text, j) || j.type != JsonVal::Object) return false;
+        return j.has("model_type") && j.at("model_type").type == JsonVal::String && j.at("model_type").str == "nemochonk" &&
+               j.has("text_config") && j.has("quantization_config") &&
+               j.at("quantization_config").type == JsonVal::Object && j.at("quantization_config").has("quant_method") &&
+               j.at("quantization_config").at("quant_method").type == JsonVal::String &&
+               j.at("quantization_config").at("quant_method").str == "exl3";
+    }
+
+    static std::string read_text(const std::string& path) {
+        std::ifstream ifs(path);
+        if (!ifs) return {};
+        return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    }
+
     static bool is_nemochonk_dir(const std::string& model_dir) {
         std::ifstream ifs(model_dir + "/params.json");
-        if (!ifs) return false;
+        if (!ifs) return is_hf_exl3_json(read_text(model_dir + "/config.json"));
         std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
         return is_nemochonk_params_json(txt);
+    }
+
+    static NemoChonkConfig from_dir(const std::string& model_dir) {
+        if (std::ifstream(model_dir + "/params.json")) return from_file(model_dir + "/params.json");
+        return from_hf_exl3_text(read_text(model_dir + "/config.json"));
+    }
+
+    // Hugging Face config.json of an EXL3 conversion. Values the HF config does not carry are fixed by the reference
+    // implementation (NoPE, Mamba2-style output gate, softplus decay, sigmoid scores renormalised over the top-k).
+    static NemoChonkConfig from_hf_exl3_text(const std::string& json_text) {
+        if (!is_hf_exl3_json(json_text)) throw std::runtime_error("NemoChonk: neither params.json nor an EXL3 config.json");
+        JsonVal root;
+        (void)JsonParser::try_parse_strict(json_text, root);
+        if (!root.at("quantization_config").has("codebook") || root.at("quantization_config").at("codebook").type != JsonVal::String ||
+            root.at("quantization_config").at("codebook").str != "mul1") {
+            throw std::runtime_error("NemoChonk: only the EXL3 mul1 codebook is supported");
+        }
+        const JsonVal& t = root.at("text_config");
+        auto num = [&](const char* k) -> double {
+            if (!t.has(k) || t.at(k).type != JsonVal::Number)
+                throw std::runtime_error(std::string("NemoChonk: config.json text_config lacks numeric '") + k + "'");
+            return t.at(k).num;
+        };
+        auto i = [&](const char* k) { return (int)num(k); };
+        auto f = [&](const char* k) { return (float)num(k); };
+        auto b = [&](const char* k) -> bool {
+            if (!t.has(k) || t.at(k).type != JsonVal::Bool)
+                throw std::runtime_error(std::string("NemoChonk: config.json text_config lacks bool '") + k + "'");
+            return t.at(k).b;
+        };
+        auto s = [&](const char* k) -> std::string {
+            if (!t.has(k) || t.at(k).type != JsonVal::String)
+                throw std::runtime_error(std::string("NemoChonk: config.json text_config lacks string '") + k + "'");
+            return t.at(k).str;
+        };
+        NemoChonkConfig c;
+        c.exl3_mul1 = true;
+        c.dim = i("hidden_size");
+        c.hybrid_layer_pattern = s("hybrid_layer_pattern");
+        c.n_sublayers = (int)c.hybrid_layer_pattern.size();
+        c.head_dim = i("head_dim");
+        c.hidden_dim = i("intermediate_size");
+        c.n_heads = i("num_attention_heads");
+        c.n_kv_heads = i("num_key_value_heads");
+        c.norm_eps = f("rms_norm_eps");
+        c.vocab_size = i("vocab_size");
+        c.tied_embeddings = b("tie_word_embeddings");
+        c.max_position_embeddings = i("max_position_embeddings");
+        c.unemb_logits_in_fp32 = b("unemb_logits_in_fp32");
+        c.nope = "nope";
+        c.ffn_type = s("ffn_type");
+        c.squared_relu_tanh_clamp_scale = f("squared_relu_tanh_clamp_scale");
+        c.gdp_n_qk_heads = i("gdp_n_qk_heads");
+        c.gdp_n_v_heads = i("gdp_n_v_heads");
+        c.gdp_qk_head_dim = i("gdp_qk_head_dim");
+        c.gdp_v_head_dim = i("gdp_v_head_dim");
+        c.gdp_conv_kernel = i("gdp_conv_kernel_size");
+        c.gdp_num_householder = i("gdp_num_householder");
+        c.gdp_output_gate = "mamba2";
+        c.gdp_decay_activation = "softplus";
+        if (t.has("gdp_decay_lower_bound") && t.at("gdp_decay_lower_bound").type == JsonVal::Number) {
+            c.gdp_has_decay_lower_bound = true;
+            c.gdp_decay_lower_bound = f("gdp_decay_lower_bound");
+        }
+        c.num_residuals = i("wide_residual_num_streams");
+        c.wide_residual_max_forget = f("wide_residual_max_forget");
+        c.dsa_topk = i("dsa_topk");
+        c.dsa_n_heads = i("dsa_n_heads");
+        c.dsa_head_dim = i("dsa_head_dim");
+        c.dsa_match_nope = true;
+        c.dsa_norm_eps = f("dsa_norm_eps");
+        c.num_experts = i("moe_num_experts");
+        c.num_experts_per_tok = i("moe_num_experts_per_tok");
+        c.num_shared_experts = i("moe_num_shared_experts");
+        c.expert_latent_dim = i("moe_expert_latent_dim");
+        c.expert_latent_rms_norm = b("moe_expert_latent_rms_norm");
+        c.shortcut_moe_pos1 = b("moe_shortcut_pos1");
+        c.expert_hidden_dim = i("moe_expert_hidden_dim");
+        c.routed_scale = f("moe_routed_scale");
+        c.renorm_strategy = "NORMALIZED_SIGMOID";
+        const std::string bias_space = s("moe_router_bias_space");
+        if (bias_space != "logit" && bias_space != "score")
+            throw std::runtime_error("NemoChonk: unsupported moe_router_bias_space '" + bias_space + "'");
+        c.router_bias_on_logits = (bias_space == "logit");
+        c.experts_fake_quant = "exl3";
+        c.mtp_n_layers = i("mtp_num_hidden_layers");
+        c.mtp_depth = i("mtp_depth");
+        c.has_mtp = (c.mtp_n_layers > 0 && c.mtp_depth > 0);
+        c.mtp_is_moe = b("mtp_is_moe");
+        c.mtp_shortcut_moe = b("mtp_shortcut_moe");
+        c.mtp_norm_strategy = s("mtp_norm_strategy");
+        c.mtp_dsa_topk = i("mtp_dsa_topk");
+        c.mtp_dsa_n_heads = i("mtp_dsa_n_heads");
+        c.mtp_dsa_head_dim = i("mtp_dsa_head_dim");
+        c.mtp_dsa_norm_eps = f("mtp_dsa_norm_eps");
+        c.parse_blocks();
+        c.validate();
+        return c;
     }
 
     static NemoChonkConfig from_file(const std::string& params_json_path) {
@@ -402,7 +518,9 @@ struct NemoChonkConfig {
             throw std::runtime_error("NemoChonk: MoE latent/hidden dims must be multiples of 32");
         if (!expert_latent_rms_norm || renorm_strategy != "NORMALIZED_SIGMOID")
             throw std::runtime_error("NemoChonk: MoE requires expert_latent_rms_norm=true and NORMALIZED_SIGMOID");
-        if (experts_fake_quant != "mxfp4" || !packed_mxfp4_routed_experts)
+        if (exl3_mul1 && ((expert_latent_dim % 128) != 0 || (expert_hidden_dim % 128) != 0))
+            throw std::runtime_error("NemoChonk: EXL3 experts need latent/hidden dims that are multiples of 128");
+        if (!exl3_mul1 && (experts_fake_quant != "mxfp4" || !packed_mxfp4_routed_experts))
             throw std::runtime_error("NemoChonk: routed experts must be packed MXFP4 (PackMxfp4RoutedExperts=true)");
         if (has_mtp) {
             if (mtp_n_layers != 1 || mtp_depth < 1 || !mtp_is_moe || mtp_norm_strategy != "megatron")
@@ -518,7 +636,7 @@ inline NemoChonkSchemaReport nemochonk_validate_schema(const NemoChonkConfig& cf
                 check_t(fp + "shared_experts.w2.weight", "BF16", {cfg.dim, cfg.expert_hidden_dim}, false, false, true);
                 check_opt_qscale(fp + "shared_experts.w1", cfg.expert_hidden_dim, cfg.dim);
                 check_opt_qscale(fp + "shared_experts.w2", cfg.dim, cfg.expert_hidden_dim);
-                for (int e = 0; e < cfg.num_experts; ++e) {
+                for (int e = 0; e < (cfg.exl3_mul1 ? 0 : cfg.num_experts); ++e) {  // EXL3: nemochonk_exl3.hpp
                     const std::string ep = fp + "experts." + std::to_string(e) + ".";
                     check_t(ep + "w1.weight", "U8", {cfg.expert_hidden_dim, cfg.expert_latent_dim / 2}, false, true);
                     check_t(ep + "w1.weight_scale", "U8", {cfg.expert_hidden_dim, cfg.expert_latent_dim / 32}, false, true);
@@ -557,7 +675,7 @@ inline NemoChonkSchemaReport nemochonk_validate_schema(const NemoChonkConfig& cf
         check_t(mp + "routed_expert_up_proj.weight", "BF16", {cfg.dim, cfg.expert_latent_dim}, true, false, true);
         check_t(mp + "shared_experts.w1.weight", "BF16", {cfg.expert_hidden_dim, cfg.dim}, true, false, true);
         check_t(mp + "shared_experts.w2.weight", "BF16", {cfg.dim, cfg.expert_hidden_dim}, true, false, true);
-        for (int e = 0; e < cfg.num_experts; ++e) {
+        for (int e = 0; e < (cfg.exl3_mul1 ? 0 : cfg.num_experts); ++e) {  // EXL3: nemochonk_exl3.hpp
             const std::string ep = mp + "experts." + std::to_string(e) + ".";
             check_t(ep + "w1.weight", "U8", {cfg.expert_hidden_dim, cfg.expert_latent_dim / 2}, true, true);
             check_t(ep + "w1.weight_scale", "U8", {cfg.expert_hidden_dim, cfg.expert_latent_dim / 32}, true, true);

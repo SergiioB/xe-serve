@@ -17,17 +17,35 @@ namespace xe2 {
 // (stage bytes / usable[s]). Every stage then fills the same fraction of its own card, so a 30.3 GiB and a 22.5 GiB card split
 // the model 57 : 43. `front_extra` / `back_extra` are the VRAM bytes only the first / last stage hold (lm_head, final mixer).
 // Returns usable.size() + 1 layer boundaries: stage s owns [b[s], b[s + 1]). Ties take the earliest cut, so it is deterministic.
+// A complete positive `bandwidth` vector switches the DP to the fit-dominant latency/capacity cost used by topology-aware
+// `--pp auto`; empty or unknown bandwidth preserves the original fill-only objective.
 inline std::vector<int> pp_capacity_bounds(const std::vector<uint64_t>& layer_bytes, uint64_t front_extra, uint64_t back_extra,
-                                           const std::vector<uint64_t>& usable) {
+                                           const std::vector<uint64_t>& usable, const std::vector<int>& bandwidth = {}) {
     const int L = (int)layer_bytes.size();
     const int pp = (int)usable.size();
     if (pp < 1 || pp > L) throw std::runtime_error("Fail-closed: --pp " + std::to_string(pp) + " needs 1.." + std::to_string(L) + " stages");
+    if (!bandwidth.empty() && (int)bandwidth.size() != pp)
+        throw std::runtime_error("Fail-closed: pipeline bandwidth vector size must match the stage count");
     for (uint64_t u : usable) if (u == 0) throw std::runtime_error("Fail-closed: a pipeline stage has no usable VRAM");
     std::vector<uint64_t> pre((size_t)L + 1, 0);
     for (int l = 0; l < L; ++l) pre[(size_t)l + 1] = pre[(size_t)l] + layer_bytes[(size_t)l];
-    auto cost = [&](int a, int b, int stage) -> double {   // fill fraction of layers [a, b) as stage `stage`
+    const uint64_t total_bytes = pre[(size_t)L] + front_extra + back_extra;
+    bool bandwidth_known = !bandwidth.empty() && total_bytes > 0;
+    uint64_t sum_bandwidth = 0;
+    if (bandwidth_known) {
+        for (int bw : bandwidth) {
+            if (bw <= 0) bandwidth_known = false;
+            else sum_bandwidth += (uint64_t)bw;
+        }
+    }
+    auto cost = [&](int a, int b, int stage) -> double {   // layers [a, b) as stage `stage`
         const uint64_t bytes = pre[(size_t)b] - pre[(size_t)a] + (stage == 0 ? front_extra : 0) + (stage == pp - 1 ? back_extra : 0);
-        return (double)bytes / (double)usable[(size_t)stage];
+        const double fill = (double)bytes / (double)usable[(size_t)stage];
+        if (!bandwidth_known) return fill;
+        if (fill > 1.0) return 2.0 + fill;   // fitting dominates latency/capacity balance
+        const double time = ((double)bytes / (double)bandwidth[(size_t)stage]) *
+                            ((double)sum_bandwidth / (double)total_bytes);
+        return 0.5 * (fill + time / (1.0 + time));
     };
     // best[k][i]: smallest possible fullest stage when the first i layers fill k stages.
     const double INF = 1e300;
@@ -76,12 +94,13 @@ struct PPCensus {
 struct PPDevice {
     int index = 0;            // Level Zero device index
     uint64_t vram_bytes = 0;  // total device memory (after any --vram-cap simulation)
+    int bandwidth_gbps = 0;   // nominal memory bandwidth, zero means unknown
 };
 
 enum class PPCacheMode { Auto, Off, On };   // --moe-cache-slots absent, off, N|auto
 
 struct PPPlan {
-    std::vector<int> devices;             // pipeline order (ascending device index)
+    std::vector<int> devices;             // pipeline order
     std::vector<int> bounds;              // devices.size() + 1 layer boundaries
     std::vector<uint64_t> stage_bytes;    // resident bytes each stage will hold (experts excluded when the cache is on)
     std::vector<uint64_t> stage_usable;   // VRAM each stage may use
@@ -102,9 +121,21 @@ inline uint64_t pp_usable_bytes(uint64_t vram_bytes) { return vram_bytes > kPPSt
 inline PPPlan pp_make_plan(const PPCensus& c, const std::vector<PPDevice>& devs, bool cache) {
     PPPlan p;
     p.devices.reserve(devs.size());
-    for (const auto& d : devs) { p.devices.push_back(d.index); p.stage_usable.push_back(pp_usable_bytes(d.vram_bytes)); }
+    std::vector<int> bandwidth;
+    bandwidth.reserve(devs.size());
+    for (const auto& d : devs) {
+        p.devices.push_back(d.index);
+        p.stage_usable.push_back(pp_usable_bytes(d.vram_bytes));
+        bandwidth.push_back(d.bandwidth_gbps);
+    }
     const std::vector<uint64_t> w = cache ? c.without_experts() : c.layer_bytes;
-    p.bounds = pp_capacity_bounds(w, c.front_extra, c.back_extra, p.stage_usable);
+    std::vector<uint64_t> dp_usable = p.stage_usable;
+    if (cache) {
+        for (uint64_t& u : dp_usable) {
+            if (u > kPPMinSlotRoomBytes) u -= kPPMinSlotRoomBytes;   // keep slot room out of the DP weight budget when possible
+        }
+    }
+    p.bounds = pp_capacity_bounds(w, c.front_extra, c.back_extra, dp_usable, bandwidth);
     const int n = p.pp();
     for (int k = 0; k < n; ++k) {
         uint64_t b = (k == 0 ? c.front_extra : 0) + (k == n - 1 ? c.back_extra : 0);
@@ -121,9 +152,46 @@ inline bool pp_plan_fits(const PPPlan& p, uint64_t room) {
     return true;
 }
 
+inline bool pp_device_stronger(const PPDevice& a, const PPDevice& b) {
+    if (a.vram_bytes != b.vram_bytes) return a.vram_bytes > b.vram_bytes;
+    if (a.bandwidth_gbps != b.bandwidth_gbps) return a.bandwidth_gbps > b.bandwidth_gbps;
+    return a.index < b.index;
+}
+
+// Pipeline order for a selected set. Unknown bandwidth keeps the legacy ordinal order.
+// When every card reports bandwidth, the two strongest cards close the pipeline ends and
+// the strongest sits at the heavier end extra (normally the lm_head end); homogeneous
+// rigs retain ascending ordinals so their plans stay stable across reboots.
+inline std::vector<PPDevice> pp_pipeline_order(std::vector<PPDevice> pick, const PPCensus& c) {
+    std::sort(pick.begin(), pick.end(), [](const PPDevice& a, const PPDevice& b) { return a.index < b.index; });
+    if (pick.size() < 2) return pick;
+    bool bandwidth_known = true;
+    for (const auto& d : pick) bandwidth_known = bandwidth_known && d.bandwidth_gbps > 0;
+    if (!bandwidth_known) return pick;
+    bool homogeneous = true;
+    for (size_t i = 1; i < pick.size(); ++i) {
+        homogeneous = homogeneous && pick[i].vram_bytes == pick[0].vram_bytes &&
+                      pick[i].bandwidth_gbps == pick[0].bandwidth_gbps;
+    }
+    if (homogeneous) return pick;
+    std::stable_sort(pick.begin(), pick.end(), pp_device_stronger);
+    std::vector<PPDevice> out;
+    out.reserve(pick.size());
+    const bool strongest_at_back = c.back_extra >= c.front_extra;
+    if (pick.size() == 2) {
+        out.push_back(pick[strongest_at_back ? 1 : 0]);
+        out.push_back(pick[strongest_at_back ? 0 : 1]);
+        return out;
+    }
+    out.push_back(pick[strongest_at_back ? 1 : 0]);
+    for (size_t i = 2; i < pick.size(); ++i) out.push_back(pick[i]);
+    out.push_back(pick[strongest_at_back ? 0 : 1]);
+    return out;
+}
+
 // Picks the topology for `--pp auto` over the candidate GPUs `pool`:
 //   1. The whole model fits on one GPU (the one with the most VRAM): pp = 1.
-//   2. Otherwise the fewest GPUs that hold it resident: the k largest cards, in device order, split by usable VRAM.
+//   2. Otherwise the fewest GPUs that hold it resident: the k largest cards, split by usable VRAM.
 //   3. Otherwise every candidate GPU runs a stage and the routed experts stream through the VRAM slot cache, unless the user
 //      set `--moe-cache-slots off` (then it fails closed). An explicit cache request skips step 2 and uses every candidate.
 // `cache == On` keeps the user's cache setting on every path. Resident and fully-resident-on-one-card choices never turn it on.
@@ -136,9 +204,9 @@ inline PPPlan pp_auto_plan(const PPCensus& c, std::vector<PPDevice> pool, PPCach
         if (pool[i].index == pool[i - 1].index) throw std::runtime_error("Fail-closed: --devices lists a GPU twice");
     pool.erase(std::remove_if(pool.begin(), pool.end(), [](const PPDevice& d) { return pp_usable_bytes(d.vram_bytes) == 0; }), pool.end());
     if (pool.empty()) throw std::runtime_error("Fail-closed: no selected GPU has VRAM beyond the per-stage reserve");
-    // Candidates by capacity: largest first, lower index on ties.
+    // Candidates by capacity, then bandwidth, lower index on ties.
     std::vector<PPDevice> by_size = pool;
-    std::stable_sort(by_size.begin(), by_size.end(), [](const PPDevice& a, const PPDevice& b) { return a.vram_bytes > b.vram_bytes; });
+    std::stable_sort(by_size.begin(), by_size.end(), pp_device_stronger);
     const uint64_t total = c.resident_total();
     if (total <= pp_usable_bytes(by_size[0].vram_bytes)) {
         PPPlan p;
@@ -154,7 +222,7 @@ inline PPPlan pp_auto_plan(const PPCensus& c, std::vector<PPDevice> pool, PPCach
     if (mode != PPCacheMode::On) {
         for (int k = 2; k <= max_k; ++k) {
             std::vector<PPDevice> pick(by_size.begin(), by_size.begin() + k);
-            std::sort(pick.begin(), pick.end(), [](const PPDevice& a, const PPDevice& b) { return a.index < b.index; });
+            pick = pp_pipeline_order(pick, c);
             PPPlan p = pp_make_plan(c, pick, false);
             if (pp_plan_fits(p, 0)) { p.resident = true; return p; }
         }
@@ -165,7 +233,8 @@ inline PPPlan pp_auto_plan(const PPCensus& c, std::vector<PPDevice> pool, PPCach
     if (mode == PPCacheMode::Off)
         throw std::runtime_error("Fail-closed: the model needs " + gib(total) + " GiB resident but the selected GPUs offer " + gib(sum) +
                                  " GiB usable, and --moe-cache-slots off forbids streaming experts from host RAM");
-    std::vector<PPDevice> all(pool.begin(), pool.begin() + std::min<size_t>(pool.size(), (size_t)L));
+    std::vector<PPDevice> all(by_size.begin(), by_size.begin() + std::min<size_t>(by_size.size(), (size_t)L));
+    all = pp_pipeline_order(all, c);
     PPPlan p = pp_make_plan(c, all, true);
     if (!pp_plan_fits(p, kPPMinSlotRoomBytes))
         throw std::runtime_error("Fail-closed: even with the expert cache the non-expert weights need " +

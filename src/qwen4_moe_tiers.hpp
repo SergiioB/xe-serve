@@ -12,6 +12,7 @@
 // The region start is 4 KiB aligned. The expert's bytes sit at region + skew, where skew = file offset % 4 KiB, so a
 // read of the aligned superset [off - skew, off - skew + align_up(skew + per_expert)) lands the expert at region + skew
 // in every I/O mode and the H2D copy needs no alignment.
+#include "qwen4_moe_iouring_policy.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -357,18 +358,7 @@ inline void moe_pread_range_exact(int fd_dir, int fd_buf, uint64_t file_off, siz
 // A fixed set of worker threads that run preads (and the bounce memcpy). Workers never touch Level Zero.
 class MoePreadPool {
 public:
-    struct Job {
-        int fd = -1;
-        int fd_buf = -1;            // direct mode: buffered fallback for the final unaligned EOF block
-        bool direct = false;        // fd uses O_DIRECT alignment rules
-        uint64_t off = 0;           // file offset (4 KiB aligned unless the job is a buffered read)
-        size_t len = 0;             // bytes requested
-        uint8_t* dst = nullptr;     // pread target; null = read into the worker's aligned bounce buffer, then copy
-        uint8_t* copy_to = nullptr; // bounce only: the region start; bytes [skew, skew + need) are copied there
-        size_t skew = 0;
-        size_t need = 0;            // bytes the caller needs from dst/bounce at [skew, skew + need)
-        bool drop_cache = false;    // buffered mode: posix_fadvise(DONTNEED) after the read
-    };
+    using Job = MoeReadJobDesc;
     explicit MoePreadPool(int threads) {
         for (int i = 0; i < threads; ++i) {
             try { workers_.emplace_back([this] { loop(); }); } catch (...) {
@@ -549,10 +539,12 @@ public:
                  int host_slots, int ring_slots, const AllocHost& alloc, const uint8_t* probe_expect,
                  int threads = 8, const char* force_mode = nullptr,
                  const AllocHost& alloc_imported = nullptr, const FreeHost& free_imported = nullptr,
-                 std::vector<std::vector<size_t>> packed_sub_off = {})
+                 std::vector<std::vector<size_t>> packed_sub_off = {},
+                 bool use_io_uring = true, bool avoid_direct_to_gpu_host = false)
         : E_(E), cold_(std::move(cold)), packed_sub_off_(std::move(packed_sub_off)),
           host_(E * (int)cold_.size(), host_slots), ring_slots_(ring_slots), pool_(threads),
-          free_imported_(free_imported) {
+          uring_(MoeIoUringBackend::kDefaultQd, use_io_uring),
+          free_imported_(free_imported), avoid_direct_to_gpu_host_(avoid_direct_to_gpu_host) {
         try {
         if (E_ <= 0 || cold_.empty() || ring_slots_ < 2 || ring_slots_ % 2 != 0) throw std::invalid_argument("MoeTierStore: bad geometry");
         size_t max_slot = 0;
@@ -587,6 +579,7 @@ public:
             }
         }
         slot_bytes_ = moe_align_up(max_slot);
+        chunk_slots_ = moe_host_chunk_slots(slot_bytes_, kChunk, kMoeMaxHostChunkBytes);
         for (const auto& path : shard_paths) {
             const int fb = ::open(path.c_str(), O_RDONLY);
             if (fb < 0) throw std::runtime_error("MoeTierStore: cannot open " + path + ": " + std::strerror(errno));
@@ -595,12 +588,11 @@ public:
             try { fd_dir_.push_back(fd); } catch (...) { if (fd >= 0) ::close(fd); throw; }
         }
         for (const auto& l : cold_) for (const auto& row : l) if (row.file_idx >= fd_buf_.size()) throw std::invalid_argument("MoeTierStore: row names an unknown shard");
-        // Host slots in chunks of 256 slots, then the bounce ring (two halves of ring_slots / 2).
-        // Imported host memory is all-or-nothing: a partial import falls back to the stock pinned-host path.
+        // Host slots in <= 2 GiB chunks (at most chunk_slots_ slots each), then the bounce ring.
+        const std::vector<int> chunk_plan = moe_plan_host_chunks(host_slots, slot_bytes_, chunk_slots_, kMoeMaxHostChunkBytes);
         if (alloc_imported) {
             bool imported_failed = false;
-            for (int done = 0; done < host_slots; done += kChunk) {
-                const int n = std::min(kChunk, host_slots - done);
+            for (int n : chunk_plan) {
                 const size_t sz = (size_t)n * slot_bytes_;
                 uint8_t* p = alloc_imported(sz);
                 if (p == nullptr) { imported_failed = true; break; }
@@ -633,19 +625,12 @@ public:
             }
         }
         if (!using_imported_host_) {
-            for (int done = 0; done < host_slots; done += kChunk) {
-                const int n = std::min(kChunk, host_slots - done);
-                chunks_.push_back(alloc((size_t)n * slot_bytes_));
-            }
+            for (int n : chunk_plan) chunks_.push_back(alloc((size_t)n * slot_bytes_));
             ring_ = alloc((size_t)ring_slots_ * slot_bytes_);
         }
-        // Pre-fault pinned host buffers once at load time so first-touch page pinning never stalls prefill or decode.
         {
             std::vector<std::pair<uint8_t*, size_t>> bufs;
-            for (int done = 0, idx = 0; done < host_slots; done += kChunk, ++idx) {
-                const int n = std::min(kChunk, host_slots - done);
-                bufs.push_back({chunks_[(size_t)idx], (size_t)n * slot_bytes_});
-            }
+            for (size_t idx = 0; idx < chunk_plan.size(); ++idx) bufs.push_back({chunks_[idx], (size_t)chunk_plan[idx] * slot_bytes_});
             bufs.push_back({ring_, (size_t)ring_slots_ * slot_bytes_});
             const int nw = std::max(1, std::min(threads, (int)bufs.size()));
             std::atomic<size_t> next_buf{0};
@@ -690,8 +675,44 @@ public:
     MoeIoMode mode() const { return mode_; }
     const std::string& mode_note() const { return note_; }
     size_t slot_bytes() const { return slot_bytes_; }
+    int chunk_slots() const { return chunk_slots_; }
+    size_t chunk_count() const { return chunks_.size(); }
     bool using_imported_host() const { return using_imported_host_; }
+    bool io_uring_active() const noexcept { return uring_.active(); }
+    uint64_t io_uring_batches() const noexcept { return uring_.batches(); }
+    uint64_t io_uring_fallbacks() const noexcept { return uring_.fallbacks(); }
+    size_t io_uring_peak_inflight() const noexcept { return uring_.peak_inflight(); }
+    void force_disable_io_uring() noexcept { uring_.force_disable(); }
     int host_slots() const { return host_.slots(); }
+    int evict_host_key(int key) { return (key >= 0 && key < E_ * (int)cold_.size()) ? host_.evict_key(key) : -1; }
+    void fill_read_jobs(int layer, int e, uint8_t* base, std::vector<MoeReadJobDesc>& jobs) const { add_jobs(jobs, layer, e, base); }
+    template <class InL1Pred>
+    bool prepare_demote(int layer, int key, InL1Pred&& in_l1, const uint8_t** out, int& out_slot) {
+        out_slot = -1;
+        if (key < 0 || key >= E_ * (int)cold_.size() || host_.lookup(key) >= 0) return false;
+        const int s = host_.take_victim_exclusive(epoch_, 0, in_l1);
+        if (s < 0) return false;
+        host_.assign(s, key); host_.acquire_hold(s);
+        fill_out(layer, key % E_, slot_base(s), out);
+        out_slot = s; return true;
+    }
+    void finish_demote_hold(int slot) { if (slot >= 0) host_.release_hold(slot); }
+    template <class InL1Pred>
+    size_t ingest_pre_cold_batch(int layer, const int* experts, int n, const MoePreColdStage& stg, InL1Pred&& in_l1) {
+        if (stg.target_layer != layer || stg.experts.empty()) return 0;
+        ++epoch_;
+        for (int i = 0; i < n; ++i) { const int s = host_.lookup(layer * E_ + experts[i]); if (s >= 0) host_.pin(s, epoch_); }
+        size_t hits = 0;
+        for (size_t pi = 0; pi < stg.experts.size(); ++pi) {
+            const int e = stg.experts[pi];
+            if (std::find(experts, experts + n, e) == experts + n || host_.lookup(layer * E_ + e) >= 0) continue;
+            const int s = host_.take_victim_exclusive(epoch_, 0, in_l1);
+            if (s < 0) break;
+            std::memcpy(slot_base(s), stg.slot_ptrs[pi], slot_bytes_);
+            host_.assign(s, layer * E_ + e); host_.pin(s, epoch_); ++hits;
+        }
+        return hits;
+    }
     int tensors(int layer) const {
         return !packed_sub_off_.empty() ? (int)packed_sub_off_.at(layer).size() : (int)cold_.at(layer).size();
     }
@@ -740,6 +761,11 @@ public:
     // unpinned host slot (0 accepted hits) or displaces a strictly colder accepted entry; when neither exists it
     // streams through the bounce ring (io.uses_ring) and never evicts a mapped RAM resident.
     void prepare_decode(int layer, const int* experts, int n, const uint8_t** out, MoeIoPlan& io, bool count_hits = true) {
+        prepare_decode_ex(layer, experts, n, out, io, count_hits, false, [](int) { return false; });
+    }
+    template <class InL1Pred>
+    void prepare_decode_ex(int layer, const int* experts, int n, const uint8_t** out, MoeIoPlan& io, bool count_hits,
+                           bool exclusive, InL1Pred&& in_l1) {
         const int T = tensors(layer);
         io.clear();
         io.job_begin.assign((size_t)n, 0);
@@ -769,7 +795,7 @@ public:
                 const int key = layer * E_ + experts[i];
                 int s = -1;
                 if (count_hits) {
-                    s = host_.take_victim_lfu(epoch_, 32);
+                    s = exclusive ? host_.take_victim_exclusive(epoch_, 0, in_l1) : host_.take_victim_lfu(epoch_, 32);
                     if (s < 0) throw std::runtime_error("Fail-closed: every tier-2 host slot is pinned by this decode step");
                 } else {
                     const uint16_t f = host_.hit_freq(key);
@@ -914,30 +940,20 @@ public:
         const size_t bytes = pending_bytes_;
         const auto t0 = pending_t0_;
         try {
-            pool_.wait();
+            if (io_using_uring_) uring_.wait(); else pool_.wait();
         } catch (...) {
-            io_pending_ = false;
-            pending_st_ = nullptr;
-            pending_experts_ = 0;
-            pending_bytes_ = 0;
+            io_pending_ = false; io_using_uring_ = false; pending_st_ = nullptr; pending_experts_ = 0; pending_bytes_ = 0;
             throw;
         }
         if (st != nullptr) {
             st->t3_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            st->t3_reads += experts;
-            st->t3_bytes += bytes;
+            st->t3_reads += experts; st->t3_bytes += bytes;
         }
-        io_pending_ = false;
-        pending_st_ = nullptr;
-        pending_experts_ = 0;
-        pending_bytes_ = 0;
+        io_pending_ = false; io_using_uring_ = false; pending_st_ = nullptr; pending_experts_ = 0; pending_bytes_ = 0;
     }
     void drain_io_noexcept() noexcept {
-        pool_.drain_noexcept();
-        io_pending_ = false;
-        pending_st_ = nullptr;
-        pending_experts_ = 0;
-        pending_bytes_ = 0;
+        if (io_using_uring_) uring_.drain_noexcept(); else pool_.drain_noexcept();
+        io_pending_ = false; io_using_uring_ = false; pending_st_ = nullptr; pending_experts_ = 0; pending_bytes_ = 0;
     }
     void run_decode_io(const MoeIoPlan& io, int first, int last) { if (start_decode_io(io, first, last)) finish_io(); }
     void run_prefill_io(const MoeIoPlan& io, int first, int last) { if (start_prefill_io(io, first, last)) finish_io(); }
@@ -975,11 +991,14 @@ private:
     MoeHostTier host_;
     int ring_slots_;
     MoePreadPool pool_;
+    MoeIoUringBackend uring_;
     size_t slot_bytes_ = 0;
+    int chunk_slots_ = kChunk;
     std::vector<int> fd_buf_, fd_dir_;
     FreeHost free_imported_;
     std::vector<std::pair<uint8_t*, size_t>> imported_bufs_;
     bool using_imported_host_ = false;
+    bool avoid_direct_to_gpu_host_ = false;
     std::vector<uint8_t*> chunks_;
     uint8_t* ring_ = nullptr;
     MoeIoMode mode_ = MoeIoMode::Buffered;
@@ -987,11 +1006,12 @@ private:
     uint64_t epoch_ = 0;
     MoeTierStats dec_, pre_, pst_;   // decode, prefill, hot-profile pre-staging
     bool io_pending_ = false;
+    bool io_using_uring_ = false;
     MoeTierStats* pending_st_ = nullptr;
     size_t pending_experts_ = 0, pending_bytes_ = 0;
     std::chrono::steady_clock::time_point pending_t0_{};
 
-    uint8_t* slot_base(int s) const { return chunks_[(size_t)s / kChunk] + (size_t)(s % kChunk) * slot_bytes_; }
+    uint8_t* slot_base(int s) const { return chunks_[(size_t)s / chunk_slots_] + (size_t)(s % chunk_slots_) * slot_bytes_; }
     uint64_t offset_of(int layer, int e, int t) const { return cold_[layer][t].base_off + (uint64_t)e * cold_[layer][t].per_expert; }
     size_t skew_of(int layer, int e, int t) const { return (size_t)(offset_of(layer, e, t) % kMoeIoAlign); }
     void fill_out(int layer, int e, uint8_t* base, const uint8_t** out) const {
@@ -1045,6 +1065,7 @@ private:
             ++experts;
         }
         if (!any) return false;
+        if (io_pending_) throw std::logic_error("MoeTierStore::start_io_slice: previous batch still active");
         size_t bytes = 0;
         for (size_t k = jb; k < je; ++k) bytes += io.jobs[k].need;
         pending_st_ = &st;
@@ -1052,10 +1073,12 @@ private:
         pending_bytes_ = bytes;
         pending_t0_ = std::chrono::steady_clock::now();
         io_pending_ = true;
+        io_using_uring_ = false;
         try {
-            pool_.start(io.jobs.data() + jb, je - jb);
+            if (uring_.start(io.jobs.data() + jb, je - jb)) io_using_uring_ = true;
+            else pool_.start(io.jobs.data() + jb, je - jb);
         } catch (...) {
-            io_pending_ = false;
+            io_pending_ = false; io_using_uring_ = false;
             pending_st_ = nullptr;
             pending_experts_ = 0;
             pending_bytes_ = 0;
@@ -1082,13 +1105,30 @@ private:
         const MoeColdRow& row = cold_[0][0];
         const uint64_t off = row.base_off;
         const size_t skew = (size_t)(off % kMoeIoAlign), len = moe_align_up(skew + row.per_expert);
+        auto probe_heap = [&](const std::string& bnote) -> bool {
+            void* raw = nullptr;
+            if (posix_memalign(&raw, kMoeIoAlign, len) != 0 || !raw) throw std::runtime_error("posix_memalign failed");
+            std::unique_ptr<void, decltype(&std::free)> heap(raw, &std::free);
+            ssize_t m = -1;
+            do { m = ::pread(fd_dir_[row.file_idx], heap.get(), len, (off_t)(off - skew)); } while (m < 0 && errno == EINTR);
+            if (m >= (ssize_t)(skew + row.per_expert)) {
+                if (expect && std::memcmp(static_cast<uint8_t*>(heap.get()) + skew, expect, row.per_expert) != 0)
+                    throw std::runtime_error("Fail-closed: O_DIRECT probe read different bytes than the mapped file");
+                mode_ = MoeIoMode::Bounce; note_ = bnote; return true;
+            }
+            if (m < 0 && errno != EFAULT && errno != EINVAL)
+                throw std::runtime_error(std::string("Fail-closed: O_DIRECT probe read failed: ") + std::strerror(errno));
+            return false;
+        };
+        if (avoid_direct_to_gpu_host_) {
+            if (!probe_heap("O_DIRECT via aligned anonymous host staging")) {
+                mode_ = MoeIoMode::Buffered; note_ = "O_DIRECT reads failed; buffered preads with posix_fadvise(DONTNEED)";
+            }
+            return;
+        }
         uint8_t* scratch = ring_;   // pinned, 4 KiB aligned, unused until the first prefill; len <= slot_bytes_
         ssize_t n = -1;
-        for (;;) {
-            n = ::pread(fd_dir_[row.file_idx], scratch, len, (off_t)(off - skew));
-            if (n < 0 && errno == EINTR) continue;
-            break;
-        }
+        do { n = ::pread(fd_dir_[row.file_idx], scratch, len, (off_t)(off - skew)); } while (n < 0 && errno == EINTR);
         if (n >= (ssize_t)(skew + row.per_expert)) {
             if (expect && std::memcmp(scratch + skew, expect, row.per_expert) != 0) throw std::runtime_error("Fail-closed: O_DIRECT probe read different bytes than the mapped file");
             mode_ = MoeIoMode::Direct;
@@ -1097,18 +1137,7 @@ private:
         }
         const int err = n < 0 ? errno : 0;
         if (n < 0 && err != EFAULT && err != EINVAL) throw std::runtime_error(std::string("Fail-closed: O_DIRECT probe read failed: ") + std::strerror(err));
-        void* heap = nullptr;
-        if (posix_memalign(&heap, kMoeIoAlign, len) != 0) throw std::runtime_error("posix_memalign failed");
-        ssize_t m = -1;
-        for (;;) {
-            m = ::pread(fd_dir_[row.file_idx], heap, len, (off_t)(off - skew));
-            if (m < 0 && errno == EINTR) continue;
-            break;
-        }
-        const bool ok = m >= (ssize_t)(skew + row.per_expert) &&
-                        (!expect || std::memcmp(static_cast<uint8_t*>(heap) + skew, expect, row.per_expert) == 0);
-        std::free(heap);
-        if (ok) { mode_ = MoeIoMode::Bounce; note_ = std::string("O_DIRECT into pinned memory failed (") + (n < 0 ? std::strerror(err) : "short read") + "); aligned heap buffer + memcpy"; return; }
+        if (probe_heap(std::string("O_DIRECT into pinned memory failed (") + (n < 0 ? std::strerror(err) : "short read") + "); aligned heap buffer + memcpy")) return;
         mode_ = MoeIoMode::Buffered; note_ = "O_DIRECT reads failed; buffered preads with posix_fadvise(DONTNEED)";
     }
 };

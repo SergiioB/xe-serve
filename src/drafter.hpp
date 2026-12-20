@@ -4,8 +4,10 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cstdint>
-#include <unordered_map>
+#include <limits>
+#include <stdexcept>
 #include <vector>
 
 namespace xe2 {
@@ -54,89 +56,150 @@ struct SuffixMatch {
 };
 
 // Tier 0: Zero-VRAM Universal Suffix / N-gram Prompt Lookup Drafter (PLD).
-// Indexes all n-grams (n = min_n..max_n) from committed prompt + generated stream in O(1) CPU time.
-// Verifies exact token equality on 64-bit FNV-1a hash hits (no false matches).
+// Bounded-ring committed history plus one fixed open-addressed continuation table. Storage is
+// allocated only at construction; ingest/reset/propose never allocate.
 class SuffixDrafter final : public IDrafter {
+    static constexpr size_t history_size = 1u << 18;
+    static constexpr size_t table_size = 1u << 18;
+    static constexpr size_t probes = 8;
+    static constexpr size_t mask = table_size - 1;
+
     int min_n_;
     int max_n_;
-    std::vector<int> stream_;
-    std::vector<std::unordered_map<uint64_t, size_t>> tables_;
+    std::vector<int> history_;       // 1 MiB ring
+    std::vector<uint64_t> entries_;  // 2 MiB table; 0 empty, (continuation_src << 6) | n
+    size_t size_ = 0;                // absolute committed-token count
+
+    int at(size_t i) const { return history_[i & (history_size - 1)]; }
 
     static uint64_t hash_ngram(const int* ptr, int n) {
-        uint64_t h = 14695981039346656037ULL;
+        uint64_t h = 14695981039346656037ULL ^ (uint64_t)(uint32_t)n;
         for (int i = 0; i < n; ++i) {
             h ^= (uint64_t)(uint32_t)ptr[i];
             h *= 1099511628211ULL;
         }
+        h ^= h >> 32;
         return h;
+    }
+    static uint64_t pack(size_t src, int n) { return ((uint64_t)src << 6) | (uint64_t)n; }
+    static size_t entry_src(uint64_t e) { return (size_t)(e >> 6); }
+    static int entry_n(uint64_t e) { return (int)(e & 63u); }
+
+    bool stale(uint64_t e) const {
+        const size_t src = entry_src(e);
+        const int n = entry_n(e);
+        const size_t oldest = size_ - std::min(size_, history_size);
+        return src < (size_t)n || src - (size_t)n < oldest;
+    }
+
+    bool exact_at(size_t src, const int* query, int n) const {
+        if (src < (size_t)n) return false;
+        const size_t begin = src - (size_t)n;
+        for (int j = 0; j < n; ++j)
+            if (at(begin + (size_t)j) != query[j]) return false;
+        return true;
+    }
+
+    void insert_entry(const int* query, size_t src, int n) {
+        if (src > (UINT64_MAX >> 6)) return; // fail closed before the packed key can truncate
+        const uint64_t h = hash_ngram(query, n);
+        size_t oldest_slot = 0;
+        uint64_t oldest_src = UINT64_MAX;
+        for (size_t i = 0; i < probes; ++i) {
+            const size_t slot = (size_t)((h + i) & mask);
+            const uint64_t e = entries_[slot];
+            if (!e || stale(e)) {
+                entries_[slot] = pack(src, n);
+                return;
+            }
+            if (entry_n(e) == n && exact_at(entry_src(e), query, n)) {
+                entries_[slot] = pack(src, n);
+                return;
+            }
+            if (entry_src(e) < oldest_src) {
+                oldest_src = entry_src(e);
+                oldest_slot = slot;
+            }
+        }
+        entries_[oldest_slot] = pack(src, n);
+    }
+
+    bool find_entry(const int* query, int n, size_t& src_out) const {
+        const uint64_t h = hash_ngram(query, n);
+        for (size_t i = 0; i < probes; ++i) {
+            const size_t slot = (size_t)((h + i) & mask);
+            const uint64_t e = entries_[slot];
+            if (!e) return false;
+            if (entry_n(e) != n || stale(e)) continue;
+            const size_t src = entry_src(e);
+            if (exact_at(src, query, n)) {
+                src_out = src;
+                return true;
+            }
+        }
+        return false;
     }
 
 public:
     explicit SuffixDrafter(int min_n = 2, int max_n = 5)
-        : min_n_(min_n), max_n_(max_n), tables_(max_n + 1) {}
+        : min_n_(min_n), max_n_(max_n), history_(history_size), entries_(table_size, 0) {
+        if (min_n_ < 1 || min_n_ > max_n_ || max_n_ > 32) {
+            throw std::invalid_argument("SuffixDrafter requires 1 <= min_n <= max_n <= 32");
+        }
+    }
 
-    size_t size() const { return stream_.size(); }
+    size_t size() const { return size_; }
+    size_t storage_bytes() const {
+        return history_.size() * sizeof(int) + entries_.size() * sizeof(uint64_t);
+    }
 
     void reset() override {
-        stream_.clear();
-        for (auto& t : tables_) t.clear();
+        std::fill(entries_.begin(), entries_.end(), 0);
+        size_ = 0;
     }
 
     void ingest(const int* tokens, size_t n) override {
+        if (!tokens && n) return;
         for (size_t i = 0; i < n; ++i) {
-            stream_.push_back(tokens[i]);
-            size_t len = stream_.size();
+            const size_t dst = size_;
+            history_[dst & (history_size - 1)] = tokens[i];
+            ++size_;
+            std::array<int, 32> qbuf{};
             for (int k = min_n_; k <= max_n_; ++k) {
-                if (len >= (size_t)k + 1) {
-                    size_t end_pos = len - 2;
-                    uint64_t h = hash_ngram(&stream_[end_pos + 1 - k], k);
-                    tables_[k][h] = end_pos;
+                if (dst >= (size_t)k) {
+                    const size_t begin = dst - (size_t)k;
+                    for (int j = 0; j < k; ++j) qbuf[(size_t)j] = at(begin + (size_t)j);
+                    insert_entry(qbuf.data(), dst, k);
                 }
             }
         }
     }
 
-    // Match the tail of (stream_ || ext[0..ext_len-1]) against the indexed committed stream_.
-    // Returns up to max_draft continuation tokens (0 GPU cost) and the exact matched n-gram length.
-    // Supports periodic continuation into ext / emitted tokens when a repeating pattern matches near the tail.
+    // Match the tail of (committed ring || ext[0..ext_len-1]) against the indexed committed stream.
+    // The continuation may extend through ext/emitted tokens for genuine periodic matches.
     SuffixMatch match_tail(const int* ext, int ext_len, int max_draft, int min_match_n = 0) const {
         SuffixMatch res;
         const int cap = std::min(max_draft, kMaxDraftNodes - 1);
         const int lo_n = std::max(min_n_, min_match_n);
-        if (cap <= 0 || ext_len < 0) return res;
-        const size_t s_len = stream_.size();
+        if (cap <= 0 || ext_len < 0 || lo_n > max_n_) return res;
+        const size_t s_len = size_;
         const size_t tot_len = s_len + (size_t)ext_len;
         if (s_len < (size_t)lo_n + 1 || tot_len < (size_t)lo_n) return res;
 
         auto tok_at = [&](size_t idx) -> int {
-            return (idx < s_len) ? stream_[idx] : ext[idx - s_len];
+            return (idx < s_len) ? at(idx) : (ext ? ext[idx - s_len] : 0);
         };
 
         std::array<int, 32> qbuf{};
-        const int hi_n = std::min({max_n_, (int)tot_len, (int)qbuf.size()});
+        const int hi_n = (int)std::min<size_t>((size_t)max_n_, std::min<size_t>(tot_len, qbuf.size()));
         for (int n = hi_n; n >= lo_n; --n) {
             const size_t q0 = tot_len - (size_t)n;
             for (int j = 0; j < n; ++j) qbuf[(size_t)j] = tok_at(q0 + (size_t)j);
-            const uint64_t h = hash_ngram(qbuf.data(), n);
-            const auto it = tables_[(size_t)n].find(h);
-            if (it == tables_[(size_t)n].end()) continue;
-
-            const size_t match_end = it->second;
-            if (match_end + 1 < (size_t)n || match_end + 1 >= s_len) continue;
-            // Verify exact token equality to prevent FNV-1a collision waste.
-            bool exact = true;
-            for (int j = 0; j < n; ++j) {
-                if (stream_[match_end + 1 - (size_t)n + (size_t)j] != qbuf[(size_t)j]) {
-                    exact = false;
-                    break;
-                }
-            }
-            if (!exact) continue;
-
-            const size_t src0 = match_end + 1;
+            size_t src0 = 0;
+            if (!find_entry(qbuf.data(), n, src0)) continue;
+            if (src0 >= s_len) continue; // a continuation inside committed history is required
             const size_t period = tot_len - src0;
             if (period == 0) continue;
-            // Cap at available history unless the match is a genuine repeating pattern (n >= 4).
             const int take = (n >= 4) ? cap : std::min<int>(cap, (int)std::min<size_t>((size_t)cap, period));
             if (take <= 0) continue;
 
@@ -151,6 +214,10 @@ public:
         return res;
     }
 
+    SuffixMatch mtp_tail(int first, int depth, int limit) const {
+        return match_tail(&first, 1, std::min(limit, depth - 1));
+    }
+
     DraftTree propose(int max_nodes) override {
         DraftTree tree;
         tree.tier_id = 0;
@@ -158,36 +225,25 @@ public:
         tree.depth[0] = 0;
         tree.mask[0] = 1u;
 
-        int cap = std::min(max_nodes, kMaxDraftNodes - 1);
-        if (cap <= 0 || stream_.size() < (size_t)min_n_) return tree;
-
-        for (int n = std::min(max_n_, (int)stream_.size()); n >= min_n_; --n) {
-            const int* query = &stream_[stream_.size() - (size_t)n];
-            uint64_t h = hash_ngram(query, n);
-            auto it = tables_[n].find(h);
-            if (it == tables_[n].end()) continue;
-
-            size_t match_end = it->second;
-            if (match_end + 1 < (size_t)n || match_end + 1 >= stream_.size()) continue;
-            // Verify exact token equality to prevent FNV-1a collision waste
-            bool exact = true;
-            for (int j = 0; j < n; ++j) {
-                if (stream_[match_end + 1 - (size_t)n + (size_t)j] != query[j]) {
-                    exact = false;
-                    break;
-                }
-            }
-            if (!exact) continue;
-
-            size_t avail = stream_.size() - (match_end + 1);
-            int take = std::min<int>(cap, (int)avail);
+        const int cap = std::min(max_nodes, kMaxDraftNodes - 1);
+        if (cap <= 0 || size_ < (size_t)min_n_) return tree;
+        std::array<int, 32> qbuf{};
+        const int hi_n = (int)std::min<size_t>((size_t)max_n_, std::min<size_t>(size_, qbuf.size()));
+        for (int n = hi_n; n >= min_n_; --n) {
+            const size_t q0 = size_ - (size_t)n;
+            for (int j = 0; j < n; ++j) qbuf[(size_t)j] = at(q0 + (size_t)j);
+            size_t src0 = 0;
+            if (!find_entry(qbuf.data(), n, src0)) continue;
+            if (src0 >= size_) continue;
+            const size_t avail = size_ - src0;
+            const int take = std::min<int>(cap, avail > (size_t)INT_MAX ? INT_MAX : (int)avail);
             if (take <= 0) continue;
 
             tree.num_draft = take;
             uint16_t m = 1u;
             for (int j = 1; j <= take; ++j) {
                 m |= (uint16_t)(1u << j);
-                tree.tokens[j] = stream_[match_end + (size_t)j];
+                tree.tokens[j] = at(src0 + (size_t)j - 1);
                 tree.parent[j] = j - 1;
                 tree.depth[j] = j;
                 tree.score[j] = 1.0f;

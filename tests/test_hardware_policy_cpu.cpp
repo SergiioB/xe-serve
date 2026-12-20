@@ -393,6 +393,126 @@ static void test_recommendations() {
     }
 }
 
+static xe2::doctor::Options doctor_opts(Fixture& f);
+
+static void test_muse_glimmer_policy_and_doctor() {
+    check(engine_from_model_type("muse_glimmer") == Engine::MuseGlimmer, "muse_glimmer maps to Engine::MuseGlimmer");
+    check(engine_from_model_type("muse_glimmer_text") == Engine::MuseGlimmer, "muse_glimmer_text maps to Engine::MuseGlimmer");
+    check(std::string(model_format_name(ModelFormat::Int4)) == "int4", "ModelFormat::Int4 name");
+    check(std::string(model_format_name(ModelFormat::Nvfp4)) == "nvfp4", "ModelFormat::Nvfp4 name");
+
+    ModelProfile muse;
+    muse.model_type = "muse_glimmer";
+    muse.format = ModelFormat::Int4;
+    muse.moe = false;
+    muse.weights_bytes = 16ULL << 30;
+
+    // Dense model: CPU-cold is ALWAYS off and forced-on fails closed even on a 64-core AVX-512 host.
+    {
+        const Topology big = topo(CpuIsa::Avx512, 64, 250.0, 1, 32, 32.0, 16, 256);
+        const Decision au = resolve_cpu_cold(CpuColdRequest::Auto, big, muse);
+        check(!au.enabled && !au.error && au.policy == "pcie-bcs", "Muse Glimmer auto keeps CPU-cold off");
+        const Decision on = resolve_cpu_cold(CpuColdRequest::On, big, muse);
+        check(on.error && !on.enabled, "Muse Glimmer forced --moe-cpu-cold on fails closed");
+        ModelProfile forced_moe = muse;
+        forced_moe.moe = true;
+        check(cpu_cold_format_support(forced_moe).support == Support::No, "Engine::MuseGlimmer refuses CPU-cold even if moe bit set");
+    }
+
+    // Hardware-mapped recommendations across 1x B50/B60/B70, 2x B580/B50/B60/B70, and 4x/8x GPUs.
+    struct MuseRow { const char* name; int gpus; uint64_t vram; const char* profile; const char* must; const char* must_not; };
+    const MuseRow rows[] = {
+        {"1x B580 12 GB",    1, 12, "muse-glimmer-15-insufficient-vram", "--kv-quant int4 --max-seq 65536 --no-vision", "--moe-cpu-cold"},
+        {"1x Pro B50 16 GB", 1, 16, "muse-glimmer-15-16gb",              "--kv-quant int4 --max-seq 65536 --no-vision", "--dflash"},
+        {"1x Pro B60 24 GB", 1, 24, "muse-glimmer-15-24gb",              "--dflash <assistant-dir> --dflash-k 15 --kv-quant int4 --max-seq 262144", "--moe-cpu-cold"},
+        {"1x Pro B70 32 GB", 1, 32, "muse-glimmer-15-32gb",              "--dflash <assistant-dir> --dflash-k 15 --kv-quant int4 --max-seq 262144", "--moe-cpu-cold"},
+        {"2x B580 24 GB",    2, 12, "muse-glimmer-15-2gpu-tp",           "--tp 2 --dflash <assistant-dir> --dflash-k 15 --max-seq 1048576 --kv-quant int4", "--moe-cpu-cold"},
+        {"2x Pro B50 32 GB", 2, 16, "muse-glimmer-15-2gpu-tp",           "--tp 2 --dflash <assistant-dir> --dflash-k 15 --max-seq 1048576 --kv-quant int4", "--moe-cpu-cold"},
+        {"2x Pro B60 48 GB", 2, 24, "muse-glimmer-15-2gpu-tp",           "--tp 2 --dflash <assistant-dir> --dflash-k 15 --max-seq 1048576", "--kv-quant int4"},
+        {"2x Pro B70 64 GB", 2, 32, "muse-glimmer-15-2gpu-tp",           "--tp 2 --dflash <assistant-dir> --dflash-k 15 --max-seq 1048576", "--kv-quant int4"},
+        {"4x Pro B70",       4, 32, "muse-glimmer-15-multi-pp",          "--pp auto --devices all --max-seq 1048576", "--moe-cpu-cold"},
+        {"8x Pro B70",       8, 32, "muse-glimmer-15-multi-pp",          "--pp auto --devices all --max-seq 1048576", "--moe-cpu-cold"},
+    };
+    for (const MuseRow& r : rows) {
+        const Topology t = topo(CpuIsa::Avx512, 64, 250.0, r.gpus, r.vram, 32.0, 16, 128);
+        const Decision d = resolve_cpu_cold(CpuColdRequest::Auto, t, muse);
+        const Recommendation rec = recommend(t, muse, d);
+        check(rec.profile == r.profile, std::string("Muse ") + r.name + " picks " + r.profile + " (got " + rec.profile + ")");
+        check(rec.command.find(r.must) != std::string::npos, std::string("Muse ") + r.name + " command contains " + r.must);
+        check(rec.command.find(r.must_not) == std::string::npos, std::string("Muse ") + r.name + " command omits " + r.must_not);
+        check(rec.command.find("/home/") == std::string::npos, std::string("Muse ") + r.name + " command has no host paths");
+    }
+
+    // Format variants: NVFP4 and BF16.
+    {
+        const Topology t32 = topo(CpuIsa::Avx2Fma, 8, 35.0, 1, 32, 32.0, 16, 64);
+        ModelProfile nvfp4 = muse;
+        nvfp4.format = ModelFormat::Nvfp4;
+        const Recommendation rnv = recommend(t32, nvfp4, resolve_cpu_cold(CpuColdRequest::Auto, t32, nvfp4));
+        check(rnv.model == "Muse-Glimmer-1.5-30B-NVFP4", "NVFP4 variant sets model name");
+
+        ModelProfile bf16 = muse;
+        bf16.format = ModelFormat::Bf16;
+        bf16.weights_bytes = 56ULL << 30;
+        const Recommendation rbf = recommend(t32, bf16, resolve_cpu_cold(CpuColdRequest::Auto, t32, bf16));
+        check(rbf.model == "Muse-Glimmer-1.5-30B" && rbf.quant.find("BF16") != std::string::npos, "BF16 variant sets model and quant");
+    }
+
+    // Doctor integration: load_model_profile detects INT4 (fractional_q4), NVFP4 (nested text_config), and BF16 as dense.
+    {
+        Fixture f("muse_doc");
+        make_cpu(f, kAvx512, 32, 2, "64M");
+        make_meminfo(f, 128, 100);
+        make_gpu(f, "card0", 0xE223, 320, "32.0 GT/s PCIe", 16);
+        write_file(f.model_dir / "config.json",
+                   "{\"model_type\": \"muse_glimmer\", \"quantization_config\": {\"quant_method\": \"fractional_q4\", \"group_size\": 256}}");
+        write_file(f.model_dir / "model-00001.safetensors", "weights");
+
+        xe2::doctor::Options o = doctor_opts(f);
+        o.model_dir = f.model_dir.string();
+        const xe2::doctor::Report rep = xe2::doctor::collect_report(o);
+        check(rep.policy.model_known && rep.policy.model.model_type == "muse_glimmer", "doctor detects muse_glimmer");
+        check(rep.policy.model.format == ModelFormat::Int4, "doctor detects fractional_q4 as Int4");
+        check(!rep.policy.model.moe && !rep.policy.model.expert_offload, "doctor marks muse_glimmer dense (no expert offload)");
+        check(!rep.policy.cpu_cold.enabled && rep.policy.recommendation.profile == "muse-glimmer-15-32gb",
+              "doctor keeps CPU-cold off and picks 32 GB Muse recommendation");
+        JsonVal j;
+        check(JsonParser::try_parse_strict(xe2::doctor::report_json(rep), j), "doctor JSON for Muse Glimmer is strictly valid");
+        check(j.at("model").at("format").as_str() == "int4", "doctor JSON reports int4 format");
+
+        // Nested text_config + NVFP4.
+        write_file(f.model_dir / "config.json",
+                   "{\"text_config\": {\"model_type\": \"muse_glimmer_text\", \"quantization_config\": {\"quant_method\": \"nvfp4\"}}}");
+        bool known_nv = false;
+        const ModelProfile pnv = xe2::doctor::load_model_profile(f.model_dir.string(), rep.policy.topology.gpu, known_nv);
+        check(known_nv && pnv.model_type == "muse_glimmer_text" && pnv.format == ModelFormat::Nvfp4 && !pnv.moe,
+              "doctor load_model_profile detects nested muse_glimmer_text NVFP4 as dense");
+
+        // BF16 without quantization_config.
+        write_file(f.model_dir / "config.json", "{\"model_type\": \"muse_glimmer\", \"torch_dtype\": \"bfloat16\"}");
+        bool known_bf = false;
+        const ModelProfile pbf = xe2::doctor::load_model_profile(f.model_dir.string(), rep.policy.topology.gpu, known_bf);
+        check(known_bf && pbf.format == ModelFormat::Bf16 && !pbf.moe, "doctor load_model_profile detects Muse BF16 as dense");
+
+        // Official Meta INT4 schema: config.json keeps dtype=bfloat16 while packed_quant_config.json specifies fractional_q4.
+        write_file(f.model_dir / "config.json", "{\"model_type\": \"muse_glimmer\", \"dtype\": \"bfloat16\"}");
+        write_file(f.model_dir / "packed_quant_config.json",
+                   "{\"language_model\": {\"scheme\": \"fractional_q4 (gs=256)\"}}");
+        bool known_pq = false;
+        const ModelProfile ppq = xe2::doctor::load_model_profile(f.model_dir.string(), rep.policy.topology.gpu, known_pq);
+        check(known_pq && ppq.format == ModelFormat::Int4, "doctor detects packed_quant_config.json fractional_q4 as Int4");
+        fs::remove(f.model_dir / "packed_quant_config.json");
+
+        // Official NVFP4 schema: hf_quant_config.json specifies quantization.quant_algo = NVFP4.
+        write_file(f.model_dir / "hf_quant_config.json",
+                   "{\"producer\": {\"name\": \"modelopt\"}, \"quantization\": {\"quant_algo\": \"NVFP4\"}}");
+        bool known_hfq = false;
+        const ModelProfile phfq = xe2::doctor::load_model_profile(f.model_dir.string(), rep.policy.topology.gpu, known_hfq);
+        check(known_hfq && phfq.format == ModelFormat::Nvfp4, "doctor detects hf_quant_config.json NVFP4 as Nvfp4");
+        fs::remove(f.model_dir / "hf_quant_config.json");
+    }
+}
+
 // ---- doctor integration -----------------------------------------------------------------------------
 
 static xe2::doctor::Options doctor_opts(Fixture& f) {
@@ -662,6 +782,7 @@ int main() {
     test_request_parser();
     test_policy_matrix();
     test_recommendations();
+    test_muse_glimmer_policy_and_doctor();
     test_doctor_json_and_storage();
     test_battlemage_internal_bridge_link();
     test_vram_fallback_order();

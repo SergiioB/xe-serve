@@ -76,6 +76,22 @@ struct LlamaLayerWeights {
     void* v_scale = nullptr; // [num_slots, max_seq, Hkv] FP32 when kv_int8_
 };
 
+struct LlamaKvSlots {
+    size_t data_bytes = 0, scale_bytes = 0;
+    struct View { void *k, *v, *ks, *vs; };
+    static LlamaKvSlots for_config(const LlamaConfig& cfg, int max_seq, bool int8) {
+        const size_t rows = static_cast<size_t>(max_seq) * cfg.num_kv_heads;
+        return {rows * cfg.head_dim * (int8 ? sizeof(int8_t) : sizeof(uint16_t)), int8 ? rows * sizeof(float) : 0};
+    }
+    View at(const LlamaLayerWeights& w, int slot) const noexcept {
+        const size_t data = static_cast<size_t>(slot) * data_bytes;
+        const size_t scale = static_cast<size_t>(slot) * scale_bytes;
+        return {static_cast<uint8_t*>(w.k_cache) + data, static_cast<uint8_t*>(w.v_cache) + data,
+                scale_bytes ? static_cast<uint8_t*>(w.k_scale) + scale : nullptr,
+                scale_bytes ? static_cast<uint8_t*>(w.v_scale) + scale : nullptr};
+    }
+};
+
 // Split-KV decode geometry shared by the launcher and the CPU tests (same bucket boundaries as the kernels).
 inline int llama_split_bucket_for_pos(int p) noexcept {
     return (p < 128) ? 0 : ((p < 1024) ? 1 : ((p < 4096) ? 2 : ((p < 16384) ? 3 : ((p < 65536) ? 4 : 5))));
@@ -83,6 +99,20 @@ inline int llama_split_bucket_for_pos(int p) noexcept {
 inline int llama_num_splits_for_bucket(int b) noexcept {
     static constexpr int ns[6] = {1, 16, 32, 64, 128, 128};
     return ns[std::max(0, std::min(5, b))];
+}
+// D=256 split-KV ladder matching attn_gqa_bf16_d256 & attn_gqa_slm_bf16_d256 (zero idle WGs).
+inline int llama_d256_split_bucket_for_pos(int p) noexcept {
+    return (p < 128) ? 0 : ((p < 2048) ? 1 : ((p < 8192) ? 2 : ((p < 32768) ? 3 : ((p < 65536) ? 4 : 5))));
+}
+inline int llama_d256_num_splits_for_bucket(int b) noexcept {
+    static constexpr int ns[6] = {1, 8, 16, 32, 64, 128};
+    return ns[std::max(0, std::min(5, b))];
+}
+inline int llama_split_bucket_for_pos_d(int p, int head_dim) noexcept {
+    return (head_dim == 256) ? llama_d256_split_bucket_for_pos(p) : llama_split_bucket_for_pos(p);
+}
+inline int llama_num_splits_for_bucket_d(int b, int head_dim) noexcept {
+    return (head_dim == 256) ? llama_d256_num_splits_for_bucket(b) : llama_num_splits_for_bucket(b);
 }
 // Split-K partial scratch only needs the split count of the deepest bucket reachable up to max_seq.
 inline int llama_decode_alloc_splits(int max_seq) {
@@ -104,10 +134,10 @@ public:
     bool kv_int8_ = false;
     bool use_graph_replay_ = true;
     bool imm_dirty_ = false;
-    size_t kv_data_per_slot_ = 0;
-    size_t kv_scale_per_slot_ = 0;
+    LlamaKvSlots kv_slots_;
 
     ze_module_handle_t mod_xe2_ = nullptr;
+    ze_module_handle_t mod_xe2_128_ = nullptr;
     ze_module_handle_t mod_dec_ = nullptr;
     ze_module_handle_t mod_xmx_ = nullptr;
     ze_module_handle_t mod_exl3_ = nullptr;
@@ -210,6 +240,15 @@ public:
     int host_ring_idx_ = 0;
 
     ze_command_list_handle_t graph_m1_[6]{};
+    ze_command_list_handle_t graph_m1_topk_[6]{};
+    ze_command_list_handle_t graph_m1_mass_[6]{};
+    float graph_m1_mass_temp_ = 0.0f;
+    int   m1_sample_hint_ = 0;       // 0 = argmax, 1 = topk64, 2 = topk64+mass
+    float m1_mass_hint_temp_ = 0.0f;
+    bool  m1_topk_ready_ = false;
+    bool  m1_mass_ready_ = false;
+    float m1_mass_ready_temp_ = 0.0f;
+    bool  m1_topk_consumed_ = false;
     ze_command_list_handle_t graph_verify_[17][6]{};
     std::unordered_map<int, ze_command_list_handle_t> graph_slots_;
     bool verify_w4a8_ = false;
@@ -233,12 +272,12 @@ public:
 
     void forward_batch(const int* tok_ids, const int* positions, int M,
                        int* out_next_tokens, bool compute_lm_head = true,
-                       float* dump_last_logits = nullptr);
+                       float* dump_last_logits = nullptr, bool compute_topk = false);
 
     // Multi-slot concurrent inference API (slots 0 .. num_slots-1, bit-exact ndiff=0 vs C=1).
     void prefill_slot(int slot, const int* tok_ids, const int* positions, int M,
                       int* out_next_tokens, bool compute_lm_head = true,
-                      float* dump_last_logits = nullptr);
+                      float* dump_last_logits = nullptr, bool compute_topk = false);
     void copy_kv_prefix(int src_slot, int dst_slot, int n_tokens);
     void decode_slots(int num_active, const int* slot_ids, const int* tok_ids,
                       const int* positions, int* out_next_tokens,
@@ -262,24 +301,23 @@ private:
     void load_config_and_weights(const std::string& model_dir, const std::string& kernel_dir);
     void alloc_scratch_and_kv();
     void record_m1_graphs();
+    ze_command_list_handle_t get_or_record_m1_topk_graph(int bucket);
+    ze_command_list_handle_t get_or_record_m1_mass_graph(int bucket, float temperature);
     ze_command_list_handle_t get_or_record_verify_graph(int M, int bucket);
     ze_command_list_handle_t get_or_record_slots_graph(int C, int bucket);
     void launch_dense_linear(const LlamaPackedLinear& lin, void* x, void* out, int M, bool exact_dec = false);
     void launch_exl3_linear(const LlamaPackedLinear& lin, void* x, void* out, int M, bool exact_dec = false);
     void launch_lm_head(void* norm_in, void* logits_out, int lm_M);
-    void enqueue_step_body(int M, int num_splits, bool compute_lm_head, void* logits_ptr, int slot = 0);
+    void enqueue_step_body(int M, int num_splits, bool compute_lm_head, void* logits_ptr, int slot = 0,
+                           int out_mode = 0, float mass_temp = 0.0f);
     void enqueue_slots_slice(int slice_off, int slice_cnt, const int* slot_ids, int num_splits);
-    void* k_cache_ptr(const LlamaLayerWeights& lw, int slot) const noexcept {
-        return static_cast<uint8_t*>(lw.k_cache) + static_cast<size_t>(slot) * kv_data_per_slot_;
-    }
-    void* v_cache_ptr(const LlamaLayerWeights& lw, int slot) const noexcept {
-        return static_cast<uint8_t*>(lw.v_cache) + static_cast<size_t>(slot) * kv_data_per_slot_;
-    }
-    void* k_scale_ptr(const LlamaLayerWeights& lw, int slot) const noexcept {
-        return kv_int8_ ? (static_cast<uint8_t*>(lw.k_scale) + static_cast<size_t>(slot) * kv_scale_per_slot_) : nullptr;
-    }
-    void* v_scale_ptr(const LlamaLayerWeights& lw, int slot) const noexcept {
-        return kv_int8_ ? (static_cast<uint8_t*>(lw.v_scale) + static_cast<size_t>(slot) * kv_scale_per_slot_) : nullptr;
+    int split_bucket_for_pos(int p) const noexcept { return llama_split_bucket_for_pos_d(p, cfg_.head_dim); }
+    int num_splits_for_bucket(int b) const noexcept { return llama_num_splits_for_bucket_d(b, cfg_.head_dim); }
+    void invalidate_m1_sample_cache() noexcept {
+        if (m1_topk_ready_ && !m1_topk_consumed_) m1_sample_hint_ = 0;
+        m1_topk_ready_ = false;
+        m1_mass_ready_ = false;
+        m1_topk_consumed_ = false;
     }
 };
 

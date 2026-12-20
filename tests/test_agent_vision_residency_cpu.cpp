@@ -170,15 +170,19 @@ int main() {
     std::ofstream(g_dir / "vision" / "config.json") << kConfig;
     std::ofstream(g_dir / "no-vision" / "config.json") << kConfig;
     { std::ofstream f(g_dir / "vision" / "qwen4_vision.safetensors", std::ios::binary); f << "00000000"; }
+    { std::ofstream f(g_dir / "explicit-vision.safetensors", std::ios::binary); f << "00000000"; }
     { std::ofstream f(g_dir / "no-vision" / "model-00001-of-00001.safetensors", std::ios::binary); f << "00000000"; }
     g_model_dir = (g_dir / "vision").string();
     const std::string p = std::to_string(port);
+    const std::string harness = xe2::agent::harness_registry().front().name;
 
     const int vram_seq = expected_max_seq(xe2::VisionWeightResidency::Device);
     const int ram_seq = expected_max_seq(xe2::VisionWeightResidency::HostRam);
+    const int auto_seq = expected_max_seq(xe2::VisionWeightResidency::Auto);
     // (3 GiB - 8 B - 1.25 GiB - reserve) / 21248 B per token, snapped down to a multiple of 8192.
-    check(vram_seq == 32768 && ram_seq == 57344, "sizing: a 3 GiB GPU fits 32768 (vram) or 57344 (ram) tokens");
-    check(ram_seq > vram_seq, "sizing: ram leaves more KV room than vram");
+    check(vram_seq == 32768 && ram_seq == 57344 && auto_seq == 65536,
+          "sizing: a 3 GiB GPU fits 32768 (vram), 57344 (ram) or 65536 (lazy auto) tokens");
+    check(ram_seq > vram_seq && auto_seq > ram_seq, "sizing: ram leaves more KV room than vram; lazy auto leaves the most");
 
     const Captured ram = run_agent({"claude", "--model", g_model_dir, "--dry-run", "--port", p, "--vision-residency", "ram"}, kFakeVram);
     const std::string ram_cmd = server_command(ram.out);
@@ -194,7 +198,20 @@ int main() {
 
     const Captured dflt = run_agent({"claude", "--model", g_model_dir, "--dry-run", "--port", p}, kFakeVram);
     check(!dflt.threw && dflt.rc == 0 && option_value(server_command(dflt.out), "--vision-residency").empty() &&
-              option_value(server_command(dflt.out), "--max-seq") == std::to_string(vram_seq), "launcher: no flag is vram");
+              option_value(server_command(dflt.out), "--max-seq") == std::to_string(auto_seq),
+          "launcher: no flag defaults to lazy auto on the <=16 GiB discovery path");
+    const Captured automatic = run_agent({harness, "--model", g_model_dir, "--dry-run", "--port", p, "--vision-residency", "auto"}, kFakeVram);
+    check(!automatic.threw && automatic.rc == 0 &&
+              option_value(server_command(automatic.out), "--vision-residency") == "auto" &&
+              option_value(server_command(automatic.out), "--max-seq") == std::to_string(auto_seq),
+          "launcher: explicit --vision-residency auto is forwarded and keeps the lazy reserve");
+
+    const std::string explicit_weights = (g_dir / "explicit-vision.safetensors").string();
+    const Captured explicit_auto = run_agent({harness, "--model", g_model_dir, "--dry-run", "--port", p,
+                                             "--vision", explicit_weights, "--vision-residency", "auto"}, kFakeVram);
+    check(!explicit_auto.threw && explicit_auto.rc == 0 &&
+              option_value(server_command(explicit_auto.out), "--max-seq") == std::to_string(vram_seq),
+          "launcher: an explicit --vision path resolves auto to eager vram sizing");
 
     ::setenv("XE_VISION_RESIDENCY", "ram", 1);
     const Captured env_ram = run_agent({"claude", "--model", g_model_dir, "--dry-run", "--port", p}, kFakeVram);
@@ -210,7 +227,7 @@ int main() {
           "launcher fail-closed: --vision-residency next to --no-vision is rejected");
     // An explicit --max-seq skips the sizing step, so these two must be caught by the argument checks alone.
     check(throws_saying({"claude", "--model", g_model_dir, "--dry-run", "--port", p, "--max-seq", "4096", "--vision-residency", "nvme"},
-                        "--vision-residency must be vram or ram (got 'nvme')").empty(),
+                        "--vision-residency must be auto, vram or ram (got 'nvme')").empty(),
           "launcher fail-closed: an unknown value is rejected");
     check(throws_saying({"claude", "--model", g_model_dir, "--dry-run", "--port", p, "--vision-residency"},
                         "Missing value for --vision-residency").empty(), "launcher fail-closed: a missing value is rejected");
@@ -221,7 +238,7 @@ int main() {
     check(!env_ignored.threw && env_ignored.rc == 0, "launcher: a bad environment value is ignored without vision weights");
     const Captured env_bad = run_agent({"claude", "--model", g_model_dir, "--dry-run", "--port", p}, kFakeVram);
     ::unsetenv("XE_VISION_RESIDENCY");
-    check(env_bad.threw && env_bad.error.find("XE_VISION_RESIDENCY must be vram or ram (got 'nvme')") != std::string::npos,
+    check(env_bad.threw && env_bad.error.find("XE_VISION_RESIDENCY must be auto, vram or ram (got 'nvme')") != std::string::npos,
           "launcher fail-closed: a bad environment value is rejected with vision weights");
     ::setenv("XE_VISION_RESIDENCY", "ram", 1);
     const Captured flag_wins = run_agent({"claude", "--model", g_model_dir, "--dry-run", "--port", p, "--vision-residency", "vram"}, kFakeVram);

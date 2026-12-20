@@ -1,153 +1,41 @@
 ---
 name: xe-serve-speculative-decoding
-description: Deep contributor guide to xe-serve speculative decoding: DFlash-2, native 1207 MTP, DSpark, suffix drafting, exact target verification, adaptive K, TP drafters, structured-output interaction, and CPU/GPU parity evidence. Use for any PR touching draft proposal, verify batching, acceptance logic, speculative CLI flags, or ndiff=0 performance claims.
+description: Use when working on speculative drafters or verify loops — covering 1207/Gemma MTP, Muse/Qwen/Gemma/Nemotron DFlash-2, Glimpse v1, qwen4_tree, Layer-45/Depth-3 MTP, DSpark, SoloSpec, SuffixDrafter, #189 clamp, SpecAdaptiveBackoff, and TP2 swarm.
 ---
 
 # xe-serve speculative decoding
 
-Speculation is a proposal system, never a second model whose output may leak into the target distribution. The target engine verifies every draft; greedy speculative decoding must emit exactly the same token IDs as serial greedy decoding (`ndiff = 0`). Sampled decoding must use the distribution-preserving paths in `src/sampler.hpp`, not ad-hoc accept heuristics.
+> **Jump:** §1 Drafter map · §2 Six non-negotiable exactness laws (incl. `qwen4_tree`) · §3 Replay, compact heads & `--tp 2` swarm
 
-## Route the subsystem before editing
+Speculation is strictly proposal-only: greedy verification must match serial greedy token-for-token (**`ndiff = 0`**), and sampled verification must use the exact rejection samplers in `src/sampler.hpp`.
 
-| Mechanism | Main files | Shape / constraint |
+## 1. Unified drafter map
+
+| Drafter | Primary files | Family & memory/depth contract |
 |---|---|---|
-| Qwen4 DFlash-2 & `C=16` Swarm | `src/qwen4_dflash2.*`, `src/qwen4_swarm_scheduler.hpp`, `src/dspine_b16.hpp` | `block_size` `2..16` (default `<= 8`, `B=16` via `dspine_config` / `XE_DF_B16`, single-pass `m16` DPAS default ON); `C=16` swarm scheduler up to 32 verify rows sliced `<= 16` |
-| Qwen3.5/3.8 DFlash-2 | `src/qwen3_dflash2.*`, `src/dspine_b16.hpp` | hybrid block drafter `block_size` `2..16`, `XE_DF_KV_INT8`, `dspine_config` `elementwise_gate` (upstream BF16 `DSpineDraftModel` fails closed) |
-| Gemma-4 DFlash | `src/gemma4_dflash.*`, `src/dspine_b16.hpp` | dense Gemma drafter, `XE_DF_B16=1` drafts full block (`<= 16`), target verifies `<= 8` (`K <= 7`), `XE_DF_KV_INT8`, single-pass `m16` projections |
-| XeDraft (contract + trainer) | `src/xedraft_contract.hpp`, `tools/xedraft/` | Apache-2.0 `B=16` block-drafter contract (`xedraft_config`) and PyTorch trainer/exporter; host/training-only in `v0.14.0` (no engine loader yet) |
-| Native / `1207` MTP | `src/qwen4_model.*`, `src/gemma4_mtp.*` | checkpoint or `--mtp-weights` sidecar; `--mtp-k 0..7`; default winner on 10–16 GB cards |
-| Inkling DSpark | `src/inkling2_dspark.*` | Inkling-only `--dspark 1..7`, paired with `inkling2_ops_decode128` |
-| Suffix drafting | `src/drafter.hpp` | zero-VRAM exact n-gram lookup, `--suffix-draft` (`--max-concurrent 1` on Qwen4) |
-| Adaptive K & expert locality | `src/qwen4_adaptive_k.hpp` | exact stopping rule (`M = 2..16`); opt-in `XE_ADAPTIVE_K_U=1` prices verify rows by EMA expert locality `ρ = U / U_random(M)` |
-| Structured output (Agentic Turbo) | `src/structured_speculative.hpp`, `src/structured_output.hpp` | opt-in `XE_STRUCTURED_SPEC=1` exact forced-run jump-forward (`|A| == 1`, `M <= 8`, exact RNG sync) |
-| Universal post-EOS clamp & adaptive backoff | `src/spec_adaptive_backoff.hpp`, `src/main.cpp` | `clamp_spec_accepted_tokens` pre-commit EOS/`max_tokens` clamp (`#189`) + history-only `SpecAdaptiveBackoff` (`XE_SPEC_NO_BACKOFF=1`) across all drafters |
-| Sampler rejection | `src/sampler.hpp` | Target-Sample Matching and Leviathan/Chen residual sampling |
+| **`1207` / `26B-A4B` MTP** | `src/qwen4_model.*`, `src/gemma4_mtp.*` | `--mtp-weights` / `--mtp-model` (`--mtp-k 0..7`). `10–16 GB` Arc winner (`11` MoE slots / `~0.5 GiB` on Qwen4); `Gemma-4 26B-A4B` Assistant (`#110`) shares target KV. |
+| **DFlash-2, Swarm & `qwen4_tree`** | `src/qwen4_dflash2.*`, `src/muse_glimmer_model.*`, `src/qwen3_dflash2.*`, `src/gemma4_dflash.*`, `src/nemotron_h_dflash.*`, `src/qwen4_swarm_scheduler.hpp`, `kernels/qwen4_tree_kernels.cl` | Block drafting (`B=2..16`; Muse Glimmer `K=1..15` w/ `K=11` `1×` & `K=15` `--tp 2`, raw `umult=1.0/ucap=0.0` target logits & `swa_ring_cap = 2048 + prefill_chunk_cap`; Gemma-4 `<= 8`; NemotronH `serve --dflash` `> ~25%` accept). `C=16` swarm slices `<= 32` rows into `<= 16`-row passes; optional `qwen4_tree` (`#146`) verifies 1-fork trees `< pos 2051`. |
+| **Glimpse v1** | `src/qwen4_dflash2.*`, `src/qwen4_swarm_scheduler.hpp` | W4A16/AR32/causal-open Qwen4 block drafter (`B=16`, `K<=15`, `compact-int8-inplace` head, fused multi-slot propose). |
+| **Layer-45 MTP + SoloSpec** | `src/glm5_spec.hpp`, `src/glm5_mtp_seq.hpp`, `src/qwen4_solospec.hpp` | GLM-5.3 (`--mtp-k 2`, `XE_GLM5_MTP_CONF=0.0`, default-ON `M=1..16` `M`-invariant MLA XMX `#199` + GPU top-64) & Qwen4/180B zero-alloc `--solospec` / `--solospec-k 1..15` (`#160`). |
+| **Depth-3 MoE MTP** | `src/nemochonk_model.*` | Mistral 5 / NemoChonk built-in `--mtp-k 3` (default-ON small-M grouping; `XE_NC_MTP_CONF=0.50` lossless on 3-tier). |
+| **DSpark** | `src/inkling2_dspark.*`, `src/deepseek_v41_model.*` | Inkling-2 (`--dspark 1..7`, `C=1` `#126`) & DeepSeek-V4.1 (`--dspark 5` optimal on offload; strict `S=1..16` `M`-invariance `#174`; never `10` on `64 GB` RAM). |
+| **Suffix / Adaptive-K / Turbo** | `src/drafter.hpp`, `src/qwen4_adaptive_k.hpp`, `src/structured_speculative.hpp` | Bounded O(1) open-addressed `SuffixDrafter` (`0` VRAM, `0` allocs); `XE_ADAPTIVE_K_U=1` expert-union stopping; `XE_STRUCTURED_SPEC=1` grammar jump-forward (`M <= 8`). |
 
-Open the target file before moving logic: these mechanisms share vocabulary but not geometry, cache layout, or support matrix.
+## 2. Six non-negotiable exactness invariants
 
-## The exactness contract
+1. **Greedy `ndiff = 0` parity:** verified on the exact model, quant, KV format, context depth, concurrency, and TP/PP mode (`XE_G4DF_BATCH_VERIFY=1` and `XE_MOE_CPU_COLD=1|fast` sit outside).
+2. **`M`-invariant verify rows (`kMaxSingleVerifyM = 16`):** row `r` runs identical arithmetic alone or batched (`exact_m1` via `q4_verify_exact_m1` / `q4_spec_draft_cap` in `src/qwen4_verify_rows.hpp`; direct register-unpack `mg_q4_xmx_m16_i8_*` on Muse Glimmer; grouped XeBit3 verify `#145`). Test `C = 2..32` vs `C = 1`.
+3. **One RNG draw per position:** `Sampler::verify_draft_token` (point-mass) / `verify_draft_token_dist` (Leviathan/Chen residual); proposals never leak future state.
+4. **Pre-commit clamp (`#189`) & sampled EOS-before-`++acc`:** call `clamp_spec_accepted_tokens()` (`src/spec_adaptive_backoff.hpp`) **BEFORE** `commit_verify`, recurrent-state commit, rollback, drafter tap ingestion, or prefix-cache append (`n_commit = 1 + d`); check `eos.count(drafts[d])` **before** `++acc` in sampled loops (no duplicate EOS under `--ignore-eos`); invalidate live prefix state on stop-string/callback halts.
+5. **History-only `SpecAdaptiveBackoff`:** cool `K -> 0` on `4 -> 8 -> 16 -> 32` probe intervals from pre-round committed history (`XE_SPEC_NO_BACKOFF=1`; calibrate `collapse_rate=0.04, recover_rate=0.065` when `dflash_k >= 4` on dense `B=16` assistants), still feeding target taps on cooled steps when required (Inkling-2 DSpark).
+6. **Tree-verify physical-KV, sparse-boundary & sidecar-race laws (`qwen4_tree`, `#146`):**
+   - **Physical vs logical KV extent:** `positions` holds logical depths (`positions[M-1] = pos0 + 2` on a 2-tok fork), while KV kernels write physical slots `pos0 .. pos0 + M - 1`. Always size `ensure_slot_kv_capacity`, `max_seq`, and `depth_bucket` from physical **`pos0 + M - 1`** (using `positions[M-1]` faults into unmapped VMEM across `2 MiB` boundaries!).
+   - **Dense-only regime (`pos0 + M - 1 < first_sparse_pos = 2051`):** gate both scheduler (`use_tree_step`) and engine below `2051` so sparse QSA never falls through and reads spine KV (`positions[m]`) for fork nodes.
+   - **Zero concurrent WG sidecar races:** index only spine rows (`M - 2`) into `idx_raw_k_ring`/`idx_k_pool` during verify, stash fork `iqk` in `d_tree_fork_iqk_`, and repair accepted fork rows exclusively in `promote_tree_fork()`.
 
-1. **Greedy parity is binary.** A speculative PR is not correct until drafted greedy output matches serial greedy token-for-token with `ndiff = 0` on the same model, context depth, concurrency, KV format, and TP mode it claims to improve.
-2. **Verify rows must be M-invariant.** Row `r` must produce the same arithmetic whether it runs alone or inside every legal verify batch. Qwen4 single-pass `M = 9..16` exists specifically to avoid slicing into two different arithmetic orders (`src/qwen4_model.hpp` has `kMaxSingleVerifyM = 16`). The multi-slot verify body (`enqueue_multi_slot_step_body`) must pass the same `exact_m1` flag as the single-slot body, and no speculative round may exceed 16 rows in total: `src/qwen4_verify_rows.hpp` holds the rule (`q4_verify_exact_m1`, `q4_spec_draft_cap`). Issue #55 was paired DFlash at 16 rows running the non-exact kernels.
-3. **The draft may influence only which tokens are proposed.** It may not decide acceptance using information unavailable before that draft was drawn. `Qwen4AdaptiveK::choose` documents and implements this stopping-rule constraint.
-4. **One RNG discipline.** `Sampler::verify_draft_token` consumes exactly one target draw per emitted position for a point-mass draft. `verify_draft_token_dist` implements the Leviathan/Chen residual distribution for a realized sparse draft distribution. Do not invent another sampled acceptance rule.
-5. **EOS, `max_tokens`, and forced reasoning closes end the span BEFORE commit.** Every speculative verify loop must call `clamp_spec_accepted_tokens` / `clamp_spec_accepted` (`src/spec_adaptive_backoff.hpp`) BEFORE `commit_verify`, recurrent state commit, rollback, drafter tap ingestion, or prefix-cache appends so accepted draft tokens hitting `eos_ids` (when `stop_on_eos` is active) or `max_tokens` terminate cleanly as `bonus` with `n_commit = 1 + d` (`#189`). In sampled verify loops, check `eos.count(drafts[d])` before `++acc` so EOS is never duplicated under `--ignore-eos`. `verify_structured_draft_tokens` in `src/structured_speculative.hpp` masks each row with the grammar state of the tokens before it and accepts a draft only when it equals the target-selected token.
-6. **Universal history-only backoff (`SpecAdaptiveBackoff`).** Wire `SpecAdaptiveBackoff` (`src/spec_adaptive_backoff.hpp`, opt-out `XE_SPEC_NO_BACKOFF=1`) on every drafter path so collapsed acceptance cools `K -> 0` with doubling probe intervals (`4 -> 8 -> 16 -> 32`) using strictly pre-round committed history (preserving `ndiff = 0` greedy parity and exact sampled distributions), while continuing to feed target taps on cooled-down steps where the drafter expects continuous tap history (e.g. Inkling-2 DSpark).
-7. **Batched exceptions stay explicit.** `XE_G4DF_BATCH_VERIFY=1` for Gemma-4 dense is an opt-in non-bit-exact path. It must never become the default parity path or be used as evidence for bit-exact speculative decoding.
+## 3. Replay, compact heads & `--tp 2` swarm
 
-## Exact rows in multi-slot batches (Qwen4)
+- Decouple drafter replay (`Qwen4DFlash2::use_graph_`) from target `use_graph_replay_`; use `16`-row block-aligned compact heads (`dflash_vocab_map.i32` / `compact-int8-inplace`, never `2 GB` BF16).
+- **`--tp 2` DFlash-2 / Glimpse swarm (`v0.17.0`):** default ON (`2..16` slots, shared weights, `q4_dflash_commit_count()`, `XE_NO_TP2_SWARM=1` rollback); optional `XE_DFLASH_TP=1` shards drafter weights (`B=16` fails closed on 8-row AR). Always disclose `(K, M, C)` alongside real-sampling `tok/s`.
 
-Qwen4 has bit-exact kernels for rows `1..8` (M-invariant small-`M` kernels) and `9..16` (single-pass "exact M=1" kernels). Above 16 rows no exact family exists.
-
-1. **`exact_m1` is passed, not inferred.** It is a parameter on the PLE, HC, QKV, GDN-out, `o_proj` and MoE launches. In v0.12.0 the step body sets it as `is_verify && M > 8 && M <= kMaxSingleVerifyM` (`src/qwen4_model.cpp`, search `const bool exact_m1`). Any batched step with more than 8 rows that does not pass it runs the non-exact `M > 8` kernels and diverges from serial greedy.
-2. **Count rows across slots.** The batch is the committed row of every slot plus every slot's drafts. Batched DFlash with 2 slots x `K = 7` is 16 rows, the edge of the exact range. Batched MTP sized from `max_decode_batch` instead of the row budget verified 20..32 rows at `--max-concurrent 5..8 --mtp-k 3`.
-3. **Cap and fail closed.** A verify batch above 16 rows must be refused, not run. v0.13 work adds `src/qwen4_verify_rows.hpp` (`q4_verify_exact_m1`, `q4_spec_draft_cap`) so the single-slot body, the multi-slot body and the DFlash scheduler share one rule. Check that the header exists in your tree before citing it.
-4. **Plain batched decode is not exempt.** Decode without speculation at `--max-concurrent 9..32` also ran the non-exact kernels in v0.12.0 because only verify steps set `exact_m1`: nine copies of one greedy prompt all differed from serial greedy. The fix (exact path above 8 rows, 17..32 rows in slices of at most 16) is v0.13 work with its own GPU parity test (`tests/test_qwen4_plain_batch_parity.py`); confirm both exist in your tree before relying on them.
-5. **Test shape that finds it:** one greedy prompt repeated across `C = 2..32` slots, each output compared with serial greedy token for token. A single-slot test cannot see any of this.
-
-## K, M, and C are different dimensions
-
-`K` is the number of draft tokens proposed after the current committed token. `M` is the number of rows in one target verify batch, normally `K + 1` for a single request. `C` is the number of concurrent serving slots. Batched MTP/DFlash can multiply these dimensions (`C x (K+1)` rows), so memory sizing, graph keys, acceptance diagnostics, and throughput claims must state all three.
-
-## DFlash-2 architecture in the tree
-
-`src/qwen4_dflash2.hpp` describes the Qwen4 drafter: five BF16 layers, target hidden-state taps, a trained `[anchor, mask x K]` block, sliding-window context K/V, and a candidate selector. The drafter reads target taps only for committed tokens. Uncommitted rows must not mutate target or drafter persistent state.
-
-Important implementation facts:
-
-- `Qwen4DFlash2Drafter::max_draft()` is `cfg_.block_size - 1`; CLI validation allows `--dflash-k 1..15` for Qwen4, while Gemma-4 stays `1..7` because the Gemma-4 target verifies 8 rows.
-- **DSpine `B=16` and single-pass `m16` projections (`v0.14.0`, `src/dspine_b16.hpp`, `src/replay_ssm_commit.hpp`):** `block_size` `2..16` is supported across Qwen4 DFlash-2, Qwen3.5/3.8 hybrid DFlash-2, and dense Gemma-4 DFlash (`dspine_config` requires `transfer: "elementwise_gate"`, failing closed on unknown keys/transfers; `XE_DF_KV_INT8=1` enables INT8 drafter context KV rings). New single-pass `q4df_i8_dpas_m16_{nosplit,ks8,ks16}` kernels (`128 GRF`, 0 spills, default ON; `XE_DF_M16_PROJ=0` strict boolean rollback) read each `W_vnni` tile once across rows `0..15` instead of two 8-row passes (`-12.5%` Gemma-4 INT8-KV draft latency, `5.68 ms`). `B=16` with `XE_DFLASH_TP=1` fails closed on Qwen4 (8-row all-reduce slots). Note: on dense Gemma-4, `B=16` still trails `B=8` end-to-end by ~5–6% until dense verify scales flat (`V(8)/V(1) = 2.22x` today) and a compact INT8 head replaces the `2.01 GB` full-vocab BF16 draft head.
-- **`C=16` DFlash-2 Swarm scheduler (`v0.14.0`, `src/qwen4_swarm_scheduler.hpp`):** schedules up to 16 concurrent DFlash-2 slots and 32 verify rows per round by slicing multi-slot verify into bit-exact `<= 16`-row passes while keeping each slot's causal span `<= 16` (`386.94` vs `289.96` agg tok/s in the 192-tok/slot receipt; `353.18 tok/s` after the fast MoE lookup fix, `C=4 == C=16` exact).
-- **Independent drafter graph replay (`v0.14.0`, `src/qwen4_dflash2.cpp`, `src/main.cpp`):** `Qwen4DFlash2::use_graph_` is decoupled from target `use_graph_replay_` (while still honoring `--no-graph` / `XE_NO_GRAPH=1` / `XE_DFLASH_NO_GRAPH=1`) because the drafter does not depend on target MoE router outputs. This keeps recorded drafter graphs active on every `10–16 GB` MoE-cache card, `--pp`, and `XE_ADAPTIVE_K_U=1`, saving `~83` eager launches (`0.3–0.5 ms/propose`).
-- **Real B70 MoE locality & expert-union-aware adaptive K (`XE_ADAPTIVE_K_U=1`, opt-in with `XE_DFLASH_ADAPTIVE_K=1`):** live B70 telemetry (`XE_LOG_UNIQUE_EXPERTS=1`) measured `U(8) = 28–35` unique routed experts/layer (`ρ ≈ 0.54` vs uniform-random `57.4`) and `V(8)/V(1) ≈ 1.60x` (`7.81 -> 12.52 ms`, `~0.575 ms/row` marginal). `XE_ADAPTIVE_K_U=1` prices verify rows with an EMA (`0.25`) of clamped (`0.35..1.15`) `ρ = U_measured / U_random(M)` from completed steps' `VerifyFeedback::unique_experts`, preserving exactness (`ndiff = 0`). Caveat: per-layer router-id readback disables target graph replay (drafter replay stays ON).
-- `XE_DFLASH_CHAIN` / constructor `enable_chain` allocate block-1 K/V save buffers. Chained block-2 length is chosen by `Qwen4AdaptiveK::should_chain_block2` only from block-1 confidences fixed before the boundary draft was drawn.
-- `XE_DFLASH_ADAPTIVE_K` defaults on; `Qwen4VerifyCost` learns fixed cost and per-`M` verify cost online, requires three samples per measured bin, and periodically probes alternate `k` so the cost curve cannot freeze at the first policy choice.
-- `XE_DFLASH_W4`, `XE_DFLASH_HEAD_W4`, `XE_DFLASH_FUSED_HEAD`, `XE_DFLASH_FAST_PROJ`, `XE_DFLASH_INGEST_BF16`, and `XE_DFLASH_NO_XMX_ATTN` are real switches in `src/qwen4_dflash2.cpp`; check interactions instead of treating them as orthogonal.
-- The compact draft head uses a dense little-endian int32 vocabulary map (`dflash_vocab_map.i32`) produced offline by `tools/build_dflash_vocab_map.py`. Runtime loading validates range, duplicates, file size, static rows, and ring rows in `load_dflash_vocab_map` / `make_dflash_compact_state`.
-- `--dflash-vocab-map auto` requires a sidecar beside the drafter or target model; when both exist they must be byte-identical. Ranking is offline; startup does not rank tokens.
-
-### Custom drafter contract (`XeDraft`)
-
-See `docs/DRAFTING-ARCHITECTURE.md`, `src/xedraft_contract.hpp`, and `tools/xedraft/` for the Apache-2.0 contract and training tooling:
-
-1. **Tap alignment:** verify engine tap outputs against the PyTorch hook (cosine `> 0.999` and argmax agreement) before training.
-2. **Exactness & block constraints:** keep target verification strictly bit-exact (`ndiff = 0`); keep `validate_gdn_draft_tree` unwired in serving; upstream BF16 `DSpineDraftModel` checkpoints fail closed unless converted to a supported compact quantized `dspine_config` `elementwise_gate` checkpoint.
-
-### TP DFlash-2
-
-`XE_DFLASH_TP=1` requires `--tp 2`. The helpers in `src/qwen4_dflash2_tp.hpp` are pure host code shared with `tests/test_qwen4_dflash2_tp_cpu.cpp`:
-
-- `make_dflash2_tp_plan` fail-closes unless `head_dim == 128`, heads, KV heads, and intermediate size divide cleanly, local GQA is valid, and the local intermediate size is a multiple of 128.
-- Q/K/V and gate/up are column-parallel; o/down are row-parallel with a drafter-private all-reduce.
-- `df_partition_compact_head` splits fixed ids and ring rows by lm-head owner so ring updates never read a peer's rows.
-- `df_merge_vocab_topk` merges per-rank top-k candidate lists deterministically by value descending then token id ascending, with non-finite logits treated as `-inf`.
-
-Without `XE_DFLASH_TP=1`, the Qwen4 drafter runs on TP rank 0 only; that is a supported zero-cross-GPU-traffic mode, not a bug.
-
-## Native MTP / `1207 MTP`
-
-Native Qwen4 MTP state lives per serving slot in `src/qwen4_model.hpp`: K/V cache, scales when KV quantization is active, indexer rings/pool, `mtp_h_save`, and slot VMEM ids. Rank 0 owns the MTP layer under TP. `--mtp-k` is validated in `0..7`; requiring MTP without checkpoint or `--mtp-weights` support fails closed in `src/main.cpp`.
-
-`1207 MTP` refers to the refreshed 65-tensor Qwen4 MTP head documented in `docs/AGENT-UPGRADE-v0.8.1.md`. Fresh published tiers carry it; existing installs can pass `qwen4_mtp_1207_xebit4.safetensors` with `--mtp-weights`. Acceptance-quality claims for the head do not relax the bitwise target-verification contract.
-
-Batched serving uses one shared verify where possible. `src/main.cpp` sizes rows as `C` slots times `K` drafts plus the committed row (for example `C=4, K=3 -> 16 rows`) and falls back to non-MTP batched decode for larger concurrency (`q4_max_mtp_slots()`, `src/qwen4_live_slot_mtp.hpp`; that fallback marks each decoding slot's MTP KV stale, so a request that reuses such a live slot under that load starts without MTP drafts, as a plain row or a k=0 row of a shared verify, rather than reading it). Prefill can feed the MTP layer chunk-by-chunk from completed layer-39 hidden states in layer-major prefill; do not regress that dataflow when moving scratch buffers.
-
-Gemma-4 Assistant MTP is different: `src/gemma4_mtp.hpp` is a four-layer, single-position drafter with `max_draft() == 7`, centroid/ordered-argmax kernels, and no Qwen4 MoE/HC geometry. Do not share code blindly across the families.
-
-## DSpark and suffix drafting
-
-`src/inkling2_dspark.hpp` is Inkling-specific: three layers, Markov head, draft-only INT8 heads, command-list graphs, and K/V rings. Target verification stays BF16; the drafter's quantized head is proposal-only.
-
-`SuffixDrafter` in `src/drafter.hpp` indexes exact committed-history n-grams (`min_n..max_n`) with FNV-1a hashes and then verifies exact token equality, so hash collisions cannot fabricate a match. It is useful for repetitive code, editing, and tool output and costs no VRAM. Respect the model-specific CLI caps (`--suffix-draft` up to 15 on Qwen4, lower on Inkling).
-
-## GLM-5.3-Flash: SoloSpec and layer-45 MTP
-
-`src/glm5_spec.hpp` holds the plan (`glm5_resolve_spec_plan`: `XE_GLM5_SOLOSPEC=auto|1|0`, `_K`, `_ADAPTIVE_K`, `--solospec[-k]`, `--mtp-k 0..4`; every malformed value fails closed) and the whole post-prefill decode loop (`glm5_spec_decode`, templated on the target, draft block, pick and emit callbacks so a mock runs it on the CPU). `src/glm5_mtp_seq.hpp` is the draft block's host bookkeeping (lazy commit, window, hidden-state ring). Rules: a draft is a function of committed history only; `pick` runs once per emitted token, in order, and never on a row after the first mismatch; only emitted tokens advance state and `rollback(keep_pos)` keeps `pos + emitted`; `solo.generated()` must equal the generated count each round; structured output, thinking budgets and logprobs take the serial loop; both drafters share the zero-accept back-off. Test with `tests/test_glm5_spec_cpu.cpp` (and its ASAN/UBSAN twin). Never publish speedups before a real-sampling run on the target hardware.
-
-## CPU-first verification ladder
-
-Start with the smallest tests that exercise the exact helper you changed:
-
-```bash
-python3 tests/audit_static.py
-python3 tests/test_kernel_manifest.py
-# compile/run the relevant CPU tests for the touched file
-```
-
-Relevant CPU/Python tests include:
-
-- `tests/test_dspine_b16_cpu.cpp` — DSpine `B=16` config parser, `XE_DF_M16_PROJ` / `XE_DF_B16` / `XE_DF_KV_INT8`, 8-row slicing, ReplaySSM commit contract;
-- `tests/test_qwen4_swarm_scheduler_cpu.cpp` — `C=16` row-budgeted DFlash-2 swarm scheduling and `<= 16`-row verify slicing;
-- `tests/test_xedraft_contract_cpu.cpp` & `tests/test_xedraft_trainer_cpu.py` — `xedraft_config`, slot builder, `plan_in_place_head`, GDN tree validator, streaming calibration, and export round-trip;
-- `tests/test_dflash_ext_cpu.cpp` — extended/chained Qwen4 DFlash logic;
-- `tests/test_dflash_vocab_map_cpu.cpp` — compact vocabulary map validation;
-- `tests/test_dflash_w4_cpu.cpp` — W4 drafter packing/conversion helpers;
-- `tests/test_qwen4_dflash2_tp_cpu.cpp` — TP geometry, row slicing, compact-head sharding, routing, and merge order;
-- `tests/test_qwen4_dflash_batch.py` — batched DFlash behavior;
-- `tests/test_qwen3_speculative_cpu.cpp` — Qwen3 hybrid speculative helpers;
-- `tests/test_structured_speculative_cpu.cpp`, `tests/test_agentic_turbo_cpu.cpp`, `tests/test_agentic_turbo_loop_cpu.cpp` — grammar-constrained speculative & Agentic Turbo forced-run parity;
-- `tests/test_thinking_budget_cpu.cpp` — speculative verify interaction with forced reasoning closes;
-- `tests/test_wave3_cpu.cpp` — adaptive-K stopping-rule bias controls (including `XE_ADAPTIVE_K_U`);
-- `tests/test_glm5_spec_cpu.cpp` — GLM-5.3 plan resolution, driver losslessness (greedy `ndiff = 0`, sampled one-draw-per-token, `--ignore-eos` duplicate-EOS regression), prose no-regression and the layer-45 draft-block protocol;
-- `tests/test_spec_adaptive_backoff_cpu.cpp` — `clamp_spec_accepted_tokens` post-EOS/`max_tokens` clamp (`#189`), `SpecAdaptiveBackoff` cooldown/probe recovery (`XE_SPEC_NO_BACKOFF=1`), and greedy/sampled parity.
-
-Then climb to live evidence:
-
-```bash
-python3 tests/release_smoke_matrix.py --model <model-dir> [--dflash <drafter-dir>] [--tp2]
-```
-
-For kernel-level verify changes, use `tests/test_qwen3_verify_kernels_ocl.py` as the model for bit-for-bit serial-vs-batched kernel comparison. For TP or cross-device behavior, cover both direct P2P and `XE_TP_NO_P2P=1` host-relay modes.
-
-## PR evidence checklist
-
-A mergeable speculative-decoding PR states:
-
-1. exact model, quantization tier, KV format, drafter revision or sidecar, `K`, `M`, concurrency, context depth, and sampling parameters;
-2. serial-vs-speculative token comparison (`ndiff = 0` for greedy) and the exact command/script;
-3. acceptance rate / drafted-vs-accepted tokens only as performance diagnostics, never as correctness evidence;
-4. adaptive-K behavior with cost samples, probes, and candidate list implications when the policy changed;
-5. memory overhead of the drafter path (slots, rings, compact head, vocab map, TP shard);
-6. rollback switch result (`XE_DFLASH_NO_GRAPH`, feature-specific switch, or fixed-K comparison) when the optimization is nontrivial;
-7. structured-output interaction: allowed, forced serial, or explicitly rejected;
-8. privacy-clean diff with no local paths, hostnames, network addresses, credentials, or tool attribution.
+**CPU tests:** `test_spec_adaptive_backoff_cpu`, `test_spec_commit_clamp_cpu`, `test_qwen4_verify_rows_cpu`, `test_qwen4_solospec_cpu`, `test_muse_glimmer_cpu`, `test_glm5_spec_cpu`, `test_dspine_b16_cpu`, `test_qwen4_swarm_scheduler_cpu`, `test_xedraft_contract_cpu`, `test_qwen4_dflash2_tp_cpu`, `test_dflash_vocab_map_cpu`, `test_structured_speculative_cpu`, plus **`xe-serve-contracts §8`**.

@@ -631,13 +631,14 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
     ze_module_handle_t mod_xe2_128 = mod_xe2_;
     const bool allow_slm_attn = !env_flag_on("XE_NO_SLM_ATTN");
     const bool allow_gdn_m1   = !env_flag_on("XE_NO_GDN_FUSED_M1");
-    if (allow_slm_attn || allow_gdn_m1) {
-        try {
-            mod_xe2_128 = l0_.load_module(kernel_dir, "xe2_ops_decode128",
-                                          "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
-        } catch (...) {
-            mod_xe2_128 = mod_xe2_;
-        }
+    try {
+        mod_xe2_128_ = l0_.load_module(kernel_dir, "xe2_ops_decode128",
+                                       "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
+    } catch (...) {
+        mod_xe2_128_ = nullptr;
+    }
+    if ((allow_slm_attn || allow_gdn_m1) && mod_xe2_128_ != nullptr) {
+        mod_xe2_128 = mod_xe2_128_;
     }
     mod_gdn_ = l0_.load_module(kernel_dir, "qwen3_gdn", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
     mod_dec_ = l0_.load_module(kernel_dir, "hf_int4_kernels_decode128", "-cl-std=CL3.0 -cl-mad-enable");
@@ -824,12 +825,13 @@ void Qwen3HybridEngine::load_exl3_kernels(const std::string& kernel_dir) {
     // INT8 prefill kernels: only looked up when the policy can reach them (an explicit int8 policy, or auto when the
     // quality gate made INT8 the auto choice for <= 5 bpw projections).
     const Exl3PrefillDtype policy = parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE"));
+    const bool explicit_i8_or_i4 = (policy == Exl3PrefillDtype::Int8 || policy == Exl3PrefillDtype::Int4);
     exl3_dp_enabled_ = exl3_dp_parse_enable_env(std::getenv("XE_EXL3_DENSE_STRIP"));
-    exl3_dp_int8_ = policy == Exl3PrefillDtype::Int8 || (policy == Exl3PrefillDtype::Auto && kExl3DpAutoInt8);
-    if (policy == Exl3PrefillDtype::Int8 || (exl3_dp_enabled_ && exl3_dp_int8_)) {
+    exl3_dp_int8_ = explicit_i8_or_i4 || (policy == Exl3PrefillDtype::Auto && kExl3DpAutoInt8);
+    if (explicit_i8_or_i4 || (exl3_dp_enabled_ && exl3_dp_int8_)) {
         k_exl3_in_i8_ = zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_input_had128_actq_g128"), "exl3_input_had128_actq_g128");
     }
-    if (policy == Exl3PrefillDtype::Int8) {
+    if (explicit_i8_or_i4) {
         for (size_t i = 0; i < (size_t)kExl3NumI8Bitrates; ++i) {
             const std::string nm = std::string("exl3_mul1_dense_pre_i8_") + kBitNames[i];
             k_exl3_dense_pre_i8_[i] = zero_spill(l0_.get_kernel(mod_exl3_, nm), nm);
@@ -837,7 +839,8 @@ void Qwen3HybridEngine::load_exl3_kernels(const std::string& kernel_dir) {
     }
     // L2-strip dequant-once engine (kernels/exl3_dense_prefill_l2.cl): prefill chunks of >= exl3_dp_min_rows(path) rows.
     if (exl3_dp_enabled_) {
-        exl3_dp_ = exl3_dp_load_kernels(l0_, kernel_dir, exl3_dp_int8_, k_exl3_in_f16_, k_exl3_in_i8_);
+        exl3_dp_ = exl3_dp_load_kernels(l0_, kernel_dir, exl3_dp_int8_, k_exl3_in_f16_, k_exl3_in_i8_,
+                                        policy == Exl3PrefillDtype::Int4);
     }
 }
 
@@ -1284,6 +1287,7 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir,
     const bool no_mtp = (nm_env != nullptr && nm_env[0] != '\0' && std::strcmp(nm_env, "0") != 0);
     const bool has_embedded_mtp = st.has("mtp.pre_fc_norm_embedding.weight") ||
                                   st.has("model.mtp.pre_fc_norm_embedding.weight");
+    checkpoint_mtp_ = has_embedded_mtp || !mtp_weights_path_.empty();
     if (shard_.rank == 0 && !no_mtp && (!mtp_weights_path_.empty() || has_embedded_mtp)) {
         SafetensorsStore mtp_st_owned;
         if (!mtp_weights_path_.empty()) {
@@ -1541,6 +1545,7 @@ void Qwen3HybridEngine::load_exl3_weights(const std::string& model_dir) {
     l0_.sync();
 
     const bool has_embedded_mtp = st.has("mtp.pre_fc_norm_embedding.weight") || st.has("model.mtp.pre_fc_norm_embedding.weight");
+    checkpoint_mtp_ = has_embedded_mtp || !mtp_weights_path_.empty();
     const char* nm_env = std::getenv("XE_NO_MTP");
     const bool no_mtp = (nm_env != nullptr && nm_env[0] != '\0' && std::strcmp(nm_env, "0") != 0);
     if (has_embedded_mtp && !no_mtp) {
@@ -1684,7 +1689,8 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
         d_exl3_a_f16_ = l0_.alloc_device(std::max<size_t>(exl3_rows, (size_t)kQ3MaxVerifyRows) * exl3_dims.max_k * 2, 64);
         d_exl3_part_out_ = l0_.alloc_device(exl3_rows * (size_t)exl3_dims.max_part_n * 2, 64);
         exl3_part_out_rows_ = exl3_rows;
-        if (exl3_prefill_dtype_ == Exl3PrefillDtype::Int8 || (exl3_dp_enabled_ && exl3_dp_int8_)) {
+        if (exl3_prefill_dtype_ == Exl3PrefillDtype::Int8 || exl3_prefill_dtype_ == Exl3PrefillDtype::Int4 ||
+            (exl3_dp_enabled_ && exl3_dp_int8_)) {
             d_exl3_sx_ = l0_.alloc_device(M * (size_t)(exl3_dims.max_k / 128) * sizeof(float), 64);
             d_exl3_xhat_ = l0_.alloc_device(M * sizeof(float), 64);
         }
@@ -2850,8 +2856,8 @@ void Qwen3HybridEngine::forward_batch_tp(const int* tok_ids, const int* position
         Qwen3HybridEngine& e = *ranks[r];
         if (e.l0_.dma_fault_poisoned_) throw std::runtime_error("Qwen3 TP device submission failed; restart the server");
         // Sequence-parallel prefill leaves each rank with its own rows, so MTP and DFlash taps (which read every prompt
-        // row) prefill with all-reduce instead. The two schedules are not bit-identical: --mtp-k 0 (XE_NO_MTP) and
-        // --mtp-k > 0 prefill differently under --tp 2 unless XE_Q3_TP_SP=0 (#159).
+        // row) prefill with all-reduce instead. MTP-capable checkpoints already force tp_.sp off in the group
+        // constructor so changing --mtp-k cannot change target-model prefill parity.
         e.tp_.active_sp = tp_.sp && M > max_decode_batch_ && aux_tap_layers_.empty() && !cfg_.has_mtp;
         e.tp_.copies.clear();
         e.verify_w4a8_ = verify_w4a8_;
@@ -3387,9 +3393,11 @@ Qwen3HybridTPGroup::Qwen3HybridTPGroup(const std::vector<int>& device_indices, b
         ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE | ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST | ZE_KERNEL_INDIRECT_ACCESS_FLAG_SHARED;
     const size_t slot_stride = (size_t)ranks_[0]->tp_.slot_stride;
     const size_t recv_bytes = (size_t)2 * size * slot_stride * 2;
-    // Enabled by default on 2-GPU TP (opt-out XE_Q3_TP_SP=0; disabled automatically when DFlash/MTP consumes full prompt hidden states).
+    // Enabled by default on 2-GPU TP (opt-out XE_Q3_TP_SP=0). An MTP-capable checkpoint forces
+    // all-reduce prefill because draft verification consumes rows outside the sequence-parallel shard.
     const char* sp_env = std::getenv("XE_Q3_TP_SP");
-    const bool sp = (size == 2) && !(sp_env && std::strcmp(sp_env, "0") == 0);
+    const bool mtp_ar = ranks_[0]->checkpoint_mtp_ || ranks_[0]->cfg_.has_mtp;
+    const bool sp = size == 2 && !mtp_ar && !(sp_env && std::strcmp(sp_env, "0") == 0);
     const char* bcs_env = std::getenv("XE_Q3_TP_BCS");
     bool overlap = sp && size == 2 && !(bcs_env && std::string(bcs_env) == "0");
     if (overlap) {
@@ -3400,12 +3408,10 @@ Qwen3HybridTPGroup::Qwen3HybridTPGroup(const std::vector<int>& device_indices, b
         e->tp_.sp = sp;
         e->tp_.overlap = overlap;
     }
-    // Report the schedule forward_batch_tp runs: a loaded MTP head forces all-reduce prefill (DFlash taps, enabled
-    // later, do the same).
-    const bool mtp_ar = sp && ranks_[0]->cfg_.has_mtp;
+    // Report the schedule forward_batch_tp runs.
     std::fprintf(stderr, "[Qwen3-TP%d] head=%s vocab rows/rank=%d..%d; prefill=%s\n", size,
                  ranks_[0]->lm_scales_ ? "W8A16" : "BF16", ranks_[0]->vocab_.count, ranks_.back()->vocab_.count,
-                 !sp ? "all-reduce" : mtp_ar ? "all-reduce (MTP reads every prompt row)"
+                 mtp_ar ? "all-reduce (MTP checkpoint parity)" : !sp ? "all-reduce"
                  : overlap ? "RS/AG + aligned BCS AG/RS overlap" : "RS/AG");
     if (peer_p2p_) {
         std::vector<uint64_t> recv_ptrs, flag_ptrs, norms;

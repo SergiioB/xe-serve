@@ -609,8 +609,12 @@ inline NemotronHConfig parse_nemotron_h_config(const JsonVal& j) {
     // Residual / embedding / dtype.
     opt_bool_eq(j, "residual_in_fp32", false);
     opt_bool_eq(j, "tie_word_embeddings", false);
-    for (const char* k : {"dtype", "torch_dtype"}) {
-        if (j.has(k) && req_str(j, k) != "bfloat16") fail(std::string(k) + " must be 'bfloat16'");
+    if (j.has("torch_dtype") && req_str(j, "torch_dtype") != "bfloat16") fail("torch_dtype must be 'bfloat16'");
+    if (j.has("dtype")) {
+        const std::string& dt = req_str(j, "dtype");
+        // HF transformers 4.56 writes default dtype="float32" alongside torch_dtype="bfloat16" (Cascade-3).
+        const bool cascade_compat = (dt == "float32" && j.has("torch_dtype") && req_str(j, "torch_dtype") == "bfloat16");
+        if (dt != "bfloat16" && !cascade_compat) fail("dtype must be 'bfloat16'");
     }
     if (j.has("quantization_config") && j.at("quantization_config").type != JsonVal::Null) {
         parse_quant(j.at("quantization_config"), c);
@@ -671,13 +675,23 @@ inline NemotronHConfig parse_nemotron_h_config(const JsonVal& j) {
     return c;
 }
 
-// --chat and serve render NemotronH prompts with a C++ copy of one chat template (Tokenizer, family "nemotron_h"). The
-// checkpoint must ship that exact template (chat_template.jinja, else tokenizer_config.json "chat_template"):
+// --chat and serve render NemotronH prompts with a C++ copy of the checkpoint's chat template:
+//   - Nano ("nemotron_h"): opens "<think>\n", truncates history thinking before the last user turn, tool turns as user
+//   - Cascade-3 ("nemotron_h_cascade3"): opens "<think>", preserves history thinking, tool turns as tool
+// The checkpoint must ship one of these exact templates (chat_template.jinja, else tokenizer_config.json "chat_template");
 // a missing or different template is refused instead of rendered with the wrong format.
+enum class NemotronHChatVariant : uint8_t { Nano, Cascade3 };
+
 inline constexpr const char* kNemotronHChatTemplateSha256 =
     "58933db77d3099b4f78c55a38347a72e1ea05b97d6bd8f38775303dc0194e0a9";
+inline constexpr const char* kNemotronHCascade3ChatTemplateSha256 =
+    "4b82ee810198cef6707e07968e8c892b6083a65928246d6e8bf7d487134809ba";
 
-inline void nemotron_h_check_chat_template(const std::string& model_dir) {
+inline const char* nemotron_h_chat_family(NemotronHChatVariant v) {
+    return v == NemotronHChatVariant::Cascade3 ? "nemotron_h_cascade3" : "nemotron_h";
+}
+
+inline NemotronHChatVariant nemotron_h_check_chat_template(const std::string& model_dir) {
     std::string tmpl;
     std::ifstream jf(model_dir + "/chat_template.jinja", std::ios::binary);
     if (jf) {
@@ -695,10 +709,11 @@ inline void nemotron_h_check_chat_template(const std::string& model_dir) {
     }
     const std::string got = sha256_hex(sha256_bytes(std::span<const uint8_t>(
         reinterpret_cast<const uint8_t*>(tmpl.data()), tmpl.size())));
-    if (got != kNemotronHChatTemplateSha256) {
-        throw std::runtime_error("nemotron_h: chat template SHA-256 " + got + " is not the supported template " +
-                                 kNemotronHChatTemplateSha256 + "; --chat and serve would render a different format (fail-closed)");
-    }
+    if (got == kNemotronHChatTemplateSha256) return NemotronHChatVariant::Nano;
+    if (got == kNemotronHCascade3ChatTemplateSha256) return NemotronHChatVariant::Cascade3;
+    throw std::runtime_error("nemotron_h: chat template SHA-256 " + got + " is not a supported template (Nano " +
+                             kNemotronHChatTemplateSha256 + " or Cascade-3 " + kNemotronHCascade3ChatTemplateSha256 +
+                             "); --chat and serve would render a different format (fail-closed)");
 }
 
 } // namespace xe2

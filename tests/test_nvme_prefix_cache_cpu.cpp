@@ -617,11 +617,6 @@ static void test_cross_dtype_layout_model_mismatch() {
 // ---------------------------------------------------------------------------
 static void test_lru_quota_and_tmp_cleanup() {
     TempDir td("quota");
-    // Create stale .tmp.* files before startup.
-    const fs::path tmp1 = td.path / ".tmp.deadbeef.12345.0";
-    const fs::path tmp2 = td.path / ".tmp.cafebabe.12345.1";
-    { std::ofstream(tmp1) << "partial"; std::ofstream(tmp2) << "crash"; }
-    CHECK(fs::exists(tmp1) && fs::exists(tmp2));
 
     const Q4KvLayout layout = Q4KvLayout::symmetric(Q4KvQuant::Bf16);
     const uint64_t model_hash = compute_q4_model_identity_hash(
@@ -643,6 +638,13 @@ static void test_lru_quota_and_tmp_cleanup() {
     ncfg.model_identity_hash = model_hash;
     ncfg.kv_layout = layout;
 
+    // Simulate an interrupted write inside a previously initialized cache.
+    fs::path managed;
+    { NvmePrefixStore init(ncfg); managed = init.config().dir; }
+    const fs::path tmp1 = managed / ".tmp.00000000deadbeef_256.12345.0";
+    const fs::path tmp2 = managed / ".tmp.00000000cafebabe_256.12345.1";
+    { std::ofstream(tmp1) << "partial"; std::ofstream(tmp2) << "crash"; }
+    CHECK(fs::exists(tmp1) && fs::exists(tmp2));
     NvmePrefixStore store(ncfg);
     CHECK(store.startup_tmp_cleaned() == 2);
     CHECK(!fs::exists(tmp1) && !fs::exists(tmp2));
@@ -685,8 +687,285 @@ static void test_lru_quota_and_tmp_cleanup() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Strict CLI & environment validation
+// 5b. System-prompt base map with Tier-3 NVMe: immediate spill while pinned in RAM, restore and
+//     re-pin after restart with empty RAM, corrupt payload fail-closed.
 // ---------------------------------------------------------------------------
+static void test_system_map_nvme_persistence() {
+    TempDir td("sysmap_nvme");
+    constexpr size_t kHostRam = 64ULL << 30;
+    const Q4KvLayout layout = Q4KvLayout::symmetric(Q4KvQuant::Int8);
+    const uint64_t model_hash = compute_q4_model_identity_hash(
+        "/models/qwen4-35b-a3b", 40, 2048, 2, 256, 248320, 1, 1, 1, "sysmap");
+
+    NvmePrefixConfig ncfg;
+    ncfg.dir = td.str();
+    ncfg.max_bytes = 64ULL << 20;
+    ncfg.model_identity_hash = model_hash;
+    ncfg.kv_layout = layout;
+
+    constexpr int S = 256;
+    const auto tokens = make_tokens(21000, S);
+    std::vector<int> followup = tokens;
+    followup.push_back(424242);
+    auto orig = make_rich_entry(tokens, layout, GdnStateDtype::F32, false, false, S, 1, 8192, 707u);
+    std::string path;
+    {
+        Q4PrefixCache cache(true, 64, kHostRam);
+        cache.set_system_map_limit(4);
+        auto nvme = std::make_shared<NvmePrefixStore>(ncfg);
+        cache.attach_tier3(nvme);
+        CHECK(cache.pinned_count() == 0 && cache.system_map_size() == 0);
+        CHECK(cache.put(orig));
+        CHECK(cache.pinned_count() == 1 && cache.system_map_size() == 1);
+        nvme->flush();
+        const auto st = nvme->stats();
+        CHECK(st.entry_count == 1);
+        CHECK(st.tier3_spills == 1);
+        const std::string key = nvme->make_entry_key(*orig);
+        path = nvme->entry_path_for_key(key);
+        CHECK(fs::exists(path));
+        // RAM still holds the pinned base; the map hit is served without a Tier-3 read.
+        const uint64_t hits0 = cache.system_map_hits();
+        auto hit = cache.find_best(followup, false, false, S, orig->images, GdnStateDtype::F32);
+        CHECK(hit == orig);
+        CHECK(hit && (int)hit->tokens.size() == S && hit->split_len == S);
+        CHECK(cache.system_map_hits() == hits0 + 1);
+        CHECK(cache.pinned_count() == 1);
+        CHECK(nvme->stats().tier3_hits == 0);
+    }
+    // Fresh cache/store on the same directory with empty RAM restores the base and re-pins it.
+    std::shared_ptr<const Q4PrefixEntry> restored;
+    {
+        Q4PrefixCache cache(true, 64, kHostRam);
+        cache.set_system_map_limit(4);
+        auto nvme = std::make_shared<NvmePrefixStore>(ncfg);
+        cache.attach_tier3(nvme);
+        CHECK(cache.size() == 0 && cache.pinned_count() == 0 && cache.system_map_size() == 0);
+        CHECK(nvme->stats().entry_count == 1);
+        restored = cache.find_best(followup, false, false, S, orig->images, GdnStateDtype::F32);
+        CHECK(restored != nullptr);
+        if (restored) CHECK(entry_equal(*restored, *orig));
+        CHECK(cache.pinned_count() == 1 && cache.system_map_size() == 1);
+        CHECK(cache.system_map_hits() == 0); // first hit came from Tier-3, not the RAM map
+        const auto st = nvme->stats();
+        CHECK(st.tier3_hits == 1 && st.tier3_bytes_read > 0);
+        CHECK(st.tier3_spills == 0); // existing on-disk index entry only refreshed its LRU
+        // Second lookup is now a RAM map hit.
+        auto hit2 = cache.find_best(followup, false, false, S, orig->images, GdnStateDtype::F32);
+        CHECK(hit2 == restored);
+        CHECK(cache.system_map_hits() == 1);
+    }
+    CHECK(fs::exists(path));
+    // Corrupt payload CRC: startup scan sees a valid header, load fails closed, unlinks file and
+    // returns no hit (no crash / no partial restore / no pin).
+    flip_bit_in_file(path, xe2::kXep3Align + 64);
+    {
+        Q4PrefixCache cache(true, 64, kHostRam);
+        cache.set_system_map_limit(4);
+        auto nvme = std::make_shared<NvmePrefixStore>(ncfg);
+        cache.attach_tier3(nvme);
+        CHECK(nvme->stats().entry_count == 1);
+        auto hit = cache.find_best(followup, false, false, S, orig->images, GdnStateDtype::F32);
+        CHECK(hit == nullptr);
+        CHECK(cache.pinned_count() == 0 && cache.system_map_size() == 0);
+        CHECK(nvme->stats().tier3_corrupt_rejects >= 1);
+        CHECK(nvme->stats().entry_count == 0);
+        CHECK(!fs::exists(path));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Protect unrelated files and other writers, including through directory aliases.
+// ---------------------------------------------------------------------------
+static void test_directory_isolation() {
+    TempDir td("isolation");
+    NvmePrefixConfig cfg;
+    cfg.dir = td.str();
+    const auto managed = td.path / "xe-serve-xep3-v1";
+    const auto old_probe = td.path / (".tmp.probe." + std::to_string(::getpid()));
+    const auto unrelated = td.path / ".tmp.keep";
+    const auto unrelated_xep3 = td.path / "notes.xep3";
+    for (const auto& file : {old_probe, unrelated, unrelated_xep3}) std::ofstream(file) << "keep";
+
+    fs::create_directory(managed);
+    const auto foreign = managed / ".tmp.00000000deadbeef_256.12345.1";
+    std::ofstream(foreign) << "keep";
+    CHECK(throws_with([&] { NvmePrefixStore invalid(cfg); }, "unmarked"));
+    CHECK(fs::file_size(foreign) == 4);
+    fs::remove(foreign);
+    const auto symlink = managed / ".tmp.00000000deadbeef_256.12345.2";
+    {
+        NvmePrefixStore first(cfg);
+        std::ofstream(foreign) << "in flight";
+        std::ofstream(managed / ".tmp.keep") << "keep";
+        std::ofstream(managed / "notes.xep3") << "keep";
+        fs::create_symlink(unrelated, symlink);
+        NvmePrefixConfig alias = cfg;
+        alias.dir += "/.";
+        CHECK(throws_with([&] { NvmePrefixStore second(alias); }, "lock"));
+        CHECK(fs::exists(foreign));
+    }
+    // A restart can reuse the PID of a process interrupted during the I/O probe.
+    const auto probe = managed / (".tmp.odirect_probe." + std::to_string(::getpid()));
+    const fs::path retry = probe.string() + ".1";
+    for (const auto& file : {probe, retry}) std::ofstream(file) << "keep";
+    NvmePrefixStore reopened(cfg);
+    for (const auto& file : {probe, retry}) {
+        std::string contents;
+        std::getline(std::ifstream(file), contents);
+        CHECK(contents == "keep");
+    }
+    CHECK(!fs::exists(probe.string() + ".2"));
+    CHECK(reopened.startup_tmp_cleaned() == 1);
+    CHECK(!fs::exists(foreign));
+    CHECK(fs::is_symlink(symlink));
+    for (const auto& file : {old_probe, unrelated, unrelated_xep3, managed / ".tmp.keep", managed / "notes.xep3"})
+        CHECK(fs::file_size(file) == 4);
+}
+
+// 7. Restart after changing an input while preserving shape and logical model path.
+static void test_source_identity() {
+    TempDir td("identity");
+    const auto model = td.path / "model", lora = td.path / "adapter";
+    fs::create_directories(model / "shards");
+    fs::create_directory(lora);
+    const auto weights = model / "shards" / "part.safetensors";
+    const auto adapter = lora / "adapter_model.safetensors";
+    const auto ple = td.path / "table.bin";
+    std::ofstream(model / "model.safetensors.index.json") << R"({"weight_map":{"w":"shards/part.safetensors"}})";
+    for (const auto& file : {weights, adapter, ple}) std::ofstream(file) << "v1";
+    auto identity = [&](const std::string& scale) {
+        const auto tag = q4_nvme_source_tag({model.string(), lora.string(), ple.string()}, {scale});
+        return compute_q4_model_identity_hash(model.string(), 40, 2048, 2, 256, 248320, 1, 1, 1, tag);
+    };
+    NvmePrefixConfig cfg;
+    cfg.dir = (td.path / "cache").string();
+    cfg.model_identity_hash = identity("1");
+    const auto tokens = make_tokens(400, 256);
+    auto snap = make_rich_entry(tokens, cfg.kv_layout, GdnStateDtype::F32, false, false, 0, 1, 16384, 3);
+    {
+        NvmePrefixStore store(cfg);
+        CHECK(store.spill_sync(snap));
+    }
+    auto indexed = [&](uint64_t hash) {
+        auto restart = cfg;
+        restart.model_identity_hash = hash;
+        return NvmePrefixStore(restart).stats().entry_count;
+    };
+    CHECK(indexed(identity("1")) == 1);
+    CHECK(indexed(identity("0.5")) == 0);
+    for (const char* name : {"XE_HC_W8A8", "XE_LEGACY_W8A8_HC", "XE_BF16_HC", "XE_HC_FAST", "XE_HC_ROT_FUSE"}) {
+        const char* old = std::getenv(name);
+        const std::string saved = old ? old : "";
+        const bool present = old != nullptr;
+        CHECK(::setenv(name, saved == "1" ? "0" : "1", 1) == 0);
+        CHECK(indexed(identity("1")) == 0);
+        CHECK((present ? ::setenv(name, saved.c_str(), 1) : ::unsetenv(name)) == 0);
+        CHECK(indexed(identity("1")) == 1);
+    }
+    for (const auto& file : {adapter, ple, weights}) {
+        const auto before = identity("1");
+        const auto stamp = fs::last_write_time(file);
+        const auto replacement = td.path / "replacement";
+        std::ofstream(replacement) << "v2";
+        fs::last_write_time(replacement, stamp);
+        fs::rename(replacement, file);
+        CHECK(identity("1") != before);
+        CHECK(indexed(identity("1")) == 0);
+    }
+    fs::remove(weights);
+    CHECK(throws_with([&] { (void)identity("1"); }, "fingerprint"));
+}
+
+// 8. All revisions and KV layouts share one budget, but only the current
+// identity can contribute lookup candidates or cache-miss diagnostics.
+static void test_shared_directory_quota() {
+    TempDir td("revisions");
+    NvmePrefixConfig cfg;
+    cfg.dir = td.str();
+    const auto tokens = make_tokens(400, 256);
+    auto prompt = tokens;
+    prompt.push_back(1);
+    const auto snap = make_rich_entry(tokens, cfg.kv_layout, GdnStateDtype::F32, false, false, 0, 1, 16384, 3);
+    const auto bytes = nvme_prefix_detail::estimate_entry_disk_bytes(*snap);
+    cfg.max_bytes = bytes;
+    fs::path previous;
+    for (const int revision : {1, 2, 3, 1}) {
+        cfg.model_identity_hash = revision;
+        NvmePrefixStore store(cfg);
+        CHECK(store.stats().entry_count == 0 && store.list_indexed_paths().empty());
+        CHECK(store.stats().cur_disk_bytes == (previous.empty() ? 0 : bytes));
+        CHECK(!store.find_and_load(prompt, false, false, 0, snap->images, GdnStateDtype::F32, 0));
+        CHECK(store.spill_sync(snap));
+        if (!previous.empty()) {
+            CHECK(!fs::exists(previous));
+            CHECK(store.stats().tier3_evictions == 1);
+        }
+        previous = store.entry_path_for_key(store.make_entry_key(*snap));
+        CHECK(fs::file_size(previous) == bytes);
+        CHECK(store.stats().cur_disk_bytes == bytes && store.stats().entry_count == 1);
+        uint64_t actual = 0;
+        for (const auto& file : fs::directory_iterator(store.config().dir))
+            if (file.path().extension() == ".xep3") actual += file.file_size();
+        CHECK(actual == bytes);
+    }
+
+    // Keep an older BF16 snapshot alongside a new INT8 one. A restart
+    // with a smaller budget must evict the oldest file even if it is active.
+    auto other = cfg;
+    other.kv_layout = Q4KvLayout::symmetric(Q4KvQuant::Int8);
+    const auto packed = make_rich_entry(tokens, other.kv_layout, GdnStateDtype::F32, false, false, 0, 1, 16384, 3);
+    const auto packed_bytes = nvme_prefix_detail::estimate_entry_disk_bytes(*packed);
+    other.max_bytes = packed_bytes + bytes;
+    fs::path packed_path;
+    {
+        NvmePrefixStore store(other);
+        CHECK(store.list_indexed_paths().empty() && store.stats().cur_disk_bytes == bytes);
+        int pos = -1;
+        std::string reason;
+        CHECK(!store.diagnose_miss(prompt, false, false, 0, snap->images, GdnStateDtype::F32, 0, pos, reason));
+        CHECK(store.spill_sync(packed));
+        CHECK(store.stats().cur_disk_bytes == other.max_bytes);
+        packed_path = store.entry_path_for_key(store.make_entry_key(*packed));
+        CHECK(fs::exists(previous) && fs::exists(packed_path));
+    }
+    fs::last_write_time(previous, fs::last_write_time(packed_path) - std::chrono::seconds(10));
+    cfg.max_bytes = packed_bytes;
+    {
+        NvmePrefixStore store(cfg);
+        CHECK(!fs::exists(previous) && fs::exists(packed_path));
+        CHECK(store.stats().tier3_evictions == 1 && store.stats().entry_count == 0);
+        CHECK(store.stats().cur_disk_bytes == packed_bytes);
+        // Make unlink fail even as root. The writer must refuse the next
+        // file while the previous bytes are still on disk.
+        const auto held = packed_path.parent_path() / "held";
+        fs::rename(packed_path, held);
+        fs::create_directory(packed_path);
+        CHECK(store.spill(snap));
+        store.flush();
+        CHECK(store.stats().tier3_spills == 0 && !fs::exists(previous));
+        CHECK(store.stats().cur_disk_bytes == packed_bytes && store.stats().tier3_evictions == 1);
+        store.clear();
+        CHECK(store.stats().cur_disk_bytes == packed_bytes);
+        fs::remove(packed_path);
+        fs::rename(held, packed_path);
+    }
+    // Normal clear removes managed snapshots across identities, preserving
+    // both unrelated names and lookalikes with no matching XEP3 header.
+    const auto lookalike = packed_path.parent_path() / "00000000deadbeef_256.xep3";
+    const auto notes = packed_path.parent_path() / "notes.xep3";
+    for (const auto& path : {lookalike, notes}) std::ofstream(path) << "keep";
+    cfg.max_bytes = other.max_bytes;
+    NvmePrefixStore store(cfg);
+    CHECK(store.spill_sync(snap));
+    CHECK(store.stats().cur_disk_bytes == cfg.max_bytes);
+    store.clear();
+    CHECK(!fs::exists(previous) && !fs::exists(packed_path));
+    CHECK(store.stats().entry_count == 0 && store.stats().cur_disk_bytes == 0);
+    CHECK(fs::file_size(lookalike) == 4 && fs::file_size(notes) == 4);
+}
+
+// 9. Strict CLI & environment validation
 static void test_cli_and_env_validation() {
     // Default OFF when unset.
     {
@@ -750,6 +1029,37 @@ static void test_cli_and_env_validation() {
     // cli_config.hpp registration matches flag types.
     CHECK(cli_value("prefix-cache-nvme-dir") == CliValue::String);
     CHECK(cli_value("prefix-cache-nvme-gb") == CliValue::Integer);
+
+    // --prefix-cache-system-map / XE_PREFIX_CACHE_SYSTEM_MAP strict parsing.
+    CHECK(parse_prefix_cache_system_map_str("0", "--prefix-cache-system-map") == 0);
+    CHECK(parse_prefix_cache_system_map_str("1", "--prefix-cache-system-map") == 1);
+    CHECK(parse_prefix_cache_system_map_str("256", "--prefix-cache-system-map") == 256);
+    CHECK(resolve_prefix_cache_system_map_cli(true, false, "", nullptr) == 0);
+    CHECK(resolve_prefix_cache_system_map_cli(true, true, "8", nullptr) == 8);
+    CHECK(resolve_prefix_cache_system_map_cli(true, false, "", "7") == 7);
+    CHECK(resolve_prefix_cache_system_map_cli(true, true, "8", "7") == 8); // CLI wins over env
+    CHECK(resolve_prefix_cache_system_map_cli(false, true, "0", nullptr) == 0);
+    for (const char* bad : {"", "-1", "257", "999999999999999999999", "abc", "8x", " 8", "8 ", "8.0", "0x8", "+8"}) {
+        CHECK(throws_with([&] {
+            (void)resolve_prefix_cache_system_map_cli(true, true, bad, nullptr);
+        }, "--prefix-cache-system-map"));
+    }
+    for (const char* bad_env : {"", "-1", "257", "notanint", "8 "}) {
+        if (bad_env[0] == '\0') {
+            CHECK(resolve_prefix_cache_system_map_cli(true, false, "", bad_env) == 0); // empty env = unset
+        } else {
+            CHECK(throws_with([&] {
+                (void)resolve_prefix_cache_system_map_cli(true, false, "", bad_env);
+            }, "XE_PREFIX_CACHE_SYSTEM_MAP"));
+        }
+    }
+    CHECK(throws_with([&] {
+        (void)resolve_prefix_cache_system_map_cli(false, true, "8", nullptr);
+    }, "--no-prefix-cache"));
+    CHECK(throws_with([&] {
+        (void)resolve_prefix_cache_system_map_cli(false, false, "", "8");
+    }, "--no-prefix-cache"));
+    CHECK(cli_value("prefix-cache-system-map") == CliValue::Integer);
 }
 
 // ---------------------------------------------------------------------------
@@ -882,7 +1192,12 @@ int main() {
             test_cross_dtype_layout_model_mismatch);
     SECTION("LRU disk quota enforcement, oversized refusal & stale .tmp.* cleanup on startup",
             test_lru_quota_and_tmp_cleanup);
-    SECTION("Strict CLI & env validation (--prefix-cache-nvme-dir / --prefix-cache-nvme-gb)",
+    SECTION("Scoped cleanup and exclusive writer lifetime", test_directory_isolation);
+    SECTION("Restart across LoRA, PLE, HC and checkpoint changes", test_source_identity);
+    SECTION("Shared directory quota across revisions and KV layouts", test_shared_directory_quota);
+    SECTION("System-prompt base map: immediate NVMe spill, restart restore/re-pin, corrupt fail-closed",
+            test_system_map_nvme_persistence);
+    SECTION("Strict CLI & env validation (--prefix-cache-nvme-dir / --prefix-cache-nvme-gb / --prefix-cache-system-map)",
             test_cli_and_env_validation);
     SECTION("CRC32C exactness: check vector, unaligned/random sizes, incremental chain, SSE4.2 fallback equality",
             test_crc32c_exactness);

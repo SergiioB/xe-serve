@@ -271,12 +271,127 @@ static void test_fail_closed() {
         {key39("v_proj", "B"), {{512, 8}}},
     }, 8, "not listed", R"(["q_proj"])");
 
-    for (int bad_r : {0, 65}) {
+    for (int bad_r : {0, 129}) {
         const std::string dir = "/tmp/xe_q4_lora_test_r" + std::to_string(bad_r) + "_" + std::to_string((long long)getpid());
         write_adapter(dir, {}, bad_r);
-        CHECK(throws_with([&] { (void)load_qwen4_lora_adapter(dir, spec40()); }, "rank r must be in 1..64"));
+        CHECK(throws_with([&] { (void)load_qwen4_lora_adapter(dir, spec40()); }, "rank r must be in 1..128"));
         std::filesystem::remove_all(dir);
     }
+}
+
+static void test_v017_moe_out_gdn_ab_rank128_and_scale_zero() {
+    // 1. Load mlp.moe_out, linear_attn.in_proj_a, linear_attn.in_proj_b across all prefixes + regex.
+    const std::string dir = "/tmp/xe_q4_lora_test_v017_" + std::to_string((long long)getpid());
+    write_adapter(dir, {
+        {key_at(0, "linear_attn", "in_proj_a", "A"), {{8, 2048}, 0.001f, 0.00001f}},
+        {key_at(0, "linear_attn", "in_proj_a", "B"), {{32, 8}, -0.002f, 0.00002f}},
+        {key_at(0, "linear_attn", "in_proj_b", "A"), {{8, 2048}, 0.003f, -0.00001f}},
+        {key_at(0, "linear_attn", "in_proj_b", "B"), {{32, 8}, -0.004f, 0.00003f}},
+        {key_at(0, "mlp", "moe_out", "A", "model.language_model.layers."), {{8, 2048}, 0.005f, 0.00001f}},
+        {key_at(0, "mlp", "moe_out", "B", "model.language_model.layers."), {{2048, 8}, -0.006f, 0.00001f}},
+        {key_at(3, "mlp", "moe_out", "A", "base_model.model.model.layers."), {{8, 2048}, 0.002f, 0.0f}},
+        {key_at(3, "mlp", "moe_out", "B", "base_model.model.model.layers."), {{2048, 8}, -0.003f, 0.0f}},
+    }, 8, 16.0, R"(["in_proj_a","in_proj_b","moe_out"])");
+    const auto ad = load_qwen4_lora_adapter(dir, spec40());
+    CHECK(ad.projections.size() == 4);
+    CHECK(has_module(ad, 0, Qwen4LoraModule::InProjA, 2048, 32));
+    CHECK(has_module(ad, 0, Qwen4LoraModule::InProjB, 2048, 32));
+    CHECK(has_module(ad, 0, Qwen4LoraModule::MoeOut, 2048, 2048));
+    CHECK(has_module(ad, 3, Qwen4LoraModule::MoeOut, 2048, 2048));
+
+    // --lora-scale 0 yields exact zero effective scale.
+    const auto ad0 = load_qwen4_lora_adapter(dir, spec40(), 0.0f);
+    CHECK(ad0.scale == 0.0f);
+    std::filesystem::remove_all(dir);
+
+    // Regex target matching in_proj_a/b and moe_out (and not forbidden routed experts).
+    const std::string dreg = "/tmp/xe_q4_lora_test_v017_reg_" + std::to_string((long long)getpid());
+    write_adapter(dreg, {
+        {key_at(0, "mlp", "moe_out", "A"), {{4, 2048}, 0.01f, 0.0f}},
+        {key_at(0, "mlp", "moe_out", "B"), {{2048, 4}, -0.01f, 0.0f}},
+        {key_at(0, "linear_attn", "in_proj_a", "A"), {{4, 2048}, 0.01f, 0.0f}},
+        {key_at(0, "linear_attn", "in_proj_a", "B"), {{32, 4}, -0.01f, 0.0f}},
+    }, 4, 8.0, R"JSON("model\\.language_model\\.layers\\.\\d+\\.(linear_attn\\.in_proj_[ab]|mlp\\.moe_out)$")JSON");
+    const auto adreg = load_qwen4_lora_adapter(dreg, spec40());
+    CHECK(adreg.projections.size() == 2);
+    std::filesystem::remove_all(dreg);
+
+    // Fail-closed: in_proj_a/in_proj_b rejected on QSA layer 3; wrong moe_out shape rejected.
+    const std::string dbad = "/tmp/xe_q4_lora_test_v017_bad_" + std::to_string((long long)getpid());
+    write_adapter(dbad, {
+        {key_at(3, "linear_attn", "in_proj_a", "A"), {{4, 2048}}},
+        {key_at(3, "linear_attn", "in_proj_a", "B"), {{32, 4}}},
+    }, 4, 8.0, R"(["in_proj_a"])");
+    CHECK(throws_with([&] { (void)load_qwen4_lora_adapter(dbad, spec40()); }, "full-attention QSA"));
+    std::filesystem::remove_all(dbad);
+
+    const std::string dbad2 = "/tmp/xe_q4_lora_test_v017_bad2_" + std::to_string((long long)getpid());
+    write_adapter(dbad2, {
+        {key_at(0, "mlp", "moe_out", "A"), {{4, 2048}}},
+        {key_at(0, "mlp", "moe_out", "B"), {{1024, 4}}},
+    }, 4, 8.0, R"(["moe_out"])");
+    CHECK(throws_with([&] { (void)load_qwen4_lora_adapter(dbad2, spec40()); }, "B shape mismatch"));
+    std::filesystem::remove_all(dbad2);
+
+    // 2. Rank 65 and rank 128 load cleanly (#160).
+    for (int r : {65, 128}) {
+        const std::string dr = "/tmp/xe_q4_lora_test_r_ok_" + std::to_string(r) + "_" + std::to_string((long long)getpid());
+        write_adapter(dr, {
+            {key_at(0, "mlp", "moe_out", "A"), {{r, 2048}, 0.001f, 0.0f}},
+            {key_at(0, "mlp", "moe_out", "B"), {{2048, r}, -0.001f, 0.0f}},
+        }, r, (double)(r * 2), R"(["moe_out"])");
+        const auto adr = load_qwen4_lora_adapter(dr, spec40());
+        CHECK(adr.rank == r && adr.scale == 2.0f && adr.projections.size() == 1);
+        std::filesystem::remove_all(dr);
+    }
+
+    // 3. Rank-128 reference math (full R=128 vs split r0=64 + r1=64 in FP32) and scale=0 bit-identical no-op.
+    std::mt19937 rng(160190);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    constexpr int M = 9, H = 64, R = 128, R0 = 64, R1 = 64;
+    constexpr float scale = 0.25f;
+    std::vector<uint16_t> x(M * H), y0(M * H);
+    std::vector<float> A(R * H), B(H * R);
+    for (auto& v : x) v = qwen4_lora_f32_to_bf16(dist(rng));
+    for (auto& v : y0) v = qwen4_lora_f32_to_bf16(dist(rng));
+    for (auto& v : A) v = dist(rng) * 0.02f;
+    for (auto& v : B) v = dist(rng) * 0.2f;
+
+    std::vector<uint16_t> got_full = y0, got_zero = y0;
+    qwen4_lora_reference_apply(got_full.data(), x.data(), A.data(), B.data(), M, H, R, H, 0, H, scale);
+    qwen4_lora_reference_apply(got_zero.data(), x.data(), A.data(), B.data(), M, H, R, H, 0, H, 0.0f);
+    CHECK(got_zero == y0);
+
+    // Verify in-place aliasing (dst == x) used by mlp.moe_out matches out-of-place copy.
+    std::vector<uint16_t> alias_buf = x, out_of_place = x;
+    qwen4_lora_reference_apply(alias_buf.data(), alias_buf.data(), A.data(), B.data(), M, H, R, H, 0, H, scale);
+    qwen4_lora_reference_apply(out_of_place.data(), x.data(), A.data(), B.data(), M, H, R, H, 0, H, scale);
+    CHECK(alias_buf == out_of_place);
+
+    // Split r0=64 + r1=64 in FP32 matches single R=128 pass tightly.
+    std::vector<float> A0(A.begin(), A.begin() + R0 * H), A1(A.begin() + R0 * H, A.end());
+    std::vector<float> B0(H * R0), B1(H * R1);
+    for (int n = 0; n < H; ++n) {
+        for (int r = 0; r < R0; ++r) B0[n * R0 + r] = B[n * R + r];
+        for (int r = 0; r < R1; ++r) B1[n * R1 + r] = B[n * R + R0 + r];
+    }
+    float max_err = 0.0f;
+    for (int m = 0; m < M; ++m) {
+        std::vector<float> h0(R0, 0.0f), h1(R1, 0.0f);
+        for (int r = 0; r < R0; ++r)
+            for (int k = 0; k < H; ++k) h0[r] += qwen4_lora_bf16_to_f32(x[m * H + k]) * A0[r * H + k];
+        for (int r = 0; r < R1; ++r)
+            for (int k = 0; k < H; ++k) h1[r] += qwen4_lora_bf16_to_f32(x[m * H + k]) * A1[r * H + k];
+        for (int n = 0; n < H; ++n) {
+            float d0 = 0.0f, d1 = 0.0f;
+            for (int r = 0; r < R0; ++r) d0 += B0[n * R0 + r] * h0[r];
+            for (int r = 0; r < R1; ++r) d1 += B1[n * R1 + r] * h1[r];
+            const float want = qwen4_lora_bf16_to_f32(y0[m * H + n]) + scale * (d0 + d1);
+            const float got = qwen4_lora_bf16_to_f32(got_full[m * H + n]);
+            max_err = std::max(max_err, std::fabs(got - want) / (1.0f + std::fabs(want)));
+        }
+    }
+    CHECK(max_err < 1e-2f); // bounded by single BF16 output rounding
 }
 
 struct RefCase {
@@ -517,6 +632,7 @@ int main() {
     test_wolf_all10_loading();
     test_scale_and_config_errors();
     test_fail_closed();
+    test_v017_moe_out_gdn_ab_rank128_and_scale_zero();
     test_reference_math();
     test_lm_head_loading();
     test_lm_head_fail_closed();

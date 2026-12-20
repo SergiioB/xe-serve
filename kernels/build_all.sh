@@ -32,19 +32,21 @@ TARGETS = [
     # qwen4_ms_attn_gqa_xmx_d256_s1, and 3 Llama INT8 KV kernels).
     # 67 = 64 + 3 (Gemma-4 shared-U D512 BF16/INT8 XMX prefill + Llama D256 XMX prefill).
     # 75 = 67 + 8 (Wave 3B 128-GRF cooperative SLM FlashDecoding attn_gqa_slm_* x7 + qwen3_gdn_decode_core_m1).
+    # 77 = 74 + 3 (Gemma-4 26B-A4B prefill kernels: gemma4_router_rows8_bf16, gemma4_qkv_norm_rope_store_tab_bf16, gemma4_rope_table_f32, #110).
+    # 79 = 77 + 2 (GPU sampler filters: xe2_logit_sparse_penalties_f32, xe2_logit_bitmask_f32).
     ("xe2_ops", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     75, True, None),
+     79, True, None),
     ("xe2_ops_decode128", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DXE2_OPS_DECODE128_ONLY",
-     8, False, ("attn_gqa_slm_", "qwen3_gdn_decode_core_m1")),
-    # 40 = 39 live kernels (removed 6 dead kernels) + 1 Intel_Symbol_Table_Void_Program entry.
+     10, False, ("attn_gqa_slm_", "qwen3_gdn_decode_core_m1", "xe2_logit_")),
+    # 60 = 39 pruned live kernels + 21 (Inkling-2 XMX prefill & decode kernels, #126).
     ("inkling2_ops", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     40, True, None),
+     60, True, None),
     ("inkling2_ops_decode128", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DINKLING2_DECODE128_ONLY",
-     26, False, (
+     25, False, (
          "ink2_embed_norm", "ink2_rms_norm", "ink2_pair_rms_norm", "ink2_blend_rms_norm", "ink2_msg_pair_rms",
          "ink2_attn_res", "ink2_attn_prologue_all", "ink2_rel_attn_s", "ink2_rel_attn_decode", "ink2_rel_attn_prefill_s",
          "ink2_rel_attn_local_1pass", "ink2_rel_attn_combine_gate_sink", "ink2_sconv_", "ink2_moe_reduce_sconv",
@@ -67,7 +69,7 @@ TARGETS = [
     ("qwen4_loop", "qwen4_loop.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      8, True, None),
-    # 10 vision/M-RoPE kernels + Intel_Symbol_Table_Void_Program.
+    # 11 vision/M-RoPE kernels (incl. single-launch vis_sdpa_xmx_bf16).
     ("qwen4_vision", "qwen4_vision.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      11, True, None),
@@ -90,13 +92,14 @@ TARGETS = [
          "q4df_gconv_post_add_rmsnorm_inj_bf16",
          "q4df_i8_dpas_m8_", "q4df_i8_dpas_m16_", "q4df_i8_lm_head_inplace_",
      )),
-    # Loaded only for the drafter XMX/W4 switches; install.sh still requires it in every pack.
+    # Loaded only for the drafter XMX/W4 switches (11 = 9 + q4df_w4a4_actq_g128, q4df_w4a4_dpas_k64);
+    # install.sh still requires it in every pack.
     ("dflash_xmx", "dflash_xmx.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     9, False, ("q4df_",)),
+     11, False, ("q4df_",)),
     ("inkling2_dspark", "inkling2_dspark.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     15, True, None),
+     14, True, None),
     ("xebit3_kernels", "xebit3_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
      12, True, None),
@@ -117,13 +120,14 @@ TARGETS = [
          "hf_dpas_m8", "hf_dpas_m16", "hf_dpas_m32", "hf_dpas_m64",
          "hf_moe_i8_scatter",
      )),
-    # 142 = 150 - 8 dead pre-W8G32 HC/router/LM-head prototypes.
+    # 144 = 142 (v0.16.1 pruned) + 1 (qwen4_hc_comb_norm_actq8_pre_bf16, #102) + 1 (qwen4_router_gemv_topk8_group_m4, #156).
+    # 147 = 145 + 2 (qwen4_qsa_sparse_attn_stage1_g12 & qwen4_qsa_sparse_attn_stage1_i8_fast_g12).
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     142, True, None),
+     147, True, None),
     ("qwen4_ops_decode128", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_OPS_DECODE128_ONLY",
-     118, False, (
+     123, False, (
          "qwen4_embed_", "qwen4_hc_combine", "qwen4_hc_silu", "qwen4_hc_up_gate",
          "qwen4_hc_comb_norm_", "qwen4_hc_down_silu_", "qwen4_hc_up_mix_", "qwen4_hc_lr_actq8", "qwen4_hc_down_i8_vnni_dec", "qwen4_hc_up_i8_vnni_dec", "qwen4_lm_head_actq8", "qwen4_lm_head_i8_vnni_dpas",
          "qwen4_bf16_gemv", "qwen4_ple_",
@@ -147,25 +151,26 @@ TARGETS = [
          "qwen4_qkv_gate_norm_rope_store_i4", "qwen4_qkv_gate_norm_mrope_store_i4",
          "qwen4_attn_gqa_i4_d256", "qwen4_qsa_sparse_attn_stage1_i4",
      )),
-    # ManifoldKV QSA KV cache (--kv-quant manifold_{2b,3b,4b,5b}): XMX prefill from 256-GRF, store/decode from 128-GRF.
-    # 26 = 20 symmetric + 5 asymmetric K=INT8 / V=Manifold4b (*_ki8_vmf4) source kernels + 1 entry ocloc adds to .ze_info.
+    # ManifoldKV QSA KV cache (--kv-quant manifold_{2b,s4d2b,3b,4b,5b}): XMX prefill from 256-GRF, store/decode/multislot from 128-GRF (#99).
+    # 47 = 46 + 1 (qwen4_qsa_sparse_s1_ki8_vmf4_g12 1-pass GQA-12 sparse decode).
     ("qwen4_kv_manifold", "qwen4_kv_manifold.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     26, True, None),
+     47, True, None),
     ("qwen4_kv_manifold_decode128", "qwen4_kv_manifold.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_KV_MANIFOLD_DECODE128_ONLY",
-     20, False, (
+     40, False, (
          "qwen4_qkv_gate_norm_rope_store_m", "qwen4_qkv_gate_norm_mrope_store_m",
-         "qwen4_attn_gqa_m", "qwen4_qsa_sparse_attn_stage1_m",
+         "qwen4_attn_gqa_m", "qwen4_attn_gqa_stage2_mf", "qwen4_qsa_sparse_attn_stage1_m",
+         "qwen4_ms_qkv_gate_rope_store_m", "qwen4_ms_attn_gqa_m", "qwen4_ms_qsa_sparse_s1_m",
          "qwen4_qkv_gate_rope_ki8_vmf4", "qwen4_attn_gqa_ki8_vmf4_d256", "qwen4_qsa_sparse_s1_ki8_vmf4",
      )),
-    # 86 = 89 - 3 dead kernels (qwen4_moe_bucket_scan32, qwen4_moe_w4a8_dpas_tile_bf16, qwen4_moe_w3a8_dpas_tile_bf16).
+    # 88 = 86 (v0.16.1 pruned) + 2 (grouped M=2..8 XeBit3 MoE verify kernels, #145).
     ("qwen4_moe_kernels", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     86, True, None),
+     88, True, None),
     ("qwen4_moe_kernels_decode128", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DQWEN4_MOE_DECODE128_ONLY",
-     69, False, (
+     71, False, (
          "qwen4_moe_x4_", "qwen4_moe_x3_", "qwen4_moe_xebit3_", "qwen4_fwht128_", "qwen4_x4_dec_prerot_",
          "qwen4_moe_group_", "qwen4_moe_bucket_slm", "qwen4_moe_gather_bf16", "qwen4_silu_mul_vec_bf16",
          "qwen4_moe_gather_i8", "qwen4_moe_silu_actq8_had128", "qwen4_moe_bucket_scan_par",
@@ -176,31 +181,31 @@ TARGETS = [
     # qback/vproj XMX) + 5 prefill-only kernels from glm5_next_ops_prefill.h (kda_chunk_prep, kda_chunk_recur,
     # hc_fn_split, hc_mix_xmx, hc_sinkhorn). IGC inlines the float math builtins here, so no
     # Intel_Symbol_Table_Void_Program.
+    # 28 = 26 + 2 (glm5_topk64_mass_s1, glm5_topk64_mass_s2 certified GPU top-64 + mass reduction).
     ("glm5_next_ops", "glm5_next_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     26, True, None),
+     28, True, None),
     # Same source without the prefill-only kernels (GLM5_DECODE128_ONLY): the decode and verify kernels at 128 GRF.
     ("glm5_next_ops_decode128", "glm5_next_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DGLM5_DECODE128_ONLY",
-     21, False, ("glm5_",)),
+     23, False, ("glm5_",)),
     # DeepSeek-V4.1-Flash: one source, two GRF budgets; every kernel must be spill-free in both builds.
-    # Kernel counts include Intel_Symbol_Table_Void_Program for the math builtins.
-    # 59 = 58 kernels (incl. dsv41_fp8_xmx_gemm multi-row XMX FP8) + Intel_Symbol_Table_Void_Program.
+    # 58 executable kernels (incl. dsv41_fp8_xmx_gemm multi-row XMX FP8).
     ("deepseek_v41_ops", "deepseek_v41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     59, True, None),
+     58, True, None),
     # One 8-head group per subgroup on the narrower register file.
     ("deepseek_v41_ops_decode128", "deepseek_v41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DDSV41_GRF128",
-     59, False, ("dsv41_",)),
+     58, False, ("dsv41_",)),
     # W8A16 INT8 tiers (XeBit4.9 / 5.5 / 6.2 / 8.3): one source, two GRF budgets. The prefill GEMMs are
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
     ("qwen4_i8_tiers", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread -ze-opt-large-register-file",
-     48, True, None),
+     50, True, None),
     ("qwen4_i8_tiers_decode128", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_I8_TIERS_DECODE128_ONLY",
-     34, False, (
+     36, False, (
          "qwen4_i8_g128_decode", "qwen4_i8_row_decode", "qwen4_i8_row_decode_nosplit", "qwen4_i8_row_decode_pf",
          "qwen4_i8_moe_decode", "qwen4_i8_silu_mul_had128", "qwen4_i8_silu_had128_row_decode", "qwen4_i8_lm_head_row_w8a16",
          "qwen4_silu_mul_fwht128_actq",
@@ -216,30 +221,29 @@ TARGETS = [
     ("qwen4_multislot", "qwen4_multislot.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
      21, True, None),
-    # Native EXL3 MUL1 Xe2 kernels (kernels/qwen4_exl3.cl): all 9 bitrates (b4..b16, incl. fractional b5/b7).
-    # 118 = 12 prep/glue + 9 dense dec + 4 lm_head FP32 dec + 7 MoE dec (grouped M=1..16 + dual gate/up)
-    #     + 6 dense i8 pre + 6 MoE i8 pre + 9 dense f16 pre + 7 MoE 128M f16 pre + 7 MoE 32M 128-GRF f16 pre
-    #     + 21 MoE 128M raw1024 fast H128/fused-SiLU pre (t128/t256/t256_silu x b4..b12)
-    #     + 30 MoE 128M Zero-Bias i8 x u8 fast H128/fused-SiLU pre (t256/t256_silu/t256_silu_row/t512/t512_silu_row x b4..b10)
-    #     + 11 expert-slab grouped MoE decode (1 input rotation + 10 dec b3..b16, DeepSeek-V4.1 VRAM pool)
-    #     + 7 expert-slab grouped MoE prefill (1 INT8 input quantization + 6 Zero-Bias i8 pre b4..b10).
+    # EXL3 MUL1 (qwen4_exl3.cl), 149 executable entries excluding the optional symbol table stub.
+    # Dense: 10 decode + 12 Split-K (10 partial, 2 reduce) + 16 prefill, plus 4 LM-head projections.
+    # MoE: 17 decode + 70 prefill + 7 pre32, including DeepSeek expert-slab kernels.
+    # The remaining 13 handle input transforms, activations and weighted reduction.
+    # 156 = 151 + 5 (exl3_mul1_moe_dec_nk1_b{4..8} 1-K-slice MoE decode for n_blk in {5,6,7}).
     ("qwen4_exl3", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     150, True, None),
+     156, True, None),
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     66, False, (
+     73, False, (
          "exl3_pair_",
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",
      )),
     # L2-strip dequant-once dense EXL3 prefill (kernels/exl3_dense_prefill_l2.cl): decode a 128-multiple column strip of the
     # trellis weights into an L2-resident VNNI scratch once, then run a pure XMX GEMM with a fused H128/svh/bias epilogue.
-    # 24 = 6 INT8 strip dequant (b4,b5,b6,b7,b8,b10) + 9 exact FP16 strip dequant (b4..b16) + INT8 g128 GEMM + FP16 GEMM
-    #    + 6 expert-slab INT8 strip dequant + grouped INT8 GEMM (DeepSeek-V4.1 routed-expert prefill).
+    # 35 = 6 INT4 strip dequant (b4..b10) + 6 INT8 strip dequant (b4..b10) + 9 exact FP16 strip dequant (b4..b16)
+    #    + INT8 g128 GEMM + INT8 row actq + fused SwiGLU INT8 row actq + INT8 row pure-int32 GEMM + FP16 GEMM
+    #    + INT4 g64 actq + INT4 K=64 DPAS GEMM + 6 expert-slab INT8 strip dequant + grouped INT8 GEMM.
     ("exl3_dense_prefill_l2", "exl3_dense_prefill_l2.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     24, True, None),
+     35, True, None),
     # Mistral 5 / NemoChonk (Nano 95B-A7B & Flash 422B-A24B): Wide Residual, GDP H=3, Shortcut Latent MXFP4 MoE,
     # FP8 1x32 UE8M0 & BF16 XMX linear, DSA MQA (528B FP8 KV + BF16 MTP KV + FP8 indexer + radix top-k).
     ("nemochonk_ops", "nemochonk_ops.cl",
@@ -248,6 +252,28 @@ TARGETS = [
     ("nemochonk_ops_decode128", "nemochonk_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DNC_DECODE128_ONLY",
      59, False, ("nc_",)),
+    # NemoChonk EXL3 experts: weighted accumulation for the wide prefill (the projections run in qwen4_exl3).
+    ("nemochonk_exl3_ops", "nemochonk_exl3_ops.cl",
+     "-cl-std=CL3.0",
+     1, True, None),
+    # Muse Glimmer 1.5 (30B) + DFlash-2 Assistant + Native ViT-G/14 Vision Encoder: fractional_q4 (gs=256), NVFP4 (gs=16),
+    # BF16, int4_affine/int8_symmetric (gs=32) vision, centered sandwich RMSNorm, QAT fractional_q4 (gs=32) global KV,
+    # cooperative 128-GRF SLM FlashDecoding, DFlash-2 grouped conv + bidirectional attn, and 256-GRF Xe2 XMX DPAS prefill.
+    ("muse_glimmer_ops", "muse_glimmer_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     63, True, None),
+    ("muse_glimmer_ops_decode128", "muse_glimmer_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMG_DECODE128_ONLY",
+     56, False, ("mg_",)),
+    # 7 = Mistral 5 / NemoChonk Pixtral vision tower helpers (RMSNorm, 2D RoPE, D128 attention, SwiGLU, add,
+    # 2x2 patch merge, GELU-tanh); GEMMs reuse nemochonk_ops' nc_bf16_xmx_gemm_nt. Pure 128-GRF, 0-spill gated.
+    ("nemochonk_vision", "nemochonk_vision.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     7, True, None),
+    # Optional DFlash-2 1-fork tree verification kernels (kernels/qwen4_tree_kernels.cl): pure 128-GRF, 0-spill gated.
+    ("qwen4_tree", "qwen4_tree_kernels.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     5, True, None),
 ]
 
 def ze_info_text(payload: bytes) -> str:
@@ -263,9 +289,15 @@ def ze_info_text(payload: bytes) -> str:
 
 def parse_stats(ze_yaml: str) -> dict[str, tuple[int, int]]:
     kblock = ze_yaml.split("kernels_misc_info:", 1)[0]
+    if "per_thread_scratch_size" in kblock and "spill_size:" not in kblock:
+        raise SystemExit("HARD 0-SPILL GATE FAILED: .ze_info schema drift (per_thread_scratch_size without spill_size)")
     stats = {}
     for m in re.finditer(r"- name:\s+([A-Za-z0-9_]+)\n(.*?)(?=\n  - name:|\Z)", kblock, re.S):
         kname, sec = m.group(1), m.group(2)
+        if kname == "Intel_Symbol_Table_Void_Program":
+            continue
+        if "spill_size:" not in sec and "execution_environment:" not in sec and "simd_size:" not in sec:
+            raise SystemExit(f"HARD 0-SPILL GATE FAILED: .ze_info schema missing spill_size and execution metadata on {kname}")
         grf = re.search(r"grf_count:\s+(\d+)", sec)
         spill = re.search(r"spill_size:\s+(\d+)", sec)
         if grf:
@@ -283,12 +315,11 @@ missing = []
 unknown = only - {t[0] for t in TARGETS}
 if unknown:
     raise SystemExit(f"Unknown ONLY_STEMS: {sorted(unknown)}")
-
 selected = [t for t in TARGETS if not only or t[0] in only]
 max_jobs = int(os.environ.get("BUILD_ALL_JOBS", str(min(os.cpu_count() or 4, 8))))
 
 def compile_one(task):
-    stem, cl_file, opts, expected_n, check_all, dec_prefixes, dev = task
+    stem, cl_file, opts, kernel_count, check_all, dec_prefixes, dev = task
     out_name = f"{stem}_{dev}"
     task_dir = outdir / out_name
     task_dir.mkdir(parents=True, exist_ok=True)
@@ -311,6 +342,11 @@ def compile_one(task):
     bin_path = task_dir / f"{out_name}.bin"
     spv_path = task_dir / f"{out_name}.spv"
     stats = parse_stats(ze_info_text(bin_path.read_bytes()))
+    # Some ocloc versions add a symbol table stub to qwen4_exl3.
+    # Count executable kernels only, but keep the full spill check below.
+    expected_n = kernel_count
+    if stem == "qwen4_exl3" and "Intel_Symbol_Table_Void_Program" in stats:
+        expected_n += 1
     if len(stats) != expected_n:
         if ALLOW_MISSING and dev in GATE_FREE:
             print(f"  [WARN] {stem:26s} | {dev} | kernel count {len(stats)} != {expected_n} (gate relaxed)")
@@ -344,7 +380,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_jobs)) as ex:
             continue
         results_by_stem.setdefault(res[0], {})[res[1]] = res
 
-for stem, *_ in selected:
+for stem, cl_file, opts, *_ in selected:
     if stem not in results_by_stem:
         continue
     spv_saved = False
@@ -352,6 +388,20 @@ for stem, *_ in selected:
     # DG2 G12, not the desktop G10; using the wrong stepping makes
     # zeModuleCreate reject the binary at load time.
     OCLOC_DEV = {"acm_g10": os.environ.get("XE_DG2_OCLOC_DEVICE", "0x5690")}
+    needs_portable_spv = "XE2_PORTABLE_SPV" in (root / cl_file).read_text()
+    if needs_portable_spv:
+        spv_dir = outdir / f"{stem}_portable_spv"
+        spv_dir.mkdir(parents=True, exist_ok=True)
+        rs = subprocess.run(
+            [ocloc_bin, "compile", "-spv_only", "-file", cl_file, "-device", "bmg_g21", "-64",
+             "-output", stem, "-output_no_suffix", "-out_dir", str(spv_dir),
+             "-options", f"{opts} -DXE2_PORTABLE_SPV=1"],
+            capture_output=True, text=True
+        )
+        if rs.returncode != 0:
+            raise RuntimeError(f"ocloc -spv_only FAILED for {stem}:\n{rs.stdout}\n{rs.stderr}")
+        shutil.copy2(spv_dir / f"{stem}.spv", root / f"{stem}.spv")
+        spv_saved = True
     for dev in DEVS:
         if dev not in results_by_stem[stem]:
             continue

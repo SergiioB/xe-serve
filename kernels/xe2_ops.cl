@@ -13,10 +13,7 @@ inline float bf16_to_f32(ushort h) {
 }
 
 inline ushort f32_to_bf16(float x) {
-    uint u = as_uint(x);
-    uint lsb = (u >> 16) & 1u;
-    u += 0x7FFFu + lsb;
-    return (ushort)(u >> 16);
+    return intel_convert_bfloat16_as_ushort(x);
 }
 
 inline float8 unpack_bf16_8(uint4 pk) {
@@ -185,8 +182,7 @@ kernel void rmsnorm_add_bf16(
 }
 
 // 4. Fused Gemma-4 Q/K/V Norm + NeoX RoPE + KV Cache Store (BF16)
-__attribute__((intel_reqd_sub_group_size(16)))
-kernel void gemma4_qkv_norm_rope_store_bf16(
+inline void gemma4_qkv_norm_rope_store_body(
     global const ushort* restrict qkv,
     global const ushort* restrict q_norm_w,
     global const ushort* restrict k_norm_w,
@@ -201,15 +197,16 @@ kernel void gemma4_qkv_norm_rope_store_bf16(
     const int rope_angles,
     const float rope_theta,
     const float eps,
-    const int ring_cap
+    const int ring_cap,
+    global const float2* restrict rope_tab,   // [pos][rope_angles] (cos, sin), or 0: computed in place
+    local float* sg_sums,
+    local float* buf
 ) {
     int wid = (int)get_group_id(0);
     int m = (int)get_group_id(1);
     int lid = (int)get_local_id(0);
     int sg = lid >> 4;
     int lane = lid & 15;
-    local float sg_sums[16];
-    local float buf[512];
 
     int pos = positions[m];
     int q_dim = Hq * D;
@@ -245,10 +242,17 @@ kernel void gemma4_qkv_norm_rope_store_bf16(
             float x0 = buf[i];
             float x1 = buf[i + half_d];
             if (i < rope_angles) {
-                float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
-                float ang = (float)pos * inv_freq;
-                float c = cos(ang);
-                float s = sin(ang);
+                float c, s;
+                if (rope_tab) {
+                    const float2 cs = rope_tab[(long)pos * rope_angles + i];
+                    c = cs.x;
+                    s = cs.y;
+                } else {
+                    float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
+                    float ang = (float)pos * inv_freq;
+                    c = cos(ang);
+                    s = sin(ang);
+                }
                 dst[i]          = f32_to_bf16(x0 * c - x1 * s);
                 dst[i + half_d] = f32_to_bf16(x1 * c + x0 * s);
             } else {
@@ -295,10 +299,17 @@ kernel void gemma4_qkv_norm_rope_store_bf16(
             float x0 = buf[i];
             float x1 = buf[i + half_d];
             if (i < rope_angles) {
-                float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
-                float ang = (float)pos * inv_freq;
-                float c = cos(ang);
-                float s = sin(ang);
+                float c, s;
+                if (rope_tab) {
+                    const float2 cs = rope_tab[(long)pos * rope_angles + i];
+                    c = cs.x;
+                    s = cs.y;
+                } else {
+                    float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
+                    float ang = (float)pos * inv_freq;
+                    c = cos(ang);
+                    s = sin(ang);
+                }
                 k_dst[i]          = f32_to_bf16(x0 * c - x1 * s);
                 k_dst[i + half_d] = f32_to_bf16(x1 * c + x0 * s);
             } else {
@@ -329,6 +340,69 @@ kernel void gemma4_qkv_norm_rope_store_bf16(
             }
         }
     }
+}
+
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void gemma4_qkv_norm_rope_store_bf16(
+    global const ushort* restrict qkv,
+    global const ushort* restrict q_norm_w,
+    global const ushort* restrict k_norm_w,
+    global const int* restrict positions,
+    global ushort* restrict q_out,
+    global ushort* restrict k_cache,
+    global ushort* restrict v_cache,
+    const int Hq,
+    const int Hkv,
+    const int D,
+    const int k_eq_v,
+    const int rope_angles,
+    const float rope_theta,
+    const float eps,
+    const int ring_cap
+) {
+    local float sg_sums[16];
+    local float buf[512];
+    gemma4_qkv_norm_rope_store_body(qkv, q_norm_w, k_norm_w, positions, q_out, k_cache, v_cache, Hq, Hkv, D, k_eq_v, rope_angles, rope_theta, eps, ring_cap, 0, sg_sums, buf);
+}
+
+// Same as gemma4_qkv_norm_rope_store_bf16 with (cos, sin) read from a table that gemma4_rope_table_f32
+// filled with the same expressions (bit-identical rotation, no per-token pow/sin/cos). Prefill only.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void gemma4_qkv_norm_rope_store_tab_bf16(
+    global const ushort* restrict qkv,
+    global const ushort* restrict q_norm_w,
+    global const ushort* restrict k_norm_w,
+    global const int* restrict positions,
+    global ushort* restrict q_out,
+    global ushort* restrict k_cache,
+    global ushort* restrict v_cache,
+    const int Hq,
+    const int Hkv,
+    const int D,
+    const int k_eq_v,
+    const int rope_angles,
+    const float rope_theta,
+    const float eps,
+    const int ring_cap,
+    global const float2* restrict rope_tab
+) {
+    local float sg_sums[16];
+    local float buf[512];
+    gemma4_qkv_norm_rope_store_body(qkv, q_norm_w, k_norm_w, positions, q_out, k_cache, v_cache, Hq, Hkv, D, k_eq_v, rope_angles, rope_theta, eps, ring_cap, rope_tab, sg_sums, buf);
+}
+
+// (cos, sin) of the NeoX RoPE angle of every position and rotated pair, as gemma4_qkv_norm_rope_store_bf16
+// computes them. Grid: (ceil(rope_angles / 64), max_pos), Local: (64, 1, 1).
+kernel void gemma4_rope_table_f32(
+    global float2* restrict rope_tab, const int rope_angles, const float rope_theta, const int D
+) {
+    const int i = (int)get_global_id(0);
+    const int pos = (int)get_group_id(1);
+    if (i >= rope_angles) return;
+    float inv_freq = pow(rope_theta, -(float)(2 * i) / (float)D);
+    float ang = (float)pos * inv_freq;
+    rope_tab[(long)pos * rope_angles + i] = (float2)(cos(ang), sin(ang));
 }
 
 // 5. FAST ZERO-BARRIER Compile-Time-Unrolled GQA BF16 Attention Stage 1 (D=256 and D=512)!
@@ -364,6 +438,10 @@ kernel void NAME(                                                               
     int row_splits;                                                                                 \
     if (sliding_window > 0) {                                                                       \
         row_splits = (pos < 128) ? 1 : 16;                                                          \
+    } else if ((N_VEC) == 1) {                                                                      \
+        /* D=128 split ladder matching llama_split_bucket_for_pos and attn_gqa_slm_bf16_d128. */    \
+        row_splits = (pos < 128) ? 1 : ((pos < 1024) ? 16 : ((pos < 4096) ? 32 :                    \
+                     ((pos < 16384) ? 64 : 128)));                                                  \
     } else {                                                                                        \
         row_splits = (pos < 128) ? 1 : ((pos < 2048) ? 8 : ((pos < 8192) ? 16 :                     \
                      ((pos < 32768) ? 32 : ((pos < 65536) ? 64 : 128))));                           \
@@ -1502,6 +1580,55 @@ kernel void gemma4_router_gemv_bf16(
     if (e >= E) return;
     float tot = gemma4_bf16_dot(r_in + (long)m * H, router_proj + (long)e * H, H, lane);
     if (lane == 0) router_logits[(long)m * E + e] = tot;
+}
+
+// 8b. Prefill router: one expert per subgroup, 8 experts x 8 rows per work group. Each row keeps the
+// gemma4_bf16_dot lane order (same FMA chain and subgroup reduction), so its logits equal
+// gemma4_router_gemv_bf16 bit for bit while the expert row is read once for 8 tokens.
+// Grid: (ceil(E / 8), ceil(M / 8)), Local: (128, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void gemma4_router_rows8_bf16(
+    global const ushort* restrict r_in, global const ushort* restrict router_proj,
+    global float* restrict router_logits, const int H, const int E, const int M
+) {
+    const int e = (int)get_group_id(0) * 8 + (int)get_sub_group_id();
+    const int m0 = (int)get_group_id(1) * 8;
+    const int lane = (int)get_sub_group_local_id();
+    if (e >= E) return;
+    const int rows = min(8, M - m0);
+    global const uint4* wp = (global const uint4*)(router_proj + (long)e * H);
+    global const uint4* xp = (global const uint4*)(r_in + (long)m0 * H);
+    const int chunks = H >> 3;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int c = lane; c < chunks; c += 16) {
+        const uint4 wpk = wp[c];
+        const float w0 = as_float((wpk.x & 0xFFFFu) << 16), w1 = as_float(wpk.x & 0xFFFF0000u);
+        const float w2 = as_float((wpk.y & 0xFFFFu) << 16), w3 = as_float(wpk.y & 0xFFFF0000u);
+        const float w4 = as_float((wpk.z & 0xFFFFu) << 16), w5 = as_float(wpk.z & 0xFFFF0000u);
+        const float w6 = as_float((wpk.w & 0xFFFFu) << 16), w7 = as_float(wpk.w & 0xFFFF0000u);
+        uint4 xr[8];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) xr[r] = xp[(long)min(r, rows - 1) * chunks + c];   // rows past M: discarded
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const uint4 xpk = xr[r];
+            float a = acc[r];
+            a = fma(as_float((xpk.x & 0xFFFFu) << 16), w0, a);
+            a = fma(as_float(xpk.x & 0xFFFF0000u),      w1, a);
+            a = fma(as_float((xpk.y & 0xFFFFu) << 16), w2, a);
+            a = fma(as_float(xpk.y & 0xFFFF0000u),      w3, a);
+            a = fma(as_float((xpk.z & 0xFFFFu) << 16), w4, a);
+            a = fma(as_float(xpk.z & 0xFFFF0000u),      w5, a);
+            a = fma(as_float((xpk.w & 0xFFFFu) << 16), w6, a);
+            a = fma(as_float(xpk.w & 0xFFFF0000u),      w7, a);
+            acc[r] = a;
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const float tot = sub_group_reduce_add(acc[r]);
+        if (r < rows && lane == 0) router_logits[(long)(m0 + r) * E + e] = tot;
+    }
 }
 
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -6060,6 +6187,58 @@ kernel void logit_mass_f32_stage2(
     }
 }
 #endif // XE2_OPS_DECODE128_ONLY
+
+// Direct rows carry a positive multiplier. A negative lane stores -generated_count;
+// then the shared tail is [repetition, presence, frequency]. Keep the CPU's one
+// rounding before bias: a large count penalty is not an OpenAI -100 veto.
+// Battlemage AOT binaries use exact IEEE-754 FP64; portable SPIR-V (-DXE2_PORTABLE_SPV=1)
+// stays pure FP32 so xe2_ops*.spv never declares OpCapability Float64 on non-FP64 GPUs.
+#if defined(cl_khr_fp64) && !defined(XE2_PORTABLE_SPV)
+#pragma OPENCL EXTENSION cl_khr_fp64 : enable
+#define XE2_PENALTY_USE_FP64 1
+#endif
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void xe2_logit_sparse_penalties_f32(
+    global float* restrict logits, global const int* restrict token_ids,
+    global const float* restrict rep_penalties, global const float* restrict add_biases,
+    int n_items, int vocab_size, int row_stride, int row) {
+    const int gid = (int)get_global_id(0);
+    if (gid >= n_items) return;
+    const int tid = token_ids[gid];
+    if (tid < 0 || tid >= vocab_size) return;
+    const long at = (long)row * row_stride + tid;
+    const float bias = add_biases[gid];
+    if (bias <= -100.0f) { logits[at] = -INFINITY; return; }
+    const float v = logits[at];
+    if (!isfinite(v)) return;
+    const float lane = rep_penalties[gid];
+    const float rep = lane < 0.0f ? rep_penalties[n_items] : lane;
+#ifdef XE2_PENALTY_USE_FP64
+    double x = v;
+    if (rep != 1.0f) x = x > 0.0 ? x / rep : x * rep;
+    if (lane < 0.0f) x -= rep_penalties[n_items + 1] + (double)rep_penalties[n_items + 2] * -lane;
+    logits[at] = (float)clamp(x, -(double)FLT_MAX, (double)FLT_MAX) + bias;
+#else
+    float x = v;
+    if (rep != 1.0f) x = x > 0.0f ? x / rep : x * rep;
+    if (lane < 0.0f) x -= fma(rep_penalties[n_items + 2], -lane, rep_penalties[n_items + 1]);
+    logits[at] = clamp(x, -FLT_MAX, FLT_MAX) + bias;
+#endif
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void xe2_logit_bitmask_f32(
+    global float* restrict logits, global const uint* restrict bitmask,
+    int vocab_size, int suppressed_id, int has_bitmask, int row_stride, int row) {
+    const int i = (int)get_global_id(0);
+    if (!has_bitmask) {
+        if (i == 0 && suppressed_id >= 0 && suppressed_id < vocab_size)
+            logits[(long)row * row_stride + suppressed_id] = -INFINITY;
+        return;
+    }
+    if (i < vocab_size && (i == suppressed_id || !(bitmask[i >> 5] & (1u << (i & 31)))))
+        logits[(long)row * row_stride + i] = -INFINITY;
+}
 // ============================================================================
 // Wave 3B: Universal 128-GRF Cooperative SLM GQA Split-KV FlashDecoding
 //          & Fused M=1 Qwen3.5/3.8 GDN Decode Core (0-spill bmg_g21 + bmg_g31)

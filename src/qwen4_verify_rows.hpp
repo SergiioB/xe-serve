@@ -2,6 +2,8 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "qwen4_spec_commit.hpp"
+
 #include <charconv>
 #include <stdexcept>
 #include <string_view>
@@ -31,6 +33,15 @@ inline int q4_exl3_mtp_cols(const char* raw, int vocab) {
     if (result.ec != std::errc{} || result.ptr != end || n < 128 || n % 128 || n > vocab / 2)
         throw std::invalid_argument("XE_EXL3_MTP_COLS must be 0 or a positive multiple of 128 up to half the vocabulary");
     return n;
+}
+
+// Rows of a verified DFlash span (anchor + accepted drafts) to commit to KV / GDN state. The token that ends the
+// request (EOS or the max_tokens limit) is emitted but not fed, so nothing past it reaches the recurrent state and
+// the live slot stays reusable for the next turn. `drafts[d]` is accepted draft d; `completion_tokens` counts the
+// tokens emitted before this span.
+template <class IsEos>
+inline int q4_dflash_commit_count(const int* drafts, int accepted, int completion_tokens, int max_tokens, IsEos&& is_eos) {
+    return q4_spec_commit_count(drafts, accepted, completion_tokens, max_tokens, is_eos);
 }
 
 // Leave the single-slot depth alone. Two K=3 requests fit the eight-row

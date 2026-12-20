@@ -414,9 +414,89 @@ void test_cpu_cold_mxfp4_parity() {
     assert(max_err <= 1e-2f);
 }
 
+// config.json of an EXL3 conversion must give the same model as Mistral's params.json, and unknown formats must fail.
+void test_config_hf_exl3() {
+    const std::string text = R"json({
+ "model_type": "nemochonk",
+ "text_config": {
+  "hidden_size": 3072,
+  "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+  "head_dim": 256,
+  "intermediate_size": 12288,
+  "num_attention_heads": 16,
+  "num_key_value_heads": 1,
+  "rms_norm_eps": 1e-05,
+  "vocab_size": 262144,
+  "tie_word_embeddings": false,
+  "max_position_embeddings": 1048576,
+  "unemb_logits_in_fp32": true,
+  "ffn_type": "squared_relu",
+  "squared_relu_tanh_clamp_scale": 16.0,
+  "gdp_n_qk_heads": 24,
+  "gdp_n_v_heads": 24,
+  "gdp_qk_head_dim": 128,
+  "gdp_v_head_dim": 64,
+  "gdp_conv_kernel_size": 4,
+  "gdp_num_householder": 3,
+  "gdp_decay_lower_bound": null,
+  "wide_residual_num_streams": 3,
+  "wide_residual_max_forget": 0.1,
+  "dsa_topk": 2048,
+  "dsa_n_heads": 4,
+  "dsa_head_dim": 128,
+  "dsa_norm_eps": 1e-06,
+  "moe_num_experts": 512,
+  "moe_num_experts_per_tok": 10,
+  "moe_num_shared_experts": 1,
+  "moe_expert_latent_dim": 768,
+  "moe_expert_latent_rms_norm": true,
+  "moe_shortcut_pos1": true,
+  "moe_expert_hidden_dim": 4096,
+  "moe_routed_scale": 3.16,
+  "moe_router_bias_space": "score",
+  "mtp_num_hidden_layers": 1,
+  "mtp_depth": 3,
+  "mtp_is_moe": true,
+  "mtp_shortcut_moe": true,
+  "mtp_norm_strategy": "megatron",
+  "mtp_dsa_topk": 2048,
+  "mtp_dsa_n_heads": 4,
+  "mtp_dsa_head_dim": 128,
+  "mtp_dsa_norm_eps": 1e-06
+ },
+ "quantization_config": {
+  "quant_method": "exl3",
+  "codebook": "mul1"
+ }
+})json";
+    assert(xe2::NemoChonkConfig::is_hf_exl3_json(text));
+    const xe2::NemoChonkConfig c = xe2::NemoChonkConfig::from_hf_exl3_text(text);
+    assert(c.exl3_mul1 && c.has_mtp && c.shortcut_moe_pos1 && !c.router_bias_on_logits);
+    assert(c.num_blocks() == 40 && c.num_gdp_layers == 32 && c.num_dsa_layers == 8 && c.num_moe_layers == 28);
+    assert(c.dim == 3072 && c.num_experts == 512 && c.num_experts_per_tok == 10);
+    assert(c.expert_latent_dim == 768 && c.expert_hidden_dim == 4096 && c.vocab_size == 262144);
+    assert(c.blocks[7].mixer_sublayer == 12 && c.blocks[7].ffn == xe2::NemoChonkFfnKind::ShortcutMoe && !c.blocks[7].is_gdp);
+    auto fails = [](std::string s, const std::string& from, const std::string& to) {
+        const size_t p = s.find(from);
+        assert(p != std::string::npos);
+        s.replace(p, from.size(), to);
+        try {
+            (void)xe2::NemoChonkConfig::from_hf_exl3_text(s);
+        } catch (const std::runtime_error&) {
+            return true;
+        }
+        return false;
+    };
+    assert(fails(text, "\"mul1\"", "\"other\""));
+    assert(fails(text, "\"exl3\"", "\"gptq\""));
+    assert(fails(text, "\"moe_num_experts\"", "\"absent\""));
+    assert(fails(text, "\"moe_expert_latent_dim\": 768", "\"moe_expert_latent_dim\": 800"));
+}
+
 } // namespace
 
 int main() {
+    test_config_hf_exl3();
     test_config_nano_and_flash();
     test_gdp_householder3_vs_expanded_gdn();
     test_wide_residual_and_clamped_relu2();

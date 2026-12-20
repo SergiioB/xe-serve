@@ -1276,7 +1276,12 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
                 if (vision_enabled) {
                     xe2::Qwen4VisionConfig vcfg;
                     xe2::vision::load_vision_config_from_dir(model_dir, vcfg);
-                    csi.vision_vram_bytes = xe2::vision::vision_vram_reserve_bytes(vcfg, vision_residency);
+                    const uint64_t rank0 = chosen_tp > 1 && !gpus.empty() ? gpus.front().vram_bytes : per_gpu_vram;
+                    const auto effective = vision_residency == xe2::VisionWeightResidency::Auto &&
+                            !xe2::vision_lazy(vision_residency, !vision_path.empty(), rank0)
+                        ? xe2::VisionWeightResidency::Device
+                        : vision_residency;
+                    csi.vision_vram_bytes = xe2::vision::vision_vram_reserve_bytes(vcfg, effective);
                 }
                 csi.loop_depth = eff_loop_depth;
                 csi.kv = im.kv;

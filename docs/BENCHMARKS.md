@@ -1,13 +1,67 @@
 # xe-serve Benchmarks
 
-Native Level-Zero C++20 engine for Intel Arc Xe2. Every `tok/s` here uses **real model-card sampling**; `--greedy` is used only for `ndiff = 0` parity. Each row names its hardware, build and sample count. Measure your own before/after with `python3 tools/xe_release_bench.py`.
+Native Level-Zero C++20 engine for Intel Arc Xe2. Every `tok/s` here uses **real model-card sampling** on real workloads; `--greedy` is used only for `ndiff = 0` parity. Each row names its hardware, build and sample count. Measure your own before/after with `xe-serve bench` or `python3 tools/xe_release_bench.py`.
+
+> **Quality-first benchmark policy (when comparing against other engines):**
+> - **No artificial headlines:** We never publish greedy (`temp=0`), thinking-off, or maximum-acceptance copy-lookup numbers as headline throughput. Every figure reflects normal model-card sampling settings you actually get in real use across `4K–256K` context curves.
+> - **Lossless speculative decoding (`ndiff = 0`):** Turning on speculative decoding (`DFlash-2`, `Glimpse`, `MTP`, `DSpark`, `SoloSpec`) does **not** change responses compared to drafts-off.
+> - **EXL3 (`mul1`) quantization quality over plain INT4/GPTQ:** Standard group-wise post-training INT4/GPTQ is simpler to run fast, but sacrifices BF16 fidelity. `xe-serve` runs public Hugging Face **EXL3 (`mul1`)** (Hadamard rotation + trellis quantization) natively across 9 model families for much lower KL divergence at the same `~4 bpw` footprint, alongside official vendor QAT INT4 / FP8 / MXFP4 formats.
+> - **Quality beats raw `tok/s`:** We measure KL divergence vs FP16/BF16, `100%` NIAH recall up to `256K`, and full unlimited-token (`200K`) output evals on [`xecores.com`](https://xecores.com). Speed levers that compromise output quality (such as lossy `W4A4` on logit-softcapped models) or regress in live AB/BA testing are intentionally left out of defaults.
 
 <p align="center">
-  <img src="assets/v015-release-overview.png" alt="xe-serve v0.15.0 release overview: 4K to 256K real-sampling EXL3 scaling on 1x and 2x Arc Pro B70 and all 6 model families" width="100%">
+  <img src="assets/v017-release-overview.png" alt="xe-serve v0.17.0 release overview: 4K to 256K real-sampling scaling across Qwen4, Mistral 5 NemoChonk 95B, and Meta Muse Glimmer 1.5 30B plus all 10 model families" width="100%">
 </p>
 <p align="center">
-  <img src="assets/v015-pareto-and-cards.png" alt="xe-serve v0.15.0 quality vs VRAM comparison and Intel Arc card-tier performance matrix" width="100%">
+  <img src="assets/v017-systems-breakthroughs.png" alt="xe-serve v0.17.0 systems architecture and multi-GPU / KV / XMX breakthroughs" width="100%">
 </p>
+
+## Automated Community & Agent Submissions (`xecores.com/results`)
+
+Instead of opening free-form GitHub issues, contributors and coding agents can submit structured, schema-validated real-sampling benchmarks and quantization-viability checks directly to **[https://xecores.com/results](https://xecores.com/results)** using the built-in pure-C++20 **`xe-serve bench`** subcommand (zero Python runtime; auto-discovers model, engine version, topology, and Intel Arc GPU from `/health` + Level-Zero), or via the cross-engine standard-library runner (`https://xecores.com/xecores-runner.py`, zero `pip` packages, for `vLLM` / `SGLang` / `llama.cpp` or older prebuilt binaries):
+
+### 1. Run & submit a benchmark (humans & coding agents)
+
+> **Agent rule:** Never benchmark or upload unprompted. Always confirm with the user before starting a timed run or passing `--submit`. Omit `--submit` for a 100% offline run that writes `xecores-results.json` + its SHA-256 locally.
+
+```bash
+# 1. Start xe-serve locally with your card's recommended flags (move desktop monitors to the iGPU when possible)
+xe-serve serve --model ~/models/Qwen4-35B-A3B-EXL3-3.65bpw \
+  --ngram-table ~/models/ngram_lm4_row128.bin --moe-cache-slots auto --moe-host-gb 14 \
+  --mtp-weights ~/models/qwen4_mtp_1207_xebit4.safetensors --mtp-k 2 \
+  --kv-quant int8 --max-seq 131072 --no-vision --port 8000
+
+# 2. Run built-in C++20 closed-loop streaming profiles + deterministic NIAH/coherence check
+#    (auto-detects model, version, topology & Intel Arc GPU; --submit sends to moderation queue)
+xe-serve bench \
+  --endpoint http://127.0.0.1:8000/v1 \
+  --effective-bpw 3.65 \
+  --kv-quant int8 \
+  --drafter mtp-k2 \
+  --concurrency c1,c4 \
+  --prompt-tokens 4096,32768 \
+  --output-tokens 128 \
+  --credit "@your_handle" \
+  --credit-url "https://github.com/your_handle" \
+  --output xecores-results.json \
+  --submit
+```
+
+*(Cross-engine or prebuilt `v0.17.0` binary fallback: `curl -fsSLO https://xecores.com/xecores-runner.py && python3 xecores-runner.py --engine xe-serve --endpoint http://127.0.0.1:8000/v1 --model Qwen4-35B-A3B-EXL3-3.65bpw --quantization exl3-mul1 --dtype bf16 --concurrency c1,c4 --check-viability --submit`.)*
+
+### 2. What the automated pipeline enforces
+
+- **Real sampling enforced (`temperature > 0`):** For `--engine xe-serve`, the runner targets `/v1/chat/completions`, defaults to `temperature=1.0`, and both runner and server reject `temperature <= 0` fail-closed (no greedy `temp=0` speed inflation).
+- **Quantization viability (`--check-viability` & `quant_viability`):** Runs a deterministic passkey Needle-in-a-Haystack retrieval check (`niah_pass`) and non-loop coherence check (`coherence_pass`), recording `effective_bpw` (`1..16`, compute via `python3 tools/xe_census.py <dir> --int8-runtime-head`), `topology` (`1x | tp2 | tp4 | pp_auto | ep2`), `kv_quant` (`bf16 | int8 | int4 | k8v4 | manifold_2b | manifold_s4d2b | manifold_3b..5b`), `drafter`, `accept_rate_pct`, `kl_vs_bf16`, and `--vram-cap-sim` (separating `--vram-cap` simulations from native card silicon).
+- **Privacy & anti-spam handshake:** Local `--endpoint` URLs, `--api-key`, filesystem paths, hostnames, and raw client IPs are **never** included in the JSON payload. `--submit` fetches a single-use 15-minute challenge (`GET https://xecores.com/api/v1/challenge`, rate-limited per HMAC-hashed IP) and posts the payload (`<= 256 KiB`) to `POST https://xecores.com/api/v1/results`, validated against [`result.schema.json`](https://xecores.com/api/v1/result.schema.json).
+- **Moderation & trust tiers:** Accepted runs return `HTTP 202` (`status: "pending"`, deduplicated by `run_id` and canonical `result_hash`) and appear on `https://xecores.com/results` once approved under three trust badges: **`Automated community`** (passed runner & schema validation) → **`Cross-confirmed`** (matched by an independent run) → **`XeCores reproduced`** (verified by a maintainer rerun).
+
+### 3. Querying public results programmatically (for agents & scripts)
+
+```bash
+# Filter approved community & lab runs by engine, GPU substring, model substring, or concurrency (1,2,4,8,16,32)
+curl -fsSL "https://xecores.com/api/v1/results?engine=xe-serve&limit=50"
+curl -fsSL "https://xecores.com/api/v1/results?engine=xe-serve&gpu=B580&concurrency=1"
+```
 
 ## 1. `v0.15.0` method
 
@@ -109,6 +163,25 @@ All NemoChonk runs use real model-card sampling (`T=1.0, P=1.0, min_p=0.005, see
 | Warm coding (`--tp 2 --mtp-k 3`, opt-in `XE_MOE_CPU_COLD=1`) | — | **`11.34`** | `+49.2%`, `bcs_ms = 0.0 ms`, `77.2%` MTP accept |
 | Warm coding (`--pp auto --mtp-k 3`, GPU / opt-in CPU-Cold) | — | `6.20` / `7.57` | general `N`-GPU P2P path (`4×`/`8×` GPUs scale linearly) |
 
+## 4c. Meta Muse Glimmer 1.5 (`30B` Dense `INT4` QAT `W4A8` + Native 50L Vision + `DFlash-2`, `v0.17.0`)
+
+All Muse Glimmer 1.5 throughput figures use **real model-card sampling (`T=1.0, P=0.95, K=64, seed=42`)**, exact QAT `W4A8` (zero lossy `W4A4`), native 50L Vision loaded (`1.57 GiB` VRAM), and `--kv-quant int4` on native `1×` / `2× Arc Pro B70`; `--greedy` is used strictly for `ndiff = 0` parity (`1×` `63/63`, `2× --tp 2` `63/63`, Vision `25/25`).
+
+| Depth | `1× B70` Prefill (`tok/s`) | `1× B70` Serial | `1× B70` `DFlash-2 K=11` | `2× B70 --tp 2` Prefill (`tok/s`) | `2× B70 --tp 2` Serial | `2× B70 --tp 2` `DFlash-2 K=15` |
+|---:|---:|---:|---:|---:|---:|---:|
+| Short coding | `855.5` | `35.58` | **`70.13–137.49`** | `1,560.8` | `58.43` | **`87.10`** (`1×/2×` `ndiff=0` `63/63`) |
+| `4K` | **`2,810.8`** (`1.46 s`) | `33.92` | **`58.53`** (`3.10 t/s`) | **`3,771.6`** (`1.09 s`) | `55.16` | **`108.84`** (`4.06 t/s`) |
+| `16K` | **`2,502.4`** (`6.55 s`) | `32.72` | **`66.63`** (`4.10 t/s`) | **`3,501.1`** (`4.68 s`) | `50.90` | **`95.51`** (`4.10 t/s`) |
+| `32K` | **`2,193.9`** (`14.94 s`) | `31.10` | **`114.31`** (`8.47 t/s`) | **`3,223.6`** (`10.16 s`) | `46.76` | **`186.53`** (`9.77 t/s`) |
+| `64K` | **`1,760.8`** (`37.22 s`) | `28.36` | **`94.83`** (`9.07 t/s`) | **`2,769.1`** (`23.67 s`) | `42.16` | **`71.66`** (`4.34 t/s`) |
+| `128K` | **`1,202.2`** | `24.21` | **`59.60`** (`8.47 t/s`) | **`2,122.3`** | `35.27` | **`112.81`** (`9.77 t/s`) |
+| `256K` | **`724.9`** | — | **`36.25`** (`8.47 t/s`) | **`1,381.8`** (`189.7 s`) | — | **`77.54`** (`10.58 t/s`) |
+| `1M` fit (`4K` prompt) | **`2,787.9`** | — | **`69.28`** (`19.15 GiB` total, `--no-vision`) | **`3,781.9`** (`BF16 KV`) | — | **`124.45`** (`15.10 GiB`/GPU) |
+
+- **`--pp 2` (`2× Arc Pro B70`, wave pipeline, zero AllReduce):** `4K` `3,581.9` · `16K` **`3,834.2 tok/s`** (`4.27 s`) · `64K` **`2,922.8 tok/s`** (`22.42 s`).
+- **`[TS-MBU]` silicon utilization (`1× B70`, `608 GB/s` peak):** `lm_head` **`572.47 GB/s` (`94.16% MBU`)**, fused `[mlp_gate|mlp_up]` **`554–560 GB/s` (`91.2–92.2% MBU`)**, `mlp_down` **`535–550 GB/s` (`88.1–90.5% MBU`)**; 52-layer `M=12` verify **`35.37 ms` GPU active** (`0.121 ms` gaps across `637` launches = `99.66%` busy).
+- **Native 50L Vision, HTTP Prefix Cache, NIAH & EXL3:** 50L ViT (`1.57 GiB` VRAM, 0-spill `mg_vis_*` kernels) verified verbatim on non-square shapes + OCR (`"XE-SERVE 2026"`) and bar charts (`"ARC VRAM (GB)"`, `"B50:16"`, `"B60:24"`, `"B70:32"`), `25/25` `ndiff = 0` serial vs `DFlash-2`. Multi-turn HTTP `LineagePrefixCache` verified `3,226 / 3,243` (`99.48%`) cached (`2.05 s -> 0.62 s`, `3.30×` faster TTFT) alongside OpenAI Chat/Tools, Anthropic `/v1/messages`, and OpenAI `/v1/responses`. Needle-in-a-Haystack exact recall (`4/4` = `100%`): `8K` (`int4` KV, `3.28 s`), `64K` (`55,534` toks, both `int4` KV `30.93 s` & `bf16` KV `27.63 s`, `COBALT-NEBULA-84729` verbatim), and `256K` (`237,380` toks, `2× B70 --tp 2`, `int4` KV `161.73 s`, `QUARTZ-HORIZON-51904` verbatim). EXL3 `mul1` (`SharkQuant/Muse-Glimmer-1.5-30B-EXL3-5.0bpw` + `assistant-EXL3-5.0bpw`) format-verified with padded `lm_head` (`202112 -> 202048`) + softcap + 128-aligned `--tp 2` (live EXL3 GPU receipt coming next).
+
 ## 5. Card caps, Qwen4 (`VRAM-cap sim on B70`, `n=3`, `--kv-quant int8`)
 
 | Cap (card) | Format | VRAM alloc | Serial | `4K` prefill | MTP `K=2` | `ndiff` |
@@ -128,20 +201,29 @@ EXL3 `4.17` routed experts are `15.15 GiB` (needing `--moe-host-gb 16` on Pro B5
 
 | Card | Issue, author, version | Result |
 |---|---|---|
+| **1× B70** | `#191` `@ljedrz` (`ASRock`, `230W` / `275W` / `190W` envelopes) | **EXL3 `4.17`** (`4K → 32K → 128K → 256K` INT8 KV): `230W` prefill **`12,195 → 10,353 → 9,144 → 8,138`** · **`131.0`** serial / **`174.3`** MTP-K2 / **`190.6`** Glimpse v1 (`125.7 → 119.8` serial and `184.4 → 182.5` MTP-K2 across `4K → 256K`, `C=8` **`393–410 tok/s`**) |
+| **1× B70** | `#201` (anonymous) | **EXL3 `5.13`**: **`10,982`** INT8 / **`9,104`** `k8v4` `19K` prefill · **`127.95`** serial / **`154.18`** MTP-K2 · `C=8` **`332.40 tok/s`** |
 | **1× B70** | `#147`, `v0.14.1` | XeBit4.9: `135.16` serial · `188.93` MTP-K2 · `10,755.6` `9.5K` prefill (INT8 KV) · `10,161.1` (`k8v4`) |
 | **1× B70** | `#143` `@dtarkent2-sys`, `v0.14.1` | XeBit4.9: `131.80` serial · `179.44` MTP-K2 · `9,574.6` `9.5K` prefill (INT8 KV) · `9,638.8` (`k8v4`) |
 | **1× B70** | `#93` `@dtarkent2-sys`; `#77` `@jds1-ai`, `v0.14.0` | `502K` needles, ZFS `recordsize=4K` `165×` less PLE I/O; `1M` `k8v4` `3/3` needles |
 | **2× B70** | `#155` `@sneakyjoe-agent`, `v0.15.0-rc.3` | EXL3 `5.13`: `1×` `124.37` / `123.91` (`11,283–11,353` 4K prefill) → `--tp 2` **`159.28`** (`+28%`), **`16,648`** 4K prefill (`+47%`); dual-card live `356K` serve (INT4 KV, Vision, DFlash-7): `327.8` cold / `305.6` warm (`165.4` warm single card) |
 | **2× B70** | `#77` `@jds1-ai`, `v0.14.0` | DFlash-7 `275.7` median · `266.7` `C=4` |
 | **2× B70** | `#153`, `v0.14.1`, third-party `xenithium-bench` quick suite, thinking off, **sampling not stated** | Cards on separate PCIe root complexes (host-staged `--tp 2`). XeBit4.9 `--max-concurrent 16`: `187` `C=1` · `448` `C=8` total. XeBit8.6 + DFlash-2 `K=7` (one slot): `369` `C=1`, `252` at `32K` depth. Field figures; not comparable with `xe_release_bench.py` rows |
+| **4× B70** | `#186` (anonymous) | **`--pp auto`, `109 GB` host RAM, `DeepSeek-V4.1-Flash 1214 EXL3 2.9bpw` + FP8 Engram (`--moe-host-gb 72`, real model-card sampling):** `22.9K` cold prefill **`642.9 tok/s`** (`495.6–642.9`) · warm decode **`37.8–51.4 tok/s`** (`20.6 tok/s` @ `22.9K`) |
+| **1× B65** | `#202` (anonymous, `32 GB` + `256 GB` DDR4 dual-socket) | **`Qwen4-35B-A3B XeBit6.1` + lossless BF16 PLE + `1207` MTP-K2** (5h40m `331K`-token production agent session, up to `219,648` input context in `262K` pool): **`160.87 tok/s`** cumulative MTP-K2 decode (`157.36 / 157.13 tok/s` at `131K` `C=1/C=4`; `172.95 / 172.76 tok/s` at `260K`, **`95.58%`** prefix-cache hit rate) |
 | **1× B65** | `#106` `@timnevits`, `v0.14.0` | `1,048,320` live `k8v4`: `2,960` prefill, `78.2` decode, `27.70 GiB`; DFlash-7 `228.3` |
+| **1× B60** | `#181` `@oasiszeng` (headless) | **EXL3 `4.17`** (`131K` INT8 / `k8v4` KV): **`6,491.3`** INT8 / **`5,996.1`** `k8v4` `19K` prefill · **`97.87`** serial / **`142.55`** MTP-K2 (`93.05` @ `19K`, `C=8` **`287.04 tok/s`**) · `--prefill-layer-slice 2` `p99` TBT **`137.5 → 16.8 ms`** |
 | **1× B60** | `#157`, `v0.15.0-rc.3` | **First native B60 EXL3** `3.65` (100% resident): `92.61` serial · `126.35` MTP-K2 · `6,494.8` `9.5K` prefill (INT8 KV) · `6,087.9` (`k8v4`) |
 | **1× B60** | `#133` `@maxious`, `v0.14.1` | XeBit4.9: `105.1` serial · `141.5` MTP-K2 · `144.2` DFlash-7 · `348.3` `C=8`; `slice=2` `p99` TBT `130.9 → 15.9 ms` |
 | **2× B60** | `#132` `@maxious`, `v0.14.1` | XeBit6.1: `137.3` serial · `209.1` MTP-K2 · `217.0` DFlash-7 at `256K` · `359.2` `C=8` |
+| **1× Pro B50** | `#175` `@arryndoestech` (PCIe Gen3 x8, `--moe-host-gb 16`) | **EXL3 `4.17`**: **`1,780.8`** prefill · **`47.61`** serial / **`61.70`** MTP-K2 (`45.26` @ `19K`, `C=4` **`85.80 tok/s`**) |
+| **1× Pro B50** | `#187` (community native B50, headless, `62 GB` RAM) | **EXL3 `3.65`** + `LM4` PLE (`384K–512K` INT8 KV): **`101.0`** DFlash-K7 / **`81.2`** MTP-K2 warm decode · live agentic **`72.5`** MTP-K2 / **`62.3 tok/s` @ `512K`** |
 | **1× Pro B50** | `#74` `@VisorDTE`, `v0.14.0`; `PR #58` | XeBit3 + DFlash-2 + `slice=2` `103.7` (`95.5%` cache hit); MTP-K2 + Vision `77.9` |
 | **1× B580** | `#148` `@vogeligor-oss`, `v0.15.0-rc.1/rc.2` | XeBit4.3: `85.23` serial · `114.17` MTP-K2 · `3,509.2` `9.5K` prefill; EXL3 `3.17`: `85.72` · `107.08` · `2,714.3`. `XE_HC_G32=0` lifts MTP-K2 to `119.19` / `114.75` |
 | **1× B580** | `#151` `@Pipshag`, `v0.15.0-rc.2` | **EXL3 `3.65`** (display attached, PCIe 4.0 x8): **`83.00`** serial (`79.4` @ `9.5K` INT8 KV, `2,198.5` prefill); daily serve (`--kv-quant int4 --max-seq 196608 --vision --vision-residency ram --moe-host-gb 14` + `1207` MTP `K=2/3`): **`108–120`** code/think · **`94–114`** at `66K` prompt (`~2,100` prefill) |
 | **1× B580** | `#43`, `#49` `@vogeligor-oss` | XeBit4.3 MTP `98–123` (`v0.8.1`); Gemma-4 12B `73.2` DFlash `K=4` (`v0.8.0`) |
+
+> **Dual-socket tip (`#202`):** Setting `sysctl kernel.numa_balancing=0` avoids Linux AutoNUMA page-migration stalls on dual-socket servers hosting large host-RAM PLE or MoE tiers.
 
 ## 7. Reference: earlier releases (kept for provenance)
 
@@ -164,10 +246,11 @@ EXL3 `4.17` routed experts are `15.15 GiB` (needing `--moe-host-gb 16` on Pro B5
 
 | Family (`model_type`) | Formats |
 |---|---|
+| Meta Muse Glimmer 1.5 (`30B`, `muse_glimmer`) | Native `INT4` QAT `W4A8` (`gs=256`) + EXL3 `mul1` + BF16, 50L GPU Vision, `DFlash-2 K=1..15`, `1M` Q4 KV, `--tp 2`, `--pp auto` |
 | Mistral 5 / NemoChonk (`Nano 95B-A7B`, `Flash 422B-A24B`) | Native MXFP4 + FP8 dense, Depth-3 MoE MTP, `--tp 2`, `--pp auto` (`1..8+` GPUs), `--ep 2` |
 | DeepSeek-V4.1-Flash (`748B`/`763B`), GLM-5.3-Flash (`318B`) | EXL3 `mul1` + native FP8/MXFP4, DSpark / Layer-45 MTP, `--pp auto`, `--ep 2` |
 | Qwen4-35B-A3B (`qwen4_moe`) | EXL3 `mul1`, XeBit3 / 4.3 / 4.9 / 6.1 / 8.6, `--tp`, `--max-concurrent`, MoE cache |
-| Qwen3.5 / 3.8 hybrid, Gemma-4 (12B, 26B-A4B), NemotronH, Llama / Qwen dense, Inkling-2 | EXL3 `mul1` and/or XeBit4 / native formats per family |
+| Qwen3.5 / 3.8 hybrid, Gemma-4 (12B, 26B-A4B), NemotronH / Cascade-3 (native XML tools), Llama / Qwen dense, Inkling-2 | EXL3 `mul1` and/or XeBit4 / native formats per family |
 
 Not supported (fail closed): GGUF (use `llama.cpp`), FP8 / AWQ / EXL2 / GPTQ-G128 and non-`mul1` EXL3 (use `vLLM XPU`). Kernel binaries are distributed via GitHub Releases (`KERNEL_PACK_VERSION` and `KERNELS_SHA256` in `install.sh`) or built with `bash kernels/build_all.sh`.
 

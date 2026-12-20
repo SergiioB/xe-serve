@@ -1,0 +1,455 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
+// CPU-only deterministic tests for the dense multi-slot scheduler using fake engine state.
+#include "../src/dense_batch_scheduler.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <future>
+#include <limits>
+#include <mutex>
+#include <numeric>
+#include <set>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+ze_command_list_handle_t fake_graph_handle(int tag) {
+    static char storage[256][64] = {};
+    assert(tag >= 0 && tag < 256);
+    return reinterpret_cast<ze_command_list_handle_t>(&storage[tag][0]);
+}
+
+struct FakeGraphL0 {
+    int syncs = 0;
+    int executes = 0;
+    std::function<void(ze_command_list_handle_t)> hook;
+    void sync() { ++syncs; }
+    void execute_recorded(ze_command_list_handle_t cl) {
+        ++executes;
+        if (hook) hook(cl);
+    }
+};
+
+struct FakeInkling {
+    struct Cfg { int unpadded_vocab_size = 64; } cfg_;
+    FakeGraphL0 l0_;
+    int max_seq_ = 64;
+    int num_slots_ = 2;
+    bool use_graph_replay_ = true;
+    std::unordered_map<int, ze_command_list_handle_t> slot_graphs_;
+    int h_slot_toks_[16] = {};
+    int h_slot_pos_[16] = {};
+    int h_slot_out_[16] = {};
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool hold_first_prefill = false;
+    bool release_first_prefill = false;
+    bool hold_decode2 = false;
+    bool release_decode2 = false;
+    int prefill_entered = 0;
+    int decode2_entered = 0;
+    int fail_prompt_first = -1;
+    int forced_logit_token = -1;
+    int reset_count = 0;
+    int decode_calls = 0;
+    int max_decode_batch = 0;
+    std::vector<int> reset_slots;
+    std::vector<std::vector<int>> decode_slot_sets;
+    std::vector<int> prefill_lens;
+    int next_graph_tag = 0;
+    bool publish_graph_handles = true;
+
+    explicit FakeInkling(int slots = 2) : num_slots_(slots) {
+        l0_.hook = [this](ze_command_list_handle_t cl) {
+            int n = 0;
+            for (const auto& [key, graph] : slot_graphs_) if (graph == cl) n = key;
+            assert(n > 0);
+            for (int i = 0; i < n; ++i) h_slot_out_[i] = emit(h_slot_toks_[i]);
+        };
+    }
+
+    int emit(int tok) const { return (tok + 1) % cfg_.unpadded_vocab_size; }
+
+    void reset_slot(int slot) {
+        std::lock_guard<std::mutex> lk(mu);
+        ++reset_count;
+        reset_slots.push_back(slot);
+    }
+
+    void fill_logits(float* logits, int rows, int preferred) {
+        for (int r = 0; r < rows; ++r) {
+            float* row = logits + (size_t)r * cfg_.unpadded_vocab_size;
+            for (int i = 0; i < cfg_.unpadded_vocab_size; ++i) row[i] = -1000.0f;
+            row[preferred] = 1000.0f;
+        }
+    }
+
+    void prefill_slot(int slot, const int* ids, const int* positions, int m, int* out, bool all_logits,
+                      float* logits) {
+        assert(slot >= 0 && slot < num_slots_);
+        assert(!all_logits);
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            ++prefill_entered;
+            prefill_lens.push_back(m);
+        }
+        if (hold_first_prefill) {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return release_first_prefill; });
+        }
+        if (fail_prompt_first >= 0 && positions[0] == 0 && ids[0] == fail_prompt_first) {
+            throw std::runtime_error("injected prefill failure");
+        }
+        if (out) out[0] = emit(ids[m - 1]);
+        if (logits) fill_logits(logits, 1, forced_logit_token >= 0 ? forced_logit_token : emit(ids[m - 1]));
+    }
+
+    void decode_slots(int n, const int* slot_ids, const int* toks, const int* positions, int* out,
+                      float* logits) {
+        assert(n > 0 && n <= num_slots_);
+        if (hold_decode2 && n == 2) {
+            std::unique_lock<std::mutex> lk(mu);
+            ++decode2_entered;
+            cv.wait(lk, [&] { return release_decode2; });
+        }
+        bool canonical = true;
+        for (int i = 0; i < n; ++i) canonical = canonical && slot_ids[i] == i;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            ++decode_calls;
+            max_decode_batch = std::max(max_decode_batch, n);
+            decode_slot_sets.emplace_back(slot_ids, slot_ids + n);
+        }
+        if (use_graph_replay_ && canonical) {
+            auto it = slot_graphs_.find(n);
+            if (publish_graph_handles && it == slot_graphs_.end()) {
+                it = slot_graphs_.emplace(n, fake_graph_handle(64 + (next_graph_tag++))).first;
+            }
+            for (int i = 0; i < n; ++i) {
+                h_slot_toks_[i] = toks[i];
+                h_slot_pos_[i] = positions[i];
+                h_slot_out_[i] = emit(toks[i]);
+                if (out) out[i] = h_slot_out_[i];
+            }
+        } else {
+            for (int i = 0; i < n; ++i) if (out) out[i] = emit(toks[i]);
+        }
+        if (logits) fill_logits(logits, n, forced_logit_token >= 0 ? forced_logit_token : 3);
+    }
+
+    void open_first_prefill() {
+        std::lock_guard<std::mutex> lk(mu);
+        release_first_prefill = true;
+        cv.notify_all();
+    }
+    void open_decode2() {
+        std::lock_guard<std::mutex> lk(mu);
+        release_decode2 = true;
+        cv.notify_all();
+    }
+};
+
+struct FakeLlama {
+    struct Cfg { int vocab_size = 64; } cfg_;
+    FakeGraphL0 l0_;
+    int max_seq_ = 1024;
+    int num_slots_ = 4;
+    bool use_graph_replay_ = true;
+    bool imm_dirty_ = false;
+    std::unordered_map<int, ze_command_list_handle_t> graph_slots_;
+    int h_graph_tok_[32] = {};
+    int h_graph_pos_[32] = {};
+    int h_graph_out_[32] = {};
+    int decode_calls = 0;
+    int next_graph_tag = 32;
+
+    FakeLlama() {
+        l0_.hook = [this](ze_command_list_handle_t cl) {
+            int key = -1;
+            for (const auto& [k, graph] : graph_slots_) if (graph == cl) key = k;
+            assert(key >= 0);
+            const int n = key >> 4;
+            for (int i = 0; i < n; ++i) h_graph_out_[i] = (h_graph_tok_[i] + 1) % cfg_.vocab_size;
+        };
+    }
+
+    void prefill_slot(int, const int*, const int*, int, int*, bool, float*) {}
+    void decode_slots(int n, const int* slot_ids, const int* toks, const int* positions, int* out, float*) {
+        ++decode_calls;
+        bool canonical = true;
+        int maxpos = 0;
+        for (int i = 0; i < n; ++i) {
+            canonical = canonical && slot_ids[i] == i;
+            maxpos = std::max(maxpos, positions[i]);
+        }
+        if (use_graph_replay_ && canonical) {
+            const int key = (n << 4) | xe2::llama_split_bucket_for_pos(maxpos);
+            auto it = graph_slots_.find(key);
+            if (it == graph_slots_.end()) it = graph_slots_.emplace(key, fake_graph_handle(next_graph_tag++)).first;
+            for (int i = 0; i < n; ++i) {
+                h_graph_tok_[i] = toks[i];
+                h_graph_pos_[i] = positions[i];
+                h_graph_out_[i] = (toks[i] + 1) % cfg_.vocab_size;
+                if (out) out[i] = h_graph_out_[i];
+            }
+        } else {
+            for (int i = 0; i < n; ++i) if (out) out[i] = (toks[i] + 1) % cfg_.vocab_size;
+        }
+    }
+};
+
+GenerateRequest req(std::vector<int32_t> prompt, int max_tokens = 8) {
+    GenerateRequest r;
+    r.prompt_ids = std::move(prompt);
+    r.max_tokens = max_tokens;
+    return r;
+}
+
+bool wait_until(const std::function<bool()>& pred, int ms = 2000) {
+    for (int i = 0; i < ms; ++i) {
+        if (pred()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return pred();
+}
+
+int ink_prefill_entered(FakeInkling& e) {
+    std::lock_guard<std::mutex> lk(e.mu);
+    return e.prefill_entered;
+}
+int ink_decode2_entered(FakeInkling& e) {
+    std::lock_guard<std::mutex> lk(e.mu);
+    return e.decode2_entered;
+}
+
+void test_batching_slots_and_reuse() {
+    FakeInkling eng(2);
+    eng.hold_first_prefill = true;
+    {
+        xe2::DenseBatchScheduler sched(eng, 4, {99}, 1);
+        auto a = std::async(std::launch::async, [&] {
+            return sched.submit(req({1, 2, 3, 4}, 6), [](int32_t, const xe2::TokenLogprobInfo*) { return true; });
+        });
+        assert(wait_until([&] { return ink_prefill_entered(eng) == 1; }));
+        auto b = std::async(std::launch::async, [&] {
+            return sched.submit(req({10, 11}, 6), [](int32_t, const xe2::TokenLogprobInfo*) { return true; });
+        });
+        assert(wait_until([&] { return sched.pending_count() == 1; }));
+        eng.open_first_prefill();
+        const GenerateStats sa = a.get();
+        const GenerateStats sb = b.get();
+        assert(sa.prompt_tokens == 4 && sb.prompt_tokens == 2);
+        assert(sa.completion_tokens == 6 && sb.completion_tokens == 6);
+        assert(sa.finish_reason == "length" && sb.finish_reason == "length");
+        std::lock_guard<std::mutex> lk(eng.mu);
+        assert(eng.max_decode_batch == 2);
+        assert(eng.reset_count == 2);
+        assert(std::find(eng.decode_slot_sets.begin(), eng.decode_slot_sets.end(), std::vector<int>{0, 1}) !=
+               eng.decode_slot_sets.end());
+    }
+
+    FakeInkling one(1);
+    {
+        xe2::DenseBatchScheduler sched(one, 4, {99}, 1);
+        auto s1 = sched.submit(req({1, 2}, 2), [](int32_t, const xe2::TokenLogprobInfo*) { return true; });
+        auto s2 = sched.submit(req({3, 4}, 2), [](int32_t, const xe2::TokenLogprobInfo*) { return true; });
+        assert(s1.completion_tokens == 2 && s2.completion_tokens == 2);
+        std::lock_guard<std::mutex> lk(one.mu);
+        assert(one.reset_count == 2);
+        assert(one.reset_slots.size() == 2 && one.reset_slots[0] == 0 && one.reset_slots[1] == 0);
+    }
+}
+
+void test_callback_cancellation_isolated() {
+    FakeInkling eng(2);
+    eng.hold_first_prefill = true;
+    eng.hold_decode2 = true;
+    xe2::DenseBatchScheduler sched(eng, 4, {99}, 1);
+    std::atomic<int> b_callbacks{0};
+    auto a = std::async(std::launch::async, [&] {
+        return sched.submit(req({1, 2}, 7), [](int32_t, const xe2::TokenLogprobInfo*) { return true; });
+    });
+    assert(wait_until([&] { return ink_prefill_entered(eng) == 1; }));
+    auto b = std::async(std::launch::async, [&] {
+        return sched.submit(req({10, 11}, 7), [&](int32_t, const xe2::TokenLogprobInfo*) {
+            ++b_callbacks;
+            (void)wait_until([&] { return ink_decode2_entered(eng) == 1; });
+            return false;
+        });
+    });
+    assert(wait_until([&] { return sched.pending_count() == 1; }));
+    eng.open_first_prefill();
+    assert(wait_until([&] { return ink_decode2_entered(eng) == 1; }));
+    assert(wait_until([&] { return b_callbacks.load() > 0; }));
+    assert(wait_until([&] { return sched.cancel_marks() == 1; }));
+    eng.open_decode2();
+    const GenerateStats sa = a.get();
+    const GenerateStats sb = b.get();
+    assert(sa.completion_tokens == 7 && sa.finish_reason == "length");
+    assert(sb.completion_tokens < 7);
+}
+
+void test_eos_length_exceptions_and_abort() {
+    {
+        FakeInkling eng(1);
+        xe2::DenseBatchScheduler sched(eng, 4, {5}, 1);
+        int streamed = 0;
+        auto st = sched.submit(req({0, 1}, 10), [&](int32_t tok, const xe2::TokenLogprobInfo*) {
+            assert(tok != 5);
+            ++streamed;
+            return true;
+        });
+        assert(st.finish_reason == "stop");
+        assert(st.completion_tokens == 4); // 2, 3, 4, and EOS 5 is counted but not streamed
+        assert(streamed == 3);
+    }
+    {
+        FakeInkling eng(1);
+        xe2::DenseBatchScheduler sched(eng, 4, {}, 1);
+        auto st = sched.submit(req({1, 2}, 3), [](int32_t, const xe2::TokenLogprobInfo*) { return true; });
+        assert(st.finish_reason == "length" && st.completion_tokens == 3);
+    }
+    {
+        FakeInkling eng(1);
+        eng.fail_prompt_first = 9;
+        xe2::DenseBatchScheduler sched(eng, 4, {99}, 1);
+        bool threw = false;
+        try {
+            (void)sched.submit(req({9, 1}, 3), [](int32_t, const xe2::TokenLogprobInfo*) { return true; });
+        } catch (const std::runtime_error& e) {
+            threw = std::string(e.what()).find("injected") != std::string::npos;
+        }
+        assert(threw);
+        auto ok = sched.submit(req({1, 2}, 2), [](int32_t, const xe2::TokenLogprobInfo*) { return true; });
+        assert(ok.completion_tokens == 2);
+        bool callback_threw = false;
+        try {
+            (void)sched.submit(req({1, 2}, 2), [](int32_t, const xe2::TokenLogprobInfo*) -> bool {
+                throw std::runtime_error("callback failure");
+            });
+        } catch (const std::runtime_error& e) {
+            callback_threw = std::string(e.what()) == "callback failure";
+        }
+        assert(callback_threw);
+        auto after = sched.submit(req({1, 2}, 2), [](int32_t, const xe2::TokenLogprobInfo*) { return true; });
+        assert(after.completion_tokens == 2);
+    }
+    {
+        FakeInkling eng(1);
+        eng.hold_first_prefill = true;
+        xe2::DenseBatchScheduler sched(eng, 4, {99}, 1);
+        auto first = std::async(std::launch::async, [&] {
+            return sched.submit(req({1, 2}, 4), [](int32_t, const xe2::TokenLogprobInfo*) { return true; });
+        });
+        assert(wait_until([&] { return ink_prefill_entered(eng) == 1; }));
+        std::atomic<bool> abort_second{false};
+        std::atomic<bool> probe_after_armed{false};
+        auto second = std::async(std::launch::async, [&] {
+            GenerateRequest r = req({3, 4}, 4);
+            r.abort_probe = [&] {
+                const bool abort = abort_second.load();
+                if (abort) probe_after_armed.store(true);
+                return abort;
+            };
+            return sched.submit(r, [](int32_t, const xe2::TokenLogprobInfo*) { return true; });
+        });
+        assert(wait_until([&] { return sched.pending_count() == 1; }));
+        abort_second.store(true);
+        assert(wait_until([&] { return probe_after_armed.load(); }));
+        assert(wait_until([&] { return sched.cancel_marks() == 1; }));
+        eng.open_first_prefill();
+        const GenerateStats s2 = second.get();
+        assert(s2.completion_tokens == 0 && s2.prefill_tokens == 0);
+        const GenerateStats s1 = first.get();
+        assert(s1.completion_tokens == 4);
+    }
+}
+
+void test_sampled_logits() {
+    FakeInkling eng(1);
+    eng.forced_logit_token = 7;
+    xe2::DenseBatchScheduler sched(eng, 4, {99}, 1);
+    GenerateRequest r = req({1, 2}, 2);
+    r.sampling.temperature = 1.0f;
+    r.sampling.top_p = 1.0f;
+    std::vector<int> seen;
+    auto st = sched.submit(r, [&](int32_t tok, const xe2::TokenLogprobInfo*) {
+        seen.push_back((int)tok);
+        return true;
+    });
+    assert(st.completion_tokens == 2);
+    assert(!seen.empty() && seen[0] == 7);
+}
+
+void test_graph_cache_llama() {
+    FakeLlama eng;
+    xe2::core::StepGraphCache<uint32_t> cache;
+    const int slots2[2] = {0, 1};
+    int toks[2] = {2, 3};
+    int pos[2] = {100, 127};
+    int out[2] = {};
+    assert(xe2::dense_decode_slots_step_graph(eng, cache, 2, slots2, toks, pos, out, false));
+    assert(eng.decode_calls == 1 && eng.l0_.executes == 0);
+    const int key0 = (2 << 4) | xe2::llama_split_bucket_for_pos(127);
+    assert(eng.graph_slots_.count(key0) == 1);
+
+    toks[0] = 8; toks[1] = 9;
+    eng.imm_dirty_ = true;
+    assert(xe2::dense_decode_slots_step_graph(eng, cache, 2, slots2, toks, pos, out, false));
+    assert(eng.decode_calls == 1 && eng.l0_.executes == 1);
+    assert(eng.l0_.syncs == 1 && !eng.imm_dirty_);
+    assert(out[0] == 9 && out[1] == 10);
+
+    pos[1] = 128; // split-depth boundary: the Llama key changes and must record a distinct graph
+    assert(xe2::dense_decode_slots_step_graph(eng, cache, 2, slots2, toks, pos, out, false));
+    const int key1 = (2 << 4) | xe2::llama_split_bucket_for_pos(128);
+    assert(key1 != key0 && eng.graph_slots_.count(key1) == 1);
+    assert(eng.decode_calls == 2);
+
+    const int hole[2] = {0, 2};
+    assert(!xe2::dense_decode_slots_step_graph(eng, cache, 2, hole, toks, pos, out, false));
+    assert(!xe2::dense_decode_slots_step_graph(eng, cache, 2, slots2, toks, pos, out, true));
+}
+
+void test_graph_cache_inkling() {
+    FakeInkling eng(4);
+    xe2::core::StepGraphCache<uint32_t> cache;
+    const int slots[2] = {0, 1};
+    const int toks[2] = {3, 4};
+    const int pos[2] = {5, 6};
+    int out[2] = {};
+    assert(xe2::dense_decode_slots_step_graph(eng, cache, 2, slots, toks, pos, out, false));
+    assert(eng.decode_calls == 1 && eng.l0_.executes == 0);
+    assert(eng.slot_graphs_.count(2) == 1);
+    assert(xe2::dense_decode_slots_step_graph(eng, cache, 2, slots, toks, pos, out, false));
+    assert(eng.decode_calls == 1 && eng.l0_.executes == 1);
+    assert(out[0] == 4 && out[1] == 5);
+
+    FakeInkling no_handle(4);
+    no_handle.publish_graph_handles = false;
+    xe2::core::StepGraphCache<uint32_t> miss_cache;
+    assert(xe2::dense_decode_slots_step_graph(no_handle, miss_cache, 2, slots, toks, pos, out, false));
+    assert(no_handle.decode_calls == 1 && no_handle.l0_.executes == 0);
+}
+
+} // namespace
+
+int main() {
+    test_batching_slots_and_reuse();
+    test_callback_cancellation_isolated();
+    test_eos_length_exceptions_and_abort();
+    test_sampled_logits();
+    test_graph_cache_llama();
+    test_graph_cache_inkling();
+    std::puts("test_dense_batch_scheduler_cpu: PASS");
+    return 0;
+}

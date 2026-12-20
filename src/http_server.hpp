@@ -27,9 +27,12 @@ struct RequestImage {
     uint64_t content_hash = 0;
 };
 
+namespace xe2::muse_batch { struct Vision; }
+
 struct GenerateRequest {
     std::vector<int32_t> prompt_ids;
     std::vector<RequestImage> images;
+    std::shared_ptr<xe2::muse_batch::Vision> muse_vision;
     int max_tokens = 512;
     bool max_tokens_defaulted = false; // the client sent no max_tokens / max_completion_tokens (observability only)
     xe2::SamplingParams sampling;
@@ -63,7 +66,7 @@ struct GenerateStats {
     int completion_tokens = 0;
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
-    std::string finish_reason = "stop"; // "stop" or "length"
+    std::string finish_reason = "stop"; // "stop", "length", "repetition" (n-gram loop guard), "timeout" (generation budget)
     int spec_drafted = 0;
     int spec_accepted = 0;
     int spec_batched_steps = 0; // verify passes with drafts from two independent requests
@@ -157,12 +160,16 @@ struct HttpServerConfig {
     std::string loop_sha256;
     bool loop_zero_gates = false;
     std::string drafter = "none";
+    // Behavioral cross-turn & intra-turn tool-loop guard (#167): 0 = disabled, 3..16 = consecutive identical
+    // canonical tool-call multisets before HTTP 400 history refusal or intra-turn finish_reason="tool_loop".
+    int tool_loop_guard = 0;
     // CPU-only image header + smart_resize probe (validates image and computes exact merged token count
     // before touching the GPU, so /v1/messages/count_tokens and 400 validation need no GPU lock).
     using VisionProbeFn = std::function<bool(const uint8_t* bytes, size_t len,
                                              int& out_grid_h, int& out_grid_w, int& out_num_tokens,
                                              std::string& err)>;
     VisionProbeFn vision_probe;
+    std::function<bool(GenerateRequest&)> prepare_muse_vision;
     xe2::responses::HistoryLimits response_history;
     size_t vision_image_cache_bytes = xe2::Qwen4ImageCache::default_capacity_bytes;
     std::function<xe2::Qwen4ImageCache::Stats()> vision_image_cache_stats;
@@ -213,7 +220,8 @@ inline void check_default_thinking_budget(const HttpServerConfig& cfg, const Tok
         throw std::invalid_argument("--thinking-token-budget: " + err);
 }
 
+class ModelResidency;
 int run_openai_http_server(
     const HttpServerConfig& cfg,
     const Tokenizer& tok,
-    GenerateFn generate_fn);
+    GenerateFn generate_fn, ModelResidency* residency = nullptr);

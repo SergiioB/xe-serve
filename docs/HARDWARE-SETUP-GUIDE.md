@@ -1,15 +1,15 @@
-# Hardware Setup Guide (`xe-serve v0.16.0`)
+# Hardware Setup Guide (`xe-serve v0.18.0`)
 
-Pick your card and RAM, copy one recipe. Every number carries its provenance tag. For the full universal GPU × RAM × CPU × storage decision engine (including `--moe-host-gb` safety formulas, DeepSeek-V4.1-Flash, GLM-5.3-Flash PP2 vs EP2, and all 8 model families), see **[`skills/xe-serve-rig-advisor/SKILL.md`](../skills/xe-serve-rig-advisor/SKILL.md)**.
+Pick your card and RAM, copy one recipe. Every number carries its provenance tag. For the full universal GPU × RAM × CPU × storage decision engine (including `--moe-host-gb` safety formulas, Meta Muse Glimmer 1.5, Mistral 5 / NemoChonk, DeepSeek-V4.1-Flash, GLM-5.3-Flash PP2 vs EP2, and all 10 model families), see **[`skills/xe-serve-rig-advisor/SKILL.md`](../skills/xe-serve-rig-advisor/SKILL.md)**.
 
 > **Provenance tags.** **Native B70**: `1×` / `2× Arc Pro B70` (`bmg_g31`, `30.30 GiB` usable, `608 GB/s`). **`VRAM-cap sim on B70`**: a B70 limited with `--vram-cap` (`15.0` / `11.2` / `9.2 GiB`). It checks VRAM residency, expert slots, hit rate, PCIe/NVMe cost and `ndiff = 0`, **not native card speed**. **Native community**: a real card, credited by issue. Real sampling (`T=1.0, P=0.95, K=20`) unless noted; `--greedy` is used only for `ndiff = 0` parity.
 
 ## 1. Prerequisites and upgrade
 
-1. Linux `xe` DRM driver + Intel Level Zero runtime. Your user is in `render` and `video` (`/dev/dri/renderD128` readable).
-2. **Kernel pack `v0.16.1`**: `105` required files (`35` required modules x `bmg_g21`, `bmg_g31`, `.spv`, `111` total with optional `qwen3_verify_shared_kv` and `xe2_ops_decode128`), SHA-256 `91487e82e8723971c4a2924fc89399427a8b77d68f7de2b1da08735061e03158`. Refresh: `./install.sh --install-bin`, or build locally with `bash kernels/build_all.sh` (needs `intel-ocloc`). Steps: [`AGENT-UPGRADE-v0.16.1.md`](AGENT-UPGRADE-v0.16.1.md).
+1. Linux `xe` DRM driver + Intel Level Zero runtime. Your user is in `render` and `video` (`/dev/dri/renderD128` readable). For full usable VRAM on 32 GB Arc Pro B70 cards, use Intel Compute Runtime `>= 26.44` (`libze-intel-gpu1` `26.44.40734.8`) and Level Zero loader `>= 1.37` (`libze1` `1.37.0`); Ubuntu 26.04 `apt` defaults to `26.05.37020.3`, which exposes `30.3 GiB` instead of `31.25 GiB` (`+0.95 GiB`, reported by `@WizardlyBump17`). The official Docker image pins these versions.
+2. **Kernel pack `v0.18.0`**: `114` required files (`38` required modules x `bmg_g21`, `bmg_g31`, `.spv`, `126` total with optional `qwen3_verify_shared_kv`, `xe2_ops_decode128`, `qwen4_tree`, and `nemochonk_vision`), SHA-256 `a2c1b5ecb1ae257c8dbd07b041f4f09b78d61fadfcd66452a2d7922be1df0314`. Refresh: `./install.sh --install-bin`, or build locally with `bash kernels/build_all.sh` (needs `intel-ocloc`). Steps: [`AGENT-UPGRADE-v0.18.0.md`](AGENT-UPGRADE-v0.18.0.md).
 3. `xe-serve quickstart` detects your GPU and RAM and prints the exact download and launch commands.
-4. **Docker:** `docker run --rm --device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)" --ulimit memlock=-1:-1 -p 8000:8000 -v ~/models:/models:ro ghcr.io/sergiiob/xe-serve:v0.16.0 serve --model /models/Qwen4-35B-A3B-exl3-4.17 --host 0.0.0.0 --port 8000`
+4. **Docker:** `docker run --rm --device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)" --ulimit memlock=-1:-1 -p 8000:8000 -v ~/models:/models:ro ghcr.io/sergiiob/xe-serve:v0.18.0 serve --model /models/Qwen4-35B-A3B-exl3-4.17 --host 0.0.0.0 --port 8000`
 
 ## 2. Card x RAM picker (Qwen4-35B-A3B)
 
@@ -206,7 +206,7 @@ python3 tools/xe_check_hf_quant.py Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX
 | Cap host RAM (16 GB PCs) | `--moe-host-gb 4` |
 | Cap thinking tokens | `--thinking-token-budget <N>` |
 | Pre-overflow context compaction signal | `--compact-threshold 0.85` (adds `X-Xe-Context-*` headers & `/health` KV stats) |
-| EXL3 prefill precision | `--exl3-prefill-dtype auto\|fp16\|int8` |
+| EXL3 prefill precision | `--exl3-prefill-dtype auto\|fp16\|int8\|int4` (`int4` is strictly opt-in `734 TOPS` `INT4×INT4` L2-Strip for large-`M` dense GEMMs) |
 
 Full flag list: [`CLI-REFERENCE.md`](CLI-REFERENCE.md).
 

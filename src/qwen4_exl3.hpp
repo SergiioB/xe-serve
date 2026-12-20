@@ -119,7 +119,8 @@ enum class Exl3PrefillDtype {
     Auto = 0, // Routed MoE & Gemma-4: exact FP16 DPAS (Gemma-4 uses exact FP16 L2-strip at M >= 1536).
               // Dense EXL3 on Qwen3 hybrid & Llama (exl3_dense_prefill_plan.hpp): INT8 L2-strip prefill for bits2 <= 10, exact FP16 above.
     Int8 = 1, // Zero-Bias INT8 (W8 x g128 A8) for all bits2 <= 10 (K <= 5); exact FP16 for bits2 >= 12 and lm_head
-    Fp16 = 2  // Exact FP16 DPAS everywhere
+    Fp16 = 2, // Exact FP16 DPAS everywhere
+    Int4 = 3  // Opt-in 734 TOPS INT4xINT4 DPAS (K=64) L2-strip for dense projections bits2 <= 10 (falls back to Int8/Fp16 elsewhere)
 };
 
 inline const char* exl3_prefill_dtype_name(Exl3PrefillDtype d) noexcept {
@@ -127,6 +128,7 @@ inline const char* exl3_prefill_dtype_name(Exl3PrefillDtype d) noexcept {
         case Exl3PrefillDtype::Auto: return "auto";
         case Exl3PrefillDtype::Int8: return "int8";
         case Exl3PrefillDtype::Fp16: return "fp16";
+        case Exl3PrefillDtype::Int4: return "int4";
     }
     return "auto";
 }
@@ -136,9 +138,10 @@ inline Exl3PrefillDtype parse_exl3_prefill_dtype(const char* raw) {
         return Exl3PrefillDtype::Auto;
     }
     if (std::strcmp(raw, "int8") == 0) return Exl3PrefillDtype::Int8;
+    if (std::strcmp(raw, "int4") == 0) return Exl3PrefillDtype::Int4;
     if (std::strcmp(raw, "fp16") == 0) return Exl3PrefillDtype::Fp16;
     throw std::runtime_error(
-        "Fail-closed: --exl3-prefill-dtype / XE_EXL3_PREFILL_DTYPE must be auto, int8, or fp16 (got '" +
+        "Fail-closed: --exl3-prefill-dtype / XE_EXL3_PREFILL_DTYPE must be auto, int8, int4, or fp16 (got '" +
         std::string(raw) + "')");
 }
 
@@ -153,6 +156,7 @@ inline constexpr bool exl3_prefill_uses_int8(Exl3PrefillDtype policy, int bits2,
         case Exl3PrefillDtype::Auto:
             return false;
         case Exl3PrefillDtype::Int8:
+        case Exl3PrefillDtype::Int4:
             return bits2 <= 10;
     }
     return false;
@@ -330,6 +334,7 @@ struct Exl3Config {
     std::string codebook;
     double      bits = 0.0;
     int         head_bits = 0;
+    double      mtp_bits = 0.0;
     std::unordered_map<std::string, Exl3TensorMeta> tensors;
 
     const Exl3TensorMeta* find(const std::string& base) const noexcept {
@@ -340,6 +345,33 @@ struct Exl3Config {
     const Exl3TensorMeta* find_matrix(const std::string& base) const noexcept {
         const Exl3TensorMeta* m = find(base);
         return (m && m->is_exl3) ? m : nullptr;
+    }
+
+    int mtp_bits2() const noexcept {
+        const double b2d = mtp_bits * 2.0;
+        const int b2 = static_cast<int>(std::llround(b2d));
+        return (mtp_bits > 0.0 && std::fabs(b2d - static_cast<double>(b2)) <= 1e-6 && exl3_valid_bits2(b2)) ? b2 : 0;
+    }
+
+    // Embedded Flash-Next MTP sidecars are EXL3-packed in the main shard set, but upstream
+    // quantization_config.json currently omits every mtp.* tensor_storage entry. The root-level
+    // mtp_bits scalar is the checkpoint contract for those matrices; expose it only for mtp.*
+    // names and let the shape validator (words_per_tile == 8*bits2) fail closed on any mismatch.
+    Exl3TensorMeta mtp_fallback_meta(const std::string& base) const {
+        Exl3TensorMeta meta;
+        if (base.rfind("mtp.", 0) == 0 && mtp_bits2() != 0) {
+            meta.is_exl3 = true;
+            meta.bits2 = mtp_bits2();
+            meta.codebook = "mul1";
+        }
+        return meta;
+    }
+
+    // Value-returning lookup used by loading paths that must honor the root-level embedded
+    // Flash-Next MTP contract when tensor_storage omits every mtp.* entry.
+    Exl3TensorMeta matrix_meta_with_mtp_fallback(const std::string& base) const {
+        if (const Exl3TensorMeta* m = find_matrix(base)) return *m;
+        return mtp_fallback_meta(base);
     }
 
     const Exl3TensorMeta& require_exl3_mul1(const std::string& base) const {
@@ -371,7 +403,13 @@ struct Exl3Config {
         const std::string lp = layer_prefix + ".mlp.experts.";
         for (int e = 0; e < E; ++e) {
             const std::string base = lp + std::to_string(e) + "." + suffix;
-            const auto& meta = require_exl3_mul1(base);
+            const Exl3TensorMeta meta = matrix_meta_with_mtp_fallback(base);
+            if (!meta.is_exl3) {
+                throw std::runtime_error("Fail-closed: EXL3 tensor_storage missing EXL3 entry for '" + base + "'");
+            }
+            if (meta.codebook != "mul1" || !exl3_valid_bits2(meta.bits2)) {
+                throw std::runtime_error("Fail-closed: unsupported EXL3 MoE metadata at '" + base + "'");
+            }
             if (e == 0) {
                 bits2_ref = meta.bits2;
             } else if (meta.bits2 != bits2_ref) {
@@ -521,6 +559,8 @@ struct Exl3Config {
                     cfg.bits = sc.parse_num();
                 } else if (key == "head_bits") {
                     cfg.head_bits = static_cast<int>(std::llround(sc.parse_num()));
+                } else if (key == "mtp_bits") {
+                    cfg.mtp_bits = sc.parse_num();
                 } else if (key == "tensor_storage") {
                     sc.expect('{');
                     cfg.tensors.reserve(32768);
