@@ -67,10 +67,14 @@ inline float8 mg_unpack_q4_u32_f8(uint u) {
 
 // Unpack 8 unsigned 4-bit nibbles -> 2 packed uints of 8 positive int8 bytes in [0, 15] for INT8 DPAS B-operand.
 inline uint2 mg_q4_u32_to_i8x8(uint u) {
-    const uint u_hi = u >> 16;
-    const uint lo = (u    & 0x000Fu) | ((u    & 0x00F0u) << 4) | ((u    & 0x0F00u) << 8) | ((u    & 0xF000u) << 12);
-    const uint hi = (u_hi & 0x000Fu) | ((u_hi & 0x00F0u) << 4) | ((u_hi & 0x0F00u) << 8) | ((u_hi & 0xF000u) << 12);
-    return (uint2)(lo, hi);
+    // 8 nibbles -> 8 bytes (nibble i -> byte i): 14 ALU ops instead of 21 (spread 16 bits -> 2 x 16 bits -> 4 x 8 bits).
+    const uint x0 = u & 0xFFFFu;
+    const uint x1 = u >> 16;
+    uint a0 = (x0 | (x0 << 8)) & 0x00FF00FFu;
+    uint a1 = (x1 | (x1 << 8)) & 0x00FF00FFu;
+    a0 = (a0 | (a0 << 4)) & 0x0F0F0F0Fu;
+    a1 = (a1 | (a1 << 4)) & 0x0F0F0F0Fu;
+    return (uint2)(a0, a1);
 }
 
 inline float8 mg_load_half8_bounded(const global half* p, int n) {
