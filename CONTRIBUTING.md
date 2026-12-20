@@ -13,6 +13,29 @@ This runs (all GPU-free, takes ~1–2 minutes with `ninja`/`ccache`):
 2. `tests/test_kernel_manifest.py`, `tests/test_engine_parity_matrix.py`, `tests/test_install_pack_pin.py`, `tests/test_kernel_spill_gate.py`.
 3. Every C++20 CPU unit suite (`-O2 -Wall -Wextra -Werror`) and Python CPU suite in `tests/cpu_suites.py`.
 
+### Refreshing Docker dependencies
+
+The Dockerfile pins the Ubuntu image and archive together. On security updates and
+before releases, run `docker buildx imagetools inspect ubuntu:26.04`, copy the
+top-level digest into `FROM`, and advance `APT_SNAPSHOT` to a published UTC
+[Ubuntu snapshot](https://snapshot.ubuntu.com/) newer than the image. Pins freeze
+security fixes too. Refresh the dated [CA bundle](https://curl.se/docs/caextract.html)
+and its SHA-256 together if Ubuntu still needs HTTPS bootstrapping. Rebuild both
+paths before merging:
+
+```bash
+docker buildx build --load --build-arg BUILD_KERNELS=local -t xe-local .
+docker buildx build --load --build-arg BUILD_KERNELS=pack \
+  --build-arg KERNEL_PACK_VERSION="$(sed -n 's/^KERNEL_PACK_VERSION="\(.*\)"/\1/p' install.sh)" \
+  --build-arg KERNELS_SHA256="$(sed -n 's/^KERNELS_SHA256="\(.*\)"/\1/p' install.sh)" -t xe-pack .
+```
+
+Compare `/opt/xe-serve/provenance/` in the images (snapshot, package versions by
+stage and kernel source), then smoke-test both on Battlemage. Plain builds compile
+locally; supplying release metadata selects a verified pack. Publishing requires
+the pack even if GitHub is unavailable. Retry after restoring access, not by
+substituting locally compiled kernels.
+
 ## 2. Low-Churn Areas (Best Places to Contribute Without Merge Conflicts)
 
 If you want a PR that merges cleanly without colliding with fast kernel/engine work:

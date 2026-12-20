@@ -934,6 +934,14 @@ def check_docker_and_release_parity():
         if m_macro.group(1) != m_var.group(1):
             raise AssertionError(f"Kernel pack mismatch: version.hpp {macro}={m_macro.group(1)}, install.sh {var}={m_var.group(1)}")
 
+    if not re.search(r"^FROM ubuntu:[\d.]+@sha256:[0-9a-f]{64} AS base$", df_txt, re.M):
+        raise AssertionError("Pin the Ubuntu base by digest")
+    if not re.search(r"^ARG APT_SNAPSHOT=\d{8}T\d{6}Z$", df_txt, re.M):
+        raise AssertionError("Pin the Ubuntu archive snapshot in UTC")
+    with open(os.path.join(ROOT, ".github", "workflows", "docker.yml")) as workflow:
+        if not re.search(r"^\s+BUILD_KERNELS=pack$", workflow.read(), re.M):
+            raise AssertionError("Published images must require the verified kernel pack")
+
     # 2. Keep Dockerfile kernel binary count gate aligned with 3 * len(KERNEL_STEMS) in install.sh.
     m_stems = re.search(r'^KERNEL_STEMS="([^"]+)"', inst_txt, re.M)
     m_cnt = re.search(r'test\s+"\$\{count\}"\s+-ge\s+(\d+)', df_txt)
