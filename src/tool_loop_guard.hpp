@@ -23,7 +23,7 @@ namespace xe2 {
 class ToolLoopGuard {
 public:
     enum class Action { Finish, Refuse };
-    enum class Reason { RepeatedCalls, IdenticalResults, ErrorResults, SameTurn };
+    enum class Reason { RepeatedCalls, IdenticalResults, ErrorResults, SameTurn, Oscillation };
 
     struct Trigger {
         Reason reason;
@@ -107,7 +107,7 @@ public:
                 return make_trigger(reason, streak, expected.size());
             }
         }
-        return {};
+        return check_history_oscillation(messages);
     }
 
     // Consumes one complete tool call; never a partial streaming delta.
@@ -120,19 +120,40 @@ public:
         }
         if (last_ && *last_ == *call) {
             ++repeats_;
-        } else {
+            prev_.reset();
+            osc_len_ = 1;
+            if (repeats_ >= static_cast<size_t>(threshold_)) {
+                return make_trigger(Reason::SameTurn, repeats_, repeats_);
+            }
+            return {};
+        }
+        if (prev_ && *prev_ == *call) {
+            prev_ = std::move(last_);
             last_ = std::move(*call);
             repeats_ = 1;
+            ++osc_len_;
+            if (osc_len_ >= 2u * static_cast<size_t>(threshold_)) {
+                return make_trigger(Reason::Oscillation, static_cast<size_t>(threshold_), osc_len_);
+            }
+            return {};
         }
-        if (repeats_ >= static_cast<size_t>(threshold_)) {
-            return make_trigger(Reason::SameTurn, repeats_, repeats_);
+        if (last_) {
+            prev_ = std::move(last_);
+            osc_len_ = 2;
+        } else {
+            prev_.reset();
+            osc_len_ = 1;
         }
+        last_ = std::move(*call);
+        repeats_ = 1;
         return {};
     }
 
     void reset_turn() noexcept {
+        prev_.reset();
         last_.reset();
         repeats_ = 0;
+        osc_len_ = 0;
     }
 
     template <class Calls>
@@ -320,10 +341,55 @@ private:
         return triggered;
     }
 
+    // Detects strict A->B->A->B... alternating tool-call multisets (A != B)
+    // across 2 * threshold_ consecutive tool-calling assistant turns.
+    Result check_history_oscillation(std::span<const ChatMessage> messages) const {
+        const size_t need = 2u * static_cast<size_t>(threshold_);
+        size_t end = messages.size();
+        size_t seen = 0;
+        std::vector<Call> even_turn;
+        std::vector<Call> odd_turn;
+
+        while (end > 0 && seen < need) {
+            while (end && messages[end - 1].role == "tool") --end;
+            if (!end) break;
+
+            const auto& assistant = messages[--end];
+            if (assistant.role != "assistant" || assistant.tool_calls.empty()) break;
+
+            std::vector<Call> current;
+            current.reserve(assistant.tool_calls.size());
+            for (const auto& call : assistant.tool_calls) {
+                auto key = canonical(call.name, call.arguments_json);
+                if (!key) return {};
+                current.push_back(std::move(*key));
+            }
+            std::sort(current.begin(), current.end());
+
+            if (seen == 0) {
+                even_turn = std::move(current);
+            } else if (seen == 1) {
+                if (current == even_turn) return {};
+                odd_turn = std::move(current);
+            } else if ((seen & 1u) == 0u) {
+                if (current != even_turn) break;
+            } else {
+                if (current != odd_turn) break;
+            }
+
+            if (++seen == need) {
+                return make_trigger(Reason::Oscillation, static_cast<size_t>(threshold_), even_turn.size());
+            }
+        }
+        return {};
+    }
+
     int threshold_;
     Action action_;
+    std::optional<Call> prev_;
     std::optional<Call> last_;
     size_t repeats_ = 0;
+    size_t osc_len_ = 0;
 };
 
 } // namespace xe2

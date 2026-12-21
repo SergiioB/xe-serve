@@ -529,7 +529,18 @@ static std::vector<int32_t> topk_oracle(const std::vector<float>& sc, const std:
 static void part1b_topk_sorted(L0Runtime& rt, const std::string& kdir) {
     std::printf("[G1b] dsv41_topk_sorted radix select vs CPU oracle (masks / ties / -inf tails / shapes)\n");
     ze_module_handle_t mod = rt.load_module(kdir, "deepseek_v41_ops");
+    ze_module_handle_t mod128 = rt.load_module(kdir, "deepseek_v41_ops_decode128");
     auto kern = rt.get_kernel(mod, "dsv41_topk_sorted");
+    auto k32_hist = rt.try_get_kernel(mod, "dsv41_topk32_hist");
+    auto k32_pick = rt.try_get_kernel(mod, "dsv41_topk32_pick");
+    auto k32_count = rt.try_get_kernel(mod, "dsv41_topk32_wg_count");
+    auto k32_scatter = rt.try_get_kernel(mod, "dsv41_topk32_wg_scatter");
+    auto k32_hist128 = rt.try_get_kernel(mod128, "dsv41_topk32_hist");
+    auto k32_pick128 = rt.try_get_kernel(mod128, "dsv41_topk32_pick");
+    auto k32_count128 = rt.try_get_kernel(mod128, "dsv41_topk32_wg_count");
+    auto k32_scatter128 = rt.try_get_kernel(mod128, "dsv41_topk32_wg_scatter");
+    const bool has32 = k32_hist && k32_pick && k32_count && k32_scatter &&
+                       k32_hist128 && k32_pick128 && k32_count128 && k32_scatter128;
 
     std::mt19937 rng(4242u);
     struct Case { int rows, Tc, k_req, out_k, use_keep, offset, kb, mode; };
@@ -538,6 +549,7 @@ static void part1b_topk_sorted(L0Runtime& rt, const std::string& kdir) {
         {3, 1023, 64, 64, 0, 0, 1, 0},       // just under one 1024 tile
         {3, 1024, 64, 64, 0, 0, 1, 0},       // exact tile
         {3, 1025, 64, 64, 0, 0, 1, 0},       // ragged tail
+        {16, 1025, 64, 64, 0, 0, 1, 0},      // maximum decode/verify row count
         {3, 4097, 2048, 2048, 0, 0, 1, 0},
         {2, 257, 0, 17, 0, 0, 1, 0},         // empty selection must fill the row
         {2, 32301, 2048, 2048, 0, 0, 1, 0},  // the profiled 32K shape
@@ -587,10 +599,46 @@ static void part1b_topk_sorted(L0Runtime& rt, const std::string& kdir) {
         int bad = -1;
         for (size_t i = 0; i < got.size(); ++i)
             if (got[i] != ref[i]) { bad = (int)i; break; }
-        std::printf("  rows=%d Tc=%-5d k=%-4d out_k=%-4d keep=%d kb=%d mode=%d : %s\n", c.rows, c.Tc, c.k_req, c.out_k, c.use_keep,
-                    c.kb, c.mode, bad < 0 ? "ok" : "MISMATCH");
+        int bad32 = -1, bad32_128 = -1;
+        if (has32) {
+            void* d_hist = rt.alloc_device(16ULL * 2048ULL * 4ULL, 64);
+            void* d_meta = rt.alloc_device(16ULL * 8ULL * 4ULL, 64);
+            void* d_wgc = rt.alloc_device(16ULL * 32ULL * 2ULL * 4ULL, 64);
+            rt.memset_zero(d_hist, 16ULL * 2048ULL * 4ULL);
+            auto run32 = [&](ze_kernel_handle_t kh, ze_kernel_handle_t kp, ze_kernel_handle_t kc, ze_kernel_handle_t ks) {
+                for (int pass = 0; pass < 3; ++pass) {
+                    rt.launch(kh, 32u, (uint32_t)c.rows, 1u, 256u, 1u, 1u, d_sc, c.use_keep ? d_kp : d_sc,
+                              d_meta, d_hist, c.Tc, c.Tc, c.use_keep, keep_stride, c.kb, 0, 1, pass);
+                    rt.launch(kp, (uint32_t)c.rows, 1u, 1u, 256u, 1u, 1u, d_hist, d_meta, std::min(c.k_req, c.out_k), pass);
+                }
+                rt.launch(kc, 32u, (uint32_t)c.rows, 1u, 256u, 1u, 1u, d_sc, c.use_keep ? d_kp : d_sc,
+                          d_meta, d_wgc, c.Tc, c.Tc, c.use_keep, keep_stride, c.kb, 0, 1);
+                rt.launch(ks, 32u, (uint32_t)c.rows, 1u, 256u, 1u, 1u, d_sc, c.use_keep ? d_kp : d_sc,
+                          d_meta, d_wgc, d_out, c.Tc, c.Tc, c.out_k, c.use_keep, c.offset, keep_stride, c.kb, 0, 1);
+                std::vector<int32_t> got32((size_t)c.rows * c.out_k, 0x7BADBAD);
+                rt.sync();
+                rt.d2h(got32.data(), d_out, got32.size() * 4);
+                rt.sync();
+                int badv = -1;
+                for (size_t i = 0; i < got32.size(); ++i)
+                    if (got32[i] != ref[i]) { badv = (int)i; break; }
+                return badv;
+            };
+            bad32 = run32(k32_hist, k32_pick, k32_count, k32_scatter);
+            bad32_128 = run32(k32_hist128, k32_pick128, k32_count128, k32_scatter128);
+            rt.free_device(d_hist, 16ULL * 2048ULL * 4ULL);
+            rt.free_device(d_meta, 16ULL * 8ULL * 4ULL);
+            rt.free_device(d_wgc, 16ULL * 32ULL * 2ULL * 4ULL);
+        }
+        const bool ok32 = bad32 < 0 && bad32_128 < 0;
+        std::printf("  rows=%d Tc=%-5d k=%-4d out_k=%-4d keep=%d kb=%d mode=%d : %s%s\n", c.rows, c.Tc, c.k_req, c.out_k, c.use_keep,
+                    c.kb, c.mode, bad < 0 ? "ok" : "MISMATCH", has32 ? (ok32 ? " / topk32 x2 ok" : " / topk32 MISMATCH") : "");
         CHECK(bad < 0, "topk rows=%d Tc=%d k=%d keep=%d mode=%d first diff at %d got %d want %d", c.rows, c.Tc, c.k_req,
               c.use_keep, c.mode, bad, bad < 0 ? 0 : got[(size_t)bad], bad < 0 ? 0 : ref[(size_t)bad]);
+        CHECK(!has32 || bad32 < 0, "topk32 rows=%d Tc=%d k=%d keep=%d mode=%d first diff at %d", c.rows, c.Tc, c.k_req,
+              c.use_keep, c.mode, bad32);
+        CHECK(!has32 || bad32_128 < 0, "topk32 decode128 rows=%d Tc=%d k=%d keep=%d mode=%d first diff at %d", c.rows, c.Tc, c.k_req,
+              c.use_keep, c.mode, bad32_128);
         rt.free_device(d_sc, sc.size() * 4);
         if (c.use_keep) rt.free_device(d_kp, kp.size());
         rt.free_device(d_out, got.size() * 4);

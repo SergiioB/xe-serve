@@ -426,15 +426,18 @@ kernel void mg_post_norm_add_pre_norm_bf16(
     }
 
     local float sg_red[16];
+    // One slot per reduction result: the next pass writes its partial sums to sg_red[] while slower
+    // sub-groups may still be reading the previous result, so a result must not live in sg_red[0].
+    local float sg_res[2];
     float sgs = sub_group_reduce_add(sum2_s);
     if (get_sub_group_local_id() == 0) sg_red[get_sub_group_id()] = sgs;
     barrier(CLK_LOCAL_MEM_FENCE);
     if (tid < 16) {
         const float tot = sub_group_reduce_add(sg_red[tid]);
-        if (tid == 0) sg_red[0] = rsqrt(tot / (float)D + post_eps);
+        if (tid == 0) sg_res[0] = rsqrt(tot / (float)D + post_eps);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    const float inv_post = sg_red[0];
+    const float inv_post = sg_res[0];
 
     // Pass 2: r = residual + centered_rmsnorm(sub_out), write residual, accumulate RMS of r
     float sum2_r = 0.0f;
@@ -467,10 +470,10 @@ kernel void mg_post_norm_add_pre_norm_bf16(
     barrier(CLK_LOCAL_MEM_FENCE);
     if (tid < 16) {
         const float tot = sub_group_reduce_add(sg_red[tid]);
-        if (tid == 0) sg_red[0] = rsqrt(tot / (float)D + pre_eps);
+        if (tid == 0) sg_res[1] = rsqrt(tot / (float)D + pre_eps);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    const float inv_pre = sg_red[0];
+    const float inv_pre = sg_res[1];
 
     // Pass 3: norm_out = centered_rmsnorm(residual, pre_w, pre_eps) (residual is L1-hot)
     for (int i = tid; i < n8; i += 256) {
@@ -528,15 +531,18 @@ kernel void mg_post_norm_add_pre_norm_quant_i8_bf16(
     }
 
     local float sg_red[16];
+    // One slot per reduction result: the next pass writes its partial sums to sg_red[] while slower
+    // sub-groups may still be reading the previous result, so a result must not live in sg_red[0].
+    local float sg_res[3];
     float sgs = sub_group_reduce_add(sum2_s);
     if (lane == 0) sg_red[sg] = sgs;
     barrier(CLK_LOCAL_MEM_FENCE);
     if (tid < 16) {
         const float tot = sub_group_reduce_add(sg_red[tid]);
-        if (tid == 0) sg_red[0] = rsqrt(tot / (float)D + post_eps);
+        if (tid == 0) sg_res[0] = rsqrt(tot / (float)D + post_eps);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    const float inv_post = sg_red[0];
+    const float inv_post = sg_res[0];
 
     // Pass 2: r = residual + centered_rmsnorm(sub_out), write residual, accumulate RMS of r
     float sum2_r = 0.0f;
@@ -564,10 +570,10 @@ kernel void mg_post_norm_add_pre_norm_quant_i8_bf16(
     barrier(CLK_LOCAL_MEM_FENCE);
     if (tid < 16) {
         const float tot = sub_group_reduce_add(sg_red[tid]);
-        if (tid == 0) sg_red[0] = rsqrt(tot / (float)D + pre_eps);
+        if (tid == 0) sg_res[1] = rsqrt(tot / (float)D + pre_eps);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    const float inv_pre = sg_red[0];
+    const float inv_pre = sg_res[1];
 
     // Pass 3: compute BF16 norm_out + track exact per-token amax in one sweep
     float lmax = 0.0f;
@@ -591,11 +597,11 @@ kernel void mg_post_norm_add_pre_norm_quant_i8_bf16(
         if (tid == 0) {
             const half sc_h = (half)fmax(amax * (1.0f / 127.0f), 0x1p-24f);
             x_sc[m] = sc_h;
-            sg_red[0] = (float)sc_h;
+            sg_res[2] = (float)sc_h;
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    const float sc_f   = sg_red[0];
+    const float sc_f   = sg_res[2];
     const float inv_sc = 1.0f / sc_f;
 
     // Pass 4: L1-hot per-256-group symmetric INT8 quantization + transposed x_gsum_T[G, M]
@@ -3776,6 +3782,9 @@ kernel void mg_vis_norm_bf16(
     const global ushort* xr = x + (size_t)row * (size_t)D;
     global ushort* yr = out + (size_t)row * (size_t)D;
     local float sg_red[16];
+    // One slot per reduction result: the next pass writes its partial sums to sg_red[] while slower
+    // sub-groups may still be reading the previous result, so a result must not live in sg_red[0].
+    local float sg_res[2];
 
     if (mode != 0) {
         float sum2 = 0.0f;
@@ -3807,10 +3816,10 @@ kernel void mg_vis_norm_bf16(
     barrier(CLK_LOCAL_MEM_FENCE);
     if (tid < 16) {
         const float tot = sub_group_reduce_add(sg_red[tid]);
-        if (tid == 0) sg_red[0] = tot / (float)D;
+        if (tid == 0) sg_res[0] = tot / (float)D;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    const float mean = sg_red[0];
+    const float mean = sg_res[0];
 
     float var_sum = 0.0f;
     for (int i = tid; i < D; i += 256) {
@@ -3822,10 +3831,10 @@ kernel void mg_vis_norm_bf16(
     barrier(CLK_LOCAL_MEM_FENCE);
     if (tid < 16) {
         const float tot = sub_group_reduce_add(sg_red[tid]);
-        if (tid == 0) sg_red[0] = rsqrt(tot / (float)D + eps);
+        if (tid == 0) sg_res[1] = rsqrt(tot / (float)D + eps);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    const float inv_std = sg_red[0];
+    const float inv_std = sg_res[1];
 
     for (int i = tid; i < D; i += 256) {
         const float norm = (mg_bf2f(xr[i]) - mean) * inv_std;

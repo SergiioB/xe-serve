@@ -16,9 +16,11 @@
 
 #include "../src/gpu_sampler_filter.hpp"
 #include "../src/json_mini.hpp"
+#include "../src/repetition_guard.hpp"
 #include "../src/sampler.hpp"
 #include "../src/spec_adaptive_backoff.hpp"
 #include "../src/structured_output.hpp"
+#include "../src/thinking_budget.hpp"
 #include "../src/tokenizer.hpp"
 
 #include <algorithm>
@@ -511,6 +513,42 @@ void test_gpu_filter_zero_alloc() {
     if (g_failed == before) pass("StructuredOutput::prepare_gpu_bitmask + GpuLogitFilterPlan: 0 heap allocs / 500 steps");
 }
 
+void test_repetition_guard_and_spiral_zero_alloc() {
+    const int before = g_failed;
+    uint64_t allocs = 0, bytes = 0;
+    int hits = 0;
+    {
+        AllocGuard guard;
+        RepetitionGuard rg;
+        for (int i = 0; i < 2000; ++i) {
+            hits += rg.observe(1000 + ((i * 2654435761u) % 5000u)) ? 1 : 0;
+        }
+        rg.reset();
+        for (int r = 0; r < 3; ++r) {
+            for (int j = 0; j < 64; ++j) hits += rg.observe(50000 + j) ? 1 : 0;
+        }
+
+        SpiralMonitor::Config cfg;
+        cfg.window_chars = 128;
+        cfg.stall_windows = 3;
+        SpiralMonitor sm(cfg);
+        constexpr std::string_view kChunk =
+            "Wait actually checking src/worker.cpp compute_loss batch_size 0x70000001 xe2::LoopState ptr->state. ";
+        for (int i = 0; i < 8; ++i) hits += sm.observe_text(kChunk) ? 1 : 0;
+        hits += sm.finish_window() ? 1 : 0;
+        sm.reset();
+
+        allocs = guard.count();
+        bytes = guard.bytes();
+    }
+    check(hits >= 2, "RepetitionGuard + SpiralMonitor tripped inside zero-alloc test");
+    check(allocs == 0 && bytes == 0,
+          "RepetitionGuard + SpiralMonitor: expected 0 allocs, got " + std::to_string(allocs));
+    if (g_failed == before) {
+        pass("RepetitionGuard (short/long/wrap) + SpiralMonitor: 0 heap allocs");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -519,6 +557,7 @@ int main() {
     test_spec_backoff_and_clamp_zero_alloc();
     test_structured_output_warm_mask_zero_alloc();
     test_gpu_filter_zero_alloc();
+    test_repetition_guard_and_spiral_zero_alloc();
     std::printf("\nG3 hot-path zero-alloc gate: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

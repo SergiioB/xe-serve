@@ -647,14 +647,17 @@ kernel void nc_layernorm_bf16(
     float s1 = 0.0f;
     for (int d = tid; d < D; d += 256) s1 += nc_bf2f(xr[d]);
     local float sg_red[16];
+    // One slot per reduction result: the next pass writes its partial sums to sg_red[] while slower
+    // sub-groups may still be reading the previous result, so a result must not live in sg_red[0].
+    local float sg_res[2];
     float sgs = sub_group_reduce_add(s1);
     if (get_sub_group_local_id() == 0) sg_red[get_sub_group_id()] = sgs;
     barrier(CLK_LOCAL_MEM_FENCE);
     float tot1 = (tid < 16) ? sg_red[tid] : 0.0f;
     if (tid < 16) tot1 = sub_group_reduce_add(tot1);
-    if (tid == 0) sg_red[0] = tot1 / (float)D;
+    if (tid == 0) sg_res[0] = tot1 / (float)D;
     barrier(CLK_LOCAL_MEM_FENCE);
-    const float mean = sg_red[0];
+    const float mean = sg_res[0];
 
     float s2 = 0.0f;
     for (int d = tid; d < D; d += 256) {
@@ -662,13 +665,14 @@ kernel void nc_layernorm_bf16(
         s2 += diff * diff;
     }
     float sgs2 = sub_group_reduce_add(s2);
+    barrier(CLK_LOCAL_MEM_FENCE);  // every subgroup has read the previous partials before sg_red is reused
     if (get_sub_group_local_id() == 0) sg_red[get_sub_group_id()] = sgs2;
     barrier(CLK_LOCAL_MEM_FENCE);
     float tot2 = (tid < 16) ? sg_red[tid] : 0.0f;
     if (tid < 16) tot2 = sub_group_reduce_add(tot2);
-    if (tid == 0) sg_red[0] = rsqrt(tot2 / (float)D + eps);
+    if (tid == 0) sg_res[1] = rsqrt(tot2 / (float)D + eps);
     barrier(CLK_LOCAL_MEM_FENCE);
-    const float inv = sg_red[0];
+    const float inv = sg_res[1];
 
     for (int d = tid; d < D; d += 256) {
         float v = (nc_bf2f(xr[d]) - mean) * inv * nc_bf2f(w[d]) + nc_bf2f(b[d]);
@@ -2407,7 +2411,9 @@ kernel void nc_gdp_wy_prep_c16(
     barrier(CLK_LOCAL_MEM_FENCE);
 
     // 4b. Parallel 4-SG T10 = -T11 @ A10 @ T00 (sg 0..1) and T21 = -T22 @ A21 @ T11 (sg 2..3)
-    if (sg < 4) {
+    // T10 overwrites A10 in place, and sg 1 reads all 16 rows of A10 that sg 0 overwrites: every subgroup finishes
+    // its reads (tmp) before any writes, with a barrier in uniform control flow between the two phases.
+    {
         const int is_21 = sg >> 1;
         const int r_lo = (sg & 1) * 8;
         const int br = is_21 ? 32 : 16;
@@ -2416,29 +2422,33 @@ kernel void nc_gdp_wy_prep_c16(
         #pragma unroll
         for (int r = 0; r < 16; ++r) {
             float s = 0.0f;
-            if (r < r_lo + 8) {
+            if (sg < 4 && r < r_lo + 8) {
                 for (int m = 0; m < 16; ++m) s = fma(T_mat[br + r][bc + m], T_mat[bc + m][bc + lane], s);
             }
             tmp[r] = s;
         }
-        #pragma unroll
-        for (int r = r_lo; r < r_lo + 8; ++r) {
-            float s = 0.0f;
-            for (int m = 0; m <= r; ++m) s = fma(-T_mat[br + r][br + m], tmp[m], s);
-            if (!is_21) T_mat[br + r][bc + lane] = s;
-            else        sh.X21_tmp[r][lane] = s;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg < 4) {
+            #pragma unroll
+            for (int r = r_lo; r < r_lo + 8; ++r) {
+                float s = 0.0f;
+                for (int m = 0; m <= r; ++m) s = fma(-T_mat[br + r][br + m], tmp[m], s);
+                if (!is_21) T_mat[br + r][bc + lane] = s;
+                else        sh.X21_tmp[r][lane] = s;
+            }
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
     // 4c. Parallel 2-SG T20 = -T22 @ (A20 @ T00 + A21 @ T10) (sg 0..1)
-    if (sg < 2) {
-        const int r_lo = sg * 8;
+    // T20 overwrites A20 in place and sg 1 reads the rows sg 0 overwrites: reads, barrier, then writes.
+    {
+        const int r_lo = (sg & 1) * 8;
         float tmp[16];
         #pragma unroll
         for (int r = 0; r < 16; ++r) {
             float s = 0.0f;
-            if (r < r_lo + 8) {
+            if (sg < 2 && r < r_lo + 8) {
                 for (int m = 0; m < 16; ++m) {
                     s = fma(T_mat[32 + r][m], T_mat[m][lane], s);
                     s = fma(T_mat[32 + r][16 + m], T_mat[16 + m][lane], s);
@@ -2446,11 +2456,14 @@ kernel void nc_gdp_wy_prep_c16(
             }
             tmp[r] = s;
         }
-        #pragma unroll
-        for (int r = r_lo; r < r_lo + 8; ++r) {
-            float s = 0.0f;
-            for (int m = 0; m <= r; ++m) s = fma(-T_mat[32 + r][32 + m], tmp[m], s);
-            T_mat[32 + r][lane] = s;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg < 2) {
+            #pragma unroll
+            for (int r = r_lo; r < r_lo + 8; ++r) {
+                float s = 0.0f;
+                for (int m = 0; m <= r; ++m) s = fma(-T_mat[32 + r][32 + m], tmp[m], s);
+                T_mat[32 + r][lane] = s;
+            }
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -4405,6 +4418,7 @@ kernel void nc_dsa_idx_k_store_fp8(
 
     float diff = x - mean;
     float s2 = sub_group_reduce_add(diff * diff);
+    barrier(CLK_LOCAL_MEM_FENCE);  // every subgroup has read the previous partials before sg_red is reused
     if (get_sub_group_local_id() == 0) sg_red[get_sub_group_id()] = s2;
     barrier(CLK_LOCAL_MEM_FENCE);
     float var = 0.0f;
@@ -4414,6 +4428,7 @@ kernel void nc_dsa_idx_k_store_fp8(
 
     float normed = nc_bfr(diff * rstd * nc_bf2f(ln_w[tid]) + nc_bf2f(ln_b[tid]));
     float sm = sub_group_reduce_max(fabs(normed));
+    barrier(CLK_LOCAL_MEM_FENCE);  // every subgroup has read the previous partials before sg_red is reused
     if (get_sub_group_local_id() == 0) sg_red[get_sub_group_id()] = sm;
     barrier(CLK_LOCAL_MEM_FENCE);
     float amax = 1e-10f;

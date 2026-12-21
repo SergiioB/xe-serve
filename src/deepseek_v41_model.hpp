@@ -974,7 +974,12 @@ private:
     ze_kernel_handle_t k_fp8_xmx_ = nullptr;
     bool decode128_enable_ = true;
     bool fp8_xmx_enable_ = true;
-    int fp8_xmx_min_m_ = 17;
+    int fp8_xmx_min_m_ = 4;
+    bool topk32_enable_ = true;
+    int topk32_min_tc_ = 24576;
+    void* topk32_hist_ = nullptr;   // [16, 2048] u32; dsv41_topk32_pick restores the zero invariant
+    void* topk32_meta_ = nullptr;   // [16, 8] u32
+    void* topk32_wg_cnt_ = nullptr; // [16, 32, 2] i32
     uint32_t arg_rebind_mask_ = 0;
     // Per-call scratch by name, grown on demand. lendable == false keeps it out of a slab loan (pointer outlives the call).
     void* buf(const char* name, size_t bytes, bool lendable = true);
@@ -1214,8 +1219,11 @@ inline constexpr Dsv41EngramWkvKind dsv41_pick_engram_wkv(int M, int K, bool is_
 inline constexpr Dsv41IndexerKind dsv41_pick_indexer_score(int qs, bool xmx_small, bool dbg_attn) noexcept {
     return (!dbg_attn && qs >= (xmx_small ? 1 : (DeepseekV41Model::kMaxVerify + 1))) ? Dsv41IndexerKind::Xmx : Dsv41IndexerKind::Scalar;
 }
-inline constexpr Dsv41Fp8LinKind dsv41_pick_fp8_linear(int M, int K, int group_n, bool enable, bool has_k, int min_m = DeepseekV41Model::kMaxVerify + 1) noexcept {
+inline constexpr Dsv41Fp8LinKind dsv41_pick_fp8_linear(int M, int K, int group_n, bool enable, bool has_k, int min_m = 4) noexcept {
     return (enable && has_k && M >= min_m && (K % 32) == 0 && (group_n == 0 || (group_n % 64) == 0)) ? Dsv41Fp8LinKind::Xmx : Dsv41Fp8LinKind::Scalar;
+}
+inline constexpr bool dsv41_pick_topk32(int rows, int Tc, bool enable, int min_tc) noexcept {
+    return enable && rows > 0 && rows <= DeepseekV41Model::kMaxVerify && Tc >= min_tc;
 }
 inline constexpr Dsv41RouterKind dsv41_pick_router(int S) noexcept { return S > DeepseekV41Model::kMaxVerify ? Dsv41RouterKind::MtLogits : Dsv41RouterKind::SmLogits; }
 inline constexpr Dsv41SparseAttnKind dsv41_pick_sparse_attn(int call_rows, bool sa_split) noexcept { return (sa_split && call_rows <= DeepseekV41Model::kMaxVerify) ? Dsv41SparseAttnKind::SplitKv : Dsv41SparseAttnKind::Full16; }

@@ -449,6 +449,7 @@ struct Glm5NextModel::Impl {
         void* q_norm = nullptr;
         void* kv_norm = nullptr;
         void* kv_b = nullptr;
+        bool kv_b_vnni = false;
         G5Linear ix_wq, ix_wk, ix_weights, ix_gate;
         void* ix_knorm_w = nullptr;
         void* ix_knorm_b = nullptr;
@@ -622,6 +623,8 @@ struct Glm5NextModel::Impl {
     bool kda_nobar_enable_ = true;    // XE_GLM5_KDA_NOBAR=0: fallback to SLM-barrier prepped KDA recurrence
     bool sa32_enable_ = true;         // XE_GLM5_SA32=0: fallback to 128-GRF sparse attention for prefill (M >= 32)
     bool mla_xmx_enable_ = true;
+    bool mla_vnni_enable_ = true;
+    bool mla_vnni_active_ = false;
     bool hc_split_enable_ = true;
     void* sink_neg = nullptr;
     void* logits_dev = nullptr;
@@ -715,6 +718,8 @@ struct Glm5NextModel::Impl {
         ze_kernel_handle_t mla_vproj = nullptr;
         ze_kernel_handle_t mla_qback_xmx = nullptr;
         ze_kernel_handle_t mla_vproj_xmx = nullptr;
+        ze_kernel_handle_t mla_qback_vnni = nullptr;
+        ze_kernel_handle_t mla_vproj_vnni = nullptr;
         ze_kernel_handle_t hc_mix_split_p1 = nullptr;
         ze_kernel_handle_t hc_mix_split_p2 = nullptr;
         ze_kernel_handle_t hc_mean_small = nullptr;
@@ -1342,6 +1347,8 @@ struct Glm5NextModel::Impl {
         k_.mla_vproj = kg("glm5_mla_vproj_bf16");
         k_.mla_qback_xmx = kg128_try("glm5_mla_qback_xmx_bf16");
         k_.mla_vproj_xmx = kg128_try("glm5_mla_vproj_xmx_bf16");
+        k_.mla_qback_vnni = kg128_try("glm5_mla_qback_vnni_bf16");
+        k_.mla_vproj_vnni = kg128_try("glm5_mla_vproj_vnni_bf16");
         static const char* kHcSplitP1Name = "dsv41_hc_mix_split_p1";
         static const char* kHcSplitP2Name = "dsv41_hc_mix_split_p2";
         k_.hc_mix_split_p1 = kd128_try(kHcSplitP1Name);
@@ -2781,7 +2788,23 @@ struct Glm5NextModel::Impl {
         lw.sparse.o = load_linear(rt, st, p + ".o_proj", cfg.hidden, Hh * cfg.v_head_dim, exl3, &stream, opt.io_threads);
         lw.sparse.q_norm = upload_bf16_tensor(rt, st.get(p + ".q_a_layernorm.weight"));
         lw.sparse.kv_norm = upload_bf16_tensor(rt, st.get(p + ".kv_a_layernorm.weight"));
-        lw.sparse.kv_b = upload_bf16_tensor(rt, st.get(p + ".kv_b_proj.weight"));
+        if (mla_vnni_active_) {
+            auto h = tensor_as_bf16(st.get(p + ".kv_b_proj.weight"));
+            if (h.size() != static_cast<size_t>(Hh) * 512u * 512u) {
+                throw std::runtime_error("Fail-closed: unexpected kv_b_proj.weight size for VNNI pack");
+            }
+            std::vector<uint32_t> packed(static_cast<size_t>(Hh) * 131072u);
+            glm5_pack_kv_b_vnni(h.data(), Hh, packed.data());
+            const size_t bytes = packed.size() * 4u;
+            void* dev = rt.alloc_device(bytes, 64);
+            rt.h2d(dev, packed.data(), bytes);
+            rt.sync();
+            lw.sparse.kv_b = dev;
+            lw.sparse.kv_b_vnni = true;
+        } else {
+            lw.sparse.kv_b = upload_bf16_tensor(rt, st.get(p + ".kv_b_proj.weight"));
+            lw.sparse.kv_b_vnni = false;
+        }
 
         const std::string ip = p + ".indexer.";
         const int iw = cfg.index_heads * cfg.index_head_dim;
@@ -3500,6 +3523,7 @@ struct Glm5NextModel::Impl {
         kda_chunk_enable_ = env_flag("XE_GLM5_KDA_CHUNK", true);
         hc_xmx_enable_ = env_flag("XE_GLM5_HC_XMX", true);
         mla_xmx_enable_ = env_flag("XE_GLM5_MLA_XMX", true);
+        mla_vnni_enable_ = env_flag("XE_GLM5_MLA_VNNI", true);
         decode128_enable_ = env_flag("XE_GLM5_DECODE128", true);
         fp8_xmx_enable_ = env_flag("XE_GLM5_FP8_XMX", true);
         auto env_int_range = [](const char* name, int def, int lo, int hi) {
@@ -3546,6 +3570,9 @@ struct Glm5NextModel::Impl {
                          "runs the token loops until kernels/build_all.sh rebuilds the pack\n");
         }
         if (mla_xmx_enable_) mla_xmx_enable_ = k_.mla_qback_xmx && k_.mla_vproj_xmx;
+        mla_vnni_active_ = mla_vnni_enable_ && mla_xmx_enable_ && mla_xmx_min_m_ == 1 &&
+                           k_.mla_qback_vnni != nullptr && k_.mla_vproj_vnni != nullptr &&
+                           cfg.qk_nope_head_dim == 256 && cfg.v_head_dim == 256 && cfg.kv_lora_rank == 512;
         if (kda_nobar_enable_) {
             kda_nobar_enable_ = kda_prep_enable_ && k_.kda_step_nobar_small && k_.kda_step_nobar;
             if (!kda_nobar_enable_ && kda_nobar_explicit) {
@@ -4957,11 +4984,15 @@ struct Glm5NextModel::Impl {
 
         // MLA algebraic latent attention. qback turns per-head 256-dim q_nope into a 512-dim latent-space
         // query using the k half of kv_b; the sparse kernel then treats latent rows as both K and V exactly.
-        // For M = 1..kMaxVerify, slicing into 8-row XMX launches routes M=1 serial and M=2..16 verify through
-        // the exact same M <= 8 DPAS path so every row is 100% M-invariant (ndiff = 0).
+        // With VNNI-prepacked kv_b, M = 1..16 run in a single launch (dual 8-row accumulators for M = 9..16)
+        // cutting verify kv_b reads 2x while preserving bit-exact M-invariance (ndiff = 0).
+        const bool use_vnni = lw.sparse.kv_b_vnni && k_.mla_qback_vnni != nullptr && k_.mla_vproj_vnni != nullptr;
         const Glm5MlaXmxDispatchPlan mla_plan = glm5_plan_mla_xmx(
             M, mla_xmx_min_m_, kMaxVerify, mla_xmx_enable_,
-            k_.mla_qback_xmx != nullptr && k_.mla_vproj_xmx != nullptr);
+            use_vnni || (k_.mla_qback_xmx != nullptr && k_.mla_vproj_xmx != nullptr),
+            use_vnni);
+        const ze_kernel_handle_t k_qback_xmx = use_vnni ? k_.mla_qback_vnni : k_.mla_qback_xmx;
+        const ze_kernel_handle_t k_vproj_xmx = use_vnni ? k_.mla_vproj_vnni : k_.mla_vproj_xmx;
         prof_begin(M);
         if (mla_plan.use_xmx && mla_plan.sliced) {
             for (int si = 0; si < mla_plan.n_slices; ++si) {
@@ -4969,11 +5000,11 @@ struct Glm5NextModel::Impl {
                 const int m_sub = mla_plan.slices[si].m_sub;
                 const void* q_sl = static_cast<const uint8_t*>(big1) + (size_t)m_off * (size_t)Hh * 256u * 2u;
                 void* o_sl = static_cast<uint8_t*>(big3) + (size_t)m_off * (size_t)Hh * 512u * 2u;
-                rt.launch(k_.mla_qback_xmx, 4u, (uint32_t)Hh, 1u,
+                rt.launch(k_qback_xmx, 4u, (uint32_t)Hh, 1u,
                           128u, 1u, 1u, q_sl, lw.sparse.kv_b, o_sl, m_sub, Hh);
             }
         } else if (mla_plan.use_xmx) {
-            rt.launch(k_.mla_qback_xmx, (uint32_t)(((M + 31) / 32) * 4), (uint32_t)Hh, 1u,
+            rt.launch(k_qback_xmx, (uint32_t)(((M + 31) / 32) * 4), (uint32_t)Hh, 1u,
                       128u, 1u, 1u, big1, lw.sparse.kv_b, big3, M, Hh);
         } else {
             rt.launch(M <= 16 ? k_.mla_qback_small : k_.mla_qback,
@@ -5011,11 +5042,11 @@ struct Glm5NextModel::Impl {
                 const int m_sub = mla_plan.slices[si].m_sub;
                 const void* lat_sl = static_cast<const uint8_t*>(big1) + (size_t)m_off * (size_t)Hh * 512u * 2u;
                 void* o_sl = static_cast<uint8_t*>(big2) + (size_t)m_off * (size_t)Hh * 256u * 2u;
-                rt.launch(k_.mla_vproj_xmx, 2u, (uint32_t)Hh, 1u,
+                rt.launch(k_vproj_xmx, 2u, (uint32_t)Hh, 1u,
                           128u, 1u, 1u, lat_sl, lw.sparse.kv_b, o_sl, m_sub, Hh);
             }
         } else if (mla_plan.use_xmx) {
-            rt.launch(k_.mla_vproj_xmx, (uint32_t)(((M + 31) / 32) * 2), (uint32_t)Hh, 1u,
+            rt.launch(k_vproj_xmx, (uint32_t)(((M + 31) / 32) * 2), (uint32_t)Hh, 1u,
                       128u, 1u, 1u, big1, lw.sparse.kv_b, big2, M, Hh);
         } else {
             rt.launch(M <= 16 ? k_.mla_vproj_small : k_.mla_vproj,
