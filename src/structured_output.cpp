@@ -344,9 +344,16 @@ private:
 };
 
 JsonGrammar::JsonGrammar(JsonVal s, bool object) : schema(std::move(s)), object_only(object) {
-    const int space = term({{9, 10}, {13, 13}, {32, 32}});
-    ws_ = node();
-    rules[ws_] = {{}, {space, ws_}};
+    // Bounded JSON whitespace (#297): allows compact JSON (""), a single inline space (" "),
+    // or a newline (\n / \r\n) followed by up to 16 spaces/tabs for pretty-printed output.
+    // Prevents unbounded ws* self-loops under response_format: json_schema.
+    const int sp = ch(' ');
+    const int opt_sp = node({{}, {sp}});
+    const int indent_ch = term({{9, 9}, {32, 32}});
+    int indent = node({{}});
+    for (int i = 0; i < 16; ++i) indent = node({{}, {indent_ch, indent}});
+    const int nl = node({{ch('\n')}, {ch('\r'), ch('\n')}});
+    ws_ = node({{}, {sp}, {opt_sp, nl, indent}});
     const int hex = term({{'0', '9'}, {'a', 'f'}, {'A', 'F'}});
     const int cont = term({{0x80, 0xbf}});
     string_plain = term({{32, 33}, {35, 91}, {93, 127}});

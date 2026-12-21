@@ -81,7 +81,7 @@ Estimate: `0.6 GB/s` of packed expert bytes per physical core (AVX2 path; the sh
 
 | Option | Default | Notes |
 |---|---|---|
-| `--max-concurrent <1..32>` | `1` | NemoChonk on one GPU (`1..4`, `serve` mode), Qwen4 MoE (`1..32`, `<= 8` with expert caching), plus `serve`-mode `Llama`/`Qwen3` dense (`1..32`, with live idle-slot prefix reuse and `--log-requests`) and `Inkling-2` (`1..16`, `--log-requests`) via `DenseBatchScheduler v2` (`> 1` dense batching excludes `--prefix-cache-mb > 0`, `--dspark`, `--suffix-draft`, `--tp`, and `--pp`) |
+| `--max-concurrent <1..32>` | `1` | NemoChonk (`1..16`, `serve` mode; one GPU, or `--tp 2` with the non-EXL3 checkpoint and every routed expert resident; steps above 4 rows run their linear layers and experts in exact 4-row chunks; greedy requests and `top_k <= 64` sampling without `logprobs`, penalties or a thinking budget share a step, other requests run one at a time; MTP drafts join a shared step only with one or two writers, so prefer `--mtp-k 0` with many slots; the scratch for the largest prefill chunk is allocated at load and a load that does not fit names what to lower), Qwen4 MoE (`1..32`, `<= 8` with expert caching), plus `serve`-mode `Llama`/`Qwen3` dense (`1..32`, with live idle-slot prefix reuse and `--log-requests`) and `Inkling-2` (`1..16`, `--log-requests`) via `DenseBatchScheduler v2` (`> 1` dense batching excludes `--prefix-cache-mb > 0`, `--dspark`, `--suffix-draft`, `--tp`, and `--pp`) |
 | `--kv-unified` / `--no-kv-unified`, `--kv-pool-mb <N>` | auto, `0` | Qwen4 hardware-MMU paged KV pool and its cap |
 | `--kv-dtype <bf16\|bf16-shared\|int8-shared>` | `bf16` | Gemma-4 KV layout only |
 | `--kv-quant <v>` | `bf16` | Qwen4: `bf16`, `int8`, `int4`, `manifold_2b..5b`, `manifold_s4d2b`, `k8v4` (alias `asym`; `--max-concurrent 1 --no-vision`). Muse Glimmer 1.5: `bf16`, `int4` (global Q4 KV; enables `1M` single-card context on 32 GB GPUs). Hybrid and dense: `bf16`, `int8` |
@@ -334,6 +334,9 @@ With `--response-token-cache-mb` enabled, a stored response may retain the rende
 | `XE_QWEN4_PREFILL_STREAM` | Qwen4 / Qwen3.8-Flash-Next `180B` zero-Belady prefill tail-streaming (`1` default, `0` legacy LRU): streams prefill misses through probation slots without evicting hot decode experts |
 | `XE_DSV41_TS_CALL` | DeepSeek-V4.1 profiling: `1` with `XE_SERVE_TS_PROFILE=1` prints GPU busy time, idle gaps and host prologue for each stage call |
 | `XE_SERVE_TS_MBU_GBPS` | With `XE_SERVE_TS_PROFILE=1`, set a positive reference bandwidth in decimal GB/s (`0` default, off). Prints [single-row projection weight bandwidth](EXL3-CONVERSION-GUIDE.md#projection-bandwidth), not hardware traffic counters. |
+| `XE_MG_XMX_VERIFY_ATTN` | Muse Glimmer 1.5 BF16-KV decode and DFlash-2 verify attention (`M = 1..16`): `1` (default) uses the XMX split-KV kernel `mg_gqa_splitkv_xmx_d128`, `0` falls back to the scalar `mg_gqa_splitkv_s1_bf16_m4_d128` kernels |
+| `XE_MG_XMX_DRAFT_ATTN` | Muse Glimmer 1.5 DFlash-2 drafter attention over the draft block (`B <= 16`): `1` (default) uses the XMX kernel `mg_dflash_bidir_attn_xmx_d128`, `0` falls back to the scalar `mg_dflash_bidir_attn_slm_s1_d128` |
+| `XE_MG_TS_DRAFT` | With `XE_SERVE_TS_PROFILE=1`, `1` also prints the per-kernel `[TS-PROFILE ...]` table of the Muse Glimmer 1.5 DFlash-2 drafter (`draft_propose`, `draft_ingest`) |
 | `XE_HC_G32` | Qwen4 INT8 group-32 Hyper-Connections (`1` default; set `0` on native Arc B580 to recover `~5%` MTP-K2 decode speed while keeping `ndiff = 0`) |
 | `XE_GDN_SSTATE` | `fp32` (default) or `bf16`: GDN recurrent state stored as BF16 with the recurrence still FP32 (opt-in: the state is rounded to BF16 at every store). Qwen4 `60 → 30 MiB/slot`; Qwen3.5/3.8 hybrids too (Qwen3.8-27B: `144 → 72 MiB` resident, `-151 MB` state traffic per decode token). Any other value fails closed |
 | `XE_SERVE_RESIDENCY_KEY` | Enable [local model residency](#local-model-residency) for batched single-device Qwen4 serving |
@@ -344,6 +347,8 @@ With `--response-token-cache-mb` enabled, a stored response may retain the rende
 | `XE_NC_MTP_SHARED_CONF` | NemoChonk with `--max-concurrent >= 2` and `--mtp-k > 0`: least draft probability (default `0.5`) for the one MTP draft each of two simultaneously writing requests adds to a shared decode step; a value above `1` turns these drafts off |
 | `XE_NC_HEAD_I8=1` | NemoChonk EXL3 on one GPU: convert the output head to INT8 at load instead of running it as stored (EXL3) |
 | `XE_NC_KV_POOL_TOKENS` | NemoChonk with `--max-concurrent >= 2`: size in tokens of the KV memory the slots share (default: `--max-seq` plus 32K for every further slot); pages are mapped as they fill |
+| `XE_NC_SLOTS_PER_ROW` | NemoChonk with `--max-concurrent >= 2`, diagnostic: `1` runs GDP/DSA of a shared step slot by slot with the serial kernels instead of the `*_slots` kernels (also lets several slots load with a kernel pack that lacks them) |
+| `XE_NC_TP_NO_SLOT_MTP` | NemoChonk `--tp 2` with `--max-concurrent >= 2`: `1` turns off the batched MTP draft of shared steps |
 | `XE_NC_PROFILE_STEPS` | NemoChonk `--moe-hot-profile`: decode steps between two saves of the expert counts (default `2000`) |
 | `XE_NC_STEP_PROF=1` | NemoChonk: one stderr line per decode step with wall time, experts read from RAM and transfer wait |
 | `XE_DFLASH_BATCH_PROPOSE`, `XE_MTP_BATCH_DRAFT` | Batched multi-slot drafting (default on) |

@@ -3,9 +3,18 @@
 # Multi-stage build: compiles native C++20 binary + prepares Xe2 AOT & SPIR-V kernels,
 # then ships a minimal Level Zero runtime image (no Python, no PyTorch, no compiler).
 
-FROM ubuntu:26.04 AS base
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS base
 
 ARG DEBIAN_FRONTEND=noninteractive
+ARG APT_SNAPSHOT=20261219T000000Z
+
+# Minimal Ubuntu lacks CA roots. Bootstrap HTTPS without consulting live APT
+# indexes, and use only the dated archive (including the security pocket).
+ADD --checksum=sha256:e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12 \
+    https://curl.se/ca/cacert-2026-12-03.pem /etc/ssl/certs/ca-certificates.crt
+RUN chmod 644 /etc/ssl/certs/ca-certificates.crt \
+    && echo 'Acquire::https::CaInfo "/etc/ssl/certs/ca-certificates.crt";' > /etc/apt/apt.conf.d/50ca \
+    && sed -i "s|^URIs: .*|URIs: https://snapshot.ubuntu.com/ubuntu/${APT_SNAPSHOT}/|" /etc/apt/sources.list.d/ubuntu.sources
 
 # Keep downloaded packages in the BuildKit cache instead of clearing them on install.
 RUN rm -f /etc/apt/apt.conf.d/docker-clean \
@@ -21,7 +30,8 @@ RUN --mount=type=cache,id=xe-serve-resolute-apt,target=/var/cache/apt,sharing=lo
         cmake \
         libze-dev \
         lld \
-        ninja-build
+        ninja-build \
+    && dpkg-query -W > /builder-packages.tsv
 
 ENV CCACHE_DIR=/ccache \
     CCACHE_MAXSIZE=4G \
@@ -47,7 +57,8 @@ RUN --mount=type=cache,id=xe-serve-resolute-apt,target=/var/cache/apt,sharing=lo
         intel-ocloc \
         libigc2 \
         libigdfcl2 \
-        python3
+        python3 \
+    && dpkg-query -W > /kernel-packages.tsv
 
 ARG XE_SERVE_VERSION=""
 ARG KERNEL_PACK_VERSION=""
@@ -58,20 +69,22 @@ WORKDIR /src
 COPY kernels/*.cl kernels/*.h kernels/build_all.sh ./kernels/
 
 RUN set -eux; \
-    used_pack=0; \
     pack_ver="${KERNEL_PACK_VERSION:-${XE_SERVE_VERSION}}"; \
-    if [ "${BUILD_KERNELS}" = "auto" ] && [ -n "${pack_ver}" ] && [ -n "${KERNELS_SHA256}" ]; then \
-        url="https://github.com/SergiioB/xe-serve/releases/download/${pack_ver}/xe-serve-kernels-${pack_ver}.tar.gz"; \
-        if curl -fsSL "${url}" -o /tmp/kernels.tar.gz; then \
+    if [ "$BUILD_KERNELS" = auto ]; then \
+        if [ -n "$pack_ver$KERNELS_SHA256" ]; then BUILD_KERNELS=pack; else BUILD_KERNELS=local; fi; \
+    fi; \
+    case "$BUILD_KERNELS" in \
+        pack) \
+            : "${pack_ver:?missing kernel pack version}" "${KERNELS_SHA256:?missing kernel pack SHA-256}"; \
+            curl -fsSL --retry 3 "https://github.com/SergiioB/xe-serve/releases/download/${pack_ver}/xe-serve-kernels-${pack_ver}.tar.gz" -o /tmp/kernels.tar.gz; \
             echo "${KERNELS_SHA256}  /tmp/kernels.tar.gz" | sha256sum -c -; \
             tar -xzf /tmp/kernels.tar.gz -C kernels; \
-            rm -f /tmp/kernels.tar.gz; \
-            used_pack=1; \
-        fi; \
-    fi; \
-    if [ "${used_pack}" -eq 0 ]; then \
-        bash kernels/build_all.sh; \
-    fi; \
+            printf '%s %s\n' "$pack_ver" "$KERNELS_SHA256" > /kernel-source.txt ;; \
+        local|1) \
+            bash kernels/build_all.sh; \
+            echo local > /kernel-source.txt ;; \
+        *) echo "Use BUILD_KERNELS=auto, pack or local" >&2; exit 1 ;; \
+    esac; \
     count="$(ls -1 kernels/*.bin kernels/*.spv 2>/dev/null | wc -l)"; \
     test "${count}" -ge 114
 
@@ -115,6 +128,10 @@ RUN --mount=type=cache,id=xe-serve-resolute-apt,target=/var/cache/apt,sharing=lo
 
 FROM runtime-deps AS runtime
 WORKDIR /opt/xe-serve
+COPY --from=builder /builder-packages.tsv provenance/
+COPY --from=kernels /kernel-packages.tsv /kernel-source.txt provenance/
+RUN dpkg-query -W > provenance/runtime-packages.tsv \
+    && echo "$APT_SNAPSHOT" > provenance/ubuntu-snapshot.txt
 COPY --link --from=builder /build/xe-serve /opt/xe-serve/build/xe-serve
 COPY --link --from=kernels /src/kernels/*.bin /src/kernels/*.spv /opt/xe-serve/kernels/
 COPY --from=builder /src/LICENSE /src/NOTICE /opt/xe-serve/

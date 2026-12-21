@@ -7,6 +7,7 @@
 // drain per-job token queues, so request callbacks never run under scheduler or engine locks.
 
 #include "http_server.hpp"
+#include "http_worker_pool.hpp"
 #include "llama_model.hpp"
 #include "xe_core/step_graph_cache.hpp"
 
@@ -417,7 +418,7 @@ class DenseBatchScheduler {
             }
             j->prefill_pos = begin + m;
             j->stats.prefill_tokens += m;
-            if (j->cancelled.load(std::memory_order_relaxed)) {
+            if (j->cancelled.load(std::memory_order_relaxed) || xe2::serve_stop_requested()) {
                 finish_job(j);
                 return true;
             }

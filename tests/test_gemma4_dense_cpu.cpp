@@ -459,8 +459,10 @@ void test_xmx_policy() {
               !xe2::gemma4_use_xmx_lm_head(moe, false, true),
           "XE_G4_DECODE_SIMT=1 disables the XMX LM head; 26B-A4B uses it by default");
     check(xe2::gemma4_default_decode_w4a16_dpas(dense, true) && !xe2::gemma4_default_decode_w4a16_dpas(dense, false) &&
-              !xe2::gemma4_default_decode_w4a16_dpas(e4b, true) && !xe2::gemma4_default_decode_w4a16_dpas(moe, true),
+              !xe2::gemma4_default_decode_w4a16_dpas(moe, true),
           "dense 12B enables W4A16 Digit-DPAS decode/verify by default (XE_G4_DECODE_SIMT=1 rolls back)");
+    check(xe2::gemma4_default_decode_w4a16_dpas(e4b, true) && !xe2::gemma4_default_decode_w4a16_dpas(e4b, false),
+          "E4B takes the same decode/verify path with and without a drafter (XE_G4_DECODE_SIMT=1 rolls back)");
     check(xe2::gemma4_use_sk8_wgn1(3840, 15360) && xe2::gemma4_use_sk8_wgn1(5120, 3840) &&
               !xe2::gemma4_use_sk8_wgn1(8192, 3840) && !xe2::gemma4_use_sk8_wgn1(3840, 256),
           "sk8_wgn1 triggers for narrow-N (<= 6144) with K >= 512 and skips wide N / tiny K");

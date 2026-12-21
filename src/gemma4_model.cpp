@@ -1550,27 +1550,6 @@ void Gemma4Engine::alloc_scratch_and_kv() {
     h_mass_      = static_cast<float*>(l0_.alloc_host((size_t)max_decode_batch_ * 2 * sizeof(float), 64));
 }
 
-void Gemma4Engine::set_decode_w4a8(bool on) {
-    if (is_exl3_) return;
-    if (on && cfg_.enable_moe) {
-        throw std::runtime_error("Gemma-4 decode W4A8 requires dense Gemma-4 (fail-closed)");
-    }
-    if (dec_w4a8_forced_ || on == dec_w4a8_) return;
-    dec_w4a8_ = on;
-    // The M = 1 and verify graphs were recorded with the other linear path: record them again.
-    l0_.sync();
-    invalidate_m1_sample_cache();
-    for (auto& cl : graph_m1_) { l0_.destroy_recorded(cl); cl = nullptr; }
-    for (auto& cl : graph_m1_topk_) { l0_.destroy_recorded(cl); cl = nullptr; }
-    for (auto& cl : graph_m1_mass_) { l0_.destroy_recorded(cl); cl = nullptr; }
-    graph_m1_mass_temp_ = 0.0f;
-    for (auto& row : graph_verify_) for (auto& cl : row) { l0_.destroy_recorded(cl); cl = nullptr; }
-    for (auto& row : graph_verify_inv_) for (auto& cl : row) { l0_.destroy_recorded(cl); cl = nullptr; }
-    if (use_graph_replay_) record_m1_graphs();
-    l0_.sync();
-    imm_dirty_ = false;
-}
-
 void Gemma4Engine::launch_full_attn_decode(const Gemma4LayerWeights& lw, void* q, void* positions, void* out,
                                            int M, int Hq, int ns_full) {
     ze_kernel_handle_t ka = (lw.head_dim == 512) ? k_attn_d512_ : k_attn_d256_;

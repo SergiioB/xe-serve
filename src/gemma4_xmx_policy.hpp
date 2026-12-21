@@ -38,12 +38,14 @@ inline bool gemma4_xmx_attn_family(const Gemma4Config& cfg) {
     return gemma4_is_e4b(cfg) || cfg.enable_moe;
 }
 
-// Default W4A16 16-bit digit-split XMX DPAS decode/verify path: enabled by default on dense non-E4B
-// Gemma-4 (e.g. 12B Dense) so M = 1 serial decode and M = 2..8 speculative verify run the exact same
-// integer-accumulated XMX DPAS path (bit-identical ndiff = 0, flat V(8)/V(1) scaling). E4B keeps its
-// existing MTP-activated path unless XE_G4_DEC_W4A8=1 is set; MoE keeps SIMT decode.
+// Default W4A16 16-bit digit-split XMX DPAS decode/verify path: enabled by default on dense Gemma-4
+// (12B and E4B) so M = 1 serial decode and M = 2..8 speculative verify run the exact same
+// integer-accumulated XMX DPAS path (bit-identical ndiff = 0, flat V(8)/V(1) scaling). The choice must not
+// depend on whether a drafter is loaded: the float M = 1 path differs from it by more than a greedy
+// near-tie, so a target-only launch and a drafter launch would give different text. XE_G4_DEC_W4A8=0
+// selects the float path for both; MoE keeps SIMT decode.
 inline bool gemma4_default_decode_w4a16_dpas(const Gemma4Config& cfg, bool decode_xmx) {
-    return decode_xmx && gemma4_is_dense(cfg) && !gemma4_is_e4b(cfg);
+    return decode_xmx && gemma4_is_dense(cfg);
 }
 
 // Narrow-N / tall-K split-K=8 WG_N=1 DPAS schedule (bit-identical to sk4 under exact int32 accumulation):
