@@ -989,6 +989,38 @@ void L0Runtime::event_host_sync(ze_event_handle_t ev) {
     ze_check(host_wait([ev](uint64_t ns) { return zeEventHostSynchronize(ev, ns); }), "zeEventHostSynchronize");
 }
 
+void L0Runtime::event_host_sync_spin(ze_event_handle_t ev, uint32_t spin_us) {
+    const HostScope prof(HostPhase::Sync);
+    if (!spin_sync_ || spin_us == 0) {
+        ze_check(zeEventHostSynchronize(ev, UINT64_MAX), "zeEventHostSynchronize");
+        return;
+    }
+    using clk = std::chrono::steady_clock;
+    const auto t0 = clk::now();
+    const auto spin_lim = std::chrono::microseconds(spin_us);
+    const auto yield_lim = std::chrono::microseconds(20000);
+    for (;;) {
+        for (int i = 0; i < 32; ++i) {
+            const ze_result_t r = zeEventQueryStatus(ev);
+            if (r != ZE_RESULT_NOT_READY) {
+                ze_check(r, "zeEventQueryStatus");
+                return;
+            }
+#if defined(__x86_64__) || defined(_M_X64)
+            _mm_pause();
+#endif
+        }
+        const auto waited = clk::now() - t0;
+        if (waited >= yield_lim) {
+            ze_check(zeEventHostSynchronize(ev, UINT64_MAX), "zeEventHostSynchronize");
+            return;
+        }
+        if (waited >= spin_lim) {
+            std::this_thread::yield();
+        }
+    }
+}
+
 void L0Runtime::copy_bcs(void* dst, const void* src, size_t bytes, ze_event_handle_t signal,
                          uint32_t wait_count, ze_event_handle_t* waits) {
     if (bytes == 0) throw std::runtime_error("copy_bcs of zero bytes cannot signal its event");

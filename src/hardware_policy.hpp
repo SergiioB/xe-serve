@@ -39,29 +39,14 @@
 #include <thread>
 #include <vector>
 
+#include "format_isa_policy.hpp"
+
 namespace xe2::hwpolicy {
 
 namespace fs = std::filesystem;
 
 // ---- CPU -------------------------------------------------------------------------------------------
 
-enum class CpuIsa { Scalar = 0, Avx2Fma = 1, Avx512 = 2, Avx512Bf16 = 3 };
-
-inline const char* cpu_isa_name(CpuIsa isa) noexcept {
-    switch (isa) {
-        case CpuIsa::Avx512Bf16: return "avx512+bf16/fp16";
-        case CpuIsa::Avx512:     return "avx512";
-        case CpuIsa::Avx2Fma:    return "avx2+fma";
-        default:                 return "scalar";
-    }
-}
-
-struct CpuInfo {
-    CpuIsa isa = CpuIsa::Scalar;
-    int logical_cores = 0;
-    int physical_cores = 0;   // 0 = unknown, estimated from logical in cpu_cold_cores()
-    uint64_t l3_bytes = 0;    // sum over distinct L3 instances (0 = unknown)
-};
 
 inline std::string trim_copy(std::string s) {
     auto ws = [](unsigned char c) { return std::isspace(c) != 0; };
@@ -94,15 +79,6 @@ inline uint64_t parse_cache_size(const std::string& raw) {
         else return 0;
     }
     return static_cast<uint64_t>(v) * mult;
-}
-
-inline CpuIsa classify_cpu_flags(const std::set<std::string>& flags) {
-    auto has = [&](const char* f) { return flags.count(f) != 0; };
-    if (has("avx512f") && has("avx512bw") && has("avx512vl")) {
-        return (has("avx512_bf16") || has("avx512_fp16")) ? CpuIsa::Avx512Bf16 : CpuIsa::Avx512;
-    }
-    if (has("avx2") && has("fma")) return CpuIsa::Avx2Fma;
-    return CpuIsa::Scalar;
 }
 
 inline CpuInfo detect_cpu(const std::string& proc_root = "/proc", const std::string& sys_root = "/sys") {
@@ -280,55 +256,17 @@ inline double nvme_read_roof_gbps(int gen, int width) noexcept {
 // ---- bandwidth model -------------------------------------------------------------------------------
 
 // Copy-engine ceiling measured for host->device expert uploads on a Gen5 x16 Pro B70 (~15 GB/s).
-// Narrower or slower links are limited by the link itself, so the estimate is min(link*0.8, ceiling).
+// pcie_link_raw_gbps accounts for line coding only; TLP/DLLP/DMA framing still costs real
+// throughput, so keep the measured 0.8 link-efficiency factor. Narrower or slower links are
+// limited by min(link * efficiency, ceiling).
 inline constexpr double kMeasuredBcsCeilingGbps = 15.0;
 inline constexpr double kBcsLinkEfficiency = 0.8;
-
-// EXL3 `mul1` decode throughput per physical core, GB/s of packed expert bytes. The AVX2+F16C path
-// measured ~5 GB/s on an 8-core AVX2 desktop (0.6 per core). The shipped CPU-cold kernels are AVX2
-// and scalar only, so AVX-512 hosts run the AVX2 path until an AVX-512 kernel lands.
-inline constexpr double kCpuColdGbpsPerCoreAvx2 = 0.6;
-inline constexpr double kCpuColdGbpsPerCoreScalar = 0.12;
-inline constexpr CpuIsa kCpuColdKernelMaxIsa = CpuIsa::Avx2Fma;
-inline constexpr int kCpuColdMaxWorkers = 64;
-inline constexpr double kMemBandwidthUsable = 0.8;     // share of measured read bandwidth the workers can use
-inline constexpr double kCpuAdvantageMargin = 1.25;    // auto needs CPU >= 1.25x BCS, so near-ties stay on PCIe
 inline constexpr uint64_t kHostHeadroomBytes = 4ULL << 30;
-
-inline CpuIsa cpu_cold_kernel_isa(CpuIsa host) noexcept {
-    return static_cast<int>(host) > static_cast<int>(kCpuColdKernelMaxIsa) ? kCpuColdKernelMaxIsa : host;
-}
-
-inline int cpu_cold_workers(const CpuInfo& cpu) noexcept {
-    int n = cpu.physical_cores > 0 ? cpu.physical_cores : std::max(1, cpu.logical_cores / 2);
-    return std::max(1, std::min(n, kCpuColdMaxWorkers));
-}
 
 inline double pcie_bcs_gbps(const GpuTopology& gpu) noexcept {
     // A virtual-bridge reading means the slot link was not found: treat it as unknown, never as 0.2 GB/s.
     const double raw = is_virtual_bridge_link(gpu.pcie_gt_s, gpu.pcie_width) ? 0.0 : pcie_link_raw_gbps(gpu.pcie_gt_s, gpu.pcie_width);
     return raw > 0.0 ? std::min(raw * kBcsLinkEfficiency, kMeasuredBcsCeilingGbps) : kMeasuredBcsCeilingGbps;
-}
-
-// Estimated CPU decode rate in GB/s of packed expert bytes, and where the number came from.
-struct CpuDecodeEstimate {
-    double gbps = 0.0;
-    std::string source;   // "cores" (model) | "cores+mem" (model capped by a measured read bandwidth)
-};
-
-inline CpuDecodeEstimate estimate_cpu_cold_gbps(const CpuInfo& cpu, double measured_host_read_gbps) {
-    const double per_core = cpu_cold_kernel_isa(cpu.isa) == CpuIsa::Scalar ? kCpuColdGbpsPerCoreScalar
-                                                                            : kCpuColdGbpsPerCoreAvx2;
-    CpuDecodeEstimate e;
-    e.gbps = per_core * static_cast<double>(cpu_cold_workers(cpu));
-    e.source = "cores";
-    if (measured_host_read_gbps > 0.0 && measured_host_read_gbps * kMemBandwidthUsable < e.gbps) {
-        e.gbps = measured_host_read_gbps * kMemBandwidthUsable;
-        e.source = "cores+mem";
-    } else if (measured_host_read_gbps > 0.0) {
-        e.source = "cores+mem";
-    }
-    return e;
 }
 
 inline const char* host_memory_tier_name(double measured_read_gbps) noexcept {
@@ -373,21 +311,6 @@ inline double measure_host_read_gbps(int threads, size_t total_bytes = 512ULL <<
 
 // ---- model profile and CPU-cold support ------------------------------------------------------------
 
-enum class ModelFormat { Unknown, XeBit, Exl3Mul1, Fp8, Mxfp4, Bf16, Int4, Nvfp4 };
-
-inline const char* model_format_name(ModelFormat f) noexcept {
-    switch (f) {
-        case ModelFormat::XeBit:    return "xebit";
-        case ModelFormat::Exl3Mul1: return "exl3-mul1";
-        case ModelFormat::Fp8:      return "fp8";
-        case ModelFormat::Mxfp4:    return "mxfp4";
-        case ModelFormat::Bf16:     return "bf16";
-        case ModelFormat::Int4:     return "int4";
-        case ModelFormat::Nvfp4:    return "nvfp4";
-        default:                    return "unknown";
-    }
-}
-
 enum class Engine { Other, Qwen4Moe, DeepSeekV41, GlmFlash, NemoChonk, MuseGlimmer };
 
 inline Engine engine_from_model_type(const std::string& t) noexcept {
@@ -414,7 +337,11 @@ struct ModelProfile {
     bool expert_offload = false;     // some routed experts live outside VRAM (cache, host tier, NVMe)
     uint64_t weights_bytes = 0;      // total checkpoint bytes, 0 = unknown
     uint64_t cold_expert_bytes = 0;  // expert bytes that do not fit in VRAM, 0 = unknown
+    uint64_t routed_expert_bytes = 0; // exact raw routed-expert checkpoint bytes, 0 = unknown
+    uint64_t ngram_sidecar_bytes = 0; // auto-discovered PLE table sidecar bytes, 0 = none/unknown
+    bool embedded_mtp = false;       // checkpoint config carries an embedded MTP block
     int exl3_expert_bits2 = 0;       // uniform expert bits2 when known, 0 = unknown / per layer
+    int cpu_cold_rows_per_expert = 1;  // rows sharing one cold expert stream; multi-row rates start at 4
 };
 
 enum class Support { No, PerLayer, Yes };
@@ -516,7 +443,7 @@ inline Decision resolve_cpu_cold(CpuColdRequest req, const Topology& t, const Mo
     Decision d;
     d.requested = req;
     d.format = cpu_cold_format_support(m);
-    const CpuDecodeEstimate est = estimate_cpu_cold_gbps(t.cpu, t.measured_host_read_gbps);
+    const CpuDecodeEstimate est = estimate_cpu_cold_gbps(t.cpu, t.measured_host_read_gbps, m.format, m.cpu_cold_rows_per_expert);
     d.cpu_gbps = est.gbps;
     d.bandwidth_source = est.source;
     d.pcie_bcs_gbps = pcie_bcs_gbps(t.gpu);
@@ -599,6 +526,64 @@ inline uint64_t gib(uint64_t bytes) { return bytes >> 30; }
 inline std::string host_cache_gb(const HostMemory& mem) {
     const uint64_t total_gib = gib(mem.total ? mem.total : mem.budget);
     return std::to_string(total_gib > 32 ? total_gib - 24 : std::max<uint64_t>(8, total_gib / 2));
+}
+
+// Exact raw routed-expert bytes from safetensors headers, without mapping shard payloads. The headers
+// are flat JSON objects; every expert tensor entry carries data_offsets. Malformed/truncated headers
+// make the advisory value unknown (0), while engine loading remains fail-closed elsewhere.
+inline uint64_t scan_safetensors_expert_bytes(const std::string& dir) {
+    uint64_t total = 0;
+    std::error_code ec;
+    for (const auto& ent : fs::directory_iterator(dir, ec)) {
+        if (ent.path().extension() != ".safetensors") continue;
+        std::ifstream f(ent.path(), std::ios::binary);
+        unsigned char le[8]{};
+        if (!f.read(reinterpret_cast<char*>(le), 8)) continue;
+        uint64_t n = 0;
+        for (int i = 0; i < 8; ++i) n |= uint64_t(le[i]) << (i * 8);
+        if (n == 0 || n > (256ULL << 20)) continue;
+        std::string h(n, '\0');
+        if (!f.read(h.data(), static_cast<std::streamsize>(n))) continue;
+        size_t pos = 0;
+        while ((pos = h.find("\"model.language_model.layers.", pos)) != std::string::npos) {
+            const size_t end = h.find('}', pos);
+            const size_t expert = h.find(".mlp.experts.", pos);
+            const size_t off = h.find("\"data_offsets\"", pos);
+            unsigned long long a = 0, b = 0;
+            if (expert != std::string::npos && (end == std::string::npos || expert < end) &&
+                off != std::string::npos && (end == std::string::npos || off < end) &&
+                std::sscanf(h.c_str() + off, "\"data_offsets\":[%llu,%llu]", &a, &b) == 2 && b > a) {
+                total += b - a;
+            }
+            if (end == std::string::npos) break;
+            pos = end + 1;
+        }
+    }
+    return total;
+}
+
+inline uint64_t ngram_sidecar_file_bytes(const std::string& dir) {
+    static const char* names[] = {"ngram_embedding.safetensors", "ngram_lm4_row160.bin", "ngram_int8_row160.bin",
+                                  "ngram_lm4.bin", "ngram_int8_row128.bin", "ngram_lm4_row128.bin", "ngram_bf16.bin",
+                                  "ngram_int4_had128.bin"};
+    std::error_code ec;
+    for (const char* n : names) {
+        const uint64_t z = fs::file_size(fs::path(dir) / n, ec);
+        if (!ec && z > 0) return z;
+        ec.clear();
+    }
+    return 0;
+}
+
+inline double ceil_tenth(double v) { return std::ceil(v * 10.0 - 1e-9) / 10.0; }
+
+// Host expert-tier ceiling for Flash-Next: 4 GiB on 16 GB-class machines, 16 GiB on 32 GB-class,
+// then total RAM minus max(12 GiB, 22%) so the OS and serving runtime keep real headroom.
+inline double flash180_host_cap_gib(uint64_t ram_gib) {
+    if (ram_gib <= 20) return 4.0;
+    if (ram_gib <= 40) return 16.0;
+    const double reserve = std::max(12.0, std::floor((double)ram_gib * 0.22));
+    return std::min(44.0, std::max(16.0, std::floor((double)ram_gib - reserve)));
 }
 
 // Rows follow the Quick Card Picker (Qwen4-35B-A3B) and the giant-MoE matrix in
@@ -740,40 +725,53 @@ inline Recommendation recommend(const Topology& t, const ModelProfile& m, const 
         return r;
     }
 
-    // Qwen3.8-Flash-Next 180B-class checkpoints are sized from the actual census rather than
-    // the 35B one-card recipe. A single 32 GB card keeps the dense spine resident and streams the
-    // routed experts through the RAM/NVMe cache; two cards use the pipeline census planner, which
-    // decides resident-vs-cache from the real per-layer bytes and device reserve.
+    // Qwen3.8-Flash-Next 180B: v0.19.0 zero-NVMe-stall recipes. Homogeneous 2x32 GB
+    // uses EP for decode; mixed cards stay on the capacity-aware pipeline planner.
     const bool flash180 = (m.model_type == "qwen4_exp" || m.model_type == "qwen4_exp_text");
     if (flash180) {
         r.model = "Qwen3.8-Flash-Next 180B";
         r.quant = m.format == ModelFormat::Exl3Mul1 ? "EXL3 mul1" : (m.format == ModelFormat::XeBit ? "XeBit3" : model_format_name(m.format));
-        const double weights_gib = m.weights_bytes ? (double)m.weights_bytes / (double)(1ULL << 30) : 0.0;
+        const bool large_ple = m.format == ModelFormat::Exl3Mul1 || m.ngram_sidecar_bytes >= (4ULL << 30);
+        const std::string nvme = large_ple ? " --ngram-residency nvme" : "";
+        const std::string mtp = m.embedded_mtp ? (gpus >= 2 ? " --mtp-k 2" : " --mtp-k 3") : "";
+        const std::string base = std::string(" --kv-quant k8v4 --max-seq 262144 --no-vision") + nvme;
+        auto gbstr = [](double v) { return v == std::floor(v) ? std::to_string((uint64_t)v) : fmt1(v); };
         std::string flags;
+        bool full_mirror1 = false;
         if (gpus >= 2) {
-            r.profile = "qwen38-flashnext-180b-2gpu-pp";
-            flags = " --pp auto --devices all --max-concurrent 1 --kv-quant k8v4 --max-seq 262144 --no-vision";
-            if (weights_gib > 0.0) {
-                std::ostringstream ns;
-                ns.setf(std::ios::fixed); ns << std::setprecision(1) << weights_gib;
-                r.notes.push_back("Checkpoint census is " + ns.str() + " GiB; --pp auto validates the resident/cached split against each card's reserve.");
+            const bool homogeneous_32 = gpus == 2 && vram >= 28;
+            r.profile = homogeneous_32 ? "qwen38-flashnext-180b-2gpu-ep" : "qwen38-flashnext-180b-2gpu-pp";
+            flags = homogeneous_32 ? " --ep 2 --devices all" : " --pp auto --devices all";
+            flags += mtp + base;
+            if (ram_gib >= 48) flags += " --prefix-cache-mb 2048";
+            if (homogeneous_32) {
+                r.notes.push_back("2x 32 GB is 100% VRAM-resident: --ep 2 is the max-decode default, --tp 2 is the max-prefill alternative, and --pp 2 / --pp auto is the max-context / mixed-rig alternative.");
+            } else {
+                r.notes.push_back("Heterogeneous or 3+ GPU rigs stay strictly on --pp auto --devices all; it capacity-weights uneven cards instead of symmetric EP/TP.");
             }
         } else {
             r.profile = "qwen38-flashnext-180b-32gb-cache";
-            flags = " --moe-cache-slots auto --moe-host-gb " + host_cache_gb(t.mem) +
-                    " --mtp-k 2 --kv-quant k8v4 --max-seq 262144 --no-vision";
-            if (weights_gib > 0.0 && vram > 0) {
-                const double cold_gib = weights_gib - 0.85 * (double)vram;
-                if (cold_gib > 0.0) {
-                    std::ostringstream ns;
-                    ns.setf(std::ios::fixed); ns << std::setprecision(1) << cold_gib;
-                    r.notes.push_back("About " + ns.str() + " GiB of routed experts are outside one 32 GB card; keep the host tier in RAM for best decode.");
-                }
+            double host = flash180_host_cap_gib(ram_gib);
+            double mirror = 0.0;
+            if (m.routed_expert_bytes) mirror = ceil_tenth((double)m.routed_expert_bytes / (double)(1ULL << 30));
+            const bool full_mirror = mirror > 0.0 && ram_gib >= 48 && mirror <= host + 1e-9;
+            full_mirror1 = full_mirror;
+            if (full_mirror) host = mirror;
+            flags = " --moe-cache-slots auto --moe-host-gb " + gbstr(host) + mtp + base;
+            if (full_mirror) flags += " --prefix-cache-mb 2048";
+            if (full_mirror) {
+                r.notes.push_back("NVMe PLE residency frees 18.23 GiB RAM, so --moe-host-gb " + gbstr(host) +
+                                  " pins the full routed-expert mirror; XE_MOE_CPU_COLD=1 is intentionally not recommended on this full-mirror recipe.");
+            } else {
+                r.notes.push_back("Tight-RAM zero-.xepk 3-tier streaming works out of the box: the capped host mirror stays in RAM and cold misses use direct raw-safetensors NVMe reads.");
+                if (ram_gib <= 20) r.notes.push_back("16 GB-class RAM caps --moe-host-gb at 4; 32 GB-class RAM caps it at 16.");
+                else if (ram_gib <= 40) r.notes.push_back("32 GB-class RAM caps --moe-host-gb at 16.");
             }
         }
-        if (flags.find("--moe-cache-slots") != std::string::npos) flags += cc;
+        if (!cc.empty() && cold.requested == CpuColdRequest::On && !full_mirror1 && flags.find("--moe-cache-slots") != std::string::npos) flags += cc;
         r.command = "xe-serve serve --model <model-dir>" + flags;
-        if (ram_gib < 64) r.notes.push_back("64 GiB host RAM is the practical minimum for the 180B expert cache plus the native PLE sidecar.");
+        if (large_ple) r.notes.push_back("--ngram-residency nvme keeps the EXL3 PLE table out of pinned RAM, freeing 18.23 GiB for the expert mirror and OS headroom.");
+        r.notes.push_back("Optional serving throughput: XE_GDN_SSTATE=bf16 halves 180B GDN state (108 -> 54 MiB/slot, saving 54 MiB/slot) and measured about +6.5% decode.");
         return r;
     }
 

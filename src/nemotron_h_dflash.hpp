@@ -4,7 +4,7 @@
 #pragma once
 #include "nemotron_h_dflash_config.hpp"
 #include "nemotron_h_model.hpp"
-#include "qwen4_model.hpp"
+#include "xe_core/linear_desc.hpp"
 
 #include <string>
 #include <vector>
@@ -59,11 +59,11 @@ private:
         void* post_attention_layernorm = nullptr;
         void* q_norm = nullptr;
         void* k_norm = nullptr;
-        Q4Linear qkv;      // INT8 VNNI [(Hq + 2 Hkv) * D, H]
-        Q4Linear kv;       // view of qkv's K|V rows (context projection)
-        Q4Linear o;        // [H, Hq * D]
-        Q4Linear gate_up;  // [2 I, H]
-        Q4Linear down;     // [H, I]
+        core::XeLinear qkv;      // INT8 VNNI [(Hq + 2 Hkv) * D, H]
+        core::XeLinear kv;       // view of qkv's K|V rows (context projection)
+        core::XeLinear o;        // [H, Hq * D]
+        core::XeLinear gate_up;  // [2 I, H]
+        core::XeLinear down;     // [H, I]
         void* k_cache = nullptr;  // BF16 [max_seq, Hkv, D]
         void* v_cache = nullptr;
     };
@@ -107,7 +107,7 @@ private:
 
     void load_weights(const std::string& draft_dir);
     void alloc_scratch();
-    void launch_proj(void* x, const Q4Linear& w, void* y, int B);
+    void launch_proj(void* x, const core::XeLinear& w, void* y, int B);
 };
 
 } // namespace xe2

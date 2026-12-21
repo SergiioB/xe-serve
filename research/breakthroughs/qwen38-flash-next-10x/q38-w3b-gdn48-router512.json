@@ -1,0 +1,180 @@
+{
+  "track": "Q38-W3-B",
+  "base_commit": "fd91e22f",
+  "branch": "perf/q38-w3b-gdn48-router512",
+  "model": "r0b0tlab/Qwen3.8-Flash-Next-EXL3-2.50bpw",
+  "geometry": {
+    "H": 2560,
+    "L": 48,
+    "L_gdn": 36,
+    "L_qsa": 12,
+    "gdn_Hk": 16,
+    "gdn_Hv": 48,
+    "num_experts": 512,
+    "top_k": 10
+  },
+  "hardware": {
+    "arch": "bmg_g31",
+    "device": "Intel Arc Pro B70",
+    "vram_reported_gib": 30.30,
+    "peak_bw_gbps": 608
+  },
+  "aot_0_spill": {
+    "qwen4_ops": {
+      "kernels": 147,
+      "bmg_g21_spills": 0,
+      "bmg_g31_spills": 0,
+      "aot_bytes": 5811200,
+      "spv_bytes": 2460660,
+      "fp64_caps": 0
+    },
+    "qwen4_ops_decode128": {
+      "kernels": 127,
+      "bmg_g21_spills": 0,
+      "bmg_g31_spills": 0,
+      "aot_bytes": 4751200,
+      "spv_bytes": 2140208,
+      "fp64_caps": 0
+    }
+  },
+  "cold_microbench": {
+    "router_e512_topk10": {
+      "weight_bytes": 2626560,
+      "ideal_us_608gbps": 4.32,
+      "rows": [
+        {"M": 1, "unfused_us": 14.32, "unfused_mbu_pct": 30.2, "fused_us": 9.89, "fused_mbu_pct": 43.7, "speedup": 1.45, "bad": 0},
+        {"M": 2, "unfused_us": 14.52, "unfused_mbu_pct": 29.7, "fused_us": 10.75, "fused_mbu_pct": 40.2, "speedup": 1.35, "bad": 0},
+        {"M": 3, "unfused_us": 15.66, "unfused_mbu_pct": 27.6, "fused_us": 11.04, "fused_mbu_pct": 39.1, "speedup": 1.42, "bad": 0},
+        {"M": 4, "unfused_us": 15.80, "unfused_mbu_pct": 27.3, "fused_us": 11.24, "fused_mbu_pct": 38.4, "speedup": 1.41, "bad": 0}
+      ],
+      "diagnostics_us": {
+        "empty_atomic_64wg": 4.90,
+        "empty_atomic_128wg": 6.55,
+        "empty_atomic_256wg": 9.86,
+        "gemv_w128_no_atomic": 6.99,
+        "topk10_gen_m1": 7.66,
+        "topk10_gen_m1_alt": 8.49,
+        "topk10_1sg_m1": 5.84,
+        "topk10_1sg_m4": 5.81,
+        "topk10_fast_1sg_m1": 3.49,
+        "topk10_fast_1sg_m4": 3.58
+      }
+    },
+    "gdn_core_m4": {
+      "rows": [
+        {"M": 1, "sstate": "fp32", "unfused_us": 20.83, "m4_us": 17.38, "mbu_pct": 64.2, "speedup": 1.20, "ybad": 0, "max_ulp": 0, "S_bad": 0},
+        {"M": 1, "sstate": "bf16", "unfused_us": 14.31, "m4_us": 10.94, "mbu_pct": 54.7, "speedup": 1.31, "ybad": 0, "max_ulp": 0, "S_bad": 0},
+        {"M": 2, "sstate": "fp32", "unfused_us": 22.17, "m4_us": 18.56, "mbu_pct": 60.1, "speedup": 1.19, "ybad": 0, "max_ulp": 0, "S_bad": 0},
+        {"M": 2, "sstate": "bf16", "unfused_us": 15.67, "m4_us": 12.33, "mbu_pct": 48.5, "speedup": 1.27, "ybad": 0, "max_ulp": 0, "S_bad": 0},
+        {"M": 3, "sstate": "fp32", "unfused_us": 23.04, "m4_us": 19.79, "mbu_pct": 56.4, "speedup": 1.16, "ybad": 0, "max_ulp": 0, "S_bad": 0},
+        {"M": 3, "sstate": "bf16", "unfused_us": 16.57, "m4_us": 13.80, "mbu_pct": 43.3, "speedup": 1.20, "ybad": 0, "max_ulp": 0, "S_bad": 0},
+        {"M": 4, "sstate": "fp32", "unfused_us": 24.05, "m4_us": 21.10, "mbu_pct": 52.9, "speedup": 1.14, "ybad": 0, "max_ulp": 0, "S_bad": 0},
+        {"M": 4, "sstate": "bf16", "unfused_us": 17.85, "m4_us": 15.38, "mbu_pct": 38.9, "speedup": 1.16, "ybad": 0, "max_ulp": 0, "S_bad": 0}
+      ],
+      "stream_ceiling_us": {
+        "stream_s32_48x512": 13.19,
+        "stream_s32_192x128": 13.21,
+        "stream_s16_48x512": 6.86,
+        "stream_s16_192x128": 6.87
+      }
+    },
+    "gdn_wy_hv48": {
+      "sub_cfg_sweep": [
+        {"M": 4096, "sub": 128, "fp32_ms": 1.53, "bf16s_ms": 1.80},
+        {"M": 4096, "sub": 256, "fp32_ms": 1.52, "bf16s_ms": 1.64},
+        {"M": 16384, "sub": 128, "fp32_ms": 6.10, "bf16s_ms": 7.16},
+        {"M": 16384, "sub": 256, "fp32_ms": 6.08, "bf16s_ms": 6.55}
+      ],
+      "wy_recur_v2_hw_bf16_pack_ab": {
+        "M": 16384,
+        "sub": 256,
+        "fp32_old_ms": 6.043,
+        "fp32_new_ms": 6.012,
+        "fp32_speedup": 1.005,
+        "bf16s_old_ms": 6.758,
+        "bf16s_new_ms": 6.771,
+        "bf16s_speedup": 0.998
+      }
+    },
+    "ple_baseline": {
+      "M1_key_us": 91.08,
+      "M1_key_mbu_pct": 94.7,
+      "M1_val_us": 24.72,
+      "M1_val_mbu_pct": 87.2,
+      "M4_key_us": 93.92,
+      "M4_key_mbu_pct": 91.8,
+      "M4_val_us": 25.47,
+      "M4_val_mbu_pct": 84.6
+    }
+  },
+  "live_1x_b70": {
+    "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "repeats": 3, "gen_tokens": 96},
+    "flags": "--moe-cache-slots auto --moe-host-gb 16 --kv-quant k8v4 --ngram-residency nvme --no-vision --max-seq 32768",
+    "non_qwen4_ops_stems": "pre-PR-#286 qwen4_exl3 stems identically in base and opt",
+    "plain_fp32": {
+      "slots": 17846,
+      "vram_gib": 25.64,
+      "base_median_tps": 50.28,
+      "base_runs_tps": [50.28, 57.58, 49.68],
+      "opt_median_tps": 51.86,
+      "opt_runs_tps": [51.86, 58.75, 46.82],
+      "delta_pct": 3.14,
+      "base_tier3_reads": 4454,
+      "base_tier3_ms": 3094,
+      "opt_tier3_reads": 4503,
+      "opt_tier3_ms": 3072,
+      "greedy_exact": true
+    },
+    "plain_bf16s": {
+      "slots": 17883,
+      "vram_gib": 25.69,
+      "slots_gained_vs_fp32": 37,
+      "base_median_tps": 53.57,
+      "base_runs_tps": [53.57, 59.63, 52.01],
+      "opt_median_tps": 54.55,
+      "opt_runs_tps": [52.31, 57.97, 54.55],
+      "delta_pct": 1.83,
+      "base_tier3_reads": 4303,
+      "base_tier3_ms": 2943,
+      "opt_tier3_reads": 4303,
+      "opt_tier3_ms": 2959,
+      "greedy_exact": true
+    },
+    "combined_fp32_base_to_bf16s_opt_pct": 8.49,
+    "ts_mbu_fp32": {
+      "decode_tokens": 31,
+      "hit_pct": 91.8,
+      "hits": "13667/14880",
+      "misses_per_tok": 39.13,
+      "router_topk_bf16": {
+        "layers": 48,
+        "launches_base": 2,
+        "launches_opt": 1,
+        "weight_bytes": 2626560,
+        "med_us_base": 15.18,
+        "med_us_opt": 11.65,
+        "mbu_pct_base": 28.4,
+        "mbu_pct_opt": 37.1,
+        "speedup": 1.304,
+        "tot_ms_base": 0.729,
+        "tot_ms_opt": 0.559,
+        "delta_ms_per_tok": -0.170
+      },
+      "route_wait_ms_base": 292.2,
+      "route_wait_ms_opt": 274.1
+    },
+    "mtp2_blocker": "Error: Fail-closed: EXL3 aux tensor 'mtp.layers.0.self_attn.indexer.index_qk_proj' missing from quantization_config.json"
+  },
+  "verification": {
+    "gpu_w3b_checks_passed": 13,
+    "gpu_w3b_checks_failed": 0,
+    "cpu_suites_passed": 209,
+    "cpu_suites_total": 209,
+    "cpu_suites_s": 331,
+    "audit_static": "PASS (all gates including SPDX 613 files and CI wiring 219/58/281)",
+    "test_kernel_manifest": "PASS (38 req / 4 opt, 686 gated, 1116 unique)",
+    "test_engine_parity_matrix": "PASS (10x7, 0 regressions)",
+    "test_kernel_spill_gate": "PASS"
+  },
+  "rollback_env_flags": ["XE_NO_ROUTER_E512_FUSE=1", "XE_NO_GDN_CORE_M4=1"]
+}

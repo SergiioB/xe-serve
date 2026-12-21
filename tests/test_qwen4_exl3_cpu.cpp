@@ -681,7 +681,7 @@ void test_exl3_cpu_cold_supertile_parity() {
     std::vector<uint16_t> x_bf16((size_t)2 * H);
     for (auto& v : x_bf16) v = exl3_f32_to_bf16_rtne(xdist(rng));
 
-    for (int bits2 : {4, 6, 8}) {
+    for (int bits2 : {4, 5, 6, 7, 8}) {
         std::vector<uint16_t> raw_g, su_g, sv_g, raw_u, su_u, sv_u, raw_d, su_d, sv_d;
         std::vector<uint32_t> pack_g, pack_u, pack_d;
         make_proj(H, I, bits2, raw_g, pack_g, su_g, sv_g);
@@ -713,18 +713,25 @@ void test_exl3_cpu_cold_supertile_parity() {
         cpu_cold_eval_exl3_expert_sync(CpuColdIsa::Scalar, x_bf16.data(), tk, I, H, y_scalar.data());
         cpu_cold_eval_exl3_expert_sync(CpuColdIsa::Auto,   x_bf16.data(), tk, I, H, y_auto.data());
 
-        double dot_ref = 0.0, na = 0.0, nb = 0.0, max_isa_diff = 0.0;
+        double dot_ref = 0.0, na = 0.0, nb = 0.0, se_isa = 0.0, ns_isa = 0.0, se_ref = 0.0;
         for (int c = 0; c < H; ++c) {
             const double rv = (double)rd[(size_t)c] * (double)tk.topk_w;
             const double av = (double)y_auto[(size_t)c];
             dot_ref += rv * av;
             na += rv * rv;
             nb += av * av;
-            max_isa_diff = std::max(max_isa_diff, std::fabs((double)y_scalar[(size_t)c] - av));
+            se_ref += (rv - av) * (rv - av);
+            const double sv = (double)y_scalar[(size_t)c];
+            se_isa += (sv - av) * (sv - av);
+            ns_isa += sv * sv;
         }
         const double cos_ref = dot_ref / std::sqrt(na * nb);
+        const double rel_l2_ref = std::sqrt(se_ref / na);
+        std::printf("  [exl3-cpucold] bits2=%d exact-ref cos=%.8f rel_l2=%.3e\n", bits2, cos_ref, rel_l2_ref);
         check(cos_ref > 0.9999, "EXL3 CPU-cold supertile expert vs exact FP32 cos > 0.9999");
-        check(max_isa_diff < 1e-3, "EXL3 CPU-cold scalar vs AVX2 parity");
+        check(rel_l2_ref < 5e-3, "EXL3 CPU-cold affine approximation vs exact FP32 rel_l2 < 5e-3");
+        check(std::sqrt(se_isa / std::max(ns_isa, 1e-30)) < 5e-3,
+              "EXL3 CPU-cold exact scalar vs affine AVX2 rel_l2 < 5e-3");
 
         CpuColdMoePool pool(4, H, I, CpuColdMoeMode::ExactW4A15, CpuColdIsa::Auto, 10);
         std::vector<uint16_t> out_pool((size_t)H, 0);
@@ -740,9 +747,15 @@ void test_exl3_cpu_cold_supertile_parity() {
         std::vector<uint16_t> out_pool2((size_t)2 * H, 0);
         pool.submit_async(x_bf16.data(), tks2, 2, nullptr, 2, I, H, out_pool2.data());
         pool.wait();
+        double se_batch = 0.0, na_batch = 0.0;
         for (int c = 0; c < H; ++c) {
-            check(out_pool2[(size_t)c] == out_pool[(size_t)c], "CpuColdMoePool 2-task row 0 match");
+            const double a = cpu_cold_bf16_to_f32(out_pool[(size_t)c]);
+            const double b = cpu_cold_bf16_to_f32(out_pool2[(size_t)c]);
+            se_batch += (a - b) * (a - b);
+            na_batch += a * a;
         }
+        check(std::sqrt(se_batch / std::max(na_batch, 1e-30)) < 5e-3,
+              "CpuColdMoePool 2-task row 0 affine batching consistency");
     }
 }
 

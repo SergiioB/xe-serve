@@ -1551,6 +1551,246 @@ kernel void dsv41_topk_sorted(const global float* score, const global uchar* kee
     for (int i = k + lid; i < out_k; i += 256) orow[i] = -1;
 }
 
+
+// ------------------------------------------------------------------------------------------------------------
+// 32-work-group exact radix top-k for long decode/verify rows. Same selection contract as dsv41_topk_sorted:
+// the k largest finite kept scores, ties to lower positions, emitted in ascending position order + offset.
+// Three 11/11/10-bit histogram passes split each row over 32 work-groups, followed by deterministic count and
+// scatter passes. meta[s*8 + 0..4] carries {prefix, pmask, tie_need, k, all}; hist rows are zeroed by every pick.
+// ------------------------------------------------------------------------------------------------------------
+#define DSV41_TK32_VALID(t, v) ((v) > -INFINITY && (!use_keep || kr[(t) / kb]))
+
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void dsv41_topk32_hist(const global float* score, const global uchar* keep, const global uint* meta,
+                              global uint* g_hist, const int Tc, const int score_stride,
+                              const int use_keep, const int keep_stride, const int keep_block,
+                              const int causal, const int ratio, const int pass) {
+    const int w = (int)get_group_id(0);
+    const int s = (int)get_group_id(1);
+    const int lid = (int)get_local_id(0);
+    const int lim = causal ? min(Tc, (causal + s) / ratio) : Tc;
+    const uint prefix = pass == 0 ? 0u : meta[(size_t)s * 8 + 0];
+    const uint pmask = pass == 0 ? 0u : meta[(size_t)s * 8 + 1];
+    if (pass > 0 && meta[(size_t)s * 8 + 4] != 0u) return;
+    const int n_bins = pass < 2 ? 2048 : 1024;
+    const int shift = pass == 0 ? 21 : (pass == 1 ? 10 : 0);
+    const uint bmask = (uint)(n_bins - 1);
+    local uint l_hist[2048];
+    for (int i = lid; i < n_bins; i += 256) l_hist[i] = 0u;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const int seg = (((lim + 31) >> 5) + 15) & ~15;
+    const int t_beg = min(lim, w * seg);
+    const int t_end = min(lim, t_beg + seg);
+    const global float* sr = score + (size_t)s * (size_t)score_stride;
+    const global uchar* kr = keep + (size_t)s * (size_t)keep_stride;
+    const int kb = keep_block > 0 ? keep_block : 1;
+    for (int t = t_beg + lid; t < t_end; t += 256) {
+        const float v = sr[t];
+        if (DSV41_TK32_VALID(t, v)) {
+            const uint key = dsv41_ord_key(v);
+            if ((key & pmask) == prefix) atomic_inc(&l_hist[(key >> shift) & bmask]);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    global uint* gh = g_hist + (size_t)s * 2048u;
+    for (int i = lid; i < n_bins; i += 256) {
+        const uint c = l_hist[i];
+        if (c) atomic_add(&gh[i], c);
+    }
+}
+
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void dsv41_topk32_pick(global uint* g_hist, global uint* meta, const int topk_cap, const int pass) {
+    const int s = (int)get_group_id(0);
+    const int lid = (int)get_local_id(0);
+    const int n_bins = pass < 2 ? 2048 : 1024;
+    const int shift = pass == 0 ? 21 : (pass == 1 ? 10 : 0);
+    const uint bmask = (uint)(n_bins - 1);
+    const int n_chunks = n_bins >> 8;
+    global uint* gh = g_hist + (size_t)s * 2048u;
+    global uint* mm = meta + (size_t)s * 8;
+    if (pass > 0 && mm[4] != 0u) return;
+
+    uint reg_v[8];
+    local uint chunk_sum[8];
+    local uint loc_h[256];
+    local uint pick[2];
+    local uint win_c_slm;
+    local uint need_rem_slm;
+    uint total_all = 0u;
+    for (int c = 0; c < n_chunks; ++c) {
+        const int b = (n_chunks - 1 - c) * 256 + lid;
+        const uint v = gh[b];
+        gh[b] = 0u;
+        reg_v[c] = v;
+        const uint cs = work_group_reduce_add(v);
+        if (lid == 0) chunk_sum[c] = cs;
+        total_all += cs;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (pass == 0) {
+        const uint k = (uint)min((uint)topk_cap, total_all);
+        const uint all = k == total_all ? 1u : 0u;
+        if (lid == 0) {
+            mm[0] = k == 0u ? 0xFFFFFFFFu : 0u;
+            mm[1] = 0u;
+            mm[2] = k;
+            mm[3] = k;
+            mm[4] = k == 0u ? 2u : all;
+        }
+        if (k == 0u || all) return;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const uint need = mm[2];
+    if (lid == 0) {
+        uint cum = 0u;
+        uint wc = (uint)(n_chunks - 1);
+        need_rem_slm = need;
+        for (int c = 0; c < n_chunks; ++c) {
+            const uint cs = chunk_sum[c];
+            if (cum + cs >= need) {
+                wc = (uint)c;
+                need_rem_slm = need - cum;
+                break;
+            }
+            cum += cs;
+        }
+        win_c_slm = wc;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int wc = (int)win_c_slm;
+    loc_h[lid] = reg_v[wc];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    dsv41_rs_pick(loc_h, pick, need_rem_slm);
+    if (lid == 0) {
+        const uint bin = (uint)(n_chunks - 1 - wc) * 256u + pick[0];
+        mm[0] |= bin << shift;
+        mm[1] |= bmask << shift;
+        mm[2] = need_rem_slm - pick[1];
+    }
+}
+
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void dsv41_topk32_wg_count(const global float* score, const global uchar* keep, const global uint* meta,
+                                  global int* wg_cnt, const int Tc, const int score_stride,
+                                  const int use_keep, const int keep_stride, const int keep_block,
+                                  const int causal, const int ratio) {
+    const int w = (int)get_group_id(0);
+    const int s = (int)get_group_id(1);
+    const int lid = (int)get_local_id(0);
+    const int lim = causal ? min(Tc, (causal + s) / ratio) : Tc;
+    const uint thr = meta[(size_t)s * 8 + 0];
+    const uint mstate = meta[(size_t)s * 8 + 4];
+    const int all = mstate == 1u ? 1 : 0;
+    const int empty = mstate == 2u ? 1 : 0;
+    const int seg = (((lim + 31) >> 5) + 15) & ~15;
+    const int t_beg = min(lim, w * seg);
+    const int t_end = min(lim, t_beg + seg);
+    const global float* sr = score + (size_t)s * (size_t)score_stride;
+    const global uchar* kr = keep + (size_t)s * (size_t)keep_stride;
+    const int kb = keep_block > 0 ? keep_block : 1;
+    int n_gt = 0, n_tie = 0;
+    for (int t = t_beg + lid; t < t_end; t += 256) {
+        const float v = sr[t];
+        if (DSV41_TK32_VALID(t, v)) {
+            const uint key = dsv41_ord_key(v);
+            n_gt += !empty && (all || key > thr);
+            n_tie += !empty && !all && key == thr;
+        }
+    }
+    n_gt = work_group_reduce_add(n_gt);
+    n_tie = work_group_reduce_add(n_tie);
+    if (lid == 0) {
+        wg_cnt[((size_t)s * 32 + w) * 2 + 0] = n_gt;
+        wg_cnt[((size_t)s * 32 + w) * 2 + 1] = n_tie;
+    }
+}
+
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void dsv41_topk32_wg_scatter(const global float* score, const global uchar* keep, const global uint* meta,
+                                    const global int* wg_cnt, global int* out,
+                                    const int Tc, const int score_stride, const int out_k,
+                                    const int use_keep, const int offset, const int keep_stride,
+                                    const int keep_block, const int causal, const int ratio) {
+    const int w = (int)get_group_id(0);
+    const int s = (int)get_group_id(1);
+    const int lid = (int)get_local_id(0);
+    const int sg = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int lim = causal ? min(Tc, (causal + s) / ratio) : Tc;
+    const uint thr = meta[(size_t)s * 8 + 0];
+    const uint mstate = meta[(size_t)s * 8 + 4];
+    const int all = mstate == 1u ? 1 : 0;
+    const int empty = mstate == 2u ? 1 : 0;
+    const int tie_take = all ? 0 : (int)meta[(size_t)s * 8 + 2];
+    const int k = (int)meta[(size_t)s * 8 + 3];
+    const global float* sr = score + (size_t)s * (size_t)score_stride;
+    const global uchar* kr = keep + (size_t)s * (size_t)keep_stride;
+    const int kb = keep_block > 0 ? keep_block : 1;
+    global int* orow = out + (size_t)s * (size_t)out_k;
+
+    int wg_gt_base = 0, wg_tie_base = 0;
+    for (int i = 0; i < w; ++i) {
+        wg_gt_base += wg_cnt[((size_t)s * 32 + i) * 2 + 0];
+        wg_tie_base += wg_cnt[((size_t)s * 32 + i) * 2 + 1];
+    }
+    const int w_seg = (((lim + 31) >> 5) + 15) & ~15;
+    const int w_beg = min(lim, w * w_seg);
+    const int w_end = min(lim, w_beg + w_seg);
+    const int w_len = w_end - w_beg;
+    const int s_seg = (((w_len + 15) >> 4) + 15) & ~15;
+    const int t_beg = min(w_end, w_beg + sg * s_seg);
+    const int t_end = min(w_end, t_beg + s_seg);
+
+    int n_gt = 0, n_tie = 0;
+    for (int t = t_beg + lane; t < t_end; t += SG) {
+        const float v = sr[t];
+        if (DSV41_TK32_VALID(t, v)) {
+            const uint key = dsv41_ord_key(v);
+            n_gt += !empty && (all || key > thr);
+            n_tie += !empty && !all && key == thr;
+        }
+    }
+    n_gt = sub_group_reduce_add(n_gt);
+    n_tie = sub_group_reduce_add(n_tie);
+    local int seg_cnt[2][16];
+    if (lane == 0) { seg_cnt[0][sg] = n_gt; seg_cnt[1][sg] = n_tie; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int gt_base = wg_gt_base, tie_base = wg_tie_base;
+    for (int i = 0; i < sg; ++i) { gt_base += seg_cnt[0][i]; tie_base += seg_cnt[1][i]; }
+    int written = gt_base + min(tie_base, tie_take);
+
+    for (int t0 = t_beg; t0 < t_end; t0 += SG) {
+        const int t = t0 + lane;
+        int is_gt = 0, is_tie = 0;
+        if (t < t_end) {
+            const float v = sr[t];
+            if (DSV41_TK32_VALID(t, v)) {
+                const uint key = dsv41_ord_key(v);
+                is_gt = !empty && (all || key > thr);
+                is_tie = !empty && !all && key == thr;
+            }
+        }
+        const int tie_rank = tie_base + sub_group_scan_exclusive_add(is_tie);
+        const int take = is_gt || (is_tie && tie_rank < tie_take);
+        const int slot = written + sub_group_scan_exclusive_add(take);
+        if (take) orow[slot] = t + offset;
+        written += sub_group_reduce_add(take);
+        tie_base += sub_group_reduce_add(is_tie);
+    }
+    if (w == 0) {
+        for (int i = k + lid; i < out_k; i += 256) orow[i] = -1;
+    }
+}
+#undef DSV41_TK32_VALID
+
 // ------------------------------------------------------------------------------------------------------------
 // Engram. Rows arrive from the host row store as fp8 codes [T, ncol, 256] + ue8m0 scales [T, ncol, 8];
 // dequantised to bf16 (exact), then the FP8 linear wkv runs, then gate + injection (Engram.forward):

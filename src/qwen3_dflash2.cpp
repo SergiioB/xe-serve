@@ -840,8 +840,9 @@ void Qwen3DFlash2Drafter::ingest_context(int pos0, int n_ctx, bool defer) {
     if (n_ctx <= 0) return;
     const int H = cfg_.hidden_size;
     const int fc_K = (int)cfg_.target_layer_ids.size() * H;
-    // The context KV is a ring of ring_cap_ positions. Only keep the trailing ring_cap_ rows.
-    const int skip = std::max(0, n_ctx - ring_cap_);
+    // The context KV ring holds at most ring_cap_ positions and attention reads at most sliding_window.
+    const int active_win = (cfg_.sliding_window > 0 && cfg_.sliding_window < ring_cap_) ? cfg_.sliding_window : ring_cap_;
+    const int skip = std::max(0, n_ctx - active_win);
     pos0 += skip;
     n_ctx -= skip;
 

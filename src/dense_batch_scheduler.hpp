@@ -316,6 +316,7 @@ class DenseBatchScheduler {
             }
             queue_stats_->start_end(ms_since(setup_begin, Clock::now()) / 1000.0);
             j->prefill_pos = j->stats.cached_tokens = (int)matched;
+            report_cache_read_tokens(j->req, (int)matched);
             if (prefix_cache_enabled_) {
                 j->stats.prefix_result = matched ? PrefixCacheResult::Live : PrefixCacheResult::Miss;
                 if (!matched) {

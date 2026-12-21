@@ -11,6 +11,7 @@
 #include "tokenizer.hpp"
 #include "version.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -55,7 +56,17 @@ struct GenerateRequest {
     int thinking_close_id = -1;
     // Tool requests on <think> families: the <tool_call> token, which also ends a reasoning block; -1 = none.
     int thinking_tool_call_id = -1;
+    // Anthropic Messages only: the request carries explicit cache_control breakpoints. The backend
+    // publishes the resolved prefix-hit length here as soon as admission/lookup knows it (-1 = unknown).
+    bool cache_control_present = false;
+    std::shared_ptr<std::atomic<int>> cache_read_tokens;
 };
+
+// Backends call this when prefix-cache lookup resolves. It is deliberately atomic: continuous
+// batching resolves on the GPU scheduler thread while the HTTP worker is already waiting for tokens.
+inline void report_cache_read_tokens(const GenerateRequest& req, int tokens) {
+    if (req.cache_read_tokens) req.cache_read_tokens->store(std::max(0, tokens), std::memory_order_release);
+}
 
 enum class PrefixCacheResult { Disabled, Live, Snapshot, Miss };
 

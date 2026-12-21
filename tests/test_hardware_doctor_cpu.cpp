@@ -90,8 +90,7 @@ struct GpuSpec {
     uint64_t temp_millic = 43000;
 };
 
-static void make_gpu(Fixture& f, const GpuSpec& spec) {
-    const fs::path pci = f.sys / "devices" / "pci0000:00" / spec.bdf;
+static void make_gpu_at_path(Fixture& f, const GpuSpec& spec, const fs::path& pci) {
     const fs::path carddir = pci / "drm" / spec.card;
     const fs::path conn = carddir / (spec.card + "-DP-1");
     fs::create_directories(conn);
@@ -127,6 +126,10 @@ static void make_gpu(Fixture& f, const GpuSpec& spec) {
     fs::create_symlink(pci, carddir / "device");
     fs::create_symlink(carddir, f.sys / "class" / "drm" / spec.card);
     fs::create_symlink(conn, f.sys / "class" / "drm" / (spec.card + "-DP-1"));
+}
+
+static void make_gpu(Fixture& f, const GpuSpec& spec) {
+    make_gpu_at_path(f, spec, f.sys / "devices" / "pci0000:00" / spec.bdf);
 }
 
 static void make_host_proc(Fixture& f, uint64_t total_gib, uint64_t avail_gib, uint64_t swap_gib, uint64_t max_map_count) {
@@ -413,6 +416,100 @@ static void test_human_badges() {
     check(colored.find("\x1b[33mWARN\x1b[0m") != std::string::npos, "TTY color WARN badge when enabled");
 }
 
+static void write_pcie_link_files(const fs::path& dir, const std::string& cur_speed, int cur_width,
+                                  const std::string& max_speed, int max_width) {
+    write_file(dir / "current_link_speed", cur_speed + "\n");
+    write_file(dir / "current_link_width", "x" + std::to_string(cur_width) + "\n");
+    write_file(dir / "max_link_speed", max_speed + "\n");
+    write_file(dir / "max_link_width", "x" + std::to_string(max_width) + "\n");
+}
+
+static void test_pcie_valid_unknown_and_malformed_speeds() {
+    check(parse_link_speed("16.0 GT/s PCIe") == 16.0, "valid Linux PCIe speed string parses to 16");
+    check(parse_link_speed("Unknown") == 0.0, "Unknown PCIe speed string parses to 0");
+    check(parse_link_speed("16.0 GT/s trailing-junk") == 0.0, "malformed PCIe speed string fails closed");
+
+    {
+        Fixture f("pcie-valid");
+        GpuSpec spec;
+        spec.cur_width = 8;
+        spec.max_width = 16;
+        make_gpu(f, spec);
+        const auto gpus = scan_intel_gpus(f.sys.string());
+        check(gpus.size() == 1, "valid PCIe fixture exposes one GPU");
+        const xe2::pcie::LinkTelemetry telemetry = xe2::pcie::read_pcie_link_telemetry(gpus[0].device_path);
+        check(telemetry.valid() && telemetry.source == xe2::pcie::LinkSource::Endpoint,
+              "valid endpoint telemetry is accepted at the endpoint");
+        const PcieLink link = read_pcie_link(gpus[0].device_path);
+        check(!link.via_bridge && link.cur_speed_s == "16.0 GT/s PCIe" && link.cur_width == 8,
+              "valid endpoint link is reported without a bridge");
+        const xe2::hwpolicy::GpuTopology topology = gpu_topology(gpus);
+        check(topology.pcie_gt_s == 16.0 && topology.pcie_width == 8,
+              "valid endpoint topology reports 16 GT/s x8");
+    }
+
+    {
+        Fixture f("pcie-unknown");
+        GpuSpec spec;
+        spec.cur_speed = "Unknown";
+        spec.cur_width = 8;
+        make_gpu(f, spec);
+        const auto gpus = scan_intel_gpus(f.sys.string());
+        check(gpus.size() == 1, "unknown PCIe fixture exposes one GPU");
+        const xe2::hwpolicy::GpuTopology topology = gpu_topology(gpus);
+        check(topology.pcie_gt_s == 0.0 && topology.pcie_width == 0,
+              "Unknown endpoint topology reports unknown speed and width");
+    }
+
+    {
+        Fixture f("pcie-malformed");
+        GpuSpec spec;
+        spec.cur_speed = "16.0 GT/s trailing-junk";
+        spec.cur_width = 8;
+        make_gpu(f, spec);
+        const auto gpus = scan_intel_gpus(f.sys.string());
+        check(gpus.size() == 1, "malformed PCIe fixture exposes one GPU");
+        const xe2::pcie::LinkTelemetry telemetry = xe2::pcie::read_pcie_link_telemetry(gpus[0].device_path);
+        check(!telemetry.valid(), "malformed endpoint telemetry is rejected");
+        const PcieLink link = read_pcie_link(gpus[0].device_path);
+        check(link.cur_speed_s.empty() && link.cur_width == 0,
+              "malformed endpoint link is not re-read or accepted");
+        const xe2::hwpolicy::GpuTopology topology = gpu_topology(gpus);
+        check(topology.pcie_gt_s == 0.0 && topology.pcie_width == 0,
+              "malformed endpoint topology reports zero speed and width, not 16 GT/s");
+    }
+}
+
+static void test_pcie_parent_bridge_resolution() {
+    Fixture f("pcie-bridge");
+    const fs::path top = f.sys / "devices" / "pci0000:00" / "0000:00:03.1";
+    const fs::path up = top / "0000:09:00.0";
+    const fs::path mid = up / "0000:0a:01.0";
+    const fs::path ep = mid / "0000:0b:00.0";
+    write_pcie_link_files(up, "16.0 GT/s PCIe", 8, "32.0 GT/s PCIe", 16);
+    write_pcie_link_files(mid, "2.5 GT/s PCIe", 1, "2.5 GT/s PCIe", 1);
+    GpuSpec spec;
+    spec.bdf = "0000:0b:00.0";
+    spec.cur_speed = "2.5 GT/s PCIe";
+    spec.max_speed = "2.5 GT/s PCIe";
+    spec.cur_width = 1;
+    spec.max_width = 1;
+    make_gpu_at_path(f, spec, ep);
+
+    const auto gpus = scan_intel_gpus(f.sys.string());
+    check(gpus.size() == 1, "bridged PCIe fixture exposes one GPU");
+    const xe2::pcie::LinkTelemetry telemetry = xe2::pcie::read_pcie_link_telemetry(gpus[0].device_path);
+    check(telemetry.valid() && telemetry.source == xe2::pcie::LinkSource::ParentBridge,
+          "Battlemage endpoint sentinel resolves through the parent bridge");
+    const PcieLink link = read_pcie_link(gpus[0].device_path);
+    check(link.via_bridge && link.cur_speed_s == "16.0 GT/s PCIe" && link.cur_width == 8 &&
+              link.max_speed_s == "32.0 GT/s PCIe" && link.max_width == 16,
+          "parent bridge link and capability are reported");
+    const xe2::hwpolicy::GpuTopology topology = gpu_topology(gpus);
+    check(topology.pcie_gt_s == 16.0 && topology.pcie_width == 8,
+          "bridged topology reports the parent slot link");
+}
+
 static void test_battlemage_pci_ids() {
     check(battlemage_arch(0xE202u) == "bmg_g21", "0xE202 classified as bmg_g21");
     check(battlemage_arch(0xE20Bu) == "bmg_g21", "0xE20B classified as bmg_g21");
@@ -432,6 +529,8 @@ int main() {
     test_degraded_missing_sysfs();
     test_json_escaping_and_schema();
     test_human_badges();
+    test_pcie_valid_unknown_and_malformed_speeds();
+    test_pcie_parent_bridge_resolution();
 
     if (g_fail != 0) {
         std::fprintf(stderr, "test_hardware_doctor_cpu: %d/%d checks failed\n", g_fail, g_checks);

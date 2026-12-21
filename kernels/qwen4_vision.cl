@@ -89,6 +89,9 @@ kernel void vis_layernorm_bf16(
     int sg   = lid >> 4;
     int lane = lid & 15;
     local float sg_buf[16];
+    // One slot per reduction result: the next pass writes its partial sums to sg_buf[] while slower
+    // sub-groups may still be reading the previous result, so a result must not live in sg_buf[0].
+    local float sg_res[2];
 
     global const ushort* xr = x + (long)row * D;
     global ushort*       yr = out + (long)row * D;
@@ -102,10 +105,10 @@ kernel void vis_layernorm_bf16(
     barrier(CLK_LOCAL_MEM_FENCE);
     if (sg == 0) {
         float t = sub_group_reduce_add(sg_buf[lane]);
-        if (lane == 0) sg_buf[0] = t / (float)D;
+        if (lane == 0) sg_res[0] = t / (float)D;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    float mean = sg_buf[0];
+    float mean = sg_res[0];
 
     float var_sum = 0.0f;
     for (int i = lid; i < D; i += 256) {
@@ -117,10 +120,10 @@ kernel void vis_layernorm_bf16(
     barrier(CLK_LOCAL_MEM_FENCE);
     if (sg == 0) {
         float t = sub_group_reduce_add(sg_buf[lane]);
-        if (lane == 0) sg_buf[0] = rsqrt(t / (float)D + eps);
+        if (lane == 0) sg_res[1] = rsqrt(t / (float)D + eps);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
-    float inv_std = sg_buf[0];
+    float inv_std = sg_res[1];
 
     for (int i = lid; i < D; i += 256) {
         float norm = (bf16_to_f32(xr[i]) - mean) * inv_std;
