@@ -8,6 +8,8 @@
 // CommandPipeline runtime concept and that the forward-declared handle types match ze_api.h.
 #include "xe_core/command_pipeline.hpp"
 #include "xe_core/draft_pipeline.hpp"
+#include "xe_core/engine_concepts.hpp"
+#include "xe_core/linear_desc.hpp"
 #include "xe_core/manifest_v2.hpp"
 #include "xe_core/step_graph_cache.hpp"
 #include "xe_core/vmem_pool.hpp"

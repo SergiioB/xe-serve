@@ -8,6 +8,7 @@
 
 #include "device_topology.hpp"
 #include "hardware_policy.hpp"
+#include "pcie_root_port_reader.hpp"
 #include "json_mini.hpp"
 #include "version.hpp"
 
@@ -396,10 +397,8 @@ inline bool connector_state_known(const std::string& sys_root, const std::string
 }
 
 inline double parse_link_speed(const std::string& s) {
-    std::istringstream is(s);
     double v = 0.0;
-    is >> v;
-    return is ? v : 0.0;
+    return xe2::pcie::parse_link_speed_gtps(s, v) ? v : 0.0;
 }
 
 inline int parse_link_width(const std::string& s) {
@@ -424,33 +423,25 @@ struct PcieLink {
     bool via_bridge = false;   // the values come from an upstream port, not the endpoint
 };
 
-inline PcieLink read_pcie_link_at(const fs::path& dir) {
-    PcieLink l;
-    l.cur_speed_s = read_trimmed(dir / "current_link_speed");
+inline void read_pcie_max_link_at(const fs::path& dir, PcieLink& l) {
     l.max_speed_s = read_trimmed(dir / "max_link_speed");
-    l.cur_width = parse_link_width(read_trimmed(dir / "current_link_width"));
     l.max_width = parse_link_width(read_trimmed(dir / "max_link_width"));
-    return l;
 }
 
 inline PcieLink read_pcie_link(const fs::path& device_path) {
-    PcieLink l = read_pcie_link_at(device_path);
-    const double max_speed = parse_link_speed(l.max_speed_s);
-    if (!hwpolicy::is_virtual_bridge_link(max_speed, l.max_width)) return l;
-    std::error_code ec;
-    fs::path p = fs::canonical(device_path, ec);
-    if (ec) return l;
-    for (int level = 0; level < 3; ++level) {
-        const fs::path parent = p.parent_path();
-        if (parent.empty() || parent == p) break;
-        p = parent;
-        PcieLink up = read_pcie_link_at(p);
-        const double up_speed = parse_link_speed(up.max_speed_s);
-        if (up.max_width == 0 && up_speed <= 0.0) break;   // left the PCI tree
-        if (!hwpolicy::is_virtual_bridge_link(up_speed, up.max_width)) {
-            up.via_bridge = true;
-            return up;
-        }
+    // Select the directory by negotiated *current* link state. The endpoint can expose the
+    // Battlemage low-power 2.5 GT/s x1 sentinel even when max_link_* truthfully describes the
+    // physical slot; judging the sentinel from max_link_* therefore misses exactly the case that
+    // needs the parent root/upstream port. pcie_root_port_reader walks PCI-function ancestors and
+    // fails closed if no non-sentinel current link exists.
+    const xe2::pcie::LinkTelemetry telemetry = xe2::pcie::read_pcie_link_telemetry(device_path);
+    const fs::path selected = telemetry.selected_path.empty() ? device_path : telemetry.selected_path;
+    PcieLink l;
+    read_pcie_max_link_at(selected, l);
+    if (telemetry.valid() && telemetry.source != xe2::pcie::LinkSource::EndpointSentinelUnresolved) {
+        l.cur_speed_s = telemetry.speed_text;
+        l.cur_width = telemetry.lanes;
+        l.via_bridge = telemetry.source == xe2::pcie::LinkSource::ParentBridge;
     }
     return l;
 }
@@ -835,6 +826,11 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
     for (const auto& ent : fs::directory_iterator(dir, ec)) {
         if (ent.path().extension() == ".safetensors") m.weights_bytes += fs::file_size(ent.path(), ec);
     }
+    m.routed_expert_bytes = hwpolicy::scan_safetensors_expert_bytes(dir); m.ngram_sidecar_bytes = hwpolicy::ngram_sidecar_file_bytes(dir);
+    const auto has_mtp = [](const JsonVal& v) {
+        return v.type == JsonVal::Object && (v.has("mtp") || (v.has("mtp_num_hidden_layers") && v.at("mtp_num_hidden_layers").as_int() > 0));
+    };
+    m.embedded_mtp = has_mtp(cfg) || (cfg.has("text_config") && has_mtp(cfg.at("text_config")));
     const uint64_t vram_total = gpu.vram_bytes * static_cast<uint64_t>(std::max(0, gpu.count));
     const uint64_t usable = vram_total / 100ULL * 85ULL;   // keep ~15% of VRAM for KV, scratch and activations
     if (m.moe && vram_total > 0 && m.weights_bytes > usable) {
@@ -1438,7 +1434,7 @@ inline Report collect_report(const Options& input_opts) {
                       "Run on an AVX2-or-newer x86-64 host to use --moe-cpu-cold.");
         } else {
             add_check(r, "cpu.isa", "cpu", Status::Pass, "CPU: " + cpu_line.str(),
-                      std::string("CPU-cold kernels run the ") + hwpolicy::cpu_isa_name(hwpolicy::cpu_cold_kernel_isa(topo.cpu.isa)) + " path.");
+                      std::string("CPU-cold kernels run the ") + hwpolicy::cpu_isa_name(topo.cpu.isa) + " path.");
         }
 
         if (topo.cpu.logical_cores > 0 && topo.cpu.isa != hwpolicy::CpuIsa::Scalar && topo.mem.budget > (3ULL << 30)) {
@@ -1572,7 +1568,7 @@ inline std::string policy_json(const PolicyReport& p) {
     std::string o;
     o += "  \"hardware\": {\n";
     o += "    \"cpu\": {\"isa\": " + json_escape(hwpolicy::cpu_isa_name(t.cpu.isa)) +
-         ", \"cpu_cold_kernel_isa\": " + json_escape(hwpolicy::cpu_isa_name(hwpolicy::cpu_cold_kernel_isa(t.cpu.isa))) +
+         ", \"cpu_cold_kernel_isa\": " + json_escape(hwpolicy::cpu_isa_name(t.cpu.isa)) +
          ", \"logical_cores\": " + std::to_string(t.cpu.logical_cores) +
          ", \"physical_cores\": " + std::to_string(t.cpu.physical_cores) +
          ", \"l3_mib\": " + std::to_string(t.cpu.l3_bytes >> 20) + "},\n";

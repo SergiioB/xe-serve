@@ -408,3 +408,165 @@ kernel void q4df_w4a4_dpas_k64(
         out[(long)(row + sg) * N + nb * 16 + lane] = xe2_f32_to_bf16_rne(sum);
     }
 }
+
+// ---------------------------------------------------------------------------
+// XeDraft-v2 opt-in L2-resident shortlist head (XE_DFLASH_L2_HEAD=1).
+// Split immutable static rows and per-slot dynamic ring rows, both INT4 g128.
+// The compact-slot tie-break is preserved through both reduction stages and
+// remapped to vocabulary ids only on the final write.
+// ---------------------------------------------------------------------------
+
+// Per-128-channel chunk reduction for one 8-row activation tile. row_base lets
+// the M=9..16 kernel reuse one SLM tile for rows [8..15] in the same launch.
+inline void xd2_head_part_row(float8 logits, local float* tile, const int m_count, const int row_base,
+                              const int chunk, const int n_chunks, const int total_v,
+                              global float* part_val, global int* part_idx) {
+    const int sg = get_sub_group_id(), lane = get_sub_group_local_id();
+    const int col = chunk * 128 + sg * 16 + lane;
+    for (int r = 0; r < m_count; ++r) {
+        tile[r * 128 + sg * 16 + lane] = (col < total_v && isfinite(logits[r])) ? logits[r] : -INFINITY;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg < m_count) {
+        float best = -INFINITY;
+        int idx = INT_MAX;
+        for (int s = 0; s < 8; ++s) {
+            float v = tile[sg * 128 + s * 16 + lane];
+            int id = chunk * 128 + s * 16 + lane;
+            #pragma unroll
+            for (int size = 2; size <= 16; size *= 2) {
+                #pragma unroll
+                for (int d = size / 2; d; d /= 2) {
+                    const float ov = sub_group_shuffle_xor(v, (uint)d);
+                    const int oi = sub_group_shuffle_xor(id, (uint)d);
+                    const int want_best = ((lane & d) == 0) ^ ((lane & size) != 0);
+                    if (want_best == q4df_better(ov, oi, v, id)) { v = ov; id = oi; }
+                }
+            }
+            q4df_tk16_merge_rev(&best, &idx, sub_group_shuffle(v, 15 - lane), sub_group_shuffle(id, 15 - lane), lane);
+        }
+        const long off = ((long)(row_base + sg) * n_chunks + chunk) * 16 + lane;
+        part_val[off] = best;
+        part_idx[off] = idx;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+
+inline void xd2_head_dot_w4(global const ushort* x, global const uint* w_static, global const float* sc_static,
+                            global const uint* w_ring, global const float* sc_ring,
+                            const int M, const int static_n, const int ring_n, const int K,
+                            const int two, float8* y0, float8* y1) {
+    const int chunk = get_group_id(0);
+    const int sg = get_sub_group_id();
+    const int nb = chunk * 8 + sg;
+    const int static_nb = static_n >> 4;
+    if (nb * 16 >= static_n + ring_n) return;
+    float8 unused = 0;
+    if (nb < static_nb) {
+        q4df_w4_dot(x, w_static, sc_static, M, K, nb, 0, 0, 1, two, y0, y1);
+    } else {
+        q4df_w4_dot(x, w_ring, sc_ring, M, K, nb - static_nb, 0, 0, 1, two, y0, y1);
+    }
+    (void)unused;
+}
+
+// BF16 x INT4 g128 shortlist head for M <= 8. static_n and ring_n must be
+// nonzero multiples of 16 and K a multiple of 128. Grid: (total_rows/128,1,1), local (128,1,1).
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void xedraft_v2_head_w4_top16_m8(
+    global const ushort* x, global const uint* w_static, global const float* sc_static,
+    global const uint* w_ring, global const float* sc_ring,
+    global float* part_val, global int* part_idx,
+    const int M, const int static_n, const int ring_n, const int K) {
+    float8 a = 0, unused = 0;
+    xd2_head_dot_w4(x, w_static, sc_static, w_ring, sc_ring, M, static_n, ring_n, K, 0, &a, &unused);
+    local float tile[8 * 128];
+    xd2_head_part_row(a, tile, M, 0, get_group_id(0), get_num_groups(0), static_n + ring_n, part_val, part_idx);
+}
+
+// Single-pass M = 9..16 variant: each unpacked INT4 weight tile feeds both
+// 8-row activation tiles, halving weight reads/unpacking versus two m8 calls.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void xedraft_v2_head_w4_top16_m16(
+    global const ushort* x, global const uint* w_static, global const float* sc_static,
+    global const uint* w_ring, global const float* sc_ring,
+    global float* part_val, global int* part_idx,
+    const int M, const int static_n, const int ring_n, const int K) {
+    float8 a0 = 0, a1 = 0;
+    xd2_head_dot_w4(x, w_static, sc_static, w_ring, sc_ring, M, static_n, ring_n, K, 1, &a0, &a1);
+    local float tile[8 * 128];
+    const int m0 = (M < 8) ? M : 8;
+    xd2_head_part_row(a0, tile, m0, 0, get_group_id(0), get_num_groups(0), static_n + ring_n, part_val, part_idx);
+    if (M > 8) {
+        xd2_head_part_row(a1, tile, M - 8, 8, get_group_id(0), get_num_groups(0), static_n + ring_n,
+                          part_val, part_idx);
+    }
+}
+
+// Merge the per-chunk sorted top-16 lists, remap the surviving compact slots to
+// vocabulary ids, and write out_stride entries per row. Only the first k_out
+// entries (k_out <= 16) are valid candidates; any remaining selector slots are
+// deterministic -inf padding with token id 0. Grid: (1,M,1), local (256,1,1).
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void xedraft_v2_head_top16_merge_remap(
+    global const float* part_val, global const int* part_idx,
+    global const int* ids_static, global const int* ids_ring,
+    global float* out_val, global int* out_vocab,
+    const int static_n, const int n_chunks, const int k_out, const int out_stride) {
+    local float s_v[8][16];
+    local int s_i[8][16];
+    const int lane = get_sub_group_local_id();
+    const int sg = get_sub_group_id();
+    const int m = get_group_id(1);
+    global const float* pv = part_val + (long)m * n_chunks * 16 + (15 - lane);
+    global const int* pi = part_idx + (long)m * n_chunks * 16 + (15 - lane);
+
+    float lv = -INFINITY;
+    int li = INT_MAX;
+    for (int c0 = sg; c0 < n_chunks; c0 += 16 * 8) {
+        float bv[8];
+        int bi[8];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int c = c0 + 16 * r;
+            bv[r] = (c < n_chunks) ? pv[(long)c * 16] : -INFINITY;
+            bi[r] = (c < n_chunks) ? pi[(long)c * 16] : INT_MAX;
+        }
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (q4df_better(sub_group_broadcast(bv[r], 15), sub_group_broadcast(bi[r], 15),
+                            sub_group_broadcast(lv, 15), sub_group_broadcast(li, 15))) {
+                q4df_tk16_merge_rev(&lv, &li, bv[r], bi[r], lane);
+            }
+        }
+    }
+    for (int step = 1; step < 16; step <<= 1) {
+        if ((sg & (2 * step - 1)) == step) {
+            s_v[sg >> 1][lane] = lv;
+            s_i[sg >> 1][lane] = li;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if ((sg & (2 * step - 1)) == 0) {
+            const int src = (sg + step) >> 1;
+            q4df_tk16_merge_rev(&lv, &li, s_v[src][15 - lane], s_i[src][15 - lane], lane);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (sg == 0) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int p = 4 * lane + j;
+            const int sp = p & 15;
+            const float sv = sub_group_shuffle(lv, (uint)sp);
+            const int si = sub_group_shuffle(li, (uint)sp);
+            if (p < out_stride) {
+                const bool valid = (p < k_out) && (sv > -INFINITY) && (si != INT_MAX);
+                int vocab_id = 0;
+                if (valid) vocab_id = (si < static_n) ? ids_static[si] : ids_ring[si - static_n];
+                out_val[(long)m * out_stride + p] = valid ? sv : -INFINITY;
+                out_vocab[(long)m * out_stride + p] = vocab_id;
+            }
+        }
+    }
+}

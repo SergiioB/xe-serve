@@ -41,6 +41,7 @@ namespace xe2 {
 struct MoeLoad {
     int32_t key = -1;   // layer * E + expert
     int32_t slot = -1;
+    int32_t evicted_key = -1;   // previous resident displaced from `slot`, or -1 if slot was free/probation
 };
 
 struct MoeWave {
@@ -51,7 +52,7 @@ struct MoeWave {
 };
 
 struct MoeDecodePlan {
-    static constexpr int kMaxPairs = 64;
+    static constexpr int kMaxPairs = 128; // matches Q4_GRP_PAIRS_MAX (M=8 * top_k=16)
     int32_t slot_ids[kMaxPairs];   // slot per routed pair, in router order
     int n_pairs = 0;
     int n_distinct = 0;            // distinct experts of this step
@@ -89,6 +90,13 @@ inline bool qwen4_parse_prefill_stream(const char* value) {
     throw std::runtime_error(std::string("Fail-closed: XE_QWEN4_PREFILL_STREAM must be 0 or 1 (got '") + value + "')");
 }
 
+// XE_NO_PREFILL_FREQ_RESIDENCY: unset/empty/0 enables frequency-guided prefill residency; 1 rolls back.
+inline bool qwen4_parse_prefill_freq_residency(const char* v) {
+    if (!v || !*v || (v[0] == '0' && !v[1])) return true;
+    if (v[0] == '1' && !v[1]) return false;
+    throw std::runtime_error(std::string("Fail-closed: XE_NO_PREFILL_FREQ_RESIDENCY must be 0 or 1 (got '") + v + "')");
+}
+
 // Probation (tail-streaming) slots carved from a class slab sized S. Two banks of at most W slots let every prefill
 // miss wave run in its parity bank and reuse the same slots two waves later with a fence; decode/verify streams
 // low-frequency misses through the same window without evicting a persistent resident. Never takes the pool below
@@ -115,9 +123,11 @@ public:
     // pool [0, S - prob_slots) keeps the same policy minimum as before. prefill_stream enables the zero-Belady prefill
     // ordering and end trim; promote_min >= 1 turns on the decode LFU victim gate (0 keeps the legacy LRU policy).
     MoeResidency(int L, int E, int S, int W, bool global, int float_slots = -1, bool rrip = false,
-                 int prob_slots = 0, bool prefill_stream = false, int promote_min = 0)
+                 int prob_slots = 0, bool prefill_stream = false, int promote_min = 0,
+                 bool prefill_freq_residency = true)
         : L_(L), E_(E), S_(S), W_(W), global_(global), prob_slots_(prob_slots),
-          prefill_stream_(prefill_stream), promote_min_(promote_min), rrip_(rrip) {
+          prefill_stream_(prefill_stream), prefill_freq_residency_(prefill_stream && prefill_freq_residency),
+          promote_min_(promote_min), rrip_(rrip) {
         if (rrip && !global) throw std::invalid_argument("MoeResidency: rrip replacement needs the global pool");
         if (L < 1 || E < 1 || S < 1 || W < 1) throw std::invalid_argument("MoeResidency: L, E, S, W must be >= 1");
         if (prob_slots < 0 || prob_slots >= S) throw std::invalid_argument("MoeResidency: prob_slots must be in [0, S)");
@@ -182,6 +192,8 @@ public:
     int persistent_slots() const { return active_; }
     int probation_slots() const { return prob_slots_; }
     bool prefill_stream() const { return prefill_stream_; }
+    bool prefill_freq_residency() const { return prefill_freq_residency_; }
+    void set_prefill_freq_residency(bool on) { prefill_freq_residency_ = on; }
     int promote_min() const { return promote_min_; }
 
     // Durable LFU frequency table (accepted hits only; verify/draft rows commit through the journal below).
@@ -329,7 +341,7 @@ public:
     bool resident(int layer, int expert) const { return slot_of(layer, expert) >= 0; }
     const MoeResidencyStats& stats() const { return stats_; }
 
-    // Decode / verify step: P = M * top_k routed pairs (P <= 64). Hits are pinned first, then every miss takes a victim
+    // Decode / verify step: P = M * top_k routed pairs (P <= 128). Hits are pinned first, then every miss takes a victim
     // that is not pinned. The caller issues plan.loads, uploads plan.slot_ids and runs the routed kernels on slot ids.
     // count_hits: decode passes true (durable LFU hits); verify / draft passes false so rejected rows are committed
     // later through the route journal (journal_entries / journal_clear) only for accepted rows.
@@ -342,7 +354,8 @@ public:
     MoeDecodePlan route_decode_partial(int layer, const int32_t* ids, const uint8_t* skip_pair, int P, int top_k,
                                        uint64_t clock, bool count_hits = true) {
         check_call(layer, ids, P, top_k);
-        if (P > MoeDecodePlan::kMaxPairs) throw std::invalid_argument("MoeResidency::route_decode: more than 64 routed pairs");
+        if (P > MoeDecodePlan::kMaxPairs)
+            throw std::invalid_argument("MoeResidency::route_decode: more than " + std::to_string(MoeDecodePlan::kMaxPairs) + " routed pairs");
         ++epoch_;
         prob_used_ = 0;
         uniq_.clear();
@@ -392,11 +405,12 @@ public:
             bool persistent = (s >= 0);
             if (s < 0) {
                 bool streamed = false;
+                int32_t evicted = -1;
                 if (promote_min_ >= 1 && !rrip_) {
-                    s = decode_miss_slot_lfu(layer, key, count_hits, streamed);
+                    s = decode_miss_slot_lfu(layer, key, count_hits, streamed, &evicted);
                     persistent = !streamed;
                 } else {
-                    s = rrip_ ? rrip_victim() : decode_victim(layer);
+                    s = rrip_ ? rrip_victim(&evicted) : decode_victim(layer, &evicted);
                     assign(layer, key, s);
                     if (rrip_) r_link(s, kRripIns);
                     persistent = true;
@@ -404,7 +418,7 @@ public:
                 if (persistent) {
                     pin_[s] = epoch_;
                 }
-                plan.loads.push_back({key, s});
+                plan.loads.push_back({key, s, evicted});
                 ++stats_.dec_misses;
                 if (count_hits) note_hit_key(key);
                 else journal_record(key, row_mask_of(e));
@@ -464,7 +478,13 @@ public:
             if (s >= 0) hits_.push_back(e); else miss_.push_back(e);
         }
         const int n_tokens = P / top_k;
-        stable_sort_by_last(miss_, n_tokens);
+        if (prefill_freq_residency_) {
+            std::sort(miss_.begin(), miss_.end(), [&](int32_t a, int32_t b) {
+                return cnt_[a] != cnt_[b] ? cnt_[a] > cnt_[b] : (last_[a] != last_[b] ? last_[a] > last_[b] : a < b);
+            });
+        } else {
+            stable_sort_by_last(miss_, n_tokens);
+        }
         stable_sort_by_last(hits_, n_tokens);
         MoePrefillPlan plan;
         plan.n_hits = (int)hits_.size();
@@ -558,22 +578,25 @@ public:
                     }
                     // (c) recycle one of this plan's own earlier persistent miss slots (zero warm-resident eviction).
                     if (s < 0) {
-                        int pick = -1, pick_ref = -1;
-                        size_t pick_idx = 0;
+                        int pick = -1, pick_ref = -1, pick_cnt = INT32_MAX; size_t pick_idx = 0; bool pick_safe = false;
                         for (size_t oi = 0; oi < plan_order_.size(); ++oi) {
                             const int cand = plan_order_[oi];
                             if (ref_epoch_[cand] != epoch_ || ref_wave_[cand] < 1) continue;
                             const int ref = ref_wave_[cand];
-                            if (ref <= j - 2) { pick = cand; pick_ref = ref; pick_idx = oi; break; }
-                            if (ref <= j - 1 && pick < 0) { pick = cand; pick_ref = ref; pick_idx = oi; }
+                            if (ref > j - 1) continue;
+                            const bool safe = (ref <= j - 2);
+                            if (!prefill_freq_residency_) {
+                                if (safe) { pick = cand; pick_ref = ref; pick_idx = oi; break; }
+                                if (pick < 0) { pick = cand; pick_ref = ref; pick_idx = oi; }
+                            } else if (const int c = cnt_[(size_t)(key_of_[cand] % E_)];
+                                       pick < 0 || (safe && !pick_safe) ||
+                                       (safe == pick_safe && (c < pick_cnt || (c == pick_cnt && ltok_[cand] < ltok_[pick])))) {
+                                pick = cand; pick_ref = ref; pick_idx = oi; pick_cnt = c; pick_safe = safe;
+                            }
                         }
                         if (pick >= 0) {
-                            plan_order_.erase(plan_order_.begin() + (ptrdiff_t)pick_idx);
-                            unlink(pick);
-                            disown(pick);
-                            s = pick;
-                            fence = std::max(fence, pick_ref);
-                            ++stats_.pre_same_slot;
+                            plan_order_.erase(plan_order_.begin() + (ptrdiff_t)pick_idx); unlink(pick); disown(pick);
+                            s = pick; fence = std::max(fence, pick_ref); ++stats_.pre_same_slot;
                         }
                     }
                     // (d) bounded LFU-protected fallback: the coldest-frequency warm resident among the scanned window.
@@ -644,24 +667,24 @@ public:
             // newest tail experts stay resident when the layer's quota has room; a short prompt tail is the last thing
             // decode is likely to need.
             stream_slots_.clear();
-            for (int s = head_[layer]; s >= 0; s = next_[s]) {
+            for (int s = head_[layer]; s >= 0; s = next_[s])
                 if (ref_epoch_[s] == epoch_ && ref_wave_[s] >= 1) stream_slots_.push_back(s);
+            if (prefill_freq_residency_ && stream_slots_.size() > 1) {
+                std::sort(stream_slots_.begin(), stream_slots_.end(), [&](int32_t a, int32_t b) {
+                    const int ea = key_of_[a] % E_, eb = key_of_[b] % E_;
+                    return cnt_[ea] != cnt_[eb] ? cnt_[ea] < cnt_[eb] : (ltok_[a] != ltok_[b] ? ltok_[a] < ltok_[b] : ea < eb);
+                });
             }
             size_t si = 0;
             while (owned_[layer] > target || (int)free_.size() < F_) {
                 if (si < stream_slots_.size()) {
                     const int s = stream_slots_[si++];
-                    if (key_of_[s] >= 0) {
-                        unlink(s);
-                        disown(s);
-                        free_.push_back(s);
-                    }
+                    if (key_of_[s] >= 0) { unlink(s); disown(s); free_.push_back(s); }
                 } else {
-                    const int s = head_[layer];
+                    int s = head_[layer];
                     if (s < 0) break;
-                    unlink(s);
-                    disown(s);
-                    free_.push_back(s);
+                    if (prefill_freq_residency_) s = coldest_from_head(s, 32);
+                    unlink(s); disown(s); free_.push_back(s);
                 }
             }
             stats_.pre_tail_kept += (uint64_t)(stream_slots_.size() - si);
@@ -840,11 +863,12 @@ private:
         if (lv > 0) { r_unlink(s); r_link(s, lv - 1); }
     }
     // Oldest unpinned slot of level M. None: age every slot so the highest level that holds an unpinned slot becomes M.
-    int rrip_victim() {
+    int rrip_victim(int32_t* out_evicted = nullptr) {
+        if (out_evicted) *out_evicted = -1;
         if (!free_.empty()) { const int s = free_.back(); free_.pop_back(); return s; }
         for (int round = 0; round < 2; ++round) {
             for (int s = rhead_[ring_of(kRripM)]; s >= 0; s = rnext_[s]) {
-                if (pin_[s] != epoch_) { unlink(s); disown(s); return s; }
+                if (pin_[s] != epoch_) { if (out_evicted) *out_evicted = key_of_[s]; unlink(s); disown(s); return s; }
             }
             int mx = -1;
             for (int lv = kRripM - 1; lv >= 0 && mx < 0; --lv) {
@@ -859,7 +883,8 @@ private:
     // LFU decode/verify victim: scans a bounded window of unpinned persistent slots and picks the lowest-frequency
     // candidate (ties broken by oldest stamp), refusing any candidate hotter than max_victim_freq. Returns -1 when no
     // slot in the window qualifies (the caller then streams through a probation slot or falls back unconditionally).
-    int decode_victim_lfu(int layer, uint16_t max_victim_freq) {
+    int decode_victim_lfu(int layer, uint16_t max_victim_freq, int32_t* out_evicted = nullptr) {
+        if (out_evicted) *out_evicted = -1;
         if (max_victim_freq == 0u) return -1;   // free slots only; the caller already checked the free list
         int best = -1;
         uint16_t best_f = 0;
@@ -897,6 +922,7 @@ private:
             }
         }
         if (best < 0) return -1;
+        if (out_evicted) *out_evicted = key_of_[best];
         unlink(best);
         disown(best);
         return best;
@@ -909,8 +935,9 @@ private:
     //      evicts a 100-hit resident);
     //   3) otherwise the expert streams into a probation slot (zero persistent evictions) when the window has room;
     //   4) the window is full: unconditional lowest-frequency victim so the step still completes.
-    int decode_miss_slot_lfu(int layer, int32_t key, bool count_hits, bool& streamed) {
+    int decode_miss_slot_lfu(int layer, int32_t key, bool count_hits, bool& streamed, int32_t* out_evicted = nullptr) {
         streamed = false;
+        if (out_evicted) *out_evicted = -1;
         if (!free_.empty()) {
             const int s = free_.back();
             free_.pop_back();
@@ -921,7 +948,7 @@ private:
         const int f_after = std::min<int>(65000, (int)freq_[(size_t)key] + (count_hits ? 1 : 0));
         if (f_after >= promote_min_) {
             const uint16_t max_vf = (uint16_t)std::max(1, f_after - (promote_min_ - 1));
-            int s = decode_victim_lfu(layer, max_vf);
+            int s = decode_victim_lfu(layer, max_vf, out_evicted);
             if (s >= 0) {
                 assign(layer, key, s);
                 ++stats_.dec_lfu_evictions;
@@ -934,7 +961,7 @@ private:
             ++stats_.dec_streamed;
             return s;
         }
-        int s = decode_victim_lfu(layer, 65535u);
+        int s = decode_victim_lfu(layer, 65535u, out_evicted);
         if (s < 0) {
             throw std::runtime_error("Fail-closed: MoE cache has no evictable slot for a decode step (S=" + std::to_string(S_) + ")");
         }
@@ -944,7 +971,8 @@ private:
     }
 
     // Decode victim: a slot that carries no key and is on no list.
-    int decode_victim(int layer) {
+    int decode_victim(int layer, int32_t* out_evicted = nullptr) {
+        if (out_evicted) *out_evicted = -1;
         if (global_) {
             if (!free_.empty()) { const int s = free_.back(); free_.pop_back(); return s; }
             int best = -1;
@@ -955,6 +983,7 @@ private:
             }
             if (best < 0) throw std::runtime_error("Fail-closed: MoE cache has no evictable slot for a decode step (S=" + std::to_string(S_) + ")");
             const int s = head_[best];
+            if (out_evicted) *out_evicted = key_of_[s];
             unlink(s);
             disown(s);
             return s;
@@ -965,25 +994,31 @@ private:
             throw std::runtime_error("Fail-closed: MoE cache layer " + std::to_string(layer) + " has no evictable slot for a decode step (quota " +
                                      std::to_string(quota_) + ")");
         }
+        if (out_evicted) *out_evicted = key_of_[h];
         unlink(h);
         disown(h);
         return h;
     }
 
-    // Prefill step 0: move one idle slot from another layer to the free list. Over-quota layers first, global LRU order.
+    // Lowest-frequency slot in the first `limit` entries starting at `head` (ties keep oldest/earliest).
+    int coldest_from_head(int head, int limit) const {
+        int best = head; uint16_t bf = freq_[(size_t)key_of_[head]];
+        for (int c = 1, s = next_[head]; c < limit && s >= 0; ++c, s = next_[s])
+            if (const uint16_t f = freq_[(size_t)key_of_[s]]; f < bf) { bf = f; best = s; }
+        return best;
+    }
+
+    // Prefill step 0: move one idle slot from another layer to the free list (over-quota first, LRU + low-freq scan).
     bool evict_for_float(int layer) {
-        int best = -1;
-        bool best_over = false;
+        int best = -1; bool best_over = false;
         for (int m = 0; m < L_; ++m) {
             if (m == layer || head_[m] < 0) continue;
             const bool over = owned_[m] > quota_;
-            if (best < 0 || (over && !best_over) || (over == best_over && stamp_[head_[m]] < stamp_[head_[best]])) { best = m; best_over = over; }
+            const int cand = prefill_freq_residency_ ? coldest_from_head(head_[m], 8) : head_[m];
+            if (best < 0 || (over && !best_over) || (over == best_over && stamp_[cand] < stamp_[best])) { best = cand; best_over = over; }
         }
         if (best < 0) return false;
-        const int s = head_[best];
-        unlink(s);
-        disown(s);
-        free_.push_back(s);
+        unlink(best); disown(best); free_.push_back(best);
         return true;
     }
 
@@ -1002,6 +1037,7 @@ private:
     bool global_;
     int prob_slots_ = 0;               // probation (tail-streaming) slots [active_, S_) shared across layers
     bool prefill_stream_ = false;      // zero-Belady prefill ordering + end trim + LFU fallback
+    bool prefill_freq_residency_ = false; // frequency-first prefill admission + tail trimming (XE_NO_PREFILL_FREQ_RESIDENCY=1 rollback)
     int promote_min_ = 0;              // decode LFU promotion gate (0 = legacy LRU/RRIP policy)
     std::vector<uint16_t> freq_;       // per key [L*E]: accepted-hit frequency (saturates at 65000, periodic decay)
     uint64_t freq_ops_ = 0;

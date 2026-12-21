@@ -34,7 +34,7 @@ def check(name, ok, detail=""):
 
 
 def write_safetensors(path, tensors):
-    dtype_size = {"I32": 4, "U16": 2, "F32": 4, "I8": 1, "BF16": 2}
+    dtype_size = {"I32": 4, "U16": 2, "I16": 2, "F32": 4, "F16": 2, "I8": 1, "BF16": 2}
     header = {}
     off = 0
     for name, (dtype, shape) in tensors.items():
@@ -198,6 +198,81 @@ def main():
               and payload.get("warnings") == []
               and payload.get("rung") != "High",
               cli.stderr)
+
+        # Synthetic qwen4_exp EXL3 checkpoint: rank-2 ngram trellis rows are PLE table payloads
+        # (not weight trellises), embedded MTP is a sidecar, and the routed/spine split feeds fit output.
+        q38 = tmp / "qwen38_180b_exl3"
+        q38.mkdir()
+        write_safetensors(q38 / "model-00001-of-00001.safetensors", {
+            "model.language_model.layers.0.mlp.experts.0.gate_proj.trellis": ("I16", (160, 4, 4)),
+            "model.language_model.layers.0.self_attn.q_proj.trellis": ("I16", (160, 4, 4)),
+            "mtp.fc_hidden.trellis": ("I16", (160, 2, 4)),
+            "model.visual.blocks.0.attn.qkv.weight": ("BF16", (8, 8)),
+        })
+        write_safetensors(q38 / "ngram_embedding.safetensors", {
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.trellis": ("I16", (2, 31)),
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.trellis": ("I16", (2, 31)),
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.head_bias": ("F16", (16, 160)),
+        })
+        # Inject metadata by rewriting the compact test header.
+        npath = q38 / "ngram_embedding.safetensors"
+        raw = npath.read_bytes()
+        hlen = struct.unpack("<Q", raw[:8])[0]
+        hdr = json.loads(raw[8:8 + hlen])
+        hdr["__metadata__"] = {
+            "format": "exl3_ngram_trellis", "version": "1", "K": "3", "codebook": "mul1",
+            "row_dim": "160", "rows": "4", "shard_rows": "2",
+        }
+        h2 = json.dumps(hdr).encode()
+        npath.write_bytes(struct.pack("<Q", len(h2)) + h2 + raw[8 + hlen:])
+        (q38 / "config.json").write_text(json.dumps({
+            "model_type": "qwen4_exp",
+            "text_config": {
+                "model_type": "qwen4_exp_text",
+                "max_position_embeddings": 262144,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "num_hidden_layers": 4,
+                "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+                "num_experts": 512,
+            },
+        }))
+        (q38 / "quantization_config.json").write_text(json.dumps({
+            "quant_method": "exl3", "bits": 2.52, "head_bits": 6, "mtp_bits": 4,
+            "codebook": "mul1", "tensor_storage": {},
+        }))
+        qinfo = xe_census.parse_safetensors_dir(q38)
+        check("qwen4_exp exl3_ngram_trellis row_dim=160 shards validate as PLE sidecar",
+              qinfo["quantization"]["ngram_rows"] == 4
+              and qinfo["categories"]["ple_table"]["params"] >= 640
+              and "mtp" in qinfo["categories"] and "routed_moe" in qinfo["categories"])
+        qcli = subprocess.run([sys.executable, str(REPO / "tools" / "xe_census.py"), str(q38), "--json"],
+                              capture_output=True, text=True)
+        qpayload = json.loads(qcli.stdout) if qcli.returncode == 0 else {}
+        qfit = qpayload.get("qwen4_exp_fit") or {}
+        check("qwen4_exp census reports spine/routed split and 1x/2x B70 fit modes",
+              qcli.returncode == 0
+              and qpayload.get("spine_gib") is not None
+              and qpayload.get("routed_experts_gib") is not None
+              and {m.get("mode") for m in qfit.get("modes", [])}
+                  == {"1x_b70_host_mirror", "2x_b70_ep2", "2x_b70_pp2", "2x_b70_tp2"}
+              and all("--kv-quant k8v4" in m.get("command", "") for m in qfit.get("modes", []))
+              and "--ngram-residency nvme" in qfit["modes"][0]["command"],
+              qcli.stderr)
+
+        bad_ngram = tmp / "bad_ngram"
+        bad_ngram.mkdir()
+        for f in q38.iterdir():
+            if f.is_file():
+                (bad_ngram / f.name).write_bytes(f.read_bytes())
+        raw = (bad_ngram / "ngram_embedding.safetensors").read_bytes()
+        hlen = struct.unpack("<Q", raw[:8])[0]
+        hdr = json.loads(raw[8:8 + hlen])
+        hdr["__metadata__"]["K"] = "4"
+        h2 = json.dumps(hdr).encode()
+        (bad_ngram / "ngram_embedding.safetensors").write_bytes(struct.pack("<Q", len(h2)) + h2 + raw[8 + hlen:])
+        expect_raises("wrong exl3_ngram_trellis row words fail closed",
+                      lambda: xe_census.parse_safetensors_dir(bad_ngram), "exl3_ngram_trellis")
 
     print("FAILED" if failures else "ALL PASS")
     return 1 if failures else 0
