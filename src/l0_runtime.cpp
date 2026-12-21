@@ -14,6 +14,54 @@
 
 namespace xe2 {
 
+static uint64_t query_device_vram_bytes(ze_device_handle_t dev, uint64_t* out_kmd_usable = nullptr,
+                                        uint32_t* out_mem_cnt = nullptr) {
+    if (out_kmd_usable) *out_kmd_usable = 0;
+    if (out_mem_cnt) *out_mem_cnt = 0;
+    uint32_t mc = 0;
+    ze_result_t zr = zeDeviceGetMemoryProperties(dev, &mc, nullptr);
+    if (zr != ZE_RESULT_SUCCESS || mc == 0) {
+        if (zr != ZE_RESULT_SUCCESS) {
+            std::fprintf(stderr, "[L0] Warning: zeDeviceGetMemoryProperties(count) failed (code 0x%x)\n",
+                         static_cast<unsigned>(zr));
+        }
+        return 0;
+    }
+    std::vector<ze_device_memory_properties_t> mp(mc);
+#ifdef ZE_STRUCTURE_TYPE_DEVICE_MEMORY_EXT_PROPERTIES
+    std::vector<ze_device_memory_ext_properties_t> ext(mc);
+    for (uint32_t i = 0; i < mc; ++i) {
+        mp[i] = {};
+        mp[i].stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES;
+        ext[i] = {};
+        ext[i].stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_EXT_PROPERTIES;
+        mp[i].pNext = &ext[i];
+    }
+#else
+    for (uint32_t i = 0; i < mc; ++i) {
+        mp[i] = {};
+        mp[i].stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES;
+    }
+#endif
+    zr = zeDeviceGetMemoryProperties(dev, &mc, mp.data());
+    if (zr != ZE_RESULT_SUCCESS) {
+        std::fprintf(stderr, "[L0] Warning: zeDeviceGetMemoryProperties failed (code 0x%x)\n",
+                     static_cast<unsigned>(zr));
+        return 0;
+    }
+    uint64_t total = 0;
+    uint64_t kmd_usable = 0;
+    for (uint32_t i = 0; i < mc; ++i) {
+        total += mp[i].totalSize;
+#ifdef ZE_STRUCTURE_TYPE_DEVICE_MEMORY_EXT_PROPERTIES
+        kmd_usable += ext[i].physicalSize;
+#endif
+    }
+    if (out_kmd_usable) *out_kmd_usable = kmd_usable;
+    if (out_mem_cnt) *out_mem_cnt = mc;
+    return total;
+}
+
 void L0Runtime::list_devices() {
     ze_result_t zr = zeInit(ZE_INIT_FLAG_GPU_ONLY);
     if (zr != ZE_RESULT_SUCCESS) {
@@ -47,19 +95,25 @@ void L0Runtime::list_devices() {
             const char* arch = "spirv-jit";
             if ((ip_major == 20 && ip_minor == 1) || (props.deviceId & 0xFFF0u) == 0xE200u || (props.deviceId & 0xFFF0u) == 0xE210u) arch = "bmg_g21";
             else if ((ip_major == 20 && ip_minor == 2) || (props.deviceId & 0xFFF0u) == 0xE220u) arch = "bmg_g31";
-            uint64_t vram = 0;
-            uint32_t mc = 0;
-            zeDeviceGetMemoryProperties(dev, &mc, nullptr);
-            if (mc > 0) {
-                std::vector<ze_device_memory_properties_t> mp(mc);
-                for (auto& m : mp) m.stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES;
-                zeDeviceGetMemoryProperties(dev, &mc, mp.data());
-                vram = mp[0].totalSize;
+            uint64_t kmd_usable = 0;
+            uint64_t vram = query_device_vram_bytes(dev, &kmd_usable);
+            if (kmd_usable > vram) {
+                std::printf("  [%d] %s | pci=0x%04x | ip=%u.%u.%u | arch=%s | VRAM=%.2f GiB (KMD usable=%.2f GiB)\n",
+                            idx++, props.name, props.deviceId,
+                            ip_major, ip_minor, ip_ext.ipVersion & 0x3FFFu,
+                            arch, vram / 1073741824.0, kmd_usable / 1073741824.0);
+            } else {
+                std::printf("  [%d] %s | pci=0x%04x | ip=%u.%u.%u | arch=%s | VRAM=%.2f GiB\n",
+                            idx++, props.name, props.deviceId,
+                            ip_major, ip_minor, ip_ext.ipVersion & 0x3FFFu,
+                            arch, vram / 1073741824.0);
             }
-            std::printf("  [%d] %s | pci=0x%04x | ip=%u.%u.%u | arch=%s | VRAM=%.2f GiB\n",
-                        idx++, props.name, props.deviceId,
-                        ip_major, ip_minor, ip_ext.ipVersion & 0x3FFFu,
-                        arch, vram / 1073741824.0);
+            if (is_legacy_95pct_neo_runtime(vram, kmd_usable, props.deviceId)) {
+                const uint64_t rec = estimated_98pct_recovery_bytes(vram, kmd_usable);
+                std::printf("      Hint: Level Zero reports ~95%% of VRAM (Intel compute-runtime < 26.44). "
+                            "Upgrade intel-compute-runtime >= 26.44.40734.8 to recover ~%.2f GiB.\n",
+                            rec / 1073741824.0);
+            }
         }
     }
     if (idx == 0) {
@@ -92,15 +146,7 @@ std::vector<L0Runtime::GpuDeviceInfo> L0Runtime::probe_devices() {
             std::string arch = "spirv-jit";
             if ((ip_major == 20 && ip_minor == 1) || (props.deviceId & 0xFFF0u) == 0xE200u || (props.deviceId & 0xFFF0u) == 0xE210u) arch = "bmg_g21";
             else if ((ip_major == 20 && ip_minor == 2) || (props.deviceId & 0xFFF0u) == 0xE220u) arch = "bmg_g31";
-            uint64_t vram = 0;
-            uint32_t mc = 0;
-            if (zeDeviceGetMemoryProperties(dev, &mc, nullptr) == ZE_RESULT_SUCCESS && mc > 0) {
-                std::vector<ze_device_memory_properties_t> mp(mc);
-                for (auto& m : mp) m.stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES;
-                if (zeDeviceGetMemoryProperties(dev, &mc, mp.data()) == ZE_RESULT_SUCCESS) {
-                    vram = mp[0].totalSize;
-                }
-            }
+            uint64_t vram = query_device_vram_bytes(dev);
             out.push_back(GpuDeviceInfo{props.name, vram, props.deviceId, arch});
         }
     }
@@ -210,14 +256,7 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
         arch_tag_.clear(); // Unknown Intel Xe stepping -> portable SPIR-V JIT fallback
     }
 
-    uint32_t mem_cnt = 0;
-    zeDeviceGetMemoryProperties(device_, &mem_cnt, nullptr);
-    if (mem_cnt > 0) {
-        std::vector<ze_device_memory_properties_t> mp(mem_cnt);
-        for (auto& m : mp) m.stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES;
-        zeDeviceGetMemoryProperties(device_, &mem_cnt, mp.data());
-        total_vram_bytes_ = mp[0].totalSize;
-    }
+    total_vram_bytes_ = query_device_vram_bytes(device_, &kmd_usable_vram_bytes_);
     // Strict cap parsing: a set-but-empty or unparsable XE_VRAM_CAP_GIB stops startup instead of silently
     // leaving VRAM uncapped (the old atof() turned "", "abc" and "nan" into 0.0 and "8x" into 8.0, and
     // an out-of-range value such as "1e30" was an out-of-range float->uint64 conversion).
@@ -238,6 +277,29 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
                 (ip_version_ >> 22) & 0x3FFu, (ip_version_ >> 14) & 0xFFu, ip_version_ & 0x3FFFu,
                 arch_tag_.empty() ? "spirv-jit" : arch_tag_.c_str(),
                 total_vram_bytes_ / 1073741824.0);
+    if (!vram_capped_ && total_vram_bytes_ > 0) {
+        const uint64_t reserve = vram_reserve_bytes();
+        const uint64_t allocatable = vram_allocatable_bytes(total_vram_bytes_, reserve);
+        if (kmd_usable_vram_bytes_ > total_vram_bytes_) {
+            const double pct = 100.0 * static_cast<double>(total_vram_bytes_) /
+                               static_cast<double>(kmd_usable_vram_bytes_);
+            std::printf("[L0] Device %d: VRAM accounting: KMD usable=%.2f GiB, L0 reported=%.2f GiB (%.1f%%), "
+                        "maxAlloc=%.2f GiB, xe-serve reserve=%.2f GiB -> %.2f GiB allocatable\n",
+                        device_idx,
+                        kmd_usable_vram_bytes_ / 1073741824.0,
+                        total_vram_bytes_ / 1073741824.0,
+                        pct,
+                        max_alloc_bytes_ / 1073741824.0,
+                        reserve / 1073741824.0,
+                        allocatable / 1073741824.0);
+        }
+        if (is_legacy_95pct_neo_runtime(total_vram_bytes_, kmd_usable_vram_bytes_, device_id_)) {
+            const uint64_t rec = estimated_98pct_recovery_bytes(total_vram_bytes_, kmd_usable_vram_bytes_);
+            std::printf("[L0] Device %d: Hint: Level Zero reports ~95%% of VRAM (Intel compute-runtime < 26.44). "
+                        "Upgrade intel-compute-runtime >= 26.44.40734.8 to recover ~%.2f GiB.\n",
+                        device_idx, rec / 1073741824.0);
+        }
+    }
     std::printf("[L0] Device %d: uncompressed policy=%s, compression-hints extension=%s\n", device_idx,
                 uncompressed_policy_ == UncompressedPolicy::Peer ? "peer" :
                 (uncompressed_policy_ == UncompressedPolicy::All ? "all" : "none"),

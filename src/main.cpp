@@ -9390,7 +9390,7 @@ static std::vector<MainTopologyDevice> discover_topology_devices() {
                 std::vector<ze_device_memory_properties_t> mp(mc);
                 for (auto& m : mp) m.stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES;
                 xe2::ze_check(zeDeviceGetMemoryProperties(dev, &mc, mp.data()), "zeDeviceGetMemoryProperties");
-                vram = mp[0].totalSize;
+                for (uint32_t i = 0; i < mc; ++i) vram += mp[i].totalSize;
             }
             MainTopologyDevice d;
             d.topo.index = (int)out.size();
@@ -11697,9 +11697,8 @@ static int run_main(int argc, char** original_argv) {
         if (expert_vram_slots > 0) po.model.expert_vram_slots = expert_vram_slots;
         po.model.host_tier_disabled = moe_host_off;
         po.model.moe_hot_profile = moe_cache.hot_profile;
-        if (!vram_reserve_arg.empty() || std::getenv("XE_VRAM_RESERVE_MB") != nullptr) {
-            po.model.vram_reserve_bytes = xe2::vram_reserve_bytes();
-        }
+        // NemoChonk reads xe2::vram_reserve_bytes() directly; po.model.vram_reserve_bytes holds extra
+        // caller-managed headroom (such as the vision encoder) so --vram-reserve-mb is never double-counted.
         const xe2::NemoChonkConfig nc_cfg = xe2::NemoChonkConfig::from_dir(model_dir);
         const bool nc_no_mtp = xe2::env_flag_on("XE_NO_MTP") || (mtp_k_set && mtp_k == 0);
         const int nc_mtp_k = nc_no_mtp ? 0 : (mtp_k_set ? mtp_k : (nc_cfg.has_mtp ? std::min(nc_cfg.mtp_depth, xe2::kNemoChonkMtpMaxK) : 0));

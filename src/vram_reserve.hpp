@@ -44,6 +44,54 @@ inline uint64_t vram_reserve_kv_pool_bytes(uint64_t total_vram_bytes) {
     return vram_reserve_bytes();
 }
 
+inline uint64_t vram_allocatable_bytes(uint64_t total_vram_bytes, uint64_t reserve_bytes) {
+    return (total_vram_bytes > reserve_bytes) ? (total_vram_bytes - reserve_bytes) : 0ULL;
+}
+
+// Detect Intel compute-runtime < 26.44 on Linux xe, which scales Level Zero totalSize to 95%
+// of KMD usable VRAM instead of 98% (commit a9797c6e3cc8).
+inline bool is_legacy_95pct_neo_runtime(uint64_t l0_total_bytes, uint64_t kmd_usable_bytes,
+                                        uint32_t pci_device_id = 0) {
+    if (l0_total_bytes == 0) return false;
+    if (kmd_usable_bytes > l0_total_bytes) {
+        return (static_cast<double>(l0_total_bytes) / static_cast<double>(kmd_usable_bytes)) < 0.965;
+    }
+    // Older NEO (< 26.44) leaves ze_device_memory_ext_properties_t.physicalSize == 0.
+    // Match known Battlemage SKUs in their non-ECC 95% band (below the 98% midpoint).
+    const uint32_t fam = pci_device_id & 0xFFF0u;
+    if (fam == 0xE220u) {
+        // 32 GiB Arc Pro B65 / B70: 95% ~= 30.30 GiB, 98% ~= 31.25 GiB (ECC is ~28 GiB).
+        return l0_total_bytes >= (29ULL << 30) && l0_total_bytes < (31500ULL << 20);
+    }
+    if (pci_device_id == 0xE211u) {
+        // 24 GiB Arc Pro B60: 95% ~= 22.71 GiB, 98% ~= 23.43 GiB.
+        return l0_total_bytes >= (22ULL << 30) && l0_total_bytes < (23600ULL << 20);
+    }
+    if (pci_device_id == 0xE212u) {
+        // 16 GiB Arc Pro B50: 95% ~= 15.14 GiB, 98% ~= 15.62 GiB.
+        return l0_total_bytes >= (14800ULL << 20) && l0_total_bytes < (15750ULL << 20);
+    }
+    if (pci_device_id == 0xE20Bu) {
+        // 12 GiB Arc B580: 95% ~= 11.33 GiB, 98% ~= 11.69 GiB.
+        return l0_total_bytes >= (11ULL << 30) && l0_total_bytes < (11780ULL << 20);
+    }
+    return false;
+}
+
+inline uint64_t estimated_98pct_recovery_bytes(uint64_t l0_total_bytes, uint64_t kmd_usable_bytes) {
+    if (l0_total_bytes == 0) return 0ULL;
+    const uint64_t target = (kmd_usable_bytes > l0_total_bytes)
+        ? static_cast<uint64_t>(static_cast<double>(kmd_usable_bytes) * 0.98)
+        : static_cast<uint64_t>(static_cast<double>(l0_total_bytes) * (0.98 / 0.95));
+    return (target > l0_total_bytes) ? (target - l0_total_bytes) : 0ULL;
+}
+
+inline uint64_t nemochonk_effective_reserve_bytes(uint64_t scratch_only_bytes,
+                                                  uint64_t runtime_reserve_bytes,
+                                                  uint64_t extra_reserve_bytes) {
+    return scratch_only_bytes + runtime_reserve_bytes + extra_reserve_bytes;
+}
+
 inline uint64_t parse_vram_reserve_mb(const std::string& text, const std::string& source) {
     const std::string what = source + " must be an integer in 128..16384 MiB";
     if (text.empty()) throw std::runtime_error(what + " (got an empty value)");

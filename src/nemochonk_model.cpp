@@ -8489,9 +8489,8 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
         }
         // Account explicitly for the Level-Zero driver reserve (vram_reserve_bytes()) plus EXL3
         // prefill scratch (default 3-tier chunk M=2048 needs ~0.9 GiB on Nano / ~1.3 GiB on Flash).
-        const uint64_t exl3_driver_res = std::max(vram_reserve_bytes(), opt.vram_reserve_bytes);
         const uint64_t exl3_scratch_res = (cfg.dim >= 4096) ? (1536ULL << 20) : (1152ULL << 20);
-        const uint64_t exl3_res = exl3_driver_res + exl3_scratch_res;
+        const uint64_t exl3_res = xe2::nemochonk_effective_reserve_bytes(exl3_scratch_res, xe2::vram_reserve_bytes(), opt.vram_reserve_bytes);
         const uint64_t avail_exl3 = (rt.total_vram_bytes_ > used_now + exl3_res)
                                         ? (rt.total_vram_bytes_ - used_now - exl3_res) : 0ULL;
         all_resident = (opt.expert_vram_slots <= 0) && (avail_exl3 >= exl3_total_bytes);
@@ -8605,15 +8604,18 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
         const size_t w2_b = L * (I / 2), w2s_b = L * (I / 32);
         const size_t one_exp_b = w1_b + w1s_b + w2_b + w2s_b;
         const uint64_t all_experts_bytes = (uint64_t)stage_moe_layers * (uint64_t)local_E * (uint64_t)one_exp_b;
-        // Account for L0Runtime's 1.00 GiB driver reserve PLUS bounded 2048-strip 3-tier scratch (+ extra s_wide_u/lat for 64K)
-        const uint64_t tier_res = (opt.max_seq_len > 36864) ? (2944ULL << 20) : (2368ULL << 20);
-        const uint64_t scratch_reserve = ((cfg.dim >= 4096) ? tier_res : (1664ULL << 20)) + opt.vram_reserve_bytes;
+        // Pure 2048-strip 3-tier scratch (+ extra s_wide_u/lat for 64K); L0Runtime's driver reserve is added
+        // once from xe2::vram_reserve_bytes() alongside any caller-supplied extra reserve (e.g. vision).
+        const uint64_t tier_scratch = (opt.max_seq_len > 36864) ? (1920ULL << 20) : (1344ULL << 20);
+        const uint64_t dense_scratch = (cfg.dim >= 4096) ? tier_scratch : (640ULL << 20);
+        const uint64_t runtime_reserve = xe2::vram_reserve_bytes();
+        const uint64_t scratch_reserve = xe2::nemochonk_effective_reserve_bytes(dense_scratch, runtime_reserve, opt.vram_reserve_bytes);
         const uint64_t avail_vram = (rt.total_vram_bytes_ > used_now + scratch_reserve)
                                         ? (rt.total_vram_bytes_ - used_now - scratch_reserve) : 0ULL;
         all_resident = (opt.expert_vram_slots <= 0) && (avail_vram >= all_experts_bytes);
 
         if (!all_resident && stage_moe_layers > 0) {
-            const uint64_t tier_reserve = tier_res + opt.vram_reserve_bytes;
+            const uint64_t tier_reserve = xe2::nemochonk_effective_reserve_bytes(tier_scratch, runtime_reserve, opt.vram_reserve_bytes);
             const uint64_t avail_3tier = (rt.total_vram_bytes_ > used_now + tier_reserve)
                                              ? (rt.total_vram_bytes_ - used_now - tier_reserve) : 0ULL;
             d.tier.active = true;
