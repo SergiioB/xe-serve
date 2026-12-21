@@ -671,12 +671,21 @@ struct Glm5MlaXmxDispatchPlan {
 };
 
 // Pure-CPU MLA XMX dispatch planner shared by Glm5NextModel and CPU unit tests.
+// When single_pass_m16 is true (VNNI-prepacked kv_b kernels), M = 9..16 execute in one launch
+// with two 8-row DPAS accumulators (reading kv_b once instead of twice, bit-identical to sliced M <= 8).
 inline constexpr Glm5MlaXmxDispatchPlan glm5_plan_mla_xmx(int M, int min_m, int max_verify,
-                                                          bool enabled, bool has_kernels) noexcept {
+                                                          bool enabled, bool has_kernels,
+                                                          bool single_pass_m16 = false) noexcept {
     Glm5MlaXmxDispatchPlan plan{};
     if (!enabled || !has_kernels || M < 1 || M < min_m) return plan;
     plan.use_xmx = true;
     if (M <= max_verify) {
+        if (single_pass_m16 && M <= 16) {
+            plan.sliced = false;
+            plan.n_slices = 1;
+            plan.slices[0] = Glm5MlaSlice{0, M};
+            return plan;
+        }
         plan.sliced = true;
         int off = 0;
         while (off < M && plan.n_slices < 2) {
@@ -686,6 +695,47 @@ inline constexpr Glm5MlaXmxDispatchPlan glm5_plan_mla_xmx(int M, int min_m, int 
         }
     }
     return plan;
+}
+
+// Pack one layer's BF16 kv_b_proj [H*512, 512] into exact-same-size VNNI layout [H, 131072] uint32:
+//   wk_vnni[h][nb=0..31][kb=0..15][t=0..7][lane=0..15] from kv_b[h, k0+2t..k0+2t+1, n] (K=256, N=512).
+//   wv_vnni[h][nb=0..15][kb=0..31][t=0..7][lane=0..15] from kv_b[h, 256+n, k0+2t..k0+2t+1] (N=256, K=512).
+inline void glm5_pack_kv_b_vnni(const uint16_t* kv_b, int H, uint32_t* out) noexcept {
+    for (int h = 0; h < H; ++h) {
+        const uint16_t* src_h = kv_b + static_cast<size_t>(h) * 512u * 512u;
+        uint32_t* wk_out = out + static_cast<size_t>(h) * 131072u;
+        for (int nb = 0; nb < 32; ++nb) {
+            const int n0 = nb * 16;
+            for (int kb = 0; kb < 16; ++kb) {
+                const int k0 = kb * 16;
+                uint32_t* dst = wk_out + (static_cast<size_t>(nb) * 16u + static_cast<size_t>(kb)) * 128u;
+                for (int t = 0; t < 8; ++t) {
+                    const uint16_t* row_lo = src_h + static_cast<size_t>(k0 + 2 * t) * 512u + n0;
+                    const uint16_t* row_hi = row_lo + 512u;
+                    for (int lane = 0; lane < 16; ++lane) {
+                        dst[t * 16 + lane] = static_cast<uint32_t>(row_lo[lane]) |
+                                             (static_cast<uint32_t>(row_hi[lane]) << 16);
+                    }
+                }
+            }
+        }
+        uint32_t* wv_out = wk_out + 65536u;
+        const uint16_t* wv_src = src_h + 256u * 512u;
+        for (int nb = 0; nb < 16; ++nb) {
+            const int n0 = nb * 16;
+            for (int kb = 0; kb < 32; ++kb) {
+                const int k0 = kb * 16;
+                uint32_t* dst = wv_out + (static_cast<size_t>(nb) * 32u + static_cast<size_t>(kb)) * 128u;
+                for (int lane = 0; lane < 16; ++lane) {
+                    const uint16_t* row = wv_src + static_cast<size_t>(n0 + lane) * 512u + k0;
+                    for (int t = 0; t < 8; ++t) {
+                        dst[t * 16 + lane] = static_cast<uint32_t>(row[2 * t]) |
+                                             (static_cast<uint32_t>(row[2 * t + 1]) << 16);
+                    }
+                }
+            }
+        }
+    }
 }
 
 } // namespace xe2

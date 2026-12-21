@@ -6,7 +6,7 @@
 #include "loader_common.hpp"
 #include "vram_reserve.hpp"
 #include "qwen3_exl3.hpp"
-#include "qwen4_model.hpp"
+#include "int8_vnni_upload.hpp"
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
 #include "qwen4_i8_tiers.hpp"
@@ -574,7 +574,7 @@ bool q3_is_slm_attn(const L0Runtime& rt, ze_kernel_handle_t k) {
 } // namespace
 
 Q3PackedLinear upload_q3_i8_vnni(L0Runtime& l0, const uint16_t* rows, int N, int K) {
-    Q4Linear lin4 = upload_bf16_rows_as_int8_vnni(l0, rows, N, K);
+    core::XeLinear lin4 = upload_bf16_rows_as_int8_vnni(l0, rows, N, K);
     Q3PackedLinear out;
     out.q_pack = lin4.q_pack;
     out.d_row = lin4.d_row;
@@ -591,6 +591,12 @@ Qwen3HybridEngine::Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_di
                                      const std::string& mtp_weights_path)
     : l0_(l0), max_seq_(max_seq), kv_quant_(kv_quant), shard_(shard), model_dir_(model_dir), mtp_weights_path_(mtp_weights_path) {
     auto t0 = std::chrono::steady_clock::now();
+    // Strict parse (throws on anything but unset / "fp32" / "bf16"); load_kernels picks the S_state kernels from it.
+    gdn_state_dtype_ = parse_gdn_sstate_dtype(std::getenv("XE_GDN_SSTATE"));
+    if (gdn_state_dtype_ == GdnStateDtype::BF16 && shard_.rank == 0) {
+        std::printf("[qwen3_hybrid] XE_GDN_SSTATE=bf16 active (BF16 S_state storage / FP32 recurrence: half the GDN "
+                    "state bytes and per-step state traffic; opt-in, the state is rounded to BF16 at every store)\n");
+    }
     is_exl3_ = Exl3Config::is_exl3_dir(model_dir);
     if (is_exl3_ && shard_.size != 1) {
         throw std::runtime_error("Fail-closed: native EXL3 on Qwen3 hybrid does not support --tp yet");
@@ -663,8 +669,14 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
     if (!k_attn_dec_) {
         k_attn_dec_ = l0_.get_kernel(mod_xe2_, use_attn_pf ? "attn_gqa_bf16_d256_pf" : "attn_gqa_bf16_d256");
     }
+    // The fused M = 1 core must match the S_state dtype: with XE_GDN_SSTATE=bf16 only the bf16s twin may touch the
+    // state. A pack without it simply leaves the fused core off (the conv + step + norm-gate chain is bit-exact).
     ze_kernel_handle_t k_gdn_core_m1 = nullptr;
-    if (allow_gdn_m1) k_gdn_core_m1 = l0_.try_get_kernel(mod_xe2_128, "qwen3_gdn_decode_core_m1");
+    if (allow_gdn_m1) {
+        k_gdn_core_m1 = l0_.try_get_kernel(mod_xe2_128,
+                                           gdn_state_dtype_ == GdnStateDtype::BF16 ? "qwen3_gdn_decode_core_m1_bf16s"
+                                                                                    : "qwen3_gdn_decode_core_m1");
+    }
     require_zero_spill(k_gdn_core_m1, "qwen3_gdn_decode_core_m1");
     if (k_gdn_core_m1) {
         std::lock_guard<std::mutex> lk(g_q3_gdn_m1_mu);
@@ -738,6 +750,25 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
     k_attn_gate_mul_        = l0_.get_kernel(mod_gdn_, "qwen3_attn_gate_mul_bf16");
     k_attn_gate_mul_fwht_   = l0_.get_kernel(mod_gdn_, "qwen3_attn_gate_mul_fwht128_actq");
     k_silu_mul_fwht_        = l0_.get_kernel(mod_gdn_, "qwen3_silu_mul_fwht128_actq");
+
+    // XE_GDN_SSTATE=bf16: every kernel that reads or writes S_state switches to its BF16-stored twin (same argument
+    // lists, FP32 recurrence, state rounded to BF16 at the store). A pack without one of them fails closed: the FP32
+    // kernel would read BF16 rows as FP32 garbage.
+    if (gdn_state_dtype_ == GdnStateDtype::BF16) {
+        k_gdn_wy_recur_ = l0_.try_get_kernel(mod_q4_,     "qwen4_gdn_wy_recur_c64_bf16s");
+        k_gdn_step_m8_  = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_step_m8_bf16s");
+        k_gdn_step_     = l0_.try_get_kernel(mod_gdn_,    "qwen3_gdn_step_bf16s");
+        std::vector<std::string> missing_bf16s;
+        if (k_gdn_wy_recur_ == nullptr) missing_bf16s.push_back("qwen4_gdn_wy_recur_c64_bf16s");
+        if (k_gdn_step_m8_  == nullptr) missing_bf16s.push_back("qwen4_gdn_step_m8_bf16s");
+        if (k_gdn_step_     == nullptr) missing_bf16s.push_back("qwen3_gdn_step_bf16s");
+        if (!missing_bf16s.empty()) {
+            std::string msg = "Fail-closed: XE_GDN_SSTATE=bf16 needs BF16 S_state kernel(s) missing from the loaded kernel pack:";
+            for (const auto& k : missing_bf16s) msg += " " + k;
+            msg += ". Rebuild the pack with ./kernels/build_all.sh or unset XE_GDN_SSTATE.";
+            throw std::runtime_error(msg);
+        }
+    }
 
     for (int m = 1; m <= 8; ++m) {
         k_dec128_[m] = l0_.get_kernel(mod_dec_, "hf_decode_fused_m" + std::to_string(m));
@@ -1106,7 +1137,7 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir,
         if (k_lm_head_i8_) emb_b += (size_t)vocab_.count * ((size_t)cfg_.hidden_size + sizeof(float));
         else if (!cfg_.tie_word_embeddings) emb_b += (size_t)vocab_.count * (size_t)cfg_.hidden_size * 2;
         est_w += emb_b;
-        size_t est_gdn = (size_t)n_gdn * ((size_t)local_.Hv * 128 * 128 * 4 + 16ULL * c_qkv_ * 2);
+        size_t est_gdn = (size_t)n_gdn * ((size_t)local_.Hv * 128 * 128 * gdn_sstate_elem_bytes(gdn_state_dtype_) + 16ULL * c_qkv_ * 2);
         size_t est_kv = (size_t)n_full * q3_kv_layer_bytes(kv_quant_, local_, max_seq_);
         l0_.check_vram_budget(est_w + est_gdn + est_kv + (384ULL << 20), "Qwen3Hybrid (weights + GDN + KV + scratch)");
     }
@@ -1572,7 +1603,7 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
     const size_t kv_data = q3_kv_rows(max_seq_) * d.Hkv * kv_row.data;
     const size_t kv_scale = q3_kv_rows(max_seq_) * d.Hkv * kv_row.scale;
     const size_t kv_per_mtp = q3_kv_rows(max_seq_) * global_.Hkv * global_.D * sizeof(uint16_t);
-    size_t s_per_gdn   = (size_t)d.Hv * 128 * 128 * sizeof(float);
+    size_t s_per_gdn   = gdn_sstate_layer_bytes();
     size_t ring_per_gdn = 16ULL * c_qkv_ * sizeof(uint16_t);
     size_t save_per_gdn = (size_t)kQ3MaxVerifyRows * (c_qkv_ + 2 * d.Hv) * sizeof(uint16_t);
 
@@ -1775,7 +1806,7 @@ void Qwen3HybridEngine::reset_state() {
         l0_.wait_submission(commit_seq_);
         commit_seq_ = 0;
     }
-    size_t s_bytes = (size_t)local_.Hv * 128 * 128 * sizeof(float);
+    size_t s_bytes = gdn_sstate_layer_bytes();   // BF16 zero is 0x0000: the same memset covers both dtypes
     size_t r_bytes = 16ULL * c_qkv_ * sizeof(uint16_t);
     for (auto& lw : layers_) {
         if (lw.is_linear) {

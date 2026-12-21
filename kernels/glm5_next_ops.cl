@@ -1197,6 +1197,300 @@ kernel void glm5_mla_vproj_xmx_bf16(
     }
 }
 
+// VNNI-prepacked BF16 XMX MLA back-projection & value projection.
+// kv_b_vnni holds [H, 131072] uint32 (exact same byte size as raw [H*512, 512] BF16 kv_b_proj):
+//   First 65536 uint32/head: wk_vnni[nb=0..31][kb=0..15][t=0..7][lane=0..15] (K=256, N=512).
+//   Next  65536 uint32/head: wv_vnni[nb=0..15][kb=0..31][t=0..7][lane=0..15] (N=256, K=512).
+// Every DPAS B tile loads via one subgroup-uniform intel_sub_group_block_read8 (8 contiguous 64B cache lines),
+// eliminating both the 16-way scalar gather in qback and the 4x stride-1024B cache-line overfetch in vproj.
+// For M = 9..16 a single pass over kv_b_vnni keeps two float8 accumulators (rows 0..7 and 8..M-1), cutting
+// verify HBM reads 2x while staying bit-exact (ndiff = 0) with sliced M <= 8 DPAS.
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void glm5_mla_qback_vnni_bf16(
+    global const ushort* restrict q,       // [M, H*256]
+    global const uint* restrict kv_b_vnni, // [H, 131072] VNNI-packed BF16 pairs
+    global ushort* restrict out,           // [M, H*512]
+    const int M,
+    const int H
+) {
+    const int sg = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int m_groups = (M + 31) / 32;
+    const int lin = (int)get_group_id(0);
+    const int h = (int)get_group_id(1);
+    if (M <= 8) {
+        const int nb0 = lin * 8 + sg;
+        if (nb0 >= 32) return;
+        const int col0 = nb0 * 16 + lane;
+        global const ushort* qbase = q + (long)h * 256;
+        global const uint* w_nb = kv_b_vnni + (long)h * 131072 + (long)nb0 * (16 * 128);
+        const int x_pitch = H * 256 * 2;
+        float8 c00 = (float8)(0.0f);
+        for (int kb = 0; kb < 16; kb += 2) {
+            ushort ab0[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)qbase, 256 * 2, M, x_pitch,
+                                                       (int2)(kb * 16, 0), ab0);
+            const short8 x00 = as_short8(vload8(0, &ab0[0]));
+            const short8 x01 = as_short8(vload8(0, &ab0[8]));
+            const int8 w0 = as_int8(intel_sub_group_block_read8(w_nb + kb * 128));
+            const int8 w1 = as_int8(intel_sub_group_block_read8(w_nb + (kb + 1) * 128));
+            c00 = intel_sub_group_bf16_bf16_matrix_mad_k16(x00, w0, c00);
+            c00 = intel_sub_group_bf16_bf16_matrix_mad_k16(x01, w1, c00);
+        }
+        global ushort* ybase = out + (long)h * 512;
+        const long y_stride = (long)H * 512;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < M) ybase[(long)r * y_stride + col0] = g5_f2bf(c00[r]);
+        }
+        return;
+    }
+    if (M <= 16) {
+        const int nb0 = lin * 8 + sg;
+        if (nb0 >= 32) return;
+        const int col0 = nb0 * 16 + lane;
+        global const ushort* qbase = q + (long)h * 256;
+        global const uint* w_nb = kv_b_vnni + (long)h * 131072 + (long)nb0 * (16 * 128);
+        const int x_pitch = H * 256 * 2;
+        float8 c00 = (float8)(0.0f), c10 = (float8)(0.0f);
+        for (int kb = 0; kb < 16; kb += 2) {
+            ushort ab0[16], ab1[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)qbase, 256 * 2, M, x_pitch,
+                                                       (int2)(kb * 16, 0), ab0);
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)qbase, 256 * 2, M, x_pitch,
+                                                       (int2)(kb * 16, 8), ab1);
+            const short8 x00 = as_short8(vload8(0, &ab0[0]));
+            const short8 x01 = as_short8(vload8(0, &ab0[8]));
+            const short8 x10 = as_short8(vload8(0, &ab1[0]));
+            const short8 x11 = as_short8(vload8(0, &ab1[8]));
+            const int8 w0 = as_int8(intel_sub_group_block_read8(w_nb + kb * 128));
+            const int8 w1 = as_int8(intel_sub_group_block_read8(w_nb + (kb + 1) * 128));
+            c00 = intel_sub_group_bf16_bf16_matrix_mad_k16(x00, w0, c00);
+            c10 = intel_sub_group_bf16_bf16_matrix_mad_k16(x10, w0, c10);
+            c00 = intel_sub_group_bf16_bf16_matrix_mad_k16(x01, w1, c00);
+            c10 = intel_sub_group_bf16_bf16_matrix_mad_k16(x11, w1, c10);
+        }
+        global ushort* ybase = out + (long)h * 512;
+        const long y_stride = (long)H * 512;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            ybase[(long)r * y_stride + col0] = g5_f2bf(c00[r]);
+            if (r + 8 < M) ybase[(long)(r + 8) * y_stride + col0] = g5_f2bf(c10[r]);
+        }
+        return;
+    }
+    const int mb = lin % m_groups;
+    const int nb = lin / m_groups;
+    const int m0 = mb * 32 + (sg >> 2) * 16;
+    const int n0 = nb * 128 + (sg & 3) * 32;
+    if (m0 >= M || n0 >= 512) return;
+    const int nb0 = n0 >> 4, nb1 = nb0 + 1;
+    const int col0 = n0 + lane, col1 = n0 + 16 + lane;
+    const bool has_m1 = m0 + 8 < M;
+    global const ushort* qbase = q + (long)h * 256;
+    global const uint* w_nb0 = kv_b_vnni + (long)h * 131072 + (long)nb0 * (16 * 128);
+    global const uint* w_nb1 = kv_b_vnni + (long)h * 131072 + (long)nb1 * (16 * 128);
+    const int x_pitch = H * 256 * 2;
+    float8 c00 = (float8)(0.0f), c10 = c00, c01 = c00, c11 = c00;
+    for (int kb = 0; kb < 16; kb += 2) {
+        ushort ab0[16], ab1[16];
+        intel_sub_group_2d_block_read_16b_8r16x2c((global void*)qbase, 256 * 2, M, x_pitch,
+                                                   (int2)(kb * 16, m0), ab0);
+        if (has_m1)
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)qbase, 256 * 2, M, x_pitch,
+                                                       (int2)(kb * 16, m0 + 8), ab1);
+        const short8 x00 = as_short8(vload8(0, &ab0[0]));
+        const short8 x01 = as_short8(vload8(0, &ab0[8]));
+        short8 x10 = x00, x11 = x01;
+        if (has_m1) {
+            x10 = as_short8(vload8(0, &ab1[0]));
+            x11 = as_short8(vload8(0, &ab1[8]));
+        }
+        {
+            const int8 w0 = as_int8(intel_sub_group_block_read8(w_nb0 + kb * 128));
+            const int8 w1 = as_int8(intel_sub_group_block_read8(w_nb0 + (kb + 1) * 128));
+            c00 = intel_sub_group_bf16_bf16_matrix_mad_k16(x00, w0, c00);
+            if (has_m1) c10 = intel_sub_group_bf16_bf16_matrix_mad_k16(x10, w0, c10);
+            c00 = intel_sub_group_bf16_bf16_matrix_mad_k16(x01, w1, c00);
+            if (has_m1) c10 = intel_sub_group_bf16_bf16_matrix_mad_k16(x11, w1, c10);
+        }
+        {
+            const int8 w0 = as_int8(intel_sub_group_block_read8(w_nb1 + kb * 128));
+            const int8 w1 = as_int8(intel_sub_group_block_read8(w_nb1 + (kb + 1) * 128));
+            c01 = intel_sub_group_bf16_bf16_matrix_mad_k16(x00, w0, c01);
+            if (has_m1) c11 = intel_sub_group_bf16_bf16_matrix_mad_k16(x10, w0, c11);
+            c01 = intel_sub_group_bf16_bf16_matrix_mad_k16(x01, w1, c01);
+            if (has_m1) c11 = intel_sub_group_bf16_bf16_matrix_mad_k16(x11, w1, c11);
+        }
+    }
+    global ushort* ybase = out + (long)h * 512;
+    const long y_stride = (long)H * 512;
+    if (col0 < 512) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int row = m0 + r;
+            if (row < M) ybase[(long)row * y_stride + col0] = g5_f2bf(c00[r]);
+            const int row1 = row + 8;
+            if (has_m1 && row1 < M) ybase[(long)row1 * y_stride + col0] = g5_f2bf(c10[r]);
+        }
+    }
+    if (col1 < 512) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int row = m0 + r;
+            if (row < M) ybase[(long)row * y_stride + col1] = g5_f2bf(c01[r]);
+            const int row1 = row + 8;
+            if (has_m1 && row1 < M) ybase[(long)row1 * y_stride + col1] = g5_f2bf(c11[r]);
+        }
+    }
+}
+
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void glm5_mla_vproj_vnni_bf16(
+    global const ushort* restrict lat,     // [M, H*512]
+    global const uint* restrict kv_b_vnni, // [H, 131072] VNNI-packed BF16 pairs
+    global ushort* restrict out,           // [M, H*256]
+    const int M,
+    const int H
+) {
+    const int sg = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int m_groups = (M + 31) / 32;
+    const int lin = (int)get_group_id(0);
+    const int h = (int)get_group_id(1);
+    if (M <= 8) {
+        const int nb0 = lin * 8 + sg;
+        if (nb0 >= 16) return;
+        const int col0 = nb0 * 16 + lane;
+        global const ushort* latbase = lat + (long)h * 512;
+        global const uint* w_nb = kv_b_vnni + (long)h * 131072 + 65536 + (long)nb0 * (32 * 128);
+        const int x_pitch = H * 512 * 2;
+        float8 c00 = (float8)(0.0f);
+        for (int kb = 0; kb < 32; kb += 2) {
+            ushort ab0[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)latbase, 512 * 2, M, x_pitch,
+                                                       (int2)(kb * 16, 0), ab0);
+            const short8 x00 = as_short8(vload8(0, &ab0[0]));
+            const short8 x01 = as_short8(vload8(0, &ab0[8]));
+            const int8 w0 = as_int8(intel_sub_group_block_read8(w_nb + kb * 128));
+            const int8 w1 = as_int8(intel_sub_group_block_read8(w_nb + (kb + 1) * 128));
+            c00 = intel_sub_group_bf16_bf16_matrix_mad_k16(x00, w0, c00);
+            c00 = intel_sub_group_bf16_bf16_matrix_mad_k16(x01, w1, c00);
+        }
+        global ushort* ybase = out + (long)h * 256;
+        const long y_stride = (long)H * 256;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < M) ybase[(long)r * y_stride + col0] = g5_f2bf(c00[r]);
+        }
+        return;
+    }
+    if (M <= 16) {
+        const int nb0 = lin * 8 + sg;
+        if (nb0 >= 16) return;
+        const int col0 = nb0 * 16 + lane;
+        global const ushort* latbase = lat + (long)h * 512;
+        global const uint* w_nb = kv_b_vnni + (long)h * 131072 + 65536 + (long)nb0 * (32 * 128);
+        const int x_pitch = H * 512 * 2;
+        float8 c00 = (float8)(0.0f), c10 = (float8)(0.0f);
+        for (int kb = 0; kb < 32; kb += 2) {
+            ushort ab0[16], ab1[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)latbase, 512 * 2, M, x_pitch,
+                                                       (int2)(kb * 16, 0), ab0);
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)latbase, 512 * 2, M, x_pitch,
+                                                       (int2)(kb * 16, 8), ab1);
+            const short8 x00 = as_short8(vload8(0, &ab0[0]));
+            const short8 x01 = as_short8(vload8(0, &ab0[8]));
+            const short8 x10 = as_short8(vload8(0, &ab1[0]));
+            const short8 x11 = as_short8(vload8(0, &ab1[8]));
+            const int8 w0 = as_int8(intel_sub_group_block_read8(w_nb + kb * 128));
+            const int8 w1 = as_int8(intel_sub_group_block_read8(w_nb + (kb + 1) * 128));
+            c00 = intel_sub_group_bf16_bf16_matrix_mad_k16(x00, w0, c00);
+            c10 = intel_sub_group_bf16_bf16_matrix_mad_k16(x10, w0, c10);
+            c00 = intel_sub_group_bf16_bf16_matrix_mad_k16(x01, w1, c00);
+            c10 = intel_sub_group_bf16_bf16_matrix_mad_k16(x11, w1, c10);
+        }
+        global ushort* ybase = out + (long)h * 256;
+        const long y_stride = (long)H * 256;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            ybase[(long)r * y_stride + col0] = g5_f2bf(c00[r]);
+            if (r + 8 < M) ybase[(long)(r + 8) * y_stride + col0] = g5_f2bf(c10[r]);
+        }
+        return;
+    }
+    const int mb = lin % m_groups;
+    const int nb = lin / m_groups;
+    const int m0 = mb * 32 + (sg >> 2) * 16;
+    const int n0 = nb * 128 + (sg & 3) * 32;
+    if (m0 >= M || n0 >= 256) return;
+    const int nb0 = n0 >> 4, nb1 = nb0 + 1;
+    const int col0 = n0 + lane, col1 = n0 + 16 + lane;
+    const bool has_m1 = m0 + 8 < M;
+    global const ushort* latbase = lat + (long)h * 512;
+    global const uint* w_nb0 = kv_b_vnni + (long)h * 131072 + 65536 + (long)nb0 * (32 * 128);
+    global const uint* w_nb1 = kv_b_vnni + (long)h * 131072 + 65536 + (long)nb1 * (32 * 128);
+    const int x_pitch = H * 512 * 2;
+    float8 c00 = (float8)(0.0f), c10 = c00, c01 = c00, c11 = c00;
+    for (int kb = 0; kb < 32; kb += 2) {
+        ushort ab0[16], ab1[16];
+        intel_sub_group_2d_block_read_16b_8r16x2c((global void*)latbase, 512 * 2, M, x_pitch,
+                                                   (int2)(kb * 16, m0), ab0);
+        if (has_m1)
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)latbase, 512 * 2, M, x_pitch,
+                                                       (int2)(kb * 16, m0 + 8), ab1);
+        const short8 x00 = as_short8(vload8(0, &ab0[0]));
+        const short8 x01 = as_short8(vload8(0, &ab0[8]));
+        short8 x10 = x00, x11 = x01;
+        if (has_m1) {
+            x10 = as_short8(vload8(0, &ab1[0]));
+            x11 = as_short8(vload8(0, &ab1[8]));
+        }
+        {
+            const int8 w0 = as_int8(intel_sub_group_block_read8(w_nb0 + kb * 128));
+            const int8 w1 = as_int8(intel_sub_group_block_read8(w_nb0 + (kb + 1) * 128));
+            c00 = intel_sub_group_bf16_bf16_matrix_mad_k16(x00, w0, c00);
+            c00 = intel_sub_group_bf16_bf16_matrix_mad_k16(x01, w1, c00);
+            if (has_m1) {
+                c10 = intel_sub_group_bf16_bf16_matrix_mad_k16(x10, w0, c10);
+                c10 = intel_sub_group_bf16_bf16_matrix_mad_k16(x11, w1, c10);
+            }
+        }
+        {
+            const int8 w0 = as_int8(intel_sub_group_block_read8(w_nb1 + kb * 128));
+            const int8 w1 = as_int8(intel_sub_group_block_read8(w_nb1 + (kb + 1) * 128));
+            c01 = intel_sub_group_bf16_bf16_matrix_mad_k16(x00, w0, c01);
+            c01 = intel_sub_group_bf16_bf16_matrix_mad_k16(x01, w1, c01);
+            if (has_m1) {
+                c11 = intel_sub_group_bf16_bf16_matrix_mad_k16(x10, w0, c11);
+                c11 = intel_sub_group_bf16_bf16_matrix_mad_k16(x11, w1, c11);
+            }
+        }
+    }
+    global ushort* ybase = out + (long)h * 256;
+    const long y_stride = (long)H * 256;
+    if (col0 < 256) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int row = m0 + r;
+            if (row < M) ybase[(long)row * y_stride + col0] = g5_f2bf(c00[r]);
+            const int row1 = row + 8;
+            if (has_m1 && row1 < M) ybase[(long)row1 * y_stride + col0] = g5_f2bf(c10[r]);
+        }
+    }
+    if (col1 < 256) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int row = m0 + r;
+            if (row < M) ybase[(long)row * y_stride + col1] = g5_f2bf(c01[r]);
+            const int row1 = row + 8;
+            if (has_m1 && row1 < M) ybase[(long)row1 * y_stride + col1] = g5_f2bf(c11[r]);
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------------------------
 // Certified 2-stage GPU top-64 + exp-mass reduction for sampled decode & verify (128-GRF, 0 B spill).
 // Order: value descending, ties broken by smaller token ID; non-finite values sort strictly last (-INF, INT_MAX)

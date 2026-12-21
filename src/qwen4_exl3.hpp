@@ -9,6 +9,8 @@
 // fail-closed gate, integer + fractional (2.5 / 3.5 bpw) super-tile repacker, and
 // embedding/matrix unpacker without a GPU.
 
+#include "xe_core/linear_desc.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -284,15 +286,7 @@ inline void exl3_fwht_inplace(float* v, int n) noexcept {
 // Device Descriptor for One EXL3 Projection Part (1..3 parts per Q4Linear)
 // =========================================================================
 
-struct Q4Exl3Part {
-    int   bits2 = 0;          // 4, 5, 6, 7, 8, 10, 12, 14, 16
-    int   K = 0;
-    int   N = 0;
-    int   col_offset = 0;     // column offset inside parent fused output [0..parent_N)
-    void* w_pack = nullptr;   // [(K/128) * (2*bits2), N] uint32 (device)
-    void* suh = nullptr;      // [K] fp16 (device)
-    void* svh = nullptr;      // [N] fp16 (device)
-};
+using Q4Exl3Part = core::XeExl3Part;
 
 template<class Parts>
 inline size_t exl3_parts_bytes(const Parts& parts) {
@@ -334,6 +328,7 @@ struct Exl3Config {
     std::string codebook;
     double      bits = 0.0;
     int         head_bits = 0;
+    double      mtp_bits = 0.0;
     std::unordered_map<std::string, Exl3TensorMeta> tensors;
 
     const Exl3TensorMeta* find(const std::string& base) const noexcept {
@@ -344,6 +339,33 @@ struct Exl3Config {
     const Exl3TensorMeta* find_matrix(const std::string& base) const noexcept {
         const Exl3TensorMeta* m = find(base);
         return (m && m->is_exl3) ? m : nullptr;
+    }
+
+    int mtp_bits2() const noexcept {
+        const double b2d = mtp_bits * 2.0;
+        const int b2 = static_cast<int>(std::llround(b2d));
+        return (mtp_bits > 0.0 && std::fabs(b2d - static_cast<double>(b2)) <= 1e-6 && exl3_valid_bits2(b2)) ? b2 : 0;
+    }
+
+    // Embedded Flash-Next MTP sidecars are EXL3-packed in the main shard set, but upstream
+    // quantization_config.json currently omits every mtp.* tensor_storage entry. The root-level
+    // mtp_bits scalar is the checkpoint contract for those matrices; expose it only for mtp.*
+    // names and let the shape validator (words_per_tile == 8*bits2) fail closed on any mismatch.
+    Exl3TensorMeta mtp_fallback_meta(const std::string& base) const {
+        Exl3TensorMeta meta;
+        if (base.rfind("mtp.", 0) == 0 && mtp_bits2() != 0) {
+            meta.is_exl3 = true;
+            meta.bits2 = mtp_bits2();
+            meta.codebook = "mul1";
+        }
+        return meta;
+    }
+
+    // Value-returning lookup used by loading paths that must honor the root-level embedded
+    // Flash-Next MTP contract when tensor_storage omits every mtp.* entry.
+    Exl3TensorMeta matrix_meta_with_mtp_fallback(const std::string& base) const {
+        if (const Exl3TensorMeta* m = find_matrix(base)) return *m;
+        return mtp_fallback_meta(base);
     }
 
     const Exl3TensorMeta& require_exl3_mul1(const std::string& base) const {
@@ -375,7 +397,13 @@ struct Exl3Config {
         const std::string lp = layer_prefix + ".mlp.experts.";
         for (int e = 0; e < E; ++e) {
             const std::string base = lp + std::to_string(e) + "." + suffix;
-            const auto& meta = require_exl3_mul1(base);
+            const Exl3TensorMeta meta = matrix_meta_with_mtp_fallback(base);
+            if (!meta.is_exl3) {
+                throw std::runtime_error("Fail-closed: EXL3 tensor_storage missing EXL3 entry for '" + base + "'");
+            }
+            if (meta.codebook != "mul1" || !exl3_valid_bits2(meta.bits2)) {
+                throw std::runtime_error("Fail-closed: unsupported EXL3 MoE metadata at '" + base + "'");
+            }
             if (e == 0) {
                 bits2_ref = meta.bits2;
             } else if (meta.bits2 != bits2_ref) {
@@ -525,6 +553,8 @@ struct Exl3Config {
                     cfg.bits = sc.parse_num();
                 } else if (key == "head_bits") {
                     cfg.head_bits = static_cast<int>(std::llround(sc.parse_num()));
+                } else if (key == "mtp_bits") {
+                    cfg.mtp_bits = sc.parse_num();
                 } else if (key == "tensor_storage") {
                     sc.expect('{');
                     cfg.tensors.reserve(32768);

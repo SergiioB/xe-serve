@@ -767,7 +767,7 @@ static void test_engine_wiring_contract() {
         CHECK(throws([&] { q4_kv_layout_from_cli(bad); }));
     }
 
-    // Serving options: a symmetric layout is never restricted here; k8v4 refuses each unwired option on its own.
+    // Serving options: a symmetric layout is never restricted here; k8v4 supports TP/PP sharding but refuses each unwired option on its own.
     const Q4KvServeOptions ok{};
     CHECK(!throws([&] { q4_kv_layout_check_serve(kQ4KvLayoutKInt8VM4b, ok); }));
     for (Q4KvQuant q : {Q4KvQuant::Bf16, Q4KvQuant::Int8, Q4KvQuant::Int4, Q4KvQuant::Manifold4b}) {
@@ -775,8 +775,8 @@ static void test_engine_wiring_contract() {
     }
     auto refused = [&](Q4KvServeOptions o) { return throws([&] { q4_kv_layout_check_serve(kQ4KvLayoutKInt8VM4b, o); }); };
     CHECK(refused({false, 1, 1, 1, false}));  // not Qwen4 MoE
-    CHECK(refused({true, 2, 1, 1, false}));   // --tp 2
-    CHECK(refused({true, 1, 2, 1, false}));   // --pp 2
+    CHECK(!throws([&] { q4_kv_layout_check_serve(kQ4KvLayoutKInt8VM4b, {true, 2, 1, 1, false}); })); // --tp 2
+    CHECK(!throws([&] { q4_kv_layout_check_serve(kQ4KvLayoutKInt8VM4b, {true, 1, 2, 1, false}); })); // --pp 2
     CHECK(refused({true, 1, 1, 2, false}));   // --max-concurrent 2
     CHECK(refused({true, 1, 1, 1, true}));    // vision weights present without --no-vision
     // A mixed pair without kernels is refused before any option is looked at.

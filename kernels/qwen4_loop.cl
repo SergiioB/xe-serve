@@ -45,6 +45,9 @@ kernel void qwen4_loop_entry_prep(
     }
     local float shm_a[256];
     local float shm_s[256];
+    // The second reduction gets its own array: every work-item reads shm_s[0] below, and a sub-group that
+    // is already one pass ahead must not overwrite it with its next partial sum.
+    local float shm_n[256];
     shm_a[lid] = sa;
     shm_s[lid] = ss;
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -70,15 +73,15 @@ kernel void qwen4_loop_entry_prep(
         out_cat[row16 + 8192 + d] = na;
         sns += ns * ns;
     }
-    shm_s[lid] = sns;
+    shm_n[lid] = sns;
     barrier(CLK_LOCAL_MEM_FENCE);
     for (int st = 128; st > 0; st >>= 1) {
-        if (lid < st) shm_s[lid] += shm_s[lid + st];
+        if (lid < st) shm_n[lid] += shm_n[lid + st];
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     if (lid == 0) {
         out_rms_a[(size_t)m * 4 + h]  = rms_a;
-        out_rms_ns[(size_t)m * 4 + h] = sqrt(shm_s[0] * (1.0f / 2048.0f) + eps);
+        out_rms_ns[(size_t)m * 4 + h] = sqrt(shm_n[0] * (1.0f / 2048.0f) + eps);
     }
 }
 

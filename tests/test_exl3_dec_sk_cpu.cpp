@@ -32,6 +32,12 @@ int main() {
         {2048, 4096, 8, "qwen4 o_proj / out_proj"},
         {4096, 2048, 1, "qwen4 in_proj_z: half-full grid, short K"},
         {8192, 2048, 1, "qwen4 q_proj / in_proj_qkv: full grid"},
+        {10240, 2560, 1, "qwen3.8 180B in_proj_qkv: full grid"},
+        {6144, 2560, 1, "qwen3.8 180B in_proj_z: half-full grid, short K"},
+        {2560, 6144, 8, "qwen3.8 180B o_proj / out_proj"},
+        {512, 2560, 4, "qwen3.8 180B k/v_proj (20 K blocks cap split)"},
+        {640, 2560, 4, "qwen3.8 180B index_qk / shared gate,up"},
+        {2560, 640, 1, "qwen3.8 180B shared down_proj (5 K blocks)"},
         {512, 5120, 8, "dsv41 wkv, compressor wkv / wgate"},
         {1024, 4096, 8, "dsv41 wo_a slice"},
         {1280, 5120, 8, "dsv41 wq_a"},
@@ -60,6 +66,19 @@ int main() {
         CHECK(bad_bytes == 0, "target=%d: %d shapes overflow the partial scratch", target, bad_bytes);
         CHECK(bad_full == 0, "target=%d: %d full grids were split", target, bad_full);
     }
+    // Multi-WG rot_asum partition counts (independent of M, bounded by [1, min(K/128, 64)]).
+    CHECK(exl3_rot_asum_n_part(2560) == 20, "K=2560 n_part=%d expected 20", exl3_rot_asum_n_part(2560));
+    CHECK(exl3_rot_asum_n_part(3072) == 24, "K=3072 n_part=%d expected 24", exl3_rot_asum_n_part(3072));
+    CHECK(exl3_rot_asum_n_part(6144) == 48, "K=6144 n_part=%d expected 48", exl3_rot_asum_n_part(6144));
+    CHECK(exl3_rot_asum_n_part(8192) == 48, "K=8192 n_part=%d expected 48", exl3_rot_asum_n_part(8192));
+    CHECK(exl3_rot_asum_n_part(128)  == 1,  "K=128 n_part=%d expected 1", exl3_rot_asum_n_part(128));
+    // Paired Split-K shared-expert planner (exl3_sh_b8_sk): 180B TP=2 shards (N=256/384, K=2560) pick SK=5.
+    CHECK(exl3_sh_b8_sk(256, 2560, 64) == 5, "TP=2 shared N=256 K=2560 B70: sk=%d expected 5", exl3_sh_b8_sk(256, 2560, 64));
+    CHECK(exl3_sh_b8_sk(384, 2560, 64) == 5, "TP=2 shared N=384 K=2560 B70: sk=%d expected 5", exl3_sh_b8_sk(384, 2560, 64));
+    CHECK(exl3_sh_b8_sk(256, 2560, 40) == 5, "TP=2 shared N=256 K=2560 B60: sk=%d expected 5", exl3_sh_b8_sk(256, 2560, 40));
+    CHECK(exl3_sh_b8_sk(384, 2560, 40) == 5, "TP=2 shared N=384 K=2560 B60: sk=%d expected 5", exl3_sh_b8_sk(384, 2560, 40));
+    CHECK(exl3_sh_b8_sk(2048, 2560, 64) == 0, "wide pair N=2048 should not split: sk=%d", exl3_sh_b8_sk(2048, 2560, 64));
+    CHECK(exl3_sh_b8_sk(256, 512, 64) == 0, "short K=512 should not split: sk=%d", exl3_sh_b8_sk(256, 512, 64));
     std::printf("test_exl3_dec_sk_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
