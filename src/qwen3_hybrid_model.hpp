@@ -5,6 +5,7 @@
 #include "l0_runtime.hpp"
 #include "qwen3_hybrid_layout.hpp"
 #include "qwen4_exl3.hpp"
+#include "qwen4_gdn_state.hpp"
 #include "exl3_dense_dec_sk.hpp"
 #include "exl3_dense_prefill.hpp"
 #include "safetensors.hpp"
@@ -79,7 +80,7 @@ struct Q3LayerWeights {
     void* A_log = nullptr;       // FP32 [Hv]
     void* dt_bias = nullptr;     // FP32 [Hv]
     void* gdn_norm_w = nullptr;  // BF16 [Dv] (plain w, NOT 1+w!)
-    void* S_state = nullptr;     // FP32 [Hv, 128, 128]
+    void* S_state = nullptr;     // [Hv, 128, 128] FP32, or BF16 with XE_GDN_SSTATE=bf16
     void* conv_ring = nullptr;   // BF16 [16, C_qkv]
     void* raw_qkv_save = nullptr;// BF16 [max_decode_batch_, C_qkv] (for speculative verify->commit)
     void* ab_save = nullptr;     // BF16 [max_decode_batch_, 2*Hv]
@@ -108,6 +109,13 @@ public:
     int max_batch_ = 128;        // largest forward_batch(): the prefill chunk
     int max_decode_batch_ = kQ3MaxVerifyRows; // widest verify batch (min(16, max_batch_))
     Q3KvQuant kv_quant_ = Q3KvQuant::Bf16;
+    // GDN recurrent S_state storage dtype (XE_GDN_SSTATE, the contract Qwen4 uses in src/qwen4_gdn_state.hpp):
+    // FP32 by default; opt-in BF16 halves the resident state bytes and the state traffic of every decode step while
+    // the recurrence stays FP32. Every kernel that reads or writes S_state is then its *_bf16s twin.
+    GdnStateDtype gdn_state_dtype_ = GdnStateDtype::F32;
+    size_t gdn_sstate_layer_bytes() const {
+        return xe2::gdn_sstate_layer_bytes(gdn_state_dtype_, local_.Hv, 128, 128);
+    }
     int max_splits_ = 128;
     bool use_graph_replay_ = true;
     bool imm_dirty_ = false;

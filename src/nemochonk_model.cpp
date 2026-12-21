@@ -8,6 +8,7 @@
 #include "nemochonk_exl3.hpp"
 #include "nemochonk_tier_io.hpp"
 #include "safetensors.hpp"
+#include "vram_reserve.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -6625,16 +6626,19 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     const int ep_rk = d.eff_ep_rank();
     const int local_E = dsv41_ep_local_count(cfg.num_experts, ep_rk, ep_sz);
     const uint64_t all_experts_bytes = (uint64_t)stage_moe_layers * (uint64_t)local_E * (uint64_t)one_exp_b;
-    // Account for L0Runtime's 1.00 GiB driver reserve PLUS bounded 2048-strip 3-tier scratch (+ extra s_wide_u/lat for 64K)
-    const uint64_t tier_res = (opt.max_seq_len > 36864) ? (2944ULL << 20) : (2368ULL << 20);
-    const uint64_t scratch_reserve = ((cfg.dim >= 4096) ? tier_res : (1664ULL << 20)) + opt.vram_reserve_bytes;
+    // Pure 2048-strip 3-tier scratch (+ extra s_wide_u/lat for 64K); L0Runtime's driver reserve is added
+    // once from xe2::vram_reserve_bytes() alongside any caller-supplied extra reserve (e.g. vision).
+    const uint64_t tier_scratch = (opt.max_seq_len > 36864) ? (1920ULL << 20) : (1344ULL << 20);
+    const uint64_t dense_scratch = (cfg.dim >= 4096) ? tier_scratch : (640ULL << 20);
+    const uint64_t runtime_reserve = xe2::vram_reserve_bytes();
+    const uint64_t scratch_reserve = xe2::nemochonk_effective_reserve_bytes(dense_scratch, runtime_reserve, opt.vram_reserve_bytes);
     const uint64_t used_now = rt.alloc_device_bytes_.load();
     const uint64_t avail_vram = (rt.total_vram_bytes_ > used_now + scratch_reserve)
                                     ? (rt.total_vram_bytes_ - used_now - scratch_reserve) : 0ULL;
     const bool all_resident = !x3 && (opt.expert_vram_slots <= 0) && (avail_vram >= all_experts_bytes);
 
     if (!all_resident && stage_moe_layers > 0) {
-        const uint64_t tier_reserve = tier_res + opt.vram_reserve_bytes;
+        const uint64_t tier_reserve = xe2::nemochonk_effective_reserve_bytes(tier_scratch, runtime_reserve, opt.vram_reserve_bytes);
         const uint64_t avail_3tier = (rt.total_vram_bytes_ > used_now + tier_reserve)
                                          ? (rt.total_vram_bytes_ - used_now - tier_reserve) : 0ULL;
         d.tier.active = true;

@@ -419,16 +419,143 @@ void test_mla_xmx_plan_and_invariance() {
     }
 }
 
+void test_mla_vnni_pack_and_singlepass() {
+    // Verify single_pass_m16 planner: M = 1..16 run in 1 unsliced launch; M > 16 stays unsliced.
+    for (int M : {1, 3, 8, 9, 11, 16, 17, 32}) {
+        const auto p = xe2::glm5_plan_mla_xmx(M, 1, 16, true, true, true);
+        check(p.use_xmx && !p.sliced, "VNNI single-pass plan must be unsliced for all M >= 1");
+        if (M <= 16) {
+            check(p.n_slices == 1 && p.slices[0].m_off == 0 && p.slices[0].m_sub == M,
+                  "VNNI single-pass M <= 16 must have exactly 1 slice [0, M)");
+        }
+    }
+    check(!xe2::glm5_plan_mla_xmx(11, 1, 16, false, true, true).use_xmx, "XE_GLM5_MLA_XMX=0 disables VNNI");
+    check(!xe2::glm5_plan_mla_xmx(11, 17, 16, true, true, true).use_xmx, "min_m > M disables VNNI");
+
+    // Verify glm5_pack_kv_b_vnni layout & bit-exactness of block_read8 + single-pass M=9..16 vs sliced M<=8.
+    constexpr int H = 2;
+    std::mt19937 rng(98765u);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+    std::vector<uint16_t> kv_b(static_cast<size_t>(H) * 512u * 512u);
+    for (auto& v : kv_b) v = f32_to_bf16_rtne(dist(rng));
+    std::vector<uint32_t> vnni(static_cast<size_t>(H) * 131072u, 0xDEADBEEFu);
+    xe2::glm5_pack_kv_b_vnni(kv_b.data(), H, vnni.data());
+
+    // Exact inverse check for every element in BOTH halves (wk and wv).
+    for (int h = 0; h < H; ++h) {
+        const uint16_t* src_h = kv_b.data() + static_cast<size_t>(h) * 512u * 512u;
+        const uint32_t* wk_v = vnni.data() + static_cast<size_t>(h) * 131072u;
+        for (int nb = 0; nb < 32; ++nb) {
+            for (int kb = 0; kb < 16; ++kb) {
+                const uint32_t* tile = wk_v + (static_cast<size_t>(nb) * 16u + static_cast<size_t>(kb)) * 128u;
+                for (int t = 0; t < 8; ++t) {
+                    for (int lane = 0; lane < 16; ++lane) {
+                        const uint32_t u = tile[t * 16 + lane];
+                        const uint16_t lo = static_cast<uint16_t>(u & 0xFFFFu);
+                        const uint16_t hi = static_cast<uint16_t>(u >> 16);
+                        const int k0 = kb * 16 + 2 * t;
+                        const int n = nb * 16 + lane;
+                        check(lo == src_h[static_cast<size_t>(k0) * 512u + n], "wk VNNI lo mismatch");
+                        check(hi == src_h[static_cast<size_t>(k0 + 1) * 512u + n], "wk VNNI hi mismatch");
+                    }
+                }
+            }
+        }
+        const uint32_t* wv_v = wk_v + 65536u;
+        const uint16_t* wv_s = src_h + 256u * 512u;
+        for (int nb = 0; nb < 16; ++nb) {
+            for (int kb = 0; kb < 32; ++kb) {
+                const uint32_t* tile = wv_v + (static_cast<size_t>(nb) * 32u + static_cast<size_t>(kb)) * 128u;
+                for (int t = 0; t < 8; ++t) {
+                    for (int lane = 0; lane < 16; ++lane) {
+                        const uint32_t u = tile[t * 16 + lane];
+                        const uint16_t lo = static_cast<uint16_t>(u & 0xFFFFu);
+                        const uint16_t hi = static_cast<uint16_t>(u >> 16);
+                        const int k0 = kb * 16 + 2 * t;
+                        const int n = nb * 16 + lane;
+                        check(lo == wv_s[static_cast<size_t>(n) * 512u + k0], "wv VNNI lo mismatch");
+                        check(hi == wv_s[static_cast<size_t>(n) * 512u + k0 + 1], "wv VNNI hi mismatch");
+                    }
+                }
+            }
+        }
+    }
+
+    // Compare single-pass VNNI DPAS emulation against M=1 reference across M = 9, 11, 16 for head 0.
+    for (int mode = 0; mode < 2; ++mode) {
+        const int K = (mode == 0) ? 256 : 512;
+        const int N = (mode == 0) ? 512 : 256;
+        const int N_tiles = N / 16;
+        const int K_tiles = K / 16;
+        const uint32_t* w_base = vnni.data() + (mode == 0 ? 0u : 65536u);
+        std::vector<uint16_t> w_nk(static_cast<size_t>(N) * static_cast<size_t>(K));
+        for (int n = 0; n < N; ++n) {
+            for (int k = 0; k < K; ++k) {
+                w_nk[static_cast<size_t>(n) * K + k] = (mode == 0)
+                    ? kv_b[static_cast<size_t>(k) * 512u + n]
+                    : kv_b[(256u + static_cast<size_t>(n)) * 512u + k];
+            }
+        }
+        std::vector<uint16_t> x16(16u * static_cast<size_t>(K));
+        for (auto& v : x16) v = f32_to_bf16_rtne(dist(rng));
+        const auto ref16 = run_mla_xmx_sliced_ref(x16, w_nk, 16, N, K);
+        for (int M : {9, 11, 16}) {
+            std::vector<uint16_t> out(static_cast<size_t>(M) * static_cast<size_t>(N), 0u);
+            for (int nb = 0; nb < N_tiles; ++nb) {
+                const uint32_t* w_nb = w_base + static_cast<size_t>(nb) * static_cast<size_t>(K_tiles) * 128u;
+                for (int lane = 0; lane < 16; ++lane) {
+                    float c00[8] = {}, c10[8] = {};
+                    for (int kb = 0; kb < K_tiles; kb += 2) {
+                        for (int sk = 0; sk < 2; ++sk) {
+                            const uint32_t* wtile = w_nb + static_cast<size_t>(kb + sk) * 128u;
+                            for (int t = 0; t < 8; ++t) {
+                                const uint32_t u = wtile[t * 16 + lane];
+                                const float b0 = bf16_to_f32(static_cast<uint16_t>(u & 0xFFFFu));
+                                const float b1 = bf16_to_f32(static_cast<uint16_t>(u >> 16));
+                                const int kk = (kb + sk) * 16 + 2 * t;
+                                for (int r = 0; r < 8; ++r) {
+                                    const float a0 = bf16_to_f32(x16[static_cast<size_t>(r) * K + kk]);
+                                    const float a1 = bf16_to_f32(x16[static_cast<size_t>(r) * K + kk + 1]);
+                                    c00[r] += a0 * b0;
+                                    c00[r] += a1 * b1;
+                                    const int r1 = r + 8;
+                                    const float d0 = (r1 < M) ? bf16_to_f32(x16[static_cast<size_t>(r1) * K + kk]) : 0.0f;
+                                    const float d1 = (r1 < M) ? bf16_to_f32(x16[static_cast<size_t>(r1) * K + kk + 1]) : 0.0f;
+                                    c10[r] += d0 * b0;
+                                    c10[r] += d1 * b1;
+                                }
+                            }
+                        }
+                    }
+                    const int col = nb * 16 + lane;
+                    for (int r = 0; r < 8; ++r) {
+                        out[static_cast<size_t>(r) * N + col] = f32_to_bf16_rtne(c00[r]);
+                        if (r + 8 < M) out[static_cast<size_t>(r + 8) * N + col] = f32_to_bf16_rtne(c10[r]);
+                    }
+                }
+            }
+            int ndiff = 0;
+            for (int r = 0; r < M; ++r) {
+                for (int n = 0; n < N; ++n) {
+                    if (out[static_cast<size_t>(r) * N + n] != ref16[static_cast<size_t>(r) * N + n]) ++ndiff;
+                }
+            }
+            check(ndiff == 0, "VNNI single-pass M=9..16 must be bit-identical (ndiff = 0) to sliced M<=8");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     test_topk64_packed_and_eligibility();
     test_topk64_tie_nan_mass_and_rng_parity();
     test_mla_xmx_plan_and_invariance();
+    test_mla_vnni_pack_and_singlepass();
     if (g_fail != 0) {
         std::fprintf(stderr, "test_glm5_topk_mla_cpu FAILED (%d failures)\n", g_fail);
         return 1;
     }
-    std::printf("[PASS] test_glm5_topk_mla_cpu (516 B GPU top-64 + mass + RNG ndiff=0 + MLA XMX M=1..16 invariance)\n");
+    std::printf("[PASS] test_glm5_topk_mla_cpu (516 B GPU top-64 + mass + RNG ndiff=0 + MLA XMX/VNNI M=1..16 invariance)\n");
     return 0;
 }

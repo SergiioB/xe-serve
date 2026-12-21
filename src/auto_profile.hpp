@@ -68,7 +68,7 @@ inline AutoPlan plan_from_recommendation(const hwpolicy::Recommendation& rec,
 
     const std::set<std::string> user_flags = collect_cli_flags(user_args);
     const bool user_set_topology = has_any_flag(user_flags, {"--tp", "--pp", "--ep", "--device", "--devices"});
-    const bool user_set_drafter = has_any_flag(user_flags, {"--dflash", "--dflash-model", "--dflash-k", "--mtp-k", "--mtp-weights", "--dspark", "--solospec"});
+    const bool user_set_drafter = has_any_flag(user_flags, {"--dflash", "--dflash-model", "--dflash-k", "--mtp-k", "--mtp-model", "--mtp-weights", "--no-mtp", "--dspark", "--solospec"});
     const bool user_set_kv = has_any_flag(user_flags, {"--kv-quant", "--kv-dtype"});
     const bool user_set_vision = has_any_flag(user_flags, {"--vision", "--no-vision"});
 

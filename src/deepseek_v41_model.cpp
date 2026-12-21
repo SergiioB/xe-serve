@@ -1451,12 +1451,24 @@ void DeepseekV41Model::init(const std::string& model_dir) {
             if (es != "0" && es != "1") throw std::runtime_error("Fail-closed: XE_DSV41_FP8_XMX must be 0 or 1 (got '" + es + "')");
             fp8_xmx_enable_ = (es == "1");
         }
-        fp8_xmx_min_m_ = dsv41_parse_env_int("XE_DSV41_FP8_XMX_MIN_M", std::getenv("XE_DSV41_FP8_XMX_MIN_M"), 17, 1, 4096);
+        fp8_xmx_min_m_ = dsv41_parse_env_int("XE_DSV41_FP8_XMX_MIN_M", std::getenv("XE_DSV41_FP8_XMX_MIN_M"), 4, 1, 4096);
+        if (const char* e = std::getenv("XE_DSV41_TOPK32"); e && e[0] != '\0') {
+            const std::string es(e);
+            if (es != "0" && es != "1") throw std::runtime_error("Fail-closed: XE_DSV41_TOPK32 must be 0 or 1 (got '" + es + "')");
+            topk32_enable_ = (es == "1");
+        }
+        topk32_min_tc_ = dsv41_parse_env_int("XE_DSV41_TOPK32_MIN_TC", std::getenv("XE_DSV41_TOPK32_MIN_TC"), 24576, 1024, 1 << 24);
         mod_ = rt_->load_module(opt_.kernel_dir, "deepseek_v41_ops");
         mod_128_ = rt_->load_module(opt_.kernel_dir, "deepseek_v41_ops_decode128");
         k_sparse_attn16_ = rt_->get_kernel(mod_128_, "dsv41_sparse_attn");
         k_fp8_xmx_ = (decode128_enable_ && mod_128_) ? rt_->try_get_kernel(mod_128_, "dsv41_fp8_xmx_gemm") : nullptr;
         if (!k_fp8_xmx_) k_fp8_xmx_ = rt_->try_get_kernel(mod_, "dsv41_fp8_xmx_gemm");
+        if (topk32_enable_) {
+            topk32_hist_ = dev_alloc((size_t)DeepseekV41Model::kMaxVerify * 2048u * 4u, 256);
+            topk32_meta_ = dev_alloc((size_t)DeepseekV41Model::kMaxVerify * 8u * 4u, 64);
+            topk32_wg_cnt_ = dev_alloc((size_t)DeepseekV41Model::kMaxVerify * 32u * 2u * 4u, 64);
+            rt_->memset_zero(topk32_hist_, (size_t)DeepseekV41Model::kMaxVerify * 2048u * 4u);
+        }
         if (const char* e = std::getenv("XE_DSV41_SA_SPLIT"); e && e[0] != '\0') {
             const std::string es(e);
             if (es != "0" && es != "1") throw std::runtime_error("Fail-closed: XE_DSV41_SA_SPLIT must be 0 or 1 (got '" + es + "')");
@@ -4639,8 +4651,23 @@ void DeepseekV41Model::attention(int l, const void* x, void* out, int S, int sta
             void* keep_q = y.uses_cand ? (void*)((uint8_t*)sh_.keep + (size_t)(keep_skip + q0) * (size_t)sh_.keep_nb) : score;
             const int keep_stride = y.uses_cand ? sh_.keep_nb : Tc;
             const int keep_block = y.uses_cand ? c.cand_bs : 1;
-            rt_->launch(K("dsv41_topk_sorted"), (uint32_t)qs, 1, 1, 256, 1, 1, score, keep_q, topk_q, Tc, Tc, k, k,
-                       y.uses_cand ? 1 : 0, n_a, keep_stride, keep_block, causal, y.ratio);
+            const int use_keep = y.uses_cand ? 1 : 0;
+            if (dsv41_pick_topk32(qs, Tc, topk32_enable_ && topk32_hist_ != nullptr, topk32_min_tc_)) {
+                for (int pass = 0; pass < 3; ++pass) {
+                    rt_->launch(K("dsv41_topk32_hist"), 32u, (uint32_t)qs, 1u, 256u, 1u, 1u,
+                                score, keep_q, topk32_meta_, topk32_hist_, Tc, Tc, use_keep, keep_stride, keep_block, causal, y.ratio, pass);
+                    rt_->launch(K("dsv41_topk32_pick"), (uint32_t)qs, 1u, 1u, 256u, 1u, 1u,
+                                topk32_hist_, topk32_meta_, k, pass);
+                }
+                rt_->launch(K("dsv41_topk32_wg_count"), 32u, (uint32_t)qs, 1u, 256u, 1u, 1u,
+                            score, keep_q, topk32_meta_, topk32_wg_cnt_, Tc, Tc, use_keep, keep_stride, keep_block, causal, y.ratio);
+                rt_->launch(K("dsv41_topk32_wg_scatter"), 32u, (uint32_t)qs, 1u, 256u, 1u, 1u,
+                            score, keep_q, topk32_meta_, topk32_wg_cnt_, topk_q, Tc, Tc, k,
+                            use_keep, n_a, keep_stride, keep_block, causal, y.ratio);
+            } else {
+                rt_->launch(K("dsv41_topk_sorted"), (uint32_t)qs, 1, 1, 256, 1, 1, score, keep_q, topk_q, Tc, Tc, k, k,
+                           use_keep, n_a, keep_stride, keep_block, causal, y.ratio);
+            }
             lap(prof_acc_.a_ixt);
         }
 

@@ -101,15 +101,28 @@ void test_dispatch_policy_invariance() {
               "indexer_score prefill S>=17 selects Xmx");
     }
 
-    // 5. FP8 linear: default min_m=17 keeps Scalar across ALL S=1..16, Xmx at S>=17!
+    // 5. FP8 linear: default min_m=4 keeps Scalar only at S=1..3, then Xmx across S=4..16 and prefill.
     for (int S : kVerifyRows) {
-        check(xe2::dsv41_pick_fp8_linear(S, 6144, 0, true, true) == xe2::Dsv41Fp8LinKind::Scalar,
-              "fp8_linear default must stay Scalar across S=1..16");
+        const auto want = S >= 4 ? xe2::Dsv41Fp8LinKind::Xmx : xe2::Dsv41Fp8LinKind::Scalar;
+        check(xe2::dsv41_pick_fp8_linear(S, 6144, 0, true, true) == want,
+              "fp8_linear default must be Scalar at S=1..3 and Xmx at S=4..16");
     }
+    check(xe2::dsv41_pick_fp8_linear(8, 6144, 0, false, true) == xe2::Dsv41Fp8LinKind::Scalar,
+          "fp8_linear XE_DSV41_FP8_XMX=0 rollback selects Scalar");
+    check(xe2::dsv41_pick_fp8_linear(8, 6144, 0, true, true, 17) == xe2::Dsv41Fp8LinKind::Scalar,
+          "fp8_linear XE_DSV41_FP8_XMX_MIN_M=17 rollback selects Scalar at S=8");
     for (int S : kPrefillRows) {
         check(xe2::dsv41_pick_fp8_linear(S, 6144, 0, true, true) == xe2::Dsv41Fp8LinKind::Xmx,
               "fp8_linear prefill S>=17 selects Xmx");
     }
+
+    // 5b. 32-WG radix top-k policy: decode/verify rows only, long contexts only, with both rollback dimensions.
+    check(!xe2::dsv41_pick_topk32(1, 24575, true, 24576), "topk32 below default context threshold");
+    check(xe2::dsv41_pick_topk32(1, 24576, true, 24576), "topk32 at default context threshold");
+    check(xe2::dsv41_pick_topk32(16, 65536, true, 24576), "topk32 covers verify rows");
+    check(!xe2::dsv41_pick_topk32(17, 65536, true, 24576), "topk32 stays off for prefill tiles");
+    check(!xe2::dsv41_pick_topk32(1, 65536, false, 24576), "topk32 XE_DSV41_TOPK32=0 rollback");
+    check(!xe2::dsv41_pick_topk32(1, 65536, true, 131072), "topk32 raised-threshold rollback");
 
     // 6. Router: SmLogits across ALL S=1..16, MtLogits at S>=17!
     for (int S : kVerifyRows) {

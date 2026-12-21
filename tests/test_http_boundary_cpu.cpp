@@ -66,6 +66,7 @@ struct Backend {
     std::atomic<bool> fail{false};    // throw std::runtime_error instead of generating
     std::atomic<bool> blocked{false};
     std::atomic<int> token_ms{0};     // pause before each token
+    std::atomic<int> cached{0};       // prefix-hit length to report, like an engine cache lookup
     GenerateRequest last;             // copy of the most recent request
     std::vector<int> script;          // token ids to emit instead of `tokens` x id 0 (guarded by mu)
     std::mutex mu;
@@ -75,6 +76,7 @@ struct Backend {
         tokens = 2;
         fail = false;
         token_ms = 0;
+        cached = 0;
         std::lock_guard lock(mu);
         script.clear();
     }
@@ -90,6 +92,12 @@ struct Backend {
         if (fail) throw std::runtime_error("Fail-closed: stub engine failure");
         GenerateStats s;
         s.prompt_tokens = (int)req.prompt_ids.size();
+        s.cached_tokens = std::max(0, std::min(cached.load(), s.prompt_tokens));
+        if (req.cache_read_tokens) req.cache_read_tokens->store(s.cached_tokens, std::memory_order_release);
+        if (s.cached_tokens > 0) {
+            s.prefill_tokens = s.prompt_tokens - s.cached_tokens;
+            s.prefix_result = PrefixCacheResult::Snapshot;
+        }
         const int n = ids.empty() ? tokens.load() : (int)ids.size();
         for (int i = 0; i < n && i < req.max_tokens; ++i) {
             if (token_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(token_ms));
@@ -128,6 +136,12 @@ std::string request(int port, std::string_view path, std::string_view json) {
     Client c(port);
     c.send(post(json, path));
     return c.response();
+}
+
+std::string request_closed(int port, std::string_view path, std::string_view json) {
+    Client c(port);
+    c.send(post(json, path, true));
+    return c.until_closed();
 }
 
 // --- scalar knobs of the wrong JSON type are refused, never replaced by a default ------------------
@@ -547,6 +561,75 @@ void test_backend_failure(int port) {
     g_backend.fail = false;
     check(status_of(request(port, "/v1/completions", R"({"prompt":"a"})")) == "HTTP/1.1 200 OK", "server still serves");
     check(metric(port, "xe_serve_requests_failed_total") == 5.0, "a successful request does not count as a failure");
+}
+
+// --- Anthropic cache_control breakpoints and truthful cache usage ------------------------------------------
+
+int json_int_value(const std::string& text, const std::string& key) {
+    const size_t at = text.find(key);
+    if (at == std::string::npos) return -1;
+    const size_t colon = text.find(':', at + key.size());
+    return colon == std::string::npos ? -1 : std::atoi(text.c_str() + colon + 1);
+}
+
+void test_anthropic_cache_control_boundary(int port) {
+    g_backend.tokens = 1;
+    const std::string turn1 = R"({"max_tokens":2,"system":[{"type":"text","text":"static system","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"turn one"},{"role":"assistant","content":"working"},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"result","cache_control":{"type":"ephemeral"}}]}]})";
+    const std::string turn2 = R"({"max_tokens":2,"system":[{"type":"text","text":"static system","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"turn one"},{"role":"assistant","content":"working"},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"result","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":"continuing"},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"new result","cache_control":{"type":"ephemeral"}}]}]})";
+    check(status_of(request(port, "/v1/messages", turn1)) == "HTTP/1.1 200 OK", "Anthropic cache turn 1 succeeds");
+    int split1 = 0;
+    {
+        std::lock_guard lock(g_backend.mu);
+        split1 = g_backend.last.system_prefix_tokens;
+    }
+    check(status_of(request(port, "/v1/messages", turn2)) == "HTTP/1.1 200 OK", "Anthropic cache turn 2 succeeds");
+    int split2 = 0;
+    {
+        std::lock_guard lock(g_backend.mu);
+        split2 = g_backend.last.system_prefix_tokens;
+    }
+    check(split1 > 0 && split1 == split2,
+          "breakpoint #0 pins the same engine split boundary across agentic turns",
+          std::to_string(split1) + " vs " + std::to_string(split2));
+
+    const std::string tools_only = R"({"max_tokens":2,"tools":[{"name":"lookup","input_schema":{"type":"object","properties":{"q":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"turn one"}]})";
+    check(status_of(request(port, "/v1/messages", tools_only)) == "HTTP/1.1 200 OK", "Anthropic tools-only cache request succeeds");
+    {
+        std::lock_guard lock(g_backend.mu);
+        check(g_backend.last.system_prefix_tokens > 0,
+              "cache_control inside tools[] produces a nonzero tools-prefix split boundary",
+              std::to_string(g_backend.last.system_prefix_tokens));
+    }
+
+    g_backend.cached = 1;
+    const std::string stream = stream_to_end(port, "/v1/messages",
+        R"({"max_tokens":2,"stream":true,"system":[{"type":"text","text":"static system","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"turn one"}]})");
+    const size_t start_at = stream.find("event: message_start");
+    const size_t block_at = stream.find("content_block_start");
+    check(start_at != std::string::npos && block_at != std::string::npos && start_at < block_at,
+          "Anthropic message_start precedes the first content block", stream);
+    const size_t start_end = stream.find("\n\n", start_at);
+    const std::string start_event = stream.substr(start_at, start_end == std::string::npos ? std::string::npos : start_end - start_at);
+    check(json_int_value(start_event, "cache_read_input_tokens") == 1,
+          "Anthropic message_start reports the resolved nonzero cache read", start_event);
+    check(json_int_value(start_event, "cache_creation_input_tokens") > 0,
+          "Anthropic message_start reports cache creation at the explicit breakpoint", start_event);
+    const size_t delta_at = stream.find("event: message_delta");
+    check(delta_at != std::string::npos &&
+              json_int_value(stream.substr(delta_at), "cache_read_input_tokens") == 1,
+          "Anthropic streaming final usage keeps the nonzero cache read", stream);
+
+    const auto plain = request(port, "/v1/messages",
+        R"({"max_tokens":2,"system":[{"type":"text","text":"static system","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"turn one"}]})");
+    check(json_int_value(plain, "cache_read_input_tokens") == 1 &&
+              json_int_value(plain, "cache_creation_input_tokens") > 0,
+          "Anthropic non-streaming usage reports nonzero cache read and creation", plain);
+
+    const auto implicit = request(port, "/v1/messages",
+        R"({"max_tokens":2,"system":[{"type":"text","text":"static system"}],"messages":[{"role":"user","content":"turn one"}]})");
+    check(json_int_value(implicit, "cache_read_input_tokens") == 0 &&
+              json_int_value(implicit, "cache_creation_input_tokens") == 0,
+          "ordinary engine prefix reuse is not reported without explicit cache_control", implicit);
 }
 
 // --- temperature and top_p outside their documented range are refused, not clamped -------------------------
@@ -1285,7 +1368,7 @@ void test_model_residency(const Tokenizer& tok) {
     check(has(status_of(control("/v1/unload", "X-XE-Residency-Key: x\r\n")), " 400 "), "duplicate key rejected");
     check(has(status_of(control("/v1/residency")), " 405 "), "wrong method rejected");
     g_backend.blocked = true;
-    const auto generate = [&] { return request(cfg.port, "/v1/completions", R"({"prompt":"a","max_tokens":2})"); };
+    const auto generate = [&] { return request_closed(cfg.port, "/v1/completions", R"({"prompt":"a","max_tokens":2})"); };
     std::string first;
     std::jthread active([&] { first = stream_to_end(cfg.port, "/v1/completions", R"({"prompt":"a","stream":true})"); });
     for (int attempt = 0; g_backend.calls == 0 && attempt < 400; ++attempt)
@@ -1503,6 +1586,12 @@ int main() {
                     test_stop_logprobs(port, id.think_end, merged);
                 }
             });
+        }
+        {
+            HttpServerConfig cfg;
+            cfg.model_family = "nemotron_h";
+            cfg.prefix_cache = true;
+            with_server(nh, cfg, test_anthropic_cache_control_boundary);
         }
     }
 

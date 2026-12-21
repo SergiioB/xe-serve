@@ -2131,6 +2131,164 @@ kernel void qwen4_qsa_sparse_s1_ki8_vmf4(
     }
 }
 
+// 1-pass GQA-12 sparse QSA stage 1 for asymmetric K = INT8 / V = Manifold4b (Flash-Next 180B: Hq=24, Hkv=2, gqa=12).
+// Grid: (Hkv, num_splits, M), Local: (192, 1, 1) = 12 subgroups (all 12 GQA heads in ONE launch).
+// SGs 0..7 stage 8 tokens (2 groups) into SLM; all 12 SGs read each tile once (2x less KV DRAM traffic,
+// 2x fewer launches vs two head_base=0,8 passes). 0-ULP bit-identical to qwen4_qsa_sparse_s1_ki8_vmf4.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_qsa_sparse_s1_ki8_vmf4_g12(
+    global const ushort* restrict Q,            // [M, Hq, 256] rotated BF16
+    global const char*   restrict K_cache,      // [max_seq, Hkv, 256] INT8 rotated
+    global const uchar*  restrict V_cache,      // [max_seq, Hkv, 128] Manifold4b codes
+    global const float*  restrict K_scale,
+    global const float*  restrict V_scale,
+    global const ushort* restrict V_sink,       // [4, Hkv, 256] BF16 rotated
+    global const int*    restrict sel_groups,   // [M, 512] group ids, -1 = empty
+    global const int*    restrict positions,
+    global float*        restrict Mid_o,
+    global float*        restrict Mid_ml,
+    const int Hq, const int Hkv, const int num_splits, const float scale
+) {
+    const int hkv  = (int)get_group_id(0);
+    const int sid  = (int)get_group_id(1);
+    const int m    = (int)get_group_id(2);
+    const int lid  = (int)get_local_id(0);
+    const int sg   = lid >> 4;   // 0..11
+    const int lane = lid & 15;
+    const int hq   = hkv * 12 + sg;
+    local uint  k_slm[2][8][64] __attribute__((aligned(64)));
+    local uint  v_slm[2][8][32] __attribute__((aligned(64)));
+    local float ks_slm[2][8];
+    local float vs_slm[2][8];
+    local int   tp_slm[2][8];
+    local int   g_slm[64];
+    const int pos  = positions[m];
+    const int comp_g = (pos + 1) >> 2;
+    const int tail_start = comp_g * 4;
+    const int tail_len = (pos + 1) - tail_start;
+    const int total_blks = 512 + (tail_len > 0 ? 1 : 0);
+    const int b0 = (sid * total_blks) / num_splits;
+    const int b1 = ((sid + 1) * total_blks) / num_splits;
+    const int nb = max(0, b1 - b0);
+    global const int* sgrp = sel_groups + (long)m * 512;
+    if (lid < nb && lid < 64) {
+        const int blk = b0 + lid;
+        g_slm[lid] = (blk < 512) ? sgrp[blk] : -2;
+    }
+    Q4MF_DEC_LUT_DECL_4(dec_lut)
+    global const ushort* qptr = Q + ((long)m * Hq + hq) * 256;
+    const float8 qv0 = q4mf_load_bf16_8(qptr + lane * 8) * scale;
+    const float8 qv1 = q4mf_load_bf16_8(qptr + 128 + lane * 8) * scale;
+    float8 ov0 = (float8)(0.0f);
+    float8 ov1 = (float8)(0.0f);
+    const float LOG2E = 1.4426950408889634f;
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int bi = 0;
+    int cur_ntok = 0;
+    {
+        int tp = -1;
+        int _nt = 0, _grps = 0;
+        while (bi < nb && _grps < 2) {
+            const int _g = (bi < 64) ? g_slm[bi] : ((b0 + bi < 512) ? sgrp[b0 + bi] : -2);
+            ++bi;
+            if (_g == -1) continue;
+            const int _bp = (_g == -2) ? tail_start : (_g << 2);
+            const int _gl = (_g == -2) ? tail_len : 4;
+            if (sg < 8 && sg >= _nt && sg < _nt + _gl) tp = _bp + (sg - _nt);
+            _nt += _gl;
+            ++_grps;
+        }
+        cur_ntok = _nt;
+        if (sg < 8) {
+            const long so_ = (long)max(tp, 0) * Hkv + hkv;
+            const uint4 kp = intel_sub_group_block_read4((global const uint*)(K_cache + so_ * 256));
+            const uint2 vp = intel_sub_group_block_read2((global const uint*)(V_cache + so_ * 128));
+            const float ksi = K_scale[so_];
+            const float vsi = V_scale[so_];
+            if (tp >= 0) {
+                k_slm[0][sg][lane] = kp.s0; k_slm[0][sg][16 + lane] = kp.s1;
+                k_slm[0][sg][32 + lane] = kp.s2; k_slm[0][sg][48 + lane] = kp.s3;
+                v_slm[0][sg][lane] = vp.s0; v_slm[0][sg][16 + lane] = vp.s1;
+                if (lane == 0) { ks_slm[0][sg] = ksi; vs_slm[0][sg] = vsi; tp_slm[0][sg] = tp; }
+            }
+        }
+    }
+    int cur_buf = 0;
+    while (cur_ntok > 0) {
+        barrier(CLK_LOCAL_MEM_FENCE);
+        const int nxt_buf = cur_buf ^ 1;
+        int nxt_ntok = 0;
+        int nxt_tp = -1;
+        {
+            int _nt = 0, _grps = 0;
+            while (bi < nb && _grps < 2) {
+                const int _g = (bi < 64) ? g_slm[bi] : ((b0 + bi < 512) ? sgrp[b0 + bi] : -2);
+                ++bi;
+                if (_g == -1) continue;
+                const int _bp = (_g == -2) ? tail_start : (_g << 2);
+                const int _gl = (_g == -2) ? tail_len : 4;
+                if (sg < 8 && sg >= _nt && sg < _nt + _gl) nxt_tp = _bp + (sg - _nt);
+                _nt += _gl;
+                ++_grps;
+            }
+            nxt_ntok = _nt;
+        }
+        uint4 nkp = (uint4)(0u);
+        uint2 nvp = (uint2)(0u);
+        float nksi = 0.0f, nvsi = 0.0f;
+        if (sg < 8) {
+            const long nso_ = (long)max(nxt_tp, 0) * Hkv + hkv;
+            nkp = intel_sub_group_block_read4((global const uint*)(K_cache + nso_ * 256));
+            nvp = intel_sub_group_block_read2((global const uint*)(V_cache + nso_ * 128));
+            nksi = K_scale[nso_];
+            nvsi = V_scale[nso_];
+        }
+        for (int t = 0; t < cur_ntok; ++t) {
+            const int tp = tp_slm[cur_buf][t];
+            const float8 kf0 = q4ki8_dec8(vload2(lane, k_slm[cur_buf][t]));
+            const float8 kf1 = q4ki8_dec8(vload2(16 + lane, k_slm[cur_buf][t]));
+            float8 vf0, vf1;
+            float vs;
+            if (tp < 4) {
+                const long so = ((long)tp * Hkv + hkv) * 256;
+                vf0 = q4mf_load_bf16_8(V_sink + so + lane * 8);
+                vf1 = q4mf_load_bf16_8(V_sink + so + 128 + lane * 8);
+                vs = 1.0f;
+            } else {
+                q4mf_slm_unpack_v_4b(v_slm[cur_buf][t], lane, dec_lut, &vf0, &vf1);
+                vs = vs_slm[cur_buf][t];
+            }
+            const float sc = sub_group_reduce_add(q4mf_dot8(qv0, kf0) + q4mf_dot8(qv1, kf1)) * ks_slm[cur_buf][t];
+            const float new_m = fmax(m_max, sc);
+            const float alpha = native_exp2((m_max - new_m) * LOG2E);
+            const float p_val = native_exp2((sc - new_m) * LOG2E);
+            ov0 = fma(vf0, (float8)(p_val * vs), ov0 * alpha);
+            ov1 = fma(vf1, (float8)(p_val * vs), ov1 * alpha);
+            l_sum = fma(l_sum, alpha, p_val);
+            m_max = new_m;
+        }
+        if (sg < 8 && nxt_tp >= 0) {
+            k_slm[nxt_buf][sg][lane] = nkp.s0; k_slm[nxt_buf][sg][16 + lane] = nkp.s1;
+            k_slm[nxt_buf][sg][32 + lane] = nkp.s2; k_slm[nxt_buf][sg][48 + lane] = nkp.s3;
+            v_slm[nxt_buf][sg][lane] = nvp.s0; v_slm[nxt_buf][sg][16 + lane] = nvp.s1;
+            if (lane == 0) { ks_slm[nxt_buf][sg] = nksi; vs_slm[nxt_buf][sg] = nvsi; tp_slm[nxt_buf][sg] = nxt_tp; }
+        }
+        cur_buf = nxt_buf;
+        cur_ntok = nxt_ntok;
+    }
+    q4mf_fwht256_sg16(&ov0, &ov1, lane);
+    const long mo = (((long)m * Hq + hq) * num_splits + sid) * 256;
+    vstore8(ov0, 0, Mid_o + mo + lane * 8);
+    vstore8(ov1, 0, Mid_o + mo + 128 + lane * 8);
+    if (lane == 0) {
+        const long ml = (((long)m * Hq + hq) * num_splits + sid) * 2;
+        Mid_ml[ml + 0] = m_max;
+        Mid_ml[ml + 1] = l_sum;
+    }
+}
+
 // =========================================================================
 // Asymmetric K = INT8 / V = Manifold4b XMX FlashAttention prefill v2.
 //   Grid: ((M + 7) / 8, Hkv, 1), Local: (256, 1, 1) [16 SGs = 8 GQA heads x 2 D-halves].

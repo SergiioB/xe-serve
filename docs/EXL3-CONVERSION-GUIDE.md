@@ -138,6 +138,8 @@ xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-3.65 --ngram-table $PLE/ngram
 xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram_int8_row128.bin \
   --mtp-weights $PLE/qwen4_mtp_1207_xebit4.safetensors --mtp-k 2 --kv-quant int8 --max-seq 262144 --prefill-layer-slice 2 --port 8000
 # Qwen4, 2 GPUs: add --tp 2 --tp-collective-dtype int8 (no --moe-cache-slots with --tp 2)
+# Large Qwen4 EXL3 checkpoints can instead use VRAM-resident --pp 2 / --pp auto
+# (for capacity or heterogeneous cards; --tp 2 remains the lower-latency homogeneous default)
 # Gemma-4 12B (DFlash: add --dflash ~/models/gemma4-12B-it-DFlash --dflash-k 4)
 xe-serve serve --model ~/models/gemma-4-12B-it-exl3 --kv-dtype bf16 --max-seq 32768 --port 8000
 # Qwen3.8-27B
