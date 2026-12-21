@@ -861,6 +861,7 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_silu_mul = nullptr;
     ze_kernel_handle_t k_silu_mul_split = nullptr;
     ze_kernel_handle_t k_silu_mul_split_quant_i8 = nullptr;
+    ze_kernel_handle_t k_silu_mul_split_quant_i8_slm = nullptr; // M <= 16 verify variant (null on older packs)
     ze_kernel_handle_t k_attn_sigmoid_gate = nullptr;
     ze_kernel_handle_t k_attn_sigmoid_gate_strided = nullptr;
     ze_kernel_handle_t k_qk_norm_rope_kv_bf16 = nullptr;
@@ -880,6 +881,8 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_df_gconv = nullptr;
     ze_kernel_handle_t k_df_qk_norm_rope = nullptr;
     ze_kernel_handle_t k_df_bidir_attn_slm_s1 = nullptr;
+    ze_kernel_handle_t k_df_bidir_attn_xmx = nullptr; // XMX drafter attention (B <= 16); null on older packs
+    bool use_xmx_draft_attn = false;
     ze_kernel_handle_t k_tp2_ar_add = nullptr;
     ze_kernel_handle_t k_tp2_ar_p2p_bf16 = nullptr;
     ze_kernel_handle_t k_tp2_barrier_peer = nullptr;
@@ -900,6 +903,8 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_nvfp4_gemm_xmx_bf16 = nullptr;
     ze_kernel_handle_t k_bf16_gemm_xmx_bf16 = nullptr;
     ze_kernel_handle_t k_gqa_prefill_xmx = nullptr;
+    ze_kernel_handle_t k_gqa_splitkv_xmx = nullptr; // XMX split-KV verify attention (BF16 KV, M <= 16); null on older packs
+    bool use_xmx_verify_attn = false;
     ze_kernel_handle_t k_gqa_prefill_q4_xmx = nullptr;
 
     // Shared EXL3 (mul1) modules & runtime (loaded lazily when cfg.quant_format == EXL3_MUL1)
@@ -1027,6 +1032,7 @@ struct MuseGlimmerModel::Impl {
         k_silu_mul                   = rt->get_kernel(mod128, "mg_silu_mul_bf16");
         k_silu_mul_split             = rt->get_kernel(mod128, "mg_silu_mul_split_bf16");
         k_silu_mul_split_quant_i8    = rt->get_kernel(mod128, "mg_silu_mul_split_quant_i8_bf16");
+        k_silu_mul_split_quant_i8_slm = rt->try_get_kernel(mod128, "mg_silu_mul_split_quant_i8_slm_bf16");
         k_attn_sigmoid_gate          = rt->get_kernel(mod128, "mg_attn_sigmoid_gate_bf16");
         k_attn_sigmoid_gate_strided  = rt->get_kernel(mod128, "mg_attn_sigmoid_gate_strided_bf16");
         k_qk_norm_rope_kv_bf16       = rt->get_kernel(mod128, "mg_qk_norm_rope_kv_bf16");
@@ -1065,6 +1071,10 @@ struct MuseGlimmerModel::Impl {
         k_nvfp4_gemm_xmx_bf16       = rt->get_kernel(mod256, "mg_nvfp4_gemm_xmx_bf16");
         k_bf16_gemm_xmx_bf16        = rt->get_kernel(mod256, "mg_bf16_gemm_xmx_bf16");
         k_gqa_prefill_xmx           = rt->get_kernel(mod256, "mg_gqa_prefill_xmx_d128");
+        k_gqa_splitkv_xmx           = rt->try_get_kernel(mod256, "mg_gqa_splitkv_xmx_d128");
+        k_df_bidir_attn_xmx         = rt->try_get_kernel(mod256, "mg_dflash_bidir_attn_xmx_d128");
+        { const char* e = std::getenv("XE_MG_XMX_DRAFT_ATTN"); use_xmx_draft_attn = k_df_bidir_attn_xmx && !(e && e[0] == '0' && e[1] == 0); }
+        { const char* e = std::getenv("XE_MG_XMX_VERIFY_ATTN"); use_xmx_verify_attn = k_gqa_splitkv_xmx && !(e && e[0] == '0' && e[1] == 0); }
         k_gqa_prefill_q4_xmx        = rt->get_kernel(mod256, "mg_gqa_prefill_q4_xmx_d128");
     }
 
@@ -2108,6 +2118,12 @@ struct MuseGlimmerModel::Impl {
                                d_q, kc, ks, ko, vc, vs, vo, d_attn_o,
                                M, hq_local, hkv_local, start_pos, attn_scale);
                 }
+            } else if (M <= kMaxVerify && use_xmx_verify_attn) {
+                rt->launch(k_gqa_splitkv_xmx, ceil_div_u32(M, 8), (uint32_t)hkv_local, (uint32_t)n_splits, 256, 1, 1,
+                           d_q, kc, vc, d_skv_m, d_skv_l, d_skv_o,
+                           M, hq_local, hkv_local, start_pos, lw.ring_cap, swa_win, attn_scale, n_splits);
+                rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)M, 1, 16, 1, 1,
+                           d_skv_m, d_skv_l, d_skv_o, d_attn_o, M, hq_local, n_splits);
             } else if (M == 1) {
                 rt->launch(k_gqa_splitkv_s1_bf16, (uint32_t)hkv_local, (uint32_t)n_splits, 1u, 256, 1, 1,
                            d_q, kc, vc, d_skv_m, d_skv_l, d_skv_o,
@@ -2164,7 +2180,9 @@ struct MuseGlimmerModel::Impl {
                                         lw.mlp_down.fmt == MuseQuantFormat::FRACTIONAL_Q4 &&
                                         (inter_local % 256) == 0 && (D % 16) == 0;
                 if (down_q4_i8) {
-                    rt->launch(k_silu_mul_split_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
+                    rt->launch((k_silu_mul_split_quant_i8_slm && M <= 16 && inter_local <= 20480)
+                                   ? k_silu_mul_split_quant_i8_slm : k_silu_mul_split_quant_i8,
+                               (uint32_t)M, 1, 1, 256, 1, 1,
                                d_mlp_g, d_xi8, d_xsc, d_xgsum, M, inter_local);
                     launch_linear_bf16(lw.mlp_down, d_mlp_act, d_sub_out, M, l, "mlp_down", true, target_allow_xmx);
                 } else {
@@ -2580,6 +2598,12 @@ struct MuseGlimmerModel::Impl {
 
                 const int tot_keys = ctx_len + B;
                 const int df_splits = (tot_keys >= 4096) ? 32 : ((tot_keys >= 512) ? 16 : 4);
+                if (use_xmx_draft_attn && B <= 16 && (Hq / Hkv) * ((B + 7) / 8) <= 16) {
+                    rt->launch(k_df_bidir_attn_xmx, (uint32_t)Hkv, (uint32_t)df_splits, 1u, 256, 1, 1,
+                               q, ring(dl.k_cache, job.span.slot), ring(dl.v_cache, job.span.slot), keys, values,
+                               df.d_skv_m, df.d_skv_l, df.d_skv_o,
+                               B, ctx_len, df.ring_cap, ctx_start, Hq, Hkv, attn_scale, df_splits);
+                } else
                 rt->launch(k_df_bidir_attn_slm_s1, (uint32_t)Hkv, (uint32_t)df_splits, ceil_div_u32(B, 4), 256, 1, 1,
                            q, ring(dl.k_cache, job.span.slot), ring(dl.v_cache, job.span.slot), keys, values,
                            df.d_skv_m, df.d_skv_l, df.d_skv_o,
@@ -2615,7 +2639,9 @@ struct MuseGlimmerModel::Impl {
                                            dl.mlp_down.fmt == MuseQuantFormat::FRACTIONAL_Q4 &&
                                            (I % 256) == 0 && (D % 16) == 0;
                 if (df_down_q4_i8) {
-                    rt->launch(k_silu_mul_split_quant_i8, (uint32_t)B, 1, 1, 256, 1, 1,
+                    rt->launch((k_silu_mul_split_quant_i8_slm && B <= 16 && I <= 20480)
+                                   ? k_silu_mul_split_quant_i8_slm : k_silu_mul_split_quant_i8,
+                               (uint32_t)B, 1, 1, 256, 1, 1,
                                df.d_mlp_g, d_xi8, d_xsc, d_xgsum, B, I);
                     launch_linear_bf16(dl.mlp_down, df.d_mlp_act, df.d_mlp_out, B, -1, "df_mlp_down", true);
                 } else {
@@ -3096,9 +3122,19 @@ void MuseGlimmerModel::forward_topk(const std::vector<int32_t>& tokens, int star
                                     std::vector<MuseGlimmerTopKRow>& out_rows,
                                     const MuseGlimmerVisionContext* vision) {
     auto& d = *impl_;
+    // Per-kernel GPU timestamps for speculative verify steps (M <= 16): XE_SERVE_TS_PROFILE=1 XE_MG_TS_ALL=1.
+    const bool ts_verify = tokens.size() <= 16 && env_flag_on("XE_MG_TS_ALL") && rt_->ts_enabled_;
+    std::chrono::steady_clock::time_point ts_t0;
+    if (ts_verify) { rt_->ts_begin(); ts_t0 = std::chrono::steady_clock::now(); }
     auto completed = d.run_layers(tokens, start_pos, io, nullptr, vision);
     (void)d.run_head_and_readback((int)tokens.size(), nullptr, all_rows, /*skip_logits=*/false,
                                   nullptr, nullptr, &out_rows);
+    if (ts_verify) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts_t0).count();
+        char tag[64];
+        std::snprintf(tag, sizeof(tag), "muse_topk M=%zu pos=%d", tokens.size(), start_pos);
+        rt_->ts_dump(tag, ms);
+    }
     if (d.slots > 1) d.last = std::move(completed);
 }
 
@@ -3302,8 +3338,24 @@ void MuseGlimmerModel::dflash_reset() {
     impl_->df.last_tap_rows = 0;
     impl_->df.last_tap_pos0 = 0;
 }
+namespace {
+// Per-kernel GPU timestamps for the DFlash drafter calls: XE_SERVE_TS_PROFILE=1 XE_MG_TS_DRAFT=1.
+struct MuseDraftTs {
+    L0Runtime* rt; const char* tag; bool on; std::chrono::steady_clock::time_point t0;
+    MuseDraftTs(L0Runtime* r, const char* t) : rt(r), tag(t), on(r && r->ts_enabled_ && env_flag_on("XE_MG_TS_DRAFT")) {
+        if (on) { rt->ts_begin(); t0 = std::chrono::steady_clock::now(); }
+    }
+    ~MuseDraftTs() {
+        if (!on) return;
+        rt->sync();
+        rt->ts_dump(tag, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
+};
+}  // namespace
+
 void MuseGlimmerModel::dflash_ingest_last(int pos0, int n_rows, int row_offset) {
     if (impl_->slots > 1) throw std::logic_error("single-slot operation unavailable on batch model");
+    MuseDraftTs ts(rt_, "draft_ingest");
     impl_->dflash_ingest_last(pos0, n_rows, row_offset);
 }
 void MuseGlimmerModel::dflash_ingest_host_taps(int pos0, int n_rows,
@@ -3336,7 +3388,10 @@ int MuseGlimmerModel::dflash_propose(int anchor_tok, int anchor_pos, int k, std:
                                      std::vector<std::vector<float>>* out_q_probs) {
     std::vector<MuseGlimmerTopKRow> unary;
     std::vector<uint16_t> sel_h;
-    impl_->dflash_propose_shard(anchor_tok, anchor_pos, k, unary, sel_h);
+    {
+        MuseDraftTs ts(rt_, "draft_propose");
+        impl_->dflash_propose_shard(anchor_tok, anchor_pos, k, unary, sel_h);
+    }
     return impl_->dflash_finish_selector(anchor_tok, k, unary, sel_h, out_drafts, sp, sampler, out_q_ids, out_q_probs);
 }
 

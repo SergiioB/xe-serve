@@ -236,7 +236,7 @@ public:
     ze_kernel_handle_t k_add_rmsnorm_actq16_ = nullptr;
     bool dec_fuse_ = true;                                 // XE_G4_DEC_FUSE=0 turns the fusions off
     bool attn_dec_xmx_ = true;
-    bool dec_w4a8_ = false;          // W4A16 digit-split DPAS for M <= 8 (default ON on dense 12B; E4B MTP enables)
+    bool dec_w4a8_ = false;          // W4A16 digit-split DPAS for M <= 8 (default ON on dense 12B and E4B)
     bool dec_w4a8_forced_ = false;   // XE_G4_DEC_W4A8 overrides it
     bool use_sk8_wgn1_ = true;       // XE_NO_SK8_WGN1=1 forces sk4 fallback for A/B
     int dec_split_len_ = 512;                              // keys per split-K block of the XMX decode kernel
@@ -489,8 +489,6 @@ public:
     static int decode_bucket(int p) { return gemma4_decode_bucket(p); }
     // Full-attention decode / verify (M <= 8) of one layer into `out`: the split-K XMX kernel for E4B
     // (separate BF16 K/V, D = 512), else the scalar split kernel. ns_full is the bucket's split count.
-    // E4B with MTP: one W4A8 linear path for M = 1 and verify rows (faster verify, same rows alone or batched).
-    void set_decode_w4a8(bool on);
     // W4A8 linear whose INT8 digit rows and scales are already in d_xi8_ / d_sx_.
     void launch_dpas_preq(const PackedLinear& lin, void* out, int M);
     void launch_full_attn_decode(const Gemma4LayerWeights& lw, void* q, void* positions, void* out, int M, int Hq, int ns_full);

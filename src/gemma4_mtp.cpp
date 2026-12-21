@@ -169,7 +169,6 @@ Gemma4MtpDrafter::Gemma4MtpDrafter(Gemma4Engine& target, const std::string& mode
     d_wg_ids_ = scratch(vocab_wg);
     std::printf("[mtp-g4] E4B Assistant: %zu BF16 layers, %d query heads, %d selected vocabulary rows per draft\n",
                 layers_.size(), query_heads, top_centroids * cluster_size);
-    target_.set_decode_w4a8(true);
 }
 
 void Gemma4MtpDrafter::project(void* input, void* weight, void* output, int K, int N) {

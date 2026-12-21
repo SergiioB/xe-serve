@@ -25,7 +25,17 @@ namespace xe2 {
 
 inline std::atomic<int> serve_stop{0};
 static_assert(std::atomic<int>::is_always_lock_free);
-inline void serve_signal(int) noexcept { serve_stop.store(1, std::memory_order_relaxed); }
+inline bool serve_stop_requested() noexcept {
+    return serve_stop.load(std::memory_order_relaxed) != 0;
+}
+inline void serve_signal(int sig) noexcept {
+    // First signal requests graceful cancellation of all in-flight generations (#266);
+    // a second signal restores the default disposition and exits immediately.
+    if (serve_stop.exchange(1, std::memory_order_relaxed) != 0) {
+        ::signal(sig, SIG_DFL);
+        ::raise(sig);
+    }
+}
 inline void install_serve_signals() {
     if (::signal(SIGINT, serve_signal) == SIG_ERR || ::signal(SIGTERM, serve_signal) == SIG_ERR)
         throw std::runtime_error("failed to install serve signal handlers");
