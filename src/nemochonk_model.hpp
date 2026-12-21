@@ -22,6 +22,14 @@ namespace xe2 {
 
 inline constexpr int kNemoChonkMtpMaxK = 3;
 
+// A run of consecutive prompt positions whose input embeddings come from `rows_bf16` ([count, dim] BF16,
+// owned by the caller and alive until cleared) instead of tok_embeddings: Pixtral vision [IMG] rows.
+struct NemoChonkEmbedSpan {
+    int pos = 0;
+    int count = 0;
+    const uint16_t* rows_bf16 = nullptr;
+};
+
 struct NemoChonkOptions {
     std::string kernel_dir = "kernels";
     int device = 0;
@@ -33,6 +41,7 @@ struct NemoChonkOptions {
     int block_end = -1;                        // half-open block range [block_begin, block_end); -1 = all blocks
     uint64_t vram_reserve_bytes = 0;
     bool rollback = false;                     // allocate GDP/conv verify snapshots for MTP rollback()
+    int slots = 1;                             // independent sequences (KV, recurrent and MTP state each); see activate_slot()
     bool mtp_disable = false;                  // --no-mtp: skip loading built-in MTP block
     bool use_fp8_dense = true;                 // quantize qscale_weight BF16 linears to FP8 1x32 UE8M0 on load
     std::string moe_hot_profile;               // --moe-hot-profile: preload/save hottest VRAM+RAM experts (.nchp)
@@ -61,6 +70,21 @@ struct NemoChonkValidateReport {
 
 // Exact GPU top-K readback row for fast zero-full-vocab-D2H sampling (greedy, top_k <= 64, or min_p certificate).
 // Every unreturned vocabulary logit is strictly <= tail_bound (max of shard kTopK-th logits).
+// Next token of one sequence slot for a shared decode step. Several rows of one slot are its pending token and the drafts
+// after it: consecutive rows, consecutive positions.
+struct NemoChonkSlotRow {
+    int slot = 0;
+    int32_t token = 0;
+    int pos = 0;
+};
+constexpr int kNemoChonkMaxSlotRows = 4;
+// One MTP draft for a slot: `hist` holds the tokens 0..pos, the pending token last.
+struct NemoChonkSlotDraft {
+    int slot = 0;
+    const std::vector<int32_t>* hist = nullptr;
+    int pos = 0;
+};
+
 struct NemoChonkTopKRow {
     static constexpr int kShardK = 64;
     static constexpr int kMaxCand = 128; // 64 on 1 GPU, 128 on TP=2 (two 64-element shards)
@@ -121,9 +145,14 @@ public:
                                  const std::function<bool()>* abort_fn = nullptr);
     void forward_argmax_rows(const std::vector<int32_t>& tokens, int start_pos, NemoChonkStageState* io,
                              std::vector<int>& out_toks, std::vector<float>* out_vals = nullptr);
+    // One token for each of several sequence slots in one step; out_rows[i] belongs to rows[i].
+    void forward_slots_topk(const std::vector<NemoChonkSlotRow>& rows, std::vector<NemoChonkTopKRow>& out_rows);
     void forward_topk(const std::vector<int32_t>& tokens, int start_pos, NemoChonkStageState* io,
                       bool all_rows, std::vector<NemoChonkTopKRow>& out_rows);
     void read_last_logits_row(int row, float* dst_shard);
+    // Input-embedding overrides for prompt positions this stage embeds (sorted, non-overlapping spans).
+    void set_embed_overrides(std::vector<NemoChonkEmbedSpan> spans);
+    void clear_embed_overrides();
 
     // Compact host-RAM checkpoint of the stage's recurrent/ring state (GDP FP32 states + conv rings +
     // MTP hidden state). Large DSA FP8 KV and indexer caches stay in VRAM at 0..pos-1 along token lineage.
@@ -147,6 +176,16 @@ public:
     };
 
     StagePrefixSnap capture_prefix_snapshot();
+    void activate_slot(int slot);
+    // Several slots share one KV memory. slot_memory_fits gives the slot memory for that many tokens, false when the pool
+    // is short; the make-room callback runs when a request outgrows its memory and frees an idle slot's.
+    bool slot_memory_fits(int slot, int tokens);
+    // First MTP draft of several slots in one pass. ok[i] is false when the slot has no hidden state to draft from.
+    void mtp_propose_slots(const std::vector<NemoChonkSlotDraft>& reqs, std::vector<NemoChonkTopKRow>& out_rows, std::vector<bool>& ok);
+    void rollback_slot(int slot, int keep_pos);
+    void release_slot_memory(int slot);
+    void set_make_room(std::function<bool()> fn);
+    int slot_memory_tokens() const;
     void restore_prefix_snapshot(const StagePrefixSnap& snap);
     void rollback(int keep_pos);
     void reset();
@@ -239,11 +278,27 @@ public:
     int forward(const std::vector<int32_t>& tokens, int pos, std::vector<float>* logits = nullptr,
                 bool all_logits = false, bool skip_logits = false);
     void forward_argmax_rows(const std::vector<int32_t>& tokens, int pos, std::vector<int>& out_toks);
+    void forward_slots_topk(const std::vector<NemoChonkSlotRow>& rows, std::vector<NemoChonkTopKRow>& out_rows);
     void forward_topk(const std::vector<int32_t>& tokens, int pos, bool all_rows,
                       std::vector<NemoChonkTopKRow>& out_rows);
     void read_last_logits_row(int row, std::vector<float>& out_row);
+    // Vision: replace the input embeddings of prompt positions (applied on every stage that embeds tokens).
+    void set_embed_overrides(const std::vector<NemoChonkEmbedSpan>& spans);
+    void clear_embed_overrides();
+    L0Runtime& primary_runtime() { return *runtimes_.at(0); }
     void rollback(int keep_pos);
     void reset();
+    // All later calls work on this sequence. The caller serialises calls and switches only between whole calls.
+    void activate_slot(int slot);
+    int num_slots() const { return opt_.model.slots; }
+    void mtp_propose_slots(const std::vector<NemoChonkSlotDraft>& reqs, std::vector<NemoChonkTopKRow>& out_rows, std::vector<bool>& ok) {
+        stages_[0]->mtp_propose_slots(reqs, out_rows, ok);
+    }
+    void rollback_slot(int slot, int keep_pos) { stages_[0]->rollback_slot(slot, keep_pos); }
+    bool slot_memory_fits(int slot, int tokens) { return stages_[0]->slot_memory_fits(slot, tokens); }
+    void release_slot_memory(int slot) { stages_[0]->release_slot_memory(slot); }
+    void set_make_room(std::function<bool()> fn) { stages_[0]->set_make_room(std::move(fn)); }
+    int slot_memory_tokens() const { return stages_[0]->slot_memory_tokens(); }
 
     const NemoChonkConfig& config() const;
     int max_seq_len() const;

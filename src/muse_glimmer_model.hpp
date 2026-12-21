@@ -42,6 +42,7 @@ struct MuseGlimmerOptions {
     std::string dflash_dir; // optional path to Muse DFlash-2 assistant directory
     int dflash_k = 15;      // default K=15 (block_size=16)
     bool verbose = false;
+    int batch_slots = 1; // opt-in single-GPU EXL3 text serving
 };
 
 struct MuseGlimmerStageState {
@@ -87,6 +88,26 @@ public:
     MuseGlimmerModel(const MuseGlimmerModel&) = delete;
     MuseGlimmerModel& operator=(const MuseGlimmerModel&) = delete;
 
+    // One entry per independent sequence.
+    struct Span { int slot, position, rows; };
+    void layout(std::vector<Span> spans);
+    struct Proposal {
+        Span span; // anchor plus masks
+        int anchor;
+        const SamplingParams* sampling;
+        Sampler* sampler;
+        std::vector<int32_t>* drafts;
+        std::vector<std::vector<int>>* ids;
+        std::vector<std::vector<float>>* probs;
+    };
+    void propose_batch(const std::vector<Proposal>& jobs);
+    // Each count commits a prefix of the corresponding most recent target span.
+    void commit_batch(const std::vector<int>& counts);
+    void prefill_batch(Span span, const std::vector<int32_t>& tokens, int prompt_size,
+                       std::vector<MuseGlimmerTopKRow>& rows,
+                       const MuseGlimmerVisionContext* vision = nullptr);
+    int chunk_limit() const;
+
     // Core execution entry points
     int forward(const std::vector<int32_t>& tokens, int start_pos, std::vector<float>* logits,
                 bool all_logits = false, bool skip_logits = false,
@@ -98,7 +119,8 @@ public:
     void forward_argmax_rows(const std::vector<int32_t>& tokens, int start_pos, MuseGlimmerStageState* io,
                              std::vector<int>& out_toks, std::vector<float>* out_vals = nullptr);
     void forward_topk(const std::vector<int32_t>& tokens, int start_pos, MuseGlimmerStageState* io,
-                      bool all_rows, std::vector<MuseGlimmerTopKRow>& out_rows);
+                      bool all_rows, std::vector<MuseGlimmerTopKRow>& out_rows,
+                      const MuseGlimmerVisionContext* vision = nullptr);
     void read_last_logits_row(int row, float* dst_shard);
 
     // Engine interface convenience helpers (decode_step / decode_verify_block / reset_kv / rollback_kv)
@@ -272,6 +294,11 @@ public:
         return sum;
     }
     int max_seq_len() const;
+    MuseGlimmerModel& batch_model() {
+        if (stages_.size() != 1 || tp_mode_ || opt_.model.batch_slots < 2)
+            throw std::logic_error("Muse batching requires a single GPU with multiple slots");
+        return *stages_.front();
+    }
     int num_stages() const { return (int)stages_.size(); }
     bool tp2() const { return tp_mode_; }
     std::string describe() const;

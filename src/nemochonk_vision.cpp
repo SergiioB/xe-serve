@@ -1,0 +1,494 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
+#include "nemochonk_vision.hpp"
+#include "l0_runtime.hpp"
+#include "safetensors.hpp"
+#include "webp_dynload.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#pragma GCC diagnostic ignored "-Wunused-but-set-variable"
+#define STBI_NO_STDIO
+#include "../third_party/stb_image.h"
+#pragma GCC diagnostic pop
+
+namespace xe2 {
+
+namespace {
+
+constexpr size_t kImageCacheCapacity = 8;
+constexpr const char* kPatchConvKey = "vision_encoder.patch_conv.weight";
+
+uint32_t cdiv(int64_t a, int64_t b) { return (uint32_t)((a + b - 1) / b); }
+
+size_t num_elems(const TensorView& tv) {
+    size_t n = 1;
+    for (int64_t d : tv.shape) n *= (size_t)d;
+    return n;
+}
+
+uint64_t fnv1a64(const uint8_t* p, size_t n) {
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+struct DevBuf {
+    L0Runtime* rt = nullptr;
+    void* ptr = nullptr;
+    size_t bytes = 0;
+    DevBuf(L0Runtime& r, size_t nbytes) : rt(&r), bytes(std::max<size_t>(nbytes, 64)) { ptr = rt->alloc_device(bytes, 64); }
+    DevBuf(const DevBuf&) = delete;
+    DevBuf& operator=(const DevBuf&) = delete;
+    ~DevBuf() {
+        if (rt && ptr) {
+            try {
+                rt->free_device(ptr, bytes);
+            } catch (...) {
+            }
+        }
+    }
+};
+
+// Element offsets of one transformer layer inside its contiguous BF16 block.
+struct LayerLayout {
+    size_t attn_norm = 0, ffn_norm = 0, wqkv = 0, wo = 0, w13 = 0, w2 = 0, total = 0;
+    explicit LayerLayout(const NcVisionConfig& c) {
+        const size_t D = (size_t)c.hidden_size, I = (size_t)c.intermediate_size;
+        attn_norm = 0;
+        ffn_norm = D;
+        wqkv = 2 * D;
+        wo = wqkv + 3 * D * D;
+        w13 = wo + D * D;
+        w2 = w13 + 2 * I * D;
+        total = w2 + D * I;
+    }
+};
+
+// The SwiGLU FFN runs over row chunks and each GEMM transposes its weight in N-strips, so peak scratch grows with
+// the patch count only through the [N, 3D] QKV and [N, D] buffers.
+constexpr size_t kFfnRows = 2048;
+constexpr size_t kWtElems = 8u << 20; // 16 MiB VNNI weight strip
+
+// Peak activation scratch (elements) for n patches: bufA [N, 3D] | [rows, 2I], bufB [N, D] | [rows, I],
+// x / h / t [N, D], patches [N, pad_k], weight strip.
+struct ScratchPlan {
+    size_t a = 0, b = 0, d = 0, patches = 0, wt = 0;
+    ScratchPlan(const NcVisionConfig& c, size_t n) {
+        const size_t D = (size_t)c.hidden_size, I = (size_t)c.intermediate_size, T = (size_t)c.text_dim;
+        const size_t rows = std::min(n, kFfnRows);
+        const size_t nt = n / 4;
+        a = std::max({n * 3 * D, rows * 2 * I, nt * 4 * D, nt * T});
+        b = std::max({n * D, rows * I, nt * T});
+        d = n * D;
+        patches = n * (size_t)c.pad_patch_k();
+        wt = kWtElems;
+    }
+    size_t bytes() const { return 2 * (a + b + 3 * d + patches + wt); }
+};
+
+} // namespace
+
+struct NemoChonkVisionEncoder::Impl {
+    L0Runtime* rt = nullptr;
+    NcVisionConfig cfg;
+    bool resident = false;
+    LayerLayout lay{NcVisionConfig{}};
+
+    ze_module_handle_t mod_nc = nullptr;
+    ze_module_handle_t mod_v = nullptr;
+    ze_kernel_handle_t k_transpose = nullptr, k_gemm = nullptr;
+    ze_kernel_handle_t k_rms = nullptr, k_rope = nullptr, k_attn = nullptr, k_swiglu = nullptr, k_add = nullptr,
+                       k_merge = nullptr, k_gelu = nullptr;
+
+    // Always-resident stem / projector weights.
+    std::vector<std::pair<void*, size_t>> dev_allocs;
+    uint64_t dev_weight_bytes = 0;
+    void* w_patch = nullptr;  // [D, pad_k]
+    void* w_ln_pre = nullptr; // [D]
+    void* w_pre_mm = nullptr; // [D]
+    void* w_merge = nullptr;  // [D, 4D]
+    void* w_in = nullptr;     // [T, D]
+    void* w_out = nullptr;    // [T, T]
+    // Layers: resident device block, or pinned host block + one-layer device arena.
+    void* layers_dev = nullptr;
+    uint16_t* layers_host = nullptr;
+    void* arena = nullptr;
+    uint64_t host_bytes = 0;
+
+    std::mutex gpu_mu, cache_mu;
+    std::vector<NcImageEmbeds> lru;
+
+    ~Impl() {
+        if (!rt) return;
+        for (auto it = dev_allocs.rbegin(); it != dev_allocs.rend(); ++it) {
+            try {
+                rt->free_device(it->first, it->second);
+            } catch (...) {
+            }
+        }
+        if (layers_host) {
+            try {
+                rt->free_host(layers_host);
+            } catch (...) {
+            }
+        }
+    }
+
+    void* dev_alloc(size_t bytes) {
+        const size_t sz = std::max<size_t>(bytes, 64);
+        void* p = rt->alloc_device(sz, 64);
+        dev_allocs.emplace_back(p, sz);
+        dev_weight_bytes += sz;
+        return p;
+    }
+
+    const TensorView& tensor(const SafetensorsStore& st, const std::string& name, std::initializer_list<int64_t> shape) {
+        if (!st.has(name)) throw std::runtime_error("NemoChonkVision: missing tensor '" + name + "'");
+        const TensorView& tv = st.get(name);
+        if (tv.dtype != "BF16") throw std::runtime_error("NemoChonkVision: '" + name + "' is " + tv.dtype + ", expected BF16");
+        if (!std::equal(tv.shape.begin(), tv.shape.end(), shape.begin(), shape.end())) {
+            throw std::runtime_error("NemoChonkVision: shape mismatch for '" + name + "'");
+        }
+        return tv;
+    }
+
+    void upload_host(void* dev, const std::vector<uint16_t>& host) {
+        L0Runtime::DmaUnwindGuard guard(*rt);
+        rt->h2d(dev, host.data(), host.size() * sizeof(uint16_t));
+        rt->sync();
+    }
+
+    void* load_resident(const SafetensorsStore& st, const std::string& name, std::initializer_list<int64_t> shape) {
+        const TensorView& tv = tensor(st, name, shape);
+        std::vector<uint16_t> host(num_elems(tv));
+        st.read_tensor(tv, host.data());
+        void* dev = dev_alloc(host.size() * sizeof(uint16_t));
+        upload_host(dev, host);
+        return dev;
+    }
+
+    // Reads layer l into a host [lay.total] BF16 block (wq|wk|wv and w1|w3 concatenated along N).
+    void read_layer(const SafetensorsStore& st, int l, uint16_t* dst) {
+        const int64_t D = cfg.hidden_size, I = cfg.intermediate_size;
+        const std::string p = "vision_encoder.transformer.layers." + std::to_string(l) + ".";
+        auto rd = [&](const std::string& n, std::initializer_list<int64_t> shape, size_t off) {
+            st.read_tensor(tensor(st, p + n, shape), dst + off);
+        };
+        rd("attention_norm.weight", {D}, lay.attn_norm);
+        rd("ffn_norm.weight", {D}, lay.ffn_norm);
+        rd("attention.wq.weight", {D, D}, lay.wqkv);
+        rd("attention.wk.weight", {D, D}, lay.wqkv + (size_t)(D * D));
+        rd("attention.wv.weight", {D, D}, lay.wqkv + (size_t)(2 * D * D));
+        rd("attention.wo.weight", {D, D}, lay.wo);
+        rd("feed_forward.w1.weight", {I, D}, lay.w13);
+        rd("feed_forward.w3.weight", {I, D}, lay.w13 + (size_t)(I * D));
+        rd("feed_forward.w2.weight", {D, I}, lay.w2);
+    }
+
+    // C[M, N] = A[M, K] @ W[N, K]^T, W raw row-major BF16 on device; W is VNNI-transposed one N-strip at a time.
+    void gemm(void* A, void* W, void* C, int M, int N, int K, void* wt) {
+        if (N % 16 != 0 || K % 32 != 0) throw std::runtime_error("NemoChonkVision: GEMM shape not XMX aligned");
+        const int strip = std::max(128, (int)((kWtElems / (size_t)K) & ~(size_t)127));
+        for (int n0 = 0; n0 < N; n0 += strip) {
+            const int nr = std::min(strip, N - n0);
+            void* wp = static_cast<uint16_t*>(W) + (size_t)n0 * (size_t)K;
+            rt->launch(k_transpose, cdiv(nr, 64), (uint32_t)(K / 32), 1, 64, 1, 1, wp, wt, nr, K);
+            rt->launch(k_gemm, cdiv(nr, 128), cdiv(M, 256), 1, 512, 1, 1, A, wt, C, M, nr, K, K, N, n0);
+        }
+    }
+
+    void rms(void* x, void* w, void* out, int N, int D) {
+        rt->launch(k_rms, (uint32_t)N, 1, 1, 256, 1, 1, x, w, out, N, D, cfg.norm_eps);
+    }
+
+    void add(void* x, void* y, size_t count) {
+        rt->launch(k_add, cdiv((int64_t)count, 256), 1, 1, 256, 1, 1, x, y, (int)count);
+    }
+
+    void forward(const ncv::NcPreprocessed& pp, std::vector<uint16_t>& out) {
+        std::lock_guard<std::mutex> lk(gpu_mu);
+        const int D = cfg.hidden_size, I = cfg.intermediate_size, T = cfg.text_dim, H = cfg.num_attention_heads;
+        const int HD = cfg.head_dim(), PK = cfg.pad_patch_k();
+        const int N = pp.gh * pp.gw, Nt = pp.rows * pp.cols;
+        const ScratchPlan sp(cfg, (size_t)N);
+        DevBuf bufA(*rt, sp.a * 2), bufB(*rt, sp.b * 2), dx(*rt, sp.d * 2), dh(*rt, sp.d * 2), dt(*rt, sp.d * 2);
+        DevBuf dp(*rt, sp.patches * 2), wt(*rt, sp.wt * 2);
+        std::vector<float> cos_t, sin_t;
+        ncv::rope_tables(pp.gh, pp.gw, HD, cfg.rope_theta, cos_t, sin_t);
+        DevBuf dcos(*rt, cos_t.size() * 4), dsin(*rt, sin_t.size() * 4);
+        {
+            L0Runtime::DmaUnwindGuard guard(*rt);
+            rt->h2d(dp.ptr, pp.patches_bf16.data(), pp.patches_bf16.size() * 2);
+            rt->h2d(dcos.ptr, cos_t.data(), cos_t.size() * 4);
+            rt->h2d(dsin.ptr, sin_t.data(), sin_t.size() * 4);
+            rt->sync(); // pageable sources: complete the copies before anything can unwind them
+        }
+
+        // Stem: patch conv (GEMM over [N, pad_k] patches) -> ln_pre.
+        gemm(dp.ptr, w_patch, dt.ptr, N, D, PK, wt.ptr);
+        rms(dt.ptr, w_ln_pre, dx.ptr, N, D);
+
+        const size_t lay_bytes = lay.total * 2;
+        const float scale = 1.0f / std::sqrt((float)HD);
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            uint16_t* base;
+            if (resident) {
+                base = static_cast<uint16_t*>(layers_dev) + (size_t)l * lay.total;
+            } else {
+                rt->h2d(arena, layers_host + (size_t)l * lay.total, lay_bytes); // in-order after the last layer
+                base = static_cast<uint16_t*>(arena);
+            }
+            // Attention block
+            rms(dx.ptr, base + lay.attn_norm, dh.ptr, N, D);
+            gemm(dh.ptr, base + lay.wqkv, bufA.ptr, N, 3 * D, D, wt.ptr);
+            rt->launch(k_rope, cdiv(H * HD / 2, 128), (uint32_t)N, 1, 128, 1, 1,
+                       bufA.ptr, dcos.ptr, dsin.ptr, N, H, HD, 3 * D, D);
+            rt->launch(k_attn, cdiv(N, 32), (uint32_t)H, 1, 128, 1, 1,
+                       bufA.ptr, bufB.ptr, N, H, 3 * D, D, 2 * D, scale);
+            gemm(bufB.ptr, base + lay.wo, dt.ptr, N, D, D, wt.ptr);
+            add(dx.ptr, dt.ptr, (size_t)N * D);
+            // SwiGLU FFN over row chunks
+            rms(dx.ptr, base + lay.ffn_norm, dh.ptr, N, D);
+            for (int r0 = 0; r0 < N; r0 += (int)kFfnRows) {
+                const int rows = std::min((int)kFfnRows, N - r0);
+                gemm(static_cast<uint16_t*>(dh.ptr) + (size_t)r0 * D, base + lay.w13, bufA.ptr, rows, 2 * I, D, wt.ptr);
+                rt->launch(k_swiglu, cdiv(I, 128), (uint32_t)rows, 1, 128, 1, 1, bufA.ptr, bufB.ptr, rows, I);
+                gemm(bufB.ptr, base + lay.w2, static_cast<uint16_t*>(dt.ptr) + (size_t)r0 * D, rows, D, I, wt.ptr);
+            }
+            add(dx.ptr, dt.ptr, (size_t)N * D);
+        }
+
+        // Projector: pre_mm RMSNorm -> 2x2 patch merge -> merging_layer -> w_in -> GELU(tanh) -> w_out.
+        void* feat = dx.ptr;
+        if (cfg.pre_mm_projector_norm) {
+            rms(dx.ptr, w_pre_mm, dh.ptr, N, D);
+            feat = dh.ptr;
+        }
+        rt->launch(k_merge, cdiv(D, 128), (uint32_t)Nt, 1, 128, 1, 1, feat, bufA.ptr, pp.gh, pp.gw, D);
+        gemm(bufA.ptr, w_merge, dt.ptr, Nt, D, 4 * D, wt.ptr);
+        gemm(dt.ptr, w_in, bufB.ptr, Nt, T, D, wt.ptr);
+        if (cfg.gelu_tanh) {
+            rt->launch(k_gelu, cdiv((int64_t)Nt * T, 256), 1, 1, 256, 1, 1, bufB.ptr, Nt * T);
+        } else {
+            throw std::runtime_error("NemoChonkVision: exact-erf GELU adapter is not implemented");
+        }
+        gemm(bufB.ptr, w_out, bufA.ptr, Nt, T, T, wt.ptr);
+
+        out.resize((size_t)Nt * T);
+        L0Runtime::DmaUnwindGuard guard(*rt);
+        rt->d2h(out.data(), bufA.ptr, out.size() * 2);
+        rt->sync();
+    }
+};
+
+bool NemoChonkVisionEncoder::has_vision_weights(const std::string& model_dir) {
+    if (!NcVisionConfig::declared_in(model_dir)) return false;
+    JsonVal idx;
+    if (NcVisionConfig::read_json(model_dir + "/consolidated.safetensors.index.json", idx) && idx.has("weight_map")) {
+        return idx.at("weight_map").has(kPatchConvKey);
+    }
+    try {
+        SafetensorsStore st;
+        st.open_dir(model_dir);
+        return st.has(kPatchConvKey);
+    } catch (...) {
+        return false;
+    }
+}
+
+bool NemoChonkVisionEncoder::kernels_present(const std::string& kernel_dir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    for (const char* f : {"nemochonk_vision.spv", "nemochonk_vision_bmg_g21.bin", "nemochonk_vision_bmg_g31.bin"}) {
+        if (fs::exists(fs::path(kernel_dir) / f, ec)) return true;
+    }
+    return false;
+}
+
+uint64_t NemoChonkVisionEncoder::planned_vram_bytes(const NcVisionConfig& c, bool resident_weights) {
+    const LayerLayout lay(c);
+    const uint64_t D = (uint64_t)c.hidden_size, T = (uint64_t)c.text_dim;
+    const uint64_t stem = 2 * (D * (uint64_t)c.pad_patch_k() + 2 * D + 4 * D * D + T * D + T * T);
+    const uint64_t layers = 2ULL * lay.total * (resident_weights ? (uint64_t)c.num_hidden_layers : 1ULL);
+    const ScratchPlan sp(c, (size_t)c.max_patches());
+    const uint64_t rope = 2ULL * 4ULL * (uint64_t)c.max_patches() * (uint64_t)(c.head_dim() / 2);
+    return stem + layers + sp.bytes() + rope + (16ULL << 20);
+}
+
+NemoChonkVisionEncoder::NemoChonkVisionEncoder(L0Runtime& rt, const std::string& kernel_dir,
+                                               const std::string& model_dir, bool resident_weights)
+    : impl_(std::make_unique<Impl>()) {
+    Impl& d = *impl_;
+    d.rt = &rt;
+    d.cfg = NcVisionConfig::from_dir(model_dir);
+    d.resident = resident_weights;
+    d.lay = LayerLayout(d.cfg);
+    const NcVisionConfig& c = d.cfg;
+
+    d.mod_nc = rt.load_module(kernel_dir, "nemochonk_ops",
+                              "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+    d.mod_v = rt.load_module(kernel_dir, "nemochonk_vision", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
+    d.k_transpose = rt.get_kernel(d.mod_nc, "nc_bf16_transpose_t");
+    d.k_gemm = rt.get_kernel(d.mod_nc, "nc_bf16_xmx_gemm_nt");
+    d.k_rms = rt.get_kernel(d.mod_v, "ncv_rmsnorm_bf16");
+    d.k_rope = rt.get_kernel(d.mod_v, "ncv_rope2d_bf16");
+    d.k_attn = rt.get_kernel(d.mod_v, "ncv_attn_d128_bf16");
+    d.k_swiglu = rt.get_kernel(d.mod_v, "ncv_swiglu_bf16");
+    d.k_add = rt.get_kernel(d.mod_v, "ncv_add_bf16");
+    d.k_merge = rt.get_kernel(d.mod_v, "ncv_patch_merge_bf16");
+    d.k_gelu = rt.get_kernel(d.mod_v, "ncv_gelu_tanh_bf16");
+
+    SafetensorsStore st;
+    st.open_dir(model_dir);
+    const int64_t D = c.hidden_size, T = c.text_dim, P = c.patch_size;
+
+    // Patch conv [D, 3, P, P] -> zero-padded [D, pad_k] for the XMX GEMM.
+    {
+        const TensorView& tv = d.tensor(st, kPatchConvKey, {D, 3, P, P});
+        std::vector<uint16_t> raw(num_elems(tv));
+        st.read_tensor(tv, raw.data());
+        const int rk = c.raw_patch_k(), pk = c.pad_patch_k();
+        std::vector<uint16_t> pad((size_t)D * pk, 0);
+        for (int64_t r = 0; r < D; ++r) std::memcpy(&pad[(size_t)r * pk], &raw[(size_t)r * rk], (size_t)rk * 2);
+        d.w_patch = d.dev_alloc(pad.size() * 2);
+        d.upload_host(d.w_patch, pad);
+    }
+    d.w_ln_pre = d.load_resident(st, "vision_encoder.ln_pre.weight", {D});
+    if (c.pre_mm_projector_norm) d.w_pre_mm = d.load_resident(st, "pre_mm_projector_norm.weight", {D});
+    d.w_merge = d.load_resident(st, "patch_merger.merging_layer.weight", {D, 4 * D});
+    d.w_in = d.load_resident(st, "vision_language_adapter.w_in.weight", {T, D});
+    d.w_out = d.load_resident(st, "vision_language_adapter.w_out.weight", {T, T});
+
+    const size_t lay_elems = d.lay.total;
+    if (resident_weights) {
+        d.layers_dev = d.dev_alloc(lay_elems * 2 * (size_t)c.num_hidden_layers);
+        std::vector<uint16_t> host(lay_elems);
+        for (int l = 0; l < c.num_hidden_layers; ++l) {
+            d.read_layer(st, l, host.data());
+            L0Runtime::DmaUnwindGuard guard(rt);
+            rt.h2d(static_cast<uint16_t*>(d.layers_dev) + (size_t)l * lay_elems, host.data(), lay_elems * 2);
+            rt.sync();
+        }
+    } else {
+        d.host_bytes = (uint64_t)lay_elems * 2ULL * (uint64_t)c.num_hidden_layers;
+        d.layers_host = static_cast<uint16_t*>(rt.alloc_host(d.host_bytes, 4096));
+        for (int l = 0; l < c.num_hidden_layers; ++l) d.read_layer(st, l, d.layers_host + (size_t)l * lay_elems);
+        d.arena = d.dev_alloc(lay_elems * 2);
+    }
+    st.drop_pages();
+}
+
+NemoChonkVisionEncoder::~NemoChonkVisionEncoder() = default;
+
+const NcVisionConfig& NemoChonkVisionEncoder::config() const { return impl_->cfg; }
+bool NemoChonkVisionEncoder::resident_weights() const { return impl_->resident; }
+uint64_t NemoChonkVisionEncoder::host_weight_bytes() const { return impl_->host_bytes; }
+uint64_t NemoChonkVisionEncoder::device_weight_bytes() const { return impl_->dev_weight_bytes; }
+
+namespace {
+
+bool image_dims(const uint8_t* bytes, size_t len, int& w, int& h, std::string& err) {
+    if (!bytes || len == 0 || len > (size_t)INT32_MAX) {
+        err = "Empty or oversized image buffer";
+        return false;
+    }
+    bool handled = false;
+    if (webp::probe_webp_info_if_magic(bytes, len, w, h, handled, err)) return true;
+    if (handled) return false;
+    int comp = 0;
+    if (!stbi_info_from_memory(bytes, (int)len, &w, &h, &comp)) {
+        const char* reason = stbi_failure_reason();
+        err = std::string("Unsupported or corrupt image: ") + (reason ? reason : "decode failed");
+        return false;
+    }
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || (int64_t)w * (int64_t)h > 64LL * 1024LL * 1024LL) {
+        err = "Image dimensions out of safe bounds (" + std::to_string(w) + "x" + std::to_string(h) + ")";
+        return false;
+    }
+    return true;
+}
+
+// Decodes to RGB float [h, w, 3] (0..255) with alpha composited over white, as mistral-common does.
+void decode_rgb_over_white(const uint8_t* bytes, size_t len, int& w, int& h, std::vector<float>& rgb) {
+    std::vector<uint8_t> rgba;
+    bool handled = false;
+    std::string err;
+    if (webp::decode_webp_if_magic(bytes, len, 4, w, h, rgba, handled, err)) {
+        ncv::rgba_over_white(rgba.data(), (size_t)w * h, rgb);
+        return;
+    }
+    if (handled) throw std::runtime_error("NemoChonkVision: " + err);
+    int comp = 0;
+    unsigned char* px = stbi_load_from_memory(bytes, (int)len, &w, &h, &comp, 4);
+    if (!px) {
+        const char* reason = stbi_failure_reason();
+        throw std::runtime_error(std::string("NemoChonkVision: failed to decode image: ") + (reason ? reason : "unknown"));
+    }
+    ncv::rgba_over_white(px, (size_t)w * h, rgb);
+    stbi_image_free(px);
+}
+
+} // namespace
+
+bool NemoChonkVisionEncoder::probe_image(const uint8_t* bytes, size_t len, int& grid_h, int& grid_w, int& num_tokens,
+                                         std::string& err) const {
+    int w = 0, h = 0;
+    if (!image_dims(bytes, len, w, h, err)) return false;
+    const auto [cols, rows] = ncv::image_token_grid(w, h, impl_->cfg);
+    grid_h = rows * impl_->cfg.spatial_merge_size;
+    grid_w = cols * impl_->cfg.spatial_merge_size;
+    num_tokens = rows * cols;
+    return true;
+}
+
+NcImageEmbeds NemoChonkVisionEncoder::encode_image(const uint8_t* bytes, size_t len) {
+    if (!bytes || len == 0 || len > (size_t)INT32_MAX) throw std::runtime_error("NemoChonkVision: empty image buffer");
+    const uint64_t hash = fnv1a64(bytes, len);
+    {
+        std::lock_guard<std::mutex> lk(impl_->cache_mu);
+        auto& lru = impl_->lru;
+        for (size_t i = 0; i < lru.size(); ++i) {
+            if (lru[i].content_hash == hash) {
+                NcImageEmbeds hit = lru[i];
+                lru.erase(lru.begin() + (ptrdiff_t)i);
+                lru.insert(lru.begin(), hit);
+                return hit;
+            }
+        }
+    }
+    int w = 0, h = 0;
+    std::vector<float> rgb;
+    decode_rgb_over_white(bytes, len, w, h, rgb);
+    const ncv::NcPreprocessed pp = ncv::preprocess_rgb(rgb, w, h, impl_->cfg);
+
+    NcImageEmbeds r;
+    r.cols = pp.cols;
+    r.rows = pp.rows;
+    r.content_hash = hash;
+    impl_->forward(pp, r.embeds_bf16);
+    {
+        std::lock_guard<std::mutex> lk(impl_->cache_mu);
+        impl_->lru.insert(impl_->lru.begin(), r);
+        if (impl_->lru.size() > kImageCacheCapacity) impl_->lru.pop_back();
+    }
+    return r;
+}
+
+} // namespace xe2

@@ -29,6 +29,7 @@ struct ChatContentPart {
     Kind kind = Kind::Text;
     std::string text;
     int num_image_tokens = 0; // for Kind::Image: (grid_h / 2) * (grid_w / 2)
+    int image_cols = 0;       // for Kind::Image: merged tokens per row (grid_w / 2); NemoChonk emits [IMG_BREAK] per row
 };
 
 struct ChatMessage {

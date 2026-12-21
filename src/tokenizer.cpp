@@ -3787,6 +3787,37 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
         //   [TOOL_RESULTS]...[/TOOL_RESULTS]...
         sp("<s>");
         bool first_user_seen = false;
+        // mistral-common encode_user_content: text and image chunks in request order; each image is
+        // ([IMG] x cols + [IMG_BREAK]) x rows with the final [IMG_BREAK] replaced by [IMG_END].
+        auto emit_nc_user_content = [&](const ChatMessage& msg) {
+            if (msg.parts.empty()) {
+                dt(msg.content);
+                return;
+            }
+            image_msgs.push_back(&msg);
+            const int32_t img_id = token_to_id("[IMG]");
+            const int32_t brk_id = token_to_id("[IMG_BREAK]");
+            const int32_t end_id = token_to_id("[IMG_END]");
+            for (const auto& part : msg.parts) {
+                if (part.kind == ChatContentPart::Kind::Text) {
+                    dt(part.text);
+                    continue;
+                }
+                if (img_id < 0 || brk_id < 0 || end_id < 0) {
+                    throw std::invalid_argument("nemochonk chat template: tokenizer has no [IMG]/[IMG_BREAK]/[IMG_END] tokens");
+                }
+                const int cols = part.image_cols;
+                if (cols <= 0 || part.num_image_tokens <= 0 || part.num_image_tokens % cols != 0) {
+                    throw std::invalid_argument("nemochonk chat template: image part has no valid token grid");
+                }
+                const int rows = part.num_image_tokens / cols;
+                for (int r = 0; r < rows; ++r) {
+                    spans.push_back({"[IMG]", true, img_id, cols});
+                    if (r + 1 == rows) spans.push_back({"[IMG_END]", true, end_id, 1});
+                    else spans.push_back({"[IMG_BREAK]", true, brk_id, 1});
+                }
+            }
+        };
         auto emit_tools_and_settings = [&]() {
             if (!opt.tools_json.empty() && opt.tool_choice_mode != "none") {
                 sp("[AVAILABLE_TOOLS]");
@@ -3829,7 +3860,7 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                     emit_tools_and_settings();
                 }
                 sp("[INST]");
-                dt(m.content);
+                emit_nc_user_content(m);
                 sp("[/INST]");
             } else if (m.role == "assistant") {
                 if (!m.reasoning.empty()) {

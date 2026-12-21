@@ -73,7 +73,7 @@ RUN set -eux; \
         bash kernels/build_all.sh; \
     fi; \
     count="$(ls -1 kernels/*.bin kernels/*.spv 2>/dev/null | wc -l)"; \
-    test "${count}" -ge 111
+    test "${count}" -ge 114
 
 FROM base AS runtime
 RUN --mount=type=cache,id=xe-serve-resolute-apt,target=/var/cache/apt,sharing=locked \

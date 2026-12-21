@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(xe_serve VERSION 0.17.1 LANGUAGES CXX)
+project(xe_serve VERSION 0.18.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -121,6 +121,7 @@ add_executable(xe-serve
     src/nemochonk_model.cpp
     src/muse_glimmer_model.cpp
     src/muse_glimmer_vision.cpp
+    src/nemochonk_vision.cpp
     src/gemma4_model.cpp
     src/qwen3_hybrid_model.cpp
     src/nemotron_h_model.cpp
@@ -226,6 +227,22 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen4_vision_residency_gpu.cpp
     target_include_directories(test_qwen4_vision_residency_gpu PRIVATE src)
     target_compile_options(test_qwen4_vision_residency_gpu PRIVATE -O2 -Wall -Wextra)
     target_link_libraries(test_qwen4_vision_residency_gpu PRIVATE ze_loader Threads::Threads)
+endif()
+
+# GPU check of the NemoChonk Pixtral vision encoder against reference embeddings (no text model loaded).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemochonk_vision_gpu.cpp")
+    add_executable(test_nemochonk_vision_gpu EXCLUDE_FROM_ALL
+        tests/test_nemochonk_vision_gpu.cpp
+        src/nemochonk_vision.cpp
+        src/qwen4_vision.cpp
+        src/safetensors.cpp
+        src/l0_runtime.cpp
+        src/tokenizer.cpp
+        src/structured_output.cpp
+    )
+    target_include_directories(test_nemochonk_vision_gpu PRIVATE src)
+    target_compile_options(test_nemochonk_vision_gpu PRIVATE -O2 -Wall -Wextra)
+    target_link_libraries(test_nemochonk_vision_gpu PRIVATE ze_loader Threads::Threads)
 endif()
 
 # CPU-only unit test for runtime PEFT LoRA loading/validation/reference math (no GPU, no Level Zero).

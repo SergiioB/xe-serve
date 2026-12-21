@@ -1585,7 +1585,8 @@ bool extract_message_content(const JsonVal& content_val, bool vision_enabled,
                         }
                         img.content_hash = xe2::vision::hash_bytes_fnv1a64(img.bytes.data(), img.bytes.size());
                         images.push_back(std::move(img));
-                        parts.push_back(ChatContentPart{ChatContentPart::Kind::Image, "", images.back().num_tokens});
+                        parts.push_back(ChatContentPart{ChatContentPart::Kind::Image, "", images.back().num_tokens,
+                                                        images.back().grid_w / 2});
                         has_image = true;
                         continue;
                     }
@@ -2000,6 +2001,7 @@ struct PreparedChat {
 };
 
 struct PrepError {
+    bool vision_busy = false;
     std::string message;
     bool context_overflow = false; // prompt does not leave room for one generated token
     bool pool_limited = false;     // the limit is the KV pool capacity, not max_seq (message names the remedies)
@@ -2308,6 +2310,36 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         } catch (const std::invalid_argument& ex) {
             e.message = ex.what();
             return false;
+        }
+    }
+    if (cfg.model_family == "muse_glimmer" && cfg.max_concurrent > 1) {
+        const auto& sampling = greq.sampling;
+        if (sampling.repetition_guard || sampling.max_generation_seconds > 0) {
+            e.message = "Muse batching does not support repetition_guard or max_generation_seconds";
+            return false;
+        }
+        if (greq.structured || sampling.has_penalties() || sampling.reports_logprobs() ||
+            sampling.suppressed_token_id >= 0 ||
+            (sampling.temperature > 0 && (sampling.top_k <= 0 || sampling.top_k > 64))) {
+            e.message = "Muse EXL3 batching supports greedy or top_k 1..64, "
+                        "without penalties, logit bias, structured output or logprobs";
+            return false;
+        }
+        if (!greq.images.empty()) {
+            if (!cfg.vision || !cfg.prepare_muse_vision) {
+                e.message = "Muse Vision is disabled";
+                return false;
+            }
+            try {
+                if (!cfg.prepare_muse_vision(greq)) {
+                    e.vision_busy = true;
+                    e.message = "Muse vision prefill capacity exhausted, retry later";
+                    return false;
+                }
+            } catch (const std::exception& ex) {
+                e.message = ex.what();
+                return false;
+            }
         }
     }
     return true;
@@ -2907,7 +2939,8 @@ int run_openai_http_server(
                                           cfg.cors_origin,
                                           build_context_headers(compute_context_budget(cfg), perr.prompt_tokens));
                     } else {
-                        send_http_error(cfd, 400, "Bad Request", perr.message, cfg.cors_origin);
+                        send_http_error(cfd, perr.vision_busy ? 503 : 400,
+                                        perr.vision_busy ? "Service Unavailable" : "Bad Request", perr.message, cfg.cors_origin);
                     }
                     return;
                 }
@@ -2940,14 +2973,20 @@ int run_openai_http_server(
                     sse_started = true;
                 }
 
-                if (stream && is_chat) {
+                // Defer the initial role chunk until the first generated token arrives (or finish
+                // on empty output) so streaming clients and benchmarks (e.g. llama-benchy ttfr)
+                // measure real post-prefill TTFT while SSE keepalive comments still cover prefill.
+                bool chat_init_sent = !(stream && is_chat);
+                auto emit_chat_init = [&](auto&& writer) -> bool {
+                    if (chat_init_sent) return true;
+                    chat_init_sent = true;
                     std::string init_chunk =
                         "data: {\"id\":" + json_escape(req_id) +
                         ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
                         ",\"model\":" + json_escape(cfg.model_id) +
                         ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n";
-                    if (!send_str(cfd, init_chunk)) return;
-                }
+                    return writer(init_chunk);
+                };
 
                 xe2::HttpSseHeartbeat heartbeat(cfd, heartbeat_interval);
                 if (!lease) {
@@ -2963,6 +3002,7 @@ int run_openai_http_server(
 
                 xe2::HttpLogprobReports token_reports;
                 auto chat_chunk = [&](const std::string& delta_obj) -> bool {
+                    if (!emit_chat_init(send_sse_frame)) return false;
                     const auto logprobs_field = token_reports.deliver(tok, true, true);
                     return send_sse_frame("data: {\"id\":" + json_escape(req_id) +
                                           ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
@@ -3024,6 +3064,9 @@ int run_openai_http_server(
 
                 if (stream) {
                     if (!client_disconnected && !xe2::peer_disconnected(cfd)) {
+                        if (is_chat) {
+                            emit_chat_init([&](const std::string& s) { return send_str(cfd, s); });
+                        }
                         std::string fin_chunk;
                         if (is_chat) {
                             fin_chunk = "data: {\"id\":" + json_escape(req_id) +
@@ -3131,7 +3174,7 @@ int run_openai_http_server(
                                      " (" + perr.message + ")"
                                : xe2::anthropic::prompt_too_long_message(perr.prompt_tokens, perr.context_limit))
                         : perr.message;
-                    send_anthropic_error(cfd, 400, msg, cfg.cors_origin, ctx_hdrs);
+                    send_anthropic_error(cfd, perr.vision_busy ? 503 : 400, msg, cfg.cors_origin, ctx_hdrs);
                     return;
                 }
                 if (count_only) {
@@ -3287,7 +3330,8 @@ int run_openai_http_server(
                                           "invalid_request_error", "context_length_exceeded", cfg.cors_origin,
                                           build_context_headers(compute_context_budget(cfg), perr.prompt_tokens));
                     } else {
-                        send_openai_error(cfd, 400, perr.message, "invalid_request_error", "", cfg.cors_origin);
+                        send_openai_error(cfd, perr.vision_busy ? 503 : 400, perr.message,
+                                          perr.vision_busy ? "server_error" : "invalid_request_error", "", cfg.cors_origin);
                     }
                     return;
                 }

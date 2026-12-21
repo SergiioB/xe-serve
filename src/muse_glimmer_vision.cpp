@@ -35,7 +35,7 @@ namespace xe2 {
 namespace {
 
 constexpr const char* kPatchEmbKey = "vision_tower.patch_embedder.patch_embedding.weight";
-constexpr size_t kImageCacheCapacity = 8;
+
 
 inline uint32_t ceil_div_u32(int a, int b) noexcept {
     return static_cast<uint32_t>((a + b - 1) / b);
@@ -454,10 +454,9 @@ struct MuseGlimmerVisionEncoder::Impl {
     void* d_w_tmp = nullptr;
     size_t d_w_tmp_bytes = 0;
 
-    // Thread safety & LRU cache (8 entries)
     std::mutex gpu_mu;
-    std::mutex cache_mu;
-    std::vector<MuseGlimmerImageInput> lru_cache;
+    Qwen4ImageCache cache;
+    explicit Impl(size_t cache_bytes) : cache(cache_bytes) {}
 
     ~Impl() {
         if (!rt) return;
@@ -696,6 +695,7 @@ struct MuseGlimmerVisionEncoder::Impl {
         DevBuf d_cos(*rt, cos_tbl.size() * sizeof(float));
         DevBuf d_sin(*rt, sin_tbl.size() * sizeof(float));
 
+        L0Runtime::DmaUnwindGuard guard(*rt);
         upload_vec_synced(*rt, d_q.ptr, patches_bf16);
         upload_vec_synced(*rt, d_idx4.ptr, idx4);
         upload_vec_synced(*rt, d_w4.ptr, w4);
@@ -763,7 +763,6 @@ struct MuseGlimmerVisionEncoder::Impl {
                    d_mlp.ptr, d_mlp.ptr, d_mlp.ptr, d_mlp.ptr,
                    N_tok, cfg.text_hidden_size, cfg.perception_norm_eps, 1);
 
-        L0Runtime::DmaUnwindGuard guard(*rt);
         rt->d2h(out_embeds_bf16.data(), d_mlp.ptr, out_embeds_bf16.size() * sizeof(uint16_t));
         rt->sync();
     }
@@ -814,8 +813,8 @@ bool MuseGlimmerVisionEncoder::has_vision_weights(const std::string& model_dir) 
 }
 
 MuseGlimmerVisionEncoder::MuseGlimmerVisionEncoder(L0Runtime& rt, const std::string& kernel_dir,
-                                                   const std::string& model_dir)
-    : impl_(std::make_unique<Impl>()) {
+                                                   const std::string& model_dir, size_t cache_bytes)
+    : impl_(std::make_unique<Impl>(cache_bytes)) {
     impl_->rt = &rt;
     impl_->cfg = MuseVisionConfig::from_dir(model_dir);
     const auto& cfg = impl_->cfg;
@@ -916,6 +915,10 @@ MuseGlimmerVisionEncoder::MuseGlimmerVisionEncoder(L0Runtime& rt, const std::str
 
 MuseGlimmerVisionEncoder::~MuseGlimmerVisionEncoder() = default;
 
+static bool valid_image_size(int w, int h) {
+    return w > 0 && h > 0 && w <= 16384 && h <= 16384 && int64_t(w) * h <= 64LL * 1024 * 1024;
+}
+
 bool MuseGlimmerVisionEncoder::probe_image(const uint8_t* bytes, size_t len, int& grid_h, int& grid_w,
                                            int& num_tokens, std::string& err) const {
     if (!bytes || len == 0 || len > static_cast<size_t>(INT32_MAX)) {
@@ -928,8 +931,7 @@ bool MuseGlimmerVisionEncoder::probe_image(const uint8_t* bytes, size_t len, int
         err = std::string("Unsupported or corrupt image: ") + (reason ? reason : "decode failed");
         return false;
     }
-    if (w <= 0 || h <= 0 || w > 16384 || h > 16384 ||
-        static_cast<int64_t>(w) * static_cast<int64_t>(h) > 64LL * 1024LL * 1024LL) {
+    if (!valid_image_size(w, h)) {
         err = "Image dimensions out of safe bounds (" + std::to_string(w) + "x" + std::to_string(h) + ")";
         return false;
     }
@@ -942,31 +944,18 @@ bool MuseGlimmerVisionEncoder::probe_image(const uint8_t* bytes, size_t len, int
     return true;
 }
 
-MuseGlimmerImageInput MuseGlimmerVisionEncoder::encode_image(const uint8_t* bytes, size_t len) {
-    if (!bytes || len == 0 || len > static_cast<size_t>(INT32_MAX)) {
-        throw std::runtime_error("MuseGlimmerVision: empty or oversized image buffer");
-    }
+Qwen4ImageCache::Stats MuseGlimmerVisionEncoder::image_cache_stats() const {
+    return impl_->cache.stats();
+}
 
-    const uint64_t content_hash = muse_vision::fnv1a64(bytes, len);
-    {
-        std::lock_guard<std::mutex> lk(impl_->cache_mu);
-        for (size_t i = 0; i < impl_->lru_cache.size(); ++i) {
-            if (impl_->lru_cache[i].content_hash == content_hash) {
-                if (i > 0) {
-                    MuseGlimmerImageInput hit = impl_->lru_cache[i];
-                    impl_->lru_cache.erase(impl_->lru_cache.begin() + static_cast<ptrdiff_t>(i));
-                    impl_->lru_cache.insert(impl_->lru_cache.begin(), hit);
-                }
-                return impl_->lru_cache.front();
-            }
-        }
-    }
-
-    int probe_h = 0, probe_w = 0, probe_toks = 0;
-    std::string probe_err;
-    if (!probe_image(bytes, len, probe_h, probe_w, probe_toks, probe_err)) {
-        throw std::runtime_error("MuseGlimmerVision: " + probe_err);
-    }
+MusePreparedImage MuseGlimmerVisionEncoder::prepare_image(const uint8_t* bytes, size_t len) const {
+    MusePreparedImage image;
+    std::string error;
+    if (!probe_image(bytes, len, image.grid_h, image.grid_w, image.num_tokens, error))
+        throw std::invalid_argument("MuseGlimmerVision: " + error);
+    image.digest = sha256_bytes({bytes, len});
+    image.cached = impl_->cache.find(image.digest);
+    if (image.cached) return image;
 
     int src_w = 0, src_h = 0, src_comp = 0;
     unsigned char* raw_rgb = stbi_load_from_memory(bytes, static_cast<int>(len), &src_w, &src_h, &src_comp, 3);
@@ -976,28 +965,35 @@ MuseGlimmerImageInput MuseGlimmerVisionEncoder::encode_image(const uint8_t* byte
                                  (reason ? reason : "unknown error"));
     }
 
+    std::unique_ptr<unsigned char, decltype(&stbi_image_free)> rgb(raw_rgb, stbi_image_free);
+    if (!valid_image_size(src_w, src_h))
+        throw std::invalid_argument("MuseGlimmerVision: decoded dimensions out of bounds");
     const auto& cfg = impl_->cfg;
     const int factor = cfg.patch_size * cfg.merge_size;
     const auto [target_h, target_w] = muse_vision::smart_resize(src_h, src_w, factor, cfg.max_image_tokens);
+    if (target_h / cfg.patch_size != image.grid_h || target_w / cfg.patch_size != image.grid_w)
+        throw std::invalid_argument("MuseGlimmerVision: decoded dimensions disagree with probe");
     std::vector<float> rgb_01;
-    try {
-        muse_vision::resize_rgb_lanczos3(raw_rgb, src_w, src_h, target_w, target_h, rgb_01);
-    } catch (...) {
-        stbi_image_free(raw_rgb);
-        throw;
-    }
-    stbi_image_free(raw_rgb);
-
-    const int grid_h = target_h / cfg.patch_size;
-    const int grid_w = target_w / cfg.patch_size;
-    const int N_p = grid_h * grid_w;
-    const int N_tok = (grid_h / cfg.merge_size) * (grid_w / cfg.merge_size);
+    muse_vision::resize_rgb_lanczos3(rgb.get(), src_w, src_h, target_w, target_h, rgb_01);
+    rgb.reset();
     const int pad_k = cfg.pad_patch_k();
 
     const float inv_std[3] = {1.0f / cfg.image_std[0], 1.0f / cfg.image_std[1], 1.0f / cfg.image_std[2]};
-    std::vector<uint16_t> patches_bf16;
     muse_vision::patchify_rgb_bf16_norm(rgb_01.data(), target_h, target_w, cfg.patch_size, cfg.patch_temporal,
-                                        pad_k, cfg.image_mean.data(), inv_std, patches_bf16);
+                                        pad_k, cfg.image_mean.data(), inv_std, image.patches);
+    return image;
+}
+
+Qwen4ImageCache::Embeddings MuseGlimmerVisionEncoder::encode_prepared(const MusePreparedImage& image) {
+    if (image.cached) return image.cached;
+    // A previous slot may have populated the cache while this request waited.
+    if (auto hit = impl_->cache.recheck(image.digest)) return hit;
+    const auto& cfg = impl_->cfg;
+    const int grid_h = image.grid_h, grid_w = image.grid_w;
+    const int N_p = grid_h * grid_w, N_tok = image.num_tokens;
+    if (N_tok <= 0 || N_tok > cfg.max_image_tokens || N_p != N_tok * cfg.merge_size * cfg.merge_size ||
+        image.patches.size() != size_t(N_p) * cfg.pad_patch_k())
+        throw std::invalid_argument("Invalid Muse vision patches");
 
     std::vector<int32_t> idx4, win_idx, rev_idx, cu_win;
     std::vector<float> w4, cos_tbl, sin_tbl;
@@ -1006,29 +1002,21 @@ MuseGlimmerImageInput MuseGlimmerVisionEncoder::encode_image(const uint8_t* byte
     muse_vision::build_vision_rope_cos_sin(grid_h, grid_w, win_idx, cfg.head_dim, cfg.rope_theta, cos_tbl, sin_tbl);
     const std::vector<int32_t> cu_full{0, N_p};
 
+    auto embeds = std::make_shared<std::vector<uint16_t>>(size_t(N_tok) * cfg.text_hidden_size);
+    impl_->run_forward(grid_h, grid_w, N_p, N_tok, image.patches, idx4, w4,
+                       win_idx, rev_idx, cu_win, cu_full, cos_tbl, sin_tbl, *embeds);
+    impl_->cache.remember(image.digest, embeds);
+    return embeds;
+}
+
+MuseGlimmerImageInput MuseGlimmerVisionEncoder::encode_image(const uint8_t* bytes, size_t len) {
+    auto image = prepare_image(bytes, len);
     MuseGlimmerImageInput result;
-    result.grid_h = grid_h;
-    result.grid_w = grid_w;
-    result.num_tokens = N_tok;
-    result.content_hash = content_hash;
-    result.embeds_bf16.resize(static_cast<size_t>(N_tok) * static_cast<size_t>(cfg.text_hidden_size));
-
-    impl_->run_forward(grid_h, grid_w, N_p, N_tok, patches_bf16, idx4, w4,
-                       win_idx, rev_idx, cu_win, cu_full, cos_tbl, sin_tbl, result.embeds_bf16);
-
-    {
-        std::lock_guard<std::mutex> lk(impl_->cache_mu);
-        for (size_t i = 0; i < impl_->lru_cache.size(); ++i) {
-            if (impl_->lru_cache[i].content_hash == content_hash) {
-                impl_->lru_cache.erase(impl_->lru_cache.begin() + static_cast<ptrdiff_t>(i));
-                break;
-            }
-        }
-        impl_->lru_cache.insert(impl_->lru_cache.begin(), result);
-        if (impl_->lru_cache.size() > kImageCacheCapacity) {
-            impl_->lru_cache.pop_back();
-        }
-    }
+    result.grid_h = image.grid_h;
+    result.grid_w = image.grid_w;
+    result.num_tokens = image.num_tokens;
+    result.content_hash = muse_vision::fnv1a64(bytes, len);
+    result.embeds_bf16 = *encode_prepared(image);
     return result;
 }
 

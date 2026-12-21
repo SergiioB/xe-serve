@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 #pragma once
 
+#include "qwen4_image_cache.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -48,17 +49,29 @@ inline void build_vision_rope_cos_sin(int grid_h, int grid_w, const std::vector<
                                       std::vector<float>& cos_out, std::vector<float>& sin_out);
 } // namespace muse_vision
 
+struct MusePreparedImage {
+    int grid_h = 0, grid_w = 0, num_tokens = 0;
+    Sha256Digest digest{};
+    Qwen4ImageCache::Embeddings cached;
+    std::vector<uint16_t> patches;
+};
+
 class MuseGlimmerVisionEncoder {
 public:
     static bool has_vision_weights(const std::string& model_dir);
 
-    MuseGlimmerVisionEncoder(L0Runtime& rt, const std::string& kernel_dir, const std::string& model_dir);
+    MuseGlimmerVisionEncoder(L0Runtime& rt, const std::string& kernel_dir, const std::string& model_dir,
+                              size_t cache_bytes = Qwen4ImageCache::default_capacity_bytes);
     ~MuseGlimmerVisionEncoder();
     MuseGlimmerVisionEncoder(const MuseGlimmerVisionEncoder&) = delete;
     MuseGlimmerVisionEncoder& operator=(const MuseGlimmerVisionEncoder&) = delete;
 
     bool probe_image(const uint8_t* bytes, size_t len, int& grid_h, int& grid_w, int& num_tokens,
                      std::string& err) const;
+    // CPU-only, safe before queue admission. Only the GPU owner calls encode_prepared.
+    MusePreparedImage prepare_image(const uint8_t* bytes, size_t len) const;
+    Qwen4ImageCache::Embeddings encode_prepared(const MusePreparedImage& image);
+    Qwen4ImageCache::Stats image_cache_stats() const;
     MuseGlimmerImageInput encode_image(const uint8_t* bytes, size_t len);
     MuseGlimmerImageInput encode_image_file(const std::string& path);
 

@@ -23,6 +23,7 @@ namespace xe2 {
 struct LineageBreakpoints {
     int system_pos = 0;    // 0 = disabled
     int pre_think_pos = 0; // 0 = disabled (otherwise prompt_len - 1)
+    int history_think_pos = 0; // 0 = disabled (otherwise the last reasoning block inside the prompt, see below)
     bool capture_prompt_end = false;
 };
 
@@ -41,6 +42,16 @@ inline LineageBreakpoints plan_lineage_breakpoints(const std::vector<int>& promp
         system_prefix_tokens >= 1024 &&
         n - system_prefix_tokens >= 256) {
         bp.system_pos = system_prefix_tokens;
+    }
+
+    // Reasoning of the latest assistant turn: clients often send it once and drop it on the next call, so that call
+    // shares the prompt only up to this block. Without a checkpoint here it would fall back to the system boundary.
+    if (think_open_id >= 0) {
+        for (int i = n - 2; i > std::max(matched_len, bp.system_pos); --i) {
+            if (prompt[(size_t)i] != think_open_id) continue;
+            bp.history_think_pos = i;
+            break;
+        }
     }
 
     // Pre-think boundary: right before a trailing `<think>` open token on multi-token prompts.
@@ -99,6 +110,26 @@ public:
         int i = 0;
         while (i < lim && a[(size_t)i] == b[(size_t)i]) ++i;
         return i;
+    }
+
+    // Tokens match_and_prepare() could reuse, without changing anything.
+    int reusable_len(const std::vector<int>& prompt) const {
+        if (!enabled_) return 0;
+        const int n = (int)prompt.size();
+        const int live = (int)live_tokens_.size();
+        if (live_valid_ && live > 0 && live < n && lcp_len(live_tokens_, prompt, live) == live) return live;
+        for (size_t i = checkpoints_.size(); i-- > 0;) {
+            const int len = (int)checkpoints_[i].tokens.size();
+            if (len < n && lcp_len(checkpoints_[i].tokens, prompt, len) == len) return len;
+        }
+        return 0;
+    }
+
+    // Longest sequence held here: what a prompt that does not continue it would push out.
+    int held_tokens() const {
+        size_t n = live_valid_ ? live_tokens_.size() : 0;
+        for (const auto& c : checkpoints_) n = std::max(n, c.tokens.size());
+        return (int)n;
     }
 
     // Find the longest reusable strict prefix (< prompt.size()) of `prompt`.

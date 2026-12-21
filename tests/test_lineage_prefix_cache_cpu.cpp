@@ -43,6 +43,30 @@ int main() {
         assert(bp_off.system_pos == 0 && bp_off.pre_think_pos == 0 && !bp_off.capture_prompt_end);
     }
 
+    // 1b. Client that sends the latest reasoning once and drops it on the next call (tool loop without a trailing <think>).
+    {
+        const int kThink = 99999;
+        Cache c(/*enabled=*/true, /*max_bytes=*/1024, /*max_checkpoints=*/4);
+        auto cat = [](std::vector<int> a, const std::vector<int>& b) { a.insert(a.end(), b.begin(), b.end()); return a; };
+        const std::vector<int> base = seq(3000), answer(40, 7), tool(500, 8), answer2(30, 9), tool2(400, 10);
+        std::vector<int> think(60, 5);
+        think.front() = kThink;
+        const auto turn2 = cat(cat(cat(base, think), answer), tool);
+        const auto bp = xe2::plan_lineage_breakpoints(turn2, /*matched_len=*/1200, /*system_prefix_tokens=*/0, kThink, true);
+        assert(bp.history_think_pos == 3000 && bp.pre_think_pos == 0 && bp.capture_prompt_end);
+        assert(xe2::plan_lineage_breakpoints(turn2, 3000, 0, kThink, true).history_think_pos == 0); // already covered
+        assert(xe2::plan_lineage_breakpoints(base, 0, 0, kThink, true).history_think_pos == 0);
+        assert(c.record_checkpoint(base, false, 10, FakeSnap{1}));
+        assert(c.record_checkpoint(turn2, false, 10, FakeSnap{2}));
+        c.set_live(cat(turn2, answer2), false);
+        const auto turn3 = cat(cat(cat(cat(base, answer), tool), answer2), tool2);
+        assert(c.reusable_len(turn3) == 3000 && c.num_checkpoints() == 2); // asking changes nothing
+        assert(c.held_tokens() == (int)(turn2.size() + answer2.size()));
+        FakeSnap snap{};
+        const auto m = c.match_and_prepare(turn3, false, &snap);
+        assert(m.kind == Cache::MatchKind::Snapshot && m.matched_len == 3000 && snap.id == 1);
+    }
+
     // 2. Full multi-turn thinking-agent lifecycle:
     //    Turn 1: 1536 sys + 511 user + <think> -> generates 200 tokens.
     //    Turn 2: 1536 sys + 511 user + answer (strips <think>) -> hits pre_think snapshot at 2047!

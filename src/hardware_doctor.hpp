@@ -671,7 +671,7 @@ inline const std::vector<std::string>& required_kernel_stems() {
         "qwen4_moe_kernels", "qwen4_moe_kernels_decode128", "qwen4_i8_tiers", "qwen4_i8_tiers_decode128",
         "qwen4_multislot", "qwen4_exl3", "qwen4_exl3_decode128", "exl3_dense_prefill_l2",
         "glm5_next_ops", "glm5_next_ops_decode128", "deepseek_v41_ops", "deepseek_v41_ops_decode128",
-        "nemochonk_ops", "nemochonk_ops_decode128",
+        "nemochonk_ops", "nemochonk_ops_decode128", "nemochonk_exl3_ops",
         "muse_glimmer_ops", "muse_glimmer_ops_decode128",
     };
     return stems;

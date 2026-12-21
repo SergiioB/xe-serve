@@ -19,8 +19,9 @@ Recipe (fixed by format_version xebit_nemotron_h/1):
   mtp.* tensors                       -> not converted (the format defines no MTP layer)
 
 The quantization math is imported, not reimplemented: rotation, RTN solve, XeBit4 pack/unpack and the sign vectors
-from quantize_qwen4_xebit.py, int8_had128 from cut_xebit_tiers.py, the optional native RTN solver (byte-identical to
-rtn_g16_solve) from quantize_gemma4_12b_xebit4.py, and the shard writer / progress file from repack_gptq_sym4_g64.py.
+from quantize_qwen4_xebit.py, int8_had128 from cut_xebit_tiers.py, the optional native RTN solver (same algorithm as
+rtn_g16_solve; exact FP32 tie-breaks can differ slightly from PyTorch's SIMD reduction) from quantize_gemma4_12b_xebit4.py,
+and the shard writer / progress file from repack_gptq_sym4_g64.py.
 
 Fail closed: the source must be an unquantized nemotron_h checkpoint whose tensor inventory, dtypes and shapes match its
 config exactly (only mtp.* extras are allowed); every packed tensor is unpacked and compared with the solver's
@@ -407,8 +408,13 @@ def cmd_quantize(a):
     todo = [s for s in sorted(plan) if s in want and not (
         s in prog["shards"] and (out / s).exists() and (out / s).stat().st_size == prog["shards"][s]["bytes"]
         and (not a.rehash or RP.file_sha256(out / s) == prog["shards"][s]["sha256"]))]
+    solver_name = "native" if a.rtn_lib else "pytorch"
+    prior_solvers = {v.get("solver") for v in prog["shards"].values() if v.get("solver")}
+    if prior_solvers and prior_solvers != {solver_name}:
+        print(f"warning: resuming with solver={solver_name}, but prior shards in {PROGRESS} used "
+              f"{sorted(prior_solvers)} (FP32 tie-breaks can differ across solvers)", flush=True)
     print(f"source {a.src}: {len(src.tensors)} tensors, {len(dropped)} mtp.* tensors not converted; "
-          f"{len(plan)} output shards, {len(todo)} to write", flush=True)
+          f"{len(plan)} output shards, {len(todo)} to write (solver={solver_name})", flush=True)
     q = Quantizer(geo, a.rtn_lib, a.threads, a.err_log)
     t0 = time.time()
     with ThreadPoolExecutor(1) as pre:
@@ -424,7 +430,7 @@ def cmd_quantize(a):
             tq = time.time() - tl - tf
             sha, size = RP.write_safetensors(
                 out / shard, [(n, dt, arr.shape, arr.nbytes, iter([arr])) for n, dt, arr in entries], FORMAT)
-            prog["shards"][shard] = {"sha256": sha, "bytes": size, "tensors": len(entries)}
+            prog["shards"][shard] = {"sha256": sha, "bytes": size, "tensors": len(entries), "solver": solver_name}
             RP.save_json(out / PROGRESS, prog)
             del entries
             print(f"[{i + 1}/{len(todo)}] {shard}: {size / 2**20:.1f} MiB, wait {tf:.1f}s quant+write {tq:.1f}s, "
@@ -461,7 +467,7 @@ def main():
     r.add_argument("src", help="local BF16 directory or hf://<repo>@<40-hex revision>")
     r.add_argument("out")
     r.add_argument("--layers", help="comma-separated layer indices and/or 'head' to write now (the rest later)")
-    r.add_argument("--rtn-lib", help="native RTN solver built from tools/quantize_gemma4_rtn.rs (byte-identical, faster)")
+    r.add_argument("--rtn-lib", help="native RTN solver built from tools/quantize_gemma4_rtn.rs (faster; FP32 tie-breaks may differ slightly from PyTorch)")
     r.add_argument("--threads", type=int, default=8)
     r.add_argument("--err-log", help="append per-matrix weight error vs BF16 (JSON lines)")
     r.add_argument("--rehash", action="store_true", help="re-hash finished shards before skipping them")

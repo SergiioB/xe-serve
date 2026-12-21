@@ -837,7 +837,7 @@ inline NemoChonkSchemaReport nemochonk_validate_schema(const NemoChonkConfig& cf
                 check_t(fp + "shared_experts.w2.weight", "BF16", {cfg.dim, cfg.expert_hidden_dim}, false, false, true);
                 check_opt_qscale(fp + "shared_experts.w1", cfg.expert_hidden_dim, cfg.dim);
                 check_opt_qscale(fp + "shared_experts.w2", cfg.dim, cfg.expert_hidden_dim);
-                for (int e = 0; e < cfg.num_experts; ++e) {
+                for (int e = 0; e < cfg.num_experts; ++e) {  // EXL3: nemochonk_exl3.hpp
                     const std::string ep = fp + "experts." + std::to_string(e) + ".";
                     check_t(ep + "w1.weight", "U8", {cfg.expert_hidden_dim, cfg.expert_latent_dim / 2}, false, true);
                     check_t(ep + "w1.weight_scale", "U8", {cfg.expert_hidden_dim, cfg.expert_latent_dim / 32}, false, true);
@@ -876,7 +876,7 @@ inline NemoChonkSchemaReport nemochonk_validate_schema(const NemoChonkConfig& cf
         check_t(mp + "routed_expert_up_proj.weight", "BF16", {cfg.dim, cfg.expert_latent_dim}, true, false, true);
         check_t(mp + "shared_experts.w1.weight", "BF16", {cfg.expert_hidden_dim, cfg.dim}, true, false, true);
         check_t(mp + "shared_experts.w2.weight", "BF16", {cfg.dim, cfg.expert_hidden_dim}, true, false, true);
-        for (int e = 0; e < cfg.num_experts; ++e) {
+        for (int e = 0; e < cfg.num_experts; ++e) {  // EXL3: nemochonk_exl3.hpp
             const std::string ep = mp + "experts." + std::to_string(e) + ".";
             check_t(ep + "w1.weight", "U8", {cfg.expert_hidden_dim, cfg.expert_latent_dim / 2}, true, true);
             check_t(ep + "w1.weight_scale", "U8", {cfg.expert_hidden_dim, cfg.expert_latent_dim / 32}, true, true);

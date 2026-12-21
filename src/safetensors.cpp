@@ -197,6 +197,13 @@ SafetensorsStore::H2DStream::fds_for(const SafetensorsStore& st, uint32_t file_i
 void SafetensorsStore::H2DStream::upload(const SafetensorsStore& st, const TensorView& tv, void* dst_dev) {
     if (tv.nbytes == 0) return;
     if (dst_dev == nullptr) throw std::invalid_argument("H2DStream::upload: null destination");
+    if (is_virtual(tv)) {
+        std::vector<uint8_t> host(tv.nbytes);
+        st.virtual_fill(tv)(host.data());
+        l0_.h2d(dst_dev, host.data(), tv.nbytes);
+        l0_.sync();
+        return;
+    }
     if (tv.file_idx >= st.num_files()) {
         throw std::runtime_error("H2DStream::upload: tensor file index out of range");
     }
@@ -230,6 +237,10 @@ void SafetensorsStore::H2DStream::upload(const SafetensorsStore& st, const Tenso
 void SafetensorsStore::H2DStream::read_host(const SafetensorsStore& st, const TensorView& tv, void* dst_host) {
     if (tv.nbytes == 0) return;
     if (dst_host == nullptr) throw std::invalid_argument("H2DStream::read_host: null destination");
+    if (is_virtual(tv)) {
+        st.virtual_fill(tv)(dst_host);
+        return;
+    }
     if (tv.file_idx >= st.num_files()) throw std::runtime_error("H2DStream::read_host: tensor file index out of range");
     const auto& mf = st.files_.at(tv.file_idx);
     if (tv.file_off > mf.size || tv.nbytes > mf.size - tv.file_off) {
@@ -264,6 +275,10 @@ void SafetensorsStore::h2d_from_tensor(L0Runtime& l0, const TensorView& tv, void
 void SafetensorsStore::read_tensor(const TensorView& tv, void* dst_host) const {
     if (tv.nbytes == 0) return;
     if (dst_host == nullptr) throw std::invalid_argument("read_tensor: null destination");
+    if (is_virtual(tv)) {
+        virtual_fill(tv)(dst_host);
+        return;
+    }
     if (tv.file_idx >= files_.size()) throw std::runtime_error("read_tensor: tensor file index out of range");
     const auto& mf = files_.at(tv.file_idx);
     if (tv.file_off > mf.size || tv.nbytes > mf.size - tv.file_off) {
@@ -316,6 +331,25 @@ void SafetensorsStore::close_all() {
     }
     files_.clear();
     tensors_.clear();
+    virtuals_.clear();
+}
+
+const std::function<void(void*)>& SafetensorsStore::virtual_fill(const TensorView& tv) const {
+    if (!is_virtual(tv) || tv.file_off >= virtuals_.size()) throw std::runtime_error("SafetensorsStore: not a virtual tensor");
+    return virtuals_[(size_t)tv.file_off];
+}
+
+void SafetensorsStore::add_virtual(const std::string& name, const std::string& dtype, const std::vector<int64_t>& shape,
+                                   size_t nbytes, std::function<void(void*)> fill) {
+    if (!fill) throw std::invalid_argument("add_virtual: empty fill function for " + name);
+    TensorView tv;
+    tv.nbytes = nbytes;
+    tv.dtype = dtype;
+    tv.shape = shape;
+    tv.file_idx = kVirtualFile;
+    tv.file_off = virtuals_.size();
+    if (!tensors_.emplace(name, tv).second) throw std::runtime_error("add_virtual: tensor already exists: " + name);
+    virtuals_.push_back(std::move(fill));
 }
 
 void SafetensorsStore::open_dir(const std::string& model_dir) {

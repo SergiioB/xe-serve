@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
+#pragma once
+// Mistral 5 / NemoChonk Pixtral vision encoder (Nano 95B-A7B: 30-layer ViT, D=2048, 2x2 patch merger,
+// GELU-tanh adapter to the 3072-wide text embedding). Embeddings replace the prompt's [IMG] positions via
+// NemoChonkPipeline::set_embed_overrides; [IMG_BREAK]/[IMG_END] keep their token embeddings.
+//
+// Weight residency (--vision-residency):
+//   ram  (default): the 30 transformer layers (~3.3 GB BF16) stay in pinned host RAM and are copied one layer at a
+//        time into a ~109 MB VRAM arena while an image encodes, so the MoE expert tier keeps that VRAM.
+//   vram: all layers are uploaded once and stay resident.
+// The stem, merger and adapter (~68 MB) always live in VRAM.
+
+#include "nemochonk_vision_cpu.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace xe2 {
+
+class L0Runtime;
+
+struct NcImageEmbeds {
+    int cols = 0, rows = 0;
+    uint64_t content_hash = 0;
+    std::vector<uint16_t> embeds_bf16; // [rows * cols, text_dim]
+};
+
+class NemoChonkVisionEncoder {
+public:
+    // params.json declares a vision_encoder and the checkpoint carries its patch conv weights.
+    static bool has_vision_weights(const std::string& model_dir);
+    // The optional nemochonk_vision kernel module (AOT .bin or portable .spv) is in kernel_dir.
+    static bool kernels_present(const std::string& kernel_dir);
+    // VRAM this encoder needs at peak (resident weights + arena + the largest image's scratch), for the
+    // engine's expert-slot auto-sizing reserve.
+    static uint64_t planned_vram_bytes(const NcVisionConfig& cfg, bool resident_weights);
+
+    NemoChonkVisionEncoder(L0Runtime& rt, const std::string& kernel_dir, const std::string& model_dir,
+                           bool resident_weights);
+    ~NemoChonkVisionEncoder();
+    NemoChonkVisionEncoder(const NemoChonkVisionEncoder&) = delete;
+    NemoChonkVisionEncoder& operator=(const NemoChonkVisionEncoder&) = delete;
+
+    // Header-only probe. grid_h / grid_w are patch rows / cols (2x the token grid); num_tokens = [IMG] count.
+    bool probe_image(const uint8_t* bytes, size_t len, int& grid_h, int& grid_w, int& num_tokens,
+                     std::string& err) const;
+    NcImageEmbeds encode_image(const uint8_t* bytes, size_t len);
+
+    const NcVisionConfig& config() const;
+    bool resident_weights() const;
+    uint64_t host_weight_bytes() const;
+    uint64_t device_weight_bytes() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace xe2

@@ -27,9 +27,12 @@ struct RequestImage {
     uint64_t content_hash = 0;
 };
 
+namespace xe2::muse_batch { struct Vision; }
+
 struct GenerateRequest {
     std::vector<int32_t> prompt_ids;
     std::vector<RequestImage> images;
+    std::shared_ptr<xe2::muse_batch::Vision> muse_vision;
     int max_tokens = 512;
     bool max_tokens_defaulted = false; // the client sent no max_tokens / max_completion_tokens (observability only)
     xe2::SamplingParams sampling;
@@ -166,6 +169,7 @@ struct HttpServerConfig {
                                              int& out_grid_h, int& out_grid_w, int& out_num_tokens,
                                              std::string& err)>;
     VisionProbeFn vision_probe;
+    std::function<bool(GenerateRequest&)> prepare_muse_vision;
     xe2::responses::HistoryLimits response_history;
     size_t vision_image_cache_bytes = xe2::Qwen4ImageCache::default_capacity_bytes;
     std::function<xe2::Qwen4ImageCache::Stats()> vision_image_cache_stats;
