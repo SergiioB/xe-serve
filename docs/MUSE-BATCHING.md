@@ -1,36 +1,44 @@
-# Muse Glimmer EXL3 continuous batching
+# Muse Glimmer continuous batching
 
-For a single GPU, the server can admit two to four independent requests.
+For a single GPU, the server can admit **two to 32 independent requests** across
+native INT4 (`fractional_q4`), EXL3 (`mul1`), NVFP4, and BF16 checkpoints.
 One worker owns the GPU. It shares target-model projections across decode rows,
-batches DFlash proposals, and projects the accepted hidden-state rows together.
-Each request keeps its own sampling state, position, global KV, sliding window,
-DFlash history and output queue. The scheduler restarts attention, RoPE and
-grouped convolution at request boundaries. No new GPU modules are required.
+batches DFlash proposals, projects accepted hidden-state rows together, and uses
+fused multi-slot QK-norm/RoPE/KV-store and Split-KV FlashDecoding kernels
+(`mg_qk_norm_*_batch*`, `mg_gqa_splitkv_s1_batch_*`) so attention and KV writes
+execute in a single launch per layer regardless of slot count. Each request
+keeps its own sampling state, position, global KV (INT4 or BF16), sliding
+window, DFlash history, and output queue.
 
 ## Try it locally
 
-Use an EXL3 mul1 target and matching EXL3 assistant. Set MODEL and DRAFT to
-their local directories. Start with a context limit that fits the GPU.
+Use an INT4 (`fractional_q4`) or EXL3 (`mul1`) target and matching DFlash-2
+assistant. Set MODEL and DRAFT to their local directories. Start with a context
+limit and slot count that fit the GPU.
 
 ```bash
 ./build/xe-serve serve --model "$MODEL" --kernels kernels \
   --served-model-name Muse-Glimmer-1.5-30B --host 127.0.0.1 --port 18189 \
   --max-seq 32768 --kv-quant int4 --no-vision --no-prefix-cache \
-  --max-concurrent 4 --dflash "$DRAFT" --dflash-k 3
+  --max-concurrent 16 --dflash "$DRAFT"
 ```
 
 - The default of one slot keeps the existing server path. For multiple slots
-  use one device, automatic prefill chunk size and no TP or PP.
+  use one device, `--max-concurrent 2..32`, `--kv-quant int4|bf16`,
+  `--no-prefix-cache`, automatic prefill chunk size, and no TP or PP.
 - The context limit is **per slot**. KV memory grows with the configured slot
-  count even if fewer clients arrive. Model weights are shared.
+  count even if fewer clients arrive. Model weights are shared. For `5..16`
+  slots the default SWA prefill chunk cap tightens to `2048` (`1024` for
+  `17..32` slots) to keep SWA ring VRAM bounded.
 - Omit both DFlash options for target-only batching. With an assistant and
-  no explicit K, the maximum draft depth is seven, reduced by recent misses
-  and the number of decoding slots. For one through four
-  active decoders the respective caps are 7, 3, 4 and 3. Recent misses
-  can reduce the cap to 3. Each group fits 16 rows including anchors.
-  An explicit K must be at most seven and fit all configured slots,
-  e.g. K=3 at four slots or K=7 at two. The existing speculative backoff
-  can temporarily disable drafts after repeated rejections.
+  no explicit K, adaptive K scales with active decoders: `7, 3, 4, 3, 2, 1`
+  for `1..6` active decoders (each joint proposal fits 16 rows including
+  anchors), and automatically steps down to target-only (`K=0`) above `6`
+  active decoders while `commit_batch` keeps each slot's DFlash context ring
+  synchronized so DFlash resumes when concurrency drops. An explicit
+  `--dflash-k` supports `1..15` with `(K + 1) * max_concurrent <= 64`. The
+  existing speculative backoff can temporarily disable drafts after repeated
+  rejections.
 - Use greedy decoding or sampling with top_k from 1 through 64.
   For structured output, logprobs, penalties, logit bias, thinking budgets
   or prefix caching, use the single-slot server. Enabling

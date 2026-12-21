@@ -3,6 +3,7 @@
 
 #include "nemotron_h_dflash.hpp"
 
+#include "int8_vnni_upload.hpp"
 #include "safetensors.hpp"
 
 #include <algorithm>
@@ -38,7 +39,7 @@ void* upload_bf16(L0Runtime& l0, const TensorView& tv) {
     return d;
 }
 
-Q4Linear int8_rows(L0Runtime& l0, const std::vector<const TensorView*>& parts, int64_t K) {
+core::XeLinear int8_rows(L0Runtime& l0, const std::vector<const TensorView*>& parts, int64_t K) {
     if (parts.size() == 1) {
         const auto* p = parts[0];
         return upload_bf16_rows_as_int8_vnni(l0, reinterpret_cast<const uint16_t*>(p->data), (int)(p->nbytes / 2 / K), (int)K);
@@ -219,7 +220,7 @@ void NemotronHDFlashDrafter::alloc_scratch() {
 }
 
 // y[B, N] = x[B, K] W^T: row-wise INT8 activations, then XMX i8 DPAS with exact int32 sums, 8 rows per launch.
-void NemotronHDFlashDrafter::launch_proj(void* x, const Q4Linear& w, void* y, int B) {
+void NemotronHDFlashDrafter::launch_proj(void* x, const core::XeLinear& w, void* y, int B) {
     const int N = w.N, K = w.K;
     l0_.launch(k_actq8_, (uint32_t)B, 1, 1, 256, 1, 1, x, d_xi8_, d_xsx_, K);
     for (int s = 0; s < B; s += 8) {
@@ -260,6 +261,13 @@ void NemotronHDFlashDrafter::ingest_context(int pos0, int n, int r0) {
         }
     }
     ctx_pos_ = pos0 + n;
+}
+
+void NemotronHDFlashDrafter::rewind_to(int pos) {
+    if (pos < 0 || pos > ctx_pos_) {
+        nhdf_fail("rewind to " + std::to_string(pos) + " lies beyond the context (positions [0, " + std::to_string(ctx_pos_) + "))");
+    }
+    ctx_pos_ = pos;
 }
 
 void NemotronHDFlashDrafter::propose(int anchor_tok, int anchor_pos, int K, int* draft_out) {

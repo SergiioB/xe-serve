@@ -38,7 +38,7 @@ void NemotronHEngine::enable_taps(const std::vector<int>& layer_ids) {
             if (g != nullptr) nv_fail("enable_taps must run before the first forward (decode graphs are recorded)");
         }
     }
-    if (next_pos_ != 0 || verify_m_ != 0) nv_fail("enable_taps must run before the first forward");
+    if (slot_pos_[0] != 0 || verify_m_ != 0) nv_fail("enable_taps must run before the first forward");
     std::set<int> seen;
     tap_slot_.assign((size_t)cfg_.num_layers, -1);
     for (size_t j = 0; j < layer_ids.size(); ++j) {
@@ -140,7 +140,7 @@ void NemotronHEngine::verify_body(int M) {
             void* xbc = static_cast<uint16_t*>(zx) + I;
             void* dt = static_cast<uint16_t*>(zx) + I + CD;
             // Conv over the rows with the live history (read only), then the scan on a copy of the live SSM state.
-            mamba_conv_rows(L, xbc, cv, M);
+            mamba_conv_rows(L, L.conv_state, xbc, cv, M);
             l0_.d2d(d_ssm_tmp_, L.ssm_state, ssm_bytes);
             mamba_ssm_rows(L, cv, dt, d_ssm_tmp_, M);
             l0_.launch(k_gnorm_, (uint32_t)c.mamba_n_groups, m, 1u, 256u, 1u, 1u, d_y_, zx, L.gnorm, d_g_, I, NP,
@@ -208,8 +208,8 @@ void NemotronHEngine::verify_body(int M) {
 void NemotronHEngine::verify_rows(const int* tok_ids, int pos, int M, int* out_next) {
     if (verify_m_ > 0) nv_fail("verify_rows while another verify is pending (call commit_verify first)");
     if (M < 1 || M > kMaxVerifyRows) nv_fail("verify needs 1 <= M <= " + std::to_string(kMaxVerifyRows));
-    if (pos < 1 || pos != next_pos_) {
-        nv_fail("verify position " + std::to_string(pos) + " must continue the sequence (next " + std::to_string(next_pos_) +
+    if (pos < 1 || pos != slot_pos_[0]) {
+        nv_fail("verify position " + std::to_string(pos) + " must continue the sequence (next " + std::to_string(slot_pos_[0]) +
                 ", a prompt must come first)");
     }
     if (pos + M > max_seq_) nv_fail("verify rows reach past max_seq");
@@ -248,10 +248,10 @@ void NemotronHEngine::commit_verify(int n) {
         void* zx = v_zx_[(size_t)l];
         void* xbc = static_cast<uint16_t*>(zx) + I;
         void* dt = static_cast<uint16_t*>(zx) + I + CD;
-        mamba_conv_state_rows(L, xbc, n);
+        mamba_conv_state_rows(L.conv_state, xbc, n);
         mamba_ssm_rows(L, v_conv_[(size_t)l], dt, L.ssm_state, n);
     }
-    next_pos_ = verify_pos_ + n;
+    set_pos(0, verify_pos_ + n);
     verify_m_ = 0;
 }
 
@@ -318,7 +318,8 @@ void NemotronHEngine::read_verify_top64_and_mass_batch(int n_rows, float tempera
     }
 }
 
-std::vector<uint8_t> NemotronHEngine::read_recurrent_state() {
+std::vector<uint8_t> NemotronHEngine::read_recurrent_state(int slot) {
+    if (slot < 0 || slot >= num_slots_) nv_fail("read_recurrent_state slot outside [0, num_slots)");
     const size_t cs = (size_t)(cfg_.conv_kernel - 1) * cfg_.mamba_conv_dim() * 2;
     const size_t ss = (size_t)cfg_.mamba_inner() * cfg_.ssm_state_size * 4;
     const int nm = cfg_.count(NemotronHLayer::Mamba);
@@ -327,12 +328,12 @@ std::vector<uint8_t> NemotronHEngine::read_recurrent_state() {
     l0_.sync();
     for (const Layer& L : layers_) {
         if (L.type != NemotronHLayer::Mamba) continue;
-        l0_.d2h(out.data() + off, L.conv_state, cs);
+        l0_.d2h(out.data() + off, conv_state_at(L, slot), cs);
         off += cs;
     }
     for (const Layer& L : layers_) {
         if (L.type != NemotronHLayer::Mamba) continue;
-        l0_.d2h(out.data() + off, L.ssm_state, ss);
+        l0_.d2h(out.data() + off, ssm_state_at(L, slot), ss);
         off += ss;
     }
     l0_.sync();

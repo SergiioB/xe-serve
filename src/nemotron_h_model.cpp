@@ -31,16 +31,23 @@ int split_bucket(int pos) { return nh_split_bucket(pos); }
 
 } // namespace
 
-NemotronHEngine::NemotronHEngine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir, int max_seq)
+NemotronHEngine::NemotronHEngine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir, int max_seq,
+                                 int num_slots)
     : l0_(l0), max_seq_(max_seq) {
+    if (num_slots < 1 || num_slots > kMaxSlots) {
+        nh_fail("num_slots " + std::to_string(num_slots) + " must be in [1, " + std::to_string(kMaxSlots) + "]");
+    }
+    num_slots_ = num_slots;
+    slot_pos_.assign((size_t)num_slots_, 0);
     const auto t0 = std::chrono::steady_clock::now();
     load(kernel_dir, model_dir);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::printf("[nemotron_h] %d layers (%d mamba, %d attention, %d moe), H=%d, E=%d top-%d, quant=%s, max_seq=%d, "
+    std::printf("[nemotron_h] %d layers (%d mamba, %d attention, %d moe), H=%d, E=%d top-%d, quant=%s, max_seq=%d%s, "
                 "loaded in %.1f s | GPU alloc %.2f GiB\n",
                 cfg_.num_layers, cfg_.count(NemotronHLayer::Mamba), cfg_.count(NemotronHLayer::Attention),
                 cfg_.count(NemotronHLayer::Moe), cfg_.hidden_size, cfg_.n_routed_experts, cfg_.top_k, quant_name(cfg_.quant),
-                max_seq_, ms / 1000.0, l0_.alloc_device_bytes_ / 1073741824.0);
+                max_seq_, num_slots_ > 1 ? (", slots=" + std::to_string(num_slots_)).c_str() : "",
+                ms / 1000.0, l0_.alloc_device_bytes_ / 1073741824.0);
 }
 
 void NemotronHEngine::load(const std::string& kernel_dir, const std::string& model_dir) {
@@ -133,6 +140,12 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     k_conv_state_ = l0_.get_kernel(mod_xe2_, "nh_mamba_conv_state_chunk_bf16");
     k_ssm_chunk_ = l0_.get_kernel(mod_xe2_, "nh_mamba_ssm_chunk_bf16");
     k_attn_pre_ = l0_.get_kernel(mod_xe2_, "attn_prefill_gqa_xmx_d128");
+    if (num_slots_ > 1) {  // multi-slot decode kernels of the same module; a pack without them fails closed here
+        k_conv_slots_ = l0_.get_kernel(mod_xe2_, "nh_mamba_conv_silu_step_slots_bf16");
+        k_ssm_slots_ = l0_.get_kernel(mod_xe2_, "nh_mamba_ssm_step_slots_bf16");
+        k_qkv_store_slots_ = l0_.get_kernel(mod_xe2_, "nh_qkv_rope_store_slots_bf16");
+        k_attn_slots_ = l0_.get_kernel(mod_xe2_, "attn_gqa_bf16_d128_slots");
+    }
     if (exl3_) load_exl3_kernels(kernel_dir);
 
     SafetensorsStore st;
@@ -155,9 +168,11 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
             weight_bytes -= st.get(lin.name + ".trellis").nbytes;
         }
     }
-    const uint64_t kv_bytes = (uint64_t)c.count(NemotronHLayer::Attention) * 2 * (uint64_t)max_seq_ * Hkv * D * 2;
+    // KV and Mamba state are per slot ([num_slots, ...] arrays).
+    const uint64_t kv_bytes = (uint64_t)c.count(NemotronHLayer::Attention) * 2 * (uint64_t)max_seq_ * Hkv * D * 2 * (uint64_t)num_slots_;
     const uint64_t state_bytes = (uint64_t)c.count(NemotronHLayer::Mamba) *
-                                 ((uint64_t)c.mamba_inner() * c.ssm_state_size * 4 + (uint64_t)(c.conv_kernel - 1) * c.mamba_conv_dim() * 2);
+                                 ((uint64_t)c.mamba_inner() * c.ssm_state_size * 4 + (uint64_t)(c.conv_kernel - 1) * c.mamba_conv_dim() * 2) *
+                                 (uint64_t)num_slots_;
     // Prompt-chunk scratch (kMaxChunk rows, allocated below): every per-row buffer, rounded up by 64 MiB of slack.
     const uint64_t row_bytes = 2ull * (4 * H + 3 * std::max({H, c.mamba_inner(), c.q_dim(), c.shared_intermediate_size,
                                                               c.routed_down_k_pad}) +
@@ -168,6 +183,11 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     const uint64_t scratch_bytes = (uint64_t)kMaxChunk * row_bytes + (64ull << 20);
     l0_.check_vram_budget(weight_bytes + kv_bytes + state_bytes + scratch_bytes + (256ull << 20),
                           "NemotronH weights + KV + state + prompt-chunk scratch");
+    if (num_slots_ > 1) {  // the per-slot KV and Mamba state of a multi-slot engine
+        std::printf("[nemotron_h] VRAM: weights %.2f GiB, K/V %.2f GiB, Mamba state %.2f GiB (%d slots), prompt-chunk scratch %.2f GiB\n",
+                    weight_bytes / 1073741824.0, kv_bytes / 1073741824.0, state_bytes / 1073741824.0, num_slots_,
+                    scratch_bytes / 1073741824.0);
+    }
 
     // Hadamard-128 sign vectors of the int8_had128 input widths: the checkpoint's (xebit4_mixed, SHA-256 pinned) or,
     // for EXL3, the engine's own seed-101 vectors that the load-time unpack folds into the weights.
@@ -331,14 +351,14 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
             L.dt_bias = raw(m + "dt_bias");
             L.gnorm = raw(m + "norm.weight");
             const size_t cs = (size_t)(c.conv_kernel - 1) * c.mamba_conv_dim() * 2, ss = (size_t)c.mamba_inner() * c.ssm_state_size * 4;
-            L.conv_state = l0_.alloc_device(cs, 64);
-            L.ssm_state = l0_.alloc_device(ss, 64);
+            L.conv_state = l0_.alloc_device(cs * (size_t)num_slots_, 64);
+            L.ssm_state = l0_.alloc_device(ss * (size_t)num_slots_, 64);
             break;
         }
         case NemotronHLayer::Attention: {
             L.qkv = lin({m + "q_proj", m + "k_proj", m + "v_proj"});
             L.o = lin({m + "o_proj"});
-            const size_t kvb = (size_t)max_seq_ * Hkv * D * 2;
+            const size_t kvb = (size_t)max_seq_ * Hkv * D * 2 * (size_t)num_slots_;
             L.k_cache = l0_.alloc_device(kvb, 64);
             L.v_cache = l0_.alloc_device(kvb, 64);
             break;
@@ -452,17 +472,48 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     h_out_ = static_cast<int*>(l0_.alloc_host(64, 64));
     h_chunk_tok_ = static_cast<int*>(l0_.alloc_host((size_t)kChunkStaging * R * sizeof(int), 64));
     h_chunk_pos_ = static_cast<int*>(l0_.alloc_host((size_t)kChunkStaging * R * sizeof(int), 64));
+    if (num_slots_ > 1) {  // multi-slot decode staging; its row buffers are the verify buffers (alloc_verify)
+        d_slot_ = dev((size_t)kMaxVerifyRows * 4);
+        h_slot_tok_ = static_cast<int*>(l0_.alloc_host((size_t)kMaxVerifyRows * sizeof(int), 64));
+        h_slot_pos_ = static_cast<int*>(l0_.alloc_host((size_t)kMaxVerifyRows * sizeof(int), 64));
+        h_slot_ids_ = static_cast<int*>(l0_.alloc_host((size_t)kMaxVerifyRows * sizeof(int), 64));
+        h_slot_out_ = static_cast<int*>(l0_.alloc_host((size_t)kMaxVerifyRows * sizeof(int), 64));
+        h_slot_tkv_ = static_cast<float*>(l0_.alloc_host((size_t)kMaxVerifyRows * 64 * sizeof(float), 64));
+        h_slot_tki_ = static_cast<int*>(l0_.alloc_host((size_t)kMaxVerifyRows * 64 * sizeof(int), 64));
+        row_rank_.assign((size_t)kMaxVerifyRows, 0);
+        alloc_verify();
+    }
     reset_state();
 }
 
 void NemotronHEngine::reset_state() {
+    for (int slot = 0; slot < num_slots_; ++slot) reset_slot(slot);
+}
+
+void NemotronHEngine::reset_slot(int slot) {
     for (Layer& L : layers_) {
         if (L.type != NemotronHLayer::Mamba) continue;
-        l0_.memset_zero(L.conv_state, (size_t)(cfg_.conv_kernel - 1) * cfg_.mamba_conv_dim() * 2);
-        l0_.memset_zero(L.ssm_state, (size_t)cfg_.mamba_inner() * cfg_.ssm_state_size * 4);
+        l0_.memset_zero(conv_state_at(L, slot), (size_t)(cfg_.conv_kernel - 1) * cfg_.mamba_conv_dim() * 2);
+        l0_.memset_zero(ssm_state_at(L, slot), (size_t)cfg_.mamba_inner() * cfg_.ssm_state_size * 4);
     }
     l0_.sync();
-    next_pos_ = 0;
+    set_pos(slot, 0);
+}
+
+void* NemotronHEngine::conv_state_at(const Layer& L, int slot) const {
+    return static_cast<uint8_t*>(L.conv_state) + (size_t)slot * ((size_t)(cfg_.conv_kernel - 1) * cfg_.mamba_conv_dim() * 2);
+}
+
+void* NemotronHEngine::ssm_state_at(const Layer& L, int slot) const {
+    return static_cast<uint8_t*>(L.ssm_state) + (size_t)slot * ((size_t)cfg_.mamba_inner() * cfg_.ssm_state_size * 4);
+}
+
+void* NemotronHEngine::k_cache_at(const Layer& L, int slot) const {
+    return static_cast<uint8_t*>(L.k_cache) + (size_t)slot * ((size_t)max_seq_ * cfg_.num_kv_heads * cfg_.head_dim * 2);
+}
+
+void* NemotronHEngine::v_cache_at(const Layer& L, int slot) const {
+    return static_cast<uint8_t*>(L.v_cache) + (size_t)slot * ((size_t)max_seq_ * cfg_.num_kv_heads * cfg_.head_dim * 2);
 }
 
 void NemotronHEngine::i8(const I8Linear& lin, void* x, void* y) {
@@ -570,17 +621,18 @@ void NemotronHEngine::step_body(int num_splits, bool head) {
 }
 
 // Mamba-2 chunk kernels: rows are [M, zx_n_] in_proj outputs (xbc and dt point into them), conv rows [M, CD].
-void NemotronHEngine::mamba_conv_rows(const Layer& L, void* xbc, void* conv_out, int M) {
+// conv_state / ssm_state name the state the rows continue (one slot's slice of the [num_slots, ...] arrays, or a copy).
+void NemotronHEngine::mamba_conv_rows(const Layer& L, void* conv_state, void* xbc, void* conv_out, int M) {
     const NemotronHConfig& c = cfg_;
     const int CD = c.mamba_conv_dim();
     l0_.launch(k_conv_chunk_, (uint32_t)((CD + 255) / 256), (uint32_t)((M + 31) / 32), 1u, 256u, 1u, 1u, xbc,
-               L.conv_state, L.conv_w, L.conv_b, conv_out, CD, c.conv_kernel, zx_n_, M);
+               conv_state, L.conv_w, L.conv_b, conv_out, CD, c.conv_kernel, zx_n_, M);
 }
 
-void NemotronHEngine::mamba_conv_state_rows(const Layer& L, void* xbc, int M) {
+void NemotronHEngine::mamba_conv_state_rows(void* conv_state, void* xbc, int M) {
     const NemotronHConfig& c = cfg_;
     const int CD = c.mamba_conv_dim();
-    l0_.launch(k_conv_state_, (uint32_t)((CD + 255) / 256), 1u, 1u, 256u, 1u, 1u, xbc, L.conv_state, CD, c.conv_kernel,
+    l0_.launch(k_conv_state_, (uint32_t)((CD + 255) / 256), 1u, 1u, 256u, 1u, 1u, xbc, conv_state, CD, c.conv_kernel,
                zx_n_, M);
 }
 
@@ -591,9 +643,10 @@ void NemotronHEngine::mamba_ssm_rows(const Layer& L, void* conv, void* dt, void*
                c.ssm_state_size, c.time_step_limit_min, c.time_step_limit_max, c.mamba_conv_dim(), zx_n_, M);
 }
 
-// M prompt tokens (2 <= M <= kMaxChunk, positions in d_pos_) through every layer in one pass. Mixer outputs go to
-// d_delta_ [M, H]; with head, the last row continues to the lm_head and argmax.
-void NemotronHEngine::chunk_body(int M, bool head) {
+// M prompt tokens (2 <= M <= kMaxChunk, positions in d_pos_) of one slot's sequence through every layer in one pass,
+// continuing that slot's Mamba state and K/V cache. Mixer outputs go to d_delta_ [M, H]; with head, the last row
+// continues to the lm_head and argmax.
+void NemotronHEngine::chunk_body(int M, bool head, int slot) {
     const NemotronHConfig& c = cfg_;
     const int H = c.hidden_size, I = c.mamba_inner(), NP = zx_n_, CD = c.mamba_conv_dim();
     const int Hq = c.num_heads, Hkv = c.num_kv_heads, D = c.head_dim, E = c.n_routed_experts, TK = c.top_k;
@@ -616,9 +669,10 @@ void NemotronHEngine::chunk_body(int M, bool head) {
             i8_rows(L.in_proj, d_xr_, d_zx_, M);  // [M, z | xBC | dt]
             void* xbc = static_cast<uint16_t*>(d_zx_) + I;
             void* dt = static_cast<uint16_t*>(d_zx_) + I + CD;
-            mamba_conv_rows(L, xbc, d_conv_, M);
-            mamba_conv_state_rows(L, xbc, M);
-            mamba_ssm_rows(L, d_conv_, dt, L.ssm_state, M);
+            void* conv_state = conv_state_at(L, slot);
+            mamba_conv_rows(L, conv_state, xbc, d_conv_, M);
+            mamba_conv_state_rows(conv_state, xbc, M);
+            mamba_ssm_rows(L, d_conv_, dt, ssm_state_at(L, slot), M);
             l0_.launch(k_gnorm_, (uint32_t)c.mamba_n_groups, m, 1u, 256u, 1u, 1u, d_y_, d_zx_, L.gnorm, d_g_, I, NP,
                        I / c.mamba_n_groups, eps);
             fwht(d_g_, signs_.at(I), d_gr_, I, M);
@@ -628,9 +682,11 @@ void NemotronHEngine::chunk_body(int M, bool head) {
         case NemotronHLayer::Attention: {
             fwht(d_norm_, sH, d_xr_, H, M);
             i8_rows(L.qkv, d_xr_, d_qkv_, M);
+            void* k_cache = k_cache_at(L, slot);
+            void* v_cache = v_cache_at(L, slot);
             l0_.launch(k_qkv_store_, (uint32_t)(Hq + Hkv), m, 1u, (uint32_t)(D / 2), 1u, 1u, d_qkv_, d_pos_, zero_inv_freq_,
-                       dummy_, dummy_, d_q_, L.k_cache, L.v_cache, Hq, Hkv, D, 0, eps);
-            l0_.launch(k_attn_pre_, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1u, 256u, 1u, 1u, d_q_, L.k_cache, L.v_cache,
+                       dummy_, dummy_, d_q_, k_cache, v_cache, Hq, Hkv, D, 0, eps);
+            l0_.launch(k_attn_pre_, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1u, 256u, 1u, 1u, d_q_, k_cache, v_cache,
                        d_pos_, d_attn_, M, Hq, Hkv, 1.0f / std::sqrt((float)D));
             fwht(d_attn_, signs_.at(c.q_dim()), d_gr_, c.q_dim(), M);
             i8_rows(L.o, d_gr_, d_delta_, M);
@@ -790,63 +846,35 @@ void NemotronHEngine::moe_x3_chunk(const Layer& L, int M) {
 
 void NemotronHEngine::forward_batch(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
                                     bool compute_lm_head, float* dump_last_logits) {
-    if (M < 1) nh_fail("forward_batch needs M >= 1");
-    if (verify_m_ > 0) nh_fail("forward_batch while a verify is pending (call commit_verify first)");
-    if (positions[0] != 0 && positions[0] != next_pos_) {
+    prefill_slot(0, tok_ids, positions, M, out_next_tokens, compute_lm_head, dump_last_logits);
+}
+
+// Rows of one slot's sequence: slot 0 is the serial sequence. M >= 2 runs prompt chunks on the immediate in-order
+// list (the host token/position staging is a 4-slot ring: chunks run back-to-back with no host wait between them; a
+// sync is issued only when a slot is reused, and once at the end for the head D2H / return contract). M == 1 is one
+// decode step: the recorded serial graph of a single-slot engine, else the one-row slot step that every slot shares
+// (step_rows). With compute_lm_head, the greedy next token of the last row goes to out_next_tokens[M - 1] and its
+// logits to dump_last_logits when given.
+void NemotronHEngine::prefill_slot(int slot, const int* tok_ids, const int* positions, int M, int* out_next_tokens,
+                                   bool compute_lm_head, float* dump_last_logits) {
+    if (slot < 0 || slot >= num_slots_) nh_fail("prefill slot " + std::to_string(slot) + " outside [0, num_slots)");
+    if (M < 1) nh_fail("prefill needs M >= 1");
+    if (verify_m_ > 0) nh_fail("prefill while a verify is pending (call commit_verify first)");
+    const int next = slot_pos(slot);
+    if (positions[0] != 0 && positions[0] != next) {
         nh_fail("position " + std::to_string(positions[0]) + " does not continue the sequence (next " +
-                std::to_string(next_pos_) + "); the Mamba state cannot rewind");
+                std::to_string(next) + "); the Mamba state cannot rewind");
     }
     for (int i = 0; i < M; ++i) {
         if (tok_ids[i] < 0 || tok_ids[i] >= cfg_.vocab_size) nh_fail("token id out of range");
         if (positions[i] != positions[0] + i) nh_fail("positions must be contiguous");
         if (positions[i] >= max_seq_) nh_fail("position beyond max_seq");
     }
-    if (positions[0] == 0) reset_state();
-
-    if (M >= 2) {
-        // Prompt chunks on the immediate in-order list. The host token/position staging is a 4-slot ring: chunks run
-        // back-to-back with no host wait between them; a sync is issued only when a slot is reused (and once at the
-        // end for the head D2H / return contract, or per chunk under XE_SERVE_TS_PROFILE).
-        int chunk_idx = 0;
-        for (int i0 = 0; i0 < M; i0 += kMaxChunk, ++chunk_idx) {
-            const int n = std::min(kMaxChunk, M - i0);
-            const bool head = compute_lm_head && i0 + n == M;
-            const int sslot = chunk_stage_++ % kChunkStaging;
-            if (chunk_idx >= kChunkStaging) l0_.sync();  // the H2D of this ring slot from 4 chunks ago must be done
-            int* htok = h_chunk_tok_ + (size_t)sslot * kMaxChunk;
-            int* hpos = h_chunk_pos_ + (size_t)sslot * kMaxChunk;
-            std::memcpy(htok, tok_ids + i0, (size_t)n * sizeof(int));
-            std::memcpy(hpos, positions + i0, (size_t)n * sizeof(int));
-            l0_.h2d(d_tok_, htok, (size_t)n * sizeof(int));
-            l0_.h2d(d_pos_, hpos, (size_t)n * sizeof(int));
-            const auto t0 = std::chrono::steady_clock::now();
-            if (l0_.ts_enabled_) { l0_.sync(); l0_.ts_begin(); }  // XE_SERVE_TS_PROFILE=1: per-kernel GPU times
-            if (n == 1) {
-                step_body(kSplits[split_bucket(positions[i0])], head);
-            } else {
-                chunk_body(n, head);
-            }
-            if (head) l0_.d2h(h_out_, d_out_tok_, 4);
-            if (l0_.ts_enabled_) {
-                l0_.sync();
-                const std::string tag = "nemotron_h chunk M=" + std::to_string(n) + " pos0=" + std::to_string(positions[i0]);
-                l0_.ts_dump(tag.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-            }
-            next_pos_ = positions[i0 + n - 1] + 1;
-        }
-        if (!compute_lm_head) {
-            l0_.sync();  // leave the recurrent state / KV writes complete for the next call
-            return;
-        }
-        if (dump_last_logits) l0_.d2h(dump_last_logits, d_logits_, (size_t)cfg_.vocab_size * 4);
-        l0_.sync();
-        if (out_next_tokens) out_next_tokens[M - 1] = h_out_[0];
-        return;
-    }
-
-    for (int i = 0; i < M; ++i) {
-        const bool head = compute_lm_head && i == M - 1;
-        const int pos = positions[i];
+    if (positions[0] == 0) reset_slot(slot);  // a new sequence on this slot: its recurrent state starts empty
+    last_rows_ = 0;  // the serial row buffers hold the last row again (read_topk_logits / read_all_logits)
+    const bool serial = slot == 0 && num_slots_ == 1;
+    // One decode step of this slot through the serial kernels (single-slot engine, slot 0).
+    auto serial_step = [&](int tok, int pos, bool head) {
         const int b = split_bucket(pos);
         if (use_graph_replay_ && !l0_.ts_mbu_decode(1)) {
             ze_command_list_handle_t& g = graphs_[b][head ? 1 : 0];
@@ -859,17 +887,17 @@ void NemotronHEngine::forward_batch(const int* tok_ids, const int* positions, in
                 if (head) l0_.d2h(h_graph_out_, d_out_tok_, 4);
                 l0_.end_record(g);
             }
-            h_graph_tok_[0] = tok_ids[i];
+            h_graph_tok_[0] = tok;
             h_graph_pos_[0] = pos;
             l0_.execute_recorded(g);
             if (head) h_out_[0] = h_graph_out_[0];
         } else {
-            const int slot = ring_++ & 255;
-            if (slot == 255) l0_.sync();  // the ring's host words are reused after 256 steps
-            h_tok_[slot] = tok_ids[i];
-            h_pos_[slot] = pos;
-            l0_.h2d(d_tok_, &h_tok_[slot], 4);
-            l0_.h2d(d_pos_, &h_pos_[slot], 4);
+            const int rs = ring_++ & 255;
+            if (rs == 255) l0_.sync();  // the ring's host words are reused after 256 steps
+            h_tok_[rs] = tok;
+            h_pos_[rs] = pos;
+            l0_.h2d(d_tok_, &h_tok_[rs], 4);
+            l0_.h2d(d_pos_, &h_pos_[rs], 4);
             const auto t0 = std::chrono::steady_clock::now();
             if (l0_.ts_enabled_) { l0_.sync(); l0_.ts_begin(); }  // XE_SERVE_TS_PROFILE=1 with --no-graph: one step
             step_body(kSplits[b], head);
@@ -883,29 +911,353 @@ void NemotronHEngine::forward_batch(const int* tok_ids, const int* positions, in
                 l0_.ts_dump(tag.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
             }
         }
-        next_pos_ = pos + 1;
+    };
+    // One decode step of this slot through the slot kernels (multi-slot engine): one row of step_rows.
+    auto slot_step = [&](int tok, int pos, bool head) {
+        alloc_verify();
+        h_slot_tok_[0] = tok;
+        h_slot_pos_[0] = pos;
+        h_slot_ids_[0] = slot;
+        const SlotRun run{1, kSplits[split_bucket(pos)]};
+        run_slot_rows(1, &run, 1, head);
+    };
+
+    if (M >= 2) {
+        int chunk_idx = 0;
+        bool head_is_slot = false;  // the head row ran through the slot kernels: token in h_slot_out_, logits in d_vlogits_
+        for (int i0 = 0; i0 < M; i0 += kMaxChunk, ++chunk_idx) {
+            const int n = std::min(kMaxChunk, M - i0);
+            const bool head = compute_lm_head && i0 + n == M;
+            const int sslot = chunk_stage_++ % kChunkStaging;
+            if (chunk_idx >= kChunkStaging) l0_.sync();  // the H2D of this ring slot from 4 chunks ago must be done
+            int* htok = h_chunk_tok_ + (size_t)sslot * kMaxChunk;
+            int* hpos = h_chunk_pos_ + (size_t)sslot * kMaxChunk;
+            std::memcpy(htok, tok_ids + i0, (size_t)n * sizeof(int));
+            std::memcpy(hpos, positions + i0, (size_t)n * sizeof(int));
+            l0_.h2d(d_tok_, htok, (size_t)n * sizeof(int));
+            l0_.h2d(d_pos_, hpos, (size_t)n * sizeof(int));
+            const auto t0 = std::chrono::steady_clock::now();
+            if (n >= 2) {
+                if (l0_.ts_enabled_) { l0_.sync(); l0_.ts_begin(); }  // XE_SERVE_TS_PROFILE=1: per-kernel GPU times
+                chunk_body(n, head, slot);
+                if (head) l0_.d2h(h_out_, d_out_tok_, 4);
+                if (l0_.ts_enabled_) {
+                    l0_.sync();
+                    const std::string tag = "nemotron_h chunk M=" + std::to_string(n) + " pos0=" + std::to_string(positions[i0]);
+                    l0_.ts_dump(tag.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+                }
+            } else if (serial) {
+                serial_step(tok_ids[i0], positions[i0], head);
+            } else {
+                slot_step(tok_ids[i0], positions[i0], head);
+                head_is_slot = head;
+                if (head) { row_rank_[0] = 0; last_rows_ = 1; }  // the one slot row: read_topk_logits(1, K) reads it
+            }
+            set_pos(slot, positions[i0 + n - 1] + 1);
+        }
+        // DMA rule: the pinned token is read only after the sync of this call (the slot step's D2H is asynchronous).
+        if (dump_last_logits) l0_.d2h(dump_last_logits, head_is_slot ? d_vlogits_ : d_logits_, (size_t)cfg_.vocab_size * 4);
+        l0_.sync();  // also leaves the recurrent state / KV writes complete for the next call
+        if (compute_lm_head && out_next_tokens) out_next_tokens[M - 1] = head_is_slot ? h_slot_out_[0] : h_out_[0];
+        return;
     }
-    if (!compute_lm_head) return;
-    if (out_next_tokens) out_next_tokens[M - 1] = h_out_[0];
-    if (dump_last_logits) {
-        l0_.d2h(dump_last_logits, d_logits_, (size_t)cfg_.vocab_size * 4);
+
+    if (serial) {
+        serial_step(tok_ids[0], positions[0], compute_lm_head);
+        set_pos(0, positions[0] + 1);
+        if (!compute_lm_head) return;
+        if (out_next_tokens) out_next_tokens[M - 1] = h_out_[0];
+        if (dump_last_logits) {
+            l0_.d2h(dump_last_logits, d_logits_, (size_t)cfg_.vocab_size * 4);
+            l0_.sync();
+        }
+        return;
+    }
+    slot_step(tok_ids[0], positions[0], compute_lm_head);
+    if (compute_lm_head) { row_rank_[0] = 0; last_rows_ = 1; }  // read_topk_logits(1, K) reads this row
+    set_pos(slot, positions[0] + 1);
+    if (dump_last_logits) l0_.d2h(dump_last_logits, d_vlogits_, (size_t)cfg_.vocab_size * 4);
+    l0_.sync();  // the step's D2H, and its pinned staging before the next call rewrites it
+    if (compute_lm_head && out_next_tokens) out_next_tokens[M - 1] = h_slot_out_[0];
+}
+
+// The n rows staged in h_slot_tok_ / h_slot_pos_ / h_slot_ids_ through step_rows. One row with the lm_head replays the
+// recorded step of its attention split bucket (the slot list is an input of the graph); otherwise the rows run on the
+// immediate list. With head, the greedy tokens are in h_slot_out_ once the caller has synced (the graph path syncs).
+void NemotronHEngine::run_slot_rows(int n, const SlotRun* runs, int n_runs, bool head) {
+    if (n == 1 && head && use_graph_replay_ && !l0_.ts_mbu_decode(1)) {
+        ze_command_list_handle_t& g = slot_graphs_[nh_split_bucket(h_slot_pos_[0])];
+        if (g == nullptr) {
+            l0_.sync();
+            g = l0_.begin_record();
+            l0_.h2d(d_tok_, h_slot_tok_, 4);
+            l0_.h2d(d_pos_, h_slot_pos_, 4);
+            l0_.h2d(d_slot_, h_slot_ids_, 4);
+            step_rows(1, true, runs, n_runs);
+            l0_.d2h(h_slot_out_, d_vout_, 4);
+            l0_.end_record(g);
+        }
+        l0_.execute_recorded(g);
+        return;
+    }
+    l0_.h2d(d_tok_, h_slot_tok_, (size_t)n * sizeof(int));
+    l0_.h2d(d_pos_, h_slot_pos_, (size_t)n * sizeof(int));
+    l0_.h2d(d_slot_, h_slot_ids_, (size_t)n * sizeof(int));
+    const auto t0 = std::chrono::steady_clock::now();
+    if (l0_.ts_enabled_) { l0_.sync(); l0_.ts_begin(); }  // XE_SERVE_TS_PROFILE=1: per-kernel GPU times
+    step_rows(n, head, runs, n_runs);
+    if (head) l0_.d2h(h_slot_out_, d_vout_, (size_t)n * sizeof(int));
+    if (l0_.ts_enabled_) {
         l0_.sync();
+        const std::string tag = "nemotron_h slots M=" + std::to_string(n) + " pos0=" + std::to_string(h_slot_pos_[0]);
+        l0_.ts_dump(tag.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     }
+}
+
+// One decode step of M rows through every layer: the kernel sequence of step_body with an M dimension (the one
+// verify_body runs), except that the Mamba conv and SSM steps update each row's own slot state and the K/V store and
+// attention use the row's slot cache.
+void NemotronHEngine::step_rows(int M, bool head, const SlotRun* runs, int n_runs) {
+    const NemotronHConfig& c = cfg_;
+    const int H = c.hidden_size, I = c.mamba_inner(), NP = zx_n_, CD = c.mamba_conv_dim();
+    const int Hq = c.num_heads, Hkv = c.num_kv_heads, D = c.head_dim, E = c.n_routed_experts, TK = c.top_k;
+    const int Ie = c.moe_intermediate_size, Kp = c.routed_down_k_pad, S = c.shared_intermediate_size;
+    const float eps = c.norm_eps;
+    const uint32_t m = (uint32_t)M;
+    const int kv_stride = max_seq_ * Hkv * D;  // elements: one slot's K or V cache
+    void* sH = signs_.at(H);
+
+    l0_.launch(k_embed_, (uint32_t)((H + 255) / 256), m, 1u, 256u, 1u, 1u, embed_, d_tok_, d_hidden_, H, 1.0f);
+    for (int l = 0; l < c.num_layers; ++l) {
+        const Layer& L = layers_[(size_t)l];
+        auto project = [&](const char* name, const auto& weight, auto launch) {
+            l0_.ts_project(M, l, name, [&] { return size_t(weight.N) * (weight.K + 4); }, launch);
+        };
+        if (l == 0) {
+            l0_.launch(k_rmsnorm_, m, 1u, 1u, 256u, 1u, 1u, d_hidden_, L.norm, d_norm_, H, eps);
+        } else {
+            l0_.launch(k_add_rmsnorm_, m, 1u, 1u, 256u, 1u, 1u, d_hidden_, d_delta_, L.norm, d_norm_, H, eps);
+        }
+        switch (L.type) {
+        case NemotronHLayer::Mamba: {
+            fwht(d_norm_, sH, d_xr_, H, M);
+            project("in_proj", L.in_proj, [&] { i8_dec_rows(L.in_proj, d_xr_, d_zx_, M); });  // [M, z | xBC | dt]
+            void* xbc = static_cast<uint16_t*>(d_zx_) + I;
+            void* dt = static_cast<uint16_t*>(d_zx_) + I + CD;
+            l0_.launch(k_conv_slots_, (uint32_t)((CD + 255) / 256), m, 1u, 256u, 1u, 1u, xbc, L.conv_state, L.conv_w,
+                       L.conv_b, d_conv_, d_slot_, CD, c.conv_kernel, NP);
+            l0_.launch(k_ssm_slots_, (uint32_t)c.mamba_num_heads, (uint32_t)(c.mamba_head_dim / 8), m, 128u, 1u, 1u, d_conv_,
+                       dt, L.dt_bias, L.A_log, L.Dskip, L.ssm_state, d_y_, d_slot_, c.mamba_num_heads, c.mamba_head_dim,
+                       c.mamba_n_groups, c.ssm_state_size, c.time_step_limit_min, c.time_step_limit_max, CD, NP);
+            l0_.launch(k_gnorm_, (uint32_t)c.mamba_n_groups, m, 1u, 256u, 1u, 1u, d_y_, d_zx_, L.gnorm, d_g_, I, NP,
+                       I / c.mamba_n_groups, eps);
+            fwht(d_g_, signs_.at(I), d_gr_, I, M);
+            project("out_proj", L.out_proj, [&] { i8_dec_rows(L.out_proj, d_gr_, d_delta_, M); });
+            break;
+        }
+        case NemotronHLayer::Attention: {
+            fwht(d_norm_, sH, d_xr_, H, M);
+            project("qkv", L.qkv, [&] { i8_dec_rows(L.qkv, d_xr_, d_qkv_, M); });
+            l0_.launch(k_qkv_store_slots_, (uint32_t)(Hq + Hkv), m, 1u, (uint32_t)(D / 2), 1u, 1u, d_qkv_, d_pos_, d_slot_,
+                       zero_inv_freq_, d_q_, L.k_cache, L.v_cache, Hq, Hkv, D, kv_stride);
+            // One launch per run of rows in the same split bucket: every row gets the split count serial decode uses
+            // at its position, so its attention is the serial step's bit for bit.
+            for (int i = 0, r0 = 0; i < n_runs; ++i) {
+                const int r1 = runs[i].r1, ns = runs[i].splits, n = r1 - r0;
+                void* q = static_cast<uint16_t*>(d_q_) + (size_t)r0 * Hq * D;
+                void* out = static_cast<uint16_t*>(d_attn_) + (size_t)r0 * Hq * D;
+                l0_.launch(k_attn_slots_, (uint32_t)ns, (uint32_t)Hkv, (uint32_t)n, (uint32_t)(Hq / Hkv * 16), 1u, 1u, q,
+                           L.k_cache, L.v_cache, static_cast<int*>(d_pos_) + r0, d_vmid_o_, d_vmid_ml_, out, Hq, Hkv, D, ns,
+                           0, 0, 1.0f / std::sqrt((float)D), static_cast<int*>(d_slot_) + r0, kv_stride);
+                if (ns > 1) {
+                    l0_.launch(k_attn_s2_, (uint32_t)Hq, (uint32_t)n, 1u, (uint32_t)D, 1u, 1u, d_vmid_o_, d_vmid_ml_, out, Hq,
+                               D, ns);
+                }
+                r0 = r1;
+            }
+            fwht(d_attn_, signs_.at(c.q_dim()), d_gr_, c.q_dim(), M);
+            project("o", L.o, [&] { i8_dec_rows(L.o, d_gr_, d_delta_, M); });
+            break;
+        }
+        case NemotronHLayer::Moe: {
+            l0_.launch(k_gemv_f32_, (uint32_t)((E + 127) / 128), (uint32_t)((M + 15) / 16), 1u, 64u, 1u, 1u, d_norm_,
+                       L.router, d_rlogits_, M, E, H, 0.0f);
+            l0_.ts_last_bf16(M, l, "router.bf16", E, H);
+            l0_.launch(k_router_, m, 1u, 1u, 256u, 1u, 1u, d_rlogits_, L.router_bias, d_ids_, d_wts_, E, TK,
+                       c.norm_topk_prob ? 1 : 0, c.routed_scaling_factor);
+            fwht(d_norm_, sH, d_xr_, H, M);
+            project("sh_up", L.sh_up, [&] { i8_dec_rows(L.sh_up, d_xr_, d_su_, M); });
+            l0_.launch(k_relu2_, (uint32_t)((S + 255) / 256), m, 1u, 256u, 1u, 1u, d_su_, d_sa_, S);
+            fwht(d_sa_, signs_.at(S), d_sar_, S, M);
+            project("sh_down", L.sh_down, [&] { i8_dec_rows(L.sh_down, d_sar_, d_sh_, M); });
+            if (exl3_) {
+                l0_.ts_project(M, l, "routed.exl3", [&] {
+                    auto bytes = [](const X3Stack& e) { return exl3_weight_bytes(e.K, e.N, e.bits2); };
+                    return (size_t)TK * (bytes(L.x3_up) + bytes(L.x3_down));
+                }, [&] { moe_x3_rows(L, M); });
+                break;
+            }
+            // One (row, expert) pair per y-group; the input row of pair p is p / TK.
+            l0_.launch(k_up_, (uint32_t)(Kp / 16), (uint32_t)(M * TK), 1u, 64u, 1u, 1u, d_xr_, L.up.q, L.up.u, L.up.d, d_ids_,
+                       d_act_, Ie, Kp, H, E, TK);
+            fwht(d_act_, signs_.at(Kp), d_actr_, Kp, M * TK);
+            l0_.launch(k_down_, (uint32_t)(H / 16), m, 1u, (uint32_t)(16 * TK), 1u, 1u, d_actr_, L.down.q, L.down.u, L.down.d,
+                       (void*)nullptr, d_ids_, d_wts_, d_sh_, ones_, d_delta_, H, Kp, E, TK);
+            break;
+        }
+        }
+        if (!tap_slot_.empty() && tap_slot_[(size_t)l] >= 0) capture_tap(l, M);
+    }
+    if (!head) return;
+    const int V = c.vocab_size;
+    l0_.launch(k_add_rmsnorm_, m, 1u, 1u, 256u, 1u, 1u, d_hidden_, d_delta_, norm_f_, d_norm_, H, eps);
+    l0_.ts_project(M, -1, "lm_head", [&] {
+        return exl3_ ? exl3_weight_bytes(lm_x3_.K, lm_x3_.N, lm_x3_.bits2) : size_t(V) * H * 2;
+    }, [&] { lm_head_rows(d_norm_, d_vlogits_, M); });
+    l0_.launch(k_argmax_s1_, (uint32_t)num_lm_wg_, m, 1u, 256u, 1u, 1u, d_vlogits_, d_vwg_val_, d_vwg_idx_, V, num_lm_wg_);
+    l0_.launch(k_argmax_s2_, m, 1u, 1u, 256u, 1u, 1u, d_vwg_val_, d_vwg_idx_, d_vout_, num_lm_wg_);
+}
+
+void NemotronHEngine::decode_slots(int n, const int* slot_ids, const int* tok_ids, const int* positions, int* out_next_tokens,
+                                   float* out_logits) {
+    if (num_slots_ < 2) nh_fail("decode_slots needs a multi-slot engine (num_slots > 1)");
+    if (n < 1 || n > kMaxVerifyRows || n > num_slots_) nh_fail("decode_slots needs 1 <= n <= min(kMaxVerifyRows, num_slots)");
+    if (verify_m_ > 0) nh_fail("decode_slots while a verify is pending (call commit_verify first)");
+    bool used[kMaxVerifyRows] = {};
+    for (int i = 0; i < n; ++i) {
+        const int s = slot_ids[i];
+        if (s < 0 || s >= num_slots_ || used[s]) nh_fail("decode_slots slot ids must be distinct and below num_slots");
+        used[s] = true;
+        if (tok_ids[i] < 0 || tok_ids[i] >= cfg_.vocab_size) nh_fail("token id out of range");
+        if (positions[i] >= max_seq_) nh_fail("position beyond max_seq");
+        if (positions[i] != slot_pos(s)) {
+            nh_fail("slot " + std::to_string(s) + " position " + std::to_string(positions[i]) +
+                    " does not continue its sequence (next " + std::to_string(slot_pos(s)) + "); the Mamba state cannot rewind");
+        }
+    }
+    alloc_verify();
+    // Step rows follow the attention split buckets (stable: input order inside a bucket), so every bucket is one
+    // contiguous run of rows with the split count serial decode uses at those positions.
+    int order[kMaxVerifyRows];
+    for (int i = 0; i < n; ++i) order[i] = i;
+    for (int i = 1; i < n; ++i) {
+        for (int j = i; j > 0 && split_bucket(positions[order[j - 1]]) > split_bucket(positions[order[j]]); --j) {
+            std::swap(order[j - 1], order[j]);
+        }
+    }
+    SlotRun runs[kMaxVerifyRows];
+    int n_runs = 0;
+    for (int r = 0; r < n;) {
+        const int b = split_bucket(positions[order[r]]);
+        int r1 = r + 1;
+        while (r1 < n && split_bucket(positions[order[r1]]) == b) ++r1;
+        runs[n_runs++] = SlotRun{r1, kSplits[b]};
+        r = r1;
+    }
+    for (int r = 0; r < n; ++r) {
+        const int i = order[r];
+        row_rank_[(size_t)i] = r;
+        h_slot_tok_[r] = tok_ids[i];
+        h_slot_pos_[r] = positions[i];
+        h_slot_ids_[r] = slot_ids[i];
+    }
+    run_slot_rows(n, runs, n_runs, true);
+    if (out_logits) {  // FP32 logit rows in the caller's order
+        for (int i = 0; i < n; ++i) {
+            l0_.d2h(out_logits + (size_t)i * cfg_.vocab_size, static_cast<float*>(d_vlogits_) + (size_t)row_rank_[(size_t)i] * cfg_.vocab_size,
+                    (size_t)cfg_.vocab_size * 4);
+        }
+    }
+    l0_.sync();  // the tokens (and the staged inputs of the immediate path) are complete
+    for (int i = 0; i < n; ++i) {
+        out_next_tokens[i] = h_slot_out_[row_rank_[(size_t)i]];
+        set_pos(slot_ids[i], positions[i] + 1);
+    }
+    last_rows_ = n;
 }
 
 void NemotronHEngine::read_all_logits(float* dst, int rows) {
     if (rows != 1) nh_fail("only the last row's logits exist (serial engine)");
-    l0_.d2h(dst, d_logits_, (size_t)cfg_.vocab_size * 4);
+    l0_.d2h(dst, last_rows_ == 1 ? d_vlogits_ : d_logits_, (size_t)cfg_.vocab_size * 4);
     l0_.sync();
 }
 
+// Serial decode: the GPU top-k of the last row (d_logits_). After decode_slots(n, ...): rows == n, the GPU top-k of
+// those n logit rows in the caller's order (one batched top-k over d_vlogits_, one D2H, one sync).
 void NemotronHEngine::read_topk_logits(int rows, int K, float* out_val, int* out_idx) {
-    if (rows != 1 || K < 1 || K > 64) nh_fail("read_topk_logits needs rows == 1 and K in [1, 64]");
-    topk_of_row(d_logits_, K, out_val, out_idx);
+    if (K < 1 || K > 64) nh_fail("read_topk_logits needs K in [1, 64]");
+    if (last_rows_ == 0) {
+        if (rows != 1) nh_fail("read_topk_logits needs rows == 1");
+        topk_of_row(d_logits_, K, out_val, out_idx);
+        return;
+    }
+    if (rows != last_rows_) nh_fail("read_topk_logits rows must match the last decode_slots call");
+    const NhTopkBatchLayout lay = nh_topk_batch_layout(rows, K, 128, verify_vmid_bytes_);
+    void* part_val = d_vmid_o_;
+    void* part_idx = static_cast<uint8_t*>(d_vmid_o_) + lay.part_idx_off;
+    l0_.launch(k_topk_s1_, (uint32_t)lay.num_wg, (uint32_t)rows, 1u, 256u, 1u, 1u, d_vlogits_, part_val, part_idx,
+               cfg_.vocab_size, K, lay.num_wg);
+    l0_.launch(k_topk_s2_, 1u, (uint32_t)rows, 1u, 256u, 1u, 1u, part_val, part_idx, d_topk_val_, d_topk_idx_,
+               lay.n_cand, K, cfg_.vocab_size);
+    l0_.d2h(h_slot_tkv_, d_topk_val_, (size_t)rows * (size_t)K * sizeof(float));
+    l0_.d2h(h_slot_tki_, d_topk_idx_, (size_t)rows * (size_t)K * sizeof(int));
+    l0_.sync();
+    for (int i = 0; i < rows; ++i) {
+        const size_t src = (size_t)row_rank_[(size_t)i] * (size_t)K;
+        std::memcpy(out_val + (size_t)i * K, h_slot_tkv_ + src, (size_t)K * sizeof(float));
+        std::memcpy(out_idx + (size_t)i * K, h_slot_tki_ + src, (size_t)K * sizeof(int));
+    }
+}
+
+void NemotronHEngine::read_top64_and_mass_rows(int n, const float* temperatures, GpuTop64Mass* out) {
+    if (n < 1 || n > kMaxVerifyRows || last_rows_ != n) {
+        nh_fail("read_top64_and_mass_rows needs n to be the row count of the last decode_slots call");
+    }
+    constexpr int K = GpuTop64Mass::K, num_wg = GpuTop64Mass::kMassWorkGroups;
+    const int V = cfg_.vocab_size;
+    // One batched top-k over the step rows (the partials reuse the idle attention scratch, as the verify batch does),
+    // then the softmax mass of each row at the temperature of the request it belongs to.
+    const NhTopkBatchLayout lay = nh_topk_batch_layout(n, K, num_wg, verify_vmid_bytes_);
+    void* part_val = d_vmid_o_;
+    void* part_idx = static_cast<uint8_t*>(d_vmid_o_) + lay.part_idx_off;
+    l0_.launch(k_topk_s1_, (uint32_t)lay.num_wg, (uint32_t)n, 1u, 256u, 1u, 1u, d_vlogits_, part_val, part_idx, V, K, lay.num_wg);
+    l0_.launch(k_topk_s2_, 1u, (uint32_t)n, 1u, 256u, 1u, 1u, part_val, part_idx, d_topk_val_, d_topk_idx_, lay.n_cand, K, V);
+    int input_of_row[kMaxVerifyRows];  // step row -> decode_slots input row
+    for (int i = 0; i < n; ++i) input_of_row[row_rank_[(size_t)i]] = i;
+    for (int r = 0; r < n; ++r) {
+        const int i = input_of_row[r];
+        l0_.d2h(out[i].val, static_cast<float*>(d_topk_val_) + (size_t)r * K, (size_t)K * 4);
+        l0_.d2h(out[i].idx, static_cast<int*>(d_topk_idx_) + (size_t)r * K, (size_t)K * 4);
+        // Skip softmax mass for non-nucleus / greedy rows (temperature <= 0 would divide by zero and produce NaN).
+        if (temperatures[i] > 0.0f) {
+            l0_.launch(k_mass_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u, static_cast<float*>(d_vlogits_) + (size_t)r * V,
+                       static_cast<float*>(d_topk_val_) + (size_t)r * K, d_mass_part_, V, temperatures[i]);
+            l0_.launch(k_mass_s2_, 1u, 1u, 1u, 256u, 1u, 1u, d_mass_part_, d_mass_, num_wg);
+            l0_.d2h(h_vmass_ + (size_t)r * 2u, d_mass_, 8);
+        }
+    }
+    l0_.sync();
+    for (int r = 0; r < n; ++r) {
+        const int i = input_of_row[r];
+        GpuTop64Mass& g = out[i];
+        if (temperatures[i] > 0.0f) {
+            g.mass = h_vmass_[(size_t)r * 2u];
+            g.row_has_nan = h_vmass_[(size_t)r * 2u + 1u] != 0.0f;
+        } else {
+            g.mass = 0.0f;
+            g.row_has_nan = false;
+        }
+    }
+}
+
+void NemotronHEngine::read_last_logits_row(int row, float* dst) {
+    if (row < 0 || row >= last_rows_) nh_fail("read_last_logits_row needs a row of the last decode_slots call");
+    l0_.d2h(dst, static_cast<float*>(d_vlogits_) + (size_t)row_rank_[(size_t)row] * cfg_.vocab_size, (size_t)cfg_.vocab_size * 4);
+    l0_.sync();
 }
 
 void NemotronHEngine::read_top64_and_mass(float temperature, GpuTop64Mass& out) {
-    top64_and_mass_of_row(d_logits_, temperature, out);
+    top64_and_mass_of_row(last_rows_ == 1 ? d_vlogits_ : d_logits_, temperature, out);
 }
 
 // The one launch site of the top-k kernels; serial decode reads d_logits_, verify reads its own rows.

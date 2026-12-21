@@ -13,6 +13,7 @@
 // read of the aligned superset [off - skew, off - skew + align_up(skew + per_expert)) lands the expert at region + skew
 // in every I/O mode and the H2D copy needs no alignment.
 #include "qwen4_moe_iouring_policy.hpp"
+#include "qwen4_moe_tiers_raw.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -540,8 +541,10 @@ public:
                  int threads = 8, const char* force_mode = nullptr,
                  const AllocHost& alloc_imported = nullptr, const FreeHost& free_imported = nullptr,
                  std::vector<std::vector<size_t>> packed_sub_off = {},
-                 bool use_io_uring = true, bool avoid_direct_to_gpu_host = false)
+                 bool use_io_uring = true, bool avoid_direct_to_gpu_host = false,
+                 std::vector<std::vector<MoeRawExpert>> raw_experts = {})
         : E_(E), cold_(std::move(cold)), packed_sub_off_(std::move(packed_sub_off)),
+          raw_experts_(std::move(raw_experts)),
           host_(E * (int)cold_.size(), host_slots), ring_slots_(ring_slots), pool_(threads),
           uring_(MoeIoUringBackend::kDefaultQd, use_io_uring),
           free_imported_(free_imported), avoid_direct_to_gpu_host_(avoid_direct_to_gpu_host) {
@@ -549,7 +552,10 @@ public:
         if (E_ <= 0 || cold_.empty() || ring_slots_ < 2 || ring_slots_ % 2 != 0) throw std::invalid_argument("MoeTierStore: bad geometry");
         size_t max_slot = 0;
         roff_.resize(cold_.size());
-        if (!packed_sub_off_.empty()) {
+        if (!raw_experts_.empty()) {
+            max_slot = moe_raw_validate_and_max_slot(raw_experts_, cold_.size(), E_, !packed_sub_off_.empty(), kMoeIoAlign);
+            for (size_t l = 0; l < cold_.size(); ++l) roff_[l].push_back(0);
+        } else if (!packed_sub_off_.empty()) {
             if (packed_sub_off_.size() != cold_.size()) throw std::invalid_argument("MoeTierStore: packed_sub_off layer count mismatch");
             for (size_t l = 0; l < cold_.size(); ++l) {
                 if (cold_[l].size() != 1 || cold_[l][0].per_expert == 0) {
@@ -588,6 +594,7 @@ public:
             try { fd_dir_.push_back(fd); } catch (...) { if (fd >= 0) ::close(fd); throw; }
         }
         for (const auto& l : cold_) for (const auto& row : l) if (row.file_idx >= fd_buf_.size()) throw std::invalid_argument("MoeTierStore: row names an unknown shard");
+        if (!raw_experts_.empty()) moe_raw_check_shards(raw_experts_, fd_buf_.size());
         // Host slots in <= 2 GiB chunks (at most chunk_slots_ slots each), then the bounce ring.
         const std::vector<int> chunk_plan = moe_plan_host_chunks(host_slots, slot_bytes_, chunk_slots_, kMoeMaxHostChunkBytes);
         if (alloc_imported) {
@@ -714,8 +721,11 @@ public:
         return hits;
     }
     int tensors(int layer) const {
+        if (!raw_experts_.empty()) return 1; // caller receives the 4 KiB-aligned raw slot base pointer
         return !packed_sub_off_.empty() ? (int)packed_sub_off_.at(layer).size() : (int)cold_.at(layer).size();
     }
+    bool is_raw_mode() const noexcept { return !raw_experts_.empty(); }
+    const MoeRawExpert& raw_expert(int layer, int e) const { return raw_experts_.at(layer).at((size_t)e); }
     const MoeHostTier& host() const { return host_; }
     const MoeTierStats& stats_decode() const { return dec_; }
     const MoeTierStats& stats_prefill() const { return pre_; }
@@ -987,6 +997,7 @@ private:
     int E_;
     std::vector<std::vector<MoeColdRow>> cold_;
     std::vector<std::vector<size_t>> packed_sub_off_;
+    std::vector<std::vector<MoeRawExpert>> raw_experts_;
     std::vector<std::vector<size_t>> roff_;
     MoeHostTier host_;
     int ring_slots_;
@@ -1015,6 +1026,10 @@ private:
     uint64_t offset_of(int layer, int e, int t) const { return cold_[layer][t].base_off + (uint64_t)e * cold_[layer][t].per_expert; }
     size_t skew_of(int layer, int e, int t) const { return (size_t)(offset_of(layer, e, t) % kMoeIoAlign); }
     void fill_out(int layer, int e, uint8_t* base, const uint8_t** out) const {
+        if (!raw_experts_.empty()) {
+            out[0] = base;
+            return;
+        }
         if (!packed_sub_off_.empty()) {
             const auto& subs = packed_sub_off_[layer];
             for (size_t t = 0; t < subs.size(); ++t) out[t] = base + subs[t];
@@ -1024,27 +1039,22 @@ private:
     }
     void add_job(std::vector<MoePreadPool::Job>& jobs, MoeIoMode mode, const MoeColdRow& row, uint64_t off, size_t skew, uint8_t* region) const {
         MoePreadPool::Job j;
-        j.fd_buf = fd_buf_[row.file_idx];
-        j.direct = (mode != MoeIoMode::Buffered);
-        j.skew = skew;
-        j.need = row.per_expert;
+        j.fd_buf = fd_buf_[row.file_idx]; j.direct = (mode != MoeIoMode::Buffered); j.skew = skew; j.need = row.per_expert;
         if (mode == MoeIoMode::Buffered) {   // exact range, no alignment rules
-            j.fd = fd_buf_[row.file_idx];
-            j.off = off;
-            j.len = row.per_expert;
-            j.dst = region + skew;
-            j.skew = 0;
-            j.direct = false;
-            j.drop_cache = true;
+            j.fd = fd_buf_[row.file_idx]; j.off = off; j.len = row.per_expert; j.dst = region + skew; j.skew = 0; j.direct = false; j.drop_cache = true;
         } else {
-            j.fd = fd_dir_[row.file_idx];
-            j.off = off - skew;
-            j.len = moe_align_up(skew + row.per_expert);
+            j.fd = fd_dir_[row.file_idx]; j.off = off - skew; j.len = moe_align_up(skew + row.per_expert);
             if (mode == MoeIoMode::Direct) j.dst = region; else j.copy_to = region;
         }
         jobs.push_back(j);
     }
     void add_jobs(std::vector<MoePreadPool::Job>& jobs, int layer, int e, uint8_t* base) const {
+        if (!raw_experts_.empty()) {
+            const auto& rx = raw_experts_[layer][(size_t)e];
+            if (rx.contiguous) add_job(jobs, mode_, {rx.file_idx, rx.span_off, rx.span_bytes}, rx.span_off, (size_t)(rx.span_off % kMoeIoAlign), base);
+            else for (const auto& p : rx.parts) add_job(jobs, mode_, {p.file, p.off, p.bytes}, p.off, (size_t)(p.off % kMoeIoAlign), base + p.region_off);
+            return;
+        }
         for (size_t t = 0; t < cold_[layer].size(); ++t)
             add_job(jobs, mode_, cold_[layer][t], offset_of(layer, e, (int)t), skew_of(layer, e, (int)t), base + roff_[layer][t]);
     }

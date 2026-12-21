@@ -16,6 +16,7 @@
 //   - Fail-closed: any magic, version, CRC32C, model hash, geometry, KV dtype, epoch, overlap,
 //     truncation, or SHA-256 mismatch aborts the import and refuses decode start.
 #include "crc32c.hpp"
+#include "pd_interval_set.hpp"
 #include "qwen4_kv_layout.hpp"
 
 #include <algorithm>
@@ -847,6 +848,7 @@ struct PdExpectedModel {
     uint32_t max_seq = 131072;
     uint32_t expected_gdn_state_dtype = 0xFFFFFFFFu; // 0xFFFFFFFFu = any valid PdStateDtype
     uint32_t expected_v_dtype = 0xFFFFFFFFu;         // 0xFFFFFFFFu = same as kv_dtype
+    uint32_t indexer_compress_ratio = 0;             // 0 = IndexerK uses prompt_tokens (legacy geometry)
 };
 
 // Prefill producer: emits a complete P4DX v1 chunked byte stream for a logical PdSnapshot.
@@ -984,7 +986,7 @@ private:
     };
     struct StateAccum {
         PdStateTensor tensor;
-        std::vector<uint8_t> seen_byte;
+        PdByteIntervalSet seen_bytes;
         uint32_t received_bytes = 0;
     };
 
@@ -1049,7 +1051,10 @@ private:
             const uint32_t want_fmt = (ch.kind == static_cast<uint32_t>(PdKvKind::V) && expected_.expected_v_dtype != 0xFFFFFFFFu)
                                           ? expected_.expected_v_dtype : expected_.kv_dtype;
             if (ch.fmt != want_fmt) return PdErrorCode::KvDtypeMismatch;
-            const uint32_t limit_toks = reassembled_.meta.prompt_tokens;
+            uint32_t limit_toks = reassembled_.meta.prompt_tokens;
+            if (ch.kind == static_cast<uint32_t>(PdKvKind::IndexerK) && expected_.indexer_compress_ratio != 0) {
+                limit_toks = (uint32_t)(((uint64_t)limit_toks + expected_.indexer_compress_ratio - 1u) / expected_.indexer_compress_ratio);
+            }
             if ((uint64_t)ch.token_off + (uint64_t)ch.token_count > (uint64_t)limit_toks) {
                 return PdErrorCode::OutOfBoundsChunk;
             }
@@ -1105,7 +1110,7 @@ private:
                 acc.tensor.layer_id = ch.layer_id;
                 acc.tensor.state_dtype = ch.state_dtype;
                 acc.tensor.data.resize(ch.total_bytes);
-                acc.seen_byte.assign(ch.total_bytes, 0);
+                acc.seen_bytes.reset(ch.total_bytes);
                 it = state_acc_.emplace(key, std::move(acc)).first;
             } else {
                 if (it->second.tensor.data.size() != ch.total_bytes ||
@@ -1114,9 +1119,8 @@ private:
                 }
             }
             auto& acc = it->second;
-            for (uint32_t b = 0; b < ch.byte_count; ++b) {
-                if (acc.seen_byte[ch.byte_offset + b] != 0) return PdErrorCode::DuplicateOrOverlap;
-                acc.seen_byte[ch.byte_offset + b] = 1;
+            if (!acc.seen_bytes.insert(ch.byte_offset, ch.byte_offset + ch.byte_count)) {
+                return PdErrorCode::DuplicateOrOverlap;
             }
             std::memcpy(acc.tensor.data.data() + ch.byte_offset, raw.data(), raw.size());
             acc.received_bytes += ch.byte_count;
@@ -1143,7 +1147,7 @@ private:
             }
             reassembled_.state_tensors.reserve(state_acc_.size());
             for (auto& [k, acc] : state_acc_) {
-                if (acc.received_bytes != acc.tensor.data.size()) return PdErrorCode::IncompleteSnapshot;
+                if (acc.received_bytes != acc.tensor.data.size() || !acc.seen_bytes.complete()) return PdErrorCode::IncompleteSnapshot;
                 reassembled_.state_tensors.push_back(std::move(acc.tensor));
             }
             kv_acc_.clear();

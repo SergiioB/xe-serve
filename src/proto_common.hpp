@@ -41,6 +41,7 @@ struct ToolCallOut {
 struct UsageCounts {
     int prompt_tokens = 0;     // every prompt token, cached or not
     int cached_tokens = 0;     // prompt tokens restored from the prefix cache (subset of prompt_tokens)
+    int cache_creation_tokens = 0; // prompt tokens written into the cache at explicit breakpoints
     int completion_tokens = 0; // generated tokens, reasoning included
     int reasoning_tokens = 0;  // generated tokens that belong to the reasoning block (0 when unknown)
 };

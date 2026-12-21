@@ -42,7 +42,7 @@ struct MuseGlimmerOptions {
     std::string dflash_dir; // optional path to Muse DFlash-2 assistant directory
     int dflash_k = 15;      // default K=15 (block_size=16)
     bool verbose = false;
-    int batch_slots = 1; // opt-in single-GPU EXL3 text serving
+    int batch_slots = 1; // opt-in single-GPU continuous batching (2..32 slots across INT4 & EXL3)
 };
 
 struct MuseGlimmerStageState {
@@ -164,6 +164,7 @@ public:
     int dflash_max_k() const;
     int dflash_block_size() const;
     void dflash_reset();
+    void dflash_observe_tokens(const int32_t* ids, int n);
     void dflash_ingest_last(int pos0, int n_rows, int row_offset = 0);
     void dflash_ingest_host_taps(int pos0, int n_rows,
                                  const std::vector<std::pair<int, std::vector<uint16_t>>>& taps_host,

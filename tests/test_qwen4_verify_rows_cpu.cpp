@@ -101,6 +101,13 @@ static void check_mtp_options() {
           q4_exl3_mtp_cols(nullptr, vocab) == 0 && q4_exl3_mtp_cols("0", vocab) == 0);
     check("aligned EXL3 prefix", q4_exl3_mtp_cols("32768", vocab) == 32768);
     check("second row may abut its source", q4_exl3_mtp_cols("512", 1024) == 512);
+    check("auto EXL3 draft cols: 1x=65536, TP2=0 (full shard), small vocab=0, clamped to half shard",
+          q4_exl3_mtp_auto_cols(vocab, vocab, 1) == 65536 &&
+          q4_exl3_mtp_auto_cols(vocab / 2, vocab, 2) == 0 &&
+          q4_exl3_mtp_auto_cols(65536, 65536, 1) == 0 &&
+          q4_exl3_mtp_auto_cols(1024, vocab, 2) == 0 &&
+          q4_exl3_mtp_auto_cols(1024, vocab, 1) == 512 &&
+          q4_exl3_mtp_auto_cols(128, vocab, 1) == 0);
     for (const char* bad : {"", "x", "-128", " 128", "128 ", "128x", "64", "129", "124288", "99999999999"}) {
         bool rejected = false;
         try { (void)q4_exl3_mtp_cols(bad, vocab); }

@@ -4,15 +4,21 @@
 // GPU-free loopback TCP/HTTP integration tests for src/pd_http_bridge.hpp (P4DX v1).
 //   g++ -std=c++20 -O2 -Wall -Wextra -Wuninitialized -Werror -Isrc tests/test_pd_http_bridge_cpu.cpp -pthread -o /tmp/test_pd_http && /tmp/test_pd_http
 #include "pd_http_bridge.hpp"
+#include "qwen4_pd_adapter.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <netinet/in.h>
 #include <random>
+#include <stdexcept>
 #include <string>
+#include <sys/socket.h>
 #include <thread>
+#include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 static int g_failed = 0;
@@ -99,6 +105,33 @@ static xe2::pd::PdPrefillRequest make_req(uint64_t rid, uint32_t epoch, uint32_t
 }
 
 static std::string peer_of(uint16_t port) { return "127.0.0.1:" + std::to_string(port); }
+
+static std::vector<uint8_t> pattern_bytes(size_t n, uint32_t seed) {
+    std::vector<uint8_t> out(n);
+    for (size_t i = 0; i < n; ++i) out[i] = (uint8_t)((i * 33u + seed) & 0xFFu);
+    return out;
+}
+
+struct PdAdapterMockCfg {
+    int num_layers = 2;
+    std::vector<bool> is_linear{true, false};
+    int indexer_compress_ratio = 4;
+    int head_dim = 256;
+    int hidden_size = 2048;
+    int hc_dim() const { return 8192; }
+};
+
+struct PdAdapterMockKvLayout {
+    xe2::Q4KvQuant k_quant = xe2::Q4KvQuant::Int8;
+    xe2::Q4KvQuant v_quant = xe2::Q4KvQuant::Int8;
+};
+
+struct PdAdapterMockEngine {
+    PdAdapterMockCfg cfg_;
+    PdAdapterMockKvLayout kv_layout_;
+    int max_seq_ = 4096;
+    xe2::GdnStateDtype gdn_state_dtype() const { return xe2::GdnStateDtype::F32; }
+};
 
 static bool tensors_equal(const xe2::PdSnapshot& a, const xe2::PdSnapshot& b) {
     if (a.first_token_id != b.first_token_id || a.kv_tensors.size() != b.kv_tensors.size() ||
@@ -227,6 +260,257 @@ int main() {
             check("server rejects gdn_state_dtype mismatch (HTTP 409)", !r_g.ok && r_g.http_status == 409);
         }
         srv.stop();
+    }
+
+    // 4b. Persistent HTTP keep-alive pooling and scatter/gather zero-copy snapshot send.
+    {
+        xe2::pd::PdDisaggConfig scfg;
+        scfg.role = xe2::pd::PdRole::Prefill;
+        scfg.bind_host = "127.0.0.1";
+        scfg.bind_port = 0;
+        xe2::pd::PdPrefillWorkerServer srv(scfg, exp,
+            [&](const xe2::pd::PdPrefillRequest& req, xe2::pd::PdFrameWriter& w, std::string&) {
+                return w.send_snapshot(orig, req.request_id, req.slot_epoch, /*max_kv_toks=*/31, /*max_st_bytes=*/777);
+            });
+        std::string err;
+        check("keep-alive server starts", srv.start(err));
+        xe2::pd::PdDisaggConfig ccfg;
+        ccfg.role = xe2::pd::PdRole::Decode;
+        ccfg.prefill_peer = peer_of(srv.bound_port());
+        xe2::pd::PdPrefillClient cli(ccfg, exp);
+        const auto r1 = cli.request_prefill(make_req(501u, 1u, model_hash, m4, ""));
+        const auto r2 = cli.request_prefill(make_req(502u, 1u, model_hash, m4, ""));
+        const auto r3 = cli.request_prefill(make_req(503u, 1u, model_hash, m4, ""));
+        check("three P4DX handoffs reuse one persistent HTTP connection",
+              r1.ok && r2.ok && r3.ok && srv.accepted_connections() == 1 &&
+              tensors_equal(r1.snapshot, orig) && tensors_equal(r2.snapshot, orig) && tensors_equal(r3.snapshot, orig));
+        srv.stop();
+    }
+    {
+        xe2::PdSnapshotView view;
+        view.meta = orig.meta;
+        view.first_token_id = orig.first_token_id;
+        for (const auto& t : orig.kv_tensors) {
+            xe2::PdByteSegments scattered;
+            const size_t a = t.data.size() / 3, b = (t.data.size() * 2) / 3;
+            xe2::pd_segments_append(scattered, {t.data.data(), a});
+            xe2::pd_segments_append(scattered, {t.data.data() + a, b - a});
+            xe2::pd_segments_append(scattered, {t.data.data() + b, t.data.size() - b});
+            view.kv_tensors.push_back(xe2::PdKvTensorView{t.layer_id, t.kind, t.token_count, t.bytes_per_token, t.fmt,
+                                                          std::move(scattered)});
+        }
+        for (const auto& t : orig.state_tensors) {
+            xe2::PdByteSegments scattered;
+            const size_t a = t.data.size() / 2;
+            xe2::pd_segments_append(scattered, {t.data.data(), a});
+            xe2::pd_segments_append(scattered, {t.data.data() + a, t.data.size() - a});
+            view.state_tensors.push_back(xe2::PdStateTensorView{t.kind, t.layer_id, t.state_dtype, std::move(scattered)});
+        }
+        check("scatter view preserves canonical P4DX SHA-256", xe2::pd_snapshot_view_digest(view) == orig_sha);
+
+        xe2::pd::PdDisaggConfig scfg;
+        scfg.role = xe2::pd::PdRole::Prefill;
+        scfg.bind_host = "127.0.0.1";
+        scfg.bind_port = 0;
+        xe2::pd::PdPrefillWorkerServer srv(scfg, exp,
+            [&](const xe2::pd::PdPrefillRequest& req, xe2::pd::PdFrameWriter& w, std::string&) {
+                return w.send_snapshot_view(view, req.request_id, req.slot_epoch, /*max_kv_toks=*/17, /*max_st_bytes=*/253);
+            });
+        std::string err;
+        check("scatter/gather server starts", srv.start(err));
+        xe2::pd::PdDisaggConfig ccfg;
+        ccfg.role = xe2::pd::PdRole::Decode;
+        ccfg.prefill_peer = peer_of(srv.bound_port());
+        const auto res = xe2::pd::PdPrefillClient(ccfg, exp).request_prefill(make_req(504u, 1u, model_hash, m4, ""));
+        srv.stop();
+        check("scatter/gather P4DX stream reassembles bit-exactly with canonical digest",
+              res.ok && res.snapshot_sha256 == orig_sha && tensors_equal(res.snapshot, orig));
+    }
+
+    // 4c. A legacy peer that ignores X-Xe-PD-Chunked still returns the original close-delimited stream.
+    {
+        const auto legacy_wire = xe2::PdPrefillProducer::emit_stream(orig, 505u, 1u, 31u, 777u);
+        std::atomic<uint16_t> legacy_port{0};
+        std::atomic<bool> legacy_ready{false};
+        std::thread legacy_server([&] {
+            const int lfd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            if (lfd < 0) return;
+            const int one = 1;
+            (void)::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            struct sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            if (::bind(lfd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(lfd, 1) != 0) {
+                ::close(lfd);
+                return;
+            }
+            socklen_t alen = sizeof(addr);
+            if (::getsockname(lfd, reinterpret_cast<struct sockaddr*>(&addr), &alen) != 0) {
+                ::close(lfd);
+                return;
+            }
+            legacy_port.store(ntohs(addr.sin_port));
+            legacy_ready.store(true);
+            const int cfd = ::accept(lfd, nullptr, nullptr);
+            ::close(lfd);
+            if (cfd < 0) return;
+            xe2::pd::detail::SockReader reader(cfd, nullptr);
+            std::string head, line, err;
+            std::unordered_map<std::string, std::string> hdrs;
+            uint64_t body_len = 0;
+            if (reader.read_http_head(head, err) && xe2::pd::detail::parse_http_headers(head, line, hdrs, err) &&
+                hdrs.count("content-length") && xe2::pd::detail::parse_int_strict(hdrs["content-length"], 10, body_len)) {
+                std::vector<uint8_t> body(body_len);
+                if (body.empty() || reader.read_exact(body.data(), body.size(), false, err) == 1) {
+                    const std::string rsp = "HTTP/1.1 200 OK\r\nContent-Type: application/x-xe-p4dx\r\nConnection: close\r\n\r\n";
+                    (void)xe2::pd::detail::send_str(cfd, rsp);
+                    (void)xe2::pd::detail::send_all(cfd, legacy_wire.data(), legacy_wire.size());
+                }
+            }
+            ::shutdown(cfd, SHUT_RDWR);
+            ::close(cfd);
+        });
+        while (!legacy_ready.load()) std::this_thread::yield();
+        xe2::pd::PdDisaggConfig ccfg;
+        ccfg.role = xe2::pd::PdRole::Decode;
+        ccfg.prefill_peer = peer_of(legacy_port.load());
+        const auto res = xe2::pd::PdPrefillClient(ccfg, exp).request_prefill(make_req(505u, 1u, model_hash, m4, ""));
+        legacy_server.join();
+        check("legacy close-delimited P4DX peer remains wire-compatible",
+              res.ok && res.snapshot_sha256 == orig_sha && tensors_equal(res.snapshot, orig));
+    }
+
+    // 4d. A legacy close-delimited client still receives the raw, non-chunked P4DX stream.
+    {
+        xe2::pd::PdDisaggConfig scfg;
+        scfg.role = xe2::pd::PdRole::Prefill;
+        scfg.bind_host = "127.0.0.1";
+        scfg.bind_port = 0;
+        xe2::pd::PdPrefillWorkerServer srv(scfg, exp,
+            [&](const xe2::pd::PdPrefillRequest& req, xe2::pd::PdFrameWriter& w, std::string&) {
+                return w.send_snapshot(orig, req.request_id, req.slot_epoch, /*max_kv_toks=*/31, /*max_st_bytes=*/777);
+            });
+        std::string err;
+        check("legacy-mode server starts", srv.start(err));
+        bool legacy_ok = false;
+        try {
+            std::string host, port;
+            xe2::pd::detail::UniqueFd fd;
+            const auto req = make_req(507u, 1u, model_hash, m4, "");
+            const auto body = xe2::pd::detail::encode_pd_request(req);
+            if (xe2::pd::detail::parse_peer_host_port(peer_of(srv.bound_port()), host, port) &&
+                xe2::pd::detail::connect_with_timeout(host, port, 2000, 5000, fd, err)) {
+                std::string hreq = "POST /v1/internal/pd_prefill HTTP/1.1\r\nHost: " + peer_of(srv.bound_port()) +
+                    "\r\nContent-Type: application/x-xe-p4dx-request\r\nContent-Length: " + std::to_string(body.size()) +
+                    "\r\nConnection: close\r\n\r\n";
+                if (xe2::pd::detail::send_str(fd.get(), hreq) &&
+                    xe2::pd::detail::send_all(fd.get(), body.data(), body.size())) {
+                    std::vector<uint8_t> rsp;
+                    uint8_t buf[4096];
+                    for (;;) {
+                        const ssize_t n = ::recv(fd.get(), buf, sizeof(buf), 0);
+                        if (n > 0) rsp.insert(rsp.end(), buf, buf + n);
+                        else break;
+                    }
+                    const std::string rsp_s(reinterpret_cast<const char*>(rsp.data()), rsp.size());
+                    const size_t split = rsp_s.find("\r\n\r\n");
+                    if (split != std::string::npos) {
+                        const std::string head = rsp_s.substr(0, split);
+                        const uint8_t* wire = rsp.data() + split + 4;
+                        const size_t wire_len = rsp.size() - split - 4;
+                        xe2::PdDecodeConsumer consumer(exp);
+                        legacy_ok = head.find("200 OK") != std::string::npos &&
+                                    head.find("Transfer-Encoding:") == std::string::npos &&
+                                    consumer.ingest_stream({wire, wire_len}) == xe2::PdErrorCode::Ok &&
+                                    tensors_equal(consumer.snapshot(), orig);
+                    }
+                }
+            }
+        } catch (...) {
+            legacy_ok = false;
+        }
+        srv.stop();
+        check("new server preserves legacy close-delimited client wire compatibility", legacy_ok);
+    }
+
+    // 4e. Production Qwen4 adapter path: copy-on-write blocks stream without a flattening copy.
+    {
+        PdAdapterMockEngine mock;
+        const uint32_t adapter_hash = 0xADA97E01u;
+        xe2::Q4RankSnapshot rs;
+        rs.len = 17;
+        rs.gdn_state_dtype = xe2::GdnStateDtype::F32;
+        rs.ple_conv_ring = pattern_bytes(12, 1);
+        rs.S_state.resize(2);
+        rs.conv_ring.resize(2);
+        rs.k_cache.resize(2);
+        rs.v_cache.resize(2);
+        rs.k_scale.resize(2);
+        rs.v_scale.resize(2);
+        rs.k_sink.resize(2);
+        rs.v_sink.resize(2);
+        rs.idx_raw_k_ring.resize(2);
+        rs.idx_k_pool.resize(2);
+        rs.S_state[0] = pattern_bytes(100, 2);
+        rs.conv_ring[0] = pattern_bytes(40, 3);
+        const auto kflat = pattern_bytes(102, 4);
+        const auto vflat = pattern_bytes(102, 5);
+        const auto poolflat = pattern_bytes(40, 6);
+        const auto ksflat = pattern_bytes(34, 7);
+        const auto vsflat = pattern_bytes(34, 8);
+        rs.k_cache[1].assign_flat(kflat.data(), kflat.size(), 24);
+        rs.v_cache[1].assign_flat(vflat.data(), vflat.size(), 24);
+        rs.idx_k_pool[1].assign_flat(poolflat.data(), poolflat.size(), 16);
+        rs.k_scale[1].assign_flat(ksflat.data(), ksflat.size(), 8);
+        rs.v_scale[1].assign_flat(vsflat.data(), vsflat.size(), 8);
+        rs.k_sink[1] = pattern_bytes(8, 9);
+        rs.v_sink[1] = pattern_bytes(8, 10);
+        rs.idx_raw_k_ring[1] = pattern_bytes(14, 11);
+
+        const auto adapter_exp = xe2::pd::q4_make_pd_expected_model(mock, adapter_hash);
+        xe2::pd::PdDisaggConfig scfg;
+        scfg.role = xe2::pd::PdRole::Prefill;
+        scfg.bind_host = "127.0.0.1";
+        scfg.bind_port = 0;
+        xe2::pd::PdPrefillWorkerServer srv(scfg, adapter_exp,
+            [&](const xe2::pd::PdPrefillRequest& req, xe2::pd::PdFrameWriter& w, std::string& herr) {
+                try {
+                    const auto view = xe2::pd::q4_rank_snapshot_to_pd_view(mock, adapter_hash, rs, 321u);
+                    if (!w.send_snapshot_view(view, req.request_id, req.slot_epoch,
+                                              /*max_kv_toks=*/5, /*max_st_bytes=*/37)) {
+                        herr = "P4DX scatter snapshot send failed";
+                        return false;
+                    }
+                    return true;
+                } catch (const std::exception& e) {
+                    herr = e.what();
+                    return false;
+                }
+            });
+        std::string err;
+        check("zero-copy adapter server starts", srv.start(err));
+        xe2::pd::PdDisaggConfig ccfg;
+        ccfg.role = xe2::pd::PdRole::Decode;
+        ccfg.prefill_peer = peer_of(srv.bound_port());
+        const auto res = xe2::pd::PdPrefillClient(ccfg, adapter_exp).request_prefill(
+            make_req(506u, 1u, adapter_hash, xe2::q4_kv_quant_wire(xe2::Q4KvQuant::Int8), ""));
+        srv.stop();
+        bool restored_ok = res.ok;
+        if (restored_ok) {
+            try {
+                const auto restored = xe2::pd::q4_pd_to_rank_snapshot(mock, res.snapshot);
+                restored_ok = restored.len == rs.len && restored.ple_conv_ring == rs.ple_conv_ring &&
+                              restored.S_state[0] == rs.S_state[0] && restored.conv_ring[0] == rs.conv_ring[0] &&
+                              restored.k_cache[1] == kflat && restored.v_cache[1] == vflat &&
+                              restored.idx_k_pool[1] == poolflat && restored.k_scale[1] == ksflat &&
+                              restored.v_scale[1] == vsflat && restored.k_sink[1] == rs.k_sink[1] &&
+                              restored.v_sink[1] == rs.v_sink[1] && restored.idx_raw_k_ring[1] == rs.idx_raw_k_ring[1];
+            } catch (...) {
+                restored_ok = false;
+            }
+        }
+        check("copy-on-write adapter scatter stream restores bit-exact rank snapshot", restored_ok);
     }
 
     // 5. Client-side fault injection: corrupt CRC32C, corrupt SHA-256, truncations, trailing byte, rogue hash/epoch

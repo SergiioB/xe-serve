@@ -280,6 +280,7 @@ struct Qwen4DFlash2Drafter::RankCtx {
     ze_kernel_handle_t k_w4_m8_ = nullptr, k_w4_m16_ = nullptr, k_w4_swiglu_ = nullptr, k_w4_swiglu_m16_ = nullptr;
     ze_kernel_handle_t k_small_xmx_ = nullptr, k_small_xmx_m16_ = nullptr;
     ze_kernel_handle_t k_head_w4_ = nullptr, k_head_i8_top16_ = nullptr, k_gather_w4_ = nullptr;
+    ze_kernel_handle_t k_xd2_head_m8_ = nullptr, k_xd2_head_m16_ = nullptr, k_xd2_merge_remap_ = nullptr;
     // Block-indexed INT8 head (q4df_i8_lm_head_inplace_m8 / _m16): XE_DFLASH_HEAD_INPLACE=1, or 9..16 head rows.
     ze_kernel_handle_t k_lmh_blk_m8_ = nullptr, k_lmh_blk_m16_ = nullptr;
     // XE_DFLASH_TP=1 only
@@ -316,6 +317,12 @@ struct Qwen4DFlash2Drafter::RankCtx {
     void* d_head_bf16_ = nullptr;    // BF16 [head_v_, H] (XeDraft CompactBf16 fallback when target has BF16 lm_head)
     void* d_head_ids_ = nullptr;     // I32  [head_v_pad] row -> token id (remaps the top-k indices)
     void* d_head_pairs_ = nullptr;   // I32  [head_v_, 2] {row, id} for q4df_head_gather_rows
+    void* d_l2_static_w_ = nullptr;    // XE_DFLASH_L2_HEAD: static INT4 g128 rows [static_n/16, H/128, 16, 16]
+    void* d_l2_static_sc_ = nullptr;   // FP32 [static_n/16, H/128, 16]
+    void* d_l2_static_ids_ = nullptr;  // I32  [static_n]
+    void* d_l2_ring_w_ = nullptr;      // per-slot dynamic ring INT4 g128 rows
+    void* d_l2_ring_sc_ = nullptr;     // FP32 ring scales
+    void* d_l2_ring_ids_ = nullptr;    // I32  [ring_n]
     int* h_head_pairs_ = nullptr;    // pinned [head_v_, 2]
     // Copied head rows start at this compact row. 0, or static_n with XE_DFLASH_HEAD_INPLACE=1: rows below it are
     // read in place from the target's INT8 lm_head, and d_head_w_ / d_head_sc_ / the gather pairs hold the ring only.
@@ -431,6 +438,8 @@ struct Qwen4DFlash2Drafter::RankCtx {
     void alloc_scratch();
     void build_compact_head(DflashCompactState state); // head_split_ / head_w0_.. must already be set
     void put_head_rows(int n);       // gather h_head_pairs_[0, n) into the compact head, then sync
+    void put_l2_ring_rows(int n);    // gather h_head_pairs_[0, n) into the XeDraft-v2 ring, then sync
+    void enqueue_l2_head_merge(int K);
     void update_head_rows(const std::vector<int>& rows);
     void upload_head_table(const std::vector<int32_t>& table);
     // The block-indexed head serves this K: always under XE_DFLASH_HEAD_INPLACE=1, else 9..16 rows in one pass.
@@ -609,20 +618,23 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
     use_w4_ = env_switch_default("XE_DFLASH_W4", xedraft_auto_w4);
     head_w4_ = env_switch("XE_DFLASH_HEAD_W4");
     fused_head_ = env_switch_default("XE_DFLASH_FUSED_HEAD", head_w4_);
+    l2_head_ = env_switch("XE_DFLASH_L2_HEAD");
+    if (l2_head_ && !is_xedraft_) df_fail("XE_DFLASH_L2_HEAD=1 currently requires a XeDraft checkpoint");
     const bool sharded_exl3_head = target_.vocab_start_ != 0 || target_.vocab_local_ != cfg_.vocab_size;
     const uint64_t used_vram = l0_.alloc_device_bytes_.load(std::memory_order_relaxed);
     const uint64_t free_vram = (l0_.total_vram_bytes_ > used_vram) ? (l0_.total_vram_bytes_ - used_vram) : 0ULL;
-    const bool auto_compact_exl3 = is_xedraft_ && !target_.moe_opt_.enabled &&
+    const bool auto_compact_exl3 = (is_xedraft_ && l2_head_) || (is_xedraft_ && !target_.moe_opt_.enabled &&
                                    target_.max_seq_ <= 262144 &&
                                    l0_.total_vram_bytes_ >= (22ULL << 30) &&
                                    (shared_weights ? (shared_weights->head_ == Head::CompactInt8)
-                                                   : (free_vram >= (1536ULL << 20)));
+                                                   : (free_vram >= (1536ULL << 20))));
     exl3_compact_head_ = target_.lm_head_exl3_.is_exl3 &&
                          (sharded_exl3_head ||
                           env_switch_default("XE_DFLASH_EXL3_COMPACT_HEAD", auto_compact_exl3));
     const bool xe_auto_inplace = is_xedraft_ && xedraft_cfg_.in_place_lm_head &&
                                  ((target_.use_int8_lmh_ && target_.vocab_start_ == 0) || exl3_compact_head_);
     head_inplace_ = env_switch_default("XE_DFLASH_HEAD_INPLACE", xe_auto_inplace);
+    if (l2_head_) head_inplace_ = false;
     // init_xedraft_head may have turned it off for the first drafter (sharded head under --tp 2): take its final value.
     if (shared_weights && is_xedraft_) head_inplace_ = shared_weights->head_inplace_;
     if (is_xedraft_) {
@@ -641,6 +653,15 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
             df_fail("XeDraft uses in-place INT8 or compact BF16 head: unset XE_DFLASH_HEAD_W4 / XE_DFLASH_FUSED_HEAD");
         }
         if (env_switch("XE_DFLASH_TP")) df_fail("XeDraft is not wired for XE_DFLASH_TP=1");
+    }
+    if (l2_head_) {
+        if (!target_.use_int8_lmh_ && !target_.lm_head_exl3_.is_exl3) {
+            df_fail("XE_DFLASH_L2_HEAD=1 requires an INT8 or EXL3 target lm_head");
+        }
+        if (target_.lm_head_exl3_.is_exl3 && !exl3_compact_head_) {
+            df_fail("XE_DFLASH_L2_HEAD=1 requires the EXL3 compact head source: unset XE_DFLASH_EXL3_COMPACT_HEAD=0");
+        }
+        if (shared_weights && shared_weights->l2_head_ != l2_head_) df_fail("shared drafter XE_DFLASH_L2_HEAD differs");
     }
     if (use_w4_ && (bf16 || env_switch("XE_DFLASH_INGEST_BF16") || !env_switch_default("XE_DFLASH_FAST_PROJ", true)))
         df_fail("XE_DFLASH_W4 is incompatible with BF16 projection/ingest or FAST_PROJ=0");
@@ -747,7 +768,7 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
     }
     for (auto& rk : ranks_) {
         rk->topk_chunks_ = (rk->head_v_ + 2047) / 2048;
-        rk->topk16_chunks_ = fused_head_ ? rk->lm_wg_ : (rk->head_v_ + 1023) / 1024;
+        rk->topk16_chunks_ = (fused_head_ || l2_head_) ? rk->lm_wg_ : (rk->head_v_ + 1023) / 1024;
     }
 
     if (shared_weights) {
@@ -828,7 +849,7 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
                           : (head_ == Head::TargetExl3)  ? "target-exl3"
                           : (head_ == Head::TargetBf16)  ? "target-bf16"
                           : (head_ == Head::CompactBf16) ? "compact-bf16"
-                          : head_w4_ ? "compact-w4" : head_inplace_ ? "compact-int8-inplace" : "compact-int8";
+                          : l2_head_ ? "compact-w4-l2-xedraft-v2" : head_w4_ ? "compact-w4" : head_inplace_ ? "compact-int8-inplace" : "compact-int8";
     std::string head_cover;
     if (head_ == Head::CompactInt8) {
         head_cover = " (" + std::to_string(static_n_) + (vocab_map.empty() && !is_xedraft_ ? " first ids" : " map ids") + " + " +
@@ -1022,7 +1043,7 @@ void Qwen4DFlash2Drafter::RankCtx::load_kernels(const std::string& kernel_dir) {
             need(k_lmh_blk_m16_, "q4df_i8_lm_head_inplace_m16");
         }
     }
-    if (!(d_.use_w4_ || d_.small_xmx_ || d_.fused_head_)) return;
+    if (!(d_.use_w4_ || d_.small_xmx_ || d_.fused_head_ || d_.l2_head_)) return;
     const auto xmx = l0_.load_module(kernel_dir, "dflash_xmx", flags128);
     if (d_.use_w4_) {
         k_w4_m8_ = l0_.get_kernel(xmx, "q4df_w4_m8");
@@ -1039,6 +1060,12 @@ void Qwen4DFlash2Drafter::RankCtx::load_kernels(const std::string& kernel_dir) {
         k_gather_w4_ = l0_.get_kernel(xmx, "q4df_head_gather_w4");
     } else if (d_.fused_head_) {
         k_head_i8_top16_ = l0_.get_kernel(xmx, "q4df_head_i8_top16");
+    }
+    if (d_.l2_head_) {
+        k_gather_w4_ = l0_.get_kernel(xmx, "q4df_head_gather_w4");
+        k_xd2_head_m8_ = l0_.get_kernel(xmx, "xedraft_v2_head_w4_top16_m8");
+        k_xd2_head_m16_ = l0_.get_kernel(xmx, "xedraft_v2_head_w4_top16_m16");
+        k_xd2_merge_remap_ = l0_.get_kernel(xmx, "xedraft_v2_head_top16_merge_remap");
     }
 }
 
@@ -1214,13 +1241,15 @@ void Qwen4DFlash2Drafter::init_xedraft_head(const std::string& draft_dir, const 
         // Unpack EXL3 lm_head.trellis once on rank 0 into a shared INT8 VNNI table (far_), then serve a
         // compact in-place head + 4096-token dynamic context ring (unlocks --tp 2 and fast compact INT8 on EXL3).
         head_ = Head::CompactInt8;
-        const int ring_n = env_int("XE_DFLASH_COMPACT_RING", 4096, 0, 4096);
+        const int ring_n = l2_head_ ? 4096 : env_int("XE_DFLASH_COMPACT_RING", 4096, 0, 4096);
         const RankCtx* src = shared ? shared->ranks_[0].get() : nullptr;
         const bool reuse_far = (src != nullptr && src->far_.q_pack != nullptr && src->head_split_ == 0);
         const size_t far_bytes = reuse_far ? 0 : (size_t)V * (size_t)(H + 4);
         const bool use_inplace = head_inplace_ && rk.k_lmh_blk_m8_ != nullptr && rk.k_lmh_blk_m16_ != nullptr;
         head_inplace_ = use_inplace;
-        if (use_inplace) {
+        if (l2_head_) {
+            static_n_ = 12288;
+        } else if (use_inplace) {
             InPlaceMap widened = widen_map_in_place(mapped, (int)mapped.size(), V, V, kInPlaceMaxReadAmp);
             mapped.swap(widened.ids);
             static_n_ = widened.n_fixed;
@@ -1296,7 +1325,7 @@ void Qwen4DFlash2Drafter::init_xedraft_head(const std::string& draft_dir, const 
         for (int id : mapped) {
             if (id >= split) { all_local = false; break; }
         }
-        const int ring_n = env_int("XE_DFLASH_COMPACT_RING", 4096, 0, 4096);
+        const int ring_n = l2_head_ ? 4096 : env_int("XE_DFLASH_COMPACT_RING", 4096, 0, 4096);
         if (head_inplace_ && all_local && split == V) {
             InPlaceMap widened = widen_map_in_place(mapped, (int)mapped.size(), split, V, kInPlaceMaxReadAmp);
             mapped.swap(widened.ids);
@@ -1319,7 +1348,7 @@ void Qwen4DFlash2Drafter::init_xedraft_head(const std::string& draft_dir, const 
         // Fallback to copied compact INT8 head (e.g. TP=2 rank-0 shard where split < V,
         // or explicit XE_DFLASH_HEAD_INPLACE=0).
         head_inplace_ = false;
-        DflashCompactState whole = make_dflash_compact_state(mapped, (int)mapped.size(), ring_n, V);
+        DflashCompactState whole = make_dflash_compact_state(mapped, l2_head_ ? 12288 : (int)mapped.size(), ring_n, V);
         static_n_ = whole.static_n;
         ring_n_ = whole.ring_n;
         rk.head_split_ = split;
@@ -1352,6 +1381,7 @@ void Qwen4DFlash2Drafter::init_xedraft_head(const std::string& draft_dir, const 
     }
 
     // Target has no INT8 lm_head (--bf16-head / XE_BF16_LMH=1): clean BF16 compact fallback.
+    if (l2_head_) df_fail("XE_DFLASH_L2_HEAD=1 requires an INT8 or EXL3 target lm_head");
     head_ = Head::CompactBf16;
     head_inplace_ = false;
     static_n_ = (int)mapped.size();
@@ -1406,6 +1436,45 @@ void Qwen4DFlash2Drafter::RankCtx::build_compact_head(DflashCompactState state) 
     const int copy_rows = head_v_ - head_copy0_;
     const size_t H = (size_t)d_.cfg_.hidden_size;
     const size_t head_v_pad = ((size_t)head_v_ + 15) / 16 * 16;
+    if (d_.l2_head_) {
+        const int static_rows = compact_.static_n;
+        const int ring_rows = compact_.ring_n;
+        if (static_rows <= 0 || ring_rows <= 0 || (static_rows & 15) || (ring_rows & 15) || (H % 128) != 0) {
+            df_fail("XE_DFLASH_L2_HEAD=1 needs nonzero 16-row-aligned static/ring tiers and H % 128 == 0");
+        }
+        const size_t sw_bytes = (size_t)(static_rows / 16) * (H / 128) * 256 * sizeof(uint32_t);
+        const size_t ss_bytes = (size_t)(static_rows / 16) * (H / 128) * 16 * sizeof(float);
+        const size_t rw_bytes = (size_t)(ring_rows / 16) * (H / 128) * 256 * sizeof(uint32_t);
+        const size_t rs_bytes = (size_t)(ring_rows / 16) * (H / 128) * 16 * sizeof(float);
+        d_l2_static_w_  = l0_.alloc_device(sw_bytes, 64);
+        d_l2_static_sc_ = l0_.alloc_device(ss_bytes, 64);
+        d_l2_static_ids_ = l0_.alloc_device((size_t)static_rows * sizeof(int), 64);
+        d_l2_ring_w_  = l0_.alloc_device(rw_bytes, 64);
+        d_l2_ring_sc_ = l0_.alloc_device(rs_bytes, 64);
+        d_l2_ring_ids_ = l0_.alloc_device((size_t)ring_rows * sizeof(int), 64);
+        d_head_pairs_ = l0_.alloc_device((size_t)head_v_ * 2 * sizeof(int), 64);
+        h_head_pairs_ = static_cast<int*>(l0_.alloc_host((size_t)head_v_ * 2 * sizeof(int), 64));
+        for (int r = 0; r < static_rows; ++r) {
+            h_head_pairs_[2 * r] = r;
+            h_head_pairs_[2 * r + 1] = compact_.slot_id[(size_t)r];
+        }
+        for (int r = 0; r < ring_rows; ++r) {
+            const int dst = 2 * (static_rows + r);
+            h_head_pairs_[dst] = r;
+            h_head_pairs_[dst + 1] = compact_.slot_id[(size_t)(static_rows + r)];
+        }
+        l0_.h2d(d_head_pairs_, h_head_pairs_, (size_t)head_v_ * 2 * sizeof(int));
+        l0_.launch(k_gather_w4_, (uint32_t)static_rows, (uint32_t)(H / 128), 1, 16, 1, 1,
+                   head_w0_, head_sc0_, head_w1_, head_sc1_, d_head_pairs_,
+                   d_l2_static_w_, d_l2_static_sc_, d_l2_static_ids_, head_split_, (int)H);
+        int* ring_pairs = static_cast<int*>(d_head_pairs_) + 2 * static_rows;
+        l0_.launch(k_gather_w4_, (uint32_t)ring_rows, (uint32_t)(H / 128), 1, 16, 1, 1,
+                   head_w0_, head_sc0_, head_w1_, head_sc1_, ring_pairs,
+                   d_l2_ring_w_, d_l2_ring_sc_, d_l2_ring_ids_, head_split_, (int)H);
+        l0_.sync();
+        target_.imm_dirty_ = false;
+        return;
+    }
     const size_t copy_pad = ((size_t)copy_rows + 15) / 16 * 16;
     const size_t weight_bytes = copy_pad * (d_.head_w4_ ? H / 2 : H);
     const size_t scale_bytes = copy_pad * (d_.head_w4_ ? H / 128 : 1) * sizeof(float);
@@ -1472,8 +1541,28 @@ void Qwen4DFlash2Drafter::RankCtx::put_head_rows(int n) {
     target_.imm_dirty_ = false;
 }
 
+void Qwen4DFlash2Drafter::RankCtx::put_l2_ring_rows(int n) {
+    if (n <= 0) return;
+    const int H = d_.cfg_.hidden_size;
+    l0_.h2d(d_head_pairs_, h_head_pairs_, (size_t)n * 2 * sizeof(int));
+    l0_.launch(k_gather_w4_, (uint32_t)n, (uint32_t)(H / 128), 1, 16, 1, 1,
+               head_w0_, head_sc0_, head_w1_, head_sc1_, d_head_pairs_,
+               d_l2_ring_w_, d_l2_ring_sc_, d_l2_ring_ids_, head_split_, H);
+    l0_.sync();
+    target_.imm_dirty_ = false;
+}
+
 void Qwen4DFlash2Drafter::RankCtx::update_head_rows(const std::vector<int>& rows) {
     if (rows.empty()) return;
+    if (d_.l2_head_) {
+        for (size_t m = 0; m < rows.size(); ++m) {
+            if (rows[m] < compact_.static_n) df_fail("L2 shortlist head update names static row " + std::to_string(rows[m]));
+            h_head_pairs_[2 * m] = rows[m] - compact_.static_n;
+            h_head_pairs_[2 * m + 1] = compact_.slot_id[(size_t)rows[m]];
+        }
+        put_l2_ring_rows((int)rows.size());
+        return;
+    }
     for (size_t m = 0; m < rows.size(); ++m) {
         // Only ring rows change, and the ring sits above every in-place row.
         if (rows[m] < head_copy0_) df_fail("compact head update names in-place row " + std::to_string(rows[m]));
@@ -2510,11 +2599,8 @@ void Qwen4DFlash2Drafter::ingest_context(int pos0, int n, int r0, bool defer) {
     if (n <= 0) return;
     if (r0 < 0 || pos0 < 0 || r0 + n > target_.max_batch_) df_fail("ingest_context rows out of range");
     target_slot_ = target_.active_slot_; // callers ingest with their own slot selected
-    if (n > ring_cap_) { // only the last ring_cap positions can ever be attended to
-        r0 += n - ring_cap_;
-        pos0 += n - ring_cap_;
-        n = ring_cap_;
-    }
+    // Only the last min(ring_cap_, sliding_window) context positions can ever be attended to.
+    if (!q4_dflash2_trim_ingest_span(pos0, n, r0, ring_cap_, cfg_.sliding_window)) return;
     if (n > 16) { // Prefill ingest: chunked at <=256 rows (uses INT8 W8A8 prefill when use_ingest_i8_).
         const int fc_k = n_taps_ * cfg_.hidden_size;
         const bool has_w8a8_pre = use_ingest_i8_ && target_.k_i8_row_w8a8_pre_ != nullptr &&
@@ -2734,6 +2820,12 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_draft_logits(void* h_rows, int K) {
     const auto f32_at = [](void* base, size_t off) { return static_cast<void*>(static_cast<float*>(base) + off); };
     const auto i32_at = [](void* base, size_t off) { return static_cast<void*>(static_cast<int*>(base) + off); };
     const size_t part_row = (size_t)lm_wg_ * 16; // q4df_head_*_top16: [K, lm_wg, 16] candidates
+    if (d_.l2_head_) {
+        l0_.launch(K > kDraftSliceRows ? k_xd2_head_m16_ : k_xd2_head_m8_, (uint32_t)lm_wg_, 1, 1, 128, 1, 1,
+                   h_rows, d_l2_static_w_, d_l2_static_sc_, d_l2_ring_w_, d_l2_ring_sc_,
+                   d_topk_part_val_, d_topk_part_idx_, K, compact_.static_n, compact_.ring_n, H);
+        return;
+    }
     if (d_.head_w4_) {
         for_each_row_slice(K, [&](int r0, int m) {
             l0_.launch(k_head_w4_, (uint32_t)lm_wg_, 1, 1, 128, 1, 1, bf16_row(h_rows, r0), d_head_w_, d_head_sc_,
@@ -3062,17 +3154,21 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_xedraft_propose(int K, int splits) {
     void* h_mask = static_cast<uint16_t*>(d_norm_) + H; // rows 1..K predict positions anchor_pos+1 .. anchor_pos+K
     const int top_k = cfg.selector_top_k;
     enqueue_draft_logits(h_mask, K);
-    if (d_.use_topk16_) {
-        l0_.launch(k_topk16_s1_, (uint32_t)((topk16_chunks_ + 3) / 4), (uint32_t)K, 1, 64, 1, 1,
-                   d_logits_, d_topk_part_val_, d_topk_part_idx_, head_v_, topk16_chunks_);
-        l0_.launch(k_topk16_s2_, 1, (uint32_t)K, 1, 256, 1, 1,
-                   d_topk_part_val_, d_topk_part_idx_, d_cand_val_, d_cand_idx_, topk16_chunks_, top_k);
+    if (d_.l2_head_) {
+        enqueue_l2_head_merge(K);
     } else {
-        enqueue_topk64(K, top_k);
-    }
-    if (d_.head_ == Head::CompactInt8 || d_.head_ == Head::CompactBf16) {
-        l0_.launch(k_remap_ids_, (uint32_t)((K * top_k + 255) / 256), 1, 1, 256, 1, 1,
-                   d_cand_idx_, d_head_ids_, K * top_k);
+        if (d_.use_topk16_) {
+            l0_.launch(k_topk16_s1_, (uint32_t)((topk16_chunks_ + 3) / 4), (uint32_t)K, 1, 64, 1, 1,
+                       d_logits_, d_topk_part_val_, d_topk_part_idx_, head_v_, topk16_chunks_);
+            l0_.launch(k_topk16_s2_, 1, (uint32_t)K, 1, 256, 1, 1,
+                       d_topk_part_val_, d_topk_part_idx_, d_cand_val_, d_cand_idx_, topk16_chunks_, top_k);
+        } else {
+            enqueue_topk64(K, top_k);
+        }
+        if (d_.head_ == Head::CompactInt8 || d_.head_ == Head::CompactBf16) {
+            l0_.launch(k_remap_ids_, (uint32_t)((K * top_k + 255) / 256), 1, 1, 256, 1, 1,
+                       d_cand_idx_, d_head_ids_, K * top_k);
+        }
     }
     l0_.d2h(h_cand_val_, d_cand_val_, (size_t)K * top_k * sizeof(float));
     l0_.d2h(h_cand_idx_, d_cand_idx_, (size_t)K * top_k * sizeof(int));
@@ -3188,17 +3284,21 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_xedraft_v2_propose(int K, int splits)
     void* h_mask = static_cast<uint16_t*>(d_norm_) + H; // rows 1..K predict positions anchor_pos+1 .. anchor_pos+K
     const int top_k = cfg.selector_top_k;
     enqueue_draft_logits(h_mask, K);
-    if (d_.use_topk16_) {
-        l0_.launch(k_topk16_s1_, (uint32_t)((topk16_chunks_ + 3) / 4), (uint32_t)K, 1, 64, 1, 1,
-                   d_logits_, d_topk_part_val_, d_topk_part_idx_, head_v_, topk16_chunks_);
-        l0_.launch(k_topk16_s2_, 1, (uint32_t)K, 1, 256, 1, 1,
-                   d_topk_part_val_, d_topk_part_idx_, d_cand_val_, d_cand_idx_, topk16_chunks_, top_k);
+    if (d_.l2_head_) {
+        enqueue_l2_head_merge(K);
     } else {
-        enqueue_topk64(K, top_k);
-    }
-    if (d_.head_ == Head::CompactInt8 || d_.head_ == Head::CompactBf16) {
-        l0_.launch(k_remap_ids_, (uint32_t)((K * top_k + 255) / 256), 1, 1, 256, 1, 1,
-                   d_cand_idx_, d_head_ids_, K * top_k);
+        if (d_.use_topk16_) {
+            l0_.launch(k_topk16_s1_, (uint32_t)((topk16_chunks_ + 3) / 4), (uint32_t)K, 1, 64, 1, 1,
+                       d_logits_, d_topk_part_val_, d_topk_part_idx_, head_v_, topk16_chunks_);
+            l0_.launch(k_topk16_s2_, 1, (uint32_t)K, 1, 256, 1, 1,
+                       d_topk_part_val_, d_topk_part_idx_, d_cand_val_, d_cand_idx_, topk16_chunks_, top_k);
+        } else {
+            enqueue_topk64(K, top_k);
+        }
+        if (d_.head_ == Head::CompactInt8 || d_.head_ == Head::CompactBf16) {
+            l0_.launch(k_remap_ids_, (uint32_t)((K * top_k + 255) / 256), 1, 1, 256, 1, 1,
+                       d_cand_idx_, d_head_ids_, K * top_k);
+        }
     }
     l0_.d2h(h_cand_val_, d_cand_val_, (size_t)K * top_k * sizeof(float));
     l0_.d2h(h_cand_idx_, d_cand_idx_, (size_t)K * top_k * sizeof(int));
@@ -3403,6 +3503,14 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_propose(int K, int splits) {
         launch_small(h_mask, sel_hidden_proj_, d_sel_hproj_, K, cfg.selector_rank, H);
         l0_.d2h(h_sel_hproj_, d_sel_hproj_, (size_t)K * cfg.selector_rank * sizeof(uint16_t));
     }
+}
+
+void Qwen4DFlash2Drafter::RankCtx::enqueue_l2_head_merge(int K) {
+    const int top_k = d_.cfg_.selector_top_k;
+    const int k_out = std::min(top_k, 16);
+    l0_.launch(k_xd2_merge_remap_, 1, (uint32_t)K, 1, 256, 1, 1,
+               d_topk_part_val_, d_topk_part_idx_, d_l2_static_ids_, d_l2_ring_ids_,
+               d_cand_val_, d_cand_idx_, compact_.static_n, lm_wg_, k_out, top_k);
 }
 
 void Qwen4DFlash2Drafter::RankCtx::enqueue_draft_logits_batch(void* h_rows, const Q4DFlash2BatchSlot* slots,
@@ -3859,6 +3967,7 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_propose_batch(const Q4DFlash2BatchSlo
 }
 
 bool Qwen4DFlash2Drafter::can_batch_propose(const Q4DFlash2BatchSlot* slots, int n_slots) const {
+    if (l2_head_) return false; // per-slot dynamic rings require serial propose while the opt-in shortlist head is active
     if (is_xedraft_ && (!is_xedraft_v2() || !(use_fast_proj_ || use_w4_) || xe_passes_ != 1)) return false;
     if (!batch_propose_ || tp_size() != 1 || h_batch_emb_ == nullptr) return false;
     if (slots == nullptr || n_slots < 2 || n_slots > 8) return false;

@@ -11,6 +11,7 @@
 //   /tmp/test_qwen38_180b_exl3_loader_cpu
 
 #include "../src/qwen4_ngram_exl3.hpp"
+#include "../src/qwen4_exl3_mtp.hpp"
 #include "../src/hardware_policy.hpp"
 
 #include <cstdio>
@@ -105,6 +106,73 @@ int main() {
     Exl3TensorMeta mm = cfg.mtp_fallback_meta("mtp.layers.0.mlp.experts.0.down_proj");
     CHECK(mm.is_exl3 && mm.bits2 == 5 && mm.codebook == "mul1");
     CHECK(cfg.mtp_fallback_meta("model.language_model.layers.0.mlp.experts.0.down_proj").bits2 == 0);
+    Exl3Config mtp4 = Exl3Config::parse_json(R"({"quant_method":"exl3","bits":2.52,"head_bits":6,"mtp_bits":4,"codebook":"mul1","tensor_storage":{}})");
+    CHECK(exl3_mtp_shape_bits2(mtp4, "mtp.layers.0.mlp.experts.0.down_proj", 64) == 8);
+    CHECK(exl3_mtp_shape_bits2(mtp4, "mtp.fc_embedding", 80) == 10);
+    CHECK(exl3_mtp_shape_bits2(mtp4, "mtp.layers.0.self_attn.q_proj", 96) == 12);
+    CHECK(exl3_mtp_shape_bits2(mtp4, "mtp.layers.0.self_attn.q_proj", 81) == 8);
+    CHECK(exl3_mtp_shape_bits2(mtp4, "mtp.layers.0.self_attn.q_proj", 72) == 8);
+    CHECK(exl3_mtp_shape_bits2(mtp4, "model.language_model.layers.0.self_attn.q_proj", 96) == 0);
+    Exl3Config explicit_mtp = Exl3Config::parse_json(R"({"quant_method":"exl3","bits":2.52,"head_bits":6,"mtp_bits":4,"codebook":"mul1","tensor_storage":{"mtp.fc_embedding":{"quant_format":"exl3","bits_per_weight":4,"stored_tensors":{"w.mul1":{}}}}})");
+    CHECK(exl3_mtp_shape_bits2(explicit_mtp, "mtp.fc_embedding", 80) == 8);
+
+    // Auxiliary EXL3 resolver (index_qk_proj / PLE): embedded mtp.* fallback + mixed bitrates + fail-closed checks.
+    auto throws = [](auto&& fn) {
+        try { fn(); return false; } catch (const std::exception&) { return true; }
+    };
+    const std::string mtp_idx = "mtp.layers.0.self_attn.indexer.index_qk_proj";
+    const std::string main_idx = "model.language_model.layers.47.self_attn.indexer.index_qk_proj";
+    CHECK(exl3_resolve_aux_bits2(mtp4, mtp_idx, 64) == 8);   // 4.0 bpw (matches mtp_bits=4)
+    CHECK(exl3_resolve_aux_bits2(mtp4, mtp_idx, 80) == 10);  // 5.0 bpw mixed embedded MTP aux
+    CHECK(exl3_resolve_aux_bits2(mtp4, mtp_idx, 96) == 12);  // 6.0 bpw mixed embedded MTP aux
+    CHECK(throws([&] { (void)exl3_resolve_aux_bits2(mtp4, mtp_idx, 81); }));  // non-multiple of 8
+    CHECK(throws([&] { (void)exl3_resolve_aux_bits2(mtp4, mtp_idx, 72); }));  // invalid half-bit bits2=9
+    CHECK(throws([&] { (void)exl3_resolve_aux_bits2(mtp4, mtp_idx, 0); }));   // zero width
+    CHECK(throws([&] { (void)exl3_resolve_aux_bits2(mtp4, main_idx, 64); })); // main layer must be declared
+
+    Exl3Config no_mtp_bits = Exl3Config::parse_json(R"({"quant_method":"exl3","bits":2.52,"head_bits":6,"codebook":"mul1","tensor_storage":{}})");
+    CHECK(throws([&] { (void)exl3_resolve_aux_bits2(no_mtp_bits, mtp_idx, 64); }));
+
+    Exl3Config explicit_idx = Exl3Config::parse_json(
+        R"({"quant_method":"exl3","bits":2.52,"head_bits":6,"mtp_bits":4,"codebook":"mul1","tensor_storage":{)"
+        R"("model.language_model.layers.47.self_attn.indexer.index_qk_proj":{"quant_format":"exl3","bits_per_weight":4,"stored_tensors":{"w.mul1":{}}},)"
+        R"("mtp.layers.0.self_attn.indexer.index_qk_proj":{"quant_format":"exl3","bits_per_weight":4,"stored_tensors":{"w.mul1":{}}}}})");
+    CHECK(exl3_resolve_aux_bits2(explicit_idx, main_idx, 64) == 8);
+    CHECK(throws([&] { (void)exl3_resolve_aux_bits2(explicit_idx, main_idx, 80); }));
+    CHECK(throws([&] { (void)exl3_resolve_aux_bits2(explicit_idx, mtp_idx, 80); })); // explicit entry must match
+
+    CHECK(throws([&] {
+        (void)Exl3Config::parse_json(
+            R"({"quant_method":"exl3","bits":2.52,"head_bits":6,"mtp_bits":4,"codebook":"mul1","tensor_storage":{)"
+            R"("mtp.layers.0.self_attn.indexer.index_qk_proj":{"quant_format":"exl3","bits_per_weight":4,"stored_tensors":{"w.mcg":{}}}}})");
+    }));
+    Exl3Config bad_cb = mtp4;
+    bad_cb.tensors[mtp_idx] = Exl3TensorMeta{true, 8, "mcg"};
+    CHECK(throws([&] { (void)exl3_resolve_aux_bits2(bad_cb, mtp_idx, 64); }));
+
+    // Audit every Qwen3.8-Flash-Next 180B embedded MTP linear/MoE/aux contract when tensor_storage omits mtp.*
+    CHECK(exl3_mtp_shape_bits2(mtp4, "mtp.fc_embedding", 80) == 10);
+    CHECK(exl3_mtp_shape_bits2(mtp4, "mtp.fc_hidden", 80) == 10);
+    CHECK(exl3_mtp_shape_bits2(mtp4, "mtp.layers.0.self_attn.q_proj", 96) == 12);
+    CHECK(exl3_mtp_shape_bits2(mtp4, "mtp.layers.0.self_attn.k_proj", 96) == 12);
+    CHECK(exl3_mtp_shape_bits2(mtp4, "mtp.layers.0.self_attn.v_proj", 96) == 12);
+    CHECK(exl3_mtp_shape_bits2(mtp4, "mtp.layers.0.self_attn.o_proj", 96) == 12);
+    CHECK(exl3_mtp_shape_bits2(mtp4, "mtp.layers.0.mlp.shared_expert.gate_proj", 96) == 12);
+    CHECK(exl3_mtp_shape_bits2(mtp4, "mtp.layers.0.mlp.shared_expert.up_proj", 96) == 12);
+    CHECK(exl3_mtp_shape_bits2(mtp4, "mtp.layers.0.mlp.shared_expert.down_proj", 96) == 12);
+    CHECK(mtp4.validate_uniform_moe_layer("mtp.layers.0", "gate_proj", 512) == 8);
+    CHECK(mtp4.validate_uniform_moe_layer("mtp.layers.0", "up_proj", 512) == 8);
+    CHECK(mtp4.validate_uniform_moe_layer("mtp.layers.0", "down_proj", 512) == 8);
+
+    // Ensure exl3_unpack_matrix_bf16 handles the 2560x640 (bits2=8) index_qk_proj geometry cleanly.
+    {
+        constexpr int K = 128, N = 128, b2 = 8;
+        std::vector<uint16_t> tr((size_t)(K / 16) * (N / 16) * (8 * b2), 0);
+        std::vector<uint16_t> suh(K, exl3_f32_to_f16_rtne(1.0f));
+        std::vector<uint16_t> svh(N, exl3_f32_to_f16_rtne(1.0f));
+        auto bf = exl3_unpack_matrix_bf16(tr.data(), suh.data(), svh.data(), K, N, b2);
+        CHECK(bf.size() == (size_t)K * N);
+    }
 
     using namespace xe2::hwpolicy;
     auto topo180 = [](int gpus) {
@@ -119,17 +187,20 @@ int main() {
         ModelProfile m;
         m.model_type = "qwen4_exp"; m.format = f; m.moe = true; m.expert_offload = true;
         m.weights_bytes = (uint64_t)(gib * (double)(1ULL << 30));
+        m.routed_expert_bytes = 37906317312ULL;
+        m.ngram_sidecar_bytes = 19840121896ULL;
+        m.embedded_mtp = true;
         return m;
     };
     const Decision cold{};
     const Recommendation ex1 = recommend(topo180(1), prof180(ModelFormat::Exl3Mul1, 41.55), cold);
     CHECK(ex1.profile == "qwen38-flashnext-180b-32gb-cache");
-    CHECK(ex1.command.find("--moe-cache-slots auto") != std::string::npos && ex1.command.find("--moe-host-gb 40") != std::string::npos);
+    CHECK(ex1.command.find("--moe-cache-slots auto") != std::string::npos && ex1.command.find("--moe-host-gb 35.4") != std::string::npos);
     const Recommendation xb1 = recommend(topo180(1), prof180(ModelFormat::XeBit, 52.33), cold);
     CHECK(xb1.profile == ex1.profile && xb1.quant == "XeBit3");
     const Recommendation ex2 = recommend(topo180(2), prof180(ModelFormat::Exl3Mul1, 41.55), cold);
-    CHECK(ex2.profile == "qwen38-flashnext-180b-2gpu-pp" && ex2.command.find("--pp auto --devices all") != std::string::npos);
-    CHECK(ex2.command.find("--moe-cache-slots") == std::string::npos);
+    CHECK(ex2.profile == "qwen38-flashnext-180b-2gpu-ep" && ex2.command.find("--ep 2 --devices all") != std::string::npos);
+    CHECK(ex2.command.find("--pp auto") == std::string::npos && ex2.command.find("--moe-cache-slots") == std::string::npos);
 
     std::printf("qwen38-180b-exl3-loader-cpu: PASS %d checks, FAIL %d\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

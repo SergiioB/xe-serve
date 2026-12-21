@@ -2,7 +2,9 @@
 // Copyright 2026 xe-serve contributors
 
 // CPU checks for NemotronH recurrent-state prefix snapshots: byte layout, validation, one-sync restore,
-// fail-closed position updates, and integration with the generic lineage cache.
+// fail-closed position updates, and integration with the generic lineage cache; and the DFlash lineage protocol
+// (restore_for_dflash): target and drafter return to the same has_spec position, a serial lineage is never continued
+// by a DFlash request beyond a has_spec checkpoint, and a drafter context shorter than the match fails closed.
 #include "nemotron_h_prefix_cache.hpp"
 
 #include <cstdio>
@@ -73,7 +75,17 @@ struct FakeEngine {
     std::vector<std::vector<uint8_t>> ssm_backing;
 
     int next_pos() const { return next_pos_; }
+    void set_next_pos(int p) { next_pos_ = p; }
+};
 
+// The rule of NemotronHDFlashDrafter::rewind_to (src/nemotron_h_dflash.cpp), without the GPU: the context ends at
+// ctx_pos and may only shrink.
+struct FakeDrafter {
+    int ctx_pos_ = 0;
+    void rewind_to(int pos) {
+        if (pos < 0 || pos > ctx_pos_) throw std::runtime_error("rewind beyond the context");
+        ctx_pos_ = pos;
+    }
 };
 
 FakeEngine make_engine() {
@@ -207,6 +219,79 @@ int main() {
     check(ms.kind == xe2::NemotronHCache::MatchKind::Snapshot && ms.matched_len == 32 && out == snap &&
               cache.num_checkpoints() == 1,
           "real cache snapshot hit truncates overwritten deeper lineage");
+
+    // DFlash lineage protocol (restore_for_dflash): a fake drafter tracks the context the real one would hold.
+    {
+        xe2::NemotronHCache sc(true, 1 << 20, 4);  // a fresh lineage: every checkpoint flag is set by this block
+        FakeDrafter dr;
+        // First DFlash request: nothing to reuse; the drafter's context restarts at 0.
+        dr.ctx_pos_ = 0;
+        auto m0 = Access::restore_for_dflash(e, dr, sc, p1);
+        check(m0.kind == xe2::NemotronHCache::MatchKind::Miss && m0.cached_tokens == 0 && m0.miss_reason == "empty" && dr.ctx_pos_ == 0,
+              "dflash: the first request misses empty and the drafter starts at 0");
+        // Its lineage: a has_spec checkpoint at 32, live history = p1 + 2 generated tokens, drafter context at its end.
+        check(sc.record_checkpoint(pfx32, true, Access::bytes(e), snap), "dflash: system boundary checkpoint records (has_spec)");
+        auto live1 = p1;
+        live1.push_back(2001);
+        live1.push_back(2002);
+        sc.set_live(live1, true);
+        const int live_len = (int)live1.size();
+        e.next_pos_ = live_len;
+        dr.ctx_pos_ = live_len;
+        auto cont = live1;
+        cont.push_back(2003);
+        e.l0_.h2d_calls = 0;
+        auto ml = Access::restore_for_dflash(e, dr, sc, cont);
+        check(ml.kind == xe2::NemotronHCache::MatchKind::Live && ml.cached_tokens == live_len && dr.ctx_pos_ == live_len &&
+                  e.l0_.h2d_calls == 0,
+              "dflash: a continuing request is live, with no restore and the drafter already in place");
+        // A divergent request: the has_spec checkpoint restores target and drafter to the same position.
+        auto diverged = pfx32;
+        diverged.push_back(9999);
+        e.next_pos_ = live_len;
+        dr.ctx_pos_ = live_len;
+        e.l0_.h2d_calls = 0;
+        auto ms = Access::restore_for_dflash(e, dr, sc, diverged);
+        bool restored32 = e.next_pos_ == 32 && dr.ctx_pos_ == 32 && e.l0_.h2d_calls == 4;
+        for (int layer = 0; layer < 2; ++layer) {
+            restored32 &= std::memcmp(snap->data() + (size_t)layer * cs, e.conv_backing[(size_t)layer].data(), cs) == 0;
+        }
+        check(ms.kind == xe2::NemotronHCache::MatchKind::Snapshot && ms.cached_tokens == 32 && restored32,
+              "dflash: a divergent request restores the Mamba state and rewinds the drafter to the has_spec checkpoint");
+        // A serial request continues the live DFlash lineage and marks it has_spec = false (run_llama_session); it may
+        // record serial checkpoints, here at 40.
+        sc.set_live(live1, true);
+        e.next_pos_ = live_len;
+        dr.ctx_pos_ = live_len;
+        xe2::NemotronHSnapshot out2;
+        const auto mser = sc.match_and_prepare(cont, false, &out2);  // the serial session needs no drafter lineage
+        auto live2 = cont;
+        live2.push_back(2004);
+        sc.set_live(live2, false);
+        const auto pfx40 = std::vector<int>(live2.begin(), live2.begin() + 40);
+        check(mser.kind == xe2::NemotronHCache::MatchKind::Live && sc.record_checkpoint(pfx40, false, Access::bytes(e), snap),
+              "serial: the serial turn continues the live lineage and records a serial checkpoint above the has_spec one");
+        // A DFlash request continuing the serial lineage: never live (has_spec false), and the serial checkpoint at 40
+        // is skipped for the has_spec one at 32, where the drafter's context is still valid.
+        dr.ctx_pos_ = 66;  // the drafter still holds the DFlash lineage (64 tokens) and nothing of the serial turn
+        auto next = live2;
+        next.push_back(2005);
+        auto md = Access::restore_for_dflash(e, dr, sc, next);
+        check(md.kind == xe2::NemotronHCache::MatchKind::Snapshot && md.cached_tokens == 32 && e.next_pos_ == 32 && dr.ctx_pos_ == 32,
+              "dflash: after a serial turn the request continues the has_spec checkpoint, not the serial lineage");
+        // Fail closed: the match lies beyond the drafter's context, or the engine is not where a live match expects it.
+        dr.ctx_pos_ = 31;
+        e.l0_.h2d_calls = 0;
+        check(throws([&] { (void)Access::restore_for_dflash(e, dr, sc, diverged); }) && dr.ctx_pos_ == 31 &&
+                  e.next_pos_ == 32 && e.l0_.h2d_calls == 0,
+              "dflash: a match beyond the drafter's context throws before the target or the drafter moves");
+        sc.clear();
+        sc.set_live(live1, true);
+        dr.ctx_pos_ = live_len;
+        e.next_pos_ = live_len - 1;
+        check(throws([&] { (void)Access::restore_for_dflash(e, dr, sc, cont); }),
+              "dflash: a live match at a stale engine position throws");
+    }
 
     std::printf("%d passed, %d failed\n", passes, failures);
     return failures == 0 ? 0 : 1;

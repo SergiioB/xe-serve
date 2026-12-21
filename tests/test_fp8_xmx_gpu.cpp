@@ -177,13 +177,16 @@ double bench_cold_us(L0Runtime& l0, int n_slabs, int warmup, int iters, Fn&& fn)
 
 int main(int argc, char** argv) {
     std::string kernel_dir = "kernels";
+    int device_index = 0;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--kernels" && i + 1 < argc) {
             kernel_dir = argv[++i];
+        } else if (std::string(argv[i]) == "--device" && i + 1 < argc) {
+            device_index = std::atoi(argv[++i]);
         }
     }
 
-    L0Runtime l0(0);
+    L0Runtime l0(device_index);
     std::printf("=== Wave 4B FP8 XMX DPAS & 128-GRF MLA Qualification on %s (%s) ===\n",
                 l0.device_name_.c_str(), l0.arch_tag_.c_str());
 
@@ -274,7 +277,7 @@ int main(int argc, char** argv) {
         {2048, 5120, "GLM5.3-up(2048x5120)"},
         {5120, 2048, "GLM5.3-down(5120x2048)"},
     };
-    const int batch_ms[] = {8, 16, 64, 256, 1024, 4096};
+    const int batch_ms[] = {4, 8, 12, 16, 64, 256, 1024, 4096};
 
     // Non-multiple tail sanity (M=19, N=300, K=320)
     {

@@ -441,6 +441,173 @@ void test_graph_cache_inkling() {
     assert(no_handle.decode_calls == 1 && no_handle.l0_.executes == 0);
 }
 
+struct FakeTop64 {
+    struct Cfg { int vocab_size = 128; } cfg_;
+    int max_seq_ = 64;
+    int num_slots_ = 3;
+    bool use_graph_replay_ = false;
+    bool force_fallback = false;
+    std::mutex mu;
+    std::condition_variable cv;
+    int prefill_entered = 0;
+    bool hold_first_prefill = false;
+    bool release_first_prefill = false;
+    int full_logits_decodes = 0;
+    int top64_calls = 0;
+    int topk_calls = 0;
+    int fallback_calls = 0;
+    int max_batch = 0;
+    int seen_mixed_3 = 0;
+    int zero_temp_seen = 0;
+    std::vector<int> last_slots;
+
+    void fill_row(float* row, int preferred) const {
+        for (int i = 0; i < cfg_.vocab_size; ++i) row[i] = -1000.0f;
+        row[preferred] = 100.0f;
+    }
+
+    void prefill_slot(int, const int* ids, const int*, int m, int* out, bool, float* logits) {
+        bool hold = false;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            ++prefill_entered;
+            hold = hold_first_prefill && prefill_entered == 1;
+        }
+        if (hold) {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return release_first_prefill; });
+        }
+        if (out) for (int i = 0; i < m; ++i) out[i] = (ids[i] + 1) % cfg_.vocab_size;
+        if (logits) fill_row(logits, 11);
+    }
+
+    void decode_slots(int n, const int* slot_ids, const int*, const int*, int* out, float* logits) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (logits) ++full_logits_decodes;
+        max_batch = std::max(max_batch, n);
+        if (n == 3) ++seen_mixed_3;
+        last_slots.assign(slot_ids, slot_ids + n);
+        for (int i = 0; i < n; ++i) out[i] = 5 + slot_ids[i];
+    }
+
+    void read_topk_logits(int n, int K, float* val, int* idx) {
+        std::lock_guard<std::mutex> lk(mu);
+        ++topk_calls;
+        for (int r = 0; r < n; ++r) {
+            for (int k = 0; k < K; ++k) {
+                val[(size_t)r * K + k] = (k == 0) ? 100.0f : -1000.0f;
+                idx[(size_t)r * K + k] = (k == 0) ? (10 + r) : k;
+            }
+        }
+    }
+
+    void read_top64_and_mass_rows(int n, const float* temps, xe2::GpuTop64Mass* out) {
+        std::lock_guard<std::mutex> lk(mu);
+        ++top64_calls;
+        for (int r = 0; r < n; ++r) {
+            if (temps[r] == 0.0f) ++zero_temp_seen;
+            for (int k = 0; k < xe2::GpuTop64Mass::K; ++k) {
+                out[r].val[k] = (k == 0) ? 100.0f : -1000.0f;
+                out[r].idx[k] = (k == 0) ? (20 + r) : k;
+            }
+            out[r].mass = force_fallback ? 1000.0f : 1.0f;
+            out[r].row_has_nan = false;
+        }
+    }
+
+    void read_last_logits_row(int, float* dst) {
+        std::lock_guard<std::mutex> lk(mu);
+        ++fallback_calls;
+        fill_row(dst, 42);
+    }
+
+    void open_first_prefill() {
+        std::lock_guard<std::mutex> lk(mu);
+        release_first_prefill = true;
+        cv.notify_all();
+    }
+};
+
+void test_nucleus_and_mixed_top64() {
+    // Mixed batch: nucleus (top_k=0, top_p=0.95) + top-k (top_k=20) + greedy (T=0.0) without full-logits D2H.
+    {
+        FakeTop64 eng;
+        eng.hold_first_prefill = true;
+        xe2::DenseBatchScheduler sched(eng, 4, {127}, 1);
+        auto nuc = std::async(std::launch::async, [&] {
+            GenerateRequest r = req({1, 2}, 12);
+            r.sampling.temperature = 1.0f;
+            r.sampling.top_p = 0.95f;
+            r.sampling.top_k = 0;
+            return sched.submit(r, [](int32_t, const xe2::TokenLogprobInfo*) { return true; });
+        });
+        assert(wait_until([&] { std::lock_guard<std::mutex> lk(eng.mu); return eng.prefill_entered == 1; }));
+        auto tk = std::async(std::launch::async, [&] {
+            GenerateRequest r = req({3, 4}, 12);
+            r.sampling.temperature = 1.0f;
+            r.sampling.top_p = 0.95f;
+            r.sampling.top_k = 20;
+            return sched.submit(r, [](int32_t, const xe2::TokenLogprobInfo*) { return true; });
+        });
+        auto gr = std::async(std::launch::async, [&] {
+            GenerateRequest r = req({5, 6}, 12);
+            r.sampling.temperature = 0.0f;
+            return sched.submit(r, [](int32_t, const xe2::TokenLogprobInfo*) { return true; });
+        });
+        assert(wait_until([&] { return sched.pending_count() == 2; }));
+        eng.open_first_prefill();
+        const auto s1 = nuc.get();
+        const auto s2 = tk.get();
+        const auto s3 = gr.get();
+        assert(s1.completion_tokens == 12 && s2.completion_tokens == 12 && s3.completion_tokens == 12);
+        std::lock_guard<std::mutex> lk(eng.mu);
+        if (!(eng.full_logits_decodes == 0 && eng.top64_calls > 0 && eng.fallback_calls == 0 &&
+              eng.seen_mixed_3 > 0 && eng.zero_temp_seen > 0)) {
+            std::fprintf(stderr, "full=%d top64=%d topk=%d fb=%d max_b=%d mixed3=%d zero_t=%d\n",
+                         eng.full_logits_decodes, eng.top64_calls, eng.topk_calls, eng.fallback_calls,
+                         eng.max_batch, eng.seen_mixed_3, eng.zero_temp_seen);
+        }
+        assert(eng.full_logits_decodes == 0);
+        assert(eng.top64_calls > 0);
+        assert(eng.fallback_calls == 0);
+        assert(eng.seen_mixed_3 > 0 && eng.zero_temp_seen > 0);
+    }
+    // Nucleus fallback: when mass > top-64 sum, the scheduler falls back to read_last_logits_row for that row only.
+    {
+        FakeTop64 eng;
+        eng.force_fallback = true;
+        xe2::DenseBatchScheduler sched(eng, 4, {127}, 1);
+        GenerateRequest r = req({1, 2}, 2);
+        r.sampling.temperature = 1.0f;
+        r.sampling.top_p = 0.95f;
+        r.sampling.top_k = 0;
+        std::vector<int> seen;
+        const auto s = sched.submit(r, [&](int32_t tok, const xe2::TokenLogprobInfo*) {
+            seen.push_back((int)tok);
+            return true;
+        });
+        assert(s.completion_tokens == 2 && seen.size() == 2 && seen[1] == 42);
+        std::lock_guard<std::mutex> lk(eng.mu);
+        assert(eng.full_logits_decodes == 0 && eng.fallback_calls == 1);
+    }
+}
+
+// A finished job must not stay referenced by the scheduler: its request carries the HTTP metrics handle (in
+// on_start), and a held reference kept xe_serve_num_requests_running above 0 while the server was idle.
+void test_finished_job_released() {
+    FakeInkling eng(1);
+    xe2::DenseBatchScheduler sched(eng, 4, {99}, 1);
+    auto token = std::make_shared<int>(0);
+    {
+        GenerateRequest r = req({1, 2}, 3);
+        r.on_start = [token] {};
+        auto st = sched.submit(std::move(r), [](int32_t, const xe2::TokenLogprobInfo*) { return true; });
+        assert(st.completion_tokens == 3);
+    }
+    for (int i = 0; i < 200 && token.use_count() > 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    assert(token.use_count() == 1);
+}
+
 } // namespace
 
 int main() {
@@ -450,6 +617,8 @@ int main() {
     test_sampled_logits();
     test_graph_cache_llama();
     test_graph_cache_inkling();
+    test_nucleus_and_mixed_top64();
+    test_finished_job_released();
     std::puts("test_dense_batch_scheduler_cpu: PASS");
     return 0;
 }

@@ -374,6 +374,8 @@ public:
     ze_event_handle_t copy_event(uint32_t i) const { return copy_events_.at(i); }
     void event_host_reset(ze_event_handle_t ev);
     void event_host_sync(ze_event_handle_t ev);   // blocks the host until `ev` is signalled (it must already be queued to signal)
+    // Low-latency bounded spin-poll using zeEventQueryStatus (checking the clock every 32 pauses) before yielding and blocking.
+    void event_host_sync_spin(ze_event_handle_t ev, uint32_t spin_us);
     void copy_bcs(void* dst, const void* src, size_t bytes, ze_event_handle_t signal,
                   uint32_t wait_count = 0, ze_event_handle_t* waits = nullptr);
     void h2d_bcs(void* dst_dev, const void* src_host, size_t bytes, ze_event_handle_t signal_or_null);

@@ -35,6 +35,18 @@ inline int q4_exl3_mtp_cols(const char* raw, int vocab) {
     return n;
 }
 
+// Default draft-vocab shortlist for large-vocab EXL3 heads when XE_EXL3_MTP_COLS is unset.
+// On TP>=2, rank 0 already holds <= half the vocabulary; trimming further to 32K drops ASCII/code tokens
+// in [32K, 124K) and halves draft acceptance (~70% -> 35% on Qwen3.8-Flash-Next 180B).
+// Target verification always runs the full vocabulary, so greedy output stays bit-exact (ndiff = 0).
+inline int q4_exl3_mtp_auto_cols(int vocab_local, int vocab_total, int tp_size) {
+    if (vocab_total < 131072 || vocab_local < 256) return 0;
+    if (tp_size >= 2) return 0;
+    const int auto_cap = (vocab_local / 2) & ~127;
+    const int want = 65536;
+    return auto_cap >= 128 ? (want < auto_cap ? want : auto_cap) : 0;
+}
+
 // Rows of a verified DFlash span (anchor + accepted drafts) to commit to KV / GDN state. The token that ends the
 // request (EOS or the max_tokens limit) is emitted but not fed, so nothing past it reaches the recurrent state and
 // the live slot stays reusable for the next turn. `drafts[d]` is accepted draft d; `completion_tokens` counts the

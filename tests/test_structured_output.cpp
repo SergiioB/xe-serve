@@ -163,4 +163,16 @@ int main() {
         try { schema(invalid); } catch (const std::invalid_argument&) { rejected = true; }
         assert(rejected);
     }
+
+    // Issue #297: bounded JSON whitespace prevents infinite ws* loops while keeping compact and
+    // pretty-printed JSON valid.
+    const auto ws_schema = schema(R"({"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"string"}},"required":["a","b"],"additionalProperties":false})");
+    StructuredOutput ws_out(ws_schema, tok, vocab, false);
+    assert(ws_out.prefix_is_valid(R"({"a":1,"b":"hi"})"));
+    assert(ws_out.prefix_is_valid(R"({"a": 1, "b": "hi"})"));
+    assert(ws_out.prefix_is_valid("{\n  \"a\": 1,\n    \"b\": \"hi\"\n}"));
+    assert(ws_out.prefix_is_valid("{\n                \"a\": 1, \"b\": \"hi\"}"));   // 16 spaces after newline: OK
+    assert(!ws_out.prefix_is_valid("{\n                 \"a\": 1, \"b\": \"hi\"}")); // 17 spaces after newline: blocked
+    assert(!ws_out.prefix_is_valid(R"({"a":  1})"));                  // 2+ inline spaces: blocked
+    assert(!ws_out.prefix_is_valid("{\n\n\"a\": 1}"));                // repeated blank lines: blocked
 }

@@ -9,8 +9,11 @@
 #include "pd_http_bridge.hpp"
 #include "qwen4_prefix_cache.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -36,18 +39,6 @@ inline bool parse_pd_bind_host_port(const std::string& spec, std::string& out_ho
     return true;
 }
 
-inline std::vector<uint8_t> flatten_cow_buf(const Q4CowBuf& cow) {
-    std::vector<uint8_t> flat;
-    flat.reserve(cow.total_bytes);
-    for (const auto& blk : cow.blocks) {
-        if (blk && !blk->empty()) flat.insert(flat.end(), blk->begin(), blk->end());
-    }
-    if (flat.size() != cow.total_bytes) {
-        throw std::runtime_error("Fail-closed: Q4CowBuf total_bytes mismatch during P4DX flatten");
-    }
-    return flat;
-}
-
 template <class Engine>
 PdExpectedModel q4_make_pd_expected_model(const Engine& engine, uint32_t model_hash32) {
     PdExpectedModel exp{};
@@ -67,15 +58,32 @@ PdExpectedModel q4_make_pd_expected_model(const Engine& engine, uint32_t model_h
     exp.max_seq = static_cast<uint32_t>(engine.max_seq_);
     exp.expected_gdn_state_dtype = q4_pd_state_dtype(engine.gdn_state_dtype());
     exp.expected_v_dtype = q4_kv_quant_wire(engine.kv_layout_.v_quant);
+    exp.indexer_compress_ratio = static_cast<uint32_t>(std::max(1, engine.cfg_.indexer_compress_ratio));
     return exp;
 }
 
+inline PdByteSegments q4_pd_cow_segments(
+    const Q4CowBuf& cow, std::vector<std::shared_ptr<const void>>* keep_alive = nullptr) {
+    PdByteSegments out;
+    uint64_t sum = 0;
+    for (const auto& blk : cow.blocks) {
+        if (!blk || blk->empty()) continue;
+        pd_segments_append(out, {blk->data(), blk->size()});
+        if (keep_alive) keep_alive->push_back(blk);
+        sum += blk->size();
+    }
+    if (sum != cow.total_bytes || out.total_bytes != cow.total_bytes) {
+        throw std::runtime_error("Fail-closed: Q4CowBuf total_bytes mismatch during P4DX view construction");
+    }
+    return out;
+}
+
 template <class Engine>
-PdSnapshot q4_rank_snapshot_to_pd(const Engine& engine, uint32_t model_hash32,
-                                  const Q4RankSnapshot& rs, uint32_t first_token_id) {
+PdSnapshotView q4_rank_snapshot_to_pd_view(const Engine& engine, uint32_t model_hash32,
+                                           const Q4RankSnapshot& rs, uint32_t first_token_id) {
     if (rs.len <= 0) throw std::runtime_error("Fail-closed: P4DX snapshot requires len > 0");
     const PdExpectedModel exp = q4_make_pd_expected_model(engine, model_hash32);
-    PdSnapshot out{};
+    PdSnapshotView out{};
     out.meta.model_hash32 = exp.model_hash32;
     out.meta.n_layers = exp.n_layers;
     out.meta.n_gdn_layers = exp.n_gdn_layers;
@@ -94,60 +102,91 @@ PdSnapshot q4_rank_snapshot_to_pd(const Engine& engine, uint32_t model_hash32,
     const uint32_t gdn_dt = q4_pd_state_dtype(rs.gdn_state_dtype);
 
     if (!rs.ple_conv_ring.empty()) {
-        out.state_tensors.push_back(PdStateTensor{
+        out.state_tensors.push_back(PdStateTensorView{
             static_cast<uint32_t>(PdStateKind::PleConvRing), 0xFFFFFFFFu,
-            static_cast<uint32_t>(PdStateDtype::Bf16), rs.ple_conv_ring});
+            static_cast<uint32_t>(PdStateDtype::Bf16), pd_single_segment(rs.ple_conv_ring)});
     }
 
     for (uint32_t l = 0; l < exp.n_layers; ++l) {
         if (engine.cfg_.is_linear[l]) {
             if (l < rs.S_state.size() && !rs.S_state[l].empty()) {
-                out.state_tensors.push_back(PdStateTensor{
-                    static_cast<uint32_t>(PdStateKind::GdnSState), l, gdn_dt, rs.S_state[l]});
+                out.state_tensors.push_back(PdStateTensorView{
+                    static_cast<uint32_t>(PdStateKind::GdnSState), l, gdn_dt, pd_single_segment(rs.S_state[l])});
             }
             if (l < rs.conv_ring.size() && !rs.conv_ring[l].empty()) {
-                out.state_tensors.push_back(PdStateTensor{
+                out.state_tensors.push_back(PdStateTensorView{
                     static_cast<uint32_t>(PdStateKind::GdnConvRing), l,
-                    static_cast<uint32_t>(PdStateDtype::Bf16), rs.conv_ring[l]});
+                    static_cast<uint32_t>(PdStateDtype::Bf16), pd_single_segment(rs.conv_ring[l])});
             }
         } else {
             auto push_kv = [&](PdKvKind kind, const Q4CowBuf& cow, uint32_t toks) {
                 if (cow.empty() || toks == 0) return;
-                auto flat = flatten_cow_buf(cow);
-                if (flat.size() % toks != 0) {
+                auto bytes = q4_pd_cow_segments(cow, &out.keep_alive);
+                if (bytes.total_bytes % toks != 0 || bytes.total_bytes / toks > UINT32_MAX) {
                     throw std::runtime_error("Fail-closed: P4DX KV plane bytes not divisible by token count");
                 }
                 const uint32_t fmt = (kind == PdKvKind::V) ? exp.expected_v_dtype : exp.kv_dtype;
-                out.kv_tensors.push_back(PdKvTensor{
+                out.kv_tensors.push_back(PdKvTensorView{
                     l, static_cast<uint32_t>(kind), toks,
-                    static_cast<uint32_t>(flat.size() / toks), fmt, std::move(flat)});
+                    static_cast<uint32_t>(bytes.total_bytes / toks), fmt, std::move(bytes)});
             };
             if (l < rs.k_cache.size()) push_kv(PdKvKind::K, rs.k_cache[l], len_u);
             if (l < rs.v_cache.size()) push_kv(PdKvKind::V, rs.v_cache[l], len_u);
             if (l < rs.idx_k_pool.size()) push_kv(PdKvKind::IndexerK, rs.idx_k_pool[l], pool_toks);
 
-            const auto ks = (l < rs.k_scale.size()) ? flatten_cow_buf(rs.k_scale[l]) : std::vector<uint8_t>{};
-            const auto vs = (l < rs.v_scale.size()) ? flatten_cow_buf(rs.v_scale[l]) : std::vector<uint8_t>{};
-            const auto& ksink = (l < rs.k_sink.size()) ? rs.k_sink[l] : std::vector<uint8_t>{};
-            const auto& vsink = (l < rs.v_sink.size()) ? rs.v_sink[l] : std::vector<uint8_t>{};
-            const auto& rring = (l < rs.idx_raw_k_ring.size()) ? rs.idx_raw_k_ring[l] : std::vector<uint8_t>{};
+            const auto ks = (l < rs.k_scale.size()) ? q4_pd_cow_segments(rs.k_scale[l], &out.keep_alive) : PdByteSegments{};
+            const auto vs = (l < rs.v_scale.size()) ? q4_pd_cow_segments(rs.v_scale[l], &out.keep_alive) : PdByteSegments{};
+            static const std::vector<uint8_t> kEmptyVec;
+            const auto& ksink = (l < rs.k_sink.size()) ? rs.k_sink[l] : kEmptyVec;
+            const auto& vsink = (l < rs.v_sink.size()) ? rs.v_sink[l] : kEmptyVec;
+            const auto& rring = (l < rs.idx_raw_k_ring.size()) ? rs.idx_raw_k_ring[l] : kEmptyVec;
 
-            std::vector<uint8_t> aux;
-            aux.resize(20u + ks.size() + vs.size() + ksink.size() + vsink.size() + rring.size());
             const uint32_t lens[5] = {
-                static_cast<uint32_t>(ks.size()), static_cast<uint32_t>(vs.size()),
+                static_cast<uint32_t>(ks.total_bytes), static_cast<uint32_t>(vs.total_bytes),
                 static_cast<uint32_t>(ksink.size()), static_cast<uint32_t>(vsink.size()),
                 static_cast<uint32_t>(rring.size())};
-            std::memcpy(aux.data(), lens, 20u);
-            size_t off = 20u;
-            auto put = [&](const std::vector<uint8_t>& v) {
-                if (!v.empty()) { std::memcpy(aux.data() + off, v.data(), v.size()); off += v.size(); }
+            auto head_owner = std::make_shared<std::array<uint8_t, 20>>();
+            auto& head = *head_owner;
+            out.keep_alive.push_back(std::move(head_owner));
+            for (size_t i = 0; i < 5; ++i) {
+                head[i * 4 + 0] = (uint8_t)(lens[i] & 0xFFu);
+                head[i * 4 + 1] = (uint8_t)((lens[i] >> 8) & 0xFFu);
+                head[i * 4 + 2] = (uint8_t)((lens[i] >> 16) & 0xFFu);
+                head[i * 4 + 3] = (uint8_t)((lens[i] >> 24) & 0xFFu);
+            }
+            PdByteSegments aux;
+            pd_segments_append(aux, {head.data(), head.size()});
+            pd_segments_append(aux, ks);
+            pd_segments_append(aux, vs);
+            auto append_vec = [&aux](const std::vector<uint8_t>& v) {
+                if (!v.empty()) pd_segments_append(aux, std::span<const uint8_t>(v.data(), v.size()));
             };
-            put(ks); put(vs); put(ksink); put(vsink); put(rring);
-            out.state_tensors.push_back(PdStateTensor{
+            append_vec(ksink);
+            append_vec(vsink);
+            append_vec(rring);
+            out.state_tensors.push_back(PdStateTensorView{
                 static_cast<uint32_t>(PdStateKind::PrefixMeta), l,
                 static_cast<uint32_t>(PdStateDtype::RawBytes), std::move(aux)});
         }
+    }
+    return out;
+}
+
+template <class Engine>
+PdSnapshot q4_rank_snapshot_to_pd(const Engine& engine, uint32_t model_hash32,
+                                  const Q4RankSnapshot& rs, uint32_t first_token_id) {
+    const auto view = q4_rank_snapshot_to_pd_view(engine, model_hash32, rs, first_token_id);
+    PdSnapshot out{};
+    out.meta = view.meta;
+    out.first_token_id = view.first_token_id;
+    out.kv_tensors.reserve(view.kv_tensors.size());
+    for (const auto& t : view.kv_tensors) {
+        out.kv_tensors.push_back(PdKvTensor{t.layer_id, t.kind, t.token_count, t.bytes_per_token, t.fmt,
+                                            pd_segments_flatten(t.data)});
+    }
+    out.state_tensors.reserve(view.state_tensors.size());
+    for (const auto& t : view.state_tensors) {
+        out.state_tensors.push_back(PdStateTensor{t.kind, t.layer_id, t.state_dtype, pd_segments_flatten(t.data)});
     }
     return out;
 }

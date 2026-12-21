@@ -2,8 +2,10 @@
 // Copyright 2026 xe-serve contributors
 
 // CPU test: NemotronH CLI rules (src/nemotron_h_cli.hpp).
-//   - Flags the serial engine does not implement are refused, including --eval-seq-logits.
-//   - An explicit --prefix-cache or --prefix-cache-mb N > 0 is accepted only by serial serve; DFlash/CLI refuse it.
+//   - Flags the engine does not implement are refused, including --eval-seq-logits.
+//   - An explicit --prefix-cache or --prefix-cache-mb N > 0 is accepted by serial serve, with or without --dflash (the
+//     drafter follows the lineage); CLI runs and multi-slot serve refuse it.
+//   - --max-concurrent 2..max_slots needs serve mode and excludes --dflash; more slots, or a non-serve run, fail closed.
 //   - --dflash falls back to serial decode for logprobs, --dump-logits, structured output and a thinking budget,
 //     decided before the drafter loads.
 //   - Serial and DFlash runs prefill the prompt in the same chunks: --prefill-chunk when set, at most kMaxChunk.
@@ -49,7 +51,7 @@ int main() {
         d.eval_seq_logits = true;
         CHECK(refused(d, "--eval-seq-logits"), "--eval-seq-logits refused with --dflash");
     }
-    // Prefix-cache flags: NemotronH has no prefix cache, so a request for one fails closed.
+    // Prefix-cache flags: only serve mode has a lineage to reuse (serial serve, with or without --dflash).
     {
         CHECK(!nemotron_h_prefix_cache_requested(false, -1), "global default (auto) is not a request");
         CHECK(!nemotron_h_prefix_cache_requested(false, 0), "--no-prefix-cache is not a request");
@@ -62,11 +64,49 @@ int main() {
         CHECK(nemotron_h_cli_refusal(r).empty(), "--prefix-cache accepted by serial serve");
         NemotronHCliRequest d = dflash_ok();
         d.prefix_cache = nemotron_h_prefix_cache_requested(false, 512);
-        CHECK(refused(d, "--prefix-cache"), "--prefix-cache-mb 512 refused with --dflash");
+        CHECK(refused(d, "--prefix-cache"), "--prefix-cache-mb 512 refused by CLI --dflash");
         d.serve = true;
-        CHECK(refused(d, "--prefix-cache"), "--prefix-cache-mb 512 refused by DFlash serve");
+        CHECK(nemotron_h_cli_refusal(d).empty(), "--prefix-cache-mb 512 accepted by DFlash serve (the drafter follows the lineage)");
         d.prefix_cache = nemotron_h_prefix_cache_requested(false, 0);
         CHECK(nemotron_h_cli_refusal(d).empty(), "--no-prefix-cache accepted with --dflash");
+        NemotronHCliRequest c;
+        c.serve = true;
+        c.max_concurrent = 4;
+        c.max_slots = 8;
+        c.prefix_cache = nemotron_h_prefix_cache_requested(true, -1);
+        CHECK(refused(c, "--prefix-cache"), "--prefix-cache refused with --max-concurrent 4");
+    }
+    // Multi-slot serve: 2..max_slots slots, no drafter.
+    {
+        NemotronHCliRequest r;
+        r.serve = true;
+        r.max_slots = 8;
+        for (int c : {2, 3, 8}) {
+            r.max_concurrent = c;
+            CHECK(nemotron_h_cli_refusal(r).empty(), "--max-concurrent 2..8 accepted by serve");
+        }
+        r.max_concurrent = 9;
+        CHECK(refused(r, "at most 8"), "--max-concurrent 9 refused");
+        r.max_concurrent = 32;
+        CHECK(refused(r, "at most 8"), "--max-concurrent 32 refused");
+        r.max_concurrent = 4;
+        r.serve = false;
+        CHECK(refused(r, "needs serve mode"), "--max-concurrent 4 outside serve refused");
+        r.serve = true;
+        NemotronHCliRequest d = dflash_ok();
+        d.serve = true;
+        d.max_concurrent = 4;
+        CHECK(refused(d, "--dflash verifies one sequence"), "--dflash with --max-concurrent 4");
+        NemotronHCliRequest t;
+        t.serve = true;
+        t.max_concurrent = 2;
+        t.tp = 2;
+        CHECK(refused(t, "--tp and --pp"), "--tp with --max-concurrent 2");
+        NemotronHCliRequest lim;
+        lim.serve = true;
+        lim.max_slots = 4;
+        lim.max_concurrent = 5;
+        CHECK(refused(lim, "at most 4"), "--max-concurrent 5 refused when the engine has 4 slots");
     }
     // Other refusals.
     {

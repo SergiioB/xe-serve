@@ -18,6 +18,6 @@ Load **only** the playbook matching your checkpoint (`config.json` `model_type` 
 | **Z.AI GLM-5.3-Flash** (`318B` `Glm5Next`) | `glm/glm53-flash.md` | 34 KDA + 11 absorbed MLA (`M=1..16` XMX `#199`), Sinkhorn HC, Compact Arena, GPU top-64, Layer-45 MTP `--mtp-k 2` + SoloSpec, P2P `--pp auto`/`--ep 2`, `LineagePrefixCache` |
 | **Gemma-4** (`E2B/E4B/12B/26B/31B`) | `gemma4/gemma4.md` | Shared-KV dtype, exact FP16 L2-Strip auto (`12B`), DFlash + `26B-A4B` Assistant MTP, `gemma4_t2_v1` COW cache, single-sync top-K replay |
 | **LiquidAI LFM3** / **OpenAI GPT-OSS** | `lfm/lfm3.md` · `gpt-oss/gpt-oss.md` | LFM3 conv/sliding/full + sandwich RMSNorm + head gates; GPT-OSS MXFP4 + learned sinks + YaRN + Harmony tools |
-| **Cascade-3 / NemotronH · Llama · Inkling-2** | `xe-serve-architecture` + `xe-serve-rig-advisor` | Mamba-2 + Cascade-3 XML tools + `serve --dflash` / SSM `LineagePrefixCache`; `DenseBatchScheduler v2` (`Llama`/`Qwen3` `C=2..32`, `Inkling-2` `C=2..16`); NVFP4/MXFP8 XMX + DSpark |
+| **Cascade-3 / NemotronH · Llama · Inkling-2** | `xe-serve-architecture` + `xe-serve-rig-advisor` | Mamba-2 + Cascade-3 XML tools + `serve --dflash` with the SSM `LineagePrefixCache`; `DenseBatchScheduler v2` (`Llama`/`Qwen3` `C=2..32`, `Inkling-2` `C=2..16`, `NemotronH` `C=2..8`); NVFP4/MXFP8 XMX + DSpark |
 
 Treat every speed number inside a playbook as scoped to its stated hardware/quant/sampling tuple, and verify flags/kernels in `src/` before citing them.

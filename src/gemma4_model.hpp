@@ -6,6 +6,7 @@
 #include "exl3_dense_prefill.hpp"
 #include "gemma4_config.hpp"
 #include "gemma4_exl3.hpp"
+#include "gemma4_ple_residency.hpp"
 #include "gemma4_prefix_cache.hpp"
 #include "l0_runtime.hpp"
 #include "safetensors.hpp"
@@ -235,7 +236,7 @@ public:
     ze_kernel_handle_t k_add_rmsnorm_actq16_ = nullptr;
     bool dec_fuse_ = true;                                 // XE_G4_DEC_FUSE=0 turns the fusions off
     bool attn_dec_xmx_ = true;
-    bool dec_w4a8_ = false;          // W4A16 digit-split DPAS for M <= 8 (default ON on dense 12B; E4B MTP enables)
+    bool dec_w4a8_ = false;          // W4A16 digit-split DPAS for M <= 8 (default ON on dense 12B and E4B)
     bool dec_w4a8_forced_ = false;   // XE_G4_DEC_W4A8 overrides it
     bool use_sk8_wgn1_ = true;       // XE_NO_SK8_WGN1=1 forces sk4 fallback for A/B
     int dec_split_len_ = 512;                              // keys per split-K block of the XMX decode kernel
@@ -244,6 +245,7 @@ public:
     bool ts_decode_ = false;
     ze_kernel_handle_t k_ple_project_ = nullptr;
     ze_kernel_handle_t k_ple_inputs_ = nullptr;
+    ze_kernel_handle_t k_ple_inputs_i8_ = nullptr;       // gemma4_ple_inputs_int8, XE_G4_PLE_DTYPE=int8 only
     ze_kernel_handle_t k_ple_gate_ = nullptr;
     ze_kernel_handle_t k_lm_head_ = nullptr;
     ze_kernel_handle_t k_lm_head_xmx_ = nullptr;
@@ -283,7 +285,17 @@ public:
     ze_kernel_handle_t k_moe_dpas_bf16_ = nullptr;
 
     // Global weights
-    void* ple_embeddings_[2] = {}; // token table split at vocab_size / 2
+    void* ple_embeddings_[2] = {}; // token table split at vocab_size / 2 (BF16, or INT8 with XE_G4_PLE_DTYPE=int8)
+    void* ple_scales_[2] = {};     // FP32 group-128 scales of the INT8 table, same split
+    Gemma4PleDtype ple_dtype_ = Gemma4PleDtype::Bf16;
+    void upload_ple_table(const uint16_t* table_host); // both halves, in ple_dtype_
+    // The pre-upload estimates price the token table as BF16; swap in the configured residency before checking.
+    size_t ple_residency_adjust(size_t est_weights) const {
+        if (!cfg_.per_layer_input || ple_dtype_ != Gemma4PleDtype::Int8) return est_weights;
+        const int64_t v = cfg_.vocab_size, l = cfg_.num_layers, p = cfg_.per_layer_input;
+        return est_weights - (size_t)gemma4_ple_table_bytes(Gemma4PleDtype::Bf16, v, l, p)
+                           + (size_t)gemma4_ple_table_bytes(Gemma4PleDtype::Int8, v, l, p);
+    }
     void* ple_model_projection_ = nullptr;
     void* ple_projection_norm_ = nullptr;
     void* embed_tokens_ = nullptr; // [V, H] bf16 (GPU tied lm_head / DFlash, or nullptr when host-resident EXL3)
@@ -477,8 +489,6 @@ public:
     static int decode_bucket(int p) { return gemma4_decode_bucket(p); }
     // Full-attention decode / verify (M <= 8) of one layer into `out`: the split-K XMX kernel for E4B
     // (separate BF16 K/V, D = 512), else the scalar split kernel. ns_full is the bucket's split count.
-    // E4B with MTP: one W4A8 linear path for M = 1 and verify rows (faster verify, same rows alone or batched).
-    void set_decode_w4a8(bool on);
     // W4A8 linear whose INT8 digit rows and scales are already in d_xi8_ / d_sx_.
     void launch_dpas_preq(const PackedLinear& lin, void* out, int M);
     void launch_full_attn_decode(const Gemma4LayerWeights& lw, void* q, void* positions, void* out, int M, int Hq, int ns_full);
