@@ -219,7 +219,7 @@ struct Vram {
     double tp2_per_gpu;
 };
 
-Vram estimate(const JsonVal& text, bool qwen4, double weights, unsigned context, const MuseGlimmerConfig* muse = nullptr) {
+Vram estimate(const JsonVal& text, bool qwen4, bool nemochonk, double weights, unsigned context, const MuseGlimmerConfig* muse = nullptr) {
     if (muse) {
         const double swa_ctx = std::min<double>(context, (double)muse->sliding_window);
         const double eff_tokens = (double)muse->num_global_layers() * (double)context +
@@ -234,7 +234,14 @@ Vram estimate(const JsonVal& text, bool qwen4, double weights, unsigned context,
     const double kv_heads = size_field(text, "num_key_value_heads", heads);
     if (!layers || !head_dim || !kv_heads) return {context, 0, 0};
     double attn_layers = qwen4 ? std::floor(layers / std::max(1.0, size_field(text, "full_attention_interval", 4))) : layers;
-    if (text.has("layer_types") && text.at("layer_types").type == JsonVal::Array && !text.at("layer_types").arr.empty()) {
+    if (nemochonk && text.has("hybrid_layer_pattern") && text.at("hybrid_layer_pattern").type == JsonVal::String) {
+        const std::string& pat = text.at("hybrid_layer_pattern").str;
+        double dsa_cnt = 0.0;
+        for (char ch : pat) {
+            if (ch == '*') dsa_cnt += 1.0;
+        }
+        if (dsa_cnt > 0.0) attn_layers = dsa_cnt;
+    } else if (text.has("layer_types") && text.at("layer_types").type == JsonVal::Array && !text.at("layer_types").arr.empty()) {
         double non_linear = 0;
         for (const auto& lt : text.at("layer_types").arr) {
             if (lt.type == JsonVal::String && lt.str != "linear_attention") non_linear += 1.0;
@@ -243,11 +250,41 @@ Vram estimate(const JsonVal& text, bool qwen4, double weights, unsigned context,
     }
     const double mtp = (size_field(text, "mtp_num_hidden_layers") > 0 ||
                         size_field(text, "num_nextn_predict_layers") > 0) ? 1 : 0;
-    const double indexer = qwen4 ? (attn_layers + mtp) * size_field(text, "indexer_head_dim", 128) *
-                                   2 / std::max(1.0, size_field(text, "indexer_compress_ratio", 4)) : 0;
-    const double kv = (4 * head_dim * kv_heads * (attn_layers + mtp) + indexer) * context / gib;
-    const double tp_kv = (4 * head_dim * (std::ceil(kv_heads / 2) * attn_layers + kv_heads * mtp) + indexer) *
-                         context / gib;
+    double kv = 0.0;
+    double tp_kv = 0.0;
+    if (nemochonk) {
+        double dsa_indexers = attn_layers;
+        if (text.has("dsa_sharing") && text.at("dsa_sharing").type == JsonVal::String &&
+            !text.at("dsa_sharing").str.empty()) {
+            const std::string& sh = text.at("dsa_sharing").str;
+            double full_cnt = 0.0;
+            size_t pos = 0;
+            while (pos <= sh.size()) {
+                const size_t comma = sh.find(',', pos);
+                const std::string_view tok = (comma == std::string::npos)
+                                                 ? std::string_view(sh).substr(pos)
+                                                 : std::string_view(sh).substr(pos, comma - pos);
+                if (tok == "full") full_cnt += 1.0;
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+            dsa_indexers = full_cnt;
+        }
+        const double dsa_kv_row = field(text, "dsa_fp8_kv_cache").as_bool(true) ? 528.0 : (4.0 * head_dim * kv_heads);
+        const double mtp_kv_row = field(text, "mtp_dsa_fp8_kv_cache").as_bool(false) ? 528.0 : (4.0 * head_dim * kv_heads);
+        const double dsa_idx_row = size_field(text, "dsa_head_dim", 128) + 4.0;
+        const double mtp_idx_row = size_field(text, "mtp_dsa_head_dim", size_field(text, "dsa_head_dim", 128)) + 4.0;
+        kv = (attn_layers * dsa_kv_row + mtp * mtp_kv_row + dsa_indexers * dsa_idx_row + mtp * mtp_idx_row) *
+             context / gib;
+        // NemoChonk DSA uses MQA (kv_heads=1) and replicates KV + indexer caches on each TP rank.
+        tp_kv = kv;
+    } else {
+        const double indexer = qwen4 ? (attn_layers + mtp) * size_field(text, "indexer_head_dim", 128) *
+                                       2 / std::max(1.0, size_field(text, "indexer_compress_ratio", 4)) : 0;
+        kv = (4 * head_dim * kv_heads * (attn_layers + mtp) + indexer) * context / gib;
+        tp_kv = (4 * head_dim * (std::ceil(kv_heads / 2) * attn_layers + kv_heads * mtp) + indexer) *
+                context / gib;
+    }
     // Allow room for rotary/activation/graph buffers and replicated metadata.
     return {context, weights + kv + 1.0, weights * 0.60 + tp_kv + 1.0};
 }
@@ -410,9 +447,21 @@ void inspect_checkpoint(const std::string& model_dir, bool verify_hashes, bool j
             << "Context\tGiB\tB50 16\tB60 24\tB70 32\t2x B70 (GiB/GPU)\n";
     }
     comma = false;
+    const bool is_nemochonk = (type.str == "nemochonk" || type.str == "nemochonk_text");
+    uint64_t host_only_bytes = 0;
+    if (is_nemochonk) {
+        for (const auto& [name, t] : store.tensors()) {
+            if (name.starts_with("model.language_model.embed_tokens.") ||
+                name.starts_with("model.embed_tokens.") ||
+                name.starts_with("tok_embeddings.")) {
+                host_only_bytes += t.nbytes;
+            }
+        }
+    }
+    const double est_weights_gib = (bytes > host_only_bytes ? (bytes - host_only_bytes) : 0ULL) / gib;
     for (unsigned context : {8192u, 32768u, 131072u, 262144u}) {
         const bool qwen4 = type.str.starts_with("qwen4");
-        const auto e = estimate(text, qwen4, bytes / gib, context, is_muse ? &muse_cfg : nullptr);
+        const auto e = estimate(text, qwen4, is_nemochonk, est_weights_gib, context, is_muse ? &muse_cfg : nullptr);
         const auto fit = [&](double used, int capacity) { return used == 0 ? "null" : used <= capacity ? "true" : "false"; };
         const auto word = [&](double used, int capacity) { return used == 0 ? "unknown" : used <= capacity ? "fits" : "over"; };
         if (json) {
@@ -435,7 +484,13 @@ void inspect_checkpoint(const std::string& model_dir, bool verify_hashes, bool j
         comma = true;
     }
     if (json) out << "]}\n";
-    else if (verify_hashes) out << "SHA-256 verified for " << verified << " tensors\n";
+    else {
+        if (is_nemochonk) {
+            out << "Note: NemoChonk keeps embed_tokens in host RAM (" << host_only_bytes / gib
+                << " GiB excluded above); 3-tier VRAM+RAM MoE offload (e.g. --moe-host-gb 8) fits larger checkpoints on 1x GPU.\n";
+        }
+        if (verify_hashes) out << "SHA-256 verified for " << verified << " tensors\n";
+    }
     output << out.str();
 }
 

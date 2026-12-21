@@ -796,10 +796,14 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
         if (quant_fmt.empty()) quant_fmt = str_of(q, "format");
     };
     for (const char* qname : {"quantization_config.json", "packed_quant_config.json", "hf_quant_config.json"}) {
-        std::ifstream qf(fs::path(dir) / qname);
+        const fs::path qpath = fs::path(dir) / qname;
+        std::ifstream qf(qpath, std::ios::binary);
         if (!qf) continue;
-        std::stringstream qb; qb << qf.rdbuf(); JsonVal q;
-        if (JsonParser::try_parse_strict(qb.str(), q)) inspect_quant_obj(q);
+        std::error_code ec; JsonVal q;
+        const auto fsz = fs::file_size(qpath, ec);
+        if (!ec && fsz > (1u << 20)) { if (json_parse_top_level_scalars(qf, q)) inspect_quant_obj(q); continue; }
+        std::stringstream qb; qb << qf.rdbuf(); const std::string qs = qb.str();
+        if (JsonParser::try_parse_strict(qs, q) || json_parse_top_level_scalars_str(qs, q)) inspect_quant_obj(q);
     }
     if (cfg.has("quantization_config")) inspect_quant_obj(cfg.at("quantization_config"));
     if (cfg.has("text_config") && cfg.at("text_config").type == JsonVal::Object &&

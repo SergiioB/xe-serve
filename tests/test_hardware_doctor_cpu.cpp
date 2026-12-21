@@ -422,6 +422,36 @@ static void test_battlemage_pci_ids() {
     check(battlemage_arch(0x56A0u).empty(), "Alchemist 0x56A0 not classified as Battlemage");
 }
 
+static void test_exl3_large_quantization_config_detect() {
+    Fixture f("exl3-big-qcfg");
+    const fs::path mdir = f.models / "nemochonk-exl3";
+    fs::create_directories(mdir);
+    write_file(mdir / "config.json", R"({
+      "model_type": "nemochonk",
+      "text_config": {"model_type": "nemochonk_text", "moe_num_experts": 128}
+    })");
+    std::string big_qc = "{\"tensor_storage\": {";
+    for (int i = 0; i < 200; ++i) {
+        if (i > 0) big_qc += ", ";
+        big_qc += "\"layer." + std::to_string(i) + "\": {\"bits\": 99, \"codebook\": \"bogus\"}";
+    }
+    big_qc += "}, \"quant_method\": \"exl3\", \"codebook\": \"mul1\", \"bits\": 2.6}";
+    check(big_qc.size() > 8192, "fixture quantization_config.json exceeds 8 KiB");
+    write_file(mdir / "quantization_config.json", big_qc);
+    write_file(mdir / "model.safetensors", std::string(1024, '\0'));
+
+    xe2::hwpolicy::GpuTopology gpu{};
+    gpu.count = 1;
+    gpu.vram_bytes = 32ULL << 30;
+    gpu.arch = "bmg_g31";
+    bool known = false;
+    const auto prof = load_model_profile(mdir.string(), gpu, known);
+    check(known, "large quant_config marks model profile known");
+    check(prof.model_type == "nemochonk", "large quant_config detects nemochonk");
+    check(prof.format == xe2::hwpolicy::ModelFormat::Exl3Mul1,
+          "large quant_config with tensor_storage first still detects Exl3Mul1");
+}
+
 int main() {
     test_zfs_recordsize();
     test_sha256_vector();
@@ -432,6 +462,7 @@ int main() {
     test_degraded_missing_sysfs();
     test_json_escaping_and_schema();
     test_human_badges();
+    test_exl3_large_quantization_config_detect();
 
     if (g_fail != 0) {
         std::fprintf(stderr, "test_hardware_doctor_cpu: %d/%d checks failed\n", g_fail, g_checks);

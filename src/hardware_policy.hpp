@@ -679,28 +679,48 @@ inline Recommendation recommend(const Topology& t, const ModelProfile& m, const 
     }
 
     if (eng == Engine::NemoChonk) {
-        const bool is_flash = (m.weights_bytes > (120ULL << 30));
+        const bool is_exl3 = (m.format == ModelFormat::Exl3Mul1);
+        const bool is_flash = is_exl3 ? (m.weights_bytes > (90ULL << 30)) : (m.weights_bytes > (120ULL << 30));
         const uint64_t total_vram = vram * static_cast<uint64_t>(gpus);
         r.profile = is_flash ? "nemochonk-flash-422b" : "nemochonk-nano-95b";
-        r.model = is_flash ? "Mistral 5 / NemoChonk Flash 422B-A24B MXFP4" : "Mistral 5 / NemoChonk Nano 95B-A7B MXFP4";
-        r.quant = "Native MXFP4 + FP8 dense";
+        if (is_exl3) {
+            r.model = is_flash ? "Mistral 5 / NemoChonk Flash 422B-A24B EXL3" : "Mistral 5 / NemoChonk Nano 95B-A7B EXL3";
+            r.quant = "EXL3 mul1";
+        } else {
+            r.model = is_flash ? "Mistral 5 / NemoChonk Flash 422B-A24B MXFP4" : "Mistral 5 / NemoChonk Nano 95B-A7B MXFP4";
+            r.quant = "Native MXFP4 + FP8 dense";
+        }
         std::string cmd = "xe-serve serve --model <model-dir>";
         if (is_flash) {
+            const std::string hot_flag = is_exl3 ? "" : " --moe-hot-profile ~/.cache/xe-serve/flash422b.nchp";
             if (total_vram >= 248) {
                 cmd += " --pp auto --devices all --mtp-k 3 --max-seq 262144";
             } else if (gpus >= 4) {
                 cmd += " --pp auto --devices all --moe-host-gb " + host_cache_gb(t.mem) +
-                       " --mtp-k 3 --moe-hot-profile ~/.cache/xe-serve/flash422b.nchp --max-seq 131072";
+                       " --mtp-k 3" + hot_flag + " --max-seq 131072";
             } else if (gpus == 2 && total_vram >= 56) {
                 const uint64_t safe_h = (ram_gib <= 68)
                     ? std::min<uint64_t>(42, ram_gib > 22 ? ram_gib - 20 : 16)
                     : std::min<uint64_t>(190, ram_gib > 24 ? (uint64_t)(ram_gib * 78ULL / 100ULL) : 42);
                 cmd += " --tp 2 --moe-host-gb " + std::to_string(safe_h) +
-                       " --mtp-k 3 --moe-hot-profile ~/.cache/xe-serve/flash422b.nchp --max-seq 65536";
+                       " --mtp-k 3" + hot_flag + " --max-seq 65536";
             } else {
                 if (gpus > 1) cmd += " --pp auto --devices all";
                 cmd += " --moe-host-gb " + host_cache_gb(t.mem) +
-                       " --mtp-k 3 --moe-hot-profile ~/.cache/xe-serve/flash422b.nchp --max-seq 65536";
+                       " --mtp-k 3" + hot_flag + " --max-seq 65536";
+            }
+        } else if (is_exl3) {
+            if (gpus == 2 && (!m.expert_offload || total_vram >= 56)) {
+                cmd += " --tp 2 --mtp-k 3 --max-seq 262144";
+            } else if (!m.expert_offload) {
+                if (gpus > 1) cmd += " --pp auto --devices all";
+                cmd += " --mtp-k 3 --max-seq 262144";
+            } else {
+                if (gpus > 1) cmd += " --pp auto --devices all";
+                const uint64_t need_gb = std::max<uint64_t>(8ULL, (m.cold_expert_bytes + (2ULL << 30)) >> 30);
+                const uint64_t max_h = std::max<uint64_t>(4ULL, std::max<uint64_t>(ram_gib / 2, (ram_gib > 14) ? (ram_gib - 14) : 0ULL));
+                const uint64_t rec_h = std::min<uint64_t>(need_gb, max_h);
+                cmd += " --moe-host-gb " + std::to_string(rec_h) + " --mtp-k 3 --max-seq 262144";
             }
         } else {
             if (gpus == 2 && total_vram >= 56) {
@@ -713,10 +733,13 @@ inline Recommendation recommend(const Topology& t, const ModelProfile& m, const 
                        " --mtp-k 3 --moe-hot-profile ~/.cache/xe-serve/nano95b.nchp --max-seq 131072";
             }
         }
-        if (m.expert_offload && !cc.empty()) cmd += cc;
+        if (!is_exl3 && m.expert_offload && !cc.empty()) cmd += cc;
         r.command = cmd;
-        if (m.expert_offload && !cold.enabled) {
+        if (!is_exl3 && m.expert_offload && !cold.enabled) {
             r.notes.push_back("CPU-cold stays off by default; opt in with --moe-cpu-cold on (or XE_MOE_CPU_COLD=1) only on fast AVX2+FMA CPUs if 3-tier RAM-bound.");
+        }
+        if (is_exl3 && m.expert_offload) {
+            r.notes.push_back("EXL3 missing experts pre-pack into pinned host RAM at load time (0 disk reads after load when --moe-host-gb covers the spill).");
         }
         if (t.storage.kind == StorageKind::Nvme && t.storage.nvme_gen == 3) r.notes.push_back("NVMe Gen3 reads about 2.4 GB/s; Gen4 reads about 6.5 GB/s.");
         if (t.storage.kind == StorageKind::Ssd || t.storage.kind == StorageKind::Hdd) r.notes.push_back("Cold experts stream from the models directory; SATA and HDD are several times slower than NVMe.");

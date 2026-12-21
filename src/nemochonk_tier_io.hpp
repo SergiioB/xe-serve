@@ -6,14 +6,25 @@
 // for NemoChonk 3-tier VRAM -> Pinned RAM -> NVMe expert streaming (Flash 422B / 1x-GPU Nano 95B).
 
 #include "dsv41_engram_coalesce.hpp"
+#include "nemochonk_exl3.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <fcntl.h>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <unistd.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -30,6 +41,257 @@ struct NemoChonkExpertReadJob {
     size_t piece_cap[4] = {0, 0, 0, 0};
     uint8_t* dst = nullptr; // must be 4096-byte aligned with at least total_bytes + 8192 headroom when using direct io_uring!
     size_t dst_cap = 0;     // capacity of dst (>= total_bytes; >= total_bytes + 8192 enables zero-bounce unaligned O_DIRECT)
+};
+
+// 6-piece raw EXL3 routed-expert cold disk read job (w1.{trellis,suh,svh}, w2.{trellis,suh,svh}),
+// unpacked directly into a contiguous 256B-aligned Exl3NcExpertLayout slab slot via exl3_nc_pack_expert_slot.
+// Also supports parallel fail-closed .mul1 verification (during load or on cold reads).
+struct NemoChonkExl3ReadJob {
+    int fd[6] = {-1, -1, -1, -1, -1, -1};
+    int dfd[6] = {-1, -1, -1, -1, -1, -1};
+    uint64_t off[6] = {0, 0, 0, 0, 0, 0};
+    uint64_t bytes[6] = {0, 0, 0, 0, 0, 0};
+    int mul1_fd[2] = {-1, -1};
+    uint64_t mul1_off[2] = {0, 0};
+    bool verify_mul1 = false;
+    bool mul1_only = false;
+    Exl3NcExpertLayout lay;
+    uint8_t* dst_slot = nullptr;
+    size_t dst_stride_bytes = 0;
+};
+
+class NemoChonkExl3DiskReader {
+public:
+    explicit NemoChonkExl3DiskReader(int n_threads = 8) {
+        n_threads = std::max(1, std::min(16, n_threads));
+        workers_.reserve((size_t)n_threads);
+        for (int t = 0; t < n_threads; ++t) workers_.emplace_back([this] { loop(); });
+    }
+    ~NemoChonkExl3DiskReader() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            cv_.notify_all();
+        }
+        for (auto& th : workers_) if (th.joinable()) th.join();
+    }
+    void submit(std::vector<NemoChonkExl3ReadJob> jobs) {
+        if (jobs.empty()) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (busy_) {
+            throw std::runtime_error("NemoChonk EXL3 disk reader: submit() called while previous batch is still busy");
+        }
+        jobs_ = std::move(jobs);
+        total_ = jobs_.size();
+        next_idx_.store(0, std::memory_order_relaxed);
+        done_.store(0, std::memory_order_relaxed);
+        err_ = nullptr;
+        busy_ = true;
+        ++gen_;
+        cv_.notify_all();
+    }
+    void wait() {
+        std::exception_ptr err;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            done_cv_.wait(lk, [this] { return !busy_; });
+            err = err_;
+            err_ = nullptr;
+        }
+        if (err) std::rethrow_exception(err);
+    }
+    void drain_nothrow() noexcept {
+        std::unique_lock<std::mutex> lk(mu_);
+        done_cv_.wait(lk, [this] { return !busy_; });
+        err_ = nullptr;
+    }
+
+private:
+    struct AlignedBuf {
+        uint8_t* ptr = nullptr;
+        size_t cap = 0;
+        ~AlignedBuf() { if (ptr) std::free(ptr); }
+        bool ensure(size_t need) noexcept {
+            if (need <= cap) return true;
+            if (ptr) std::free(ptr);
+            ptr = nullptr;
+            cap = 0;
+            void* raw = nullptr;
+            if (::posix_memalign(&raw, 4096, need) == 0 && raw != nullptr) {
+                ptr = static_cast<uint8_t*>(raw);
+                cap = need;
+                return true;
+            }
+            return false;
+        }
+    };
+
+    static void pread_all(int fd, uint64_t off, void* dst, size_t nbytes) {
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        size_t done = 0;
+        while (done < nbytes) {
+            ssize_t n = ::pread(fd, p + done, nbytes - done, static_cast<off_t>(off + done));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error(std::string("NemoChonk EXL3 pread failed: ") + std::strerror(errno));
+            }
+            if (n == 0) throw std::runtime_error("NemoChonk EXL3 pread unexpected EOF");
+            done += static_cast<size_t>(n);
+        }
+    }
+    static const uint8_t* pread_span(int dfd, int bfd, uint64_t off, size_t nbytes, AlignedBuf& buf) {
+        if (dfd >= 0) {
+            const uint64_t aoff = off & ~4095ULL;
+            const size_t skew = static_cast<size_t>(off - aoff);
+            const size_t alen = (skew + nbytes + 4095ULL) & ~4095ULL;
+            if (buf.ensure(alen)) {
+                size_t done = 0;
+                bool ok = true;
+                while (done < alen) {
+                    ssize_t n = ::pread(dfd, buf.ptr + done, alen - done, static_cast<off_t>(aoff + done));
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        ok = false;
+                        break;
+                    }
+                    if (n == 0) break;
+                    done += static_cast<size_t>(n);
+                }
+                if (ok && done >= skew + nbytes) {
+                    return buf.ptr + skew;
+                }
+            }
+        }
+        const size_t alen = (nbytes + 4095ULL) & ~4095ULL;
+        if (!buf.ensure(alen)) {
+            throw std::runtime_error("NemoChonk EXL3: failed to allocate read staging buffer");
+        }
+        pread_all(bfd, off, buf.ptr, nbytes);
+        (void)::posix_fadvise(bfd, static_cast<off_t>(off), static_cast<off_t>(nbytes), POSIX_FADV_DONTNEED);
+        return buf.ptr;
+    }
+
+    void loop() {
+        AlignedBuf bounce;
+        std::vector<uint16_t> pieces[6];
+        uint64_t seen = 0;
+        for (;;) {
+            size_t total = 0;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return stop_ || gen_ != seen; });
+                if (stop_) break;
+                seen = gen_;
+                total = total_;
+            }
+            for (;;) {
+                const size_t idx = next_idx_.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= total) break;
+                const NemoChonkExl3ReadJob& j = jobs_[idx];
+                try {
+                    bool mul1_checked[2] = {false, false};
+                    if (!j.mul1_only) {
+                        if (!j.lay.valid()) {
+                            throw std::runtime_error("NemoChonk EXL3: invalid expert layout in disk read job");
+                        }
+                        uint64_t exp_bytes[6] = {};
+                        exl3_nc_expected_piece_bytes(j.lay, exp_bytes);
+                        for (int p = 0; p < 6; ++p) {
+                            if (j.bytes[p] != exp_bytes[p]) {
+                                throw std::runtime_error("NemoChonk EXL3: piece " + std::to_string(p) +
+                                                         " byte length " + std::to_string(j.bytes[p]) +
+                                                         " != expected " + std::to_string(exp_bytes[p]));
+                            }
+                            if (j.fd[p] < 0) {
+                                throw std::runtime_error("NemoChonk EXL3: missing expert piece file descriptor");
+                            }
+                            pieces[p].resize(static_cast<size_t>(j.bytes[p] / sizeof(uint16_t)));
+                        }
+                        // Coalesce contiguous/nearby pieces in the same shard FD (<= 64 KiB gap) into one pread.
+                        int ord[6] = {0, 1, 2, 3, 4, 5};
+                        std::sort(ord, ord + 6, [&](int a, int b) {
+                            return (j.fd[a] != j.fd[b]) ? (j.fd[a] < j.fd[b]) : (j.off[a] < j.off[b]);
+                        });
+                        static constexpr uint64_t kMaxCoalesceGap = 65536ULL;
+                        int g0 = 0;
+                        while (g0 < 6) {
+                            const int p0 = ord[g0];
+                            const int fd = j.fd[p0];
+                            const int dfd = j.dfd[p0];
+                            const uint64_t span_begin = j.off[p0];
+                            uint64_t span_end = span_begin + j.bytes[p0];
+                            int g1 = g0 + 1;
+                            while (g1 < 6) {
+                                const int pg = ord[g1];
+                                if (j.fd[pg] != fd || j.dfd[pg] != dfd) break;
+                                if (j.off[pg] > span_end + kMaxCoalesceGap) break;
+                                span_end = std::max(span_end, j.off[pg] + j.bytes[pg]);
+                                ++g1;
+                            }
+                            const uint8_t* span_ptr = pread_span(dfd, fd, span_begin,
+                                                                 static_cast<size_t>(span_end - span_begin), bounce);
+                            for (int g = g0; g < g1; ++g) {
+                                const int pg = ord[g];
+                                std::memcpy(pieces[pg].data(), span_ptr + (j.off[pg] - span_begin),
+                                            static_cast<size_t>(j.bytes[pg]));
+                            }
+                            if (j.verify_mul1) {
+                                for (int m = 0; m < 2; ++m) {
+                                    if (!mul1_checked[m] && j.mul1_fd[m] == fd &&
+                                        j.mul1_off[m] >= span_begin && j.mul1_off[m] + sizeof(uint32_t) <= span_end) {
+                                        nemochonk_exl3_check_mul1(m == 0 ? "expert.w1" : "expert.w2",
+                                                                  span_ptr + (j.mul1_off[m] - span_begin),
+                                                                  sizeof(uint32_t));
+                                        mul1_checked[m] = true;
+                                    }
+                                }
+                            }
+                            g0 = g1;
+                        }
+                    }
+                    if (j.verify_mul1 || j.mul1_only) {
+                        for (int m = 0; m < 2; ++m) {
+                            if (mul1_checked[m]) continue;
+                            if (j.mul1_fd[m] < 0) {
+                                throw std::runtime_error("NemoChonk EXL3: missing mul1 file descriptor");
+                            }
+                            uint32_t v = 0;
+                            pread_all(j.mul1_fd[m], j.mul1_off[m], &v, sizeof(v));
+                            (void)::posix_fadvise(j.mul1_fd[m], static_cast<off_t>(j.mul1_off[m]),
+                                                  static_cast<off_t>(sizeof(v)), POSIX_FADV_DONTNEED);
+                            nemochonk_exl3_check_mul1(m == 0 ? "expert.w1" : "expert.w2", &v, sizeof(v));
+                        }
+                    }
+                    if (!j.mul1_only) {
+                        exl3_nc_pack_expert_slot(
+                            j.lay,
+                            pieces[0].data(), pieces[1].data(), pieces[2].data(),
+                            pieces[3].data(), pieces[4].data(), pieces[5].data(),
+                            j.dst_slot, j.dst_stride_bytes, /*num_threads=*/1);
+                    }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (!err_) err_ = std::current_exception();
+                }
+                if (done_.fetch_add(1, std::memory_order_acq_rel) + 1 == total) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    busy_ = false;
+                    done_cv_.notify_one();
+                }
+            }
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_, done_cv_;
+    std::vector<std::thread> workers_;
+    std::vector<NemoChonkExl3ReadJob> jobs_;
+    std::atomic<size_t> next_idx_{0};
+    std::atomic<size_t> done_{0};
+    size_t total_ = 0;
+    uint64_t gen_ = 0;
+    bool busy_ = false, stop_ = false;
+    std::exception_ptr err_;
 };
 
 // Raw-syscall Linux io_uring O_DIRECT async reader for NemoChonk experts.

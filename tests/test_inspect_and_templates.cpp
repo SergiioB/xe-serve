@@ -193,6 +193,82 @@ int main(int argc, char** argv) {
     assert(missing_manifest);
     fs::remove_all(exl3_dir);
 
+    // NemoChonk HF EXL3 checkpoint inspection: hybrid_layer_pattern '*', dsa_sharing, FP8 DSA KV,
+    // MTP BF16 KV + indexer (+4B scale), host-RAM embed_tokens exclusion, and text-only nemochonk_text.
+    {
+        constexpr double kGib = 1024.0 * 1024.0 * 1024.0;
+        const auto nc_dir = fs::temp_directory_path() / ("xe-inspect-nc-" + std::to_string(getpid()));
+        fs::create_directory(nc_dir);
+        std::ofstream(nc_dir / "config.json") << R"({
+            "model_type":"nemochonk",
+            "text_config":{
+                "model_type":"nemochonk_text","num_hidden_layers":10,"num_attention_heads":8,
+                "num_key_value_heads":1,"head_dim":256,"hybrid_layer_pattern":"M*EM*EM*EM",
+                "dsa_sharing":"full,shared,full","dsa_head_dim":128,"dsa_fp8_kv_cache":true,
+                "mtp_num_hidden_layers":1,"mtp_dsa_head_dim":128,"mtp_dsa_fp8_kv_cache":false
+            }
+        })";
+        std::ofstream(nc_dir / "quantization_config.json") << R"({
+            "quant_method":"exl3","version":"0.0.1","bits":2.60,"head_bits":4,"codebook":"mul1",
+            "tensor_storage":{"lm_head":{"quant_format":"exl3","bits_per_weight":4.0,"stored_tensors":{"lm_head.mul1":{}}}}
+        })";
+        // Host-RAM embed_tokens: 1024 + 512 = 1536 B; VRAM lm_head: 512 + 64 + 64 + 4 = 644 B.
+        const std::string nc_hdr = R"({
+            "model.language_model.embed_tokens.trellis":{"dtype":"I16","shape":[8,64],"data_offsets":[0,1024]},
+            "model.language_model.embed_tokens.signs":{"dtype":"F16","shape":[256],"data_offsets":[1024,1536]},
+            "lm_head.trellis":{"dtype":"I16","shape":[2,2,64],"data_offsets":[1536,2048]},
+            "lm_head.suh":{"dtype":"F16","shape":[32],"data_offsets":[2048,2112]},
+            "lm_head.svh":{"dtype":"F16","shape":[32],"data_offsets":[2112,2176]},
+            "lm_head.mul1":{"dtype":"I32","shape":[],"data_offsets":[2176,2180]}
+        })";
+        {
+            std::ofstream shard(nc_dir / "model.safetensors", std::ios::binary);
+            const uint64_t len = nc_hdr.size();
+            shard.write((const char*)&len, sizeof(len));
+            shard << nc_hdr << std::string(2180, '\0');
+        }
+        std::ostringstream nc_json, nc_txt;
+        xe2::inspect_checkpoint(nc_dir.string(), false, true, nc_json);
+        xe2::inspect_checkpoint(nc_dir.string(), false, false, nc_txt);
+        const auto nj = JsonParser::parse(nc_json.str());
+        assert(nj.at("model_type").str == "nemochonk");
+        assert(nj.at("tier").str == "EXL3-2.60");
+        // Expected 256K KV+indexer: (3 * 528 + 1 * 1024 + 2 * 132 + 1 * 132) * 262144 / GiB = 3004 * 262144 / GiB
+        const double w_gib = 644.0 / kGib;
+        const double kv256_gib = (3.0 * 528.0 + 1024.0 + 2.0 * 132.0 + 132.0) * 262144.0 / kGib;
+        const auto& v256 = nj.at("vram_estimates").arr.at(3);
+        assert(v256.at("context").as_int() == 262144);
+        assert(std::abs(v256.at("single_gib").num - (w_gib + kv256_gib + 1.0)) < 0.001);
+        assert(std::abs(v256.at("tp2_gib_per_gpu").num - (w_gib * 0.60 + kv256_gib + 1.0)) < 0.001);
+        assert(nc_txt.str().find("Note: NemoChonk keeps embed_tokens in host RAM") != std::string::npos);
+
+        // Text-only nemochonk_text checkpoint with model.embed_tokens.* prefix
+        std::ofstream(nc_dir / "config.json") << R"({
+            "model_type":"nemochonk_text","num_hidden_layers":10,"num_attention_heads":8,
+            "num_key_value_heads":1,"head_dim":256,"hybrid_layer_pattern":"M*EM*EM*EM",
+            "dsa_head_dim":128,"dsa_fp8_kv_cache":true
+        })";
+        const std::string nc_txt_hdr = R"({
+            "model.embed_tokens.weight":{"dtype":"BF16","shape":[1024,1024],"data_offsets":[0,2097152]},
+            "lm_head.weight":{"dtype":"BF16","shape":[32,32],"data_offsets":[2097152,2099200]}
+        })";
+        {
+            std::ofstream shard(nc_dir / "model.safetensors", std::ios::binary);
+            const uint64_t len = nc_txt_hdr.size();
+            shard.write((const char*)&len, sizeof(len));
+            shard << nc_txt_hdr << std::string(2099200, '\0');
+        }
+        std::ostringstream nct_json, nct_txt;
+        xe2::inspect_checkpoint(nc_dir.string(), false, true, nct_json);
+        xe2::inspect_checkpoint(nc_dir.string(), false, false, nct_txt);
+        const auto ntj = JsonParser::parse(nct_json.str());
+        const double nt_w_gib = 2048.0 / kGib;
+        const double nt_kv256_gib = (3.0 * 528.0 + 3.0 * 132.0) * 262144.0 / kGib;
+        assert(std::abs(ntj.at("vram_estimates").arr.at(3).at("single_gib").num - (nt_w_gib + nt_kv256_gib + 1.0)) < 0.001);
+        assert(nct_txt.str().find("Note: NemoChonk keeps embed_tokens in host RAM") != std::string::npos);
+        fs::remove_all(nc_dir);
+    }
+
     std::string sha_block(1000, 'a');
     assert(xe2::sha256_hex(reinterpret_cast<const uint8_t*>(sha_block.data()), sha_block.size()) ==
            "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3");

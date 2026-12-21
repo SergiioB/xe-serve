@@ -193,6 +193,12 @@ static std::string detect_model_type(const std::string& model_dir, int& n_ctx_tr
                                  " (pass a HuggingFace-style XeBit, EXL3, NemoChonk, or Inkling-2 checkpoint directory)");
     }
     if (xe2::NemoChonkConfig::is_nemochonk_dir(model_dir)) {
+        try {
+            const auto nc = xe2::NemoChonkConfig::from_dir(model_dir);
+            if (nc.max_position_embeddings > 0) n_ctx_train = nc.max_position_embeddings;
+        } catch (...) {
+            // Let NemoChonkConfig::from_dir report the exact fail-closed error in engine init.
+        }
         return "nemochonk";
     }
     std::string cfg_path = model_dir + "/config.json";

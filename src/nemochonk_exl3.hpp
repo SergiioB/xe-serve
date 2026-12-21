@@ -2,255 +2,701 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
-// EXL3 mul1 checkpoints of NemoChonk (Hugging Face tensor names, turboderp conversions).
+// Native zero-conversion EXL3 (mul1) contract, tensor name mapper, schema validator,
+// 2-matrix Shortcut-Latent MoE slab layout, and CPU grouping/un-permutation planner
+// for Mistral 5 / NemoChonk (Nano 95B-A7B & Flash 422B-A24B).
 //
-// Dense weights: every tensor the engine loads by its native name (layers.<sublayer>.attention.wq.weight, ...) is added to
-// the store as a virtual BF16 tensor that decodes the trellis (or converts the F16 source) when the loader reads it. The
-// dense paths (FP8 / BF16 / INT8 head) then run unchanged.
-// Routed experts: kept at their trellis bitrate, repacked to the canonical super-tiles of qwen4_exl3.cl, one fixed-size
-// record per expert: [w1 pack | w1 suh, svh | w2 pack | w2 suh, svh].
-// Pure C++20 without Level-Zero dependencies.
+// Pure host C++20, free of Level-Zero dependencies so every contract is verified in CPU unit tests.
 
 #include "nemochonk_config.hpp"
+#include "nemochonk_exl3_plan.hpp"
 #include "qwen4_exl3.hpp"
-#include "safetensors.hpp"
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace xe2 {
 
-[[noreturn]] inline void nc_exl3_fail(const std::string& why) {
-    throw std::runtime_error("NemoChonk EXL3: " + why + " (fail-closed)");
-}
+// =========================================================================
+// Tensor Name Mapper: Mistral Consolidated (params.json) vs. HF EXL3
+// =========================================================================
 
-struct NcExl3Linear {
-    const uint16_t* trellis = nullptr;
-    const uint16_t* suh = nullptr;
-    const uint16_t* svh = nullptr;
-    int K = 0, N = 0, bits2 = 0;
+struct NcTensorNames {
+    bool hf = false;
+
+    explicit NcTensorNames(bool is_hf = false) : hf(is_hf) {}
+
+    std::string tok_emb_base() const { return hf ? "model.language_model.embed_tokens" : "tok_embeddings"; }
+    std::string lm_head_base() const { return hf ? "lm_head" : "output"; }
+    std::string final_norm_w() const { return hf ? "model.language_model.norm.weight" : "norm.weight"; }
+    std::string final_read_logit() const {
+        return hf ? "model.language_model.wide_residual_readout.read_logit" : "wide_residual_readout.read_logit";
+    }
+
+    std::string mixer_prefix(const NemoChonkBlockSpec& b) const {
+        return hf ? ("model.language_model.layers." + std::to_string(b.block_idx) + ".")
+                  : ("layers." + std::to_string(b.mixer_sublayer) + ".");
+    }
+    std::string ffn_prefix(const NemoChonkBlockSpec& b) const {
+        return hf ? ("model.language_model.layers." + std::to_string(b.block_idx) + ".")
+                  : ("layers." + std::to_string(b.ffn_sublayer) + ".");
+    }
+    std::string mtp_layer_prefix() const { return hf ? "mtp.layers.0." : "mtp_layers.0."; }
+
+    std::string attn_read_logit(const std::string& mp) const { return mp + "attention_connection.reader.read_logit"; }
+    std::string attn_write_logit(const std::string& mp) const { return mp + "attention_connection.writer.write_logit"; }
+    std::string attn_ret_logit(const std::string& mp) const {
+        return mp + (hf ? "attention_connection.writer.retention_logit"
+                        : "attention_connection.writer.discount.retention_logit");
+    }
+    std::string attn_norm_w(const std::string& mp) const { return mp + "attention_norm.weight"; }
+
+    std::string ffn_read_logit(const std::string& fp) const { return fp + "ffn_connection.reader.read_logit"; }
+    std::string ffn_write_logit(const std::string& fp) const { return fp + "ffn_connection.writer.write_logit"; }
+    std::string ffn_ret_logit(const std::string& fp) const {
+        return fp + (hf ? "ffn_connection.writer.retention_logit"
+                        : "ffn_connection.writer.discount.retention_logit");
+    }
+    std::string ffn_norm_w(const std::string& fp) const { return fp + "ffn_norm.weight"; }
+
+    // GDP mixer
+    std::string gdp_wq(const std::string& mp) const { return mp + (hf ? "mixer.q_proj" : "attention.wq"); }
+    std::string gdp_wk(const std::string& mp) const { return mp + (hf ? "mixer.k_proj" : "attention.wk"); }
+    std::string gdp_wv(const std::string& mp) const { return mp + (hf ? "mixer.v_proj" : "attention.wv"); }
+    std::string gdp_wo_gate(const std::string& mp) const { return mp + (hf ? "mixer.o_gate_proj" : "attention.wo_gate"); }
+    std::string gdp_wo(const std::string& mp) const { return mp + (hf ? "mixer.o_proj" : "attention.wo"); }
+    std::string gdp_w_decay(const std::string& mp) const { return mp + (hf ? "mixer.decay_proj" : "attention.w_decay"); }
+    std::string gdp_w_beta(const std::string& mp) const { return mp + (hf ? "mixer.beta_proj" : "attention.w_beta"); }
+    std::string gdp_a_log(const std::string& mp) const { return mp + (hf ? "mixer.A_log" : "attention.decay.A_log"); }
+    std::string gdp_dt_bias(const std::string& mp) const { return mp + (hf ? "mixer.dt_bias" : "attention.decay.dt_bias"); }
+    std::string gdp_o_norm_w(const std::string& mp) const { return mp + (hf ? "mixer.o_norm.weight" : "attention.o_norm.weight"); }
+    std::string gdp_fused_conv1d_w(const std::string& mp) const { return mp + "mixer.conv1d.weight"; }
+    std::string gdp_q_conv1d_w(const std::string& mp) const { return mp + "attention.q_conv1d.weight"; }
+    std::string gdp_k_conv1d_w(const std::string& mp) const { return mp + "attention.k_conv1d.weight"; }
+    std::string gdp_v_conv1d_w(const std::string& mp) const { return mp + "attention.v_conv1d.weight"; }
+
+    // DSA sparse attention mixer (shared by main DSA blocks and MTP layer)
+    std::string dsa_wq(const std::string& mp) const { return mp + (hf ? "mixer.q_proj" : "attention.wq"); }
+    std::string dsa_wk(const std::string& mp) const { return mp + (hf ? "mixer.k_proj" : "attention.wk"); }
+    std::string dsa_wv(const std::string& mp) const { return mp + (hf ? "mixer.v_proj" : "attention.wv"); }
+    std::string dsa_wo(const std::string& mp) const { return mp + (hf ? "mixer.o_proj" : "attention.wo"); }
+    std::string idx_q_ln_w(const std::string& mp) const {
+        return mp + (hf ? "mixer.indexer_q_input_norm.weight" : "attention.indexer.q_input_norm.weight");
+    }
+    std::string idx_q_ln_b(const std::string& mp) const {
+        return mp + (hf ? "mixer.indexer_q_input_norm.bias" : "attention.indexer.q_input_norm.bias");
+    }
+    std::string idx_wq_b(const std::string& mp) const {
+        return mp + (hf ? "mixer.indexer_wq_b" : "attention.indexer.wq_b");
+    }
+    std::string idx_wk(const std::string& mp) const {
+        return mp + (hf ? "mixer.indexer_wk" : "attention.indexer.wk");
+    }
+    std::string idx_weights_proj(const std::string& mp) const {
+        return mp + (hf ? "mixer.indexer_weights_proj" : "attention.indexer.weights_proj");
+    }
+    std::string idx_k_ln_w(const std::string& mp) const {
+        return mp + (hf ? "mixer.indexer_k_norm.weight" : "attention.indexer.k_norm.weight");
+    }
+    std::string idx_k_ln_b(const std::string& mp) const {
+        return mp + (hf ? "mixer.indexer_k_norm.bias" : "attention.indexer.k_norm.bias");
+    }
+
+    // Dense FFN
+    std::string dense_w1(const std::string& fp) const { return fp + (hf ? "ffn.w1" : "ffn.ffn.w1"); }
+    std::string dense_w2(const std::string& fp) const { return fp + (hf ? "ffn.w2" : "ffn.ffn.w2"); }
+
+    // Shortcut Latent MoE (shared by main MoE blocks and MTP layer)
+    std::string moe_root(const std::string& fp) const { return hf ? (fp + "ffn.") : fp; }
+    std::string sc_read_logit(const std::string& mr) const { return mr + "shortcut_moe_reader.read_logit"; }
+    std::string sc_pre_norm_w(const std::string& mr) const { return mr + "shortcut_moe_pre_norm.weight"; }
+    std::string gate(const std::string& mr) const { return mr + "gate"; }
+    std::string router_bias(const std::string& mr) const { return mr + "router_biases"; }
+    std::string down_proj(const std::string& mr) const { return mr + "routed_expert_down_proj"; }
+    std::string latent_norm_w(const std::string& mr) const { return mr + "routed_expert_norm.weight"; }
+    std::string up_proj(const std::string& mr) const { return mr + "routed_expert_up_proj"; }
+    std::string shared_w1(const std::string& mr) const { return mr + (hf ? "shared_w1" : "shared_experts.w1"); }
+    std::string shared_w2(const std::string& mr) const { return mr + (hf ? "shared_w2" : "shared_experts.w2"); }
+    std::string expert_prefix(const std::string& mr, int e) const { return mr + "experts." + std::to_string(e) + "."; }
+
+    // MTP top-level tensors
+    std::string mtp_linear() const { return hf ? "mtp.fc" : "mtp_linear"; }
+    std::string mtp_norm_w() const { return hf ? "mtp.norm.weight" : "mtp_norm.weight"; }
+    std::string mtp_norm_e_w() const { return hf ? "mtp.pre_fc_norm_embedding.weight" : "mtp_norm_e.weight"; }
+    std::string mtp_norm_h_w() const { return hf ? "mtp.pre_fc_norm_hidden.weight" : "mtp_norm_h.weight"; }
+    std::string mtp_attn_norm_w() const { return mtp_layer_prefix() + "attention_norm.weight"; }
+    std::string mtp_ffn_norm_w() const { return mtp_layer_prefix() + "ffn_norm.weight"; }
 };
 
-// One EXL3 linear `base` ([K] in, [N] out). Shapes, dtypes and the codebook marker are checked; bits2 comes from the
-// trellis' words per 16x16 tile.
-inline NcExl3Linear nc_exl3_linear(const SafetensorsStore& st, const std::string& base, int K, int N) {
-    const TensorView& tr = st.get(base + ".trellis");
-    const TensorView& su = st.get(base + ".suh");
-    const TensorView& sv = st.get(base + ".svh");
-    const TensorView& mk = st.get(base + ".mul1");
-    uint32_t mul = 0;
-    if (mk.nbytes == 4) std::memcpy(&mul, mk.data, 4);
-    if (mul != kExl3Mul1Const) nc_exl3_fail("'" + base + "' does not use the mul1 codebook");
-    if (tr.dtype != "I16" || tr.shape.size() != 3 || tr.shape[0] * 16 != K || tr.shape[1] * 16 != N || tr.shape[2] % 8 != 0 ||
-        su.dtype != "F16" || su.nbytes != (size_t)K * 2 || sv.dtype != "F16" || sv.nbytes != (size_t)N * 2) {
-        nc_exl3_fail("'" + base + "' has an unexpected shape or dtype for a " + std::to_string(K) + " -> " + std::to_string(N) +
-                     " linear");
+// =========================================================================
+// Fail-Closed EXL3 Helper Checks & Unpacking
+// =========================================================================
+
+inline void nemochonk_exl3_check_mul1(const std::string& base_name, const void* data, size_t nbytes) {
+    if (data == nullptr || nbytes != 4) {
+        throw std::runtime_error("NemoChonk EXL3: '" + base_name + ".mul1' must be one I32 scalar (4 bytes)");
     }
-    NcExl3Linear l;
-    l.trellis = reinterpret_cast<const uint16_t*>(tr.data);
-    l.suh = reinterpret_cast<const uint16_t*>(su.data);
-    l.svh = reinterpret_cast<const uint16_t*>(sv.data);
-    l.K = K;
-    l.N = N;
-    l.bits2 = (int)(tr.shape[2] / 8);
-    if (!exl3_valid_bits2(l.bits2)) nc_exl3_fail("'" + base + "' has the unsupported bitrate bits2=" + std::to_string(l.bits2));
-    return l;
-}
-
-inline void nc_exl3_add_linear(SafetensorsStore& st, const std::string& native, const std::string& hf, int N, int K) {
-    const NcExl3Linear l = nc_exl3_linear(st, hf, K, N);
-    st.add_virtual(native + ".weight", "BF16", {N, K}, (size_t)N * (size_t)K * 2, [l](void* dst) {
-        std::vector<float> su((size_t)l.K), sv((size_t)l.N);
-        for (int k = 0; k < l.K; ++k) su[(size_t)k] = exl3_f16_to_f32(l.suh[k]);
-        for (int n = 0; n < l.N; ++n) sv[(size_t)n] = exl3_f16_to_f32(l.svh[n]);
-        exl3_unpack_matrix_bf16_crop(l.trellis, su.data(), sv.data(), l.K, l.N, l.K, l.N, l.bits2, static_cast<uint16_t*>(dst));
-    });
-}
-
-// Unquantized tensor, or `rows` leading-dimension rows of it from `row0`, as BF16 (F16 sources are converted).
-inline void nc_exl3_add_plain(SafetensorsStore& st, const std::string& native, const std::string& hf,
-                              const std::vector<int64_t>& shape, int64_t row0 = 0, int64_t src_rows = -1) {
-    const TensorView& tv = st.get(hf);
-    size_t elems = 1;
-    for (int64_t d : shape) elems *= (size_t)d;
-    const size_t row_elems = elems / (size_t)shape[0];
-    const size_t want = (src_rows < 0 ? (size_t)shape[0] : (size_t)src_rows) * row_elems * 2;
-    if ((tv.dtype != "BF16" && tv.dtype != "F16") || tv.nbytes != want) nc_exl3_fail("'" + hf + "' has an unexpected size or dtype");
-    const uint16_t* src = reinterpret_cast<const uint16_t*>(tv.data) + (size_t)row0 * row_elems;
-    const bool f16 = tv.dtype == "F16";
-    st.add_virtual(native, "BF16", shape, elems * 2, [src, f16, elems](void* dst) {
-        uint16_t* d = static_cast<uint16_t*>(dst);
-        if (!f16) {
-            std::memcpy(d, src, elems * 2);
-            return;
-        }
-        for (size_t i = 0; i < elems; ++i) d[i] = exl3_f32_to_bf16_rtne(exl3_f16_to_f32(src[i]));
-    });
-}
-
-inline void nc_exl3_add_f32(SafetensorsStore& st, const std::string& native, const std::string& hf, int64_t n) {
-    const TensorView& tv = st.get(hf);
-    if (tv.dtype != "F32" || tv.nbytes != (size_t)n * 4) nc_exl3_fail("'" + hf + "' is not F32 [" + std::to_string(n) + "]");
-    const uint8_t* src = tv.data;
-    st.add_virtual(native, "F32", {n}, tv.nbytes, [src, n](void* dst) { std::memcpy(dst, src, (size_t)n * 4); });
-}
-
-inline std::string nc_exl3_block_prefix(int block_idx) { return "model.language_model.layers." + std::to_string(block_idx) + "."; }
-
-// Registers the native names of every dense tensor. The schema validator then checks them like a native checkpoint.
-inline void nc_exl3_attach_dense(SafetensorsStore& st, const NemoChonkConfig& c) {
-    const int D = c.dim, I = c.expert_hidden_dim, L = c.expert_latent_dim, R = c.num_residuals;
-    auto lin = [&](const std::string& n, const std::string& h, int N, int K) { nc_exl3_add_linear(st, n, h, N, K); };
-    auto plain = [&](const std::string& n, const std::string& h, const std::vector<int64_t>& s) { nc_exl3_add_plain(st, n, h, s); };
-
-    {
-        const TensorView& tr = st.get("model.language_model.embed_tokens.trellis");
-        const TensorView& sg = st.get("model.language_model.embed_tokens.signs");
-        if (tr.dtype != "I16" || tr.shape.size() != 2 || tr.shape[0] != c.vocab_size || sg.dtype != "F16" || sg.nbytes != (size_t)D * 2)
-            nc_exl3_fail("unexpected embed_tokens layout");
-        const uint16_t* t = reinterpret_cast<const uint16_t*>(tr.data);
-        const uint16_t* s = reinterpret_cast<const uint16_t*>(sg.data);
-        const int V = c.vocab_size, words = (int)tr.shape[1];
-        st.add_virtual("tok_embeddings.weight", "BF16", {V, D}, (size_t)V * (size_t)D * 2, [=](void* dst) {
-            std::vector<float> sf((size_t)D);
-            for (int i = 0; i < D; ++i) sf[(size_t)i] = exl3_f16_to_f32(s[i]);
-            exl3_unpack_embed_tokens_bf16(t, V, words, sf.data(), D, static_cast<uint16_t*>(dst));
-        });
+    uint32_t v = 0;
+    std::memcpy(&v, data, 4);
+    if (v != kExl3Mul1Const) {
+        throw std::runtime_error("NemoChonk EXL3: '" + base_name + ".mul1' value " + std::to_string(v) +
+                                 " != 0x83DCD12D (fail-closed)");
     }
-    lin("output", "lm_head", c.vocab_size, D);
-    plain("norm.weight", "model.language_model.norm.weight", {D});
-    plain("wide_residual_readout.read_logit", "model.language_model.wide_residual_readout.read_logit", {R});
+}
 
-    auto connection = [&](const std::string& n, const std::string& h) {
-        plain(n + "reader.read_logit", h + "reader.read_logit", {R});
-        plain(n + "writer.write_logit", h + "writer.write_logit", {R});
-        plain(n + "writer.discount.retention_logit", h + "writer.retention_logit", {R});
-    };
-    auto attention = [&](const std::string& n, const std::string& h, bool indexer, int ih, int id) {
-        const int Q = c.n_heads * c.head_dim;
-        lin(n + "wq", h + "q_proj", Q, D);
-        lin(n + "wk", h + "k_proj", c.head_dim, D);
-        lin(n + "wv", h + "v_proj", c.head_dim, D);
-        lin(n + "wo", h + "o_proj", D, Q);
-        if (!indexer) return;
-        plain(n + "indexer.q_input_norm.weight", h + "indexer_q_input_norm.weight", {D});
-        plain(n + "indexer.q_input_norm.bias", h + "indexer_q_input_norm.bias", {D});
-        plain(n + "indexer.wq_b.weight", h + "indexer_wq_b.weight", {ih * id, D});
-        plain(n + "indexer.wk.weight", h + "indexer_wk.weight", {id, D});
-        plain(n + "indexer.k_norm.weight", h + "indexer_k_norm.weight", {id});
-        plain(n + "indexer.k_norm.bias", h + "indexer_k_norm.bias", {id});
-        plain(n + "indexer.weights_proj.weight", h + "indexer_weights_proj.weight", {ih, D});
-    };
-    auto moe = [&](const std::string& n, const std::string& h) {
-        plain(n + "gate.weight", h + "gate.weight", {c.num_experts, D});
-        nc_exl3_add_f32(st, n + "router_biases", h + "router_biases", c.num_experts);
-        lin(n + "routed_expert_down_proj", h + "routed_expert_down_proj", L, D);
-        plain(n + "routed_expert_norm.weight", h + "routed_expert_norm.weight", {L});
-        lin(n + "routed_expert_up_proj", h + "routed_expert_up_proj", D, L);
-        lin(n + "shared_experts.w1", h + "shared_w1", I, D);
-        lin(n + "shared_experts.w2", h + "shared_w2", D, I);
-    };
-
-    for (const auto& b : c.blocks) {
-        const std::string h = nc_exl3_block_prefix(b.block_idx);
-        const std::string n = "layers." + std::to_string(b.mixer_sublayer) + ".";
-        plain(n + "attention_norm.weight", h + "attention_norm.weight", {D});
-        connection(n + "attention_connection.", h + "attention_connection.");
-        if (b.is_gdp) {
-            const int q = c.gdp_q_dim(), k = c.gdp_k_dim(), v = c.gdp_v_dim(), o = c.gdp_out_dim(), H = c.gdp_n_v_heads;
-            lin(n + "attention.wq", h + "mixer.q_proj", q, D);
-            lin(n + "attention.wk", h + "mixer.k_proj", k, D);
-            lin(n + "attention.wv", h + "mixer.v_proj", v, D);
-            lin(n + "attention.wo_gate", h + "mixer.o_gate_proj", o, D);
-            lin(n + "attention.wo", h + "mixer.o_proj", D, o);
-            plain(n + "attention.w_decay.weight", h + "mixer.decay_proj.weight", {H, D});
-            plain(n + "attention.w_beta.weight", h + "mixer.beta_proj.weight", {H * c.gdp_num_householder, D});
-            // conv1d.weight [Q+K+V, 1, W]: the three depthwise filters in q, k, v order
-            const int64_t W = c.gdp_conv_kernel, all = c.gdp_conv_channels();
-            nc_exl3_add_plain(st, n + "attention.q_conv1d.weight", h + "mixer.conv1d.weight", {q, W}, 0, all);
-            nc_exl3_add_plain(st, n + "attention.k_conv1d.weight", h + "mixer.conv1d.weight", {k, W}, q, all);
-            nc_exl3_add_plain(st, n + "attention.v_conv1d.weight", h + "mixer.conv1d.weight", {v, W}, q + k, all);
-            plain(n + "attention.decay.A_log", h + "mixer.A_log", {H});
-            plain(n + "attention.decay.dt_bias", h + "mixer.dt_bias", {H});
-            plain(n + "attention.o_norm.weight", h + "mixer.o_norm.weight", {o});
-        } else {
-            attention(n + "attention.", h + "mixer.", b.has_indexer, c.dsa_n_heads, c.dsa_head_dim);
-        }
-        if (b.ffn == NemoChonkFfnKind::None) continue;
-        const std::string f = "layers." + std::to_string(b.ffn_sublayer) + ".";
-        plain(f + "ffn_norm.weight", h + "ffn_norm.weight", {D});
-        connection(f + "ffn_connection.", h + "ffn_connection.");
-        if (b.ffn == NemoChonkFfnKind::Dense) {
-            lin(f + "ffn.ffn.w1", h + "ffn.w1", c.hidden_dim, D);
-            lin(f + "ffn.ffn.w2", h + "ffn.w2", D, c.hidden_dim);
-        } else {
-            plain(f + "shortcut_moe_reader.read_logit", h + "ffn.shortcut_moe_reader.read_logit", {R});
-            plain(f + "shortcut_moe_pre_norm.weight", h + "ffn.shortcut_moe_pre_norm.weight", {D});
-            moe(f, h + "ffn.");
-        }
+inline void nemochonk_exl3_f16_to_bf16(const uint16_t* src, size_t count, uint16_t* dst) {
+    for (size_t i = 0; i < count; ++i) {
+        dst[i] = exl3_f32_to_bf16_rtne(exl3_f16_to_f32(src[i]));
     }
-    if (!c.has_mtp || !st.has("mtp.fc.trellis")) return;
-    lin("mtp_linear", "mtp.fc", D, 2 * D);
-    plain("mtp_norm.weight", "mtp.norm.weight", {D});
-    plain("mtp_norm_e.weight", "mtp.pre_fc_norm_embedding.weight", {D});
-    plain("mtp_norm_h.weight", "mtp.pre_fc_norm_hidden.weight", {D});
-    const std::string n = "mtp_layers.0.", h = "mtp.layers.0.";
-    plain(n + "attention_norm.weight", h + "attention_norm.weight", {D});
-    plain(n + "ffn_norm.weight", h + "ffn_norm.weight", {D});
-    attention(n + "attention.", h + "mixer.", true, c.mtp_dsa_n_heads, c.mtp_dsa_head_dim);
-    if (c.mtp_shortcut_moe) plain(n + "shortcut_moe_pre_norm.weight", h + "ffn.shortcut_moe_pre_norm.weight", {D});
-    moe(n, h + "ffn.");
 }
 
-// Byte layout of one routed expert record. Every expert of the model shares it, so one VRAM / RAM slot size fits all.
-struct NcExl3ExpertLayout {
-    int bits1 = 0, bits2 = 0;                    // bits2 rates of w1 (L -> I) and w2 (I -> L)
-    size_t w1 = 0, w1s = 0, w2 = 0, w2s = 0;     // pack bytes and suh + svh bytes of each projection
-    size_t w1s_head = 0, w2s_head = 0;           // suh part of w1s / w2s
-    size_t total() const { return w1 + w1s + w2 + w2s; }
-};
-
-inline std::string nc_exl3_expert_base(const std::string& hf_moe_prefix, int e) {
-    return hf_moe_prefix + "experts." + std::to_string(e) + ".";
+inline void nemochonk_exl3_f16_to_f32(const uint16_t* src, size_t count, float* dst) {
+    for (size_t i = 0; i < count; ++i) {
+        dst[i] = exl3_f16_to_f32(src[i]);
+    }
 }
 
-inline NcExl3ExpertLayout nc_exl3_expert_layout(const SafetensorsStore& st, const NemoChonkConfig& c,
-                                                const std::vector<std::string>& hf_moe_prefixes) {
-    const int L = c.expert_latent_dim, I = c.expert_hidden_dim;
-    NcExl3ExpertLayout y;
-    for (const std::string& p : hf_moe_prefixes) {
-        for (int e = 0; e < c.num_experts; ++e) {
-            const std::string b = nc_exl3_expert_base(p, e);
-            const int b1 = nc_exl3_linear(st, b + "w1", L, I).bits2, b2 = nc_exl3_linear(st, b + "w2", I, L).bits2;
-            if (y.bits1 == 0) {
-                y.bits1 = b1;
-                y.bits2 = b2;
+// Unpacks an EXL3 mul1 matrix into [out_N, out_K] BF16 (RTNE), handling optional 128-padded trellis dims.
+// If b3 ever appears on a non-routed matrix, fails closed cleanly (exl3_unpack_matrix_bf16_crop requires b4..b16).
+inline void nemochonk_exl3_unpack_linear_bf16(const uint16_t* trellis_u16,
+                                              const uint16_t* suh_f16,
+                                              const uint16_t* svh_f16,
+                                              int full_K, int full_N,
+                                              int out_K, int out_N,
+                                              int bits2,
+                                              uint16_t* out_bf16,
+                                              int num_threads = 0) {
+    if (!exl3_valid_bits2(bits2)) {
+        throw std::runtime_error("NemoChonk EXL3: unsupported non-routed EXL3 bitrate bits2=" + std::to_string(bits2));
+    }
+    std::vector<float> suh(static_cast<size_t>(full_K));
+    std::vector<float> svh(static_cast<size_t>(full_N));
+    nemochonk_exl3_f16_to_f32(suh_f16, static_cast<size_t>(full_K), suh.data());
+    nemochonk_exl3_f16_to_f32(svh_f16, static_cast<size_t>(full_N), svh.data());
+    exl3_unpack_matrix_bf16_crop(trellis_u16, suh.data(), svh.data(),
+                                 full_K, full_N, out_K, out_N, bits2, out_bf16, num_threads);
+}
+
+// Unpacks a 128-row-aligned slice [row_start, row_start + row_cnt) of an EXL3 mul1 matrix into
+// [row_cnt, out_K] BF16 (RTNE), skipping out-of-range N-blocks (3x lower peak RAM & 2x faster on --tp 2).
+// Bit-for-bit identical to slicing the output of nemochonk_exl3_unpack_linear_bf16.
+inline void nemochonk_exl3_unpack_linear_bf16_row_slice(const uint16_t* trellis_u16,
+                                                        const uint16_t* suh_f16,
+                                                        const uint16_t* svh_f16,
+                                                        int full_K, int full_N,
+                                                        int out_K, int out_N,
+                                                        int row_start, int row_cnt,
+                                                        int bits2,
+                                                        uint16_t* out_bf16,
+                                                        int num_threads = 0) {
+    if (!exl3_valid_bits2(bits2) ||
+        full_K <= 0 || (full_K & 127) != 0 || full_N <= 0 || (full_N & 127) != 0 ||
+        out_K <= 0 || out_K > full_K || out_N <= 0 || out_N > full_N ||
+        row_start < 0 || (row_start & 127) != 0 || row_cnt <= 0 || row_start + row_cnt > out_N) {
+        throw std::runtime_error("NemoChonk EXL3: invalid geometry/slice in unpack_linear_bf16_row_slice");
+    }
+    if (!trellis_u16 || !suh_f16 || !svh_f16 || !out_bf16) {
+        throw std::runtime_error("NemoChonk EXL3: null pointer in unpack_linear_bf16_row_slice");
+    }
+    std::vector<float> suh(static_cast<size_t>(full_K));
+    std::vector<float> svh(static_cast<size_t>(full_N));
+    nemochonk_exl3_f16_to_f32(suh_f16, static_cast<size_t>(full_K), suh.data());
+    nemochonk_exl3_f16_to_f32(svh_f16, static_cast<size_t>(full_N), svh.data());
+
+    const auto& lut = exl3_mul1_lut();
+    const auto win = exl3_make_bit_windows(bits2);
+    const int n_kblk = (out_K + 127) / 128;
+    const int nb_start = row_start / 128;
+    const int nb_cnt = (row_cnt + 127) / 128;
+    const int full_tn = full_N / 16;
+    const int nw16 = 8 * bits2;
+    const int nwords = 4 * bits2;
+
+    auto run_nblks = [&](int rel0, int rel1) {
+        alignas(64) float tile128[128 * 128];
+        const float inv_s128 = 1.0f / std::sqrt(128.0f);
+        for (int rnb = rel0; rnb < rel1; ++rnb) {
+            const int nb = nb_start + rnb;
+            const int n0 = nb * 128;
+            const int dst_n0 = n0 - row_start;
+            const int n_lim = std::min(128, row_start + row_cnt - n0);
+            const float* sv_blk = svh.data() + n0;
+            for (int kb = 0; kb < n_kblk; ++kb) {
+                const int k0 = kb * 128;
+                const int k_lim = std::min(128, out_K - k0);
+                const float* su_blk = suh.data() + k0;
+                for (int kt = 0; kt < 8; ++kt) {
+                    const size_t tr_row = static_cast<size_t>(kb * 8 + kt) * static_cast<size_t>(full_tn) +
+                                          static_cast<size_t>(nb * 8);
+                    for (int nt = 0; nt < 8; ++nt) {
+                        const uint16_t* tsrc = trellis_u16 + (tr_row + static_cast<size_t>(nt)) * static_cast<size_t>(nw16);
+                        exl3_decode_tile16_fast(tsrc, nwords, win, lut,
+                                                tile128 + static_cast<size_t>(kt * 16) * 128u + static_cast<size_t>(nt * 16),
+                                                128u);
+                    }
+                }
+                for (int len = 1; len < 128; len <<= 1) {
+                    for (int i = 0; i < 128; i += 2 * len) {
+                        for (int j = 0; j < len; ++j) {
+                            float* r0 = tile128 + static_cast<size_t>(i + j) * 128u;
+                            float* r1 = tile128 + static_cast<size_t>(i + j + len) * 128u;
+                            for (int c = 0; c < 128; ++c) {
+                                const float a = r0[c];
+                                const float b = r1[c];
+                                r0[c] = a + b;
+                                r1[c] = a - b;
+                            }
+                        }
+                    }
+                }
+                for (int k = 0; k < k_lim; ++k) {
+                    float* row = tile128 + static_cast<size_t>(k) * 128u;
+                    const float su = su_blk[k];
+                    for (int c = 0; c < 128; ++c) row[c] = (row[c] * inv_s128) * su;
+                    exl3_fwht_inplace(row, 128);
+                    const size_t k_col = static_cast<size_t>(k0 + k);
+                    for (int c = 0; c < n_lim; ++c) {
+                        out_bf16[static_cast<size_t>(dst_n0 + c) * static_cast<size_t>(out_K) + k_col] =
+                            exl3_f32_to_bf16_rtne(row[c] * sv_blk[c]);
+                    }
+                }
             }
-            if (b1 != y.bits1 || b2 != y.bits2) nc_exl3_fail("experts with mixed bitrates ('" + b + "')");
+        }
+    };
+
+    const int hw = static_cast<int>(std::thread::hardware_concurrency());
+    int nt = (num_threads > 0) ? num_threads : std::max(1, std::min(16, hw > 0 ? hw : 4));
+    nt = std::max(1, std::min(nt, nb_cnt));
+    if (nt <= 1 || static_cast<size_t>(out_K) * static_cast<size_t>(row_cnt) < (1ULL << 18)) {
+        run_nblks(0, nb_cnt);
+        return;
+    }
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(nt - 1));
+    for (int t = 1; t < nt; ++t) {
+        const int r0 = (t * nb_cnt) / nt;
+        const int r1 = ((t + 1) * nb_cnt) / nt;
+        workers.emplace_back([=]() { run_nblks(r0, r1); });
+    }
+    run_nblks(0, nb_cnt / nt);
+    for (auto& w : workers) w.join();
+}
+
+// =========================================================================
+// 2-Matrix Shortcut-Latent MoE EXL3 Slab Layout (256B-aligned sub-pieces)
+//   Slot layout: [w1_supertile | w1_suh | w1_svh | w2_supertile | w2_suh | w2_svh]
+// =========================================================================
+
+inline constexpr size_t kExl3NcSlotAlign = 256;
+
+inline size_t exl3_nc_align_up(size_t n, size_t align = kExl3NcSlotAlign) noexcept {
+    return (n + align - 1u) / align * align;
+}
+
+struct Exl3NcExpertLayout {
+    int L = 0;          // expert_latent_dim (input of w1, output of w2)
+    int I = 0;          // expert_hidden_dim (output of w1, input of w2)
+    int w1_bits2 = 0;
+    int w2_bits2 = 0;
+    size_t w1_w_off = 0, w1_suh_off = 0, w1_svh_off = 0;
+    size_t w2_w_off = 0, w2_suh_off = 0, w2_svh_off = 0;
+    size_t w1_w_bytes = 0, w1_suh_bytes = 0, w1_svh_bytes = 0;
+    size_t w2_w_bytes = 0, w2_suh_bytes = 0, w2_svh_bytes = 0;
+    size_t slot_bytes = 0; // 256-byte aligned total stride per slot
+
+    bool valid() const noexcept { return slot_bytes > 0 && L > 0 && I > 0; }
+};
+
+inline Exl3NcExpertLayout exl3_nc_make_expert_layout(int L, int I, int w1_bits2, int w2_bits2) {
+    if (L <= 0 || (L & 127) != 0 || I <= 0 || (I & 127) != 0) {
+        throw std::runtime_error("NemoChonk EXL3: routed expert layout requires L,I positive multiples of 128 (got L=" +
+                                 std::to_string(L) + ", I=" + std::to_string(I) + ")");
+    }
+    if (!exl3_valid_bits2_with_b3(w1_bits2) || !exl3_valid_bits2_with_b3(w2_bits2)) {
+        throw std::runtime_error("NemoChonk EXL3: unsupported routed expert bits2 (w1=" +
+                                 std::to_string(w1_bits2) + ", w2=" + std::to_string(w2_bits2) + ")");
+    }
+    Exl3NcExpertLayout lay;
+    lay.L = L;
+    lay.I = I;
+    lay.w1_bits2 = w1_bits2;
+    lay.w2_bits2 = w2_bits2;
+
+    lay.w1_w_bytes   = exl3_supertile_words(L, I, w1_bits2) * sizeof(uint32_t);
+    lay.w1_suh_bytes = static_cast<size_t>(L) * sizeof(uint16_t);
+    lay.w1_svh_bytes = static_cast<size_t>(I) * sizeof(uint16_t);
+    lay.w2_w_bytes   = exl3_supertile_words(I, L, w2_bits2) * sizeof(uint32_t);
+    lay.w2_suh_bytes = static_cast<size_t>(I) * sizeof(uint16_t);
+    lay.w2_svh_bytes = static_cast<size_t>(L) * sizeof(uint16_t);
+
+    size_t off = 0;
+    lay.w1_w_off   = off; off = exl3_nc_align_up(off + lay.w1_w_bytes);
+    lay.w1_suh_off = off; off = exl3_nc_align_up(off + lay.w1_suh_bytes);
+    lay.w1_svh_off = off; off = exl3_nc_align_up(off + lay.w1_svh_bytes);
+    lay.w2_w_off   = off; off = exl3_nc_align_up(off + lay.w2_w_bytes);
+    lay.w2_suh_off = off; off = exl3_nc_align_up(off + lay.w2_suh_bytes);
+    lay.w2_svh_off = off; off = exl3_nc_align_up(off + lay.w2_svh_bytes);
+    lay.slot_bytes = off;
+    return lay;
+}
+
+// Expected raw safetensors byte lengths for the 6 expert pieces:
+//   [0] w1.trellis (U16/I16), [1] w1.suh (F16), [2] w1.svh (F16),
+//   [3] w2.trellis (U16/I16), [4] w2.suh (F16), [5] w2.svh (F16).
+inline void exl3_nc_expected_piece_bytes(const Exl3NcExpertLayout& lay, uint64_t out[6]) noexcept {
+    out[0] = static_cast<uint64_t>(lay.L / 16) * static_cast<uint64_t>(lay.I / 16) *
+             static_cast<uint64_t>(lay.w1_bits2 * 8) * sizeof(uint16_t);
+    out[1] = static_cast<uint64_t>(lay.w1_suh_bytes);
+    out[2] = static_cast<uint64_t>(lay.w1_svh_bytes);
+    out[3] = static_cast<uint64_t>(lay.I / 16) * static_cast<uint64_t>(lay.L / 16) *
+             static_cast<uint64_t>(lay.w2_bits2 * 8) * sizeof(uint16_t);
+    out[4] = static_cast<uint64_t>(lay.w2_suh_bytes);
+    out[5] = static_cast<uint64_t>(lay.w2_svh_bytes);
+}
+
+inline void exl3_nc_pack_expert_slot(const Exl3NcExpertLayout& lay,
+                                     const uint16_t* w1_trellis, const uint16_t* w1_suh, const uint16_t* w1_svh,
+                                     const uint16_t* w2_trellis, const uint16_t* w2_suh, const uint16_t* w2_svh,
+                                     uint8_t* dst_slot, size_t dst_stride_bytes, int num_threads = 1) {
+    if (!lay.valid() || dst_slot == nullptr || dst_stride_bytes < lay.slot_bytes) {
+        throw std::runtime_error("NemoChonk EXL3: invalid expert slot destination buffer");
+    }
+    if (!w1_trellis || !w1_suh || !w1_svh || !w2_trellis || !w2_suh || !w2_svh) {
+        throw std::runtime_error("NemoChonk EXL3: null pointer packing routed expert slot");
+    }
+    // Zero only alignment padding gaps (avoids extra full-slot memset bandwidth).
+    auto zero_gap = [&](size_t end_data, size_t next_off) {
+        if (next_off > end_data) std::memset(dst_slot + end_data, 0, next_off - end_data);
+    };
+    exl3_pack_supertile_into(w1_trellis, lay.L, lay.I, lay.w1_bits2,
+                             reinterpret_cast<uint32_t*>(dst_slot + lay.w1_w_off), num_threads);
+    zero_gap(lay.w1_w_off + lay.w1_w_bytes, lay.w1_suh_off);
+    std::memcpy(dst_slot + lay.w1_suh_off, w1_suh, lay.w1_suh_bytes);
+    zero_gap(lay.w1_suh_off + lay.w1_suh_bytes, lay.w1_svh_off);
+    std::memcpy(dst_slot + lay.w1_svh_off, w1_svh, lay.w1_svh_bytes);
+    zero_gap(lay.w1_svh_off + lay.w1_svh_bytes, lay.w2_w_off);
+
+    exl3_pack_supertile_into(w2_trellis, lay.I, lay.L, lay.w2_bits2,
+                             reinterpret_cast<uint32_t*>(dst_slot + lay.w2_w_off), num_threads);
+    zero_gap(lay.w2_w_off + lay.w2_w_bytes, lay.w2_suh_off);
+    std::memcpy(dst_slot + lay.w2_suh_off, w2_suh, lay.w2_suh_bytes);
+    zero_gap(lay.w2_suh_off + lay.w2_suh_bytes, lay.w2_svh_off);
+    std::memcpy(dst_slot + lay.w2_svh_off, w2_svh, lay.w2_svh_bytes);
+    zero_gap(lay.w2_svh_off + lay.w2_svh_bytes, lay.slot_bytes);
+}
+
+// =========================================================================
+// Fail-Closed HF EXL3 Schema Validator
+// =========================================================================
+
+inline NemoChonkSchemaReport nemochonk_exl3_validate_schema(const NemoChonkConfig& cfg,
+                                                            const std::vector<NemoChonkTensorInfo>& tensors) {
+    cfg.validate();
+    if (!cfg.is_exl3()) {
+        throw std::runtime_error("NemoChonk EXL3 schema: config format is not HfExl3");
+    }
+    std::unordered_map<std::string, const NemoChonkTensorInfo*> by_name;
+    by_name.reserve(tensors.size() * 2);
+    for (const auto& t : tensors) by_name[t.name] = &t;
+
+    NemoChonkSchemaReport rep;
+    const NcTensorNames nm(true);
+
+    auto req_t = [&](const std::string& name, bool is_mtp) -> const NemoChonkTensorInfo& {
+        auto it = by_name.find(name);
+        if (it == by_name.end()) {
+            throw std::runtime_error("NemoChonk EXL3 schema: missing required tensor '" + name + "'");
+        }
+        ++rep.required_tensors;
+        if (is_mtp) rep.mtp_bytes += it->second->nbytes;
+        else rep.text_bytes += it->second->nbytes;
+        return *it->second;
+    };
+
+    auto check_plain_1d_or_nd = [&](const std::string& name, const std::vector<int64_t>& shape,
+                                    bool allow_f16, bool allow_f32_only, bool is_mtp) {
+        const auto& t = req_t(name, is_mtp);
+        if (allow_f32_only) {
+            if (t.dtype != "F32") {
+                throw std::runtime_error("NemoChonk EXL3 schema: '" + name + "' dtype=" + t.dtype + " expected F32");
+            }
+        } else if (t.dtype != "BF16" && !(allow_f16 && t.dtype == "F16")) {
+            throw std::runtime_error("NemoChonk EXL3 schema: '" + name + "' dtype=" + t.dtype +
+                                     (allow_f16 ? " expected BF16/F16" : " expected BF16"));
+        }
+        if (t.shape != shape) {
+            throw std::runtime_error("NemoChonk EXL3 schema: '" + name + "' shape mismatch");
+        }
+    };
+
+    auto check_conv1d = [&](const std::string& name, int64_t channels, int64_t kernel) {
+        const auto& t = req_t(name, false);
+        if (t.dtype != "BF16" && t.dtype != "F16") {
+            throw std::runtime_error("NemoChonk EXL3 schema: '" + name + "' dtype=" + t.dtype + " expected BF16/F16");
+        }
+        const bool ok2d = (t.shape.size() == 2 && t.shape[0] == channels && t.shape[1] == kernel);
+        const bool ok3d = (t.shape.size() == 3 && t.shape[0] == channels && t.shape[1] == 1 && t.shape[2] == kernel);
+        if (!ok2d && !ok3d) {
+            throw std::runtime_error("NemoChonk EXL3 schema: '" + name + "' expected [" +
+                                     std::to_string(channels) + ",(1,)" + std::to_string(kernel) + "]");
+        }
+    };
+
+    // Checks a linear stored as either EXL3 mul1 ({trellis,suh,svh,mul1}) or plain BF16/F16 (.weight).
+    // Returns bits2 when EXL3, or 0 when plain.
+    auto check_linear = [&](const std::string& base, int64_t out_N, int64_t out_K,
+                            bool is_mtp, bool is_expert, bool allow_plain) -> int {
+        const std::string t_name = base + ".trellis";
+        if (by_name.count(base + ".mcg") || by_name.count(base + ".3inst")) {
+            throw std::runtime_error("NemoChonk EXL3 schema: unsupported codebook marker at '" + base +
+                                     "' (only 'mul1' is supported)");
+        }
+        if (by_name.count(t_name)) {
+            const auto& tr = req_t(t_name, is_mtp);
+            if (tr.dtype != "I16" && tr.dtype != "U16") {
+                throw std::runtime_error("NemoChonk EXL3 schema: '" + t_name + "' dtype=" + tr.dtype + " expected I16/U16");
+            }
+            if (tr.shape.size() != 3 || tr.shape[0] <= 0 || tr.shape[1] <= 0 || tr.shape[2] <= 0 ||
+                (tr.shape[2] % 8) != 0) {
+                throw std::runtime_error("NemoChonk EXL3 schema: malformed trellis shape at '" + t_name + "'");
+            }
+            const int64_t full_K = tr.shape[0] * 16;
+            const int64_t full_N = tr.shape[1] * 16;
+            const int bits2 = static_cast<int>(tr.shape[2] / 8);
+            if (is_expert) {
+                if (full_K != out_K || full_N != out_N || !exl3_valid_bits2_with_b3(bits2)) {
+                    throw std::runtime_error("NemoChonk EXL3 schema: invalid routed expert trellis at '" + t_name +
+                                             "' bits2=" + std::to_string(bits2));
+                }
+            } else {
+                const int64_t pad_K = static_cast<int64_t>(exl3_nc_align_up(static_cast<size_t>(out_K), 128));
+                const int64_t pad_N = static_cast<int64_t>(exl3_nc_align_up(static_cast<size_t>(out_N), 128));
+                if (full_K != pad_K || full_N != pad_N || !exl3_valid_bits2(bits2)) {
+                    throw std::runtime_error("NemoChonk EXL3 schema: invalid dense/head trellis at '" + t_name +
+                                             "' bits2=" + std::to_string(bits2));
+                }
+            }
+            const auto& suh = req_t(base + ".suh", is_mtp);
+            const auto& svh = req_t(base + ".svh", is_mtp);
+            const auto& mul1 = req_t(base + ".mul1", is_mtp);
+            if (suh.dtype != "F16" || suh.shape != std::vector<int64_t>{full_K}) {
+                throw std::runtime_error("NemoChonk EXL3 schema: malformed '" + base + ".suh'");
+            }
+            if (svh.dtype != "F16" || svh.shape != std::vector<int64_t>{full_N}) {
+                throw std::runtime_error("NemoChonk EXL3 schema: malformed '" + base + ".svh'");
+            }
+            if (mul1.dtype != "I32" || !mul1.shape.empty() || mul1.nbytes != 4) {
+                throw std::runtime_error("NemoChonk EXL3 schema: malformed '" + base + ".mul1' (expected I32 scalar)");
+            }
+            if (is_expert) {
+                ++rep.exl3_expert_groups;
+                rep.expert_bytes += tr.nbytes + suh.nbytes + svh.nbytes + mul1.nbytes;
+            } else {
+                ++rep.exl3_linear_groups;
+            }
+            return bits2;
+        }
+        if (!allow_plain) {
+            throw std::runtime_error("NemoChonk EXL3 schema: routed expert '" + base + "' must be EXL3 mul1");
+        }
+        const auto& w = req_t(base + ".weight", is_mtp);
+        if (w.dtype != "BF16" && w.dtype != "F16") {
+            throw std::runtime_error("NemoChonk EXL3 schema: '" + base + ".weight' dtype=" + w.dtype + " expected BF16/F16");
+        }
+        if (w.shape != std::vector<int64_t>{out_N, out_K}) {
+            throw std::runtime_error("NemoChonk EXL3 schema: '" + base + ".weight' shape mismatch");
+        }
+        ++rep.bf16_linear_tensors;
+        return 0;
+    };
+
+    // Embeddings (EXL3 ring OR plain BF16/F16)
+    const std::string emb_base = nm.tok_emb_base();
+    if (by_name.count(emb_base + ".trellis")) {
+        if ((cfg.dim % 256) != 0) {
+            throw std::runtime_error("NemoChonk EXL3 schema: EXL3 embed_tokens requires dim % 256 == 0 (got " +
+                                     std::to_string(cfg.dim) + ")");
+        }
+        const auto& et = req_t(emb_base + ".trellis", false);
+        const auto& es = req_t(emb_base + ".signs", false);
+        if (et.dtype != "I16" && et.dtype != "U16") {
+            throw std::runtime_error("NemoChonk EXL3 schema: embed_tokens.trellis must be I16/U16");
+        }
+        if (et.shape.size() != 2 || et.shape[0] != cfg.vocab_size || et.shape[1] <= 0) {
+            throw std::runtime_error("NemoChonk EXL3 schema: embed_tokens.trellis shape mismatch");
+        }
+        const int groups = cfg.dim / 256;
+        const int row_words = static_cast<int>(et.shape[1]);
+        if ((row_words % groups) != 0) {
+            throw std::runtime_error("NemoChonk EXL3 schema: embed_tokens row_words not divisible by dim/256");
+        }
+        const int wpg = row_words / groups;
+        if (wpg <= 1 || ((wpg - 1) * 16) % 256 != 0) {
+            throw std::runtime_error("NemoChonk EXL3 schema: embed_tokens invalid words-per-group=" + std::to_string(wpg));
+        }
+        const int ring_k = ((wpg - 1) * 16) / 256;
+        if (ring_k < 1 || ring_k > 8) {
+            throw std::runtime_error("NemoChonk EXL3 schema: embed_tokens unsupported ring rate K=" + std::to_string(ring_k));
+        }
+        const bool signs_ok_1d = (es.shape.size() == 1 && es.shape[0] == cfg.dim);
+        const bool signs_ok_2d = (es.shape.size() == 2 && es.shape[0] == groups && es.shape[1] == 256);
+        const bool signs_dtype_ok = (es.dtype == "F16" || es.dtype == "BF16" || es.dtype == "F32");
+        if (!signs_dtype_ok || (!signs_ok_1d && !signs_ok_2d)) {
+            throw std::runtime_error("NemoChonk EXL3 schema: malformed embed_tokens.signs");
+        }
+        rep.embed_is_exl3 = true;
+    } else {
+        check_plain_1d_or_nd(emb_base + ".weight", {cfg.vocab_size, cfg.dim}, true, false, false);
+    }
+
+    (void)check_linear(nm.lm_head_base(), cfg.vocab_size, cfg.dim, false, false, true);
+    check_plain_1d_or_nd(nm.final_norm_w(), {cfg.dim}, true, false, false);
+    check_plain_1d_or_nd(nm.final_read_logit(), {cfg.num_residuals}, true, false, false);
+
+    rep.moe_w1_bits2.assign(static_cast<size_t>(cfg.num_moe_layers), 0);
+    rep.moe_w2_bits2.assign(static_cast<size_t>(cfg.num_moe_layers), 0);
+
+    for (const auto& b : cfg.blocks) {
+        const std::string mp = nm.mixer_prefix(b);
+        check_plain_1d_or_nd(nm.attn_norm_w(mp), {cfg.dim}, true, false, false);
+        check_plain_1d_or_nd(nm.attn_read_logit(mp), {cfg.num_residuals}, true, false, false);
+        check_plain_1d_or_nd(nm.attn_write_logit(mp), {cfg.num_residuals}, true, false, false);
+        check_plain_1d_or_nd(nm.attn_ret_logit(mp), {cfg.num_residuals}, true, false, false);
+        if (b.is_gdp) {
+            (void)check_linear(nm.gdp_wq(mp), cfg.gdp_q_dim(), cfg.dim, false, false, true);
+            (void)check_linear(nm.gdp_wk(mp), cfg.gdp_k_dim(), cfg.dim, false, false, true);
+            (void)check_linear(nm.gdp_wv(mp), cfg.gdp_v_dim(), cfg.dim, false, false, true);
+            (void)check_linear(nm.gdp_wo_gate(mp), cfg.gdp_out_dim(), cfg.dim, false, false, true);
+            (void)check_linear(nm.gdp_wo(mp), cfg.dim, cfg.gdp_out_dim(), false, false, true);
+            (void)check_linear(nm.gdp_w_decay(mp), cfg.gdp_n_v_heads, cfg.dim, false, false, true);
+            (void)check_linear(nm.gdp_w_beta(mp), cfg.gdp_n_v_heads * cfg.gdp_num_householder, cfg.dim, false, false, true);
+            check_conv1d(nm.gdp_fused_conv1d_w(mp), cfg.gdp_conv_channels(), cfg.gdp_conv_kernel);
+            check_plain_1d_or_nd(nm.gdp_a_log(mp), {cfg.gdp_n_v_heads}, true, false, false);
+            check_plain_1d_or_nd(nm.gdp_dt_bias(mp), {cfg.gdp_n_v_heads}, true, false, false);
+            check_plain_1d_or_nd(nm.gdp_o_norm_w(mp), {cfg.gdp_out_dim()}, true, false, false);
+        } else {
+            (void)check_linear(nm.dsa_wq(mp), cfg.n_heads * cfg.head_dim, cfg.dim, false, false, true);
+            (void)check_linear(nm.dsa_wk(mp), cfg.head_dim, cfg.dim, false, false, true);
+            (void)check_linear(nm.dsa_wv(mp), cfg.head_dim, cfg.dim, false, false, true);
+            (void)check_linear(nm.dsa_wo(mp), cfg.dim, cfg.n_heads * cfg.head_dim, false, false, true);
+            if (b.has_indexer) {
+                check_plain_1d_or_nd(nm.idx_q_ln_w(mp), {cfg.dim}, true, false, false);
+                check_plain_1d_or_nd(nm.idx_q_ln_b(mp), {cfg.dim}, true, false, false);
+                (void)check_linear(nm.idx_wq_b(mp), cfg.dsa_n_heads * cfg.dsa_head_dim, cfg.dim, false, false, true);
+                (void)check_linear(nm.idx_wk(mp), cfg.dsa_head_dim, cfg.dim, false, false, true);
+                check_plain_1d_or_nd(nm.idx_k_ln_w(mp), {cfg.dsa_head_dim}, true, false, false);
+                check_plain_1d_or_nd(nm.idx_k_ln_b(mp), {cfg.dsa_head_dim}, true, false, false);
+                (void)check_linear(nm.idx_weights_proj(mp), cfg.dsa_n_heads, cfg.dim, false, false, true);
+            }
+        }
+        if (b.ffn != NemoChonkFfnKind::None) {
+            const std::string fp = nm.ffn_prefix(b);
+            check_plain_1d_or_nd(nm.ffn_norm_w(fp), {cfg.dim}, true, false, false);
+            check_plain_1d_or_nd(nm.ffn_read_logit(fp), {cfg.num_residuals}, true, false, false);
+            check_plain_1d_or_nd(nm.ffn_write_logit(fp), {cfg.num_residuals}, true, false, false);
+            check_plain_1d_or_nd(nm.ffn_ret_logit(fp), {cfg.num_residuals}, true, false, false);
+            if (b.ffn == NemoChonkFfnKind::Dense) {
+                (void)check_linear(nm.dense_w1(fp), cfg.hidden_dim, cfg.dim, false, false, true);
+                (void)check_linear(nm.dense_w2(fp), cfg.dim, cfg.hidden_dim, false, false, true);
+            } else {
+                const std::string mr = nm.moe_root(fp);
+                check_plain_1d_or_nd(nm.sc_read_logit(mr), {cfg.num_residuals}, true, false, false);
+                check_plain_1d_or_nd(nm.sc_pre_norm_w(mr), {cfg.dim}, true, false, false);
+                (void)check_linear(nm.gate(mr), cfg.num_experts, cfg.dim, false, false, true);
+                if (cfg.use_load_balancing_bias) {
+                    check_plain_1d_or_nd(nm.router_bias(mr), {cfg.num_experts}, false, true, false);
+                }
+                (void)check_linear(nm.down_proj(mr), cfg.expert_latent_dim, cfg.dim, false, false, true);
+                check_plain_1d_or_nd(nm.latent_norm_w(mr), {cfg.expert_latent_dim}, true, false, false);
+                (void)check_linear(nm.up_proj(mr), cfg.dim, cfg.expert_latent_dim, false, false, true);
+                (void)check_linear(nm.shared_w1(mr), cfg.expert_hidden_dim, cfg.dim, false, false, true);
+                (void)check_linear(nm.shared_w2(mr), cfg.dim, cfg.expert_hidden_dim, false, false, true);
+                int b1_ref = 0, b2_ref = 0;
+                for (int e = 0; e < cfg.num_experts; ++e) {
+                    const std::string ep = nm.expert_prefix(mr, e);
+                    const int b1 = check_linear(ep + "w1", cfg.expert_hidden_dim, cfg.expert_latent_dim, false, true, false);
+                    const int b2 = check_linear(ep + "w2", cfg.expert_latent_dim, cfg.expert_hidden_dim, false, true, false);
+                    if (e == 0) {
+                        b1_ref = b1;
+                        b2_ref = b2;
+                    } else if (b1 != b1_ref || b2 != b2_ref) {
+                        throw std::runtime_error("NemoChonk EXL3 schema: mixed expert bitrates inside block " +
+                                                 std::to_string(b.block_idx) + " (expert 0=" +
+                                                 std::to_string(b1_ref) + "/" + std::to_string(b2_ref) +
+                                                 ", expert " + std::to_string(e) + "=" +
+                                                 std::to_string(b1) + "/" + std::to_string(b2) + ")");
+                    }
+                }
+                rep.moe_w1_bits2[static_cast<size_t>(b.moe_idx)] = b1_ref;
+                rep.moe_w2_bits2[static_cast<size_t>(b.moe_idx)] = b2_ref;
+                if (rep.expert_w1_bits2 == 0) {
+                    rep.expert_w1_bits2 = b1_ref;
+                    rep.expert_w2_bits2 = b2_ref;
+                }
+                const auto lay = exl3_nc_make_expert_layout(cfg.expert_latent_dim, cfg.expert_hidden_dim, b1_ref, b2_ref);
+                rep.max_expert_slot_bytes = std::max<uint64_t>(rep.max_expert_slot_bytes, lay.slot_bytes);
+            }
         }
     }
-    if (!exl3_moe_valid_bits2(y.bits1) || !exl3_moe_valid_bits2(y.bits2)) nc_exl3_fail("no expert kernel for this bitrate");
-    y.w1 = exl3_supertile_words(L, I, y.bits1) * 4;
-    y.w2 = exl3_supertile_words(I, L, y.bits2) * 4;
-    y.w1s_head = (size_t)L * 2;
-    y.w2s_head = (size_t)I * 2;
-    y.w1s = y.w2s = (size_t)(L + I) * 2;
-    return y;
+
+    const std::string mtp_fc = nm.mtp_linear();
+    if (cfg.has_mtp && (by_name.count(mtp_fc + ".trellis") || by_name.count(mtp_fc + ".weight"))) {
+        rep.has_mtp = true;
+        (void)check_linear(mtp_fc, cfg.dim, cfg.dim * 2, true, false, true);
+        check_plain_1d_or_nd(nm.mtp_norm_w(), {cfg.dim}, true, false, true);
+        check_plain_1d_or_nd(nm.mtp_norm_e_w(), {cfg.dim}, true, false, true);
+        check_plain_1d_or_nd(nm.mtp_norm_h_w(), {cfg.dim}, true, false, true);
+        const std::string mp = nm.mtp_layer_prefix();
+        check_plain_1d_or_nd(nm.mtp_attn_norm_w(), {cfg.dim}, true, false, true);
+        check_plain_1d_or_nd(nm.mtp_ffn_norm_w(), {cfg.dim}, true, false, true);
+        (void)check_linear(nm.dsa_wq(mp), cfg.n_heads * cfg.head_dim, cfg.dim, true, false, true);
+        (void)check_linear(nm.dsa_wk(mp), cfg.head_dim, cfg.dim, true, false, true);
+        (void)check_linear(nm.dsa_wv(mp), cfg.head_dim, cfg.dim, true, false, true);
+        (void)check_linear(nm.dsa_wo(mp), cfg.dim, cfg.n_heads * cfg.head_dim, true, false, true);
+        check_plain_1d_or_nd(nm.idx_q_ln_w(mp), {cfg.dim}, true, false, true);
+        check_plain_1d_or_nd(nm.idx_q_ln_b(mp), {cfg.dim}, true, false, true);
+        (void)check_linear(nm.idx_wq_b(mp), cfg.mtp_dsa_n_heads * cfg.mtp_dsa_head_dim, cfg.dim, true, false, true);
+        (void)check_linear(nm.idx_wk(mp), cfg.mtp_dsa_head_dim, cfg.dim, true, false, true);
+        check_plain_1d_or_nd(nm.idx_k_ln_w(mp), {cfg.mtp_dsa_head_dim}, true, false, true);
+        check_plain_1d_or_nd(nm.idx_k_ln_b(mp), {cfg.mtp_dsa_head_dim}, true, false, true);
+        (void)check_linear(nm.idx_weights_proj(mp), cfg.mtp_dsa_n_heads, cfg.dim, true, false, true);
+        const std::string mr = nm.moe_root(mp);
+        if (cfg.mtp_shortcut_moe) check_plain_1d_or_nd(nm.sc_pre_norm_w(mr), {cfg.dim}, true, false, true);
+        (void)check_linear(nm.gate(mr), cfg.num_experts, cfg.dim, true, false, true);
+        if (cfg.use_load_balancing_bias) {
+            check_plain_1d_or_nd(nm.router_bias(mr), {cfg.num_experts}, false, true, true);
+        }
+        (void)check_linear(nm.down_proj(mr), cfg.expert_latent_dim, cfg.dim, true, false, true);
+        check_plain_1d_or_nd(nm.latent_norm_w(mr), {cfg.expert_latent_dim}, true, false, true);
+        (void)check_linear(nm.up_proj(mr), cfg.dim, cfg.expert_latent_dim, true, false, true);
+        (void)check_linear(nm.shared_w1(mr), cfg.expert_hidden_dim, cfg.dim, true, false, true);
+        (void)check_linear(nm.shared_w2(mr), cfg.dim, cfg.expert_hidden_dim, true, false, true);
+        int b1_ref = 0, b2_ref = 0;
+        for (int e = 0; e < cfg.num_experts; ++e) {
+            const std::string ep = nm.expert_prefix(mr, e);
+            const int b1 = check_linear(ep + "w1", cfg.expert_hidden_dim, cfg.expert_latent_dim, true, true, false);
+            const int b2 = check_linear(ep + "w2", cfg.expert_latent_dim, cfg.expert_hidden_dim, true, true, false);
+            if (e == 0) {
+                b1_ref = b1;
+                b2_ref = b2;
+            } else if (b1 != b1_ref || b2 != b2_ref) {
+                throw std::runtime_error("NemoChonk EXL3 schema: mixed expert bitrates inside MTP layer");
+            }
+        }
+        rep.mtp_w1_bits2 = b1_ref;
+        rep.mtp_w2_bits2 = b2_ref;
+        const auto lay = exl3_nc_make_expert_layout(cfg.expert_latent_dim, cfg.expert_hidden_dim, b1_ref, b2_ref);
+        rep.max_expert_slot_bytes = std::max<uint64_t>(rep.max_expert_slot_bytes, lay.slot_bytes);
+    }
+    return rep;
 }
 
-// Repacks one expert; the four destinations are the record's parts.
-inline void nc_exl3_pack_expert(const SafetensorsStore& st, const NemoChonkConfig& c, const std::string& base,
-                                uint8_t* w1, uint8_t* w1s, uint8_t* w2, uint8_t* w2s) {
-    const int L = c.expert_latent_dim, I = c.expert_hidden_dim;
-    const NcExl3Linear a = nc_exl3_linear(st, base + "w1", L, I), d = nc_exl3_linear(st, base + "w2", I, L);
-    exl3_pack_supertile_into(a.trellis, a.K, a.N, a.bits2, reinterpret_cast<uint32_t*>(w1), 1);
-    exl3_pack_supertile_into(d.trellis, d.K, d.N, d.bits2, reinterpret_cast<uint32_t*>(w2), 1);
-    std::memcpy(w1s, a.suh, (size_t)L * 2);
-    std::memcpy(w1s + (size_t)L * 2, a.svh, (size_t)I * 2);
-    std::memcpy(w2s, d.suh, (size_t)I * 2);
-    std::memcpy(w2s + (size_t)I * 2, d.svh, (size_t)L * 2);
-}
-
-}  // namespace xe2
+} // namespace xe2
