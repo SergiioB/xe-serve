@@ -942,10 +942,11 @@ def test_qwen4_tp2_skips_single_gpu_scenarios() -> None:
                           "--tp", "2", "--devices", "2,3", "--out", str(out)],
                          {"STUB_ARGV_LOG": str(argv_log), "STUB_HELP_FULL": "1"}) == 0
         sc = json.loads(out.read_text())["scenarios"]
-        assert sc["S4b_long_k8v4_1m"] == {"status": "unsupported", "note": "--kv-quant k8v4 requires --tp 1"}
+        assert "S4b_long_k8v4_1m" in sc
+        assert sc["S4b_long_k8v4_1m"]["status"] == "ok"
         assert sc["S6b_tbt_stall_layer_slice2"]["status"] == "unsupported"
         calls = argv_log.read_text()
-        assert "k8v4" not in calls and "--prefill-layer-slice 2" not in calls
+        assert "k8v4" in calls and "--prefill-layer-slice 2" not in calls
 
 
 def test_sweep_without_measurable_depth_starts_no_server() -> None:

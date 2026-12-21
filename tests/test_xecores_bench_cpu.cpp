@@ -256,8 +256,13 @@ void test_cli_validation() {
         "--kl-vs-bf16", "0.012",
         "--vram-cap-sim",
         "--credit", "tester",
-        "--credit-url", "https://github.com/tester"
+        "--credit-url", "https://github.com/tester",
+        "--no-check-coverage",
+        "--hf-auth",
+        "--hf-token", "hf_test_dummy_token"
     });
+    CHECK(!opt.check_coverage, "--no-check-coverage disables coverage check");
+    CHECK(opt.hf_auth && opt.hf_token == "hf_test_dummy_token", "--hf-token sets hf_auth and token");
     CHECK(opt.concurrencies.size() == 2 && opt.concurrencies[0] == 1 && opt.concurrencies[1] == 8, "parsed concurrencies");
     CHECK(opt.prompt_tokens.size() == 2 && opt.prompt_tokens[0] == 128 && opt.prompt_tokens[1] == 4096, "parsed prompt tokens");
     CHECK(opt.vram_cap_sim, "parsed vram_cap_sim");

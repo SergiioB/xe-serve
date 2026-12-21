@@ -1105,6 +1105,7 @@ struct MuseGlimmerModel::Impl {
         if (exl3_dp_enabled) {
             exl3_dp = exl3_dp_load_kernels(*rt, opt.kernel_dir, /*want_int8=*/true, k_exl3_in_f16, k_exl3_in_i8,
                                            exl3_prefill_dtype == Exl3PrefillDtype::Int4);
+            exl3_dp_attach_decode128_prep(*rt, exl3_dp, mod_exl3_128);
         }
         exl3_ready = true;
     }
@@ -1362,7 +1363,7 @@ struct MuseGlimmerModel::Impl {
                 throw std::runtime_error("MuseGlimmer: fail-closed invalid EXL3 bits2=" + std::to_string(part.bits2));
             }
             if (!use_dec && exl3_dp_enabled) {
-                const Exl3DpPath dp = exl3_dp_choose(exl3_prefill_dtype, /*auto_int8=*/false,
+                const Exl3DpPath dp = exl3_dp_choose(exl3_prefill_dtype, /*auto_int8=*/true,
                                                      part.bits2, M, part.N, part.K);
                 if (dp != Exl3DpPath::Legacy) {
                     Exl3DpPart dpp;
@@ -2179,10 +2180,42 @@ struct MuseGlimmerModel::Impl {
                 launch_linear_bf16(lw.mlp_gate, d_h, d_mlp_g, M, l, "mlp_gate", next_mlp_i8, target_allow_xmx);
                 launch_linear_bf16(lw.mlp_up,   d_h, d_mlp_u, M, l, "mlp_up",   next_mlp_i8, target_allow_xmx);
                 h_i8_valid = false;
-                const int i_elems = M * inter_local;
-                rt->launch(k_silu_mul, ceil_div_u32(i_elems, 2048), 1, 1, 256, 1, 1,
-                           d_mlp_g, d_mlp_u, d_mlp_act, i_elems);
-                launch_linear_bf16(lw.mlp_down, d_mlp_act, d_sub_out, M, l, "mlp_down", false, target_allow_xmx);
+                const bool fused_exl3_down =
+                    (lw.mlp_down.fmt == MuseQuantFormat::EXL3_MUL1) &&
+                    target_allow_xmx && (M > 16) && exl3_dp_enabled &&
+                    exl3_dp.row_i8_enabled &&
+                    (exl3_dp.prep_silu_i8_row_128 != nullptr || exl3_dp.prep_silu_i8_row != nullptr) &&
+                    lw.mlp_down.exl3_parts.size() == 1 &&
+                    lw.mlp_down.exl3_parts[0].K <= 65536 &&
+                    exl3_dp_choose(exl3_prefill_dtype, /*auto_int8=*/true,
+                                   lw.mlp_down.exl3_parts[0].bits2, M,
+                                   lw.mlp_down.exl3_parts[0].N, lw.mlp_down.exl3_parts[0].K) == Exl3DpPath::StripInt8;
+                if (fused_exl3_down) {
+                    const auto& part = lw.mlp_down.exl3_parts[0];
+                    rt->ts_project(M, l, "mlp_down", [&] { return lw.mlp_down.weight_bytes; }, [&] {
+                        if (exl3_dp.prep_silu_i8_row_128 != nullptr) {
+                            rt->launch(exl3_dp.prep_silu_i8_row_128, (uint32_t)M, 1u, 1u, 128u, 1u, 1u,
+                                       d_mlp_g, d_mlp_u, part.suh, d_mlp_act, exl3_dp_scratch.a_i8,
+                                       exl3_dp_scratch.sx, exl3_dp_scratch.xhat, M, part.K);
+                        } else {
+                            rt->launch(exl3_dp.prep_silu_i8_row, (uint32_t)M, 1u, 1u, 128u, 1u, 1u,
+                                       d_mlp_g, d_mlp_u, part.suh, exl3_dp_scratch.a_i8,
+                                       exl3_dp_scratch.sx, exl3_dp_scratch.xhat, M, part.K);
+                        }
+                        Exl3DpPart dpp;
+                        dpp.x = nullptr; dpp.suh = part.suh; dpp.w_pack = part.w_pack;
+                        dpp.svh = part.svh; dpp.out = d_sub_out;
+                        dpp.M = M; dpp.N = part.N; dpp.K = part.K; dpp.bits2 = part.bits2;
+                        dpp.ldc = lw.mlp_down.N; dpp.col_off = part.col_offset; dpp.apply_h128 = 1;
+                        dpp.prep_done = true; dpp.row_prep_done = true;
+                        exl3_dp_launch_part(*rt, exl3_dp, exl3_dp_scratch, Exl3DpPath::StripInt8, dpp);
+                    });
+                } else {
+                    const int i_elems = M * inter_local;
+                    rt->launch(k_silu_mul, ceil_div_u32(i_elems, 2048), 1, 1, 256, 1, 1,
+                               d_mlp_g, d_mlp_u, d_mlp_act, i_elems);
+                    launch_linear_bf16(lw.mlp_down, d_mlp_act, d_sub_out, M, l, "mlp_down", false, target_allow_xmx);
+                }
             }
             if (opt.tp_size > 1) tp2_allreduce_inplace(d_sub_out, M, D);
 

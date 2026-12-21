@@ -54,6 +54,10 @@ struct Exl3DecSk {
     void* strip = nullptr;
     ze_kernel_handle_t pair_dec = nullptr;
     ze_kernel_handle_t pair_rot = nullptr, pair_sk = nullptr, pair_reduce = nullptr;
+    ze_kernel_handle_t pair_rot_asum = nullptr, pair_dec_b8 = nullptr;
+    ze_kernel_handle_t lmhead_b12_ha = nullptr, sk_b8_ha = nullptr;
+    void* pair_asum = nullptr;                                     // [2, 16] FP32 row sums for hoisted-Asum kernels
+    bool pair_b8_enabled = false;
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> pass1{};  // exl3_mul1_dense_dec_sk_b4 .. b16
     ze_kernel_handle_t pass1_b3 = nullptr;                         // exl3_mul1_dense_dec_sk_b3 (DeepSeek-V4.1 1.5 bpw)
     ze_kernel_handle_t reduce = nullptr;                           // exl3_mul1_dense_dec_sk_reduce_bf16
@@ -80,6 +84,16 @@ inline Exl3DecSk exl3_dec_sk_load(L0Runtime& l0, ze_module_handle_t mod_decode12
     constexpr const char* legacy_pair_sk = "exl3_pair_sk_b10";
     s.pair_sk = l0.try_get_kernel(mod_decode128, legacy_pair_sk);
     s.pair_reduce = l0.try_get_kernel(mod_decode128, "exl3_pair_reduce");
+    s.pair_rot_asum = l0.try_get_kernel(mod_decode128, "exl3_pair_rot_asum");
+    s.pair_dec_b8 = l0.try_get_kernel(mod_decode128, "exl3_pair_dec_b8");
+    s.lmhead_b12_ha = l0.try_get_kernel(mod_decode128, "exl3_mul1_lmhead_dec_b12_ha");
+    s.sk_b8_ha = l0.try_get_kernel(mod_decode128, "exl3_mul1_dense_dec_sk_b8_ha");
+    const char* no_pair_b8 = std::getenv("XE_EXL3_NO_PAIR_B8");
+    const bool disable_pair_b8 = (no_pair_b8 != nullptr && std::string(no_pair_b8) == "1");
+    if (!disable_pair_b8 && s.pair_rot_asum != nullptr && s.pair_dec_b8 != nullptr) {
+        s.pair_asum = l0.alloc_device(32 * sizeof(float), 64);
+        s.pair_b8_enabled = true;
+    }
     for (size_t i = 0; i < s.pass1.size(); ++i) {
         const std::string nm = "exl3_mul1_dense_dec_sk_b" + std::to_string(kExl3AllBits2[i]);
         s.pass1[i] = l0.get_kernel(mod_decode128, nm);
@@ -124,6 +138,37 @@ inline bool exl3_dec_pair_m1(L0Runtime& l0, const Exl3DecSk& s, const Q4Exl3Part
         l0.launch(s.pair_sk, N / 128, sk, 2, 512, 1, 1, rotated, a.w_pack, b.w_pack, s.part, N, K);
     }
     l0.launch(s.pair_reduce, N / 128, 1, 2, 128, 1, 1, s.part, a.svh, b.svh, out, N, sk);
+    return true;
+}
+
+// Single-pass wave-filling EXL3 b8 (4.0 bpw) launcher for 1 projection (b == nullptr) or 2 paired projections
+// (b != nullptr) sharing input X[M, K], M = 1..16. Uses hoisted Asum[2, M] + sequentialized B0/B1 DPAS tiles
+// with zero Split-K partial traffic and strict M-invariance (ndiff = 0). When cat_out is true, out_a and out_b
+// share row pitch a.N + b->N (concatenated output, zero d2d_2d copies). XE_EXL3_NO_PAIR_B8=1 disables cleanly.
+inline bool exl3_pair_b8_launch(L0Runtime& l0, const Exl3DecSk& s, const Q4Exl3Part& a, const Q4Exl3Part* b,
+                                const void* x, void* a_f16, size_t a_f16_bytes, void* out_a, void* out_b,
+                                int M, int apply_h128 = 1, bool cat_out = false) {
+    if (!s.pair_b8_enabled || M < 1 || M > 16 || a_f16 == nullptr) return false;
+    if (a.bits2 != 8 || a.K <= 0 || (a.K % 128) != 0 || a.N <= 0 || (a.N % 128) != 0) return false;
+    const bool paired = (b != nullptr);
+    if (paired) {
+        if (b->bits2 != 8 || b->K != a.K || b->N <= 0 || (b->N % 128) != 0 || out_b == nullptr) return false;
+    } else {
+        // Only bypass Split-K for single projections that already fill >= 75% of the GPU wave budget.
+        if ((a.N / 128) * 4 < s.target_wgs * 3) return false;
+    }
+    const size_t n_proj = paired ? 2u : 1u;
+    if (n_proj * (size_t)M * (size_t)a.K * sizeof(uint16_t) > a_f16_bytes) return false;
+    const void* suh1 = paired ? b->suh : a.suh;
+    const void* w1   = paired ? b->w_pack : a.w_pack;
+    const void* svh1 = paired ? b->svh : a.svh;
+    void*       o1   = paired ? out_b : out_a;
+    const int   n1   = paired ? b->N : 0;
+    l0.launch(s.pair_rot_asum, (uint32_t)M, (uint32_t)n_proj, 1u, 512u, 1u, 1u,
+              x, a.suh, suh1, a_f16, s.pair_asum, M, a.K);
+    l0.launch(s.pair_dec_b8, (uint32_t)((a.N + n1) / 128), 1u, 1u, 512u, 1u, 1u,
+              a_f16, s.pair_asum, a.w_pack, w1, a.svh, svh1, out_a, o1, M, a.N, n1, a.K, apply_h128,
+              (paired && cat_out) ? 1 : 0);
     return true;
 }
 

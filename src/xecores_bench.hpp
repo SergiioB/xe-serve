@@ -35,8 +35,11 @@ struct BenchOptions {
     int seed = 42;
     bool ignore_eos = false;
     bool check_viability = true;
+    bool check_coverage = true;
     bool submit = false;
     bool vram_cap_sim = false;
+    bool hf_auth = false;
+    std::string hf_token;
 
     std::string gpu_model;
     int gpu_count = 0;

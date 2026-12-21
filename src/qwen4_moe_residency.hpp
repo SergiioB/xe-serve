@@ -41,6 +41,7 @@ namespace xe2 {
 struct MoeLoad {
     int32_t key = -1;   // layer * E + expert
     int32_t slot = -1;
+    int32_t evicted_key = -1;   // previous resident displaced from `slot`, or -1 if slot was free/probation
 };
 
 struct MoeWave {
@@ -392,11 +393,12 @@ public:
             bool persistent = (s >= 0);
             if (s < 0) {
                 bool streamed = false;
+                int32_t evicted = -1;
                 if (promote_min_ >= 1 && !rrip_) {
-                    s = decode_miss_slot_lfu(layer, key, count_hits, streamed);
+                    s = decode_miss_slot_lfu(layer, key, count_hits, streamed, &evicted);
                     persistent = !streamed;
                 } else {
-                    s = rrip_ ? rrip_victim() : decode_victim(layer);
+                    s = rrip_ ? rrip_victim(&evicted) : decode_victim(layer, &evicted);
                     assign(layer, key, s);
                     if (rrip_) r_link(s, kRripIns);
                     persistent = true;
@@ -404,7 +406,7 @@ public:
                 if (persistent) {
                     pin_[s] = epoch_;
                 }
-                plan.loads.push_back({key, s});
+                plan.loads.push_back({key, s, evicted});
                 ++stats_.dec_misses;
                 if (count_hits) note_hit_key(key);
                 else journal_record(key, row_mask_of(e));
@@ -840,11 +842,12 @@ private:
         if (lv > 0) { r_unlink(s); r_link(s, lv - 1); }
     }
     // Oldest unpinned slot of level M. None: age every slot so the highest level that holds an unpinned slot becomes M.
-    int rrip_victim() {
+    int rrip_victim(int32_t* out_evicted = nullptr) {
+        if (out_evicted) *out_evicted = -1;
         if (!free_.empty()) { const int s = free_.back(); free_.pop_back(); return s; }
         for (int round = 0; round < 2; ++round) {
             for (int s = rhead_[ring_of(kRripM)]; s >= 0; s = rnext_[s]) {
-                if (pin_[s] != epoch_) { unlink(s); disown(s); return s; }
+                if (pin_[s] != epoch_) { if (out_evicted) *out_evicted = key_of_[s]; unlink(s); disown(s); return s; }
             }
             int mx = -1;
             for (int lv = kRripM - 1; lv >= 0 && mx < 0; --lv) {
@@ -859,7 +862,8 @@ private:
     // LFU decode/verify victim: scans a bounded window of unpinned persistent slots and picks the lowest-frequency
     // candidate (ties broken by oldest stamp), refusing any candidate hotter than max_victim_freq. Returns -1 when no
     // slot in the window qualifies (the caller then streams through a probation slot or falls back unconditionally).
-    int decode_victim_lfu(int layer, uint16_t max_victim_freq) {
+    int decode_victim_lfu(int layer, uint16_t max_victim_freq, int32_t* out_evicted = nullptr) {
+        if (out_evicted) *out_evicted = -1;
         if (max_victim_freq == 0u) return -1;   // free slots only; the caller already checked the free list
         int best = -1;
         uint16_t best_f = 0;
@@ -897,6 +901,7 @@ private:
             }
         }
         if (best < 0) return -1;
+        if (out_evicted) *out_evicted = key_of_[best];
         unlink(best);
         disown(best);
         return best;
@@ -909,8 +914,9 @@ private:
     //      evicts a 100-hit resident);
     //   3) otherwise the expert streams into a probation slot (zero persistent evictions) when the window has room;
     //   4) the window is full: unconditional lowest-frequency victim so the step still completes.
-    int decode_miss_slot_lfu(int layer, int32_t key, bool count_hits, bool& streamed) {
+    int decode_miss_slot_lfu(int layer, int32_t key, bool count_hits, bool& streamed, int32_t* out_evicted = nullptr) {
         streamed = false;
+        if (out_evicted) *out_evicted = -1;
         if (!free_.empty()) {
             const int s = free_.back();
             free_.pop_back();
@@ -921,7 +927,7 @@ private:
         const int f_after = std::min<int>(65000, (int)freq_[(size_t)key] + (count_hits ? 1 : 0));
         if (f_after >= promote_min_) {
             const uint16_t max_vf = (uint16_t)std::max(1, f_after - (promote_min_ - 1));
-            int s = decode_victim_lfu(layer, max_vf);
+            int s = decode_victim_lfu(layer, max_vf, out_evicted);
             if (s >= 0) {
                 assign(layer, key, s);
                 ++stats_.dec_lfu_evictions;
@@ -934,7 +940,7 @@ private:
             ++stats_.dec_streamed;
             return s;
         }
-        int s = decode_victim_lfu(layer, 65535u);
+        int s = decode_victim_lfu(layer, 65535u, out_evicted);
         if (s < 0) {
             throw std::runtime_error("Fail-closed: MoE cache has no evictable slot for a decode step (S=" + std::to_string(S_) + ")");
         }
@@ -944,7 +950,8 @@ private:
     }
 
     // Decode victim: a slot that carries no key and is on no list.
-    int decode_victim(int layer) {
+    int decode_victim(int layer, int32_t* out_evicted = nullptr) {
+        if (out_evicted) *out_evicted = -1;
         if (global_) {
             if (!free_.empty()) { const int s = free_.back(); free_.pop_back(); return s; }
             int best = -1;
@@ -955,6 +962,7 @@ private:
             }
             if (best < 0) throw std::runtime_error("Fail-closed: MoE cache has no evictable slot for a decode step (S=" + std::to_string(S_) + ")");
             const int s = head_[best];
+            if (out_evicted) *out_evicted = key_of_[s];
             unlink(s);
             disown(s);
             return s;
@@ -965,6 +973,7 @@ private:
             throw std::runtime_error("Fail-closed: MoE cache layer " + std::to_string(layer) + " has no evictable slot for a decode step (quota " +
                                      std::to_string(quota_) + ")");
         }
+        if (out_evicted) *out_evicted = key_of_[h];
         unlink(h);
         disown(h);
         return h;

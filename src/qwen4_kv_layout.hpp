@@ -171,9 +171,9 @@ inline Q4KvLayout q4_kv_layout_from_cli(const std::string& s) {
                              "or k8v4 (got " + s + ")");
 }
 
-// Serving options an asymmetric layout cannot run with yet. The K = INT8 / V = Manifold4b kernels exist for one
-// Qwen4 QSA engine on one GPU: plain-RoPE store, decode attention, sparse stage 1, and XMX prefill. There is no
-// mRoPE store (image prompts), no tensor- or pipeline-parallel sharding, and no multi-slot pointer-table kernel.
+// Serving options an asymmetric layout cannot run with yet. The K = INT8 / V = Manifold4b kernels cover plain-RoPE
+// store, decode attention, sparse stage 1, and XMX prefill on one engine; TP/PP reuse the same per-head row format
+// across their sharded/pipelined engines. There is no mRoPE store (image prompts) or multi-slot pointer-table kernel.
 struct Q4KvServeOptions {
     bool qwen4_moe = true;
     int tp = 1;
@@ -202,8 +202,6 @@ inline void q4_kv_layout_check_serve(Q4KvLayout layout, const Q4KvServeOptions& 
     if (!layout.asymmetric()) return;
     const std::string name = "Fail-closed: --kv-quant k8v4 (" + q4_kv_layout_name(layout) + ") ";
     if (!o.qwen4_moe) throw std::runtime_error(name + "is supported on Qwen4 MoE models only");
-    if (o.tp != 1) throw std::runtime_error(name + "supports --tp 1 only (got --tp " + std::to_string(o.tp) + ")");
-    if (o.pp != 1) throw std::runtime_error(name + "supports --pp 1 only (got --pp " + std::to_string(o.pp) + ")");
     if (o.max_concurrent != 1) {
         throw std::runtime_error(name + "supports --max-concurrent 1 only (got " + std::to_string(o.max_concurrent) + ")");
     }

@@ -767,6 +767,53 @@ def _blank_cpp_comments_and_strings(txt):
     )
 
 
+def check_qwen38_gpu_test_abi():
+    """Regression gate for the GPU-only Qwen3.8/Flash-Next conformance harness."""
+    k_sigs, _ = _collect_cl_kernels()
+    path = os.path.join(ROOT, "tests", "test_qwen38_kernels_gpu.cpp")
+    nc = strip_cpp_comments(open(path).read())
+    fn_starts = [m.start() for m in re.finditer(r"^static void \w+\s*\(", nc, re.M)]
+    assigns = {}
+    for m in re.finditer(r"\b(?:ze_kernel_handle_t|auto)\s+(\w+)\s*=\s*d\.rt\.get_kernel\s*\(([^,\n]+),\s*\"([A-Za-z0-9_]+)\"\s*\)", nc):
+        assigns.setdefault(m.group(1), []).append((m.start(), m.group(2), m.group(3)))
+    mismatches, shape_bad, checked = [], [], 0
+    for m in re.finditer(r"d\.rt\.launch\s*\(", nc):
+        pos, depth, cur, args = m.end(), 1, [], []
+        while pos < len(nc) and depth:
+            ch = nc[pos]
+            if ch in "([{":
+                depth += 1; cur.append(ch)
+            elif ch in ")]}":
+                depth -= 1
+                if depth == 0: args.append("".join(cur).strip()); break
+                cur.append(ch)
+            elif ch == "," and depth == 1:
+                args.append("".join(cur).strip()); cur = []
+            else:
+                cur.append(ch)
+            pos += 1
+        if len(args) < 7 or not re.fullmatch(r"[A-Za-z_]\w*", args[0].strip()):
+            continue
+        handle = args[0].strip()
+        fn_start = max([x for x in fn_starts if x < m.start()], default=0)
+        prior = [x for x in assigns.get(handle, []) if fn_start <= x[0] < m.start()]
+        if not prior:
+            continue
+        _, mod_expr, kn = prior[-1]
+        if "old" in mod_expr or kn not in k_sigs:
+            continue
+        checked += 1
+        n_kargs, exp = len(args) - 7, k_sigs[kn][1]
+        ln = nc[:m.start()].count("\n") + 1
+        if n_kargs != exp:
+            mismatches.append((ln, handle, kn, n_kargs, exp))
+        if kn == "qwen4_moe_x4_down_red_prerot_sh" and f"16 * ({args[-1].strip()} + 1)" not in args[4]:
+            shape_bad.append((ln, kn, args[4], args[-1].strip()))
+    if mismatches or shape_bad:
+        raise AssertionError(f"Qwen3.8 GPU harness ABI/launch-shape drift: arity={mismatches} shape={shape_bad}")
+    print(f"[PASS] Qwen3.8 GPU harness ABI & shared-folded launch-shape check ({checked} current-kernel launches, 0 mismatches)")
+
+
 def check_hot_decode_no_sync():
     """G2: reject unguarded host sync() calls inside recorded decode step bodies and xe-hot-decode regions."""
     sync_pat = re.compile(r"(?:\.|->)(?:sync|sync_bcs)\s*\(|zeCommandQueueSynchronize|zeEventHostSynchronize")
@@ -1437,6 +1484,7 @@ def check_igc_2d_block_vector_ptr_bug():
 if __name__ == "__main__":
     check_macro_self_shadowing()
     check_kernel_abi()
+    check_qwen38_gpu_test_abi()
     check_duplicate_cl_kernels()
     check_decode128_spill_coverage()
     check_cpp_warnings()

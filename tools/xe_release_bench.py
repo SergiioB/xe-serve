@@ -1646,10 +1646,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         scenarios["S4a_long_int8_kv"] = s4_i8
         print(f"      -> pre={s4_i8.get('prefill_tps_median')} tok/s | dec={s4_i8.get('decode_tps_median')} tok/s | VRAM={s4_i8.get('vram_allocated_gib')} GiB", flush=True)
 
-    if is_qwen4 and caps["k8v4"] and (tp > 1 or pipeline):
-        scenarios["S4b_long_k8v4_1m"] = {"status": "unsupported",
-                                          "note": "--kv-quant k8v4 requires " + ("--pp 1" if pipeline else "--tp 1")}
-    elif is_qwen4 and caps["k8v4"] and "--kv-quant" in extra_flags:
+    if is_qwen4 and caps["k8v4"] and "--kv-quant" in extra_flags:
         scenarios["S4b_long_k8v4_1m"] = {
             "status": "skipped",
             "skipped_reason": "--kv-quant already specified in --extra-args; skipping fixed k8v4 scenario",

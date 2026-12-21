@@ -826,8 +826,30 @@ HealthDeviceHint parse_health_device_hint(const std::string& raw_dev) {
     return h;
 }
 
+// URL-encode a query parameter value (RFC 3986 unreserved characters pass through).
+std::string url_encode_query(const std::string& s) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size() * 2);
+    for (unsigned char c : s) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0xF]);
+            out.push_back(kHex[c & 0xF]);
+        }
+    }
+    return out;
+}
+
 // Run curl via fork+execvp (strict argv array, zero shell, body sent on stdin) for HTTPS /api/v1 calls.
-std::string curl_request_json(const std::string& url, const std::string& method, const std::string& body_in) {
+std::string curl_request_json(const std::string& url,
+                              const std::string& method,
+                              const std::string& body_in,
+                              const std::vector<std::string>& extra_headers = {},
+                              int max_time_s = 45) {
     const bool is_https = url.rfind("https://", 0) == 0;
     int in_pipe[2] = {-1, -1};
     int out_pipe[2] = {-1, -1};
@@ -849,8 +871,9 @@ std::string curl_request_json(const std::string& url, const std::string& method,
         ::close(in_pipe[0]); ::close(in_pipe[1]);
         ::close(out_pipe[0]); ::close(out_pipe[1]);
         const std::string ua = std::string(kRunnerName) + "/" + kRunnerVersion;
+        const std::string max_t = std::to_string(std::clamp(max_time_s, 2, 120));
         std::vector<const char*> args = {
-            "curl", "-sSL", "--max-time", "45",
+            "curl", "-sSL", "--max-time", max_t.c_str(),
             "-w", "\n%{http_code}",
             "-X", method.c_str(),
             "-A", ua.c_str(),
@@ -860,6 +883,10 @@ std::string curl_request_json(const std::string& url, const std::string& method,
             args.push_back("--proto");
             args.push_back("=https");
             args.push_back("--tlsv1.2");
+        }
+        for (const auto& h : extra_headers) {
+            args.push_back("-H");
+            args.push_back(h.c_str());
         }
         if (!body_in.empty()) {
             args.push_back("-H");
@@ -949,12 +976,16 @@ void print_bench_help() {
         "  --vram-cap-sim              Label run as a --vram-cap simulation rather than native silicon\n"
         "  --check-viability           Run passkey NIAH + non-loop coherence probe (default: ON)\n"
         "  --no-check-viability        Skip the viability probe\n"
+        "  --check-coverage            Check xecores.com for missing coverage on your hardware (default: ON)\n"
+        "  --no-check-coverage         Skip the pre-run hardware coverage lookup\n"
         "  --gpu-model <name>          Override auto-detected Intel GPU name\n"
         "  --gpu-count <1..16>         Override auto-detected GPU count\n"
         "  --vram-gib <GiB>            Override per-GPU VRAM capacity in GiB\n"
         "  --power-limit-w <W>         Optional per-GPU power limit in watts\n"
         "  --credit <handle>           Optional public display handle\n"
         "  --credit-url <https://...>  Optional public HTTPS profile URL (requires --credit)\n"
+        "  --hf-auth                   Verify human identity via HF_TOKEN env var on --submit (never saved to JSON)\n"
+        "  --hf-token <tok>            Explicit Hugging Face token for human verification on --submit (never saved)\n"
         "  --output <file.json>        Local JSON receipt path (default: xecores-results.json)\n"
         "  --submit                    Submit completed profile(s) to https://xecores.com/results\n"
         "  --api-base <https://...>    Override API base URL (default: https://xecores.com/api/v1)\n");
@@ -995,6 +1026,10 @@ BenchOptions parse_bench_args(int argc, char** argv, bool& out_help) {
         else if (a == "--ignore-eos") opt.ignore_eos = true;
         else if (a == "--check-viability") opt.check_viability = true;
         else if (a == "--no-check-viability") opt.check_viability = false;
+        else if (a == "--check-coverage") opt.check_coverage = true;
+        else if (a == "--no-check-coverage") opt.check_coverage = false;
+        else if (a == "--hf-auth") opt.hf_auth = true;
+        else if (a == "--hf-token") { opt.hf_token = need(i, "--hf-token"); opt.hf_auth = true; }
         else if (a == "--submit") opt.submit = true;
         else if (a == "--vram-cap-sim") opt.vram_cap_sim = true;
         else if (a == "--gpu-model") opt.gpu_model = need(i, "--gpu-model");
@@ -1147,6 +1182,90 @@ int run_xecores_bench_subcommand(
         opt.vram_gib = kv > 0.0 ? kv : 16.0;
     }
 
+    std::string api_base = opt.api_base;
+    while (!api_base.empty() && api_base.back() == '/') api_base.pop_back();
+
+    // 2b. Optional pre-run hardware coverage check against xecores.com (5s timeout, offline-safe)
+    if (opt.check_coverage) {
+        try {
+            const std::string qurl = api_base + "/results?engine=xe-serve&model=" +
+                                     url_encode_query(opt.model) + "&gpu_model=" +
+                                     url_encode_query(opt.gpu_model);
+            const std::string raw = curl_request_json(qurl, "GET", "", {}, 5);
+            const JsonVal root = JsonParser::parse_document(raw);
+            const std::vector<JsonVal>* items = nullptr;
+            if (root.type == JsonVal::Array) {
+                items = &root.arr;
+            } else if (root.type == JsonVal::Object && root.has("results") && root.at("results").type == JsonVal::Array) {
+                items = &root.at("results").arr;
+            }
+            int matches = 0;
+            const std::string want_gpu = to_lower(opt.gpu_model);
+            const std::string want_model = to_lower(opt.model);
+            if (items) {
+                for (const auto& it : *items) {
+                    if (it.type != JsonVal::Object) continue;
+                    int gc = 1;
+                    std::string gm, mid;
+                    if (it.has("hardware") && it.at("hardware").type == JsonVal::Object) {
+                        const auto& hw = it.at("hardware");
+                        if (hw.has("gpu_count") && hw.at("gpu_count").type == JsonVal::Number) {
+                            gc = static_cast<int>(std::llround(hw.at("gpu_count").num));
+                        }
+                        if (hw.has("gpu_model") && hw.at("gpu_model").type == JsonVal::String) {
+                            gm = to_lower(hw.at("gpu_model").as_str());
+                        }
+                    }
+                    if (it.has("model") && it.at("model").type == JsonVal::Object &&
+                        it.at("model").has("id") && it.at("model").at("id").type == JsonVal::String) {
+                        mid = to_lower(it.at("model").at("id").as_str());
+                    }
+                    if (gc == opt.gpu_count &&
+                        (gm.empty() || gm.find(want_gpu) != std::string::npos || want_gpu.find(gm) != std::string::npos) &&
+                        (mid.empty() || mid.find(want_model) != std::string::npos || want_model.find(mid) != std::string::npos)) {
+                        ++matches;
+                    }
+                }
+            }
+            if (matches == 0) {
+                std::fprintf(stdout,
+                             "[bench] Coverage gap: no published benchmark yet for '%s' on %dx %s (%.0f GiB RAM, %s).\n"
+                             "        %s\n"
+                             "        GitHub fallback: https://github.com/SergiioB/xe-serve/issues/new?template=native-hardware-benchmark.yml\n",
+                             opt.model.c_str(), opt.gpu_count, opt.gpu_model.c_str(),
+                             detect_ram_gib(), detect_cpu_name().c_str(),
+                             opt.submit ? "Will submit this verified run to xecores.com when complete."
+                                        : "Re-run with --submit (add --hf-auth to verify via HF_TOKEN) to submit to xecores.com.");
+            } else {
+                std::fprintf(stdout, "[bench] Coverage check: %d published receipt(s) found for '%s' on %dx %s.\n",
+                             matches, opt.model.c_str(), opt.gpu_count, opt.gpu_model.c_str());
+            }
+            std::fflush(stdout);
+        } catch (...) {
+            // Offline or API unreachable: never block local benchmarking.
+        }
+    }
+
+    // Resolve optional Hugging Face token strictly when user opted in (--hf-auth / --hf-token).
+    // Never persisted to JSON receipts or printed to stdout/stderr.
+    std::string hf_tok;
+    if (opt.hf_auth) {
+        hf_tok = opt.hf_token;
+        if (hf_tok.empty()) {
+            if (const char* env_hf = std::getenv("HF_TOKEN"); env_hf && *env_hf) hf_tok = env_hf;
+        }
+        if (hf_tok.empty()) {
+            std::fprintf(stderr, "[bench] warning: --hf-auth requested but HF_TOKEN is unset; submitting without HF verification\n");
+        } else {
+            for (unsigned char c : hf_tok) {
+                if (c <= 0x20 || c == 0x7f) {
+                    std::fprintf(stderr, "[bench] error: invalid control/whitespace character in HF token\n");
+                    return 2;
+                }
+            }
+        }
+    }
+
     // 3. Optional deterministic NIAH + non-loop coherence viability probe
     ViabilityResult viability;
     if (opt.check_viability) {
@@ -1164,9 +1283,6 @@ int run_xecores_bench_subcommand(
     const size_t total_profiles = opt.prompt_tokens.size() * opt.output_tokens.size() * opt.concurrencies.size();
     size_t prof_idx = 0;
     bool all_ok = true;
-
-    std::string api_base = opt.api_base;
-    while (!api_base.empty() && api_base.back() == '/') api_base.pop_back();
 
     for (int pt : opt.prompt_tokens) {
         for (int ot : opt.output_tokens) {
@@ -1229,7 +1345,9 @@ int run_xecores_bench_subcommand(
                         const std::string ctok = ch.at("token").as_str();
                         const std::string sub_json = build_profile_payload_json(
                             opt, conc, pt, ot, measured, samples, wall_s, viability, cid, ctok);
-                        const std::string res_raw = curl_request_json(api_base + "/results", "POST", sub_json);
+                        std::vector<std::string> sub_headers;
+                        if (!hf_tok.empty()) sub_headers.push_back("X-HF-Token: " + hf_tok);
+                        const std::string res_raw = curl_request_json(api_base + "/results", "POST", sub_json, sub_headers);
                         const JsonVal rj = JsonParser::parse_document(res_raw);
                         const std::string rid = rj.has("id") ? rj.at("id").as_str() : "accepted";
                         const std::string rst = rj.has("status") ? rj.at("status").as_str() : "pending";

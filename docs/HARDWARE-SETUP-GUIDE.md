@@ -6,7 +6,7 @@ Pick your card and RAM, copy one recipe. Every number carries its provenance tag
 
 ## 1. Prerequisites and upgrade
 
-1. Linux `xe` DRM driver + Intel Level Zero runtime. Your user is in `render` and `video` (`/dev/dri/renderD128` readable).
+1. Linux `xe` DRM driver + Intel Level Zero runtime. Your user is in `render` and `video` (`/dev/dri/renderD128` readable). For full usable VRAM on 32 GB Arc Pro B70 cards, use Intel Compute Runtime `>= 26.44` (`libze-intel-gpu1` `26.44.40734.8`) and Level Zero loader `>= 1.37` (`libze1` `1.37.0`); Ubuntu 26.04 `apt` defaults to `26.05.37020.3`, which exposes `30.3 GiB` instead of `31.25 GiB` (`+0.95 GiB`, reported by `@WizardlyBump17`). The official Docker image pins these versions.
 2. **Kernel pack `v0.18.0`**: `114` required files (`38` required modules x `bmg_g21`, `bmg_g31`, `.spv`, `126` total with optional `qwen3_verify_shared_kv`, `xe2_ops_decode128`, `qwen4_tree`, and `nemochonk_vision`), SHA-256 `a2c1b5ecb1ae257c8dbd07b041f4f09b78d61fadfcd66452a2d7922be1df0314`. Refresh: `./install.sh --install-bin`, or build locally with `bash kernels/build_all.sh` (needs `intel-ocloc`). Steps: [`AGENT-UPGRADE-v0.18.0.md`](AGENT-UPGRADE-v0.18.0.md).
 3. `xe-serve quickstart` detects your GPU and RAM and prints the exact download and launch commands.
 4. **Docker:** `docker run --rm --device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)" --ulimit memlock=-1:-1 -p 8000:8000 -v ~/models:/models:ro ghcr.io/sergiiob/xe-serve:v0.18.0 serve --model /models/Qwen4-35B-A3B-exl3-4.17 --host 0.0.0.0 --port 8000`

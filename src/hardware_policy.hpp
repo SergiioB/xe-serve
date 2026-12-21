@@ -32,6 +32,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <set>
 #include <sstream>
 #include <string>
@@ -759,6 +760,43 @@ inline Recommendation recommend(const Topology& t, const ModelProfile& m, const 
         if (t.storage.kind == StorageKind::Nvme && t.storage.nvme_gen == 3) r.notes.push_back("NVMe Gen3 reads about 2.4 GB/s; Gen4 reads about 6.5 GB/s. Keep more experts in RAM or move the models to a Gen4 drive.");
         if (t.storage.kind == StorageKind::Ssd || t.storage.kind == StorageKind::Hdd) r.notes.push_back("Cold experts stream from the models directory; SATA and HDD are several times slower than NVMe.");
         if (ram_gib < 64) r.notes.push_back("Below 64 GiB RAM the host expert tier is small; expect most cold experts to stream from NVMe.");
+        return r;
+    }
+
+    // Qwen3.8-Flash-Next 180B-class checkpoints are sized from the actual census rather than
+    // the 35B one-card recipe. A single 32 GB card keeps the dense spine resident and streams the
+    // routed experts through the RAM/NVMe cache; two cards use the pipeline census planner, which
+    // decides resident-vs-cache from the real per-layer bytes and device reserve.
+    const bool flash180 = (m.model_type == "qwen4_exp" || m.model_type == "qwen4_exp_text");
+    if (flash180) {
+        r.model = "Qwen3.8-Flash-Next 180B";
+        r.quant = m.format == ModelFormat::Exl3Mul1 ? "EXL3 mul1" : (m.format == ModelFormat::XeBit ? "XeBit3" : model_format_name(m.format));
+        const double weights_gib = m.weights_bytes ? (double)m.weights_bytes / (double)(1ULL << 30) : 0.0;
+        std::string flags;
+        if (gpus >= 2) {
+            r.profile = "qwen38-flashnext-180b-2gpu-pp";
+            flags = " --pp auto --devices all --max-concurrent 1 --kv-quant k8v4 --max-seq 262144 --no-vision";
+            if (weights_gib > 0.0) {
+                std::ostringstream ns;
+                ns.setf(std::ios::fixed); ns << std::setprecision(1) << weights_gib;
+                r.notes.push_back("Checkpoint census is " + ns.str() + " GiB; --pp auto validates the resident/cached split against each card's reserve.");
+            }
+        } else {
+            r.profile = "qwen38-flashnext-180b-32gb-cache";
+            flags = " --moe-cache-slots auto --moe-host-gb " + host_cache_gb(t.mem) +
+                    " --mtp-k 2 --kv-quant k8v4 --max-seq 262144 --no-vision";
+            if (weights_gib > 0.0 && vram > 0) {
+                const double cold_gib = weights_gib - 0.85 * (double)vram;
+                if (cold_gib > 0.0) {
+                    std::ostringstream ns;
+                    ns.setf(std::ios::fixed); ns << std::setprecision(1) << cold_gib;
+                    r.notes.push_back("About " + ns.str() + " GiB of routed experts are outside one 32 GB card; keep the host tier in RAM for best decode.");
+                }
+            }
+        }
+        if (flags.find("--moe-cache-slots") != std::string::npos) flags += cc;
+        r.command = "xe-serve serve --model <model-dir>" + flags;
+        if (ram_gib < 64) r.notes.push_back("64 GiB host RAM is the practical minimum for the 180B expert cache plus the native PLE sidecar.");
         return r;
     }
 

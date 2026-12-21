@@ -1,6 +1,12 @@
 # xe-serve Benchmarks
 
-Native Level-Zero C++20 engine for Intel Arc Xe2. Every `tok/s` here uses **real model-card sampling**; `--greedy` is used only for `ndiff = 0` parity. Each row names its hardware, build and sample count. Measure your own before/after with `python3 tools/xe_release_bench.py`.
+Native Level-Zero C++20 engine for Intel Arc Xe2. Every `tok/s` here uses **real model-card sampling** on real workloads; `--greedy` is used only for `ndiff = 0` parity. Each row names its hardware, build and sample count. Measure your own before/after with `xe-serve bench` or `python3 tools/xe_release_bench.py`.
+
+> **Quality-first benchmark policy (when comparing against other engines):**
+> - **No artificial headlines:** We never publish greedy (`temp=0`), thinking-off, or maximum-acceptance copy-lookup numbers as headline throughput. Every figure reflects normal model-card sampling settings you actually get in real use across `4K–256K` context curves.
+> - **Lossless speculative decoding (`ndiff = 0`):** Turning on speculative decoding (`DFlash-2`, `Glimpse`, `MTP`, `DSpark`, `SoloSpec`) does **not** change responses compared to drafts-off.
+> - **EXL3 (`mul1`) quantization quality over plain INT4/GPTQ:** Standard group-wise post-training INT4/GPTQ is simpler to run fast, but sacrifices BF16 fidelity. `xe-serve` runs public Hugging Face **EXL3 (`mul1`)** (Hadamard rotation + trellis quantization) natively across 9 model families for much lower KL divergence at the same `~4 bpw` footprint, alongside official vendor QAT INT4 / FP8 / MXFP4 formats.
+> - **Quality beats raw `tok/s`:** We measure KL divergence vs FP16/BF16, `100%` NIAH recall up to `256K`, and full unlimited-token (`200K`) output evals on [`xecores.com`](https://xecores.com). Speed levers that compromise output quality (such as lossy `W4A4` on logit-softcapped models) or regress in live AB/BA testing are intentionally left out of defaults.
 
 <p align="center">
   <img src="assets/v017-release-overview.png" alt="xe-serve v0.17.0 release overview: 4K to 256K real-sampling scaling across Qwen4, Mistral 5 NemoChonk 95B, and Meta Muse Glimmer 1.5 30B plus all 10 model families" width="100%">
