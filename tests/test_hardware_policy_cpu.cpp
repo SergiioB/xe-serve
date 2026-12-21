@@ -161,7 +161,7 @@ static void test_detect_cpu_and_memory() {
         Fixture f("avx512");
         make_cpu(f, kAvx512, 32, 2, "32M", 4);
         const CpuInfo c = detect_cpu(f.proc.string(), f.sys.string());
-        check(c.isa == CpuIsa::Avx512, "AVX-512 F/BW/VL classifies as avx512");
+        check(c.isa == CpuIsa::Avx512Vnni, "AVX-512 F/BW/VL+VNNI classifies as avx512+vnni");
         check(c.physical_cores == 32 && c.logical_cores == 64, "32 cores / 64 threads detected");
         check(c.l3_bytes == (4 * (32ULL << 20)), "four distinct L3 instances are summed");
     }
@@ -197,7 +197,8 @@ static void test_bandwidth_model() {
     check(std::abs(pcie_link_raw_gbps(16.0, 16) - 31.5) < 0.1, "Gen4 x16 raw is about 31.5 GB/s");
     check(std::abs(pcie_bcs_gbps(topo(CpuIsa::Avx2Fma, 8, 0, 1, 32, 32.0, 16).gpu) - kMeasuredBcsCeilingGbps) < 1e-9,
           "Gen5 x16 BCS is capped at the measured ceiling");
-    check(pcie_bcs_gbps(topo(CpuIsa::Avx2Fma, 8, 0, 1, 12, 16.0, 8).gpu) < 13.0, "Gen4 x8 BCS is link-limited below the ceiling");
+    check(pcie_bcs_gbps(topo(CpuIsa::Avx2Fma, 8, 0, 1, 12, 16.0, 8).gpu) < 13.0,
+          "Gen4 x8 BCS is link-limited below the ceiling by line coding plus framing efficiency");
     check(std::abs(nvme_read_roof_gbps(3, 4) - 2.4) < 1e-9 && std::abs(nvme_read_roof_gbps(4, 4) - 6.5) < 1e-9, "NVMe Gen3/Gen4 read roofs");
     check(nvme_read_roof_gbps(4, 2) < nvme_read_roof_gbps(4, 4), "narrower NVMe link lowers the roof");
 
@@ -205,20 +206,47 @@ static void test_bandwidth_model() {
     avx2.isa = CpuIsa::Avx2Fma;
     avx2.physical_cores = 8;
     avx2.logical_cores = 16;
-    const double e8 = estimate_cpu_cold_gbps(avx2, 0.0).gbps;
+    const double e8 = estimate_cpu_cold_gbps(avx2, 0.0, ModelFormat::Exl3Mul1).gbps;
     check(e8 > 4.0 && e8 < 6.0, "8-core AVX2 estimate matches the measured ~5 GB/s");
     CpuInfo big;
     big.isa = CpuIsa::Avx512;
     big.physical_cores = 64;
-    check(estimate_cpu_cold_gbps(big, 0.0).gbps > 30.0, "64-core host reaches the 20-60 GB/s class");
-    check(std::abs(estimate_cpu_cold_gbps(big, 0.0).gbps - estimate_cpu_cold_gbps(avx2, 0.0).gbps * 8.0) < 1e-9,
-          "AVX-512 host uses the shipped AVX2 kernel rate per core");
-    const CpuDecodeEstimate capped = estimate_cpu_cold_gbps(big, 20.0);
+    check(estimate_cpu_cold_gbps(big, 0.0, ModelFormat::Exl3Mul1).gbps > 60.0, "64-core AVX-512 host uses the format-aware EXL3 rate");
+    check(std::abs(estimate_cpu_cold_gbps(big, 0.0, ModelFormat::Exl3Mul1).gbps - 64.0 * 0.95) < 1e-9,
+          "AVX-512 EXL3 single-row policy rate is a conservative 0.95 GB/s per core");
+    const CpuDecodeEstimate capped = estimate_cpu_cold_gbps(big, 20.0, ModelFormat::Exl3Mul1);
     check(std::abs(capped.gbps - 16.0) < 1e-9 && capped.source == "cores+mem", "measured memory bandwidth caps the estimate at 80%");
     CpuInfo scalar;
     scalar.isa = CpuIsa::Scalar;
     scalar.physical_cores = 8;
-    check(estimate_cpu_cold_gbps(scalar, 0.0).gbps < 1.5, "scalar CPU estimate is far below PCIe");
+    check(estimate_cpu_cold_gbps(scalar, 0.0, ModelFormat::Exl3Mul1).gbps < 1.5, "scalar CPU estimate is far below PCIe");
+
+    check(std::abs(cpu_cold_rate_per_core(ModelFormat::XeBit, CpuIsa::Avx512Vnni, 1).gbps_per_core - 8.0) < 1e-12,
+          "XeBit + AVX-512 VNNI table rate is 8.0 GB/s/core");
+    check(std::abs(cpu_cold_rate_per_core(ModelFormat::Exl3Mul1, CpuIsa::Avx512, 1).gbps_per_core - 0.95) < 1e-12 &&
+          std::abs(cpu_cold_rate_per_core(ModelFormat::Exl3Mul1, CpuIsa::Avx512, 4).gbps_per_core - 5.5) < 1e-12,
+          "EXL3 AVX-512 table rates are 0.95 single-row and 5.5 multi-row");
+    check(std::abs(cpu_cold_rate_per_core(ModelFormat::Mxfp4, CpuIsa::Avx512, 1).gbps_per_core - 1.2) < 1e-12 &&
+          std::abs(cpu_cold_rate_per_core(ModelFormat::Mxfp4, CpuIsa::Avx512, 4).gbps_per_core - 15.0) < 1e-12,
+          "MXFP4 AVX-512 table rates are 1.2 single-row and 15.0 multi-row");
+    for (int cores : {8, 16}) {
+        const Topology texl3 = topo(CpuIsa::Avx512, cores, 0.0, 1, 12, 16.0, 8, 64);
+        check(!resolve_cpu_cold(CpuColdRequest::Auto, texl3, qwen4(ModelFormat::Exl3Mul1)).enabled,
+              "single-row EXL3 auto stays off on " + std::to_string(cores) + "-core Gen4 x8 host");
+        const Topology txnni = topo(CpuIsa::Avx512Vnni, cores, 0.0, 1, 12, 16.0, 8, 64);
+        check(resolve_cpu_cold(CpuColdRequest::Auto, txnni, qwen4(ModelFormat::XeBit)).enabled,
+              "XeBit auto turns on on " + std::to_string(cores) + "-core AVX-512 VNNI Gen4 x8 host");
+    }
+
+    for (ModelFormat bad : {ModelFormat::Unknown, ModelFormat::Fp8, ModelFormat::Bf16, ModelFormat::Int4, ModelFormat::Nvfp4}) {
+        check(cpu_cold_rate_per_core(bad, CpuIsa::Scalar, 1).gbps_per_core == 0.0,
+              std::string("unsupported format fails closed on scalar CPUs: ") + model_format_name(bad));
+        ColdPolicyInput in;
+        in.format = bad;
+        in.cpu = scalar;
+        in.pcie_reference_gbps = 1.0;
+        check(!evaluate_cpu_cold_auto(in).enabled, std::string("auto rejects unsupported format: ") + model_format_name(bad));
+    }
 }
 
 // ---- --moe-cpu-cold policy --------------------------------------------------------------------------
@@ -249,7 +277,7 @@ static void test_policy_matrix() {
         const Topology t = topo(CpuIsa::Avx512, 64, 250.0, 1, 32, 32.0, 16, 256);
         const Decision d = resolve_cpu_cold(CpuColdRequest::Auto, t, qwen4());
         check(d.enabled && d.policy == "cpu-cold" && d.env_value == "1", "many-core AVX-512 host auto picks CPU-cold");
-        check(d.cpu_gbps >= 20.0 && d.cpu_gbps <= 60.0, "estimate lands in the 20-60 GB/s class");
+        check(d.cpu_gbps >= 20.0 && d.cpu_gbps <= 80.0, "estimate lands in the format-aware 20-80 GB/s class");
         check(!d.rejected.empty() && d.rejected[0].policy == "pcie-bcs", "rejected alternative is pcie-bcs");
     }
     // Many cores but starved memory bandwidth: auto stays on PCIe.
@@ -660,7 +688,7 @@ static void test_battlemage_internal_bridge_link() {
           "walks two parents up to the real switch port (Gen4 x8 of Gen5 x16)");
     const GpuTopology t = xe2::doctor::gpu_topology(gpus);
     check(pcie_gen_from_gt_s(t.pcie_gt_s) == 4 && t.pcie_width == 8, "topology reports the slot link, not gen1 x1");
-    check(std::abs(pcie_bcs_gbps(t) - 12.6) < 0.1, "BCS estimate follows the Gen4 x8 slot (about 12.6 GB/s)");
+    check(std::abs(pcie_bcs_gbps(t) - 12.6) < 0.1, "BCS estimate follows the Gen4 x8 slot with link efficiency (about 12.6 GB/s)");
     check(t.vram_bytes == (32ULL << 30), "xe driver without mem_info_vram_total: PCI ID table gives 32 GiB");
 
     xe2::doctor::Options o = doctor_opts(f);
@@ -763,6 +791,110 @@ static void test_doctor_cli_validation() {
           "missing value is an error");
 }
 
+
+static void write_safetensors_header(const fs::path& pth, const std::string& hdr) {
+    std::ofstream f(pth, std::ios::binary);
+    const uint64_t n = hdr.size();
+    f.write(reinterpret_cast<const char*>(&n), 8);
+    f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+}
+
+static void test_flashnext180_recommendations() {
+    const uint64_t routed = 37906317312ULL;   // 35.303 GiB: full mirror rounds up to 35.4
+    auto prof = [&](bool mtp = true) {
+        ModelProfile m;
+        m.model_type = "qwen4_exp";
+        m.format = ModelFormat::Exl3Mul1;
+        m.moe = true;
+        m.expert_offload = true;
+        m.weights_bytes = 44ULL << 30;
+        m.routed_expert_bytes = routed;
+        m.ngram_sidecar_bytes = 19840121896ULL;
+        m.embedded_mtp = mtp;
+        return m;
+    };
+    auto cold_on = [](const Topology& t, const ModelProfile& m) {
+        Decision d = resolve_cpu_cold(CpuColdRequest::Auto, t, m);
+        d.enabled = true;
+        d.requested = CpuColdRequest::Auto;
+        return d;
+    };
+    {   // 1x B70 + 64 GB RAM: NVMe PLE makes the complete 35.4 GiB expert mirror fit.
+        const Topology t = topo(CpuIsa::Avx512, 32, 160.0, 1, 32, 32.0, 16, 64);
+        const Recommendation r = recommend(t, prof(), cold_on(t, prof()));
+        check(r.profile == "qwen38-flashnext-180b-32gb-cache", "1x B70 64 GB picks the single-card 180B cache profile");
+        for (const char* x : {"--moe-cache-slots auto", "--moe-host-gb 35.4", "--ngram-residency nvme", "--kv-quant k8v4",
+                              "--max-seq 262144", "--mtp-k 3", "--prefix-cache-mb 2048"}) {
+            check(r.command.find(x) != std::string::npos, std::string("1x B70 64 GB command contains ") + x);
+        }
+        check(r.command.find("--moe-cpu-cold") == std::string::npos, "full-mirror 180B never recommends CPU-cold");
+        bool mirror_note = false, gdn_note = false;
+        for (const auto& n : r.notes) {
+            mirror_note = mirror_note || n.find("pins the full routed-expert mirror") != std::string::npos;
+            gdn_note = gdn_note || (n.find("XE_GDN_SSTATE=bf16") != std::string::npos && n.find("54 MiB/slot") != std::string::npos);
+        }
+        check(mirror_note && gdn_note, "1x B70 64 GB notes full-mirror RAM win and BF16 GDN hint");
+    }
+    {   // Tight RAM rows cap the host tier and keep raw-safetensors NVMe streaming.
+        const Topology t32 = topo(CpuIsa::Avx2Fma, 8, 35.0, 1, 32, 32.0, 16, 32);
+        const Recommendation r32 = recommend(t32, prof(), resolve_cpu_cold(CpuColdRequest::Off, t32, prof()));
+        check(r32.command.find("--moe-host-gb 16") != std::string::npos && r32.command.find("--ngram-residency nvme") != std::string::npos,
+              "1x B70 32 GB RAM caps host experts at 16 with NVMe PLE");
+        check(r32.command.find("--prefix-cache-mb 2048") == std::string::npos, "32 GB RAM does not spend a fixed 2 GiB prefix budget");
+        bool streaming_note = false;
+        for (const auto& n : r32.notes) streaming_note = streaming_note || n.find("zero-.xepk 3-tier streaming") != std::string::npos;
+        check(streaming_note, "32 GB RAM notes zero-.xepk NVMe streaming");
+        const Recommendation r32auto = recommend(t32, prof(), cold_on(t32, prof()));
+        check(r32auto.command.find("--moe-cpu-cold") == std::string::npos, "automatic CPU-cold stays out of tight-RAM raw NVMe streaming recipes");
+        const Topology t16 = topo(CpuIsa::Avx2Fma, 8, 35.0, 1, 32, 32.0, 16, 16);
+        const Recommendation r16 = recommend(t16, prof(), resolve_cpu_cold(CpuColdRequest::Off, t16, prof()));
+        check(r16.command.find("--moe-host-gb 4") != std::string::npos, "1x B70 16 GB RAM caps host experts at 4");
+    }
+    {   // Homogeneous 2x32 GB defaults to EP; heterogeneous cards stay on PP.
+        const Topology t2 = topo(CpuIsa::Avx2Fma, 8, 35.0, 2, 32, 32.0, 16, 64);
+        const Recommendation r2 = recommend(t2, prof(), resolve_cpu_cold(CpuColdRequest::Off, t2, prof()));
+        check(r2.profile == "qwen38-flashnext-180b-2gpu-ep" && r2.command.find("--ep 2 --devices all") != std::string::npos,
+              "2x B70 defaults to --ep 2");
+        check(r2.command.find("--pp auto") == std::string::npos && r2.command.find("--moe-cache-slots") == std::string::npos,
+              "2x B70 EP omits PP and host expert streaming");
+        for (const char* x : {"--mtp-k 2", "--kv-quant k8v4", "--max-seq 262144", "--ngram-residency nvme", "--prefix-cache-mb 2048"}) {
+            check(r2.command.find(x) != std::string::npos, std::string("2x B70 command contains ") + x);
+        }
+        bool modes = false;
+        for (const auto& n : r2.notes) modes = modes || (n.find("--tp 2") != std::string::npos && n.find("--pp auto") != std::string::npos);
+        check(modes, "2x B70 note names EP decode, TP prefill, PP context alternatives");
+        const Topology het = topo(CpuIsa::Avx2Fma, 8, 35.0, 2, 12, 32.0, 16, 64);   // B70 + B580 exposes 12 GiB as the smaller card
+        const Recommendation rh = recommend(het, prof(), resolve_cpu_cold(CpuColdRequest::Off, het, prof()));
+        check(rh.profile == "qwen38-flashnext-180b-2gpu-pp" && rh.command.find("--pp auto --devices all") != std::string::npos &&
+                  rh.command.find("--ep 2") == std::string::npos,
+              "heterogeneous B70+B580 stays strictly on --pp auto --devices all");
+    }
+    {   // No embedded MTP means no fail-closed --mtp-k injection.
+        const Topology t = topo(CpuIsa::Avx2Fma, 8, 35.0, 1, 32, 32.0, 16, 64);
+        const Recommendation r = recommend(t, prof(false), resolve_cpu_cold(CpuColdRequest::Off, t, prof(false)));
+        check(r.command.find("--mtp-k") == std::string::npos, "180B without embedded MTP omits --mtp-k");
+    }
+    {   // Header scan is exact and excludes the resident MTP expert block from the host mirror census.
+        Fixture f("flash180scan");
+        const std::string hdr = std::string("{\"model.language_model.layers.0.mlp.experts.0.down_proj.trellis\":{\"dtype\":\"I16\",\"shape\":[1],\"data_offsets\":[0,100]},") +
+            "\"mtp.layers.0.mlp.experts.0.down_proj.trellis\":{\"dtype\":\"I16\",\"shape\":[1],\"data_offsets\":[100,300]}," +
+            "\"model.language_model.layers.0.self_attn.q_proj.trellis\":{\"dtype\":\"I16\",\"shape\":[1],\"data_offsets\":[300,500]}}";
+        write_safetensors_header(f.model_dir / "model-00001-of-00001.safetensors", hdr);
+        write_file(f.model_dir / "ngram_embedding.safetensors", "x");
+        check(scan_safetensors_expert_bytes(f.model_dir.string()) == 100, "expert header scan counts base routed experts only, not MTP or dense tensors");
+        check(ngram_sidecar_file_bytes(f.model_dir.string()) == 1, "PLE sidecar detection sees ngram_embedding.safetensors");
+        write_file(f.model_dir / "config.json", "{\"model_type\":\"qwen4_exp\",\"text_config\":{\"model_type\":\"qwen4_exp_text\",\"mtp_num_hidden_layers\":1}}");
+        bool known = false;
+        const ModelProfile m = xe2::doctor::load_model_profile(f.model_dir.string(), GpuTopology{}, known);
+        check(known && m.embedded_mtp && m.routed_expert_bytes == 100 && m.ngram_sidecar_bytes == 1,
+              "doctor model profile carries exact routed bytes, PLE sidecar size, and embedded-MTP detection");
+        write_file(f.model_dir / "config.json", R"({"model_type":"qwen4_exp_text","mtp_num_hidden_layers":1})");
+        bool known_text = false;
+        check(xe2::doctor::load_model_profile(f.model_dir.string(), GpuTopology{}, known_text).embedded_mtp && known_text,
+              "flattened qwen4_exp_text config root also detects embedded MTP");
+    }
+}
+
 static void test_no_hardcoded_cpu_sku() {
     const fs::path hdr = fs::path(__FILE__).parent_path().parent_path() / "src" / "hardware_policy.hpp";
     std::ifstream f(hdr);
@@ -787,6 +919,7 @@ int main() {
     test_battlemage_internal_bridge_link();
     test_vram_fallback_order();
     test_nvme_real_layout_and_model_dir_default();
+    test_flashnext180_recommendations();
     test_doctor_cli_validation();
     test_no_hardcoded_cpu_sku();
     if (g_fail != 0) {

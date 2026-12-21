@@ -60,6 +60,23 @@ inline constexpr bool q4_dflash2_needs_chain(int k, int block_size, int target_m
     return block_size >= 2 && k >= block_size && target_max_decode_batch > block_size;
 }
 
+// Trim a context ingest span [pos0, pos0 + n) (tap rows starting at r0) to the active context window
+// min(ring_cap, sliding_window). When 2-block chaining doubles ring_cap to 2 * sliding_window, this avoids
+// ingesting older rows that attention can never read while keeping every valid window key intact (ndiff = 0).
+inline constexpr bool q4_dflash2_trim_ingest_span(int& pos0, int& n, int& r0,
+                                                  int ring_cap, int sliding_window) noexcept {
+    if (n <= 0) return false;
+    const int active_win = (sliding_window > 0 && (ring_cap <= 0 || sliding_window < ring_cap))
+        ? sliding_window : ring_cap;
+    if (active_win > 0 && n > active_win) {
+        const int drop = n - active_win;
+        r0 += drop;
+        pos0 += drop;
+        n = active_win;
+    }
+    return n > 0;
+}
+
 inline Q4DFlash2Config parse_qwen4_dflash2_config(const JsonVal& root, const Q4DFlash2TargetGeometry& tc) {
     auto df_fail = [](const std::string& why) -> void {
         throw std::runtime_error("DFlash2 (Qwen4): " + why + " (fail-closed)");

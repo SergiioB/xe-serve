@@ -767,6 +767,53 @@ def _blank_cpp_comments_and_strings(txt):
     )
 
 
+def check_qwen38_gpu_test_abi():
+    """Regression gate for the GPU-only Qwen3.8/Flash-Next conformance harness."""
+    k_sigs, _ = _collect_cl_kernels()
+    path = os.path.join(ROOT, "tests", "test_qwen38_kernels_gpu.cpp")
+    nc = strip_cpp_comments(open(path).read())
+    fn_starts = [m.start() for m in re.finditer(r"^static void \w+\s*\(", nc, re.M)]
+    assigns = {}
+    for m in re.finditer(r"\b(?:ze_kernel_handle_t|auto)\s+(\w+)\s*=\s*d\.rt\.get_kernel\s*\(([^,\n]+),\s*\"([A-Za-z0-9_]+)\"\s*\)", nc):
+        assigns.setdefault(m.group(1), []).append((m.start(), m.group(2), m.group(3)))
+    mismatches, shape_bad, checked = [], [], 0
+    for m in re.finditer(r"d\.rt\.launch\s*\(", nc):
+        pos, depth, cur, args = m.end(), 1, [], []
+        while pos < len(nc) and depth:
+            ch = nc[pos]
+            if ch in "([{":
+                depth += 1; cur.append(ch)
+            elif ch in ")]}":
+                depth -= 1
+                if depth == 0: args.append("".join(cur).strip()); break
+                cur.append(ch)
+            elif ch == "," and depth == 1:
+                args.append("".join(cur).strip()); cur = []
+            else:
+                cur.append(ch)
+            pos += 1
+        if len(args) < 7 or not re.fullmatch(r"[A-Za-z_]\w*", args[0].strip()):
+            continue
+        handle = args[0].strip()
+        fn_start = max([x for x in fn_starts if x < m.start()], default=0)
+        prior = [x for x in assigns.get(handle, []) if fn_start <= x[0] < m.start()]
+        if not prior:
+            continue
+        _, mod_expr, kn = prior[-1]
+        if "old" in mod_expr or kn not in k_sigs:
+            continue
+        checked += 1
+        n_kargs, exp = len(args) - 7, k_sigs[kn][1]
+        ln = nc[:m.start()].count("\n") + 1
+        if n_kargs != exp:
+            mismatches.append((ln, handle, kn, n_kargs, exp))
+        if kn == "qwen4_moe_x4_down_red_prerot_sh" and f"16 * ({args[-1].strip()} + 1)" not in args[4]:
+            shape_bad.append((ln, kn, args[4], args[-1].strip()))
+    if mismatches or shape_bad:
+        raise AssertionError(f"Qwen3.8 GPU harness ABI/launch-shape drift: arity={mismatches} shape={shape_bad}")
+    print(f"[PASS] Qwen3.8 GPU harness ABI & shared-folded launch-shape check ({checked} current-kernel launches, 0 mismatches)")
+
+
 def check_hot_decode_no_sync():
     """G2: reject unguarded host sync() calls inside recorded decode step bodies and xe-hot-decode regions."""
     sync_pat = re.compile(r"(?:\.|->)(?:sync|sync_bcs)\s*\(|zeCommandQueueSynchronize|zeEventHostSynchronize")
@@ -842,7 +889,7 @@ def check_hot_decode_no_sync():
 
 
 def check_header_modularity_budget():
-    """G6: ratchet header size ceilings (no new src/*.hpp > 900 LOC) and contain #include \"qwen4_model.hpp\"."""
+    """G6: ratchet header size ceilings (no new src/**/*.hpp > 900 LOC) and contain #include \"qwen4_model.hpp\"."""
     max_new_header_lines = 900
     # Existing >900-line headers grandfathered at baseline + 40 lines slack (can only shrink over time).
     grandfathered_headers = {
@@ -867,38 +914,36 @@ def check_header_modularity_budget():
     allowed_qwen4_model_includers = {
         "main.cpp",
         "qwen4_model.cpp",
-        "qwen4_dflash2.cpp",
-        "qwen3_hybrid_model.cpp",
-        "gemma4_dflash.cpp",
-        "nemotron_h_dflash.cpp",
+        "qwen4_dflash2.hpp",
     }
 
+    src_root = os.path.join(ROOT, "src")
     bad = []
-    headers = sorted(glob.glob(f"{ROOT}/src/*.hpp"))
+    headers = sorted(glob.glob(f"{src_root}/**/*.hpp", recursive=True))
     for path in headers:
-        bn = os.path.basename(path)
+        rel = os.path.relpath(path, src_root).replace(os.sep, "/")
         n_lines = len(open(path).read().splitlines())
-        limit = grandfathered_headers.get(bn, max_new_header_lines)
+        limit = grandfathered_headers.get(rel, max_new_header_lines)
         if n_lines > limit:
-            kind = "grandfathered ceiling" if bn in grandfathered_headers else f"new-header limit ({max_new_header_lines})"
-            bad.append(f"src/{bn}: {n_lines} lines exceeds {kind} of {limit} lines")
+            kind = "grandfathered ceiling" if rel in grandfathered_headers else f"new-header limit ({max_new_header_lines})"
+            bad.append(f"src/{rel}: {n_lines} lines exceeds {kind} of {limit} lines")
 
     q4_inc_pat = re.compile(r'^\s*#\s*include\s*"qwen4_model\.hpp"', re.M)
-    cpps = sorted(glob.glob(f"{ROOT}/src/*.cpp"))
+    cpps = sorted(glob.glob(f"{src_root}/**/*.cpp", recursive=True))
     q4_includers = []
-    for path in cpps:
-        bn = os.path.basename(path)
+    for path in sorted(cpps + headers):
+        rel = os.path.relpath(path, src_root).replace(os.sep, "/")
         code = strip_cpp_comments(open(path).read())
         if q4_inc_pat.search(code):
-            q4_includers.append(bn)
-            if bn not in allowed_qwen4_model_includers:
-                bad.append(f"src/{bn}: forbidden #include \"qwen4_model.hpp\" (outside grandfathered set)")
+            q4_includers.append(rel)
+            if rel not in allowed_qwen4_model_includers:
+                bad.append(f"src/{rel}: forbidden #include \"qwen4_model.hpp\" (outside grandfathered set)")
 
     if bad:
         raise AssertionError("G6 header modularity budget violation(s):\n  " + "\n  ".join(bad[:30]))
     print(
         f"[PASS] G6 header modularity budget ({len(headers)} headers within limits, "
-        f"{len(q4_includers)}/{len(cpps)} .cpp files include qwen4_model.hpp)"
+        f"{len(q4_includers)}/{len(cpps) + len(headers)} .cpp/.hpp files include qwen4_model.hpp)"
     )
 
 
@@ -1434,9 +1479,122 @@ def check_igc_2d_block_vector_ptr_bug():
     print("[PASS] IGC intel_sub_group_2d_block_{write,read} scalar-array argument gate")
 
 
+_SLM_PER_ITEM = re.compile(r"\b(?:sg|lane|lid|tid|sgid|sg_id|get_local_id|get_sub_group_id|get_sub_group_local_id)\b")
+_SLM_SG_INDEX = re.compile(r"^(?:\(\s*int\s*\)\s*)?(?:sg|sgid|sg_id|get_sub_group_id\s*\(\s*\))$")
+
+
+def _slm_exclusive_branches(body, blocks, r_pos, w_pos):
+    """True when r_pos and w_pos sit in different branches of one if/else chain that the whole work-group takes alike.
+
+    A condition that names a per-work-item value (`sg`, `lane`, `lid`, ...) can differ inside the work-group, so
+    such a chain does not keep the read and the write apart.
+    """
+    r_chain = [b for b in blocks if b[0] < r_pos < b[1]]
+    w_chain = [b for b in blocks if b[0] < w_pos < b[1]]
+    k = 0
+    while k < len(r_chain) and k < len(w_chain) and r_chain[k] == w_chain[k]:
+        k += 1
+    if k >= len(r_chain) or k >= len(w_chain):
+        return False
+    first, last = r_chain[k], w_chain[k]
+    head = body[max(body.rfind(c, 0, first[0]) for c in ";{}") + 1:first[0]]
+    if not re.match(r"\s*(?:else\s+)?if\s*\(", head) or _SLM_PER_ITEM.search(head):
+        return False
+    close_of = dict(blocks)
+    pos = first[1] + 1
+    while True:
+        m = re.match(r"\s*else\b([^{};]*)\{", body[pos:])
+        if not m or _SLM_PER_ITEM.search(m.group(1)):
+            return False
+        open_pos = pos + m.end() - 1
+        if open_pos == last[0]:
+            return True
+        if open_pos > last[0] or open_pos not in close_of:
+            return False
+        pos = close_of[open_pos] + 1
+
+
+def check_slm_reduction_result_slot():
+    """Block shared local memory that one reduction still reads while the next one already writes it.
+
+    A work-group reduction writes partial values to a local array, crosses a barrier and reads them back. Nothing
+    orders what comes after that barrier, so a sub-group that resumes early can be a whole pass ahead of one
+    that resumes late. Two patterns lose values that way:
+
+    1. Result slot: the total is kept in `arr[0]` and every work-item reads it, then the next pass writes
+       `arr[]` again. A late sub-group reads the next partial value instead of the result. On Battlemage this
+       made Muse Glimmer prefill differ from run to run for the same prompt. Keep each result in its own slot
+       (`local float sg_res[N]`).
+    2. Partials: the partial values in `arr[]` are read (by all sub-groups, or by the one that folds them), then
+       the next pass writes `arr[sub_group]` again. A late reader gets a mix of both passes. Give the next pass
+       its own array, or put a barrier in front of the reuse.
+
+    Textual order per function. A `barrier` or a `return` between the read and the write ends the window, and
+    so does an if/else chain that puts them in different branches, unless a condition names a per-work-item
+    value. A work-item that updates its own element (`arr[i] = f(arr[i])`) is not a reuse.
+    """
+    fn_pat = re.compile(r"^(?:__kernel\s+|kernel\s+|static\s+|inline\s+)*void\s+(\w+)\s*\(", re.M)
+    bad = []
+    for cl_path in sorted(glob.glob(f"{ROOT}/kernels/*.cl") + glob.glob(f"{ROOT}/kernels/*.h")):
+        txt = re.sub(r"//[^\n]*", lambda m: " " * len(m.group(0)), open(cl_path).read())
+        rel = os.path.relpath(cl_path, ROOT)
+        for fm in fn_pat.finditer(txt):
+            open_pos = txt.find("{", fm.end())
+            semi_pos = txt.find(";", fm.end())
+            if open_pos < 0 or (0 <= semi_pos < open_pos):
+                continue
+            body, _ = _extract_brace_block(txt, open_pos)
+            stack, blocks = [], []
+            for bi, ch in enumerate(body):
+                if ch == "{":
+                    stack.append(bi)
+                elif ch == "}" and stack:
+                    blocks.append((stack.pop(), bi))
+            blocks.sort()
+            arrays = set(re.findall(r"\blocal\s+\w+\s*\*?\s*(\w+)\s*(?:\[|,|\))", txt[fm.start():open_pos] + body))
+            for arr in sorted(arrays):
+                events = []
+                ev_pat = re.compile(r"\bbarrier\s*\(|\breturn\b|\b" + re.escape(arr) + r"\s*\[([^\]]+)\]\s*(=(?!=))?")
+                for m in ev_pat.finditer(body):
+                    if m.group(1) is None:
+                        events.append(("barrier" if m.group(0).startswith("barrier") else "return", m.start(), ""))
+                    else:
+                        events.append(("write" if m.group(2) else "read", m.start(), m.group(1).strip()))
+                written = shared = False   # shared: a write, then a barrier -> later reads see other work-items' values
+                seen = set()
+                for i, (kind, pos, idx) in enumerate(events):
+                    if kind == "write":
+                        written = True
+                    elif kind == "barrier":
+                        shared = shared or written
+                    if kind != "read" or not shared:
+                        continue
+                    for kind2, pos2, idx2 in events[i + 1:]:
+                        if kind2 in ("barrier", "return"):
+                            break
+                        if kind2 != "write" or idx2 == idx:
+                            continue
+                        result_slot = idx == "0"
+                        if not result_slot and not _SLM_SG_INDEX.match(idx2):
+                            continue
+                        if _slm_exclusive_branches(body, blocks, pos, pos2):
+                            continue
+                        l1 = txt.count("\n", 0, open_pos + pos) + 1
+                        l2 = txt.count("\n", 0, open_pos + pos2) + 1
+                        if (arr, l2) not in seen:
+                            seen.add((arr, l2))
+                            what = f"reads the result in {arr}[0]" if result_slot else f"reads the partials in {arr}[]"
+                            bad.append(f"{rel}:{l1}: {fm.group(1)} {what}; line {l2} writes {arr}[] again with no "
+                                       f"barrier in between (give it its own slot or array)")
+                        break
+    if bad:
+        raise AssertionError("SLM reduction memory rewritten before a barrier:\n  " + "\n  ".join(bad))
+    print("[PASS] SLM reduction reuse gate (no result slot or partials rewritten before the next barrier)")
+
 if __name__ == "__main__":
     check_macro_self_shadowing()
     check_kernel_abi()
+    check_qwen38_gpu_test_abi()
     check_duplicate_cl_kernels()
     check_decode128_spill_coverage()
     check_cpp_warnings()
@@ -1454,4 +1612,5 @@ if __name__ == "__main__":
     check_readme_hygiene()
     check_igc_dot_acc_sat_bug()
     check_igc_2d_block_vector_ptr_bug()
+    check_slm_reduction_result_slot()
     print("ALL STATIC STABILITY GATES PASSED!")

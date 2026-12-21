@@ -30,16 +30,35 @@ struct SuffixCascadeConfig {
     bool backoff = false;
 };
 
-// Range of XE_DFLASH_SUFFIX_SKIP: the session's SuffixDrafter indexes n-grams of 3..8 tokens.
+// Range of XE_DFLASH_SUFFIX_SKIP: the session's SuffixDrafter indexes n-grams of 3..8 tokens
+// (2..8 tokens when opt-in XE_DFLASH_SUFFIX_LOOKUP=1 is enabled).
 inline constexpr int kSuffixSkipMin = 3, kSuffixSkipMax = 8, kSuffixSkipDefault = 4;
+inline constexpr int kSuffixLookupMinMatch = 2, kSuffixLookupMinDraft = 2;
+
+// Opt-in suffix-first cascade before DFlash-2 (XE_DFLASH_SUFFIX_LOOKUP=1).
+// Fails closed on unrecognized values via env_bool().
+inline bool suffix_lookup_enabled() {
+    return env_bool("XE_DFLASH_SUFFIX_LOOKUP");
+}
 
 // suffix_k: --suffix-draft (0 = not given). legacy_first: the session already runs the suffix-first fast path
 // (k_max above the drafter block and XE_DFLASH_NO_SUFFIX_FIRST unset); it keeps its 6-gram / 8-token gate.
 // --suffix-draft turns the cascade on with K_skip = XE_DFLASH_SUFFIX_SKIP (default 4) for both thresholds and the
-// backoff. XE_DFLASH_NO_SUFFIX_FIRST=1 turns both off.
-inline SuffixCascadeConfig suffix_cascade_config(int suffix_k, bool legacy_first, bool no_suffix_first) {
+// backoff. suffix_lookup (XE_DFLASH_SUFFIX_LOOKUP=1) enables the cascade even without --suffix-draft and lowers the
+// minimum exact match / continuation threshold to 2 tokens (with backoff). XE_DFLASH_NO_SUFFIX_FIRST=1 turns all off.
+inline SuffixCascadeConfig suffix_cascade_config(int suffix_k, bool legacy_first, bool no_suffix_first,
+                                                 bool suffix_lookup = false) {
     SuffixCascadeConfig c;
     if (no_suffix_first) return c;
+    if (suffix_lookup) {
+        const int skip = (int)env_int("XE_DFLASH_SUFFIX_SKIP", kSuffixLookupMinMatch,
+                                      kSuffixLookupMinMatch, kSuffixSkipMax);
+        c.enabled = true;
+        c.min_match_n = skip;
+        c.min_draft = suffix_k > 0 ? std::min(kSuffixLookupMinDraft, suffix_k) : kSuffixLookupMinDraft;
+        c.backoff = true;
+        return c;
+    }
     if (suffix_k > 0) {
         const int skip = (int)env_int("XE_DFLASH_SUFFIX_SKIP", kSuffixSkipDefault, kSuffixSkipMin, kSuffixSkipMax);
         c.enabled = true;

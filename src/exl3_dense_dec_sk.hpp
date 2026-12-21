@@ -49,11 +49,31 @@ constexpr size_t exl3_dec_sk_max_part_bytes(int target_wgs) noexcept {
     return exl3_dec_sk_part_bytes(8, 16, target_wgs * 128);
 }
 
+inline constexpr int kExl3AsumPartStride = 64;
+
+// Number of 1-subgroup work-groups per (row, proj) for exl3_pair_rot_asum_mwg.
+// Depends only on K (never on M), keeping M=1 and verify M=2..16 bitwise identical (ndiff = 0).
+inline int exl3_rot_asum_n_part(int K) noexcept {
+    const int n_blk = K / 128;
+    if (n_blk <= 0) return 1;
+    if (const char* raw = std::getenv("XE_EXL3_ASUM_PARTS")) {
+        const int v = std::atoi(raw);
+        if (v >= 1 && v <= kExl3AsumPartStride) return (v < n_blk) ? v : n_blk;
+    }
+    return (n_blk < 48) ? n_blk : 48;
+}
+
 struct Exl3DecSk {
     Exl3DpKernels prefill{};
     void* strip = nullptr;
     ze_kernel_handle_t pair_dec = nullptr;
     ze_kernel_handle_t pair_rot = nullptr, pair_sk = nullptr, pair_reduce = nullptr;
+    ze_kernel_handle_t pair_rot_asum = nullptr, pair_rot_asum_mwg = nullptr, pair_dec_b8 = nullptr;
+    ze_kernel_handle_t pair_sk_rot_b8 = nullptr, sh_sk_silu_down_b8 = nullptr;
+    ze_kernel_handle_t lmhead_b12_ha = nullptr, sk_b8_ha = nullptr;
+    void* pair_asum = nullptr;                                     // [3, 16, 64] FP32 partial row sums (12 KiB)
+    bool pair_b8_enabled = false;
+    bool sh_b8_fused_enabled = false;
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> pass1{};  // exl3_mul1_dense_dec_sk_b4 .. b16
     ze_kernel_handle_t pass1_b3 = nullptr;                         // exl3_mul1_dense_dec_sk_b3 (DeepSeek-V4.1 1.5 bpw)
     ze_kernel_handle_t reduce = nullptr;                           // exl3_mul1_dense_dec_sk_reduce_bf16
@@ -80,6 +100,22 @@ inline Exl3DecSk exl3_dec_sk_load(L0Runtime& l0, ze_module_handle_t mod_decode12
     constexpr const char* legacy_pair_sk = "exl3_pair_sk_b10";
     s.pair_sk = l0.try_get_kernel(mod_decode128, legacy_pair_sk);
     s.pair_reduce = l0.try_get_kernel(mod_decode128, "exl3_pair_reduce");
+    s.pair_rot_asum = l0.try_get_kernel(mod_decode128, "exl3_pair_rot_asum");
+    s.pair_rot_asum_mwg = l0.try_get_kernel(mod_decode128, "exl3_pair_rot_asum_mwg");
+    s.pair_dec_b8 = l0.try_get_kernel(mod_decode128, "exl3_pair_dec_b8");
+    s.pair_sk_rot_b8 = l0.try_get_kernel(mod_decode128, "exl3_pair_sk_rot_b8");
+    s.sh_sk_silu_down_b8 = l0.try_get_kernel(mod_decode128, "exl3_sh_sk_silu_down_b8");
+    s.lmhead_b12_ha = l0.try_get_kernel(mod_decode128, "exl3_mul1_lmhead_dec_b12_ha");
+    s.sk_b8_ha = l0.try_get_kernel(mod_decode128, "exl3_mul1_dense_dec_sk_b8_ha");
+    const char* no_pair_b8 = std::getenv("XE_EXL3_NO_PAIR_B8");
+    const bool disable_pair_b8 = (no_pair_b8 != nullptr && std::string(no_pair_b8) == "1");
+    if (!disable_pair_b8 && s.pair_rot_asum != nullptr && s.pair_rot_asum_mwg != nullptr && s.pair_dec_b8 != nullptr) {
+        s.pair_asum = l0.alloc_device(3u * 16u * (size_t)kExl3AsumPartStride * sizeof(float), 64);
+        s.pair_b8_enabled = true;
+    }
+    const char* no_sh_fuse = std::getenv("XE_NO_EXL3_SH_FUSE");
+    const bool disable_sh_fuse = (no_sh_fuse != nullptr && std::string(no_sh_fuse) == "1");
+    s.sh_b8_fused_enabled = !disable_sh_fuse && s.pair_sk_rot_b8 != nullptr && s.sh_sk_silu_down_b8 != nullptr;
     for (size_t i = 0; i < s.pass1.size(); ++i) {
         const std::string nm = "exl3_mul1_dense_dec_sk_b" + std::to_string(kExl3AllBits2[i]);
         s.pass1[i] = l0.get_kernel(mod_decode128, nm);
@@ -124,6 +160,85 @@ inline bool exl3_dec_pair_m1(L0Runtime& l0, const Exl3DecSk& s, const Q4Exl3Part
         l0.launch(s.pair_sk, N / 128, sk, 2, 512, 1, 1, rotated, a.w_pack, b.w_pack, s.part, N, K);
     }
     l0.launch(s.pair_reduce, N / 128, 1, 2, 128, 1, 1, s.part, a.svh, b.svh, out, N, sk);
+    return true;
+}
+
+// Single-pass wave-filling EXL3 b8 (4.0 bpw) launcher for 1, 2, or 3 projections sharing input X[M, K],
+// M = 1..16. Uses multi-WG exl3_pair_rot_asum_mwg + hoisted Asum_part[3, M, 64] + sequentialized B0/B1 DPAS
+// tiles with zero Split-K partial traffic and strict M-invariance (ndiff = 0). When cat_out is true, outputs
+// share row pitch a.N + b->N + c->N (concatenated output, zero d2d_2d copies). XE_EXL3_NO_PAIR_B8=1 disables.
+inline bool exl3_pair_b8_launch(L0Runtime& l0, const Exl3DecSk& s, const Q4Exl3Part& a, const Q4Exl3Part* b,
+                                const void* x, void* a_f16, size_t a_f16_bytes, void* out_a, void* out_b,
+                                int M, int apply_h128 = 1, bool cat_out = false,
+                                const Q4Exl3Part* c = nullptr, void* out_c = nullptr) {
+    if (!s.pair_b8_enabled || s.pair_rot_asum_mwg == nullptr || M < 1 || M > 16 || a_f16 == nullptr) return false;
+    if (a.bits2 != 8 || a.K <= 0 || (a.K % 128) != 0 || a.N <= 0 || (a.N % 128) != 0) return false;
+    const bool has_b = (b != nullptr);
+    const bool has_c = (c != nullptr);
+    if (has_c && !has_b) return false;
+    if (has_b) {
+        if (b->bits2 != 8 || b->K != a.K || b->N <= 0 || (b->N % 128) != 0 || out_b == nullptr) return false;
+    } else {
+        // Only bypass Split-K for single projections that already fill >= 75% of the GPU wave budget.
+        if ((a.N / 128) * 4 < s.target_wgs * 3) return false;
+    }
+    if (has_c) {
+        if (c->bits2 != 8 || c->K != a.K || c->N <= 0 || (c->N % 128) != 0 || out_c == nullptr) return false;
+    }
+    const size_t n_proj = has_c ? 3u : (has_b ? 2u : 1u);
+    if (n_proj * (size_t)M * (size_t)a.K * sizeof(uint16_t) > a_f16_bytes) return false;
+    const void* suh1 = has_b ? b->suh    : a.suh;
+    const void* suh2 = has_c ? c->suh    : a.suh;
+    const void* w1   = has_b ? b->w_pack : a.w_pack;
+    const void* w2   = has_c ? c->w_pack : a.w_pack;
+    const void* svh1 = has_b ? b->svh    : a.svh;
+    const void* svh2 = has_c ? c->svh    : a.svh;
+    void*       o1   = has_b ? out_b     : out_a;
+    void*       o2   = has_c ? out_c     : out_a;
+    const int   n1   = has_b ? b->N      : 0;
+    const int   n2   = has_c ? c->N      : 0;
+    const int n_part = exl3_rot_asum_n_part(a.K);
+    l0.launch(s.pair_rot_asum_mwg, (uint32_t)n_part, (uint32_t)M, (uint32_t)n_proj, 16u, 1u, 1u,
+              x, a.suh, suh1, suh2, a_f16, s.pair_asum, M, a.K);
+    l0.launch(s.pair_dec_b8, (uint32_t)((a.N + n1 + n2) / 128), 1u, 1u, 512u, 1u, 1u,
+              a_f16, s.pair_asum, a.w_pack, w1, w2, a.svh, svh1, svh2, out_a, o1, o2,
+              M, a.N, n1, n2, a.K, apply_h128, (has_b && cat_out) ? 1 : 0, n_part);
+    return true;
+}
+
+// Split-K factor for exl3_pair_sk_rot_b8 (2 equal-shape narrow b8 projections, e.g. TP=2 shared_expert).
+// Returns 0 when not eligible (falls back to the standard paired + silu + down path).
+inline int exl3_sh_b8_sk(int N, int K, int target_wgs) noexcept {
+    const int n_tiles = 2 * ((N + 127) / 128);
+    const int n_blk = K / 128;
+    if (N <= 0 || (N % 128) != 0 || n_blk < 8 || n_tiles * 2 >= target_wgs) return 0;
+    int sk = n_blk / 4;
+    if (sk > 8) sk = 8;
+    while (sk > 1 && n_tiles * sk > target_wgs) --sk;
+    return (sk >= 2) ? sk : 0;
+}
+
+// 2-launch fused EXL3 b8 SwiGLU shared-expert decode/verify (M = 1..16):
+//   1. exl3_pair_sk_rot_b8:    fused input Suh+FWHT128 + paired Split-K gate/up -> FP32 Part[SK, 2, M, I]
+//   2. exl3_sh_sk_silu_down_b8: Split-K reduce + H8 + Svh + silu*u + Suh_d + FWHT128 + down_proj b8 -> BF16 Out
+// Strictly M-invariant (ndiff = 0), zero extra VRAM allocation (reuses s.part). XE_NO_EXL3_SH_FUSE=1 disables.
+inline bool exl3_sh_fused_b8_launch(L0Runtime& l0, const Exl3DecSk& s,
+                                    const Q4Exl3Part& gate, const Q4Exl3Part& up, const Q4Exl3Part& down,
+                                    const void* x, void* out, int M, int apply_h128 = 1) {
+    if (!s.enabled || !s.sh_b8_fused_enabled || s.part == nullptr || M < 1 || M > 16) return false;
+    if (gate.bits2 != 8 || up.bits2 != 8 || down.bits2 != 8) return false;
+    const int K = gate.K, I = gate.N, N = down.N;
+    if (up.K != K || up.N != I || down.K != I) return false;
+    if (K <= 0 || (K % 128) != 0 || I <= 0 || (I % 128) != 0 || I > 512 || N <= 0 || (N % 128) != 0) return false;
+    if (gate.col_offset != 0 || up.col_offset != I || down.col_offset != 0) return false;
+    const int sk = exl3_sh_b8_sk(I, K, s.target_wgs);
+    if (sk < 2) return false;
+    if (2u * exl3_dec_sk_part_bytes(sk, M, I) > exl3_dec_sk_max_part_bytes(s.target_wgs)) return false;
+    const int n_ks = I / 128;
+    l0.launch(s.pair_sk_rot_b8, (uint32_t)((2 * I) / 128), (uint32_t)sk, 1u, 512u, 1u, 1u,
+              x, gate.suh, up.suh, gate.w_pack, up.w_pack, s.part, M, I, K, apply_h128);
+    l0.launch(s.sh_sk_silu_down_b8, (uint32_t)(N / 128), 1u, 1u, (uint32_t)(128 * n_ks), 1u, 1u,
+              s.part, gate.svh, up.svh, down.suh, down.w_pack, down.svh, out, M, I, N, sk, apply_h128);
     return true;
 }
 

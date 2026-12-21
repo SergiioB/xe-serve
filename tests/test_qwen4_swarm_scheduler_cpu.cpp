@@ -227,6 +227,15 @@ static void test_gdn_sstate() {
     const uint64_t bf_step = gdn_sstate_step_traffic_bytes(GdnStateDtype::BF16, 30, 32, 128, 128, 32);
     check("C=32 step traffic: FP32 4.03 GB -> BF16 2.01 GB",
           f32_step == 4026531840ull && bf_step == 2013265920ull && f32_step == 2 * bf_step);
+    // Qwen3.8-27B hybrid (Qwen3HybridEngine): 48 GDN layers x 48 v-heads x 128 x 128. One serial decode step reads
+    // and writes every state once: 144 MiB resident, 288 MiB of traffic at FP32, half of both at BF16.
+    const uint64_t q3_f32 = gdn_sstate_step_traffic_bytes(GdnStateDtype::F32, 48, 48, 128, 128, 1);
+    const uint64_t q3_bf16 = gdn_sstate_step_traffic_bytes(GdnStateDtype::BF16, 48, 48, 128, 128, 1);
+    check("Qwen3.8-27B S_state layer bytes: FP32 3 MiB -> BF16 1.5 MiB",
+          gdn_sstate_layer_bytes(GdnStateDtype::F32, 48, 128, 128) == 3ull << 20 &&
+          gdn_sstate_layer_bytes(GdnStateDtype::BF16, 48, 128, 128) == 3ull << 19);
+    check("Qwen3.8-27B per-token S_state traffic: FP32 288 MiB -> BF16 144 MiB (-151 MB/tok)",
+          q3_f32 == 301989888ull && q3_bf16 == 150994944ull && q3_f32 - q3_bf16 == 150994944ull);
 }
 
 int main() {

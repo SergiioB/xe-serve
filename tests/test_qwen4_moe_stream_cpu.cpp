@@ -14,6 +14,7 @@
 #include "../src/qwen4_moe_tiers.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -425,12 +426,146 @@ static void test_reject_proof_host_admission(const std::string& dir) {
     std::puts("reject-proof host admission: cold verify misses stream through the bounce ring, 4/4 RAM residents kept");
 }
 
+// Prefill-frequency-guided residency (XE_NO_PREFILL_FREQ_RESIDENCY rollback) on 180B geometry (L=48, E=512, S=17644,
+// W=32, top_k=10): proves high-frequency prefill experts beat 1-hit tail experts and lifts post-prefill decode hit rate
+// across both a synthetic hot-early/tail-late prompt and a Zipfian cold 4K prompt.
+static void test_prefill_freq_residency_180b() {
+    CHECK(qwen4_parse_prefill_freq_residency(nullptr) == true);
+    CHECK(qwen4_parse_prefill_freq_residency("") == true);
+    CHECK(qwen4_parse_prefill_freq_residency("0") == true);
+    CHECK(qwen4_parse_prefill_freq_residency("1") == false);
+    CHECK(throws([] { qwen4_parse_prefill_freq_residency("2"); }));
+    CHECK(throws([] { qwen4_parse_prefill_freq_residency("true"); }));
+    CHECK(throws([] { qwen4_parse_prefill_freq_residency("0x"); }));
+
+    constexpr int L = 48, E = 512, S = 17644, W = 32, top_k = 10;
+    const int prob = qwen4_prob_slots(L, S, W, true, true);
+    CHECK(prob == 64);
+
+    // 1. Targeted adversarial prompt: experts 0..199 appear 20x each in the FIRST half of the prompt only, while
+    //    experts 200..511 appear once each in the SECOND half (late last_token). Without frequency ordering, layer 47
+    //    keeps 1-hit late tail experts and discards hot early experts.
+    {
+        std::vector<int32_t> adv;
+        adv.reserve(4000 * top_k);
+        for (int rep = 0; rep < 20; ++rep) {
+            for (int e = 0; e < 200; ++e) adv.push_back(e);
+        }
+        // Pad with hot experts 0..199 and place 1-hit tail experts 200..511 strictly at the end.
+        for (int e = 200; e < E; ++e) adv.push_back(e);
+        while ((int)adv.size() % top_k != 0) adv.push_back(0);
+        const int M = (int)adv.size() / top_k;
+
+        auto count_hot_kept = [&](bool freq_on) -> int {
+            MoeResidency r(L, E, S, W, true, -1, false, prob, true, 2, freq_on);
+            CHECK(r.prefill_freq_residency() == freq_on);
+            Model m(L, E, S);
+            for (int l = 0; l < L; ++l) {
+                const auto plan = r.plan_prefill(l, adv.data(), (int)adv.size(), top_k, 0);
+                m.apply_prefill(l, adv.data(), M, top_k, plan);
+            }
+            r.check_invariants();
+            int kept = 0;
+            for (int l = 0; l < L; ++l) {
+                for (int e = 0; e < 200; ++e) if (r.resident(l, e)) ++kept;
+            }
+            return kept;
+        };
+        const int kept_off = count_hot_kept(false);
+        const int kept_on = count_hot_kept(true);
+        CHECK(kept_on == L * 200);
+        CHECK(kept_off < kept_on);
+        std::printf("prefill freq adversarial (180B): hot kept %d/%d (freq=1) vs %d/%d (rollback freq=0)\n",
+                    kept_on, L * 200, kept_off, L * 200);
+    }
+
+    // 2. Zipfian cold 4K prefill + 64 decode tokens across all 48 layers (alpha=1.15).
+    std::vector<std::vector<double>> probs((size_t)L, std::vector<double>((size_t)E, 0.0));
+    std::vector<std::discrete_distribution<int>> dists;
+    {
+        std::mt19937 prng(42);
+        for (int l = 0; l < L; ++l) {
+            std::vector<int> perm((size_t)E);
+            for (int e = 0; e < E; ++e) perm[(size_t)e] = e;
+            std::shuffle(perm.begin(), perm.end(), prng);
+            for (int r = 0; r < E; ++r) probs[(size_t)l][(size_t)perm[(size_t)r]] = 1.0 / std::pow((double)(r + 1), 1.15);
+            dists.emplace_back(probs[(size_t)l].begin(), probs[(size_t)l].end());
+        }
+    }
+    auto sample_layer = [&](int l, int M, std::mt19937& rng, std::vector<int32_t>& out) {
+        out.clear();
+        out.reserve((size_t)M * top_k);
+        std::vector<uint32_t> seen((size_t)E, 0);
+        uint32_t ep = 0;
+        for (int t = 0; t < M; ++t) {
+            ++ep;
+            for (int k = 0; k < top_k; ++k) {
+                for (;;) {
+                    const int e = dists[(size_t)l](rng);
+                    if (seen[(size_t)e] != ep) { seen[(size_t)e] = ep; out.push_back(e); break; }
+                }
+            }
+        }
+    };
+    auto run_zipf = [&](bool freq_on, double& oracle_pct, double& f32_hit_pct, double& f64_hit_pct,
+                        double& f32_mpt, double& f64_mpt) {
+        MoeResidency r(L, E, S, W, true, -1, false, prob, true, 2, freq_on);
+        if (freq_on) r.set_freq_decay((uint64_t)L * (uint64_t)top_k * 512ULL);
+        Model m(L, E, S);
+        std::mt19937 rng(12345);
+        std::vector<int32_t> ids;
+        for (int l = 0; l < L; ++l) {
+            sample_layer(l, 4096, rng, ids);
+            const auto plan = r.plan_prefill(l, ids.data(), 4096 * top_k, top_k, 0);
+            m.apply_prefill(l, ids.data(), 4096, top_k, plan);
+        }
+        r.check_invariants();
+        double ora_sum = 0.0;
+        for (int l = 0; l < L; ++l) {
+            double tot = 0.0, hit = 0.0;
+            for (int e = 0; e < E; ++e) {
+                tot += probs[(size_t)l][(size_t)e];
+                if (r.resident(l, e)) hit += probs[(size_t)l][(size_t)e];
+            }
+            ora_sum += hit / tot;
+        }
+        oracle_pct = 100.0 * ora_sum / (double)L;
+        uint64_t m32 = 0, m64 = 0;
+        for (int t = 0; t < 64; ++t) {
+            for (int l = 0; l < L; ++l) {
+                sample_layer(l, 1, rng, ids);
+                const auto plan = r.route_decode(l, ids.data(), top_k, top_k, 4096ULL + (uint64_t)t);
+                m.apply_decode(l, ids.data(), nullptr, top_k, top_k, plan);
+                if (t < 32) m32 += plan.loads.size();
+                m64 += plan.loads.size();
+            }
+        }
+        r.check_invariants();
+        const double denom = (double)L * top_k;
+        f32_mpt = (double)m32 / 32.0;
+        f64_mpt = (double)m64 / 64.0;
+        f32_hit_pct = 100.0 * (1.0 - f32_mpt / denom);
+        f64_hit_pct = 100.0 * (1.0 - f64_mpt / denom);
+    };
+
+    double ora_off = 0, f32_off = 0, f64_off = 0, mpt32_off = 0, mpt64_off = 0;
+    double ora_on = 0, f32_on = 0, f64_on = 0, mpt32_on = 0, mpt64_on = 0;
+    run_zipf(false, ora_off, f32_off, f64_off, mpt32_off, mpt64_off);
+    run_zipf(true, ora_on, f32_on, f64_on, mpt32_on, mpt64_on);
+    std::printf("prefill freq zipf (180B 4K): oracle %.2f%% -> %.2f%% | f32 %.2f%% (%.1f m/t) -> %.2f%% (%.1f m/t) | f64 %.2f%% (%.1f m/t) -> %.2f%% (%.1f m/t)\n",
+                ora_off, ora_on, f32_off, mpt32_off, f32_on, mpt32_on, f64_off, mpt64_off, f64_on, mpt64_on);
+    CHECK(ora_on >= ora_off + 1.5);
+    CHECK(mpt32_on <= mpt32_off * 0.85);
+    CHECK(mpt64_on <= mpt64_off * 0.85);
+}
+
 int main() {
     test_env_and_sizing();
     test_prefill_zero_belady();
     test_prefill_probation_stream_no_eviction();
     test_lfu_gate_and_journal();
     test_decode_probation_no_evict();
+    test_prefill_freq_residency_180b();
     const char* d = std::getenv("XE_TIER_TEST_DIR");
     const std::string dir = d && *d ? d : ".";
     test_reject_proof_host_admission(dir);

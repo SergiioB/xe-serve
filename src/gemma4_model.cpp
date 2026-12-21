@@ -556,6 +556,7 @@ Gemma4Engine::Gemma4Engine(L0Runtime& l0, const std::string& kernel_dir,
     : l0_(l0), max_seq_(max_seq), kv_dtype_(kv_dtype), kernel_dir_(kernel_dir),
       has_drafter_(has_drafter), moe_opt_(moe_cache) {
     requested_prefill_chunk_ = prefill_chunk;
+    ple_dtype_ = parse_gemma4_ple_dtype(std::getenv("XE_G4_PLE_DTYPE"));
     auto t0 = std::chrono::steady_clock::now();
     load_kernels(kernel_dir);
     load_config_and_weights(model_dir);
@@ -899,6 +900,44 @@ void Gemma4Engine::load_exl3_kernels() {
     exl3_loaded_ = true;
 }
 
+// The per-layer token table ([vocab, layers * P] BF16 on the host) as two token halves, in ple_dtype_. BF16 goes up
+// in 64 MiB pieces straight from the checkpoint; INT8 first quantizes 32 MiB blocks on the CPU workers. Every staged
+// buffer outlives the sync of its own upload.
+void Gemma4Engine::upload_ple_table(const uint16_t* table_host) {
+    const int width = cfg_.num_layers * cfg_.per_layer_input;
+    const size_t half_elems = (size_t)(cfg_.vocab_size / 2) * (size_t)width;
+    const size_t half_bytes = half_elems * sizeof(uint16_t);
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int max_workers = std::max(1, std::min(16, hw ? (int)hw : 4));
+    for (int part = 0; part < 2; ++part) {
+        const uint16_t* source = table_host + (size_t)part * half_elems;
+        if (ple_dtype_ == Gemma4PleDtype::Bf16) {
+            ple_embeddings_[part] = l0_.alloc_device(half_bytes, 64);
+            const auto* bytes = reinterpret_cast<const uint8_t*>(source);
+            const size_t chunk_size = 64ULL << 20;
+            for (size_t offset = 0; offset < half_bytes; offset += chunk_size) {
+                l0_.h2d(static_cast<uint8_t*>(ple_embeddings_[part]) + offset, bytes + offset,
+                        std::min(chunk_size, half_bytes - offset));
+                l0_.sync();
+            }
+            continue;
+        }
+        ple_embeddings_[part] = l0_.alloc_device(half_elems, 64);
+        ple_scales_[part] = l0_.alloc_device((half_elems / kGemma4PleGroup) * sizeof(float), 64);
+        const size_t block_elems = 32ULL << 20;
+        std::vector<int8_t> q(block_elems);
+        std::vector<float> scales(block_elems / kGemma4PleGroup);
+        for (size_t offset = 0; offset < half_elems; offset += block_elems) {
+            const size_t n = std::min(block_elems, half_elems - offset);
+            gemma4_ple_quantize_i8(source + offset, n, q.data(), scales.data(), max_workers);
+            l0_.h2d(static_cast<uint8_t*>(ple_embeddings_[part]) + offset, q.data(), n);
+            l0_.h2d(static_cast<float*>(ple_scales_[part]) + offset / kGemma4PleGroup, scales.data(),
+                    (n / kGemma4PleGroup) * sizeof(float));
+            l0_.sync();
+        }
+    }
+}
+
 void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
     JsonVal root_cfg = JsonParser::parse(read_file_str(model_dir + "/config.json"));
     const JsonVal& tc = root_cfg.has("text_config") ? root_cfg.at("text_config") : root_cfg;
@@ -941,6 +980,20 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
         }
         k_ple_project_ = l0_.get_kernel(mod_ops_, "gemma4_ple_project_bf16");
         k_ple_inputs_ = l0_.get_kernel(mod_ops_, "gemma4_ple_inputs_bf16");
+        if (ple_dtype_ == Gemma4PleDtype::Int8) {
+            // Its own kernel name: a pack that predates it has no gemma4_ple_inputs_int8, so refuse instead of
+            // silently running the BF16 gather over INT8 bytes.
+            k_ple_inputs_i8_ = l0_.try_get_kernel(mod_ops_, "gemma4_ple_inputs_int8");
+            if (!k_ple_inputs_i8_) {
+                throw std::runtime_error("Fail-closed: XE_G4_PLE_DTYPE=int8 needs kernel gemma4_ple_inputs_int8; "
+                                         "update the kernel pack or unset XE_G4_PLE_DTYPE");
+            }
+            std::printf("[gemma4-ple] token table residency int8: %.2f GiB instead of %.2f GiB\n",
+                        gemma4_ple_table_bytes(Gemma4PleDtype::Int8, cfg_.vocab_size, cfg_.num_layers,
+                                               cfg_.per_layer_input) / 1073741824.0,
+                        gemma4_ple_table_bytes(Gemma4PleDtype::Bf16, cfg_.vocab_size, cfg_.num_layers,
+                                               cfg_.per_layer_input) / 1073741824.0);
+        }
         k_ple_gate_ = l0_.get_kernel(mod_ops_, "gemma4_ple_gate_bf16");
         k_ple_project_xmx_ = l0_.get_kernel(mod_ops_, "gemma4_ple_project_xmx_bf16");
     } else if (cfg_.enable_moe) {
@@ -984,7 +1037,8 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
                                     ? "model.language_model"
                                     : "model";
         {
-            const size_t est_weights = (size_t)gemma4_exl3_weight_bytes(cfg_, exl3_cfg, pfx, has_drafter_);
+            const size_t est_weights = ple_residency_adjust(
+                (size_t)gemma4_exl3_weight_bytes(cfg_, exl3_cfg, pfx, has_drafter_));
             const size_t extra_chunk_scratch = (max_batch_ > 512) ? (size_t)(max_batch_ - 512) * 262144ULL : 0ULL;
             const std::string what = gemma4_model_label(cfg_) + " EXL3 (weights + KV + scratch)";
             l0_.check_vram_budget(est_weights + estimate_kv_bytes() + (384ULL << 20) + extra_chunk_scratch, what.c_str());
@@ -1054,17 +1108,7 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
             const int width = cfg_.num_layers * cfg_.per_layer_input;
             const auto table_bf16 = read_bf16_vec_flex(st, pfx + ".embed_tokens_per_layer.weight",
                                                        (size_t)cfg_.vocab_size * (size_t)width);
-            const size_t half_bytes = (size_t)(cfg_.vocab_size / 2) * (size_t)width * sizeof(uint16_t);
-            for (int part = 0; part < 2; ++part) {
-                ple_embeddings_[part] = l0_.alloc_device(half_bytes, 64);
-                const auto* source = reinterpret_cast<const uint8_t*>(table_bf16.data()) + (size_t)part * half_bytes;
-                const size_t chunk_size = 64ULL << 20;
-                for (size_t offset = 0; offset < half_bytes; offset += chunk_size) {
-                    l0_.h2d(static_cast<uint8_t*>(ple_embeddings_[part]) + offset, source + offset,
-                            std::min(chunk_size, half_bytes - offset));
-                    l0_.sync();
-                }
-            }
+            upload_ple_table(table_bf16.data());
             ple_model_projection_ = upload_raw_bf16_flex(l0_, st, pfx + ".per_layer_model_projection.weight",
                                                          (size_t)width * (size_t)cfg_.hidden_size);
             ple_projection_norm_ = upload_raw_bf16_flex(l0_, st, pfx + ".per_layer_projection_norm.weight", P);
@@ -1167,8 +1211,9 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
     }
     // Pre-upload fail-closed VRAM budget check (protects 16GB B50 / 24GB B60 / B65 / B70 before weight upload)
     {
-        size_t est_weights = !cfg_.enable_moe ? (size_t)gemma4_dense_weight_bytes(cfg_)
-                           : moe_opt_.enabled ? (size_t)(2.5 * 1073741824.0) : (size_t)(14.2 * 1073741824.0);
+        size_t est_weights = ple_residency_adjust(
+            !cfg_.enable_moe ? (size_t)gemma4_dense_weight_bytes(cfg_)
+                             : moe_opt_.enabled ? (size_t)(2.5 * 1073741824.0) : (size_t)(14.2 * 1073741824.0));
         const std::string what = gemma4_model_label(cfg_) + " (weights + KV + scratch)";
         l0_.check_vram_budget(est_weights + estimate_kv_bytes() + (384ULL << 20), what.c_str());
     }
@@ -1193,22 +1238,12 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
     if (P) {
         const int width = cfg_.num_layers * cfg_.per_layer_input;
         const auto& table = st.get(pfx + ".embed_tokens_per_layer.weight");
-        const size_t half_bytes = (size_t)(cfg_.vocab_size / 2) * width * sizeof(uint16_t);
         if (table.dtype != "BF16" || table.shape != std::vector<int64_t>{cfg_.vocab_size, width} ||
-            table.nbytes != 2 * half_bytes) {
+            table.nbytes != 2 * (size_t)(cfg_.vocab_size / 2) * width * sizeof(uint16_t)) {
             throw std::runtime_error("Gemma-4 E4B per-layer token table shape or dtype mismatch");
         }
         // Split by token ID so no allocation exceeds the device's single-buffer limit.
-        for (int part = 0; part < 2; ++part) {
-            ple_embeddings_[part] = l0_.alloc_device(half_bytes, 64);
-            const auto* source = static_cast<const uint8_t*>(table.data) + part * half_bytes;
-            const size_t chunk_size = 64ULL << 20;
-            for (size_t offset = 0; offset < half_bytes; offset += chunk_size) {
-                l0_.h2d(static_cast<uint8_t*>(ple_embeddings_[part]) + offset, source + offset,
-                        std::min(chunk_size, half_bytes - offset));
-                l0_.sync();
-            }
-        }
+        upload_ple_table(reinterpret_cast<const uint16_t*>(table.data));
         ple_model_projection_ = upload_raw(l0_, st, pfx + ".per_layer_model_projection.weight", "BF16",
                                            (size_t)width * cfg_.hidden_size);
         ple_projection_norm_ = upload_raw(l0_, st, pfx + ".per_layer_projection_norm.weight", "BF16", P);
@@ -2426,9 +2461,16 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
     if (P) {
         const int width = cfg_.num_layers * P;
         launch_ple_project(d_hidden_, ple_model_projection_, d_ple_projected_, M, H, width, 1.0f / std::sqrt((float)H));
-        l0_.launch(k_ple_inputs_, (uint32_t)cfg_.num_layers, (uint32_t)M, 1, 256, 1, 1,
-                   d_ple_projected_, ple_projection_norm_, ple_embeddings_[0], ple_embeddings_[1], d_tok_ids_,
-                   d_ple_inputs_, cfg_.num_layers, cfg_.vocab_size / 2, cfg_.rms_norm_eps);
+        if (ple_dtype_ == Gemma4PleDtype::Int8) {
+            l0_.launch(k_ple_inputs_i8_, (uint32_t)cfg_.num_layers, (uint32_t)M, 1, 256, 1, 1,
+                       d_ple_projected_, ple_projection_norm_, ple_embeddings_[0], ple_embeddings_[1],
+                       ple_scales_[0], ple_scales_[1], d_tok_ids_,
+                       d_ple_inputs_, cfg_.num_layers, cfg_.vocab_size / 2, cfg_.rms_norm_eps);
+        } else {
+            l0_.launch(k_ple_inputs_, (uint32_t)cfg_.num_layers, (uint32_t)M, 1, 256, 1, 1,
+                       d_ple_projected_, ple_projection_norm_, ple_embeddings_[0], ple_embeddings_[1], d_tok_ids_,
+                       d_ple_inputs_, cfg_.num_layers, cfg_.vocab_size / 2, cfg_.rms_norm_eps);
+        }
     }
 
     auto tap = [&](int l) {
@@ -2615,7 +2657,10 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
                        d_o_out_, lw.post_attention_layernorm, d_hidden_, lw.post_attention_layernorm, 0,
                        lw.pre_ffn_norm, signs_by_k_.at(H), d_xi8_, d_sx_, H, cfg_.rms_norm_eps);
             project("mlp_gate_up", lw.mlp_gate_up, [&] { launch_dpas_preq(lw.mlp_gate_up, d_mlp_gu_, M); });
-            l0_.launch(k_gelu_mul_, (uint32_t)((cfg_.intermediate_size + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+            const uint32_t gelu_gx = ((cfg_.intermediate_size & 7) == 0)
+                ? (uint32_t)(((cfg_.intermediate_size >> 3) + 255) / 256)
+                : (uint32_t)((cfg_.intermediate_size + 255) / 256);
+            l0_.launch(k_gelu_mul_, gelu_gx, (uint32_t)M, 1, 256, 1, 1,
                        d_mlp_gu_, d_mlp_act_, cfg_.intermediate_size);
             project("mlp_down", lw.mlp_down, [&] { launch_dense_linear(lw.mlp_down, d_mlp_act_, d_mlp_out_, M, force_w4a8, m_inv); });
         } else {
@@ -2628,7 +2673,10 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
             l0_.launch(k_rmsnorm_, (uint32_t)M, 1, 1, 256, 1, 1,
                        d_hidden_, lw.pre_ffn_norm, d_norm_, H, cfg_.rms_norm_eps);
             project("mlp_gate_up", lw.mlp_gate_up, [&] { launch_dense_linear(lw.mlp_gate_up, d_norm_, d_mlp_gu_, M, force_w4a8, m_inv); });
-            l0_.launch(k_gelu_mul_, (uint32_t)((mlp_inter_stride_ + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+            const uint32_t gelu_gx = ((mlp_inter_stride_ & 7) == 0)
+                ? (uint32_t)(((mlp_inter_stride_ >> 3) + 255) / 256)
+                : (uint32_t)((mlp_inter_stride_ + 255) / 256);
+            l0_.launch(k_gelu_mul_, gelu_gx, (uint32_t)M, 1, 256, 1, 1,
                        d_mlp_gu_, d_mlp_act_, mlp_inter_stride_);
             project("mlp_down", lw.mlp_down, [&] { launch_dense_linear(lw.mlp_down, d_mlp_act_, d_mlp_out_, M, force_w4a8, m_inv); });
             }

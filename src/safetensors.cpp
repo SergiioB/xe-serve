@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 
 namespace xe2 {
@@ -308,6 +309,96 @@ void SafetensorsStore::read_tensor(const TensorView& tv, void* dst_host) const {
 }
 
 SafetensorsStore::~SafetensorsStore() { close_all(); }
+
+std::vector<SafetensorsStore::FileByteRange> SafetensorsStore::prefix_ranges(const std::string& prefix, uint64_t merge_gap) const {
+    std::vector<std::vector<FileByteRange>> by_file(files_.size());
+    for (const auto& kv : tensors_) {
+        if (kv.first.rfind(prefix, 0) != 0 || is_virtual(kv.second) || kv.second.nbytes == 0) continue;
+        if (kv.second.file_idx >= files_.size()) throw std::runtime_error("SafetensorsStore: tensor file index out of range");
+        if (kv.second.file_off > files_[kv.second.file_idx].size ||
+            kv.second.nbytes > files_[kv.second.file_idx].size - kv.second.file_off) {
+            throw std::runtime_error("SafetensorsStore: tensor byte range exceeds its shard");
+        }
+        by_file[kv.second.file_idx].push_back({kv.second.file_idx, kv.second.file_off, kv.second.file_off + kv.second.nbytes});
+    }
+    std::vector<FileByteRange> out;
+    for (auto& rs : by_file) {
+        std::sort(rs.begin(), rs.end(), [](const FileByteRange& a, const FileByteRange& b) { return a.begin < b.begin; });
+        for (const auto& r : rs) {
+            if (!out.empty() && out.back().file_idx == r.file_idx && r.begin <= out.back().end + merge_gap) {
+                out.back().end = std::max(out.back().end, r.end);
+            } else {
+                out.push_back(r);
+            }
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const FileByteRange& a, const FileByteRange& b) {
+        if (a.file_idx != b.file_idx) return a.file_idx < b.file_idx;
+        return a.begin < b.begin;
+    });
+    return out;
+}
+
+void SafetensorsStore::prefetch_prefix(const std::string& prefix, int max_threads) const {
+    if (max_threads < 1) throw std::runtime_error("SafetensorsStore::prefetch_prefix: max_threads must be >= 1");
+    const auto ranges = prefix_ranges(prefix);
+    if (ranges.empty()) return;
+    constexpr size_t kReadChunk = 8ULL << 20;
+    constexpr uint64_t kWorkerSpan = 32ULL << 20;
+    for (const auto& r : ranges) {
+        const auto& mf = files_.at(r.file_idx);
+        const uint64_t len = r.end - r.begin;
+        ::posix_fadvise(mf.fd, (off_t)r.begin, (off_t)len, POSIX_FADV_SEQUENTIAL);
+        const int nt = std::max(1, std::min<int>(max_threads, (int)((len + kWorkerSpan - 1) / kWorkerSpan)));
+        std::vector<std::thread> workers;
+        std::vector<std::exception_ptr> errors((size_t)nt);
+        workers.reserve((size_t)nt);
+        for (int t = 0; t < nt; ++t) {
+            const uint64_t span = (len + (uint64_t)nt - 1) / (uint64_t)nt;
+            const uint64_t begin = r.begin + (uint64_t)t * span;
+            const uint64_t end = std::min(r.end, begin + span);
+            workers.emplace_back([&, t, begin, end]() {
+                try {
+                    if (begin >= end) return;
+                    std::vector<uint8_t> buf(kReadChunk);
+                    uint64_t pos = begin;
+                    while (pos < end) {
+                        const size_t want = (size_t)std::min<uint64_t>(kReadChunk, end - pos);
+                        size_t got = 0;
+                        while (got < want) {
+                            const ssize_t n = ::pread(mf.fd, buf.data() + got, want - got, (off_t)(pos + got));
+                            if (n < 0) {
+                                if (errno == EINTR) continue;
+                                throw std::runtime_error(std::string("safetensors prefetch pread failed: ") + std::strerror(errno));
+                            }
+                            if (n == 0) throw std::runtime_error("short safetensors prefetch pread");
+                            got += (size_t)n;
+                        }
+                        pos += want;
+                    }
+                } catch (...) {
+                    errors[(size_t)t] = std::current_exception();
+                }
+            });
+        }
+        for (auto& th : workers) th.join();
+        for (const auto& e : errors) if (e) std::rethrow_exception(e);
+    }
+}
+
+void SafetensorsStore::drop_pages_prefix(const std::string& prefix) const {
+    for (const auto& r : prefix_ranges(prefix, 0)) {
+        const auto& mf = files_.at(r.file_idx);
+        const uint64_t aligned_begin = r.begin & ~4095ULL;
+        const uint64_t aligned_end = std::min<uint64_t>((r.end + 4095ULL) & ~4095ULL, mf.size);
+        if (aligned_end <= aligned_begin) continue;
+        const uint64_t len = aligned_end - aligned_begin;
+        if (mf.base && mf.base != MAP_FAILED) {
+            madvise(static_cast<uint8_t*>(mf.base) + aligned_begin, len, MADV_DONTNEED);
+        }
+        if (mf.fd >= 0) ::posix_fadvise(mf.fd, (off_t)aligned_begin, (off_t)len, POSIX_FADV_DONTNEED);
+    }
+}
 
 void SafetensorsStore::drop_pages() const {
     for (auto& mf : files_) {

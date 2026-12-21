@@ -9,6 +9,8 @@
 // fail-closed gate, integer + fractional (2.5 / 3.5 bpw) super-tile repacker, and
 // embedding/matrix unpacker without a GPU.
 
+#include "xe_core/linear_desc.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -284,15 +286,7 @@ inline void exl3_fwht_inplace(float* v, int n) noexcept {
 // Device Descriptor for One EXL3 Projection Part (1..3 parts per Q4Linear)
 // =========================================================================
 
-struct Q4Exl3Part {
-    int   bits2 = 0;          // 4, 5, 6, 7, 8, 10, 12, 14, 16
-    int   K = 0;
-    int   N = 0;
-    int   col_offset = 0;     // column offset inside parent fused output [0..parent_N)
-    void* w_pack = nullptr;   // [(K/128) * (2*bits2), N] uint32 (device)
-    void* suh = nullptr;      // [K] fp16 (device)
-    void* svh = nullptr;      // [N] fp16 (device)
-};
+using Q4Exl3Part = core::XeExl3Part;
 
 template<class Parts>
 inline size_t exl3_parts_bytes(const Parts& parts) {

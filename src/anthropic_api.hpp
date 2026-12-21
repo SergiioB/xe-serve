@@ -295,6 +295,22 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
         }
     }
 
+    // Anthropic cache_control breakpoints, in render order (tools -> system -> messages).
+    // The integer is the translated message index the breakpoint closes; -1 is the tools-only prefix.
+    auto has_ephemeral_cc = [](const JsonVal& obj) -> bool {
+        const JsonVal* cc = jget(obj, "cache_control");
+        return cc && cc->type == JsonVal::Object && jget_str(*cc, "type") == "ephemeral";
+    };
+    std::vector<int> cache_bps;
+    auto note_cache_bp = [&](int msg_idx) {
+        if (std::ranges::find(cache_bps, msg_idx) != cache_bps.end()) return;
+        if (cache_bps.size() >= 4) {
+            warnings.push_back("cache_control breakpoints beyond the first 4 were ignored");
+            return;
+        }
+        cache_bps.push_back(msg_idx);
+    };
+
     // Tools.
     if (const JsonVal* tools = jget(in, "tools"); tools && tools->type != JsonVal::Null) {
         if (tools->type != JsonVal::Array) { err = "tools: must be an array"; return false; }
@@ -325,6 +341,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
             ot.obj["type"] = jv_str("function");
             ot.obj["function"] = std::move(fn);
             otools.arr.push_back(std::move(ot));
+            if (has_ephemeral_cc(t)) note_cache_bp(-1);
         }
         if (!otools.arr.empty()) out.obj["tools"] = std::move(otools);
     }
@@ -352,11 +369,6 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
     }
 
     // System prompt (honor Anthropic cache_control: {"type": "ephemeral"} breakpoints for Tier-2 pinning).
-    auto has_ephemeral_cc = [](const JsonVal& obj) -> bool {
-        const JsonVal* cc = jget(obj, "cache_control");
-        return cc && cc->type == JsonVal::Object && jget_str(*cc, "type") == "ephemeral";
-    };
-    int cache_bp_msg_idx = -1;
     JsonVal msgs = jv_arr();
     if (const JsonVal* sys = jget(in, "system"); sys && sys->type != JsonVal::Null) {
         std::string text;
@@ -384,7 +396,12 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
         }
         if (!text.empty()) {
             detail::push_msg(msgs, "system", text);
-            if (sys_cc) cache_bp_msg_idx = (int)msgs.arr.size() - 1;
+            if (sys_cc) {
+                // A system breakpoint already covers the complete tools prefix (render order is
+                // tools -> system), so the stable leading breakpoint is the combined system+tools boundary.
+                cache_bps.erase(std::remove(cache_bps.begin(), cache_bps.end(), -1), cache_bps.end());
+                note_cache_bp((int)msgs.arr.size() - 1);
+            }
         }
     }
 
@@ -415,6 +432,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
             std::string pending;
             bool any_user_part = false;
             bool has_real_image = false;
+            bool user_cc = false;
             JsonVal mm_parts = jv_arr();
             auto flush_pending_text_to_mm = [&]() {
                 if (any_user_part && !pending.empty()) {
@@ -427,6 +445,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                 any_user_part = false;
             };
             auto flush = [&]() {
+                const size_t before = msgs.arr.size();
                 if (has_real_image) {
                     flush_pending_text_to_mm();
                     JsonVal um = jv_obj();
@@ -438,6 +457,8 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                 } else if (any_user_part) {
                     detail::push_msg(msgs, "user", pending);
                 }
+                if (user_cc && msgs.arr.size() > before) note_cache_bp((int)msgs.arr.size() - 1);
+                user_cc = false;
                 pending.clear();
                 any_user_part = false;
             };
@@ -446,7 +467,6 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                 pending += t;
                 any_user_part = true;
             };
-            bool user_cc = false;
             for (const auto& b : content->arr) {
                 if (b.type == JsonVal::String) { add_text(b.str); continue; }
                 const bool block_cc = has_ephemeral_cc(b);
@@ -481,7 +501,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                     t.obj["content"] = parts.type == JsonVal::Array ? std::move(parts)
                                                                     : jv_str(detail::tool_result_text(b, warnings));
                     msgs.arr.push_back(std::move(t));
-                    if (block_cc) cache_bp_msg_idx = (int)msgs.arr.size() - 1;
+                    if (block_cc) note_cache_bp((int)msgs.arr.size() - 1);
                 } else if (ty == "thinking" || ty == "redacted_thinking") {
                     // not meaningful on a user turn
                 } else {
@@ -489,7 +509,6 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                 }
             }
             flush();
-            if (user_cc && !msgs.arr.empty()) cache_bp_msg_idx = (int)msgs.arr.size() - 1;
         } else {
             JsonVal a = jv_obj();
             a.obj["role"] = jv_str("assistant");
@@ -529,11 +548,13 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
             if (!reasoning.empty()) a.obj["reasoning"] = jv_str(reasoning);
             if (!calls.arr.empty()) a.obj["tool_calls"] = std::move(calls);
             msgs.arr.push_back(std::move(a));
-            if (asst_cc) cache_bp_msg_idx = (int)msgs.arr.size() - 1;
+            if (asst_cc) note_cache_bp((int)msgs.arr.size() - 1);
         }
     }
-    if (cache_bp_msg_idx >= 0) {
-        out.obj["_xe_cache_breakpoint_msg_idx"] = jv_int(cache_bp_msg_idx);
+    if (!cache_bps.empty()) {
+        JsonVal bps = jv_arr();
+        for (int bp : cache_bps) bps.arr.push_back(jv_int(bp));
+        out.obj["_xe_cache_breakpoints_msg_idx"] = std::move(bps);
     }
     out.obj["messages"] = std::move(msgs);
     return true;
@@ -551,13 +572,15 @@ public:
 
     const std::string& id() const { return id_; }
 
-    std::string start(int prompt_tokens, int cached_tokens = 0) const {
+    std::string start(int prompt_tokens, int cached_tokens = 0, int cache_creation_tokens = 0) const {
         const int cached = std::max(0, std::min(cached_tokens, prompt_tokens));
+        const int created = std::max(0, std::min(cache_creation_tokens, prompt_tokens - cached));
         std::string msg = "{\"type\":\"message_start\",\"message\":{\"id\":" + json_escape(id_) +
                           ",\"type\":\"message\",\"role\":\"assistant\",\"model\":" + json_escape(model_) +
                           ",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":" +
-                          std::to_string(prompt_tokens - cached) +
-                          ",\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":" + std::to_string(cached) +
+                          std::to_string(prompt_tokens - cached - created) +
+                          ",\"cache_creation_input_tokens\":" + std::to_string(created) +
+                          ",\"cache_read_input_tokens\":" + std::to_string(cached) +
                           ",\"output_tokens\":0}}}";
         return proto::sse_event("message_start", msg) + ping_event();
     }
@@ -668,11 +691,14 @@ public:
                ",\"usage\":" + usage_json(u) + "}";
     }
 
-    // input_tokens excludes cache reads in this API: total prompt = input + cache_read + cache_creation.
+    // input_tokens excludes cache reads and writes in this API:
+    // total prompt = input + cache_read + cache_creation.
     static std::string usage_json(const proto::UsageCounts& u) {
         const int cached = std::max(0, std::min(u.cached_tokens, u.prompt_tokens));
-        return "{\"input_tokens\":" + std::to_string(u.prompt_tokens - cached) +
-               ",\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":" + std::to_string(cached) +
+        const int created = std::max(0, std::min(u.cache_creation_tokens, u.prompt_tokens - cached));
+        return "{\"input_tokens\":" + std::to_string(u.prompt_tokens - cached - created) +
+               ",\"cache_creation_input_tokens\":" + std::to_string(created) +
+               ",\"cache_read_input_tokens\":" + std::to_string(cached) +
                ",\"output_tokens\":" + std::to_string(u.completion_tokens) + "}";
     }
 

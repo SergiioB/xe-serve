@@ -263,7 +263,7 @@ def test_greedy_extra_args() -> None:
                 rb.os.environ.pop(var, None)
             assert rb.main() == 0
         receipt = json.loads(out.read_text())
-        assert run.call_args.args[5] == ["--greedy"] and "--greedy" not in run.call_args.args[1]
+        assert run.call_args.args[5] == ["--greedy", "--print-tokens"] and "--greedy" not in run.call_args.args[1]
         assert receipt["config"]["sampling"] == "greedy" and receipt["config"]["temp"] == 0
         assert "tok/s" not in rb.build_hardware_report_markdown(receipt)
 
@@ -485,6 +485,8 @@ def test_build_base_args_tp() -> None:
     assert rb.build_base_args(_run_ns(tp=2, devices="2,3", extra_args="--kv-quant bf16")) == [
         "--model", "/m", "--tp", "2", "--devices", "2,3", "--no-vision", "--kv-quant", "bf16"]
     assert rb.build_base_args(_run_ns(tp=2, devices="", device=2))[2:6] == ["--tp", "2", "--devices", "2,3"]
+    assert rb.build_base_args(_run_ns(ngram_residency="nvme", kv_quant="k8v4")) == [
+        "--model", "/m", "--device", "0", "--no-vision", "--ngram-residency", "nvme", "--kv-quant", "k8v4"]
 
 
 def test_sweep_helpers() -> None:
@@ -651,6 +653,11 @@ if mtp:
           "accept_rate=61.1% avg_tok_per_step=2.83 | draft=1.00ms verify=2.00ms commit=0.10ms | by_d: d0=85%]")
 else:
     print("\n[decode] 255 tokens (255 steps) in 7000.00 ms -> 36.43 tok/s")
+if "--print-tokens" in argv:
+    toks = [1000 + (i % 17) for i in range(256)]
+    if mtp and os.environ.get("STUB_MTP_TOKEN_MISMATCH"):
+        toks[0] = 9999
+    print("[tokens] " + " ".join(str(x) for x in toks))
 '''
 
 
@@ -799,6 +806,10 @@ def test_cmd_run_rejects_bad_topology() -> None:
         assert _run_main(base, {**env, "XE_MTP_WEIGHTS": "w.safetensors"}) == 2
         assert not argv_log.exists() or not [c for c in argv_log.read_text().splitlines() if "--model" in c]
         assert _run_main(base + ["--ctx-sweep", "4096", "--ctx-sweep-tokens", "1"], env) == 2
+        assert _run_main(base + ["--ngram-residency", "nvme"], env) == 2       # qwen3_5 is not Qwen4/qwen4_exp
+        assert _run_main(base + ["--extra-args=--ngram-residency nvme"], env) == 2
+        assert _run_main(base + ["--kv-quant", "k8v4", "--extra-args=--kv-quant int8"], env) == 2
+        assert _run_main(base + ["--repeats", "0"], env) == 2
         assert not (Path(td) / "r.json").exists()
 
 
@@ -807,6 +818,7 @@ def test_pipeline_and_expert_topology() -> None:
         ("qwen4_moe", ["--pp", "auto", "--devices", "all"], "PP=auto over GPUs all"),
         ("qwen4_moe", ["--pp", "3", "--devices", "2,0,1"], "PP=3 over GPUs 2,0,1"),
         ("glm5_next", ["--ep", "2", "--devices", "2,1"], "EP=2 over GPUs 2,1"),
+        ("qwen4_exp", ["--ep", "2", "--devices", "2,1"], "EP=2 over GPUs 2,1"),
         ("deepseek_v41", ["--pp", "auto", "--devices", "auto"], "PP=auto over GPUs auto"),
         ("nemochonk", ["--devices", "auto"], "PP=auto over GPUs auto"),
         ("qwen3_5", ["--devices", "2"], "single GPU 2"),
@@ -864,6 +876,82 @@ def test_cmd_run_tp_mtp_sweep_end_to_end() -> None:
         serves = [c for c in runs if c.startswith("serve ")]
         assert len(serves) == 2 and all("--no-prefix-cache" in c and "--max-concurrent 1" in c for c in serves)
         assert "TP=2 over GPUs 2,3" in rb.build_hardware_report_markdown(rec)
+
+
+def test_cmd_run_qwen4_exp_ep_contract() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        stub, model, argv_log = _stub_env(td, model_type="qwen4_exp")
+        env = {"STUB_ARGV_LOG": str(argv_log), "STUB_HELP_FULL": "1"}
+        base = ["run", "--bin", str(stub), "--model", str(model), "--profile", "quick",
+                "--ep", "2", "--devices", "0,1"]
+        assert _run_main(base + ["--moe-cache-slots", "auto", "--out", str(Path(td) / "bad1.json")], env) == 2
+        assert _run_main(base + ["--dflash", "drafter", "--out", str(Path(td) / "bad2.json")], env) == 2
+        assert _run_main(base + ["--extra-args=--solospec", "--out", str(Path(td) / "bad3.json")], env) == 2
+        out = Path(td) / "ep.json"
+        assert _run_main(base + ["--out", str(out)], env) == 0
+        rec = json.loads(out.read_text())
+        assert rec["config"]["ep"] == 2 and rec["scenarios"]["S1_serial_sampled"]["status"] == "ok"
+
+        out_std = Path(td) / "ep-standard.json"
+        assert _run_main(["run", "--bin", str(stub), "--model", str(model), "--profile", "standard",
+                          "--ep", "2", "--devices", "0,1", "--out", str(out_std)], env) == 0
+        s5 = json.loads(out_std.read_text())["scenarios"]["S5a_serve_plain_concurrent"]
+        assert s5["status"] == "unsupported" and "--max-concurrent 1" in s5["note"]
+
+
+def test_cmd_run_qwen4_exp_ngram_repeats() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        stub, model, argv_log = _stub_env(td, model_type="qwen4_exp")
+        out = Path(td) / "q180.json"
+        rc = _run_main(["run", "--bin", str(stub), "--model", str(model), "--profile", "quick",
+                        "--ngram-residency", "nvme", "--kv-quant", "k8v4", "--moe-cache-slots", "auto",
+                        "--moe-host-gb", "35.4", "--repeats", "3", "--mtp-k", "3", "--out", str(out)],
+                       {"STUB_ARGV_LOG": str(argv_log), "STUB_HELP_FULL": "1"})
+        assert rc == 0
+        rec = json.loads(out.read_text())
+        assert rec["config"]["ngram_residency"] == "nvme" and rec["config"]["repeats"] == 3
+        assert rec["config"]["kv_quant"] == "k8v4"
+        runs = [line for line in argv_log.read_text().splitlines() if "--model" in line]
+        assert runs and all("--ngram-residency nvme" in line and "--kv-quant k8v4" in line for line in runs)
+        assert all("--moe-cache-slots auto" in line and "--moe-host-gb 35.4" in line for line in runs)
+        s1 = rec["scenarios"]["S1_serial_sampled"]
+        assert s1["status"] == "ok" and s1["repeats"] == 3
+        pub = rb.sanitize_receipt_for_public(rec)
+        assert pub["config"]["ngram_residency"] == "nvme" and pub["config"]["repeats"] == 3
+        assert pub["config"]["kv_quant"] == "k8v4"
+
+
+def test_cmd_run_greedy_ndiff_parity() -> None:
+    for mismatch in (False, True):
+        with tempfile.TemporaryDirectory() as td:
+            stub, model, argv_log = _stub_env(td)
+            out = Path(td) / "greedy.json"
+            env = {"STUB_ARGV_LOG": str(argv_log)}
+            if mismatch:
+                env["STUB_MTP_TOKEN_MISMATCH"] = "1"
+            rc = _run_main(["run", "--bin", str(stub), "--model", str(model), "--profile", "quick",
+                            "--sampling", "greedy", "--mtp-k", "2", "--out", str(out)], env)
+            assert rc == 0
+            rec = json.loads(out.read_text())
+            parity = rec["scenarios"]["S0_greedy_speculative_parity"]
+            assert parity["token_rows_complete"] is True and parity["repeat_ndiff"] == 0
+            assert parity["comparisons"] == [{
+                "scenario": "S2_mtp_sampled", "mode": "mtp", "ndiff": 1 if mismatch else 0,
+                "token_count": 256, "sha256_match": not mismatch,
+            }]
+            assert parity["status"] == ("error" if mismatch else "ok")
+            assert parity["ndiff"] == (1 if mismatch else 0)
+            assert "_token_ids_runs" not in out.read_text()
+            public = rb.sanitize_receipt_for_public(rec)
+            public_parity = public["scenarios"]["S0_greedy_speculative_parity"]
+            assert public_parity["ndiff"] == parity["ndiff"] and public_parity["comparisons"]
+            report = rb.build_hardware_report_markdown(rec)
+            if mismatch:
+                assert "token parity: `error`" in report
+            else:
+                assert "token parity: **ndiff = 0**" in report
+            calls = [line for line in argv_log.read_text().splitlines() if "--chat" in line]
+            assert calls and all("--print-tokens" in line for line in calls)
 
 
 def test_cmd_run_standard_profile_without_mtp_drafts() -> None:
@@ -1178,6 +1266,9 @@ if __name__ == "__main__":
     test_cmd_run_rejects_bad_topology()
     test_pipeline_and_expert_topology()
     test_cmd_run_tp_mtp_sweep_end_to_end()
+    test_cmd_run_qwen4_exp_ep_contract()
+    test_cmd_run_qwen4_exp_ngram_repeats()
+    test_cmd_run_greedy_ndiff_parity()
     test_cmd_run_standard_profile_without_mtp_drafts()
     test_cmd_run_external_mtp_weights()
     test_cli_repeats_keep_draft_counts_and_failures()
