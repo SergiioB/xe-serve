@@ -251,10 +251,10 @@ TARGETS = [
     # FP8 1x32 UE8M0 & BF16 XMX linear, DSA MQA (528B FP8 KV + BF16 MTP KV + FP8 indexer + radix top-k).
     ("nemochonk_ops", "nemochonk_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     93, True, None),
+     100, True, None),
     ("nemochonk_ops_decode128", "nemochonk_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DNC_DECODE128_ONLY",
-     59, False, ("nc_",)),
+     66, False, ("nc_",)),
     # NemoChonk EXL3 experts: weighted accumulation for the wide prefill (the projections run in qwen4_exl3).
     ("nemochonk_exl3_ops", "nemochonk_exl3_ops.cl",
      "-cl-std=CL3.0",
@@ -264,10 +264,10 @@ TARGETS = [
     # cooperative 128-GRF SLM FlashDecoding, DFlash-2 grouped conv + bidirectional attn, and 256-GRF Xe2 XMX DPAS prefill.
     ("muse_glimmer_ops", "muse_glimmer_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     63, True, None),
+     66, True, None),
     ("muse_glimmer_ops_decode128", "muse_glimmer_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMG_DECODE128_ONLY",
-     56, False, ("mg_",)),
+     57, False, ("mg_",)),
     # 7 = Mistral 5 / NemoChonk Pixtral vision tower helpers (RMSNorm, 2D RoPE, D128 attention, SwiGLU, add,
     # 2x2 patch merge, GELU-tanh); GEMMs reuse nemochonk_ops' nc_bf16_xmx_gemm_nt. Pure 128-GRF, 0-spill gated.
     ("nemochonk_vision", "nemochonk_vision.cl",
@@ -281,6 +281,10 @@ TARGETS = [
     ("qwen4_qsa_crht2b", "qwen4_qsa_crht2b.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
      3, True, None),
+    # Optional zero-copy shared-prefix paged KV kernels (XE_KV_ZEROCOPY_PREFIX=1): INT8 KV, 0-spill gated.
+    ("qwen4_paged_kv", "qwen4_paged_kv.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     8, True, None),
 ]
 
 def ze_info_text(payload: bytes) -> str:

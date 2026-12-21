@@ -1983,6 +1983,55 @@ kernel void nc_gdp_conv_silu_bf16(
     }
 }
 
+// ---- Shared decode step of several sequence slots: row m of the batch belongs to slot row_slot[m] ----
+// Each *_slots kernel repeats, for one row, exactly the arithmetic of its single-sequence kernel with M = 1, so a
+// batched row has the bytes of that sequence decoded alone (tests/test_nemochonk_slots_ocl_cpu.cpp).
+// Per-slot state is addressed through device tables of slot base pointers (`*_tab[slot]`, one entry per slot, built
+// once at load): every slot owns its own allocation or virtual KV range, so slots need not be contiguous.
+// Table reads use max(slot, 0) although padding rows (slot < 0) return first: a compiler may hoist the load above the
+// early return (the OpenCL CPU runtime does, and faults on tab[-1]).
+
+// Multi-slot causal depthwise Conv1D (k=4) + SiLU for ONE new token per row, committing each row's ring.
+// Same arithmetic as nc_gdp_conv_silu_bf16 with M = 1, commit_ring = 1, write_snap = 0.
+// Grid: (ceil(C / 256), M, 1), Local: (256, 1, 1)
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(NC_SG)))
+kernel void nc_gdp_conv_silu_slots_bf16(
+    global const ushort* restrict qkv_in,     // [M, in_stride] BF16 (channel c at col c)
+    global const ushort* restrict conv_w,     // [C, 4] BF16
+    global const ulong*  restrict conv_tab,   // [n_slots] -> slot ring [ring_slots, 3, C] BF16 (row 0 = t-3, 1 = t-2, 2 = t-1)
+    global ushort*       restrict qkv_out,    // [M, C] BF16
+    global const int*    restrict row_slot,   // [M] slot id per row (< 0 = padding)
+    global const int*    restrict row_ring,   // [M] live ring entry of the row's slot (gdp_cur_slot)
+    const int C, const int in_stride, const int has_init
+) {
+    const int c = (int)get_global_id(0);
+    const int m = (int)get_group_id(1);
+    if (c >= C) return;
+    const int slot = row_slot[m];
+    if (slot < 0) return;
+    global ushort* conv_ring = (global ushort*)conv_tab[max(slot, 0)] + (long)row_ring[m] * 3L * C;
+
+    const float w0 = nc_bf2f(conv_w[(long)c * 4 + 0]);
+    const float w1 = nc_bf2f(conv_w[(long)c * 4 + 1]);
+    const float w2 = nc_bf2f(conv_w[(long)c * 4 + 2]);
+    const float w3 = nc_bf2f(conv_w[(long)c * 4 + 3]);
+
+    float h0 = has_init ? nc_bf2f(conv_ring[0L * C + c]) : 0.0f;
+    float h1 = has_init ? nc_bf2f(conv_ring[1L * C + c]) : 0.0f;
+    float h2 = has_init ? nc_bf2f(conv_ring[2L * C + c]) : 0.0f;
+
+    float x = nc_bf2f(qkv_in[(long)m * in_stride + c]);
+    float acc = h0 * w0 + h1 * w1 + h2 * w2 + x * w3;
+    qkv_out[(long)m * C + c] = nc_f2bf(nc_silu(acc));
+    h0 = h1;
+    h1 = h2;
+    h2 = x;
+    conv_ring[0L * C + c] = nc_f2bf(h0);
+    conv_ring[1L * C + c] = nc_f2bf(h1);
+    conv_ring[2L * C + c] = nc_f2bf(h2);
+}
+
 // Parallel Vectorized T-Blocked (T=32, 8 channels/thread via uint4!) Prefill Conv1D (k=4, no bias) + SiLU over [M, C]:
 // 8x wider coalesced memory transactions + native_exp2 SiLU (~5x faster on 4K prefill!).
 // Grid: (ceil((C/8) / 128), ceil(M / 32), 1), Local: (128, 1, 1)
@@ -2178,6 +2227,126 @@ kernel void nc_gdp_recur_h3_bf16(
         vstore8(s2, 0, sh + (long)(v_blk + 2) * 128L + k_base);
         vstore8(s3, 0, sh + (long)(v_blk + 3) * 128L + k_base);
     }
+}
+
+// Multi-slot register-resident Gated DeltaProduct recurrence (dk=128, dv=64, H=3) for ONE token per row.
+// Same arithmetic as nc_gdp_recur_h3_bf16 with M = 1, write_state = 1, write_snap = 0.
+// Grid: (n_heads * 8, M, 1), Local: (32, 1, 1)
+__attribute__((reqd_work_group_size(32, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(NC_SG)))
+kernel void nc_gdp_recur_h3_slots_bf16(
+    global const ushort* restrict qkv_conv,  // [M, Q_dim + K_dim + V_dim] BF16
+    global const ushort* restrict db_raw,    // [M, db_stride] BF16 (decay(H) | beta(3*H) at col db_off)
+    global const ushort* restrict a_log,     // [n_heads] BF16
+    global const ushort* restrict dt_bias,   // [n_heads] BF16
+    global const ulong*  restrict S_tab,     // [n_slots] -> slot state ring [ring_slots, n_heads, 64, 128] FP32
+    global ushort*       restrict out_bf16,  // [M, n_heads, 64] BF16
+    global const int*    restrict row_slot,  // [M] slot id per row (< 0 = padding)
+    global const int*    restrict row_ring,  // [M] live ring entry of the row's slot (gdp_cur_slot)
+    const int n_heads, const int db_stride, const int db_off,
+    const int has_lb, const float lb
+) {
+    const int gid = (int)get_group_id(0);
+    const int t = (int)get_group_id(1);
+    const int slot = row_slot[t];
+    if (slot < 0) return;
+    const int h = gid >> 3;
+    const int v_blk = (gid & 7) * 8 + (int)get_sub_group_id() * 4; // 0,4,8,...,60
+    const int lane = (int)get_sub_group_local_id();
+    const int k_base = lane * 8; // 8 K-cols per lane -> 16*8 = 128
+
+    const long q_dim = (long)n_heads * 128L;
+    const long k_dim = (long)n_heads * 3L * 128L;
+    const long v_dim = (long)n_heads * 3L * 64L;
+    const long conv_stride = q_dim + k_dim + v_dim;
+
+    global float* sh = (global float*)S_tab[max(slot, 0)] + ((long)row_ring[t] * n_heads + h) * 64L * 128L;
+    float8 s0 = vload8(0, sh + (long)(v_blk + 0) * 128L + k_base);
+    float8 s1 = vload8(0, sh + (long)(v_blk + 1) * 128L + k_base);
+    float8 s2 = vload8(0, sh + (long)(v_blk + 2) * 128L + k_base);
+    float8 s3 = vload8(0, sh + (long)(v_blk + 3) * 128L + k_base);
+
+    const float alog_exp = exp(nc_bf2f(a_log[h]));
+    const float dtb = nc_bf2f(dt_bias[h]);
+    const float qscale = 0.08838834764831845f; // 1 / sqrt(128)
+
+    // 1. Decay S once per token
+    global const ushort* db_row = db_raw + (long)t * (long)db_stride + db_off;
+    float g = -alog_exp * nc_softplus(nc_bf2f(db_row[h]) + dtb);
+    if (has_lb && g < lb) g = lb;
+    float dec = exp(g);
+    s0 *= dec; s1 *= dec; s2 *= dec; s3 *= dec;
+
+    global const ushort* row = qkv_conv + (long)t * conv_stride;
+    global const ushort* k_head = row + q_dim + (long)h * 384L;
+    global const ushort* v_head = row + q_dim + k_dim + (long)h * 192L;
+
+    // 2. Three sequential Householder delta-rule updates
+    #pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        ushort8 kb = vload8(0, k_head + (long)r * 128L + k_base);
+        float8 kf = (float8)(nc_bf2f(kb.s0), nc_bf2f(kb.s1), nc_bf2f(kb.s2), nc_bf2f(kb.s3),
+                             nc_bf2f(kb.s4), nc_bf2f(kb.s5), nc_bf2f(kb.s6), nc_bf2f(kb.s7));
+        float kn2 = kf.s0*kf.s0 + kf.s1*kf.s1 + kf.s2*kf.s2 + kf.s3*kf.s3
+                  + kf.s4*kf.s4 + kf.s5*kf.s5 + kf.s6*kf.s6 + kf.s7*kf.s7;
+        float kinv = rsqrt(sub_group_reduce_add(kn2) + 1e-6f);
+        kf *= kinv;
+
+        float p0 = s0.s0*kf.s0 + s0.s1*kf.s1 + s0.s2*kf.s2 + s0.s3*kf.s3
+                 + s0.s4*kf.s4 + s0.s5*kf.s5 + s0.s6*kf.s6 + s0.s7*kf.s7;
+        float p1 = s1.s0*kf.s0 + s1.s1*kf.s1 + s1.s2*kf.s2 + s1.s3*kf.s3
+                 + s1.s4*kf.s4 + s1.s5*kf.s5 + s1.s6*kf.s6 + s1.s7*kf.s7;
+        float p2 = s2.s0*kf.s0 + s2.s1*kf.s1 + s2.s2*kf.s2 + s2.s3*kf.s3
+                 + s2.s4*kf.s4 + s2.s5*kf.s5 + s2.s6*kf.s6 + s2.s7*kf.s7;
+        float p3 = s3.s0*kf.s0 + s3.s1*kf.s1 + s3.s2*kf.s2 + s3.s3*kf.s3
+                 + s3.s4*kf.s4 + s3.s5*kf.s5 + s3.s6*kf.s6 + s3.s7*kf.s7;
+        p0 = sub_group_reduce_add(p0);
+        p1 = sub_group_reduce_add(p1);
+        p2 = sub_group_reduce_add(p2);
+        p3 = sub_group_reduce_add(p3);
+
+        float br = nc_sigmoid(nc_bf2f(db_row[n_heads + h * 3 + r]));
+        global const ushort* vr = v_head + (long)r * 64L + v_blk;
+        float d0 = br * (nc_bf2f(vr[0]) - p0);
+        float d1 = br * (nc_bf2f(vr[1]) - p1);
+        float d2 = br * (nc_bf2f(vr[2]) - p2);
+        float d3 = br * (nc_bf2f(vr[3]) - p3);
+
+        s0 = fma(kf, (float8)(d0), s0);
+        s1 = fma(kf, (float8)(d1), s1);
+        s2 = fma(kf, (float8)(d2), s2);
+        s3 = fma(kf, (float8)(d3), s3);
+    }
+
+    // 3. Read output once with L2-normalized Q * (1/sqrt(128))
+    ushort8 qb = vload8(0, row + (long)h * 128L + k_base);
+    float8 qf = (float8)(nc_bf2f(qb.s0), nc_bf2f(qb.s1), nc_bf2f(qb.s2), nc_bf2f(qb.s3),
+                         nc_bf2f(qb.s4), nc_bf2f(qb.s5), nc_bf2f(qb.s6), nc_bf2f(qb.s7));
+    float qn2 = qf.s0*qf.s0 + qf.s1*qf.s1 + qf.s2*qf.s2 + qf.s3*qf.s3
+              + qf.s4*qf.s4 + qf.s5*qf.s5 + qf.s6*qf.s6 + qf.s7*qf.s7;
+    float qinv = qscale * rsqrt(sub_group_reduce_add(qn2) + 1e-6f);
+    qf *= qinv;
+
+    float o0 = sub_group_reduce_add(s0.s0*qf.s0 + s0.s1*qf.s1 + s0.s2*qf.s2 + s0.s3*qf.s3
+                                  + s0.s4*qf.s4 + s0.s5*qf.s5 + s0.s6*qf.s6 + s0.s7*qf.s7);
+    float o1 = sub_group_reduce_add(s1.s0*qf.s0 + s1.s1*qf.s1 + s1.s2*qf.s2 + s1.s3*qf.s3
+                                  + s1.s4*qf.s4 + s1.s5*qf.s5 + s1.s6*qf.s6 + s1.s7*qf.s7);
+    float o2 = sub_group_reduce_add(s2.s0*qf.s0 + s2.s1*qf.s1 + s2.s2*qf.s2 + s2.s3*qf.s3
+                                  + s2.s4*qf.s4 + s2.s5*qf.s5 + s2.s6*qf.s6 + s2.s7*qf.s7);
+    float o3 = sub_group_reduce_add(s3.s0*qf.s0 + s3.s1*qf.s1 + s3.s2*qf.s2 + s3.s3*qf.s3
+                                  + s3.s4*qf.s4 + s3.s5*qf.s5 + s3.s6*qf.s6 + s3.s7*qf.s7);
+    if (lane == 0) {
+        global ushort* dst = out_bf16 + ((long)t * n_heads + h) * 64L + v_blk;
+        dst[0] = nc_f2bf(o0);
+        dst[1] = nc_f2bf(o1);
+        dst[2] = nc_f2bf(o2);
+        dst[3] = nc_f2bf(o3);
+    }
+
+    vstore8(s0, 0, sh + (long)(v_blk + 0) * 128L + k_base);
+    vstore8(s1, 0, sh + (long)(v_blk + 1) * 128L + k_base);
+    vstore8(s2, 0, sh + (long)(v_blk + 2) * 128L + k_base);
+    vstore8(s3, 0, sh + (long)(v_blk + 3) * 128L + k_base);
 }
 
 #ifndef NC_DECODE128_ONLY
@@ -4370,6 +4539,50 @@ kernel void nc_dsa_kv_store_fp8(
     }
 }
 
+// Multi-slot (continuous batching) FP8 KV store: row m writes session row_slot[m]'s cache at row_pos[m].
+// Same arithmetic as nc_dsa_kv_store_fp8 for one row. kv_tab[slot] -> [max_seq, 528]. row_slot[m] < 0 = padding.
+// Grid: (M, 4, 1), Local: (128, 1, 1)
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(NC_SG)))
+kernel void nc_dsa_kv_store_fp8_slots(
+    global const ushort* restrict k_bf16,    // [M, k_stride] (K at col k_off)
+    global const ushort* restrict v_bf16,    // [M, v_stride] (V at col v_off)
+    global const ulong*  restrict kv_tab,    // [n_slots] -> slot KV [max_seq, 528]
+    global const int*    restrict row_slot,  // [M]
+    global const int*    restrict row_pos,   // [M] absolute position of the row inside its session
+    const int max_seq, const int k_stride, const int k_off, const int v_stride, const int v_off
+) {
+    const int m = (int)get_group_id(0);
+    const int grp = (int)get_group_id(1); // 0..3
+    const int tid = (int)get_local_id(0); // 0..127
+    const int slot = row_slot[m];
+    const int pos = row_pos[m];
+    if (slot < 0 || pos < 0 || pos >= max_seq) return;  // padding row / defence in depth (host validates positions)
+    const int is_v = grp >> 1;
+    const int half_idx = grp & 1;
+
+    global const ushort* src = is_v ? (v_bf16 + (long)m * v_stride + v_off + half_idx * 128)
+                                    : (k_bf16 + (long)m * k_stride + k_off + half_idx * 128);
+    float x = nc_bf2f(src[tid]);
+    float ax = fabs(x);
+    local float sg_max[8];
+    float sm = sub_group_reduce_max(ax);
+    if (get_sub_group_local_id() == 0) sg_max[get_sub_group_id()] = sm;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) amax = fmax(amax, sg_max[i]);
+    float scale = nc_pow2_ceil(amax * (1.0f / 448.0f));
+    float inv = (scale == 0.0f) ? 0.0f : (1.0f / scale);
+
+    global uchar* row = (global uchar*)kv_tab[max(slot, 0)] + (long)pos * 528L;
+    row[grp * 128 + tid] = nc_f_to_e4m3(x * inv);
+    if (tid == 0) {
+        global float* scales = (global float*)(row + 512);
+        scales[grp] = scale;
+    }
+}
+
 // Store M tokens of K[M,256] and V[M,256] into BF16 rows [max_seq, 512] (for MTP).
 // Grid: (M, 1, 1), Local: (256, 1, 1)
 __attribute__((reqd_work_group_size(256, 1, 1)))
@@ -4441,6 +4654,64 @@ kernel void nc_dsa_idx_k_store_fp8(
     if (tid == 0) k_scale[sp + m] = scale;
 }
 
+// Multi-slot fused DSA Indexer K LayerNorm(128) + FP8 quantize + store. Same arithmetic as nc_dsa_idx_k_store_fp8
+// for one row; idxk_tab[slot] -> [max_seq, 128], idxsc_tab[slot] -> [max_seq]. row_slot[m] < 0 = padding.
+// Grid: (M, 1, 1), Local: (128, 1, 1)
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(NC_SG)))
+kernel void nc_dsa_idx_k_store_fp8_slots(
+    global const ushort* restrict k_raw,        // [M, k_stride] BF16 (K at col 0..127)
+    global const ushort* restrict ln_w,         // [128]
+    global const ushort* restrict ln_b,         // [128]
+    global const ulong*  restrict idxk_tab,     // [n_slots] -> slot indexer keys [max_seq, 128] FP8
+    global const ulong*  restrict idxsc_tab,    // [n_slots] -> slot indexer key scales [max_seq] FP32
+    global const int*    restrict row_slot,     // [M]
+    global const int*    restrict row_pos,      // [M]
+    const int max_seq, const int k_stride, const float eps
+) {
+    const int m = (int)get_group_id(0);
+    const int tid = (int)get_local_id(0);
+    const int slot = row_slot[m];
+    if (slot < 0 || row_pos[m] < 0 || row_pos[m] >= max_seq) return;  // padding row / defence in depth
+    const long dst = row_pos[m];
+    global uchar* k_fp8_pool = (global uchar*)idxk_tab[max(slot, 0)];
+    global float* k_scale_pool = (global float*)idxsc_tab[max(slot, 0)];
+    float x = nc_bf2f(k_raw[(long)m * k_stride + tid]);
+
+    local float sg_red[8];
+    float s1 = sub_group_reduce_add(x);
+    if (get_sub_group_local_id() == 0) sg_red[get_sub_group_id()] = s1;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float mean = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) mean += sg_red[i];
+    mean *= 0.0078125f; // / 128
+
+    float diff = x - mean;
+    float s2 = sub_group_reduce_add(diff * diff);
+    barrier(CLK_LOCAL_MEM_FENCE);  // every subgroup has read the previous partials before sg_red is reused
+    if (get_sub_group_local_id() == 0) sg_red[get_sub_group_id()] = s2;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float var = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) var += sg_red[i];
+    float rstd = rsqrt(var * 0.0078125f + eps);
+
+    float normed = nc_bfr(diff * rstd * nc_bf2f(ln_w[tid]) + nc_bf2f(ln_b[tid]));
+    float sm = sub_group_reduce_max(fabs(normed));
+    barrier(CLK_LOCAL_MEM_FENCE);  // every subgroup has read the previous partials before sg_red is reused
+    if (get_sub_group_local_id() == 0) sg_red[get_sub_group_id()] = sm;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float amax = 1e-10f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) amax = fmax(amax, sg_red[i]);
+    float scale = nc_pow2_ceil(amax * (1.0f / 448.0f));
+    float inv = (scale == 0.0f) ? 0.0f : (1.0f / scale);
+
+    k_fp8_pool[dst * 128 + tid] = nc_f_to_e4m3(normed * inv);
+    if (tid == 0) k_scale_pool[dst] = scale;
+}
+
 // Quantize DSA Indexer Q[M, n_idx_heads, 128] -> FP8 + fold q_scale * weights_scale into w_scaled[M, n_idx_heads].
 // Grid: (M, n_idx_heads, 1), Local: (128, 1, 1)
 __attribute__((reqd_work_group_size(128, 1, 1)))
@@ -4498,6 +4769,103 @@ kernel void nc_dsa_idx_score_fp8(
     const int q_pos = sp + m;
     const int s_end = min(sl, s0 + 16);
     global float* s_dst = scores + (long)m * sl;
+
+    if (s0 > q_pos) {
+        const int s = s0 + lane;
+        if (s < s_end) s_dst[s] = -INFINITY;
+        return;
+    }
+
+    if (n_idx_heads == 4) {
+        global const uchar* qb = q_fp8 + (long)m * 512L + lane * 8;
+        uchar8 qv0 = vload8(0, qb + 0);
+        uchar8 qv1 = vload8(0, qb + 128);
+        uchar8 qv2 = vload8(0, qb + 256);
+        uchar8 qv3 = vload8(0, qb + 384);
+        float8 q0 = (float8)(nc_e4m3_raw(qv0.s0), nc_e4m3_raw(qv0.s1), nc_e4m3_raw(qv0.s2), nc_e4m3_raw(qv0.s3),
+                             nc_e4m3_raw(qv0.s4), nc_e4m3_raw(qv0.s5), nc_e4m3_raw(qv0.s6), nc_e4m3_raw(qv0.s7));
+        float8 q1 = (float8)(nc_e4m3_raw(qv1.s0), nc_e4m3_raw(qv1.s1), nc_e4m3_raw(qv1.s2), nc_e4m3_raw(qv1.s3),
+                             nc_e4m3_raw(qv1.s4), nc_e4m3_raw(qv1.s5), nc_e4m3_raw(qv1.s6), nc_e4m3_raw(qv1.s7));
+        float8 q2 = (float8)(nc_e4m3_raw(qv2.s0), nc_e4m3_raw(qv2.s1), nc_e4m3_raw(qv2.s2), nc_e4m3_raw(qv2.s3),
+                             nc_e4m3_raw(qv2.s4), nc_e4m3_raw(qv2.s5), nc_e4m3_raw(qv2.s6), nc_e4m3_raw(qv2.s7));
+        float8 q3 = (float8)(nc_e4m3_raw(qv3.s0), nc_e4m3_raw(qv3.s1), nc_e4m3_raw(qv3.s2), nc_e4m3_raw(qv3.s3),
+                             nc_e4m3_raw(qv3.s4), nc_e4m3_raw(qv3.s5), nc_e4m3_raw(qv3.s6), nc_e4m3_raw(qv3.s7));
+        global const float* wp = w_scaled + (long)m * 4L;
+        const float w0 = wp[0], w1 = wp[1], w2 = wp[2], w3 = wp[3];
+
+        for (int s = s0; s < s_end; ++s) {
+            if (s > q_pos) {
+                if (lane == 0) s_dst[s] = -INFINITY;
+                continue;
+            }
+            const uint2 kv = *(global const uint2*)(k_fp8 + (long)s * 128L + lane * 8);
+            const float8 kf = nc_e4m3_u32x2_to_f8(kv.x, kv.y);
+            float d0 = sub_group_reduce_add(q0.s0*kf.s0 + q0.s1*kf.s1 + q0.s2*kf.s2 + q0.s3*kf.s3
+                                          + q0.s4*kf.s4 + q0.s5*kf.s5 + q0.s6*kf.s6 + q0.s7*kf.s7);
+            float d1 = sub_group_reduce_add(q1.s0*kf.s0 + q1.s1*kf.s1 + q1.s2*kf.s2 + q1.s3*kf.s3
+                                          + q1.s4*kf.s4 + q1.s5*kf.s5 + q1.s6*kf.s6 + q1.s7*kf.s7);
+            float d2 = sub_group_reduce_add(q2.s0*kf.s0 + q2.s1*kf.s1 + q2.s2*kf.s2 + q2.s3*kf.s3
+                                          + q2.s4*kf.s4 + q2.s5*kf.s5 + q2.s6*kf.s6 + q2.s7*kf.s7);
+            float d3 = sub_group_reduce_add(q3.s0*kf.s0 + q3.s1*kf.s1 + q3.s2*kf.s2 + q3.s3*kf.s3
+                                          + q3.s4*kf.s4 + q3.s5*kf.s5 + q3.s6*kf.s6 + q3.s7*kf.s7);
+            if (lane == 0) {
+                float total = (d0 > 0.0f ? w0 * d0 : 0.0f) + (d1 > 0.0f ? w1 * d1 : 0.0f)
+                            + (d2 > 0.0f ? w2 * d2 : 0.0f) + (d3 > 0.0f ? w3 * d3 : 0.0f);
+                s_dst[s] = total * (k_scale[s] * 65536.0f);
+            }
+        }
+        return;
+    }
+
+    for (int s = s0; s < s_end; ++s) {
+        if (s > q_pos) {
+            if (lane == 0) s_dst[s] = -INFINITY;
+            continue;
+        }
+        uchar8 kv = vload8(0, k_fp8 + (long)s * 128L + lane * 8);
+        float8 kf = (float8)(nc_e4m3_raw(kv.s0), nc_e4m3_raw(kv.s1), nc_e4m3_raw(kv.s2), nc_e4m3_raw(kv.s3),
+                             nc_e4m3_raw(kv.s4), nc_e4m3_raw(kv.s5), nc_e4m3_raw(kv.s6), nc_e4m3_raw(kv.s7));
+        float total = 0.0f;
+        for (int h = 0; h < n_idx_heads; ++h) {
+            uchar8 qv = vload8(0, q_fp8 + ((long)m * n_idx_heads + h) * 128L + lane * 8);
+            float d = nc_e4m3_raw(qv.s0) * kf.s0 + nc_e4m3_raw(qv.s1) * kf.s1
+                    + nc_e4m3_raw(qv.s2) * kf.s2 + nc_e4m3_raw(qv.s3) * kf.s3
+                    + nc_e4m3_raw(qv.s4) * kf.s4 + nc_e4m3_raw(qv.s5) * kf.s5
+                    + nc_e4m3_raw(qv.s6) * kf.s6 + nc_e4m3_raw(qv.s7) * kf.s7;
+            float hd = sub_group_reduce_add(d);
+            if (hd > 0.0f) total += w_scaled[(long)m * n_idx_heads + h] * hd;
+        }
+        if (lane == 0) s_dst[s] = total * (k_scale[s] * 65536.0f);
+    }
+}
+
+// Multi-slot DSA indexer causal score: row m scores session row_slot[m]'s keys 0..row_pos[m] into scores[m, :].
+// Same arithmetic as nc_dsa_idx_score_fp8 for that session alone (M = 1, start_pos = row_pos[m]).
+// Grid: (ceil(max(row_pos) + 1, 128), M, 1), Local: (128, 1, 1)
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(NC_SG)))
+kernel void nc_dsa_idx_score_fp8_slots(
+    global const uchar* restrict q_fp8,     // [M, n_idx_heads, 128]
+    global const float* restrict w_scaled,  // [M, n_idx_heads]
+    global const ulong* restrict idxk_tab,     // [n_slots] -> slot indexer keys [max_seq, 128] FP8
+    global const ulong* restrict idxsc_tab,    // [n_slots] -> slot indexer key scales [max_seq] FP32
+    global float*       restrict scores,       // [M, score_stride]
+    global const int*   restrict row_slot,     // [M] (< 0 = padding)
+    global const int*   restrict row_pos,      // [M] position of the row's token inside its session
+    const int score_stride, const int n_idx_heads
+) {
+    const int m = (int)get_group_id(1);
+    const int slot = row_slot[m];
+    if (slot < 0) return;
+    const int q_pos = row_pos[m];
+    const int sl = q_pos + 1;
+    const int s0 = ((int)get_group_id(0) * 8 + (int)get_sub_group_id()) * 16;
+    const int lane = (int)get_sub_group_local_id();
+    if (s0 >= sl) return;
+    const int s_end = min(sl, s0 + 16);
+    global float* s_dst = scores + (long)m * score_stride;
+    global const uchar* k_fp8 = (global const uchar*)idxk_tab[max(slot, 0)];
+    global const float* k_scale = (global const float*)idxsc_tab[max(slot, 0)];
 
     if (s0 > q_pos) {
         const int s = s0 + lane;
@@ -4777,6 +5145,120 @@ kernel void nc_dsa_topk_sorted(
 
     const int lim = min(sl, sp + m + 1);
     global const float* sr = scores + (long)m * sl;
+    global int* orow = out_idx + (long)m * topk;
+
+    if (lim <= topk) {
+        for (int i = lid; i < topk; i += 256) orow[i] = (i < lim) ? i : -1;
+        return;
+    }
+
+    local uint hist[256];
+    local uint pick[2];
+    local int seg_cnt[2][16];
+    local uint key_and, key_or;
+
+    uint prefix = 0u, pmask = 0u, need = (uint)topk;
+    int k = 0, all = 0;
+    for (int level = 0; level < 4; ++level) {
+        const int shift = 24 - 8 * level;
+        hist[lid] = 0u;
+        if (lid == 0) { key_and = 0xFFFFFFFFu; key_or = 0u; }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        uint my_and = 0xFFFFFFFFu, my_or = 0u;
+        for (int t = lid; t < lim; t += 256) {
+            const float v = sr[t];
+            if (v > -INFINITY) {
+                const uint key = nc_ord_key(v);
+                if ((key & pmask) == prefix) {
+                    atomic_inc(&hist[(key >> shift) & 255u]);
+                    my_and &= key;
+                    my_or |= key;
+                }
+            }
+        }
+        atomic_and(&key_and, my_and);
+        atomic_or(&key_or, my_or);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (level == 0) {
+            const int n_fin = work_group_reduce_add((int)hist[lid]);
+            k = min(topk, n_fin);
+            all = (k == n_fin);
+            if (all) break;
+            need = (uint)k;
+        }
+        nc_rs_pick(hist, pick, need);
+        prefix |= pick[0] << shift;
+        pmask |= 0xFFu << shift;
+        need -= pick[1];
+        const uint low = shift ? ((1u << shift) - 1u) : 0u;
+        const int done = ((key_and ^ key_or) & low) == 0u;
+        if (done) prefix |= key_and & low;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (done) break;
+    }
+
+    const uint thr = prefix;
+    const int tie_take = all ? 0 : (int)need;
+    const int seg = (((lim + 15) >> 4) + 15) & ~15;
+    const int t_beg = min(lim, sg * seg), t_end = min(lim, t_beg + seg);
+    int n_gt = 0, n_tie = 0;
+    for (int t = t_beg + lane; t < t_end; t += NC_SG) {
+        const float v = sr[t];
+        if (v > -INFINITY) {
+            const uint key = nc_ord_key(v);
+            n_gt += (all || key > thr);
+            n_tie += (!all && key == thr);
+        }
+    }
+    n_gt = sub_group_reduce_add(n_gt);
+    n_tie = sub_group_reduce_add(n_tie);
+    if (lane == 0) { seg_cnt[0][sg] = n_gt; seg_cnt[1][sg] = n_tie; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int gt_base = 0, tie_base = 0;
+    for (int i = 0; i < sg; ++i) { gt_base += seg_cnt[0][i]; tie_base += seg_cnt[1][i]; }
+    int written = gt_base + min(tie_base, tie_take);
+    for (int t0 = t_beg; t0 < t_end; t0 += NC_SG) {
+        const int t = t0 + lane;
+        int is_gt = 0, is_tie = 0;
+        if (t < t_end) {
+            const float v = sr[t];
+            if (v > -INFINITY) {
+                const uint key = nc_ord_key(v);
+                is_gt = (all || key > thr);
+                is_tie = (!all && key == thr);
+            }
+        }
+        const int tie_rank = tie_base + sub_group_scan_exclusive_add(is_tie);
+        const int take = is_gt || (is_tie && tie_rank < tie_take);
+        const int slot = written + sub_group_scan_exclusive_add(take);
+        if (take) orow[slot] = t;
+        written += sub_group_reduce_add(take);
+        tie_base += sub_group_reduce_add(is_tie);
+    }
+    for (int i = k + lid; i < topk; i += 256) orow[i] = -1;
+}
+
+// Multi-slot exact radix-select top-k: row m selects over its own causal span 0..row_pos[m].
+// Same arithmetic and output as nc_dsa_topk_sorted for that session alone (which the multi-WG radix path matches
+// bit for bit at long context), so a batched row never depends on the other rows' lengths.
+// Grid: (M, 1, 1), Local: (256, 1, 1)
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(NC_SG)))
+kernel void nc_dsa_topk_sorted_slots(
+    global const float* restrict scores,  // [M, score_stride]
+    global int*         restrict out_idx, // [M, topk]
+    global const int*   restrict row_slot,// [M] (< 0 = padding)
+    global const int*   restrict row_pos, // [M]
+    const int score_stride, const int topk
+) {
+    const int m = (int)get_group_id(0);
+    if (row_slot[m] < 0) return;
+    const int lid = (int)get_local_id(0);
+    const int sg = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+
+    const int lim = row_pos[m] + 1;
+    global const float* sr = scores + (long)m * score_stride;
     global int* orow = out_idx + (long)m * topk;
 
     if (lim <= topk) {
@@ -5306,6 +5788,87 @@ kernel void nc_dsa_mqa_attn_fp8_splitk(
     if (h >= n_heads) return;
 
     const int n_steps = is_sparse ? topk : (sp + m + 1);
+    const int i0 = s * 32;
+    const int i1 = min(n_steps, i0 + 32);
+    const long slot = ((long)m * n_heads + h) * n_splits + s;
+    const int d0 = lane * 16;
+
+    if (i0 >= i1) {
+        if (lane == 0) { part_max[slot] = -INFINITY; part_sum[slot] = 0.0f; }
+        return;
+    }
+
+    const int grp = lane >> 3;
+    global const uint4* qp = (global const uint4*)(q_bf16 + (long)m * q_stride + (long)h * 256L + d0);
+    ushort8 qb0 = as_ushort8(qp[0]);
+    ushort8 qb1 = as_ushort8(qp[1]);
+    float8 q0 = (float8)(nc_bf2f(qb0.s0), nc_bf2f(qb0.s1), nc_bf2f(qb0.s2), nc_bf2f(qb0.s3),
+                         nc_bf2f(qb0.s4), nc_bf2f(qb0.s5), nc_bf2f(qb0.s6), nc_bf2f(qb0.s7)) * scale;
+    float8 q1 = (float8)(nc_bf2f(qb1.s0), nc_bf2f(qb1.s1), nc_bf2f(qb1.s2), nc_bf2f(qb1.s3),
+                         nc_bf2f(qb1.s4), nc_bf2f(qb1.s5), nc_bf2f(qb1.s6), nc_bf2f(qb1.s7)) * scale;
+
+    float emax = -INFINITY;
+    float esum = 0.0f;
+    float8 a0 = (float8)(0.0f), a1 = (float8)(0.0f);
+
+    for (int i = i0; i < i1; ++i) {
+        int pos = is_sparse ? topk_idx[(long)m * topk + i] : i;
+        if (pos < 0) continue;
+        global const uchar* row = kv_cache + (long)pos * 528L;
+        global const float* scales = (global const float*)(row + 512);
+        const float ksc = scales[grp] * 256.0f;
+        const uint4 kq = *(global const uint4*)(row + d0);
+        const float8 p = q0 * nc_e4m3_u32x2_to_f8(kq.x, kq.y) + q1 * nc_e4m3_u32x2_to_f8(kq.z, kq.w);
+        const float dot = ((p.s0 + p.s1 + p.s2 + p.s3) + (p.s4 + p.s5 + p.s6 + p.s7)) * ksc;
+        const float score = sub_group_reduce_add(dot);
+
+        const float nmax = fmax(emax, score);
+        const float corr = (emax == -INFINITY) ? 0.0f : exp(emax - nmax);
+        const float pv = exp(score - nmax);
+        esum = esum * corr + pv;
+        emax = nmax;
+
+        const float vsc = scales[2 + grp] * (pv * 256.0f);
+        const uint4 vq = *(global const uint4*)(row + 256 + d0);
+        a0 = a0 * corr + nc_e4m3_u32x2_to_f8(vq.x, vq.y) * vsc;
+        a1 = a1 * corr + nc_e4m3_u32x2_to_f8(vq.z, vq.w) * vsc;
+    }
+
+    if (lane == 0) { part_max[slot] = emax; part_sum[slot] = esum; }
+    global float* dst = part_out + slot * 256L + d0;
+    vstore8(a0, 0, dst);
+    vstore8(a1, 0, dst + 8);
+}
+
+// Multi-slot split-K FlashDecoding for DSA FP8 MQA: row m attends session row_slot[m]'s cache, dense over
+// 0..row_pos[m] or sparse over its own top-k once row_pos[m] + 1 > topk. Same arithmetic as
+// nc_dsa_mqa_attn_fp8_splitk for that session alone. n_splits is the batch maximum: splits past a row's own span
+// write (max = -inf, sum = 0), which nc_dsa_mqa_splitk_reduce skips, so the reduced row is bit-identical to the
+// row reduced with its own n_splits. Grid: (ceil(n_heads / 4), M, n_splits), Local: (64, 1, 1)
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(NC_SG)))
+kernel void nc_dsa_mqa_attn_fp8_splitk_slots(
+    global const ushort* restrict q_bf16,
+    global const ulong*  restrict kv_tab,    // [n_slots] -> slot KV [max_seq, 528]
+    global const int*    restrict topk_idx,  // [M, topk] (read only by sparse rows)
+    global float*        restrict part_max,  // [M, n_heads, n_splits]
+    global float*        restrict part_sum,  // [M, n_heads, n_splits]
+    global float*        restrict part_out,  // [M, n_heads, n_splits, 256]
+    global const int*    restrict row_slot,  // [M] (< 0 = padding)
+    global const int*    restrict row_pos,   // [M]
+    const int n_heads, const int q_stride,
+    const int topk, const int has_indexer, const float scale, const int n_splits
+) {
+    const int h = (int)get_group_id(0) * 4 + (int)get_sub_group_id();
+    const int m = (int)get_group_id(1);
+    const int s = (int)get_group_id(2);
+    const int lane = (int)get_sub_group_local_id();
+    if (h >= n_heads) return;
+
+    const int slot_id = row_slot[m];
+    const int is_sparse = (slot_id >= 0) && has_indexer && (row_pos[m] + 1 > topk);
+    const int n_steps = (slot_id < 0) ? 0 : (is_sparse ? topk : (row_pos[m] + 1));
+    global const uchar* kv_cache = (global const uchar*)kv_tab[max(slot_id, 0)];
     const int i0 = s * 32;
     const int i1 = min(n_steps, i0 + 32);
     const long slot = ((long)m * n_heads + h) * n_splits + s;

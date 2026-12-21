@@ -3771,6 +3771,12 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                 sp("<|message|><atem:function_calls>\n<atem:invoke name=\"");
                 dt(muse_esc_attr(opt.tool_choice_name));
                 sp("\">\n");
+            } else if (!thinking && !opt.tools_json.empty() && opt.tool_choice_mode == "required") {
+                // tool_choice "required" (xe-serve extension), thinking off only: open the recipient header so the
+                // model names one of the declared tools and writes `<name><|message|><atem:function_calls>...`.
+                // The vocabulary merges "=user" and "=self", so after the bare "=" token neither is reachable.
+                // With thinking on that would also cut the to=self reasoning block, so that prompt stays as it was.
+                sp(" to=");
             } else if (!thinking && opt.tools_json.empty() && opt.tool_choice_mode != "required") {
                 sp(" to=user<|message|>");
             }
@@ -4325,6 +4331,7 @@ std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family,
         if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
             return "<atem:function_calls>\n<atem:invoke name=\"" + muse_esc_attr(opt.tool_choice_name) + "\">\n";
         }
+        // "required" (thinking off) only opens the recipient header in the prompt; the whole call body is generated.
         return "";
     }
     if (model_family == "nemochonk" || model_family == "nemochonk_text" ||
@@ -4744,6 +4751,14 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_muse_glimmer(int32_t /*id*/, c
             const size_t to_pos = hdr.rfind("to=");
             if (to_pos != std::string::npos) {
                 recipient = py_strip(hdr.substr(to_pos + 3));
+            } else {
+                // A prompt that already ends with " to=" (tool_choice "required") leaves only the bare recipient
+                // in the generated header, e.g. "get_weather" or "self".
+                const std::string bare = py_strip(hdr);
+                if (!bare.empty() && bare.find("<|") == std::string::npos &&
+                    bare.find_first_of(" \t\r\n") == std::string::npos) {
+                    recipient = bare;
+                }
             }
             if (recipient == "self") {
                 muse_state_ = MuseState::BodySelf;
