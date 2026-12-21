@@ -2036,6 +2036,19 @@ static int chat_system_prefix_tokens(const Tokenizer& tok, const std::string& mo
     return encode_prefix_n(n_sys);
 }
 
+// Token length of the template-owned tool-definition preamble (Anthropic render order starts with
+// tools). It only counts when the zero-message rendering is an exact token prefix of this request.
+static int chat_tools_prefix_tokens(const Tokenizer& tok, const std::string& model_family,
+                                    const ChatTemplateOptions& opt, const std::vector<int32_t>& full_ids) {
+    if (opt.tools_json.empty()) return 0;
+    ChatTemplateOptions head_opt = opt;
+    head_opt.add_generation_prompt = false;
+    const std::vector<int32_t> head = tok.encode_chat(model_family, {}, head_opt);
+    if (head.empty() || head.size() >= full_ids.size()) return 0;
+    if (std::memcmp(head.data(), full_ids.data(), head.size() * sizeof(int32_t)) != 0) return 0;
+    return (int)head.size();
+}
+
 // Validates an OpenAI-shaped body and renders its prompt. All failures are client errors (HTTP 400).
 // `count_only` stops once the prompt is rendered (token counting needs no generation limits).
 struct StructuredVocabCache {
@@ -2176,10 +2189,17 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                 return false;
             }
         }
-        int explicit_bp = -1;
-        if (jbody.has("_xe_cache_breakpoint_msg_idx") && jbody.at("_xe_cache_breakpoint_msg_idx").type == JsonVal::Number) {
-            explicit_bp = (int)jbody.at("_xe_cache_breakpoint_msg_idx").as_int(-1);
+        std::vector<int> explicit_bps;
+        if (jbody.has("_xe_cache_breakpoints_msg_idx") && jbody.at("_xe_cache_breakpoints_msg_idx").type == JsonVal::Array) {
+            for (const auto& v : jbody.at("_xe_cache_breakpoints_msg_idx").arr) {
+                if (v.type == JsonVal::Number && explicit_bps.size() < 4) explicit_bps.push_back((int)v.as_int(0));
+            }
+        } else if (jbody.has("_xe_cache_breakpoint_msg_idx") &&
+                   jbody.at("_xe_cache_breakpoint_msg_idx").type == JsonVal::Number) {
+            explicit_bps.push_back((int)jbody.at("_xe_cache_breakpoint_msg_idx").as_int(-1));
         }
+        greq.cache_control_present = !explicit_bps.empty();
+        const int explicit_bp = explicit_bps.empty() ? -2 : explicit_bps.front();
         size_t n_sys = 0;
         while (n_sys < msgs.size() && (msgs[n_sys].role == "system" || msgs[n_sys].role == "developer")) ++n_sys;
         const size_t desired_prefix_msgs =
@@ -2190,11 +2210,14 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             int prefix_tokens = 0;
             greq.prompt_ids = tok.encode_chat_with_prefix(cfg.model_family, msgs, p.chat_opt,
                                                           desired_prefix_msgs, &prefix_tokens, reuse);
-            if (prefix_tokens == 0 && explicit_bp >= 0 && (size_t)(explicit_bp + 1) < msgs.size() && n_sys > 0 &&
-                n_sys != (size_t)(explicit_bp + 1)) {
+            if (explicit_bp == -1) {
+                prefix_tokens = chat_tools_prefix_tokens(tok, cfg.model_family, p.chat_opt, greq.prompt_ids);
+            }
+            if (prefix_tokens == 0 && !explicit_bps.empty() && n_sys > 0) {
                 prefix_tokens = chat_system_prefix_tokens(tok, cfg.model_family, msgs, p.chat_opt, greq.prompt_ids, -1);
             }
             greq.system_prefix_tokens = prefix_tokens;
+            if (!greq.cache_read_tokens) greq.cache_read_tokens = std::make_shared<std::atomic<int>>(-1);
         } catch (const std::invalid_argument& ex) {
             e.message = ex.what();
             return false;
@@ -2535,6 +2558,22 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     if (stop_filter.stopped()) r.matched_stop = stop_filter.matched();
     if (r.stats.prompt_tokens <= 0) r.stats.prompt_tokens = (int)p.greq.prompt_ids.size();
     return r;
+}
+
+// Anthropic cache accounting for pinned breakpoint #0 is explicit: ordinary prefix reuse inside the
+// engine is invisible to clients unless the request carried cache_control breakpoints. `system_prefix_tokens`
+// is the token position of that breakpoint when cache_control was present (despite the historical field name).
+// clients unless the request carried cache_control breakpoints.
+static int anthropic_cache_read_tokens(const PreparedChat& prep, int prompt_tokens, int cached_tokens) {
+    if (!prep.greq.cache_control_present) return 0;
+    return std::max(0, std::min(cached_tokens, prompt_tokens));
+}
+
+static int anthropic_cache_creation_tokens(const HttpServerConfig& cfg, const PreparedChat& prep,
+                                           int prompt_tokens, int cached_tokens) {
+    if (!cfg.prefix_cache || !prep.greq.cache_control_present) return 0;
+    const int boundary = std::max(0, std::min(prep.greq.system_prefix_tokens, prompt_tokens));
+    return std::max(0, boundary - anthropic_cache_read_tokens(prep, prompt_tokens, cached_tokens));
 }
 
 xe2::proto::UsageCounts usage_from(const GenerateStats& st) {
@@ -3206,12 +3245,25 @@ int run_openai_http_server(
                     if (cfg.max_concurrent <= 1) prep.greq.on_start();
                 }
 
+                bool message_start_sent = false;
+                const int anthropic_prompt_tokens = (int)prep.greq.prompt_ids.size();
+                auto resolved_cache_read = [&]() -> int {
+                    if (!prep.greq.cache_read_tokens) return 0;
+                    return prep.greq.cache_read_tokens->load(std::memory_order_acquire);
+                };
+                auto send_message_start = [&](int cached_override = -1) -> bool {
+                    if (!stream || message_start_sent) return true;
+                    const int raw_cached = cached_override >= 0 ? cached_override : resolved_cache_read();
+                    const int cached = anthropic_cache_read_tokens(prep, anthropic_prompt_tokens, raw_cached);
+                    const int created = anthropic_cache_creation_tokens(cfg, prep, anthropic_prompt_tokens, raw_cached);
+                    message_start_sent = true;
+                    return send_str(cfd, asm_msg.start(anthropic_prompt_tokens, cached, created));
+                };
                 if (stream) {
                     if (!send_sse_headers(cfd, cfg.cors_origin,
-                                          build_context_headers(compute_context_budget(cfg), (int)prep.greq.prompt_ids.size())))
+                                          build_context_headers(compute_context_budget(cfg), anthropic_prompt_tokens)))
                         return;
                     sse_started = true;
-                    if (!send_str(cfd, asm_msg.start((int)prep.greq.prompt_ids.size()))) return;
                 }
                 xe2::HttpSseHeartbeat heartbeat(cfd, heartbeat_interval,
                                                 xe2::anthropic::MessageAssembler::ping_event());
@@ -3222,7 +3274,10 @@ int run_openai_http_server(
                 }
                 auto send_ev = [&](const std::string& ev) -> bool {
                     if (!stream || ev.empty()) return true;
-                    return heartbeat.write([&] { return send_str(cfd, ev); });
+                    return heartbeat.write([&] {
+                        if (!send_message_start()) return false;
+                        return send_str(cfd, ev);
+                    });
                 };
                 GenSink sink;
                 sink.on_reasoning = [&](const std::string& st) { return send_ev(asm_msg.thinking(st)); };
@@ -3235,19 +3290,27 @@ int run_openai_http_server(
                 heartbeat.stop();
                 if (gen.failed) {
                     note_failure(gen.error);
-                    if (stream) send_str(cfd, xe2::anthropic::MessageAssembler::error_event("api_error", gen.error));
-                    else send_anthropic_error(cfd, 500, gen.error, cfg.cors_origin);
+                    if (stream) {
+                        if (!send_message_start(gen.stats.cached_tokens)) return;
+                        send_str(cfd, xe2::anthropic::MessageAssembler::error_event("api_error", gen.error));
+                    } else {
+                        send_anthropic_error(cfd, 500, gen.error, cfg.cors_origin);
+                    }
                     return;
                 }
                 metrics->record(gen.stats);
                 prep.greq.on_start = {};
                 metric_request.reset();
                 if (gen.client_disconnected) return;
-                const xe2::proto::UsageCounts usage = usage_from(gen.stats);
+                xe2::proto::UsageCounts usage = usage_from(gen.stats);
+                usage.cache_creation_tokens = anthropic_cache_creation_tokens(
+                    cfg, prep, usage.prompt_tokens, usage.cached_tokens);
+                usage.cached_tokens = anthropic_cache_read_tokens(prep, usage.prompt_tokens, usage.cached_tokens);
                 const std::string stop_reason = xe2::anthropic::stop_reason_for(
                     gen.stats.finish_reason, asm_msg.tool_call_count() > 0, !gen.matched_stop.empty());
                 const std::string stop_seq = (stop_reason == "stop_sequence") ? gen.matched_stop : std::string();
                 if (stream) {
+                    if (!send_message_start(usage.cached_tokens)) return;
                     send_str(cfd, asm_msg.finish(stop_reason, stop_seq, usage));
                 } else {
                     reused = send_http_json(cfd, 200, "OK", asm_msg.message_json(stop_reason, stop_seq, usage),

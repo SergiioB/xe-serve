@@ -29,7 +29,12 @@ static const uint8_t kExpectedRgb[12] = {
     0, 0, 255,   255, 255, 0
 };
 
-int main() {
+int main(int argc, char** argv) {
+    const bool require_libwebp = argc == 2 && std::strcmp(argv[1], "--require-libwebp") == 0;
+    if (argc != 1 && !require_libwebp) {
+        std::fprintf(stderr, "Usage: %s [--require-libwebp]\n", argv[0]);
+        return 2;
+    }
     std::printf("test_webp_dynload_cpu\n");
 
     // 1. Magic-byte detection.
@@ -133,6 +138,7 @@ int main() {
         } else {
             CHECK(!ok_rgb);
             CHECK(err == xe2::webp::missing_libwebp_message());
+            CHECK(!require_libwebp);
             std::printf("  (libwebp absent: clean diagnostic verified)\n");
         }
     }

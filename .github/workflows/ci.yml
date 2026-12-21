@@ -14,6 +14,23 @@ env:
   CCACHE_COMPRESS: "1"
 
 jobs:
+  runtime-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build the release image's runtime dependencies
+        run: docker build --progress=plain --target runtime-deps -t xe-serve:runtime-smoke .
+
+      - name: Decode a WebP fixture with the runtime image
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror tests/test_webp_dynload_cpu.cpp \
+            -o "$RUNNER_TEMP/webp-smoke" -pthread -ldl
+          docker run --rm --network none \
+            --mount "type=bind,source=$RUNNER_TEMP/webp-smoke,target=/webp-smoke,readonly" \
+            --entrypoint /webp-smoke xe-serve:runtime-smoke --require-libwebp
+
   static-and-cpu:
     runs-on: ubuntu-latest
     steps:

@@ -432,6 +432,70 @@ void test_check_turn_proto_and_independence() {
     check(guard.observe("outside", first_order).has_value(), "the independent streaming run still trips normally");
 }
 
+void test_oscillation_detection() {
+    using xe2::ToolLoopGuard;
+    const std::string a = R"({"path":"src/main.cpp"})";
+    const std::string b = R"({"path":"src/http_server.cpp"})";
+    const std::string c = R"({"path":"src/tokenizer.cpp"})";
+
+    // Same-turn A->B->A->B->A->B oscillation trips at 2 * threshold_ calls.
+    {
+        ToolLoopGuard guard(3);
+        check(!guard.observe("read_file", a), "osc stream 1 (A)");
+        check(!guard.observe("edit_file", b), "osc stream 2 (B)");
+        check(!guard.observe("read_file", a), "osc stream 3 (A)");
+        check(!guard.observe("edit_file", b), "osc stream 4 (B)");
+        check(!guard.observe("read_file", a), "osc stream 5 (A)");
+        const auto trig = guard.observe("edit_file", b);
+        check(trig && trig->reason == ToolLoopGuard::Reason::Oscillation &&
+                  trig->repeats == 3 && trig->calls_per_turn == 6 &&
+                  trig->finish_reason == "tool_loop",
+              "same-turn A->B->A->B->A->B trips with Oscillation at 6 calls");
+    }
+
+    // A non-alternating third tool resets the oscillation window.
+    {
+        ToolLoopGuard guard(3);
+        (void)guard.observe("read_file", a);
+        (void)guard.observe("edit_file", b);
+        (void)guard.observe("read_file", a);
+        (void)guard.observe("edit_file", b);
+        check(!guard.observe("search", c), "third tool breaks A->B oscillation");
+        check(!guard.observe("read_file", a), "post-break call does not trip");
+    }
+
+    // Cross-turn history A->B->A->B->A->B trips with Oscillation.
+    {
+        ToolLoopGuard guard(3);
+        std::vector<ChatMessage> history;
+        for (int i = 0; i < 3; ++i) {
+            append_turn(history, {chat_call("ra_" + std::to_string(i), "read_file", a)}, {"content A"});
+            append_turn(history, {chat_call("eb_" + std::to_string(i), "edit_file", b)}, {"ok B"});
+        }
+        const auto trig = guard.check_history(as_span(history));
+        check(trig && trig->reason == ToolLoopGuard::Reason::Oscillation &&
+                  trig->repeats == 3 && trig->calls_per_turn == 1,
+              "history A->B->A->B->A->B trips with Oscillation");
+
+        // Removing one turn keeps it below threshold.
+        history.pop_back();
+        history.pop_back();
+        check(!guard.check_history(as_span(history)), "5 alternating turns do not trip threshold 3");
+    }
+
+    // Malformed call resets streaming oscillation state cleanly.
+    {
+        ToolLoopGuard guard(3);
+        (void)guard.observe("read_file", a);
+        (void)guard.observe("edit_file", b);
+        (void)guard.observe("read_file", a);
+        (void)guard.observe("edit_file", b);
+        check(!guard.observe("read_file", "{"), "malformed call resets oscillation state");
+        check(!guard.observe("read_file", a), "after malformed barrier A");
+        check(!guard.observe("edit_file", b), "after malformed barrier B does not trip");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -441,6 +505,7 @@ int main() {
     test_parallel_multiset_and_breaks();
     test_history_resets_and_malformed();
     test_check_turn_proto_and_independence();
+    test_oscillation_detection();
     std::printf("tool_loop_guard: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -120,6 +120,40 @@ int main() {
         assert(!contains_arg(plan.applied_args, "--moe-cpu-cold"));
     }
 
+    // 6. Qwen3.8-Flash-Next 180B flows through the same policy: EP on homogeneous 2x B70,
+    //    with explicit user topology still taking precedence.
+    {
+        Topology t;
+        t.gpu.count = 2;
+        t.gpu.vram_bytes = 32ULL << 30;
+        t.mem.total = 64ULL << 30;
+        ModelProfile m;
+        m.model_type = "qwen4_exp";
+        m.format = ModelFormat::Exl3Mul1;
+        m.moe = true;
+        m.expert_offload = true;
+        m.weights_bytes = 44ULL << 30;
+        m.routed_expert_bytes = 37906317312ULL;
+        m.ngram_sidecar_bytes = 19840121896ULL;
+        m.embedded_mtp = true;
+        const Decision cold = resolve_cpu_cold(CpuColdRequest::Off, t, m);
+        const Recommendation rec = recommend(t, m, cold);
+        const AutoPlan plan = plan_from_recommendation(rec, {"xe-serve", "run", "--model", "/models/q38"});
+        assert(plan.profile == "qwen38-flashnext-180b-2gpu-ep");
+        assert(contains_pair(plan.applied_args, "--ep", "2"));
+        assert(contains_pair(plan.applied_args, "--devices", "all"));
+        assert(contains_pair(plan.applied_args, "--ngram-residency", "nvme"));
+        assert(contains_pair(plan.applied_args, "--kv-quant", "k8v4"));
+        assert(contains_pair(plan.applied_args, "--mtp-k", "2"));
+        const AutoPlan override_plan = plan_from_recommendation(
+            rec, {"xe-serve", "run", "--model", "/models/q38", "--pp", "auto"});
+        assert(!contains_arg(override_plan.applied_args, "--ep"));
+        assert(!contains_arg(override_plan.applied_args, "--devices"));
+        const AutoPlan no_mtp_plan = plan_from_recommendation(
+            rec, {"xe-serve", "run", "--model", "/models/q38", "--no-mtp"});
+        assert(!contains_arg(no_mtp_plan.applied_args, "--mtp-k"));
+    }
+
     std::printf("test_auto_profile_cpu: ALL PASS\n");
     return 0;
 }
