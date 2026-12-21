@@ -68,10 +68,10 @@ struct Exl3DecSk {
     void* strip = nullptr;
     ze_kernel_handle_t pair_dec = nullptr;
     ze_kernel_handle_t pair_rot = nullptr, pair_sk = nullptr, pair_reduce = nullptr;
-    ze_kernel_handle_t pair_rot_asum = nullptr, pair_rot_asum_mwg = nullptr, pair_dec_b8 = nullptr;
+    ze_kernel_handle_t pair_rot_asum = nullptr, pair_rot_asum_mwg = nullptr, pair_dec_b8 = nullptr, pair_dec_b8_m32 = nullptr;
     ze_kernel_handle_t pair_sk_rot_b8 = nullptr, sh_sk_silu_down_b8 = nullptr;
     ze_kernel_handle_t lmhead_b12_ha = nullptr, sk_b8_ha = nullptr;
-    void* pair_asum = nullptr;                                     // [3, 16, 64] FP32 partial row sums (12 KiB)
+    void* pair_asum = nullptr;                                     // [3, 32, 64] FP32 partial row sums (24 KiB)
     bool pair_b8_enabled = false;
     bool sh_b8_fused_enabled = false;
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> pass1{};  // exl3_mul1_dense_dec_sk_b4 .. b16
@@ -103,6 +103,7 @@ inline Exl3DecSk exl3_dec_sk_load(L0Runtime& l0, ze_module_handle_t mod_decode12
     s.pair_rot_asum = l0.try_get_kernel(mod_decode128, "exl3_pair_rot_asum");
     s.pair_rot_asum_mwg = l0.try_get_kernel(mod_decode128, "exl3_pair_rot_asum_mwg");
     s.pair_dec_b8 = l0.try_get_kernel(mod_decode128, "exl3_pair_dec_b8");
+    s.pair_dec_b8_m32 = l0.try_get_kernel(mod_decode128, "exl3_pair_dec_b8_m32");
     s.pair_sk_rot_b8 = l0.try_get_kernel(mod_decode128, "exl3_pair_sk_rot_b8");
     s.sh_sk_silu_down_b8 = l0.try_get_kernel(mod_decode128, "exl3_sh_sk_silu_down_b8");
     s.lmhead_b12_ha = l0.try_get_kernel(mod_decode128, "exl3_mul1_lmhead_dec_b12_ha");
@@ -110,7 +111,7 @@ inline Exl3DecSk exl3_dec_sk_load(L0Runtime& l0, ze_module_handle_t mod_decode12
     const char* no_pair_b8 = std::getenv("XE_EXL3_NO_PAIR_B8");
     const bool disable_pair_b8 = (no_pair_b8 != nullptr && std::string(no_pair_b8) == "1");
     if (!disable_pair_b8 && s.pair_rot_asum != nullptr && s.pair_rot_asum_mwg != nullptr && s.pair_dec_b8 != nullptr) {
-        s.pair_asum = l0.alloc_device(3u * 16u * (size_t)kExl3AsumPartStride * sizeof(float), 64);
+        s.pair_asum = l0.alloc_device(3u * 32u * (size_t)kExl3AsumPartStride * sizeof(float), 64);
         s.pair_b8_enabled = true;
     }
     const char* no_sh_fuse = std::getenv("XE_NO_EXL3_SH_FUSE");
@@ -171,7 +172,10 @@ inline bool exl3_pair_b8_launch(L0Runtime& l0, const Exl3DecSk& s, const Q4Exl3P
                                 const void* x, void* a_f16, size_t a_f16_bytes, void* out_a, void* out_b,
                                 int M, int apply_h128 = 1, bool cat_out = false,
                                 const Q4Exl3Part* c = nullptr, void* out_c = nullptr) {
-    if (!s.pair_b8_enabled || s.pair_rot_asum_mwg == nullptr || M < 1 || M > 16 || a_f16 == nullptr) return false;
+    static const bool no_pair_m32 = (std::getenv("XE_NO_EXL3_PAIR_M32") != nullptr &&
+                                       std::string(std::getenv("XE_NO_EXL3_PAIR_M32")) == "1");
+    const int max_m = (!no_pair_m32 && s.pair_dec_b8_m32 != nullptr) ? 32 : 16;
+    if (!s.pair_b8_enabled || s.pair_rot_asum_mwg == nullptr || M < 1 || M > max_m || a_f16 == nullptr) return false;
     if (a.bits2 != 8 || a.K <= 0 || (a.K % 128) != 0 || a.N <= 0 || (a.N % 128) != 0) return false;
     const bool has_b = (b != nullptr);
     const bool has_c = (c != nullptr);
@@ -200,7 +204,8 @@ inline bool exl3_pair_b8_launch(L0Runtime& l0, const Exl3DecSk& s, const Q4Exl3P
     const int n_part = exl3_rot_asum_n_part(a.K);
     l0.launch(s.pair_rot_asum_mwg, (uint32_t)n_part, (uint32_t)M, (uint32_t)n_proj, 16u, 1u, 1u,
               x, a.suh, suh1, suh2, a_f16, s.pair_asum, M, a.K);
-    l0.launch(s.pair_dec_b8, (uint32_t)((a.N + n1 + n2) / 128), 1u, 1u, 512u, 1u, 1u,
+    ze_kernel_handle_t k_pair = (M > 16) ? s.pair_dec_b8_m32 : s.pair_dec_b8;
+    l0.launch(k_pair, (uint32_t)((a.N + n1 + n2) / 128), 1u, 1u, 512u, 1u, 1u,
               a_f16, s.pair_asum, a.w_pack, w1, w2, a.svh, svh1, svh2, out_a, o1, o2,
               M, a.N, n1, n2, a.K, apply_h128, (has_b && cat_out) ? 1 : 0, n_part);
     return true;

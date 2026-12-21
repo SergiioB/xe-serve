@@ -124,13 +124,14 @@ TARGETS = [
     # 145 = 144 + 1 (qwen4_qsa_sparse_attn_stage1_i8_fast cooperative GQA + 16-tok double-buffered decode).
     # 147 = 145 + 2 (qwen4_qsa_sparse_attn_stage1_g12 & qwen4_qsa_sparse_attn_stage1_i8_fast_g12).
     # 152 = 147 + 5 (qwen4_ep_* pure Expert Parallelism helpers).
+    # 156 = 154 + 2 (qwen4_bf16_gemv_s8_b32, qwen4_bf16_gemv_s16_b32 single-pass M=17..32 GEMV).
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     152, True, None),
-    # 133 = 132 + 1 (qwen4_router_gemv_topk10_e512_m8 for M=5..8 verify).
+     156, True, None),
+    # 137 = 135 + 2 (qwen4_bf16_gemv_s8_b32, qwen4_bf16_gemv_s16_b32).
     ("qwen4_ops_decode128", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_OPS_DECODE128_ONLY",
-     133, False, (
+     137, False, (
          "qwen4_embed_", "qwen4_hc_combine", "qwen4_hc_silu", "qwen4_hc_up_gate",
          "qwen4_hc_comb_norm_", "qwen4_hc_down_silu_", "qwen4_hc_up_mix_", "qwen4_hc_lr_actq8", "qwen4_hc_down_i8_vnni_dec", "qwen4_hc_up_i8_vnni_dec", "qwen4_lm_head_actq8", "qwen4_lm_head_i8_vnni_dpas",
          "qwen4_bf16_gemv", "qwen4_ple_",
@@ -204,12 +205,14 @@ TARGETS = [
      62, False, ("dsv41_",)),
     # W8A16 INT8 tiers (XeBit4.9 / 5.5 / 6.2 / 8.3): one source, two GRF budgets. The prefill GEMMs are
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
+    # 55 = 53 + 2 (qwen4_hc_down_w8g32_dec_sk4_m32, qwen4_hc_up_w8g32_dec_fast_sk4_m32).
     ("qwen4_i8_tiers", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread -ze-opt-large-register-file",
-     53, True, None),
+     55, True, None),
+    # 41 = 39 + 2 (qwen4_hc_down_w8g32_dec_sk4_m32, qwen4_hc_up_w8g32_dec_fast_sk4_m32).
     ("qwen4_i8_tiers_decode128", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_I8_TIERS_DECODE128_ONLY",
-     39, False, (
+     41, False, (
          "qwen4_i8_g128_decode", "qwen4_i8_row_decode", "qwen4_i8_row_decode_nosplit", "qwen4_i8_row_decode_pf",
          "qwen4_i8_moe_decode", "qwen4_i8_silu_mul_had128", "qwen4_i8_silu_had128_row_decode", "qwen4_i8_lm_head_row_w8a16",
          "qwen4_silu_mul_fwht128_actq",
@@ -222,9 +225,10 @@ TARGETS = [
      )),
     # Batched multi-slot pointer-table decode (kernels/qwen4_multislot.cl): one launch per step for all
     # concurrent slots. Pure 128-GRF decode kernels, so every kernel is on the all-kernel 0-spill gate.
+    # 22 = 21 + 1 (qwen4_ms_ple_conv_add_bf16 for slot-agnostic multi-slot decode graphs).
     ("qwen4_multislot", "qwen4_multislot.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     21, True, None),
+     22, True, None),
     # EXL3 MUL1 (qwen4_exl3.cl), 149 executable entries excluding the optional symbol table stub.
     # Dense: 10 decode + 12 Split-K (10 partial, 2 reduce) + 16 prefill, plus 4 LM-head projections.
     # MoE: 17 decode + 70 prefill + 7 pre32, including DeepSeek expert-slab kernels.
@@ -233,10 +237,10 @@ TARGETS = [
     ("qwen4_exl3", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
      157, True, None),
-    # 81 = 79 (#310) + 2 (exl3_pair_sk_rot_b8 + exl3_sh_sk_silu_down_b8 fused 2-launch shared-expert EXL3 b8).
+    # 82 = 81 + 1 (exl3_pair_dec_b8_m32 inside EXL3_DECODE128_ONLY).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     81, False, (
+     82, False, (
          "exl3_pair_", "exl3_sh_",
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",

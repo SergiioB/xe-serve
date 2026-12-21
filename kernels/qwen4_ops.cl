@@ -2481,6 +2481,136 @@ DEFINE_Q4_BF16_GEMV_FAST(qwen4_bf16_gemv_s16_m6, 6, 16)
 DEFINE_Q4_BF16_GEMV_FAST(qwen4_bf16_gemv_s16_m7, 7, 16)
 DEFINE_Q4_BF16_GEMV_FAST(qwen4_bf16_gemv_s16_m8, 8, 16)
 
+// M=9..16 single-pass BF16 GEMV (exact M=1 K-split order, reads W once for all M rows).
+// Eliminates 2x-4x redundant weight reads on MoE routers, GDN in_proj_ab, and QSA idx_qk.
+#define DEFINE_Q4_BF16_GEMV_FAST_M16(NAME, NSG) \
+__attribute__((intel_reqd_sub_group_size(16))) \
+kernel void NAME( \
+    global const ushort* restrict X, \
+    global const ushort* restrict W, \
+    global ushort*       restrict Y, \
+    const int M, \
+    const int N, \
+    const int K \
+) { \
+    const int col  = (int)get_group_id(0); \
+    const int sg   = (int)get_sub_group_id(); \
+    const int lane = (int)get_sub_group_local_id(); \
+    if (col >= N) return; \
+    local float slm[NSG][16]; \
+    global const ushort* wr = W + (long)col * K; \
+    float acc[16]; \
+    _Pragma("unroll") for (int m = 0; m < 16; ++m) acc[m] = 0.0f; \
+    for (int k = sg * 128; k < K; k += (NSG * 128)) { \
+        ushort8 wv = intel_sub_group_block_read_us8(wr + k); \
+        float w0 = intel_convert_as_bfloat16_float(wv.s0); \
+        float w1 = intel_convert_as_bfloat16_float(wv.s1); \
+        float w2 = intel_convert_as_bfloat16_float(wv.s2); \
+        float w3 = intel_convert_as_bfloat16_float(wv.s3); \
+        float w4 = intel_convert_as_bfloat16_float(wv.s4); \
+        float w5 = intel_convert_as_bfloat16_float(wv.s5); \
+        float w6 = intel_convert_as_bfloat16_float(wv.s6); \
+        float w7 = intel_convert_as_bfloat16_float(wv.s7); \
+        _Pragma("unroll") for (int m = 0; m < 16; ++m) { \
+            if (m < M) { \
+                ushort8 xv = intel_sub_group_block_read_us8(X + (long)m * K + k); \
+                float a = acc[m]; \
+                a = fma(intel_convert_as_bfloat16_float(xv.s0), w0, a); \
+                a = fma(intel_convert_as_bfloat16_float(xv.s1), w1, a); \
+                a = fma(intel_convert_as_bfloat16_float(xv.s2), w2, a); \
+                a = fma(intel_convert_as_bfloat16_float(xv.s3), w3, a); \
+                a = fma(intel_convert_as_bfloat16_float(xv.s4), w4, a); \
+                a = fma(intel_convert_as_bfloat16_float(xv.s5), w5, a); \
+                a = fma(intel_convert_as_bfloat16_float(xv.s6), w6, a); \
+                a = fma(intel_convert_as_bfloat16_float(xv.s7), w7, a); \
+                acc[m] = a; \
+            } \
+        } \
+    } \
+    _Pragma("unroll") for (int m = 0; m < 16; ++m) { \
+        if (m < M) { \
+            float r = sub_group_reduce_add(acc[m]); \
+            if (lane == 0) slm[sg][m] = r; \
+        } \
+    } \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    if (sg == 0 && lane < M) { \
+        float sum = 0.0f; \
+        _Pragma("unroll") for (int s = 0; s < NSG; ++s) sum += slm[s][lane]; \
+        Y[(long)lane * N + col] = intel_convert_bfloat16_as_ushort(sum); \
+    } \
+}
+
+DEFINE_Q4_BF16_GEMV_FAST_M16(qwen4_bf16_gemv_s8_b16, 8)
+DEFINE_Q4_BF16_GEMV_FAST_M16(qwen4_bf16_gemv_s16_b16, 16)
+
+// M=17..32 single-pass BF16 GEMV (exact M=1 K-split order, reads W once for all M rows).
+#define DEFINE_Q4_BF16_GEMV_FAST_M32(NAME, NSG) \
+__attribute__((intel_reqd_sub_group_size(16))) \
+kernel void NAME( \
+    global const ushort* restrict X, \
+    global const ushort* restrict W, \
+    global ushort*       restrict Y, \
+    const int M, \
+    const int N, \
+    const int K \
+) { \
+    const int col  = (int)get_group_id(0); \
+    const int sg   = (int)get_sub_group_id(); \
+    const int lane = (int)get_sub_group_local_id(); \
+    if (col >= N) return; \
+    local float slm[NSG][32]; \
+    global const ushort* wr = W + (long)col * K; \
+    float acc[32]; \
+    _Pragma("unroll") for (int m = 0; m < 32; ++m) acc[m] = 0.0f; \
+    for (int k = sg * 128; k < K; k += (NSG * 128)) { \
+        ushort8 wv = intel_sub_group_block_read_us8(wr + k); \
+        float w0 = intel_convert_as_bfloat16_float(wv.s0); \
+        float w1 = intel_convert_as_bfloat16_float(wv.s1); \
+        float w2 = intel_convert_as_bfloat16_float(wv.s2); \
+        float w3 = intel_convert_as_bfloat16_float(wv.s3); \
+        float w4 = intel_convert_as_bfloat16_float(wv.s4); \
+        float w5 = intel_convert_as_bfloat16_float(wv.s5); \
+        float w6 = intel_convert_as_bfloat16_float(wv.s6); \
+        float w7 = intel_convert_as_bfloat16_float(wv.s7); \
+        _Pragma("unroll") for (int m = 0; m < 32; ++m) { \
+            if (m < M) { \
+                ushort8 xv = intel_sub_group_block_read_us8(X + (long)m * K + k); \
+                float a = acc[m]; \
+                a = fma(intel_convert_as_bfloat16_float(xv.s0), w0, a); \
+                a = fma(intel_convert_as_bfloat16_float(xv.s1), w1, a); \
+                a = fma(intel_convert_as_bfloat16_float(xv.s2), w2, a); \
+                a = fma(intel_convert_as_bfloat16_float(xv.s3), w3, a); \
+                a = fma(intel_convert_as_bfloat16_float(xv.s4), w4, a); \
+                a = fma(intel_convert_as_bfloat16_float(xv.s5), w5, a); \
+                a = fma(intel_convert_as_bfloat16_float(xv.s6), w6, a); \
+                a = fma(intel_convert_as_bfloat16_float(xv.s7), w7, a); \
+                acc[m] = a; \
+            } \
+        } \
+    } \
+    _Pragma("unroll") for (int m = 0; m < 32; ++m) { \
+        if (m < M) { \
+            float r = sub_group_reduce_add(acc[m]); \
+            if (lane == 0) slm[sg][m] = r; \
+        } \
+    } \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    if (sg == 0) { \
+        for (int base = 0; base < 32; base += 16) { \
+            const int r = base + lane; \
+            if (r < M) { \
+                float sum = 0.0f; \
+                _Pragma("unroll") for (int s = 0; s < NSG; ++s) sum += slm[s][r]; \
+                Y[(long)r * N + col] = intel_convert_bfloat16_as_ushort(sum); \
+            } \
+        } \
+    } \
+}
+
+DEFINE_Q4_BF16_GEMV_FAST_M32(qwen4_bf16_gemv_s8_b32, 8)
+DEFINE_Q4_BF16_GEMV_FAST_M32(qwen4_bf16_gemv_s16_b32, 16)
+
 // 11b. Fast MoE Router Top-8 from precomputed BF16 logits [M, 256] + vectorized Shared Gate
 //      Grid: (M, 1, 1), Local: (256, 1, 1)
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -4440,7 +4570,19 @@ kernel void qwen4_hc_comb_norm_actq8_inj_ar_bf16(
         for (int dst = 0; dst < tp; ++dst) {
             if (dst == rank) continue;
             global uint4* pdst = (global uint4*)(((global ushort*)(uintptr_t)peer_bufs[dst]) + dst_off);
-            for (int v = lid; v < n_all; v += lsz) pdst[v] = src_all[v];
+            int v = lid;
+            const int step4 = lsz * 4;
+            for (; v + lsz * 3 < n_all; v += step4) {
+                const uint4 u0 = src_all[v];
+                const uint4 u1 = src_all[v + lsz];
+                const uint4 u2 = src_all[v + lsz * 2];
+                const uint4 u3 = src_all[v + lsz * 3];
+                pdst[v] = u0;
+                pdst[v + lsz] = u1;
+                pdst[v + lsz * 2] = u2;
+                pdst[v + lsz * 3] = u3;
+            }
+            for (; v < n_all; v += lsz) pdst[v] = src_all[v];
         }
         work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_all_svm_devices);
         if (lid == 0) q4_tp_p2p_publish(peer_flags, rank, tp, ep, posted_flag);

@@ -515,10 +515,12 @@ public:
     ze_kernel_handle_t k_hc_up_w8a8_pre_       = nullptr; // qwen4_hc_up_w8a8_pre (opt-in XE_HC_W8A8 prefill HC)
     ze_kernel_handle_t k_hc_down_w8g32_dec_sk4_      = nullptr; // qwen4_hc_down_w8g32_dec_sk4 (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_down_w8g32_dec_sk4_m16_  = nullptr; // qwen4_hc_down_w8g32_dec_sk4_m16 (128-GRF, 0-spill)
+    ze_kernel_handle_t k_hc_down_w8g32_dec_sk4_m32_  = nullptr; // qwen4_hc_down_w8g32_dec_sk4_m32 (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_down_w8g32_dec_sk8_      = nullptr; // qwen4_hc_down_w8g32_dec_sk8 (128-GRF, 0-spill, exact 5 WGs/core at K=10240)
     ze_kernel_handle_t k_hc_up_w8g32_dec_fast_sk4_m1_  = nullptr; // qwen4_hc_up_w8g32_dec_fast_sk4_m1 (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_up_w8g32_dec_fast_sk4_m8_  = nullptr; // qwen4_hc_up_w8g32_dec_fast_sk4_m8 (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_up_w8g32_dec_fast_sk4_m16_ = nullptr; // qwen4_hc_up_w8g32_dec_fast_sk4_m16 (128-GRF, 0-spill)
+    ze_kernel_handle_t k_hc_up_w8g32_dec_fast_sk4_m32_ = nullptr; // qwen4_hc_up_w8g32_dec_fast_sk4_m32 (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_up_w8g32_dec_fast_sk8_m1_  = nullptr; // qwen4_hc_up_w8g32_dec_fast_sk8_m1 (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_up_w8g32_dec_fast_sk8_m8_  = nullptr; // qwen4_hc_up_w8g32_dec_fast_sk8_m8 (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_down_w8g32_pre_s16_      = nullptr; // qwen4_hc_down_w8g32_pre_s16 (128-GRF, 0-spill)
@@ -700,6 +702,10 @@ public:
     ze_kernel_handle_t k_x4_dec_prerot_s8_[9]  = {};
     ze_kernel_handle_t k_bf16_gemv_s8_[9]      = {};
     ze_kernel_handle_t k_bf16_gemv_s16_[9]     = {};
+    ze_kernel_handle_t k_bf16_gemv_s8_m16_     = nullptr;
+    ze_kernel_handle_t k_bf16_gemv_s16_m16_    = nullptr;
+    ze_kernel_handle_t k_bf16_gemv_s8_b32_     = nullptr;
+    ze_kernel_handle_t k_bf16_gemv_s16_b32_    = nullptr;
     // Largest M routed through the per-row M-invariant decode kernels above (and the serial GDN step).
     // 8 (default): M=1..8 verify rows are bit-identical to M=1 serial steps. XE_VERIFY_MINV=0 -> 4 (v0.3.1 routing).
     int minv_m_max_ = 8;
@@ -1095,6 +1101,7 @@ public:
     ze_kernel_handle_t k_ms_gdn_verify_        = nullptr; // qwen4_ms_gdn_verify_spans[_bf16s]
     ze_kernel_handle_t k_ms_idx_qk_pool_spans_ = nullptr; // qwen4_ms_idx_qk_pool_spans
     ze_kernel_handle_t k_ms_ple_commit_        = nullptr; // qwen4_ms_ple_commit_spans
+    ze_kernel_handle_t k_ms_ple_conv_add_      = nullptr; // qwen4_ms_ple_conv_add_bf16
     ze_kernel_handle_t k_ms_gdn_commit_        = nullptr; // qwen4_ms_gdn_commit_spans[_bf16s]
     ze_kernel_handle_t k_ms_attn_s1_           = nullptr; // qwen4_ms_attn_gqa_bf16_d256_s1
     ze_kernel_handle_t k_ms_attn_s1_xmx_       = nullptr; // qwen4_ms_attn_gqa_xmx_d256_s1 (256-GRF, xe2_ops)
@@ -1209,9 +1216,10 @@ public:
     void* d_moe_perm_ = nullptr;    // [M*8] I32
     void* d_moe_inv_perm_ = nullptr;// [M*8] I32 (inverse permutation: orig -> sorted)
     void* d_moe_tiles_ = nullptr;   // [max_tiles*3] I32
-    void* d_moe_grp_ = nullptr;     // [4 * moe_grp_stride16_] I32 unique-expert groups (qwen4_moe_group_m8 / _m16)
+    void* d_moe_grp_ = nullptr;     // [max(4*moe_grp_stride16_, 6*moe_grp_stride32_)] I32 unique-expert groups (qwen4_moe_group_m8/_m16/_m32)
     int   moe_grp_stride_ = 64;     // M <= 8 group-table stride: 64 for top_k <= 8, 128 for top_k <= 16
     int   moe_grp_stride16_ = 128;  // M = 9..16 group-table stride: 128 for top_k <= 8, 256 for top_k <= 16
+    int   moe_grp_stride32_ = 256;  // M = 17..32 group-table stride: 256 for top_k <= 8, 512 for top_k <= 16
     void* d_moe_ntiles_ = nullptr;  // [16] I32
     void* d_moe_xi8_ = nullptr;     // [M*8, 2048] I8
     void* d_moe_sx_ = nullptr;      // [M*8] FP32

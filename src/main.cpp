@@ -4443,10 +4443,26 @@ private:
             //    While slots are decoding, --decode-steps-per-prefill N lets N decode steps run between two
             //    prefill chunks (src/qwen4_interleave_policy.hpp); N = 1 keeps one chunk per decode step.
             if (active.size() > 1) restore_mtp_after_batch = true;
+            static const bool no_prefill_burst = xe2::env_flag_on("XE_NO_PREFILL_BURST");
             bool has_decoding = false, has_prefilling = false;
-            for (auto& j : active) (j->prefilling ? has_prefilling : has_decoding) = true;
+            int n_prefilling_short = 0;
+            size_t first_short_idx = active.size();
+            for (size_t idx = 0; idx < active.size(); ++idx) {
+                auto& j = active[idx];
+                if (j->prefilling) {
+                    has_prefilling = true;
+                    const int rem = (int)j->req.prompt_ids.size() - j->prefill_pos;
+                    if (j->prefill_pos == 0 && rem > 0 && rem <= 512 && !j->dflash) {
+                        ++n_prefilling_short;
+                        if (first_short_idx == active.size()) first_short_idx = idx;
+                    }
+                } else {
+                    has_decoding = true;
+                }
+            }
+            const bool burst_prefill = !no_prefill_burst && !active_slice_.in_flight() && n_prefilling_short >= 2;
             std::vector<int> mtp_tok_buf(std::max(prefill_chunk_, 16));
-            const bool run_prefill = interleave_.prefill_now(has_prefilling, has_decoding);
+            const bool run_prefill = burst_prefill || interleave_.prefill_now(has_prefilling, has_decoding);
             if (run_prefill) interleave_.on_prefill(has_decoding);
 
             // Priority prefill preemption: if a short prompt (<= 4096 remaining tokens) shares the
@@ -4463,7 +4479,9 @@ private:
                     if (rem > 0 && rem <= 4096 && rem < best_rem) { best_rem = rem; best_short = idx; }
                 }
                 if (has_long_pre && best_short < active.size()) priority_prefill_idx = best_short;
+                else if (burst_prefill && first_short_idx < active.size()) priority_prefill_idx = first_short_idx;
             }
+            bool prefill_did_work = false;
 
             // One pass from the cursor: the first prefilling job found takes this chunk (or resumes its
             // paused layer slice when --prefill-layer-slice > 0, yielding between slices so decoding slots
@@ -4732,8 +4750,10 @@ private:
                     j->prefill_pos = end;
                     if (!j->dflash) checkpoint.save(end, engine_, j->mtp_ready);
                 }
+                prefill_did_work = true;
                 break; // Interleave 1 prefill chunk per decode step so active users get smooth SSE latency!
             }
+            if (burst_prefill && prefill_did_work) continue;
 
             // 2. Collect decoding slots and run ONE batched multi-slot decode step (or C=1 MTP!).
             // When concurrent decoding slots exceed engine_.max_decode_batch_ (e.g. 180B top_k=10 with

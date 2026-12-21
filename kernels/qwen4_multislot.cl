@@ -2468,3 +2468,47 @@ kernel void qwen4_ms_gdn_commit_spans_bf16s(
     intel_sub_group_block_write_us8(sp2, intel_convert_bfloat168_as_ushort8(s2));
     intel_sub_group_block_write_us8(sp3, intel_convert_bfloat168_as_ushort8(s3));
 }
+
+// -------------------------------------------------------------------------
+// 17. Batched PLE Dilated Conv + Residual Add (M = 1..32 slots, 1 row/slot).
+//     Reads slot id from meta[m].x and ring pointer from ple_rings[sid],
+//     matching qwen4_ple_dilated_conv_add_bf16 scalar path bit-for-bit so
+//     multi-slot decode graphs stay slot-agnostic (zero re-record on slot churn).
+//     Grid: (ceil(C / 256), 1, M), Local: (256, 1, 1)
+// -------------------------------------------------------------------------
+kernel void qwen4_ms_ple_conv_add_bf16(
+    global const ushort* restrict gv_in,     // [M, C] BF16
+    global const ushort* restrict gvn_in,    // [M, C] BF16
+    global const ushort* restrict conv_w,    // [C, 4] BF16 (oldest..newest)
+    global const ulong*  restrict ple_rings, // [S] -> ple_conv_ring [32, C] BF16
+    global ushort*       restrict hc_state,  // [M, C] in-place += gv + silu(conv)
+    global const int*    restrict positions, // [M]
+    global const int4*   restrict meta,      // [M] {slot_id, ...}
+    const int C,
+    const int commit_ring
+) {
+    const int c = (int)get_global_id(0);
+    const int m = (int)get_group_id(2);
+    if (c >= C) return;
+    const int sid = meta[m].x;
+    global ushort* conv_ring = (global ushort*)(ulong)ple_rings[sid];
+    const int pos = positions[m];
+    const int t0 = pos - 9, t1 = pos - 6, t2 = pos - 3;
+    const float w0 = ms_bf16_to_f32(conv_w[(long)c * 4 + 0]);
+    const float w1 = ms_bf16_to_f32(conv_w[(long)c * 4 + 1]);
+    const float w2 = ms_bf16_to_f32(conv_w[(long)c * 4 + 2]);
+    const float w3 = ms_bf16_to_f32(conv_w[(long)c * 4 + 3]);
+    const float x0 = (t0 < 0) ? 0.0f : ms_bf16_to_f32(conv_ring[(long)(t0 & 31) * C + c]);
+    const float x1 = (t1 < 0) ? 0.0f : ms_bf16_to_f32(conv_ring[(long)(t1 & 31) * C + c]);
+    const float x2 = (t2 < 0) ? 0.0f : ms_bf16_to_f32(conv_ring[(long)(t2 & 31) * C + c]);
+    const long idx = (long)m * C + c;
+    const ushort cur_b = gvn_in[idx];
+    const float x3 = ms_bf16_to_f32(cur_b);
+    const float acc = fma(w3, x3, fma(w2, x2, fma(w1, x1, w0 * x0)));
+    const float cv  = acc / (1.0f + exp(-acc));
+    const float ple = ms_bf16_to_f32(gv_in[idx]) + cv;
+    hc_state[idx] = ms_f32_to_bf16(ms_bf16_to_f32(hc_state[idx]) + ple);
+    if (commit_ring) {
+        conv_ring[(long)(pos & 31) * C + c] = cur_b;
+    }
+}
