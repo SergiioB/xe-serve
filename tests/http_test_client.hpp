@@ -103,9 +103,10 @@ public:
     }
 };
 
-inline std::string post(std::string_view body, std::string_view path = "/v1/completions") {
+inline std::string post(std::string_view body, std::string_view path = "/v1/completions", bool close = false) {
     return "POST " + std::string(path) + " HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
-           std::to_string(body.size()) + "\r\n\r\n" + std::string(body);
+           std::to_string(body.size()) + "\r\n" + (close ? "Connection: close\r\n" : "") +
+           "\r\n" + std::string(body);
 }
 
 inline constexpr std::string_view health = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";

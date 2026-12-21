@@ -224,8 +224,8 @@ def stream_window_states(stream: np.ndarray, bits2: int) -> np.ndarray:
 
 
 def decode_trellis_t(trellis: np.ndarray, k: int, n: int, bits2: int) -> np.ndarray:
-    """trellis u16 [k/16, n/16, 8*bits2] -> T [k, n] f32 (exl3_decode_raw_trellis_to_T)."""
-    stream_t = trellis.reshape(k // _TILE, n // _TILE, 4 * bits2, 2)
+    """trellis u16/i16 [k/16, n/16, 8*bits2] -> T [k, n] f32 (exl3_decode_raw_trellis_to_T)."""
+    stream_t = np.ascontiguousarray(trellis).view(np.uint16).reshape(k // _TILE, n // _TILE, 4 * bits2, 2)
     words = stream_t[..., 0].astype(np.uint32) | (stream_t[..., 1].astype(np.uint32) << np.uint32(16))
     wf = words.reshape(-1, 4 * bits2)
     ends = bit_ends(bits2)

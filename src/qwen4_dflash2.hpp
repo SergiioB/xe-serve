@@ -560,6 +560,9 @@ private:
     std::vector<uint8_t> fixed_mask_; // XE_DFLASH_TP=1 CompactInt8: [V] 1 = the id has a fixed row on some GPU
     bool use_i8_ = true;        // XE_DFLASH_BF16=1: BF16 GEMV projections (A/B reference)
     bool use_w4_ = false, head_w4_ = false, fused_head_ = false, small_xmx_ = false, host_sel_ = false;
+    // XE_DFLASH_L2_HEAD=1: XeDraft compact head as a 12,288-row static + 4,096-row LRU-ring INT4 g128
+    // shortlist (17 MiB) with fused top-16 merge/remap. Opt-in and approximate past the first 16 candidates.
+    bool l2_head_ = false;
     // XE_DFLASH_HEAD_INPLACE=1: the compact head's fixed rows are whole 16-row blocks of the target's INT8 lm_head,
     // read in place by q4df_i8_lm_head_inplace_m8 / _m16 (0 copied weight bytes); only the ring is copied.
     bool head_inplace_ = false;

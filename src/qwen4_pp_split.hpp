@@ -6,9 +6,11 @@
 // Pure host logic, so a CPU test covers it (tests/test_qwen4_pp_split_cpu.cpp).
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace xe2 {
@@ -90,6 +92,110 @@ struct PPCensus {
         return w;
     }
 };
+
+struct PPCensusTensor {
+    std::string name;
+    uint64_t nbytes = 0;
+    std::vector<uint64_t> shape;
+};
+
+inline bool pp_census_ends_with(const std::string& s, const char* suffix) {
+    const size_t n = std::strlen(suffix);
+    return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
+inline std::string pp_census_strip_suffix(const std::string& s, const char* suffix) {
+    return s.substr(0, s.size() - std::strlen(suffix));
+}
+
+inline bool pp_census_direct_bf16_proj(const std::string& prefix) {
+    return pp_census_ends_with(prefix, ".ple.key_proj") || pp_census_ends_with(prefix, ".ple.value_proj") ||
+           pp_census_ends_with(prefix, ".self_attn.indexer.index_qk_proj");
+}
+
+inline uint64_t pp_census_align64(uint64_t n) { return (n + 63) & ~uint64_t{63}; }
+
+// Device-resident byte census used by explicit --pp and --pp auto. EXL3 needs its loader contract rather
+// than raw-file bytes: .mul1 is host-only metadata, scales are always uploaded as uint16, dense spine
+// projections with bits2 >= 12 can become int8_had128 under the default XE_EXL3_DENSE_I8 path, and the
+// small PLE/QSA-indexer side projections are unpacked to BF16. Routed experts repack bit-for-bit.
+inline PPCensus pp_census_from_tensor_infos(const std::vector<PPCensusTensor>& infos, bool is_exl3,
+                                            bool exl3_dense_i8, bool bf16_lm_head) {
+    PPCensus c;
+    const std::string lp = "model.language_model.layers.";
+    int L = 0;
+    for (const auto& t : infos) {
+        if (t.name.compare(0, lp.size(), lp) != 0) continue;
+        const char* p = t.name.c_str() + lp.size();
+        int layer = 0;
+        bool digits = false;
+        while (*p >= '0' && *p <= '9') { layer = layer * 10 + (*p - '0'); digits = true; ++p; }
+        if (digits && *p == '.') L = std::max(L, layer + 1);
+    }
+    c.layer_bytes.assign((size_t)L, 0);
+    c.expert_bytes.assign((size_t)L, 0);
+
+    std::unordered_set<std::string> exl3_i8_dense;
+    std::unordered_set<std::string> exl3_bf16_direct;
+    if (is_exl3) {
+        for (const auto& t : infos) {
+            if (!pp_census_ends_with(t.name, ".trellis") || t.shape.size() != 3) continue;
+            const std::string prefix = pp_census_strip_suffix(t.name, ".trellis");
+            const uint64_t K = t.shape[0] * 16;
+            const uint64_t N = t.shape[1] * 16;
+            const uint64_t bits2 = t.shape[2] / 8;
+            if (pp_census_direct_bf16_proj(prefix)) {
+                exl3_bf16_direct.insert(prefix);
+            } else if (prefix != "lm_head" && prefix.find(".mlp.experts.") == std::string::npos &&
+                       exl3_dense_i8 && bits2 >= 12 && (K % 128) == 0 && (N % 128) == 0) {
+                exl3_i8_dense.insert(prefix);
+            }
+        }
+    }
+
+    auto census_bytes = [&](const PPCensusTensor& t) -> uint64_t {
+        if (!is_exl3) return pp_census_align64(t.nbytes);
+        if (pp_census_ends_with(t.name, ".mul1")) return 0;
+        if (pp_census_ends_with(t.name, ".suh") || pp_census_ends_with(t.name, ".svh")) {
+            const std::string prefix = pp_census_strip_suffix(t.name, pp_census_ends_with(t.name, ".suh") ? ".suh" : ".svh");
+            if (exl3_i8_dense.count(prefix) || exl3_bf16_direct.count(prefix)) return 0;
+            uint64_t elems = 1;
+            for (uint64_t d : t.shape) elems *= d;
+            return pp_census_align64(elems * 2);   // every EXL3 scale copy is resident as uint16
+        }
+        if (pp_census_ends_with(t.name, ".trellis") && t.shape.size() == 3) {
+            const std::string prefix = pp_census_strip_suffix(t.name, ".trellis");
+            const uint64_t K = t.shape[0] * 16;
+            const uint64_t N = t.shape[1] * 16;
+            if (exl3_i8_dense.count(prefix)) return pp_census_align64(K * N + N * 4);
+            if (exl3_bf16_direct.count(prefix)) return pp_census_align64(K * N * 2);
+        }
+        return pp_census_align64(t.nbytes);
+    };
+
+    for (const auto& t : infos) {
+        const uint64_t bytes = census_bytes(t);
+        if (bytes == 0) continue;
+        if (t.name.compare(0, lp.size(), lp) == 0) {
+            const char* p = t.name.c_str() + lp.size();
+            int layer = 0;
+            bool digits = false;
+            while (*p >= '0' && *p <= '9') { layer = layer * 10 + (*p - '0'); digits = true; ++p; }
+            if (digits && *p == '.' && layer >= 0 && layer < L) {
+                c.layer_bytes[(size_t)layer] += bytes;
+                if (t.name.find(".mlp.experts.") != std::string::npos) c.expert_bytes[(size_t)layer] += bytes;
+            }
+            continue;
+        }
+        // lm_head runs as per-row INT8 by default for dense checkpoints; EXL3 keeps its trellis layout.
+        if (!is_exl3 && t.name == "lm_head.weight") {
+            c.back_extra += t.nbytes / (bf16_lm_head ? 1 : 2);
+        } else if (t.name.compare(0, 8, "lm_head.") == 0) {
+            c.back_extra += bytes;
+        }
+    }
+    return c;
+}
 
 struct PPDevice {
     int index = 0;            // Level Zero device index

@@ -13,6 +13,7 @@ import argparse
 import gzip
 import io
 import json
+import math
 import os
 import re
 import struct
@@ -114,6 +115,7 @@ def parse_safetensors_header_prefix(data, label, total_size=None):
         raise RuntimeError(f"Fail-closed: malformed safetensors header in {label}: {exc}") from exc
     payload_end = 0
     tensor_names = []
+    tensors = {}
     dtypes = {}
     for name, rec in header.items():
         if name == "__metadata__":
@@ -125,11 +127,17 @@ def parse_safetensors_header_prefix(data, label, total_size=None):
         offs = rec.get("data_offsets")
         if isinstance(offs, list) and len(offs) == 2:
             payload_end = max(payload_end, int(offs[1]))
+            tensors[name] = {
+                "dtype": rec.get("dtype"),
+                "shape": rec.get("shape") if isinstance(rec.get("shape"), list) else [],
+                "n_bytes": int(offs[1]) - int(offs[0]),
+            }
     return {
         "label": label,
         "metadata": header.get("__metadata__", {}) if isinstance(header.get("__metadata__"), dict) else {},
         "tensor_count": len(tensor_names),
         "tensor_names": tensor_names,
+        "tensors": tensors,
         "dtypes": dtypes,
         "header_bytes": int(header_len),
         "payload_bytes": int(payload_end),
@@ -218,6 +226,8 @@ def analyze_quant_config_stream(lines):
     expert_hist = {}
     all_hist = {}
     quantized_modules = 0
+    mtp_storage_modules = 0
+    routed_expert_bytes = 0
     in_storage = False
     current_module = None
 
@@ -250,6 +260,8 @@ def analyze_quant_config_stream(lines):
                 current_module = json.loads('"' + mm.group(1) + '"')
             except Exception:
                 current_module = mm.group(1)
+            if is_mtp_module(current_module):
+                mtp_storage_modules += 1
             continue
         if current_module is None:
             continue
@@ -262,12 +274,15 @@ def analyze_quant_config_stream(lines):
             quantized_modules += 1
             key = f"{bpwf:g}"
             all_hist[key] = all_hist.get(key, 0) + 1
-            if ".experts." in current_module or ".ffn.experts." in current_module:
+            if (".experts." in current_module or ".ffn.experts." in current_module) and not is_mtp_module(current_module):
                 expert_hist[key] = expert_hist.get(key, 0) + 1
             continue
         mn = re.search(r'"n_bytes"\s*:\s*([0-9]+)', line)
         if mn:
-            cat_bytes[tensor_category(current_module)] += int(mn.group(1))
+            nbytes = int(mn.group(1))
+            cat_bytes[tensor_category(current_module)] += nbytes
+            if (".experts." in current_module or ".ffn.experts." in current_module) and not is_mtp_module(current_module):
+                routed_expert_bytes += nbytes
 
     unsupported = sorted(float(x) for x in expert_hist if float(x) not in ALLOWED_EXPERT_BPW)
     return {
@@ -284,6 +299,8 @@ def analyze_quant_config_stream(lines):
         "unsupported_expert_bitrates": unsupported,
         "tensor_bytes_by_category": cat_bytes,
         "quantized_module_count": quantized_modules,
+        "mtp_tensor_storage_modules": mtp_storage_modules,
+        "routed_expert_bytes": routed_expert_bytes,
         "streamed": True,
     }
 
@@ -303,6 +320,8 @@ def analyze_quant_config(qcfg):
         "unsupported_expert_bitrates": [],
         "tensor_bytes_by_category": {},
         "quantized_module_count": 0,
+        "mtp_tensor_storage_modules": 0,
+        "routed_expert_bytes": 0,
     }
     if not isinstance(qcfg, dict):
         return out
@@ -323,6 +342,8 @@ def analyze_quant_config(qcfg):
     all_hist = {}
     cat_bytes = {"decoder_runtime": 0, "embedding_host": 0, "vision_aligner": 0, "mtp": 0, "ngram": 0}
     quantized_modules = 0
+    mtp_storage_modules = 0
+    routed_expert_bytes = 0
     for module, rec in storage.items():
         if not isinstance(rec, dict):
             continue
@@ -332,9 +353,14 @@ def analyze_quant_config(qcfg):
             for _tname, trec in stored.items():
                 if isinstance(trec, dict):
                     try:
-                        cat_bytes[cat] += int(trec.get("n_bytes") or 0)
+                        nbytes = int(trec.get("n_bytes") or 0)
+                        cat_bytes[cat] += nbytes
+                        if (".experts." in str(module) or ".ffn.experts." in str(module)) and not is_mtp_module(str(module)):
+                            routed_expert_bytes += nbytes
                     except Exception:
                         pass
+        if is_mtp_module(str(module)):
+            mtp_storage_modules += 1
         bpw = rec.get("bits_per_weight")
         if bpw is not None:
             try:
@@ -344,7 +370,7 @@ def analyze_quant_config(qcfg):
             quantized_modules += 1
             key = f"{bpwf:g}"
             all_hist[key] = all_hist.get(key, 0) + 1
-            if ".experts." in str(module) or ".ffn.experts." in str(module):
+            if (".experts." in str(module) or ".ffn.experts." in str(module)) and not is_mtp_module(str(module)):
                 expert_hist[key] = expert_hist.get(key, 0) + 1
     out["expert_bitrates"] = dict(sorted(expert_hist.items(), key=lambda kv: float(kv[0])))
     out["all_bitrates"] = dict(sorted(all_hist.items(), key=lambda kv: float(kv[0])))
@@ -353,6 +379,8 @@ def analyze_quant_config(qcfg):
     )
     out["tensor_bytes_by_category"] = cat_bytes
     out["quantized_module_count"] = quantized_modules
+    out["mtp_tensor_storage_modules"] = mtp_storage_modules
+    out["routed_expert_bytes"] = routed_expert_bytes
     return out
 
 
@@ -373,6 +401,79 @@ def analyze_weight_map(weight_map):
     }
 
 
+def _int_meta(meta, key):
+    try:
+        return int(meta.get(key))
+    except Exception:
+        return None
+
+
+def validate_ngram_header(ngram):
+    """Validate native EXL3 PLE ngram sidecar metadata and packed row shapes."""
+    if not ngram:
+        return {"present": False, "native_supported": False, "validation_errors": [], "total_bytes": 0}
+    meta = ngram.get("metadata") or {}
+    errors = []
+    fmt = meta.get("format")
+    if fmt != "exl3_ngram_trellis":
+        errors.append(f"sidecar metadata format {fmt!r} is not exl3_ngram_trellis")
+    if str(meta.get("version", "")) != "1":
+        errors.append(f"unsupported exl3_ngram_trellis version {meta.get('version')!r}")
+    if meta.get("codebook") != "mul1":
+        errors.append(f"unsupported exl3_ngram_trellis codebook {meta.get('codebook')!r}")
+    k = _int_meta(meta, "K")
+    row_dim = _int_meta(meta, "row_dim")
+    rows_meta = _int_meta(meta, "rows")
+    shard_rows_meta = _int_meta(meta, "shard_rows")
+    if k is None or not (1 <= k <= 8):
+        errors.append(f"invalid exl3_ngram_trellis K={meta.get('K')!r}")
+    if row_dim is None or not (0 < (row_dim or 0) <= 256):
+        errors.append(f"invalid exl3_ngram_trellis row_dim={meta.get('row_dim')!r}")
+    words = None
+    if k is not None and row_dim is not None:
+        if (row_dim * k) % 16:
+            errors.append(f"row_dim*K={row_dim * k} is not a multiple of 16 bits")
+        else:
+            words = 1 + (row_dim * k) // 16
+    total_rows = 0
+    trellis_count = 0
+    for name, rec in (ngram.get("tensors") or {}).items():
+        if "ngram_embedding" not in name or not str(name).endswith(".trellis"):
+            continue
+        trellis_count += 1
+        shape = rec.get("shape") or []
+        if rec.get("dtype") != "I16" or len(shape) != 2 or words is None or int(shape[1]) != words or int(shape[0]) <= 0:
+            errors.append(
+                f"invalid packed ngram trellis {name}: dtype={rec.get('dtype')} shape={shape}, expected I16 [rows,{words}]"
+            )
+            continue
+        rows = int(shape[0])
+        total_rows += rows
+        if shard_rows_meta is not None and rows != shard_rows_meta:
+            errors.append(f"ngram shard {name} rows={rows} does not match shard_rows={shard_rows_meta}")
+    if not trellis_count:
+        errors.append("no ngram_embedding .trellis tensors found in sidecar")
+    if rows_meta is not None and total_rows and total_rows != rows_meta:
+        errors.append(f"ngram tensor row total {total_rows} does not match metadata rows={rows_meta}")
+
+    return {
+        "present": True,
+        "format": fmt,
+        "version": meta.get("version"),
+        "codebook": meta.get("codebook"),
+        "K": k,
+        "rows": rows_meta,
+        "row_dim": row_dim,
+        "row_words": words,
+        "shard_rows": shard_rows_meta,
+        "trellis_count": trellis_count,
+        "tensor_row_total": total_rows,
+        "total_bytes": ngram.get("total_bytes", 0),
+        "native_supported": not errors,
+        "validation_errors": errors,
+    }
+
+
 def detect_family(config, label):
     text_cfg = config.get("text_config") if isinstance(config.get("text_config"), dict) else {}
     model_type = str(config.get("model_type") or text_cfg.get("model_type") or "").lower()
@@ -382,8 +483,16 @@ def detect_family(config, label):
     if "deepseek_v41" in model_type or "deepseekv41" in arch or "deepseek-v4.1" in lab:
         generation = "1214" if "1214" in lab else ("1017" if "1017" in lab else "unknown")
         return {"key": "deepseek_v41", "name": f"DeepSeek-V4.1-Flash ({generation})", "generation": generation}
-    if "qwen4" in model_type or "qwen4" in arch or "qwen4" in lab:
-        if "moe" in model_type or "moe" in arch or "35b-a3b" in lab or config.get("num_experts") or config.get("n_routed_experts"):
+    if "qwen4" in model_type or "qwen4" in arch or "qwen4" in lab or "qwen3.8" in lab:
+        if (
+            "qwen4_exp" in model_type
+            or "qwen4exp" in arch.replace("-", "")
+            or "flash-next" in lab
+            or "qwen3.8" in lab
+        ):
+            return {"key": "qwen4_exp", "name": "Qwen3.8-Flash-Next 180B (qwen4_exp)", "generation": "180b"}
+        n_experts = config.get("num_experts") or config.get("n_routed_experts") or text_cfg.get("num_experts") or text_cfg.get("n_routed_experts")
+        if "moe" in model_type or "moe" in arch or "35b-a3b" in lab or n_experts:
             return {"key": "qwen4_moe", "name": "Qwen4-35B-A3B / Qwen4 MoE", "generation": "unknown"}
         return {"key": "qwen4_dense", "name": "Qwen4 dense/hybrid", "generation": "unknown"}
     if "gemma" in model_type or "gemma" in arch or "gemma" in lab:
@@ -540,8 +649,26 @@ def compatibility_report(report):
     else:
         warnings.append("no quantization_config.json found; format cannot be verified by this tool")
 
+    ns = report.get("ngram_status") or {}
+    if ns.get("present"):
+        if ns.get("native_supported"):
+            notes.append(
+                f"native exl3_ngram_trellis PLE sidecar supported zero-conversion "
+                f"(K={ns.get('K')}, row_dim={ns.get('row_dim')}, {ns.get('trellis_count')} trellis shard(s))"
+            )
+        else:
+            for err in ns.get("validation_errors") or []:
+                errors.append(f"invalid ngram_embedding.safetensors: {err}")
+
     if q.get("mtp_bits") is not None:
         notes.append(f"mtp_bits declared: {q['mtp_bits']} bpw")
+    if ws.get("has_mtp") and q.get("quant_method") == "exl3":
+        if int(q.get("mtp_tensor_storage_modules") or 0) == 0 and q.get("mtp_bits") is not None:
+            notes.append(
+                "embedded mtp.* tensors are covered by the root mtp_bits fallback; omission from tensor_storage is supported"
+            )
+        elif int(q.get("mtp_tensor_storage_modules") or 0) > 0:
+            notes.append("embedded mtp.* tensors have explicit EXL3 tensor_storage metadata")
     if family["key"] == "deepseek_v41":
         if ws["has_mtp"]:
             bpp = f" at {q.get('mtp_bits')} bpw" if q.get("mtp_bits") is not None else ""
@@ -552,6 +679,53 @@ def compatibility_report(report):
         notes.append("MTP tensors present in the safetensors index")
 
     return {"errors": errors, "warnings": warnings, "notes": notes, "compatible": not errors}
+
+
+def qwen4_exp_fit_matrix(report):
+    """Weight-only B70 topology matrix for the 180B qwen4_exp EXL3 layout."""
+    q = report.get("quant") or {}
+    qcat = q.get("tensor_bytes_by_category") or {}
+    routed_gib = gib(q.get("routed_expert_bytes", 0))
+    decoder_gib = gib(qcat.get("decoder_runtime", 0))
+    spine_gib = max(0.0, decoder_gib - routed_gib)
+    known = sum(float(qcat.get(k, 0) or 0) for k in ("decoder_runtime", "embedding_host", "vision_aligner", "mtp"))
+    # Upstream qwen4_exp checkpoints omit mtp.* (and commonly vision.*) from tensor_storage even though
+    # those bytes are present in the safetensors index. Carry the difference as conservative GPU-resident
+    # sidecar bytes rather than silently under-estimating the fit.
+    unaccounted_gib = max(0.0, gib(report.get("model_total_bytes", 0)) - gib(known))
+    sidecar_gib = gib(qcat.get("mtp", 0) + qcat.get("vision_aligner", 0)) + unaccounted_gib
+    core_1x = spine_gib + sidecar_gib
+    host_gib = math.ceil((routed_gib - 1e-9) * 10.0) / 10.0
+    total = spine_gib + routed_gib + sidecar_gib
+    usable = 31.5
+    reserve = 1.25
+
+    def mode(key, label, weight, note):
+        return {
+            "mode": key,
+            "label": label,
+            "fit": bool(weight + reserve <= usable),
+            "weights_gib_per_gpu": round(weight, 2),
+            "note": note,
+        }
+
+    modes = [
+        mode("1x_b70_host_mirror", "1x B70 host expert mirror", core_1x,
+             f"routed experts mirrored in host RAM (--moe-host-gb {host_gib:.1f}); PLE table streamed with --ngram-residency nvme"),
+        mode("2x_b70_ep2", "2x B70 --ep 2", core_1x + routed_gib / 2.0,
+             "spine/shared/MTP replicated, routed experts split across ranks"),
+        mode("2x_b70_pp2", "2x B70 --pp 2", total / 2.0,
+             "layer-pipeline estimate; final stage placement is computed by the engine census"),
+        mode("2x_b70_tp2", "2x B70 --tp 2", total * 0.525,
+             "half weights plus 2.5% replicated small-tensor overhead"),
+    ]
+    return {
+        "routed_experts_gib": round(routed_gib, 3),
+        "spine_gib": round(spine_gib, 3),
+        "unaccounted_sidecar_gib": round(unaccounted_gib, 3),
+        "host_expert_mirror_gib": host_gib,
+        "modes": modes,
+    }
 
 
 def evaluate_hardware(report, vram_gb, gpus, ram_gb, disk_gb):
@@ -577,6 +751,67 @@ def evaluate_hardware(report, vram_gb, gpus, ram_gb, disk_gb):
             verdict = "no-disk"
 
     fam = report["family"]["key"]
+    if fam == "qwen4_exp":
+        fitm = qwen4_exp_fit_matrix(report)
+        host_gib = fitm["host_expert_mirror_gib"]
+        cfg = report.get("config") or {}
+        tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+        try:
+            max_seq = int(tc.get("max_position_embeddings") or 262144)
+        except Exception:
+            max_seq = 262144
+        mtp = " --mtp-k 2" if report["weight_stats"].get("has_mtp") else ""
+        for m in fitm["modes"]:
+            state = "fit" if m["fit"] else "NO FIT"
+            lines.append(f"qwen4_exp {m['label']}: {state} (~{m['weights_gib_per_gpu']:.2f} GiB weights/GPU before KV; {m['note']})")
+        if vram_gb is None or ram_gb is None:
+            verdict = "incomplete-hardware-input"
+            lines.append("pass --vram-gb, --gpus, and --ram-gb for a qwen4_exp fit verdict")
+        elif gpus >= 2 and float(vram_gb) >= 32:
+            if verdict == "unknown":
+                verdict = "multi-gpu-fit-estimate"
+            lines.append(
+                f"VRAM: 2-GPU qwen4_exp fit estimate ({total_vram:.1f} GiB total; use --pp auto/--pp 2, --ep 2, or --tp 2)"
+            )
+            launch = (
+                f"xe-serve serve --model <model-dir> --pp auto --devices all --kv-quant k8v4 "
+                f"--max-seq {max_seq}{mtp}"
+            )
+        elif float(vram_gb) >= 32:
+            ram_needed = host_gib + 20.0
+            if float(ram_gb) >= ram_needed:
+                if verdict == "unknown":
+                    verdict = "host-offload-fit-estimate"
+                lines.append(
+                    f"VRAM/RAM: full expert-mirror fit estimate ({host_gib:.1f} GiB routed experts in host RAM; "
+                    f"PLE stays on NVMe, so {float(ram_gb):.1f} GiB RAM covers the mirror plus runtime/OS headroom)"
+                )
+            else:
+                verdict = "fit-nvme-heavy"
+                lines.append(
+                    f"RAM: below the zero-stall full expert mirror target ({float(ram_gb):.1f} GiB < ~{ram_needed:.1f} GiB); "
+                    "the engine can stream cold experts from NVMe at lower speed"
+                )
+            launch = (
+                f"xe-serve serve --model <model-dir> --moe-cache-slots auto --moe-host-gb {host_gib:.1f} "
+                f"--ngram-residency nvme --kv-quant k8v4 --max-seq {max_seq}{mtp}"
+            )
+        else:
+            verdict = "not-fit"
+            lines.append(f"VRAM: NOT fit for qwen4_exp 180B on one card ({float(vram_gb):.1f} GiB per GPU; use a 32 GB B70-class card or 2 GPUs)")
+        return {
+            "verdict": verdict,
+            "gpus": gpus,
+            "vram_gb_per_gpu": vram_gb,
+            "total_vram_gb": total_vram if vram_gb is not None else None,
+            "ram_gb": ram_gb,
+            "disk_gb": disk_gb,
+            "disk_required_gib": disk_need,
+            "decoder_runtime_weight_gib": decoder_gib,
+            "qwen4_exp_fit": fitm,
+            "lines": lines,
+            "launch_suggestion": launch,
+        }
     if fam == "deepseek_v41":
         host = max(4, int(float(ram_gb or 0) - 24)) if ram_gb is not None else None
         if vram_gb is None or ram_gb is None:
@@ -651,16 +886,7 @@ def finalize_report(base, hardware_args):
     family = detect_family(base["config"], base["input"])
     base["family"] = family
     ws = base["weight_stats"]
-    ngram = base.get("ngram_header")
-    ngram_meta = (ngram or {}).get("metadata", {})
-    base["ngram_status"] = {
-        "present": bool(ngram),
-        "format": ngram_meta.get("format"),
-        "codebook": ngram_meta.get("codebook"),
-        "rows": ngram_meta.get("rows"),
-        "row_dim": ngram_meta.get("row_dim"),
-        "total_bytes": (ngram or {}).get("total_bytes", 0),
-    }
+    base["ngram_status"] = validate_ngram_header(base.get("ngram_header"))
     base["external_engram_required"] = bool(
         family["key"] == "deepseek_v41" and not ws.get("has_embedded_engram_embeddings")
     )
