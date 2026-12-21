@@ -847,6 +847,26 @@ void test_muse_reasoning_splitter_and_atem_parser() {
         assert(prefill == "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n");
         assert(tok.prompt_reasoning("muse_glimmer", ids_fn, prefill) == PromptReasoning::Closed);
 
+        // tool_choice "required", thinking off: the prompt ends with the open recipient header, no parser prefill
+        ChatTemplateOptions opt_req = opt_fn;
+        opt_req.tool_choice_mode = "required";
+        opt_req.tool_choice_name.clear();
+        opt_req.enable_thinking = false;
+        opt_req.effort = ThinkEffort::Off;
+        auto ids_req = tok.encode_chat("muse_glimmer", {{"user", "Madrid?"}}, opt_req);
+        assert(tok.chat_tool_choice_prefill("muse_glimmer", opt_req).empty());
+        assert(tok.prompt_reasoning("muse_glimmer", ids_req, "") == PromptReasoning::None);
+        assert(tok.decode(ids_req, /*skip_special=*/false).ends_with("<|start|>assistant to="));
+        // Thinking on: the prompt stays the plain "auto" prompt, so the to=self reasoning block is still reachable.
+        ChatTemplateOptions opt_req_think = opt_req;
+        opt_req_think.enable_thinking = true;
+        opt_req_think.effort = opt_fn.effort;
+        ChatTemplateOptions opt_auto_think = opt_req_think;
+        opt_auto_think.tool_choice_mode = "auto";
+        auto ids_req_think = tok.encode_chat("muse_glimmer", {{"user", "Madrid?"}}, opt_req_think);
+        assert(ids_req_think == tok.encode_chat("muse_glimmer", {{"user", "Madrid?"}}, opt_auto_think));
+        assert(tok.decode(ids_req_think, /*skip_special=*/false).ends_with("<|start|>assistant"));
+
         const auto rb = tok.reasoning_block("muse_glimmer");
         assert(rb.open_id == 200002 && rb.close_id == 200008 && rb.reopens);
     }
@@ -919,6 +939,47 @@ void test_muse_reasoning_splitter_and_atem_parser() {
         auto d3 = rs.finish();
         assert((d1.reasoning + d2.reasoning + d3.reasoning).empty());
         assert(d1.content + d2.content + d3.content == "Direct answer!");
+    }
+
+    // ReasoningSplitter after a prompt that ends with " to=" (tool_choice "required", thinking off): the generated
+    // header is the bare recipient. A tool name goes to the ATEM parser; a bare "self" still routes to reasoning.
+    {
+        struct Out {
+            std::string reasoning, content;
+            std::vector<xe2::MuseAtemToolCall> calls;
+        };
+        auto run = [](const std::string& stream) {
+            Tokenizer::ReasoningSplitter rs("muse_glimmer", PromptReasoning::None);
+            xe2::MuseAtemSchemaMap schemas;
+            schemas["get_weather"]["city"] = "string";
+            xe2::MuseAtemStreamParser ap(&schemas);
+            Out o;
+            auto feed = [&](const ReasoningDelta& rd) {
+                o.reasoning += rd.reasoning;
+                if (rd.content.empty()) return;
+                auto po = ap.push(rd.content);
+                o.content += po.content;
+                for (auto& c : po.calls) o.calls.push_back(std::move(c));
+            };
+            for (char ch : stream) feed(rs.push(-1, std::string(1, ch)));
+            feed(rs.finish());
+            auto pf = ap.finish();
+            o.content += pf.content;
+            for (auto& c : pf.calls) o.calls.push_back(std::move(c));
+            return o;
+        };
+        const std::string call = "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
+                                 "<atem:parameter name=\"city\">Madrid</atem:parameter>\n"
+                                 "</atem:invoke>\n</atem:function_calls><|eom|>";
+        const Out direct = run("get_weather<|message|>" + call);
+        assert(direct.reasoning.empty() && direct.content.empty());
+        assert(direct.calls.size() == 1 && direct.calls[0].name == "get_weather");
+        assert(direct.calls[0].arguments_json == R"({"city":"Madrid"})");
+
+        const Out thought = run("self<|message|>Need the weather tool.<|eom|><|start|>assistant to=get_weather<|message|>" + call);
+        assert(thought.reasoning == "Need the weather tool.");
+        assert(thought.content.empty());
+        assert(thought.calls.size() == 1 && thought.calls[0].name == "get_weather");
     }
 
     // Non-streaming ATEM parser with XML-escaped attribute names + multi-line string + forced prefill

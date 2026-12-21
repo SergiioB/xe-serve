@@ -334,6 +334,7 @@ void q4_tp_hc_schedule(int r, bool direct, bool serial, F emit) {
 
 class Qwen4TPGroup;
 struct Q4TPOverlap;
+struct Q4ZcKvState;
 class Qwen4PPGroup;
 class Qwen4DFlash2Drafter;
 
@@ -397,6 +398,8 @@ public:
     }
     size_t mid_slots_ = 0;             // capacity of d_mid_o_ / d_mid_ml_ in (row, head, split) slots
     bool kv_unified_ = false;          // Hardware-MMU unified paged KV pool (--kv-unified, RFC #25)
+    bool kv_zc_enabled_ = false;       // Zero-copy shared-prefix paged KV block table (XE_KV_ZEROCOPY_PREFIX=1)
+    std::unique_ptr<Q4ZcKvState> zc_;  // Allocated only when kv_zc_enabled_ is true
     size_t kv_pool_bytes_ = 0;         // Explicit physical KV pool budget in bytes (0 = auto from free VRAM)
     std::vector<KvRangeShape> kv_slot_shapes_; // one slot's pooled ranges on this rank, in slot_kv_range_ids order
     std::vector<int> slot_kv_range_ids(const Q4SlotState& st) const;
@@ -1587,6 +1590,11 @@ public:
     void select_slot(int slot_id);
     void reset_slot(int slot_id);
     bool kv_unified() const { return kv_unified_; }
+    bool kv_zc_enabled() const { return kv_zc_enabled_; }
+    void zc_publish_prefix(const std::vector<int32_t>& tokens, int split_len = 0);
+    bool zc_try_restore_prefix(const Q4PrefixEntry& entry);
+    void zc_prepare_slot_write(int slot_id, int start_pos, int end_pos);
+    void zc_log_stats(const char* tag) const;
     GdnStateDtype gdn_state_dtype() const { return gdn_state_dtype_; }
     void set_kv_evict_callback(std::function<bool()> cb) { kv_evict_idle_cb_ = std::move(cb); }
     void ensure_slot_kv_capacity(int slot_id, int needed_tokens);

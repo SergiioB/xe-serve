@@ -606,6 +606,12 @@ bool q4_try_restore_vram_prefix(Q4VramRadixCache& cache, Engine& engine, const Q
 // Call on a successfully uploaded, reselected slot, before releasing the upload's snapshot.
 template<class Engine>
 void q4_remember_restored_prefix(Q4PrefixCache& host, Engine& engine, const Q4PrefixEntry& entry) {
+    if constexpr (requires { engine.kv_zc_enabled(); }) {
+        if (engine.kv_zc_enabled()) {
+            engine.zc_publish_prefix(entry.tokens, entry.split_len);
+            return;
+        }
+    }
     if constexpr (requires { engine.l0_; engine.state_layer(0); }) {
         const auto& [cache, identity] = host.vram;
         if (cache) q4_remember_vram_prefix(*cache, engine, entry, identity, host.is_pinned(entry));
@@ -617,6 +623,9 @@ void q4_remember_restored_prefix(Q4PrefixCache& host, Engine& engine, const Q4Pr
 template<class Engine, class Upload = std::nullptr_t>
 void q4_restore_cached_prefix(Q4PrefixCache& host, Engine& engine,
                               const std::shared_ptr<const Q4PrefixEntry>& entry, Upload* pending = nullptr) {
+    if constexpr (requires { engine.zc_try_restore_prefix(*entry); }) {
+        if (engine.kv_zc_enabled() && engine.zc_try_restore_prefix(*entry)) return;
+    }
     bool restored = false;
     if constexpr (requires { engine.l0_; engine.state_layer(0); }) {
         const auto& [cache, identity] = host.vram;
