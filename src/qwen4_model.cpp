@@ -7395,6 +7395,61 @@ void Qwen4Engine::launch_exl3_linear(const Q4Linear& lin, void* x, void* out, in
     if (M < 1 || M > max_batch_) {
         throw std::runtime_error("Fail-closed: launch_exl3_linear M=" + std::to_string(M) + " out of range");
     }
+    const bool use_dec = (M <= kMaxSingleVerifyM || exact_m1);
+    const bool try_m32 = (M > kMaxSingleVerifyM && M <= 32);
+    const bool multi_part = (lin.exl3_parts.size() > 1);
+    const int apply_h128 = 1;
+    const size_t a_f16_bytes = exl3_a_f16_elems_ * sizeof(uint16_t);
+    if (use_dec || try_m32) {
+        if (lin.exl3_parts.size() == 3 &&
+            lin.exl3_parts[0].bits2 == lin.exl3_parts[1].bits2 &&
+            lin.exl3_parts[0].bits2 == lin.exl3_parts[2].bits2 &&
+            lin.exl3_parts[0].col_offset == 0 &&
+            lin.exl3_parts[1].col_offset == lin.exl3_parts[0].N &&
+            lin.exl3_parts[2].col_offset == lin.exl3_parts[0].N + lin.exl3_parts[1].N &&
+            lin.N == lin.exl3_parts[0].N + lin.exl3_parts[1].N + lin.exl3_parts[2].N &&
+            exl3_pair_dec_launch(l0_, exl3_sk_, lin.exl3_parts[0], &lin.exl3_parts[1],
+                                 x, d_exl3_a_f16_, a_f16_bytes,
+                                 out, static_cast<uint16_t*>(out) + lin.exl3_parts[0].N,
+                                 M, apply_h128, /*cat_out=*/true,
+                                 &lin.exl3_parts[2],
+                                 static_cast<uint16_t*>(out) + lin.exl3_parts[0].N + lin.exl3_parts[1].N)) return;
+        if (lin.exl3_parts.size() == 2 &&
+            lin.exl3_parts[0].bits2 == lin.exl3_parts[1].bits2 &&
+            lin.exl3_parts[0].col_offset == 0 &&
+            lin.exl3_parts[1].col_offset == lin.exl3_parts[0].N &&
+            lin.N == lin.exl3_parts[0].N + lin.exl3_parts[1].N &&
+            exl3_pair_dec_launch(l0_, exl3_sk_, lin.exl3_parts[0], &lin.exl3_parts[1],
+                                 x, d_exl3_a_f16_, a_f16_bytes,
+                                 out, static_cast<uint16_t*>(out) + lin.exl3_parts[0].N,
+                                 M, apply_h128, /*cat_out=*/true)) return;
+        if (M == 1 && lin.exl3_parts.size() == 2 &&
+            exl3_dec_pair_m1(l0_, exl3_sk_, lin.exl3_parts[0], lin.exl3_parts[1], x, out, lin.N)) return;
+        if (lin.exl3_parts.size() == 1 &&
+            exl3_pair_dec_launch(l0_, exl3_sk_, lin.exl3_parts[0], nullptr,
+                                 x, d_exl3_a_f16_, a_f16_bytes,
+                                 out, nullptr, M, apply_h128, /*cat_out=*/false)) return;
+        if (try_m32 && multi_part && d_exl3_part_out_ != nullptr) {
+            bool all_ok = true;
+            for (const auto& part : lin.exl3_parts) {
+                if (!exl3_pair_dec_has_kernel(exl3_sk_, part.bits2, M) ||
+                    (size_t)M * (size_t)part.K * sizeof(uint16_t) > a_f16_bytes ||
+                    part.K <= 0 || (part.K % 128) != 0 || part.N <= 0 || (part.N % 128) != 0) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if (all_ok) {
+                for (const auto& part : lin.exl3_parts) {
+                    exl3_pair_dec_launch(l0_, exl3_sk_, part, nullptr, x, d_exl3_a_f16_, a_f16_bytes,
+                                         d_exl3_part_out_, nullptr, M, apply_h128, /*cat_out=*/false);
+                    l0_.d2d_2d(out, (size_t)lin.N * 2, (size_t)part.col_offset * 2,
+                               d_exl3_part_out_, (size_t)part.N * 2, (size_t)part.N * 2, (size_t)M);
+                }
+                return;
+            }
+        }
+    }
     if (exact_m1 && M > kMaxSingleVerifyM) {
         for (int g = 0; g < q4_exact_row_slices(M); ++g) {
             const Q4RowSlice sl = q4_exact_row_slice(M, g);
@@ -7403,36 +7458,6 @@ void Qwen4Engine::launch_exl3_linear(const Q4Linear& lin, void* x, void* out, in
         }
         return;
     }
-    const bool use_dec = (M <= kMaxSingleVerifyM || exact_m1);
-    const bool multi_part = (lin.exl3_parts.size() > 1);
-    const int apply_h128 = 1;
-    if (M == 1 && lin.exl3_parts.size() == 2 &&
-        exl3_dec_pair_m1(l0_, exl3_sk_, lin.exl3_parts[0], lin.exl3_parts[1], x, out, lin.N)) return;
-    if (use_dec && lin.exl3_parts.size() == 3 &&
-        lin.exl3_parts[0].bits2 == 8 && lin.exl3_parts[1].bits2 == 8 && lin.exl3_parts[2].bits2 == 8 &&
-        lin.exl3_parts[0].col_offset == 0 &&
-        lin.exl3_parts[1].col_offset == lin.exl3_parts[0].N &&
-        lin.exl3_parts[2].col_offset == lin.exl3_parts[0].N + lin.exl3_parts[1].N &&
-        lin.N == lin.exl3_parts[0].N + lin.exl3_parts[1].N + lin.exl3_parts[2].N &&
-        exl3_pair_b8_launch(l0_, exl3_sk_, lin.exl3_parts[0], &lin.exl3_parts[1],
-                            x, d_exl3_a_f16_, exl3_a_f16_elems_ * sizeof(uint16_t),
-                            out, static_cast<uint16_t*>(out) + lin.exl3_parts[0].N,
-                            M, apply_h128, /*cat_out=*/true,
-                            &lin.exl3_parts[2],
-                            static_cast<uint16_t*>(out) + lin.exl3_parts[0].N + lin.exl3_parts[1].N)) return;
-    if (use_dec && lin.exl3_parts.size() == 2 &&
-        lin.exl3_parts[0].bits2 == 8 && lin.exl3_parts[1].bits2 == 8 &&
-        lin.exl3_parts[0].col_offset == 0 &&
-        lin.exl3_parts[1].col_offset == lin.exl3_parts[0].N &&
-        lin.N == lin.exl3_parts[0].N + lin.exl3_parts[1].N &&
-        exl3_pair_b8_launch(l0_, exl3_sk_, lin.exl3_parts[0], &lin.exl3_parts[1],
-                            x, d_exl3_a_f16_, exl3_a_f16_elems_ * sizeof(uint16_t),
-                            out, static_cast<uint16_t*>(out) + lin.exl3_parts[0].N,
-                            M, apply_h128, /*cat_out=*/true)) return;
-    if (use_dec && lin.exl3_parts.size() == 1 && lin.exl3_parts[0].bits2 == 8 &&
-        exl3_pair_b8_launch(l0_, exl3_sk_, lin.exl3_parts[0], nullptr,
-                            x, d_exl3_a_f16_, exl3_a_f16_elems_ * sizeof(uint16_t),
-                            out, nullptr, M, apply_h128, /*cat_out=*/false)) return;
 
     for (const auto& part : lin.exl3_parts) {
         const int slot = exl3_bits2_index(part.bits2);
@@ -8079,26 +8104,32 @@ void Qwen4Engine::launch_exl3_lm_head_logits(void* h_rows, void* out_f32, int M,
                                  " has no native FP32 lm_head kernel (supported: b8, b10, b12, b16)");
     }
     const int apply_h128 = 1;
-    for (int r0 = 0; r0 < M; r0 += kMaxSingleVerifyM) {
-        const int rm = std::min(kMaxSingleVerifyM, M - r0);
+    const size_t a_f16_bytes = exl3_a_f16_elems_ * sizeof(uint16_t);
+    const int chunk = exl3_lmhead_chunk_m(exl3_sk_, part.bits2, M, part.K, a_f16_bytes);
+    for (int r0 = 0; r0 < M; r0 += chunk) {
+        const int rm = std::min(chunk, M - r0);
         void* xr = static_cast<uint16_t*>(h_rows) + (size_t)r0 * (size_t)part.K;
         void* yr = static_cast<float*>(out_f32) + (size_t)r0 * (size_t)part.N;
         const size_t begin = l0_.ts_cursor_;
-        // Always use hoisted-Asum for ALL rm in 1..16 so M=1 and verify M=2..16 stay bit-identical (ndiff = 0).
-        const bool use_lmh_ha = (part.bits2 == 12 && exl3_sk_.pair_b8_enabled &&
-                                 exl3_sk_.pair_rot_asum != nullptr && exl3_sk_.lmhead_b12_ha != nullptr &&
-                                 exl3_sk_.pair_asum != nullptr &&
-                                 (size_t)rm * (size_t)part.K <= exl3_a_f16_elems_);
-        if (use_lmh_ha) {
-            l0_.launch(exl3_sk_.pair_rot_asum, (uint32_t)rm, 1u, 1u, 512u, 1u, 1u,
-                       xr, part.suh, part.suh, d_exl3_a_f16_, exl3_sk_.pair_asum, rm, part.K);
-            l0_.launch(exl3_sk_.lmhead_b12_ha, (uint32_t)((cols + 127) / 128), 1u, 1u, 512u, 1u, 1u,
-                       d_exl3_a_f16_, exl3_sk_.pair_asum, part.w_pack, part.svh, yr, rm, part.N, part.K, apply_h128);
-        } else {
-            l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)rm, 1u, 16u, 1u, 1u,
-                       xr, part.suh, d_exl3_a_f16_, rm, part.K);
-            l0_.launch(k_exl3_lmhead_dec_[(size_t)slot], (uint32_t)((cols + 127) / 128), 1u, 1u, 512u, 1u, 1u,
-                       d_exl3_a_f16_, part.w_pack, part.svh, yr, rm, part.N, part.K, apply_h128);
+        // Always use hoisted-Asum across b8/b10/b12/b16 and rm in 1..32 so M=1 and verify/batch stay bit-identical (ndiff = 0).
+        if (!exl3_lmhead_dec_ha_launch(l0_, exl3_sk_, part.bits2, xr, part.suh, part.w_pack, part.svh,
+                                       d_exl3_a_f16_, a_f16_bytes, yr, rm, part.N, part.K, apply_h128, draft_cols)) {
+            if (rm > kMaxSingleVerifyM) {
+                for (int s0 = 0; s0 < rm; s0 += kMaxSingleVerifyM) {
+                    const int sm = std::min(kMaxSingleVerifyM, rm - s0);
+                    void* xsr = static_cast<uint16_t*>(xr) + (size_t)s0 * (size_t)part.K;
+                    void* ysr = static_cast<float*>(yr) + (size_t)s0 * (size_t)part.N;
+                    l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)sm, 1u, 16u, 1u, 1u,
+                               xsr, part.suh, d_exl3_a_f16_, sm, part.K);
+                    l0_.launch(k_exl3_lmhead_dec_[(size_t)slot], (uint32_t)((cols + 127) / 128), 1u, 1u, 512u, 1u, 1u,
+                               d_exl3_a_f16_, part.w_pack, part.svh, ysr, sm, part.N, part.K, apply_h128);
+                }
+            } else {
+                l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)rm, 1u, 16u, 1u, 1u,
+                           xr, part.suh, d_exl3_a_f16_, rm, part.K);
+                l0_.launch(k_exl3_lmhead_dec_[(size_t)slot], (uint32_t)((cols + 127) / 128), 1u, 1u, 512u, 1u, 1u,
+                           d_exl3_a_f16_, part.w_pack, part.svh, yr, rm, part.N, part.K, apply_h128);
+            }
         }
         if (M == 1 && !draft_cols && l0_.ts_mbu_active()) {
             l0_.ts_mbu_.push_back({begin, l0_.ts_cursor_, "lm_head.exl3", exl3_weight_bytes(part.K, part.N, part.bits2)});

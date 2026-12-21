@@ -1616,7 +1616,8 @@ void Gemma4Engine::alloc_scratch_and_kv() {
     if (is_exl3_) {
         const size_t max_part_n = (size_t)std::max({8192, mlp_inter_stride_, H});
         const size_t rows_a = std::max((size_t)M, (size_t)32u);
-        d_exl3_a_f16_     = l0_.alloc_device(rows_a * max_k_act * sizeof(uint16_t), 64);
+        exl3_a_f16_bytes_ = rows_a * max_k_act * sizeof(uint16_t);
+        d_exl3_a_f16_     = l0_.alloc_device(exl3_a_f16_bytes_, 64);
         d_exl3_sx_        = l0_.alloc_device((max_k_act / 128u) * (size_t)M * sizeof(float), 64);
         d_exl3_xhat_      = l0_.alloc_device((size_t)M * sizeof(float), 64);
         d_exl3_part_out_  = l0_.alloc_device(rows_a * max_part_n * sizeof(uint16_t), 64);
@@ -1753,6 +1754,42 @@ void Gemma4Engine::launch_exl3_linear(const PackedLinear& lin, void* x, void* ou
         throw std::runtime_error("Fail-closed: launch_exl3_linear called without loaded EXL3 kernels/weights");
     }
     const bool use_dec = (M <= 16 || m_inv);
+    if (use_dec && M > 16 && M <= 32) {
+        const int apply_h128 = 1;
+        if (lin.exl3_parts.size() == 2 &&
+            lin.exl3_parts[0].bits2 == lin.exl3_parts[1].bits2 &&
+            lin.exl3_parts[0].col_offset == 0 &&
+            lin.exl3_parts[1].col_offset == lin.exl3_parts[0].N &&
+            lin.N == lin.exl3_parts[0].N + lin.exl3_parts[1].N &&
+            exl3_pair_dec_launch(l0_, exl3_sk_, lin.exl3_parts[0], &lin.exl3_parts[1],
+                                 x, d_exl3_a_f16_, exl3_a_f16_bytes_,
+                                 out, static_cast<uint16_t*>(out) + lin.exl3_parts[0].N,
+                                 M, apply_h128, /*cat_out=*/true)) {
+            return;
+        }
+        bool all_ok = true;
+        for (const auto& part : lin.exl3_parts) {
+            if (!exl3_pair_dec_has_kernel(exl3_sk_, part.bits2, M) ||
+                (size_t)M * (size_t)part.K * sizeof(uint16_t) > exl3_a_f16_bytes_ ||
+                part.K <= 0 || (part.K % 128) != 0 || part.N <= 0 || (part.N % 128) != 0) {
+                all_ok = false;
+                break;
+            }
+        }
+        if (all_ok) {
+            const bool multi = (lin.exl3_parts.size() > 1);
+            for (const auto& part : lin.exl3_parts) {
+                void* dst = multi ? d_exl3_part_out_ : out;
+                exl3_pair_dec_launch(l0_, exl3_sk_, part, nullptr, x, d_exl3_a_f16_, exl3_a_f16_bytes_,
+                                     dst, nullptr, M, apply_h128, /*cat_out=*/false);
+                if (multi) {
+                    l0_.d2d_2d(out, (size_t)lin.N * 2u, (size_t)part.col_offset * 2u,
+                               d_exl3_part_out_, (size_t)part.N * 2u, (size_t)part.N * 2u, (size_t)M);
+                }
+            }
+            return;
+        }
+    }
     if (use_dec && M > 16) {
         for (int r0 = 0; r0 < M; r0 += 16) {
             const int rm = std::min(16, M - r0);
@@ -1907,14 +1944,24 @@ void Gemma4Engine::launch_exl3_lm_head(void* h_norm, void* logits_out, int M) {
         throw std::runtime_error("Fail-closed: EXL3 lm_head bits2=" + std::to_string(part.bits2) + " has no FP32 kernel");
     }
     const int apply_h128 = 1;
-    for (int r0 = 0; r0 < M; r0 += 16) {
-        const int rm = std::min(16, M - r0);
+    const int chunk = exl3_lmhead_chunk_m(exl3_sk_, part.bits2, M, part.K, exl3_a_f16_bytes_);
+    for (int r0 = 0; r0 < M; r0 += chunk) {
+        const int rm = std::min(chunk, M - r0);
         void* xr = static_cast<uint16_t*>(h_norm) + (size_t)r0 * (size_t)part.K;
         void* yr = static_cast<float*>(logits_out) + (size_t)r0 * (size_t)part.N;
-        l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)rm, 1u, 16u, 1u, 1u,
-                   xr, part.suh, d_exl3_a_f16_, rm, part.K);
-        l0_.launch(k_exl3_lmhead_dec_[(size_t)slot], (uint32_t)((part.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
-                   d_exl3_a_f16_, part.w_pack, part.svh, yr, rm, part.N, part.K, apply_h128);
+        if (exl3_lmhead_dec_ha_launch(l0_, exl3_sk_, part.bits2, xr, part.suh, part.w_pack, part.svh,
+                                      d_exl3_a_f16_, exl3_a_f16_bytes_, yr, rm, part.N, part.K, apply_h128)) {
+            continue;
+        }
+        for (int s0 = 0; s0 < rm; s0 += 16) {
+            const int sm = std::min(16, rm - s0);
+            void* xsr = static_cast<uint16_t*>(xr) + (size_t)s0 * (size_t)part.K;
+            void* ysr = static_cast<float*>(yr) + (size_t)s0 * (size_t)part.N;
+            l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)sm, 1u, 16u, 1u, 1u,
+                       xsr, part.suh, d_exl3_a_f16_, sm, part.K);
+            l0_.launch(k_exl3_lmhead_dec_[(size_t)slot], (uint32_t)((part.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
+                       d_exl3_a_f16_, part.w_pack, part.svh, ysr, sm, part.N, part.K, apply_h128);
+        }
     }
 }
 

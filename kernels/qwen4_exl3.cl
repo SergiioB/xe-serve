@@ -3438,6 +3438,652 @@ kernel void exl3_mul1_lmhead_dec_b12_ha(
         EXL3_DEC_EPI_SLICE_TYPED(acc1, asum1, 8, M - 8, Out, Svh, EXL3_DEC_STORE_F32);
     }
 }
+
+// =========================================================================
+// Sequentialized 1-tile-live 128-K Block Unpack Helpers (b3..b16)
+//   Keeps only ONE int8 _b (8 GRFs) live at a time so 128-GRF M=1..16 paired
+//   verify and M=17..32 single-pass dense/lm_head stay 0 B spill on Xe2.
+// =========================================================================
+
+#define EXL3_BLK_SEQ_b3(W_PTR, TOT_R, BLK, TILE_FN, STEP_TILE) { \
+    const uint8 _w = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1( \
+        (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 6)); \
+    const uint _wa[6] = {_w.s0, _w.s1, _w.s2, _w.s3, _w.s4, _w.s5}; \
+    _Pragma("unroll") \
+    for (int _hi = 0; _hi < 2; ++_hi) { \
+        const uint _r0 = _wa[_hi * 3 + 0], _r1 = _wa[_hi * 3 + 1], _r2 = _wa[_hi * 3 + 2]; \
+        const uint _r0x = sub_group_shuffle_xor(_r0, 8); \
+        const uint _r1x = sub_group_shuffle_xor(_r1, 8); \
+        const uint _r2x = sub_group_shuffle_xor(_r2, 8); \
+        { \
+            const uint _s0 = exl3_sel_lo(_r0, _r0x, ch); \
+            const uint _s1 = exl3_sel_hi(_r0, _r0x, ch); \
+            const uint _s2 = exl3_sel_lo(_r1, _r1x, ch); \
+            uint _v0, _v1, _v2, _v3; \
+            exl3_b3_build_v4_from_w2(_s0, _s1, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 15u, 13u, 12u, 10u); \
+            STEP_TILE(_hi * 4 + 0, _b0); \
+            exl3_b3_build_v4_from_w2((_s1 << 16) | (_s2 >> 16), _s2 << 16, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 15u, 13u, 12u, 10u); \
+            STEP_TILE(_hi * 4 + 1, _b1); \
+        } \
+        { \
+            const uint _s3 = exl3_sel_hi(_r1, _r1x, ch); \
+            const uint _s4 = exl3_sel_lo(_r2, _r2x, ch); \
+            const uint _s5 = exl3_sel_hi(_r2, _r2x, ch); \
+            uint _v0, _v1, _v2, _v3; \
+            exl3_b3_build_v4_from_w2(_s3, _s4, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 15u, 13u, 12u, 10u); \
+            STEP_TILE(_hi * 4 + 2, _b0); \
+            exl3_b3_build_v4_from_w2((_s4 << 16) | (_s5 >> 16), _s5 << 16, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 15u, 13u, 12u, 10u); \
+            STEP_TILE(_hi * 4 + 3, _b1); \
+        } \
+    } \
+}
+
+#define EXL3_BLK_SEQ_b4(W_PTR, TOT_R, BLK, TILE_FN, STEP_TILE) { \
+    const uint8 _w = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1( \
+        (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 8)); \
+    const uint _wa[8] = {_w.s0, _w.s1, _w.s2, _w.s3, _w.s4, _w.s5, _w.s6, _w.s7}; \
+    _Pragma("unroll") \
+    for (int _k = 0; _k < 8; ++_k) { \
+        uint _v0, _v1, _v2, _v3; \
+        exl3_b4_build_v4(_wa[_k], ch, &_v0, &_v1, &_v2, &_v3); \
+        const int8 _b = TILE_FN(_v0, _v1, _v2, _v3, 14u, 12u, 10u, 8u); \
+        STEP_TILE(_k, _b); \
+    } \
+}
+
+#define EXL3_BLK_SEQ_b5(W_PTR, TOT_R, BLK, TILE_FN, STEP_TILE) { \
+    _Pragma("unroll") \
+    for (int _hi = 0; _hi < 2; ++_hi) { \
+        const uint8 _w = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1( \
+            (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 10 + _hi * 5)); \
+        const uint _r0x = sub_group_shuffle_xor(_w.s0, 8); \
+        const uint _r1x = sub_group_shuffle_xor(_w.s1, 8); \
+        const uint _r2x = sub_group_shuffle_xor(_w.s2, 8); \
+        const uint _r3x = sub_group_shuffle_xor(_w.s3, 8); \
+        const uint _r4x = sub_group_shuffle_xor(_w.s4, 8); \
+        { \
+            const uint _s0 = exl3_sel_lo(_w.s0, _r0x, ch); \
+            const uint _s1 = exl3_sel_hi(_w.s0, _r0x, ch); \
+            const uint _s2 = exl3_sel_lo(_w.s1, _r1x, ch); \
+            const uint _s3 = exl3_sel_hi(_w.s1, _r1x, ch); \
+            const uint _s4 = exl3_sel_lo(_w.s2, _r2x, ch); \
+            uint _v0, _v1, _v2, _v3; \
+            exl3_b5_build_v4_from_w3(_s0, _s1, _s2, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 14u, 11u, 9u, 6u); \
+            STEP_TILE(_hi * 4 + 0, _b0); \
+            exl3_b5_build_v4_from_w3((_s2 << 16) | (_s3 >> 16), (_s3 << 16) | (_s4 >> 16), _s4 << 16, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 14u, 11u, 9u, 6u); \
+            STEP_TILE(_hi * 4 + 1, _b1); \
+        } \
+        { \
+            const uint _s5 = exl3_sel_hi(_w.s2, _r2x, ch); \
+            const uint _s6 = exl3_sel_lo(_w.s3, _r3x, ch); \
+            const uint _s7 = exl3_sel_hi(_w.s3, _r3x, ch); \
+            const uint _s8 = exl3_sel_lo(_w.s4, _r4x, ch); \
+            const uint _s9 = exl3_sel_hi(_w.s4, _r4x, ch); \
+            uint _v0, _v1, _v2, _v3; \
+            exl3_b5_build_v4_from_w3(_s5, _s6, _s7, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 14u, 11u, 9u, 6u); \
+            STEP_TILE(_hi * 4 + 2, _b0); \
+            exl3_b5_build_v4_from_w3((_s7 << 16) | (_s8 >> 16), (_s8 << 16) | (_s9 >> 16), _s9 << 16, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 14u, 11u, 9u, 6u); \
+            STEP_TILE(_hi * 4 + 3, _b1); \
+        } \
+    } \
+}
+
+#define EXL3_BLK_SEQ_b6(W_PTR, TOT_R, BLK, TILE_FN, STEP_TILE) { \
+    const uint8 _w0 = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1( \
+        (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 12)); \
+    const uint _w6 = _w0.s6, _w7 = _w0.s7; \
+    { \
+        const uint _r0x = sub_group_shuffle_xor(_w0.s0, 8), _r1x = sub_group_shuffle_xor(_w0.s1, 8), _r2x = sub_group_shuffle_xor(_w0.s2, 8); \
+        uint _v0, _v1, _v2, _v3; \
+        exl3_b6_build_v4_from_w3(exl3_sel_lo(_w0.s0, _r0x, ch), exl3_sel_hi(_w0.s0, _r0x, ch), exl3_sel_lo(_w0.s1, _r1x, ch), ch, &_v0, &_v1, &_v2, &_v3); \
+        const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 13u, 10u, 7u, 4u); \
+        STEP_TILE(0, _b0); \
+        exl3_b6_build_v4_from_w3(exl3_sel_hi(_w0.s1, _r1x, ch), exl3_sel_lo(_w0.s2, _r2x, ch), exl3_sel_hi(_w0.s2, _r2x, ch), ch, &_v0, &_v1, &_v2, &_v3); \
+        const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 13u, 10u, 7u, 4u); \
+        STEP_TILE(1, _b1); \
+    } \
+    { \
+        const uint _r0x = sub_group_shuffle_xor(_w0.s3, 8), _r1x = sub_group_shuffle_xor(_w0.s4, 8), _r2x = sub_group_shuffle_xor(_w0.s5, 8); \
+        uint _v0, _v1, _v2, _v3; \
+        exl3_b6_build_v4_from_w3(exl3_sel_lo(_w0.s3, _r0x, ch), exl3_sel_hi(_w0.s3, _r0x, ch), exl3_sel_lo(_w0.s4, _r1x, ch), ch, &_v0, &_v1, &_v2, &_v3); \
+        const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 13u, 10u, 7u, 4u); \
+        STEP_TILE(2, _b0); \
+        exl3_b6_build_v4_from_w3(exl3_sel_hi(_w0.s4, _r1x, ch), exl3_sel_lo(_w0.s5, _r2x, ch), exl3_sel_hi(_w0.s5, _r2x, ch), ch, &_v0, &_v1, &_v2, &_v3); \
+        const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 13u, 10u, 7u, 4u); \
+        STEP_TILE(3, _b1); \
+    } \
+    const uint4 _w1 = __builtin_IB_subgroup_block_read_flat_u32_m4k16v1( \
+        (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 12 + 8)); \
+    { \
+        const uint _r0x = sub_group_shuffle_xor(_w6, 8), _r1x = sub_group_shuffle_xor(_w7, 8), _r2x = sub_group_shuffle_xor(_w1.s0, 8); \
+        uint _v0, _v1, _v2, _v3; \
+        exl3_b6_build_v4_from_w3(exl3_sel_lo(_w6, _r0x, ch), exl3_sel_hi(_w6, _r0x, ch), exl3_sel_lo(_w7, _r1x, ch), ch, &_v0, &_v1, &_v2, &_v3); \
+        const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 13u, 10u, 7u, 4u); \
+        STEP_TILE(4, _b0); \
+        exl3_b6_build_v4_from_w3(exl3_sel_hi(_w7, _r1x, ch), exl3_sel_lo(_w1.s0, _r2x, ch), exl3_sel_hi(_w1.s0, _r2x, ch), ch, &_v0, &_v1, &_v2, &_v3); \
+        const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 13u, 10u, 7u, 4u); \
+        STEP_TILE(5, _b1); \
+    } \
+    { \
+        const uint _r0x = sub_group_shuffle_xor(_w1.s1, 8), _r1x = sub_group_shuffle_xor(_w1.s2, 8), _r2x = sub_group_shuffle_xor(_w1.s3, 8); \
+        uint _v0, _v1, _v2, _v3; \
+        exl3_b6_build_v4_from_w3(exl3_sel_lo(_w1.s1, _r0x, ch), exl3_sel_hi(_w1.s1, _r0x, ch), exl3_sel_lo(_w1.s2, _r1x, ch), ch, &_v0, &_v1, &_v2, &_v3); \
+        const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 13u, 10u, 7u, 4u); \
+        STEP_TILE(6, _b0); \
+        exl3_b6_build_v4_from_w3(exl3_sel_hi(_w1.s2, _r1x, ch), exl3_sel_lo(_w1.s3, _r2x, ch), exl3_sel_hi(_w1.s3, _r2x, ch), ch, &_v0, &_v1, &_v2, &_v3); \
+        const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 13u, 10u, 7u, 4u); \
+        STEP_TILE(7, _b1); \
+    } \
+}
+
+#define EXL3_BLK_SEQ_b7(W_PTR, TOT_R, BLK, TILE_FN, STEP_TILE) { \
+    _Pragma("unroll") \
+    for (int _hi = 0; _hi < 2; ++_hi) { \
+        const uint8 _w = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1( \
+            (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 14 + _hi * 7)); \
+        const uint _r0x = sub_group_shuffle_xor(_w.s0, 8); \
+        const uint _r1x = sub_group_shuffle_xor(_w.s1, 8); \
+        const uint _r2x = sub_group_shuffle_xor(_w.s2, 8); \
+        const uint _r3x = sub_group_shuffle_xor(_w.s3, 8); \
+        const uint _r4x = sub_group_shuffle_xor(_w.s4, 8); \
+        const uint _r5x = sub_group_shuffle_xor(_w.s5, 8); \
+        const uint _r6x = sub_group_shuffle_xor(_w.s6, 8); \
+        { \
+            const uint _s0 = exl3_sel_lo(_w.s0, _r0x, ch); \
+            const uint _s1 = exl3_sel_hi(_w.s0, _r0x, ch); \
+            const uint _s2 = exl3_sel_lo(_w.s1, _r1x, ch); \
+            const uint _s3 = exl3_sel_hi(_w.s1, _r1x, ch); \
+            const uint _s4 = exl3_sel_lo(_w.s2, _r2x, ch); \
+            const uint _s5 = exl3_sel_hi(_w.s2, _r2x, ch); \
+            const uint _s6 = exl3_sel_lo(_w.s3, _r3x, ch); \
+            uint _v0, _v1, _v2, _v3; \
+            exl3_b7_build_v4_from_w4(_s0, _s1, _s2, _s3, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 13u, 9u, 6u, 2u); \
+            STEP_TILE(_hi * 4 + 0, _b0); \
+            exl3_b7_build_v4_from_w4((_s3 << 16) | (_s4 >> 16), (_s4 << 16) | (_s5 >> 16), (_s5 << 16) | (_s6 >> 16), _s6 << 16, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 13u, 9u, 6u, 2u); \
+            STEP_TILE(_hi * 4 + 1, _b1); \
+        } \
+        { \
+            const uint _s7  = exl3_sel_hi(_w.s3, _r3x, ch); \
+            const uint _s8  = exl3_sel_lo(_w.s4, _r4x, ch); \
+            const uint _s9  = exl3_sel_hi(_w.s4, _r4x, ch); \
+            const uint _s10 = exl3_sel_lo(_w.s5, _r5x, ch); \
+            const uint _s11 = exl3_sel_hi(_w.s5, _r5x, ch); \
+            const uint _s12 = exl3_sel_lo(_w.s6, _r6x, ch); \
+            const uint _s13 = exl3_sel_hi(_w.s6, _r6x, ch); \
+            uint _v0, _v1, _v2, _v3; \
+            exl3_b7_build_v4_from_w4(_s7, _s8, _s9, _s10, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 13u, 9u, 6u, 2u); \
+            STEP_TILE(_hi * 4 + 2, _b0); \
+            exl3_b7_build_v4_from_w4((_s10 << 16) | (_s11 >> 16), (_s11 << 16) | (_s12 >> 16), (_s12 << 16) | (_s13 >> 16), _s13 << 16, ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 13u, 9u, 6u, 2u); \
+            STEP_TILE(_hi * 4 + 3, _b1); \
+        } \
+    } \
+}
+
+#define EXL3_BLK_SEQ_b8(W_PTR, TOT_R, BLK, TILE_FN, STEP_TILE) { \
+    _Pragma("unroll") \
+    for (int _hi = 0; _hi < 2; ++_hi) { \
+        const uint8 _w = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1( \
+            (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 16 + _hi * 8)); \
+        const uint _wr[8] = {_w.s0, _w.s1, _w.s2, _w.s3, _w.s4, _w.s5, _w.s6, _w.s7}; \
+        _Pragma("unroll") \
+        for (int _hp = 0; _hp < 2; ++_hp) { \
+            uint _v0, _v1, _v2, _v3; \
+            exl3_b8_build_v4(_wr[4 * _hp + 0], _wr[4 * _hp + 1], ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 12u, 8u, 4u, 0u); \
+            STEP_TILE(_hi * 4 + _hp * 2 + 0, _b0); \
+            exl3_b8_build_v4(_wr[4 * _hp + 2], _wr[4 * _hp + 3], ch, &_v0, &_v1, &_v2, &_v3); \
+            const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 12u, 8u, 4u, 0u); \
+            STEP_TILE(_hi * 4 + _hp * 2 + 1, _b1); \
+        } \
+    } \
+}
+
+#define EXL3_BLK_SEQ_b10(W_PTR, TOT_R, BLK, TILE_FN, STEP_TILE) { \
+    _Pragma("unroll") \
+    for (int _p = 0; _p < 4; ++_p) { \
+        const uint8 _w = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1( \
+            (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 20 + _p * 5)); \
+        const uint _r0x = sub_group_shuffle_xor(_w.s0, 8); \
+        const uint _r1x = sub_group_shuffle_xor(_w.s1, 8); \
+        const uint _r2x = sub_group_shuffle_xor(_w.s2, 8); \
+        const uint _r3x = sub_group_shuffle_xor(_w.s3, 8); \
+        const uint _r4x = sub_group_shuffle_xor(_w.s4, 8); \
+        uint _v0, _v1, _v2, _v3; \
+        exl3_b10_build_v4_from_w5(exl3_sel_lo(_w.s0, _r0x, ch), exl3_sel_hi(_w.s0, _r0x, ch), \
+                                  exl3_sel_lo(_w.s1, _r1x, ch), exl3_sel_hi(_w.s1, _r1x, ch), \
+                                  exl3_sel_lo(_w.s2, _r2x, ch), ch, &_v0, &_v1, &_v2, &_v3); \
+        const int8 _b0 = TILE_FN(_v0, _v1, _v2, _v3, 15u, 10u, 5u, 0u); \
+        STEP_TILE(_p * 2 + 0, _b0); \
+        exl3_b10_build_v4_from_w5(exl3_sel_hi(_w.s2, _r2x, ch), exl3_sel_lo(_w.s3, _r3x, ch), \
+                                  exl3_sel_hi(_w.s3, _r3x, ch), exl3_sel_lo(_w.s4, _r4x, ch), \
+                                  exl3_sel_hi(_w.s4, _r4x, ch), ch, &_v0, &_v1, &_v2, &_v3); \
+        const int8 _b1 = TILE_FN(_v0, _v1, _v2, _v3, 15u, 10u, 5u, 0u); \
+        STEP_TILE(_p * 2 + 1, _b1); \
+    } \
+}
+
+#define EXL3_BLK_SEQ_b12(W_PTR, TOT_R, BLK, DIRECT_FN, STEP_TILE) { \
+    _Pragma("unroll") \
+    for (int _p = 0; _p < 4; ++_p) { \
+        const uint8 _w = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1( \
+            (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 24 + _p * 6)); \
+        const int8 _b0 = DIRECT_FN(_w.s0, _w.s1, _w.s2, ch); \
+        STEP_TILE(_p * 2 + 0, _b0); \
+        const int8 _b1 = DIRECT_FN(_w.s3, _w.s4, _w.s5, ch); \
+        STEP_TILE(_p * 2 + 1, _b1); \
+    } \
+}
+
+#define EXL3_BLK_SEQ_b14(W_PTR, TOT_R, BLK, DIRECT_FN, STEP_TILE) { \
+    _Pragma("unroll") \
+    for (int _p = 0; _p < 4; ++_p) { \
+        const uint8 _w = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1( \
+            (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 28 + _p * 7)); \
+        const uint _r0x = sub_group_shuffle_xor(_w.s0, 8); \
+        const uint _r1x = sub_group_shuffle_xor(_w.s1, 8); \
+        const uint _r2x = sub_group_shuffle_xor(_w.s2, 8); \
+        const uint _r3x = sub_group_shuffle_xor(_w.s3, 8); \
+        const uint _r4x = sub_group_shuffle_xor(_w.s4, 8); \
+        const uint _r5x = sub_group_shuffle_xor(_w.s5, 8); \
+        const uint _r6x = sub_group_shuffle_xor(_w.s6, 8); \
+        const int8 _b0 = DIRECT_FN(exl3_sel_lo(_w.s0, _r0x, ch), exl3_sel_hi(_w.s0, _r0x, ch), \
+                                   exl3_sel_lo(_w.s1, _r1x, ch), exl3_sel_hi(_w.s1, _r1x, ch), \
+                                   exl3_sel_lo(_w.s2, _r2x, ch), exl3_sel_hi(_w.s2, _r2x, ch), \
+                                   exl3_sel_lo(_w.s3, _r3x, ch), ch); \
+        STEP_TILE(_p * 2 + 0, _b0); \
+        const int8 _b1 = DIRECT_FN(exl3_sel_hi(_w.s3, _r3x, ch), exl3_sel_lo(_w.s4, _r4x, ch), \
+                                   exl3_sel_hi(_w.s4, _r4x, ch), exl3_sel_lo(_w.s5, _r5x, ch), \
+                                   exl3_sel_hi(_w.s5, _r5x, ch), exl3_sel_lo(_w.s6, _r6x, ch), \
+                                   exl3_sel_hi(_w.s6, _r6x, ch), ch); \
+        STEP_TILE(_p * 2 + 1, _b1); \
+    } \
+}
+
+#define EXL3_BLK_SEQ_b16(W_PTR, TOT_R, BLK, DIRECT_FN, STEP_TILE) { \
+    _Pragma("unroll") \
+    for (int _p = 0; _p < 4; ++_p) { \
+        const uint8 _w = __builtin_IB_subgroup_block_read_flat_u32_m8k16v1( \
+            (long)(W_PTR), N * 4 - 1, (TOT_R) - 1, N * 4 - 1, (int2)(n0, (BLK) * 32 + _p * 8)); \
+        const int8 _b0 = DIRECT_FN(_w.s0, _w.s1, _w.s2, _w.s3, ch); \
+        STEP_TILE(_p * 2 + 0, _b0); \
+        const int8 _b1 = DIRECT_FN(_w.s4, _w.s5, _w.s6, _w.s7, ch); \
+        STEP_TILE(_p * 2 + 1, _b1); \
+    } \
+}
+
+#define EXL3_SEQ_STEP_M1(K_SUB, B_TILE) \
+    acc = intel_sub_group_f16_f16_matrix_mad_k16(as_short(xraw[(K_SUB)]), (B_TILE), acc);
+
+#define EXL3_SEQ_STEP_M16(K_SUB, B_TILE) { \
+    const int _koff = blk * 128 + (K_SUB) * 16; \
+    ushort _ab[8]; \
+    intel_sub_group_2d_block_read_16b_8r16x1c((global void*)A, K * 2, M, K * 2, (int2)(_koff, 0), _ab); \
+    acc0 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &_ab[0])), (B_TILE), acc0); \
+    if (M > 8) { \
+        intel_sub_group_2d_block_read_16b_8r16x1c((global void*)A, K * 2, M, K * 2, (int2)(_koff, 8), _ab); \
+        acc1 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &_ab[0])), (B_TILE), acc1); \
+    } \
+}
+
+#define EXL3_SEQ_STEP_M32(K_SUB, B_TILE) { \
+    const int _koff = blk * 128 + (K_SUB) * 16; \
+    ushort _ab[8]; \
+    intel_sub_group_2d_block_read_16b_8r16x1c((global void*)A, K * 2, M, K * 2, (int2)(_koff, 0), _ab); \
+    acc0 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &_ab[0])), (B_TILE), acc0); \
+    if (M > 8) { \
+        intel_sub_group_2d_block_read_16b_8r16x1c((global void*)A, K * 2, M, K * 2, (int2)(_koff, 8), _ab); \
+        acc1 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &_ab[0])), (B_TILE), acc1); \
+    } \
+    if (M > 16) { \
+        intel_sub_group_2d_block_read_16b_8r16x1c((global void*)A, K * 2, M, K * 2, (int2)(_koff, 16), _ab); \
+        acc2 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &_ab[0])), (B_TILE), acc2); \
+    } \
+    if (M > 24) { \
+        intel_sub_group_2d_block_read_16b_8r16x1c((global void*)A, K * 2, M, K * 2, (int2)(_koff, 24), _ab); \
+        acc3 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, &_ab[0])), (B_TILE), acc3); \
+    } \
+}
+
+// Generalized single-pass wave-filling EXL3 paired dense verify (1, 2, or 3 projections, M=1..16, hoisted Asum_part).
+// Matches exl3_pair_dec_b8 ABI exactly and stays strictly M-invariant (ndiff = 0).
+#define EXL3_DEFINE_PAIR_DEC(KNAME, ROWS_PER_BLK, BLK_SEQ_MACRO, TILE_FN) \
+__attribute__((intel_reqd_sub_group_size(16))) \
+__attribute__((reqd_work_group_size(512, 1, 1))) \
+kernel void KNAME( \
+    global const half*   restrict A_f16, \
+    global const float*  restrict Asum, \
+    global const uint*   restrict W0, \
+    global const uint*   restrict W1, \
+    global const uint*   restrict W2, \
+    global const half*   restrict Svh0, \
+    global const half*   restrict Svh1, \
+    global const half*   restrict Svh2, \
+    global ushort*       restrict Out0, \
+    global ushort*       restrict Out1, \
+    global ushort*       restrict Out2, \
+    const int M, const int N0, const int N1, const int N2, const int K, \
+    const int apply_out_h128, const int cat_out, const int n_asum_parts \
+) { \
+    local float slm_part[4][8][8][16]; \
+    const int tile   = (int)get_group_id(0) * 128; \
+    const int p_idx  = (tile < N0) ? 0 : ((tile < N0 + N1) ? 1 : 2); \
+    const int N      = (p_idx == 0) ? N0 : ((p_idx == 1) ? N1 : N2); \
+    const int pitch  = (cat_out != 0) ? (N0 + N1 + N2) : N; \
+    const int wg_n0  = (p_idx == 0) ? tile : ((p_idx == 1) ? (tile - N0) : (tile - N0 - N1)); \
+    global const half*  restrict A      = A_f16 + (long)p_idx * M * K; \
+    global const float* restrict asum_r = Asum  + (long)(p_idx * M) * EXL3_ASUM_PART_STRIDE; \
+    global const uint*  restrict W_pack = (p_idx == 0) ? W0   : ((p_idx == 1) ? W1   : W2); \
+    global const half*  restrict Svh    = (p_idx == 0) ? Svh0 : ((p_idx == 1) ? Svh1 : Svh2); \
+    global ushort*      restrict Out    = (p_idx == 0) ? Out0 : ((p_idx == 1) ? Out1 : Out2); \
+    const int sg    = (int)get_sub_group_id(); \
+    const int lane  = (int)get_sub_group_local_id(); \
+    const int ks    = sg >> 3; \
+    const int n_sg  = sg & 7; \
+    const int n0    = wg_n0 + n_sg * 16; \
+    const int col   = n0 + lane; \
+    const int ch    = lane >> 3; \
+    const int n_blk = K >> 7; \
+    const int total_rows = n_blk * (ROWS_PER_BLK); \
+    if (M == 1) { \
+        float acc = 0.0f; \
+        __attribute__((opencl_unroll_hint(1))) \
+        for (int blk = ks; blk < n_blk; blk += 4) { \
+            const ushort8 xraw = intel_sub_group_block_read_us8((global const ushort*)(A + blk * 128)); \
+            BLK_SEQ_MACRO(W_pack, total_rows, blk, TILE_FN, EXL3_SEQ_STEP_M1); \
+        } \
+        const float asum = (ks == 0) ? exl3_sum_asum_parts(asum_r, n_asum_parts, lane) : 0.0f; \
+        EXL3_DEC_EPI_M1_TYPED(acc, asum, Out, Svh, EXL3_DEC_STORE_BF16); \
+        return; \
+    } \
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f); \
+    __attribute__((opencl_unroll_hint(1))) \
+    for (int blk = ks; blk < n_blk; blk += 4) { \
+        BLK_SEQ_MACRO(W_pack, total_rows, blk, TILE_FN, EXL3_SEQ_STEP_M16); \
+    } \
+    const int n0_rows = min(M, 8); \
+    float8 asum0 = (float8)(0.0f); \
+    if (ks == 0) { \
+        for (int _r = 0; _r < n0_rows; ++_r) { \
+            asum0[_r] = exl3_sum_asum_parts(asum_r + (long)_r * EXL3_ASUM_PART_STRIDE, n_asum_parts, lane); \
+        } \
+    } \
+    EXL3_DEC_EPI_SLICE_TYPED_PITCH(acc0, asum0, 0, n0_rows, Out, pitch, Svh, EXL3_DEC_STORE_BF16); \
+    if (M > 8) { \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        float8 asum1 = (float8)(0.0f); \
+        if (ks == 0) { \
+            for (int _r = 0; _r < M - 8; ++_r) { \
+                asum1[_r] = exl3_sum_asum_parts(asum_r + (long)(8 + _r) * EXL3_ASUM_PART_STRIDE, n_asum_parts, lane); \
+            } \
+        } \
+        EXL3_DEC_EPI_SLICE_TYPED_PITCH(acc1, asum1, 8, M - 8, Out, pitch, Svh, EXL3_DEC_STORE_BF16); \
+    } \
+}
+
+EXL3_DEFINE_PAIR_DEC(exl3_pair_dec_b4,     8, EXL3_BLK_SEQ_b4,  exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_PAIR_DEC(exl3_pair_dec_b5,    10, EXL3_BLK_SEQ_b5,  exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_PAIR_DEC(exl3_pair_dec_b6,    12, EXL3_BLK_SEQ_b6,  exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_PAIR_DEC(exl3_pair_dec_b7,    14, EXL3_BLK_SEQ_b7,  exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_PAIR_DEC(exl3_pair_dec_b10_ha,20, EXL3_BLK_SEQ_b10, exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_PAIR_DEC(exl3_pair_dec_b12,   24, EXL3_BLK_SEQ_b12, exl3_b12_tile_f16_raw)
+
+// Single-pass 128-GRF M=1..32 (dispatched for M=17..32) EXL3 dense kernel (1, 2, or 3 projections, hoisted Asum_part).
+// Eliminates double-reading weights via two 16-row passes while keeping 0 B spill and strict M-invariance (ndiff = 0).
+#define EXL3_DEFINE_DENSE_DEC_M32(KNAME, ROWS_PER_BLK, BLK_SEQ_MACRO, TILE_FN) \
+__attribute__((intel_reqd_sub_group_size(16))) \
+__attribute__((reqd_work_group_size(512, 1, 1))) \
+kernel void KNAME( \
+    global const half*   restrict A_f16, \
+    global const float*  restrict Asum, \
+    global const uint*   restrict W0, \
+    global const uint*   restrict W1, \
+    global const uint*   restrict W2, \
+    global const half*   restrict Svh0, \
+    global const half*   restrict Svh1, \
+    global const half*   restrict Svh2, \
+    global ushort*       restrict Out0, \
+    global ushort*       restrict Out1, \
+    global ushort*       restrict Out2, \
+    const int M, const int N0, const int N1, const int N2, const int K, \
+    const int apply_out_h128, const int cat_out, const int n_asum_parts \
+) { \
+    local float slm_part[4][8][8][16]; \
+    const int tile   = (int)get_group_id(0) * 128; \
+    const int p_idx  = (tile < N0) ? 0 : ((tile < N0 + N1) ? 1 : 2); \
+    const int N      = (p_idx == 0) ? N0 : ((p_idx == 1) ? N1 : N2); \
+    const int pitch  = (cat_out != 0) ? (N0 + N1 + N2) : N; \
+    const int wg_n0  = (p_idx == 0) ? tile : ((p_idx == 1) ? (tile - N0) : (tile - N0 - N1)); \
+    global const half*  restrict A      = A_f16 + (long)p_idx * M * K; \
+    global const float* restrict asum_r = Asum  + (long)(p_idx * M) * EXL3_ASUM_PART_STRIDE; \
+    global const uint*  restrict W_pack = (p_idx == 0) ? W0   : ((p_idx == 1) ? W1   : W2); \
+    global const half*  restrict Svh    = (p_idx == 0) ? Svh0 : ((p_idx == 1) ? Svh1 : Svh2); \
+    global ushort*      restrict Out    = (p_idx == 0) ? Out0 : ((p_idx == 1) ? Out1 : Out2); \
+    const int sg    = (int)get_sub_group_id(); \
+    const int lane  = (int)get_sub_group_local_id(); \
+    const int ks    = sg >> 3; \
+    const int n_sg  = sg & 7; \
+    const int n0    = wg_n0 + n_sg * 16; \
+    const int col   = n0 + lane; \
+    const int ch    = lane >> 3; \
+    const int n_blk = K >> 7; \
+    const int total_rows = n_blk * (ROWS_PER_BLK); \
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f), acc3 = (float8)(0.0f); \
+    __attribute__((opencl_unroll_hint(1))) \
+    for (int blk = ks; blk < n_blk; blk += 4) { \
+        BLK_SEQ_MACRO(W_pack, total_rows, blk, TILE_FN, EXL3_SEQ_STEP_M32); \
+    } \
+    const int n0_rows = min(M, 8); \
+    float8 asum_s = (float8)(0.0f); \
+    if (ks == 0) { \
+        for (int _r = 0; _r < n0_rows; ++_r) { \
+            asum_s[_r] = exl3_sum_asum_parts(asum_r + (long)_r * EXL3_ASUM_PART_STRIDE, n_asum_parts, lane); \
+        } \
+    } \
+    EXL3_DEC_EPI_SLICE_TYPED_PITCH(acc0, asum_s, 0, n0_rows, Out, pitch, Svh, EXL3_DEC_STORE_BF16); \
+    if (M > 8) { \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        const int n1_rows = min(M - 8, 8); \
+        asum_s = (float8)(0.0f); \
+        if (ks == 0) { \
+            for (int _r = 0; _r < n1_rows; ++_r) { \
+                asum_s[_r] = exl3_sum_asum_parts(asum_r + (long)(8 + _r) * EXL3_ASUM_PART_STRIDE, n_asum_parts, lane); \
+            } \
+        } \
+        EXL3_DEC_EPI_SLICE_TYPED_PITCH(acc1, asum_s, 8, n1_rows, Out, pitch, Svh, EXL3_DEC_STORE_BF16); \
+    } \
+    if (M > 16) { \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        const int n2_rows = min(M - 16, 8); \
+        asum_s = (float8)(0.0f); \
+        if (ks == 0) { \
+            for (int _r = 0; _r < n2_rows; ++_r) { \
+                asum_s[_r] = exl3_sum_asum_parts(asum_r + (long)(16 + _r) * EXL3_ASUM_PART_STRIDE, n_asum_parts, lane); \
+            } \
+        } \
+        EXL3_DEC_EPI_SLICE_TYPED_PITCH(acc2, asum_s, 16, n2_rows, Out, pitch, Svh, EXL3_DEC_STORE_BF16); \
+    } \
+    if (M > 24) { \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        const int n3_rows = M - 24; \
+        asum_s = (float8)(0.0f); \
+        if (ks == 0) { \
+            for (int _r = 0; _r < n3_rows; ++_r) { \
+                asum_s[_r] = exl3_sum_asum_parts(asum_r + (long)(24 + _r) * EXL3_ASUM_PART_STRIDE, n_asum_parts, lane); \
+            } \
+        } \
+        EXL3_DEC_EPI_SLICE_TYPED_PITCH(acc3, asum_s, 24, n3_rows, Out, pitch, Svh, EXL3_DEC_STORE_BF16); \
+    } \
+}
+
+EXL3_DEFINE_DENSE_DEC_M32(exl3_mul1_dense_dec_m32_b3,   6, EXL3_BLK_SEQ_b3,  exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_DENSE_DEC_M32(exl3_mul1_dense_dec_m32_b4,   8, EXL3_BLK_SEQ_b4,  exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_DENSE_DEC_M32(exl3_mul1_dense_dec_m32_b5,  10, EXL3_BLK_SEQ_b5,  exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_DENSE_DEC_M32(exl3_mul1_dense_dec_m32_b6,  12, EXL3_BLK_SEQ_b6,  exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_DENSE_DEC_M32(exl3_mul1_dense_dec_m32_b7,  14, EXL3_BLK_SEQ_b7,  exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_DENSE_DEC_M32(exl3_mul1_dense_dec_m32_b8,  16, EXL3_BLK_SEQ_b8,  exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_DENSE_DEC_M32(exl3_mul1_dense_dec_m32_b10, 20, EXL3_BLK_SEQ_b10, exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_DENSE_DEC_M32(exl3_mul1_dense_dec_m32_b12, 24, EXL3_BLK_SEQ_b12, exl3_b12_tile_f16_raw)
+EXL3_DEFINE_DENSE_DEC_M32(exl3_mul1_dense_dec_m32_b14, 28, EXL3_BLK_SEQ_b14, exl3_b14_tile_f16_raw)
+EXL3_DEFINE_DENSE_DEC_M32(exl3_mul1_dense_dec_m32_b16, 32, EXL3_BLK_SEQ_b16, exl3_b16_tile_f16_raw)
+
+// Hoisted-Asum FP32 lm_head decode/verify (M=1..16) for b8, b10, b16 (matches b12_ha scalar Asum ABI).
+#define EXL3_DEFINE_LMHEAD_DEC_HA(KNAME, ROWS_PER_BLK, BLK_SEQ_MACRO, TILE_FN) \
+__attribute__((intel_reqd_sub_group_size(16))) \
+__attribute__((reqd_work_group_size(512, 1, 1))) \
+kernel void KNAME( \
+    global const half*  restrict A_f16, \
+    global const float* restrict Asum, \
+    global const uint*  restrict W_pack, \
+    global const half*  restrict Svh, \
+    global float*       restrict Out, \
+    const int M, const int N, const int K, const int apply_out_h128 \
+) { \
+    local float slm_part[4][8][8][16]; \
+    global const half* restrict A = A_f16; \
+    const int wg_n0      = (int)get_group_id(0) * 128; \
+    const int sg         = (int)get_sub_group_id(); \
+    const int lane       = (int)get_sub_group_local_id(); \
+    const int ks         = sg >> 3; \
+    const int n_sg       = sg & 7; \
+    const int n0         = wg_n0 + n_sg * 16; \
+    const int col        = n0 + lane; \
+    const int ch         = lane >> 3; \
+    const int n_blk      = K >> 7; \
+    const int total_rows = n_blk * (ROWS_PER_BLK); \
+    if (M == 1) { \
+        float acc = 0.0f; \
+        __attribute__((opencl_unroll_hint(1))) \
+        for (int blk = ks; blk < n_blk; blk += 4) { \
+            const ushort8 xraw = intel_sub_group_block_read_us8((global const ushort*)(A + blk * 128)); \
+            BLK_SEQ_MACRO(W_pack, total_rows, blk, TILE_FN, EXL3_SEQ_STEP_M1); \
+        } \
+        const float asum = (ks == 0) ? Asum[0] : 0.0f; \
+        EXL3_DEC_EPI_M1_TYPED(acc, asum, Out, Svh, EXL3_DEC_STORE_F32); \
+        return; \
+    } \
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f); \
+    __attribute__((opencl_unroll_hint(1))) \
+    for (int blk = ks; blk < n_blk; blk += 4) { \
+        BLK_SEQ_MACRO(W_pack, total_rows, blk, TILE_FN, EXL3_SEQ_STEP_M16); \
+    } \
+    const int n0_rows = min(M, 8); \
+    float8 asum0 = (float8)(0.0f); \
+    if (ks == 0) { \
+        for (int _r = 0; _r < n0_rows; ++_r) asum0[_r] = Asum[_r]; \
+    } \
+    EXL3_DEC_EPI_SLICE_TYPED(acc0, asum0, 0, n0_rows, Out, Svh, EXL3_DEC_STORE_F32); \
+    if (M > 8) { \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        float8 asum1 = (float8)(0.0f); \
+        if (ks == 0) { \
+            for (int _r = 0; _r < M - 8; ++_r) asum1[_r] = Asum[8 + _r]; \
+        } \
+        EXL3_DEC_EPI_SLICE_TYPED(acc1, asum1, 8, M - 8, Out, Svh, EXL3_DEC_STORE_F32); \
+    } \
+}
+
+EXL3_DEFINE_LMHEAD_DEC_HA(exl3_mul1_lmhead_dec_b8_ha,  16, EXL3_BLK_SEQ_b8,  exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_LMHEAD_DEC_HA(exl3_mul1_lmhead_dec_b10_ha, 20, EXL3_BLK_SEQ_b10, exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_LMHEAD_DEC_HA(exl3_mul1_lmhead_dec_b16_ha, 32, EXL3_BLK_SEQ_b16, exl3_b16_tile_f16_raw)
+
+// Single-pass 128-GRF M=1..32 (dispatched for M=17..32) FP32 lm_head decode/verify with hoisted scalar Asum.
+#define EXL3_DEFINE_LMHEAD_DEC_M32(KNAME, ROWS_PER_BLK, BLK_SEQ_MACRO, TILE_FN) \
+__attribute__((intel_reqd_sub_group_size(16))) \
+__attribute__((reqd_work_group_size(512, 1, 1))) \
+kernel void KNAME( \
+    global const half*  restrict A_f16, \
+    global const float* restrict Asum, \
+    global const uint*  restrict W_pack, \
+    global const half*  restrict Svh, \
+    global float*       restrict Out, \
+    const int M, const int N, const int K, const int apply_out_h128 \
+) { \
+    local float slm_part[4][8][8][16]; \
+    global const half* restrict A = A_f16; \
+    const int wg_n0      = (int)get_group_id(0) * 128; \
+    const int sg         = (int)get_sub_group_id(); \
+    const int lane       = (int)get_sub_group_local_id(); \
+    const int ks         = sg >> 3; \
+    const int n_sg       = sg & 7; \
+    const int n0         = wg_n0 + n_sg * 16; \
+    const int col        = n0 + lane; \
+    const int ch         = lane >> 3; \
+    const int n_blk      = K >> 7; \
+    const int total_rows = n_blk * (ROWS_PER_BLK); \
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f), acc3 = (float8)(0.0f); \
+    __attribute__((opencl_unroll_hint(1))) \
+    for (int blk = ks; blk < n_blk; blk += 4) { \
+        BLK_SEQ_MACRO(W_pack, total_rows, blk, TILE_FN, EXL3_SEQ_STEP_M32); \
+    } \
+    const int n0_rows = min(M, 8); \
+    float8 asum_s = (float8)(0.0f); \
+    if (ks == 0) { \
+        for (int _r = 0; _r < n0_rows; ++_r) asum_s[_r] = Asum[_r]; \
+    } \
+    EXL3_DEC_EPI_SLICE_TYPED(acc0, asum_s, 0, n0_rows, Out, Svh, EXL3_DEC_STORE_F32); \
+    if (M > 8) { \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        const int n1_rows = min(M - 8, 8); \
+        asum_s = (float8)(0.0f); \
+        if (ks == 0) { \
+            for (int _r = 0; _r < n1_rows; ++_r) asum_s[_r] = Asum[8 + _r]; \
+        } \
+        EXL3_DEC_EPI_SLICE_TYPED(acc1, asum_s, 8, n1_rows, Out, Svh, EXL3_DEC_STORE_F32); \
+    } \
+    if (M > 16) { \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        const int n2_rows = min(M - 16, 8); \
+        asum_s = (float8)(0.0f); \
+        if (ks == 0) { \
+            for (int _r = 0; _r < n2_rows; ++_r) asum_s[_r] = Asum[16 + _r]; \
+        } \
+        EXL3_DEC_EPI_SLICE_TYPED(acc2, asum_s, 16, n2_rows, Out, Svh, EXL3_DEC_STORE_F32); \
+    } \
+    if (M > 24) { \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        const int n3_rows = M - 24; \
+        asum_s = (float8)(0.0f); \
+        if (ks == 0) { \
+            for (int _r = 0; _r < n3_rows; ++_r) asum_s[_r] = Asum[24 + _r]; \
+        } \
+        EXL3_DEC_EPI_SLICE_TYPED(acc3, asum_s, 24, n3_rows, Out, Svh, EXL3_DEC_STORE_F32); \
+    } \
+}
+
+EXL3_DEFINE_LMHEAD_DEC_M32(exl3_mul1_lmhead_dec_m32_b8,  16, EXL3_BLK_SEQ_b8,  exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_LMHEAD_DEC_M32(exl3_mul1_lmhead_dec_m32_b10, 20, EXL3_BLK_SEQ_b10, exl3_tile_f16_raw_from_v4)
+EXL3_DEFINE_LMHEAD_DEC_M32(exl3_mul1_lmhead_dec_m32_b12, 24, EXL3_BLK_SEQ_b12, exl3_b12_tile_f16_raw)
+EXL3_DEFINE_LMHEAD_DEC_M32(exl3_mul1_lmhead_dec_m32_b16, 32, EXL3_BLK_SEQ_b16, exl3_b16_tile_f16_raw)
+
+#undef EXL3_SEQ_STEP_M1
+#undef EXL3_SEQ_STEP_M16
+#undef EXL3_SEQ_STEP_M32
+#undef EXL3_BLK_SEQ_b3
+#undef EXL3_BLK_SEQ_b4
+#undef EXL3_BLK_SEQ_b5
+#undef EXL3_BLK_SEQ_b6
+#undef EXL3_BLK_SEQ_b7
+#undef EXL3_BLK_SEQ_b8
+#undef EXL3_BLK_SEQ_b10
+#undef EXL3_BLK_SEQ_b12
+#undef EXL3_BLK_SEQ_b14
+#undef EXL3_BLK_SEQ_b16
+#undef EXL3_DEFINE_PAIR_DEC
+#undef EXL3_DEFINE_DENSE_DEC_M32
+#undef EXL3_DEFINE_LMHEAD_DEC_HA
+#undef EXL3_DEFINE_LMHEAD_DEC_M32
 #endif
 EXL3_DEFINE_DENSE_DEC_SK_REDUCE(exl3_mul1_dense_dec_sk_reduce_bf16, ushort, EXL3_DEC_STORE_BF16)
 // FP32 out (the lm_head kernels' output type): DeepSeek-V4.1 compressor wkv / wgate.

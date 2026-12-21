@@ -241,10 +241,11 @@ TARGETS = [
     ("qwen4_exl3", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
      191, True, None),
-    # 83 = 82 (main #324) + 1 (exl3_moe_input_had128_pos_f16).
+    # 106 = 83 (main #324+1) + 6 pair_dec (b4,b5,b6,b7,b10_ha,b12) + 10 dense_dec_m32 (b3..b16)
+    #       + 3 lmhead_dec_ha (b8,b10,b16) + 4 lmhead_dec_m32 (b8,b10,b12,b16).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     83, False, (
+     106, False, (
          "exl3_pair_", "exl3_sh_",
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",

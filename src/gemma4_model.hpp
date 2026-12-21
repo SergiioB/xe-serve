@@ -369,6 +369,7 @@ public:
     // Native EXL3 static scratch buffers (allocated only when is_exl3_)
     void* d_exl3_strip_ = nullptr;     // exl3_dp_scratch_bytes() L2-resident dequantized weight strip
     void* d_exl3_a_f16_ = nullptr;     // fp16[max_batch, max_k]
+    size_t exl3_a_f16_bytes_ = 0;
     void* d_exl3_sx_ = nullptr;        // fp32[(max_k/128) * max_batch]
     void* d_exl3_xhat_ = nullptr;      // fp32[max_batch]
     void* d_exl3_part_out_ = nullptr;  // bf16[max_batch, max_part_n]

@@ -1488,6 +1488,15 @@ struct Glm5NextModel::Impl {
                     return;
                 }
             }
+            if (!out_f32 && M >= 17 && M <= 32) {
+                Q4Exl3Part part{};
+                part.w_pack = l.pack; part.suh = l.suh; part.svh = l.svh;
+                part.K = l.K; part.N = l.N; part.bits2 = l.bits2;
+                if (exl3_pair_dec_launch(rt, exk.sk, part, nullptr, x, exl3_a, exl3_a_elems * sizeof(uint16_t),
+                                         y, nullptr, M, 1)) {
+                    return;
+                }
+            }
             if (!out_f32 && M >= 32 && exk.in_i8 != nullptr && exk.pre_i8[(size_t)slot] != nullptr && exl3_xi8 != nullptr) {
                 rt.launch(exk.in_i8, (uint32_t)M, 1u, 1u, 128u, 1u, 1u,
                           const_cast<void*>(x), l.suh, exl3_xi8, exl3_sx, exl3_xhat, M, l.K);
@@ -1502,15 +1511,23 @@ struct Glm5NextModel::Impl {
                           128u, 1u, 1u, exl3_a, l.pack, l.svh, y, M, l.N, l.K, 1);
                 return;
             }
-            for (int r0 = 0; r0 < M; r0 += 16) {
-                const int rows = std::min(16, M - r0);
+            const int lm_chunk = out_f32
+                ? exl3_lmhead_chunk_m(exk.sk, l.bits2, M, l.K, exl3_a_elems * sizeof(uint16_t))
+                : 16;
+            for (int r0 = 0; r0 < M; r0 += lm_chunk) {
+                const int rows = std::min(lm_chunk, M - r0);
                 const void* xr = (const uint8_t*)x + (size_t)r0 * l.K * 2;
                 void* yr = out_f32 ? (void*)((float*)y + (size_t)r0 * l.N)
                                    : (void*)((uint16_t*)y + (size_t)r0 * l.N);
+                if (out_f32 && exl3_lmhead_dec_ha_launch(rt, exk.sk, l.bits2, xr, l.suh, l.pack, l.svh,
+                                                         exl3_a, exl3_a_elems * sizeof(uint16_t), yr,
+                                                         rows, l.N, l.K, 1)) {
+                    continue;
+                }
                 rt.launch(exk.input_had128, (uint32_t)(l.K / 128), (uint32_t)rows, 1u, 16u, 1u, 1u,
                           const_cast<void*>(xr), l.suh, exl3_a, rows, l.K);
                 if (out_f32) {
-                    if (exk.lmhead_dec[(size_t)slot] != nullptr) {
+                    if (rows <= 16 && exk.lmhead_dec[(size_t)slot] != nullptr) {
                         exl3_dense_dec_launch(rt, exk.sk, exk.lmhead_dec[(size_t)slot], l.bits2, exl3_a, l.pack, l.svh,
                                               yr, rows, l.N, l.K, 1, true);
                     } else {

@@ -4077,12 +4077,18 @@ void DeepseekV41Model::exl3_linear_raw(const void* x, void* w_pack, void* suh, v
         }
         return;
     }
-    void* a_f16 = buf("exl3_a_f16", (size_t)M * (size_t)Kd * 2);
-    if (!prep_reused(Exl3Prep::F16)) {
-        rt_->launch(k_exl3_in_f16_, (uint32_t)(Kd / 128), (uint32_t)M, 1u, 16u, 1u, 1u,
-                    const_cast<void*>(x), suh, a_f16, M, Kd);
-    }
+    const size_t a_f16_bytes = (size_t)M * (size_t)Kd * 2;
+    void* a_f16 = buf("exl3_a_f16", a_f16_bytes);
     if (out_f32) {
+        if (M <= 32 && k_lmh != nullptr &&
+            exl3_lmhead_dec_ha_launch(*rt_, exl3_sk_, bits2, x, suh, w_pack, svh, a_f16, a_f16_bytes, y,
+                                      M, N, Kd, apply_h128)) {
+            return;
+        }
+        if (!prep_reused(Exl3Prep::F16)) {
+            rt_->launch(k_exl3_in_f16_, (uint32_t)(Kd / 128), (uint32_t)M, 1u, 16u, 1u, 1u,
+                        const_cast<void*>(x), suh, a_f16, M, Kd);
+        }
         if (M <= 16 && k_lmh != nullptr) {
             exl3_dense_dec_launch(*rt_, exl3_sk_, k_lmh, bits2, a_f16, w_pack, svh, y, M, N, Kd, apply_h128, true);
             return;
@@ -4097,6 +4103,18 @@ void DeepseekV41Model::exl3_linear_raw(const void* x, void* w_pack, void* suh, v
         const int tot = M * N;
         rt_->launch(K("dsv41_bf16_to_f32"), (uint32_t)((tot + 255) / 256), 1u, 1u, 256u, 1u, 1u, tmp, y, tot);
         return;
+    }
+    if (M > 16 && M <= 32) {
+        Q4Exl3Part part{};
+        part.w_pack = w_pack; part.suh = suh; part.svh = svh;
+        part.K = Kd; part.N = N; part.bits2 = bits2;
+        if (exl3_pair_dec_launch(*rt_, exl3_sk_, part, nullptr, x, a_f16, a_f16_bytes, y, nullptr, M, apply_h128)) {
+            return;
+        }
+    }
+    if (!prep_reused(Exl3Prep::F16)) {
+        rt_->launch(k_exl3_in_f16_, (uint32_t)(Kd / 128), (uint32_t)M, 1u, 16u, 1u, 1u,
+                    const_cast<void*>(x), suh, a_f16, M, Kd);
     }
     if (M <= 16) {
         exl3_dense_dec_launch(*rt_, exl3_sk_, k_dec, bits2, a_f16, w_pack, svh, y, M, N, Kd, apply_h128);

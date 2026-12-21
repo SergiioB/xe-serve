@@ -82,6 +82,32 @@ int main() {
     CHECK(exl3_sh_b8_sk(640, 2560, 40) == 4, "1x shared N=640 K=2560 B60: sk=%d expected 4", exl3_sh_b8_sk(640, 2560, 40));
     CHECK(exl3_sh_b8_sk(2048, 2560, 64) == 0, "wide pair N=2048 should not split: sk=%d", exl3_sh_b8_sk(2048, 2560, 64));
     CHECK(exl3_sh_b8_sk(256, 512, 64) == 0, "short K=512 should not split: sk=%d", exl3_sh_b8_sk(256, 512, 64));
+    // Generalized pair_dec / dec_m32 / lmhead_m32 eligibility helpers & scratch bounds.
+    {
+        Exl3DecSk s;
+        int dummy_k = 1;
+        auto fk = reinterpret_cast<ze_kernel_handle_t>(&dummy_k);
+        s.pair_rot_asum = fk;
+        s.pair_rot_asum_mwg = fk;
+        s.pair_asum = &dummy_k;
+        s.dec32_enabled = true;
+        s.pair_all_enabled = true;
+        s.pair_b8_enabled = true;
+        s.pair_dec_ha[(size_t)exl3_bits2_index(10)] = fk;
+        s.dec_m32[(size_t)exl3_bits2_index(10)] = fk;
+        s.dec_m32_b3 = fk;
+        s.lmhead_m32[(size_t)exl3_bits2_index(10)] = fk;
+        CHECK(exl3_pair_dec_has_kernel(s, 10, 16), "b10 M=16 pair_dec should be eligible");
+        CHECK(!exl3_pair_dec_has_kernel(s, 12, 16), "missing b12 M=16 should fail closed");
+        CHECK(exl3_pair_dec_has_kernel(s, 10, 32), "b10 M=32 dec_m32 should be eligible");
+        CHECK(exl3_pair_dec_has_kernel(s, 3, 24), "b3 M=24 dec_m32 should be eligible");
+        CHECK(!exl3_pair_dec_has_kernel(s, 10, 33), "M=33 must be rejected");
+        CHECK(!exl3_pair_dec_has_kernel(s, 10, 0), "M=0 must be rejected");
+        CHECK(exl3_lmhead_chunk_m(s, 10, 32, 2048, 32u * 2048u * 2u) == 32, "lmhead chunk should be 32 when scratch fits");
+        CHECK(exl3_lmhead_chunk_m(s, 10, 24, 2048, 24u * 2048u * 2u) == 24, "lmhead chunk should clamp to M=24");
+        CHECK(exl3_lmhead_chunk_m(s, 10, 32, 2048, 16u * 2048u * 2u) == 16, "lmhead chunk should fall back to 16 when scratch is tight");
+        CHECK(exl3_lmhead_chunk_m(s, 12, 32, 2048, 32u * 2048u * 2u) == 16, "missing b12 lmhead_m32 should fall back to 16");
+    }
     std::printf("test_exl3_dec_sk_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

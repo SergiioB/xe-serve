@@ -1132,7 +1132,8 @@ void Inkling2Engine::alloc_state_and_scratch() {
     target_taps_buf_   = l0_.alloc_device((size_t)max_m_ * 4 * D * 2);
 
     if (cfg_.is_exl3) {
-        exl3_a_f16_    = l0_.alloc_device((size_t)max_m_ * 3072 * sizeof(uint16_t), 64);
+        exl3_a_f16_bytes_ = (size_t)max_m_ * 3072 * sizeof(uint16_t);
+        exl3_a_f16_       = l0_.alloc_device(exl3_a_f16_bytes_, 64);
         exl3_a_i8_     = l0_.alloc_device((size_t)max_m_ * 3072, 64);
         exl3_sx_       = l0_.alloc_device((size_t)(3072 / 128) * (size_t)max_m_ * sizeof(float), 64);
         exl3_xhat_     = l0_.alloc_device((size_t)max_m_ * sizeof(float), 64);
@@ -1232,6 +1233,21 @@ void Inkling2Engine::launch_exl3_linear(const Ink2Exl3Linear& lin, void* x, void
     if (M == 1 && lin.parts.size() == 2 &&
         exl3_dec_pair_m1(l0_, exl3_sk_, lin.parts[0].base, lin.parts[1].base, x, out, lin.N)) return;
     const int apply_h128 = 1;
+    if (M <= 32 && stride == lin.N) {
+        if (lin.parts.size() == 2 &&
+            lin.parts[0].base.bits2 == lin.parts[1].base.bits2 &&
+            lin.parts[0].base.col_offset == 0 &&
+            lin.parts[1].base.col_offset == lin.parts[0].base.N &&
+            lin.N == lin.parts[0].base.N + lin.parts[1].base.N &&
+            exl3_pair_dec_launch(l0_, exl3_sk_, lin.parts[0].base, &lin.parts[1].base,
+                                 x, exl3_a_f16_, exl3_a_f16_bytes_,
+                                 out, static_cast<uint16_t*>(out) + lin.parts[0].base.N,
+                                 M, apply_h128, /*cat_out=*/true)) return;
+        if (lin.parts.size() == 1 &&
+            exl3_pair_dec_launch(l0_, exl3_sk_, lin.parts[0].base, nullptr,
+                                 x, exl3_a_f16_, exl3_a_f16_bytes_,
+                                 out, nullptr, M, apply_h128, /*cat_out=*/false)) return;
+    }
     bool prev_used_i8 = false;
 
     for (size_t pi = 0; pi < lin.parts.size(); ++pi) {
@@ -1924,10 +1940,13 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
         const int bslot = exl3_bits2_index(part.bits2);
         const int apply_h128 = 1;
         void* raw_logits = (part.N == cfg_.unpadded_vocab_size) ? logits_buf_ : exl3_logits_pad_;
-        l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)lm_M, 1u, 16u, 1u, 1u,
-                   lm_in, part.suh, exl3_a_f16_, lm_M, part.K);
-        l0_.launch(k_exl3_lmhead_dec_[(size_t)bslot], (uint32_t)((part.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
-                   exl3_a_f16_, part.w_pack, part.svh, raw_logits, lm_M, part.N, part.K, apply_h128);
+        if (!exl3_lmhead_dec_ha_launch(l0_, exl3_sk_, part.bits2, lm_in, part.suh, part.w_pack, part.svh,
+                                       exl3_a_f16_, exl3_a_f16_bytes_, raw_logits, lm_M, part.N, part.K, apply_h128)) {
+            l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)lm_M, 1u, 16u, 1u, 1u,
+                       lm_in, part.suh, exl3_a_f16_, lm_M, part.K);
+            l0_.launch(k_exl3_lmhead_dec_[(size_t)bslot], (uint32_t)((part.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
+                       exl3_a_f16_, part.w_pack, part.svh, raw_logits, lm_M, part.N, part.K, apply_h128);
+        }
         if (part.N != cfg_.unpadded_vocab_size) {
             l0_.d2d_2d(logits_buf_, (size_t)cfg_.unpadded_vocab_size * sizeof(float), 0,
                        exl3_logits_pad_, (size_t)part.N * sizeof(float),
@@ -2289,10 +2308,13 @@ void Inkling2Engine::encode_slots_forward(int C) {
         const int bslot = exl3_bits2_index(part.bits2);
         const int apply_h128 = 1;
         void* raw_logits = (part.N == cfg_.unpadded_vocab_size) ? logits_buf_ : exl3_logits_pad_;
-        l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)C, 1u, 16u, 1u, 1u,
-                   inputs_bf16_, part.suh, exl3_a_f16_, C, part.K);
-        l0_.launch(k_exl3_lmhead_dec_[(size_t)bslot], (uint32_t)((part.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
-                   exl3_a_f16_, part.w_pack, part.svh, raw_logits, C, part.N, part.K, apply_h128);
+        if (!exl3_lmhead_dec_ha_launch(l0_, exl3_sk_, part.bits2, inputs_bf16_, part.suh, part.w_pack, part.svh,
+                                       exl3_a_f16_, exl3_a_f16_bytes_, raw_logits, C, part.N, part.K, apply_h128)) {
+            l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)C, 1u, 16u, 1u, 1u,
+                       inputs_bf16_, part.suh, exl3_a_f16_, C, part.K);
+            l0_.launch(k_exl3_lmhead_dec_[(size_t)bslot], (uint32_t)((part.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
+                       exl3_a_f16_, part.w_pack, part.svh, raw_logits, C, part.N, part.K, apply_h128);
+        }
         if (part.N != cfg_.unpadded_vocab_size) {
             l0_.d2d_2d(logits_buf_, (size_t)cfg_.unpadded_vocab_size * sizeof(float), 0,
                        exl3_logits_pad_, (size_t)part.N * sizeof(float),

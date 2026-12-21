@@ -163,6 +163,7 @@ public:
     std::array<ze_kernel_handle_t, 9> k_exl3_lmhead_dec_{};    // b8, b10, b12, b16 (128-GRF, FP32 logits)
     Q3PackedLinear lm_head_exl3_;
     void* d_exl3_a_f16_    = nullptr; // [max(max_batch_, 16) * max_K] FP16 rotated activations
+    size_t exl3_a_f16_bytes_ = 0;
     // L2-strip dequant-once prefill (kernels/exl3_dense_prefill_l2.cl, src/exl3_dense_prefill.hpp): M >= exl3_dp_min_rows(path).
     // XE_EXL3_DENSE_STRIP=0 keeps every prefill projection on the per-tile decode kernels (same-binary A/B control).
     bool exl3_dp_enabled_ = false;

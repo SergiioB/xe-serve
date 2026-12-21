@@ -246,6 +246,7 @@ public:
     // EXL3 activation scratch
     void* d_exl3_strip_ = nullptr;
     void* d_exl3_a_f16_ = nullptr;
+    size_t exl3_a_f16_bytes_ = 0;
     void* d_exl3_part_out_ = nullptr;
     void* d_exl3_sx_ = nullptr;
     void* d_exl3_xhat_ = nullptr;

@@ -375,6 +375,7 @@ public:
 
     // EXL3 scratch buffers
     void* exl3_a_f16_ = nullptr;         // FP16 [max_m, 3072]
+    size_t exl3_a_f16_bytes_ = 0;
     void* exl3_a_i8_ = nullptr;          // I8   [max_m, 3072]
     void* exl3_sx_ = nullptr;            // F32  [24, max_m]
     void* exl3_xhat_ = nullptr;          // F32  [max_m]

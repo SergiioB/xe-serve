@@ -1928,7 +1928,8 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
             if (all_i8_strip) exl3_rows = std::max<size_t>({256u, (size_t)kQ3MaxVerifyRows, rows_cap});
         }
         exl3_rows = std::max<size_t>(exl3_rows, (size_t)kQ3MaxVerifyRows);
-        d_exl3_a_f16_ = l0_.alloc_device(exl3_rows * exl3_dims.max_k * 2, 64);
+        exl3_a_f16_bytes_ = exl3_rows * exl3_dims.max_k * 2;
+        d_exl3_a_f16_ = l0_.alloc_device(exl3_a_f16_bytes_, 64);
         d_exl3_part_out_ = l0_.alloc_device(exl3_rows * (size_t)exl3_dims.max_part_n * 2, 64);
         exl3_part_out_rows_ = exl3_rows;
         if (exl3_prefill_dtype_ == Exl3PrefillDtype::Int8 || exl3_prefill_dtype_ == Exl3PrefillDtype::Int4 ||
@@ -2373,6 +2374,21 @@ void Qwen3HybridEngine::launch_exl3_linear(const Q3PackedLinear& lin, void* x, v
     const int apply_h128 = 1;
     if (M == 1 && lin.exl3_parts.size() == 2 &&
         exl3_dec_pair_m1(l0_, exl3_sk_, lin.exl3_parts[0], lin.exl3_parts[1], x, out, lin.N)) return;
+    if (M <= 32 && (use_dec || M > kQ3MaxVerifyRows)) {
+        if (lin.exl3_parts.size() == 2 &&
+            lin.exl3_parts[0].bits2 == lin.exl3_parts[1].bits2 &&
+            lin.exl3_parts[0].col_offset == 0 &&
+            lin.exl3_parts[1].col_offset == lin.exl3_parts[0].N &&
+            lin.N == lin.exl3_parts[0].N + lin.exl3_parts[1].N &&
+            exl3_pair_dec_launch(l0_, exl3_sk_, lin.exl3_parts[0], &lin.exl3_parts[1],
+                                 x, d_exl3_a_f16_, exl3_a_f16_bytes_,
+                                 out, static_cast<uint16_t*>(out) + lin.exl3_parts[0].N,
+                                 M, apply_h128, /*cat_out=*/true)) return;
+        if (lin.exl3_parts.size() == 1 &&
+            exl3_pair_dec_launch(l0_, exl3_sk_, lin.exl3_parts[0], nullptr,
+                                 x, d_exl3_a_f16_, exl3_a_f16_bytes_,
+                                 out, nullptr, M, apply_h128, /*cat_out=*/false)) return;
+    }
     for (const Q4Exl3Part& part : lin.exl3_parts) {
         const int slot = exl3_bits2_index(part.bits2);
         if (slot < 0) throw std::runtime_error("Fail-closed: launch_exl3_linear invalid bits2=" + std::to_string(part.bits2));
@@ -2422,13 +2438,23 @@ void Qwen3HybridEngine::launch_exl3_lm_head_logits(void* hidden, void* logits, i
     const Q4Exl3Part& part = lm_head_exl3_.exl3_parts[0];
     const int slot = exl3_bits2_index(part.bits2);
     const int apply_h128 = 1;
-    for (int r0 = 0; r0 < rows; r0 += kQ3MaxVerifyRows) {
-        const int rm = std::min(kQ3MaxVerifyRows, rows - r0);
+    const int chunk = exl3_lmhead_chunk_m(exl3_sk_, part.bits2, rows, part.K, exl3_a_f16_bytes_);
+    for (int r0 = 0; r0 < rows; r0 += chunk) {
+        const int rm = std::min(chunk, rows - r0);
         void* xr = static_cast<uint16_t*>(hidden) + (size_t)r0 * (size_t)part.K;
         void* yr = static_cast<float*>(logits) + (size_t)r0 * (size_t)part.N;
-        l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)rm, 1u, 16u, 1u, 1u, xr, part.suh, d_exl3_a_f16_, rm, part.K);
-        l0_.launch(k_exl3_lmhead_dec_[(size_t)slot], (uint32_t)((part.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
-                   d_exl3_a_f16_, part.w_pack, part.svh, yr, rm, part.N, part.K, apply_h128);
+        if (exl3_lmhead_dec_ha_launch(l0_, exl3_sk_, part.bits2, xr, part.suh, part.w_pack, part.svh,
+                                      d_exl3_a_f16_, exl3_a_f16_bytes_, yr, rm, part.N, part.K, apply_h128)) {
+            continue;
+        }
+        for (int s0 = 0; s0 < rm; s0 += kQ3MaxVerifyRows) {
+            const int sm = std::min(kQ3MaxVerifyRows, rm - s0);
+            void* xsr = static_cast<uint16_t*>(xr) + (size_t)s0 * (size_t)part.K;
+            void* ysr = static_cast<float*>(yr) + (size_t)s0 * (size_t)part.N;
+            l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)sm, 1u, 16u, 1u, 1u, xsr, part.suh, d_exl3_a_f16_, sm, part.K);
+            l0_.launch(k_exl3_lmhead_dec_[(size_t)slot], (uint32_t)((part.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
+                       d_exl3_a_f16_, part.w_pack, part.svh, ysr, sm, part.N, part.K, apply_h128);
+        }
     }
 }
 
