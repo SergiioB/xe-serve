@@ -10,10 +10,46 @@
 #include "spin_wait.hpp"
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 
 namespace xe2 {
+
+// Ensure Intel NEO/IGC persistent on-disk compiler cache is enabled (without overriding explicit user
+// env vars) so 2nd-boot portable SPIR-V JIT on LNL/PTL iGPUs and --force-spirv runs is fast.
+static void ensure_neo_shader_cache_env() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const char* persist_env = std::getenv("NEO_CACHE_PERSISTENT");
+        if (persist_env != nullptr && persist_env[0] == '0' && persist_env[1] == '\0') {
+            return;
+        }
+        if (persist_env == nullptr) {
+            ::setenv("NEO_CACHE_PERSISTENT", "1", 0);
+        }
+        if (std::getenv("NEO_CACHE_DIR") == nullptr) {
+            const char* xdg = std::getenv("XDG_CACHE_HOME");
+            const char* home = std::getenv("HOME");
+            std::filesystem::path dir;
+            if (xdg != nullptr && xdg[0] != '\0' && std::filesystem::path(xdg).is_absolute()) {
+                dir = std::filesystem::path(xdg) / "neo_compiler_cache";
+            } else if (home != nullptr && home[0] != '\0' && std::filesystem::path(home).is_absolute()) {
+                dir = std::filesystem::path(home) / ".cache" / "neo_compiler_cache";
+            }
+            if (!dir.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(dir, ec);
+                if (!ec) {
+                    ::setenv("NEO_CACHE_DIR", dir.c_str(), 0);
+                } else if (std::getenv("XE_SERVE_L0_DEBUG") != nullptr) {
+                    std::fprintf(stderr, "[L0] debug: cannot create NEO shader cache dir %s: %s\n",
+                                 dir.c_str(), ec.message().c_str());
+                }
+            }
+        }
+    });
+}
 
 static uint64_t query_device_vram_bytes(ze_device_handle_t dev, uint64_t* out_kmd_usable = nullptr,
                                         uint32_t* out_mem_cnt = nullptr) {
@@ -191,6 +227,7 @@ bool L0Runtime::can_access_peer(const L0Runtime& a, const L0Runtime& b) {
 
 L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
     allow_kernel_spills_ = kernel_spill_override_enabled(std::getenv("XE_ALLOW_KERNEL_SPILLS"));
+    ensure_neo_shader_cache_env();
     ze_result_t zr = zeInit(ZE_INIT_FLAG_GPU_ONLY);
     if (zr != ZE_RESULT_SUCCESS) {
         throw std::runtime_error(
@@ -288,19 +325,22 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
     }
 
     total_vram_bytes_ = query_device_vram_bytes(device_, &kmd_usable_vram_bytes_);
+    uint64_t uma_mem_avail = 0;
     if (is_integrated_) {
-        const uint64_t avail = mem_available_bytes();
-        constexpr uint64_t kUmaOsHeadroom = 2ULL << 30;
-        if (avail > 0) {
-            const uint64_t uma_safe = (avail > kUmaOsHeadroom) ? (avail - kUmaOsHeadroom) : (avail / 2);
-            if (total_vram_bytes_ == 0 || uma_safe < total_vram_bytes_) {
-                std::printf("[L0] Device %d: UMA integrated GPU -> capping allocatable memory to %.2f GiB "
-                            "(L0 reported %.2f GiB, host MemAvailable %.2f GiB, OS headroom %.2f GiB)\n",
-                            device_idx, uma_safe / 1073741824.0,
-                            total_vram_bytes_ / 1073741824.0, avail / 1073741824.0,
-                            kUmaOsHeadroom / 1073741824.0);
-                total_vram_bytes_ = uma_safe;
-            }
+        set_vram_reserve_uma(true);
+        (void)HostPinBudget::process().apply_uma_default();
+        uma_mem_avail = mem_available_bytes();
+        const uint64_t reserve = vram_reserve_bytes();
+        const uint64_t l0_reported = total_vram_bytes_;
+        const uint64_t uma_cap = uma_safe_total_vram_bytes(l0_reported, uma_mem_avail, reserve, kUmaOsHeadroomBytes);
+        if (uma_mem_avail > 0 && (l0_reported == 0 || uma_cap < l0_reported)) {
+            const uint64_t allocatable = vram_allocatable_bytes(uma_cap, reserve);
+            std::printf("[L0] Device %d: UMA integrated GPU -> capping allocatable memory to %.2f GiB "
+                        "(cap=%.2f GiB, reserve=%.2f GiB, L0 reported %.2f GiB, host MemAvailable %.2f GiB, OS headroom %.2f GiB)\n",
+                        device_idx, allocatable / 1073741824.0, uma_cap / 1073741824.0,
+                        reserve / 1073741824.0, l0_reported / 1073741824.0,
+                        uma_mem_avail / 1073741824.0, kUmaOsHeadroomBytes / 1073741824.0);
+            total_vram_bytes_ = uma_cap;
         }
     }
     // Strict cap parsing: a set-but-empty or unparsable XE_VRAM_CAP_GIB stops startup instead of silently
@@ -326,7 +366,16 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
     if (!vram_capped_ && total_vram_bytes_ > 0) {
         const uint64_t reserve = vram_reserve_bytes();
         const uint64_t allocatable = vram_allocatable_bytes(total_vram_bytes_, reserve);
-        if (kmd_usable_vram_bytes_ > total_vram_bytes_) {
+        if (is_integrated_ && uma_mem_avail > 0) {
+            std::printf("[L0] Device %d: UMA accounting: cap=%.2f GiB, host MemAvailable=%.2f GiB, "
+                        "maxAlloc=%.2f GiB, xe-serve reserve=%.2f GiB -> %.2f GiB allocatable\n",
+                        device_idx,
+                        total_vram_bytes_ / 1073741824.0,
+                        uma_mem_avail / 1073741824.0,
+                        max_alloc_bytes_ / 1073741824.0,
+                        reserve / 1073741824.0,
+                        allocatable / 1073741824.0);
+        } else if (kmd_usable_vram_bytes_ > total_vram_bytes_) {
             const double pct = 100.0 * static_cast<double>(total_vram_bytes_) /
                                static_cast<double>(kmd_usable_vram_bytes_);
             std::printf("[L0] Device %d: VRAM accounting: KMD usable=%.2f GiB, L0 reported=%.2f GiB (%.1f%%), "
@@ -659,8 +708,20 @@ ze_module_handle_t L0Runtime::load_module(const std::string& kernel_dir, const s
         std::ifstream test(spv, std::ios::binary);
         if (test.good()) {
             if (!spirv_notified_) {
-                std::printf("[L0] Notice: using portable SPIR-V JIT (%s); first compile takes a few seconds.\n",
-                            force_spirv_ ? "--force-spirv requested" : "no prebuilt AOT for this GPU arch");
+                const char* persist_env = std::getenv("NEO_CACHE_PERSISTENT");
+                const bool cache_on = !(persist_env != nullptr && persist_env[0] == '0' && persist_env[1] == '\0');
+                const char* cache_dir = std::getenv("NEO_CACHE_DIR");
+                if (cache_on) {
+                    std::printf("[L0] Notice: using portable SPIR-V JIT (%s); first compile takes a few seconds "
+                                "(persistent NEO cache enabled%s%s).\n",
+                                force_spirv_ ? "--force-spirv requested" : "no prebuilt AOT for this GPU arch",
+                                (cache_dir && cache_dir[0] != '\0') ? ": " : "",
+                                (cache_dir && cache_dir[0] != '\0') ? cache_dir : "");
+                } else {
+                    std::printf("[L0] Notice: using portable SPIR-V JIT (%s); first compile takes a few seconds "
+                                "(persistent NEO cache disabled).\n",
+                                force_spirv_ ? "--force-spirv requested" : "no prebuilt AOT for this GPU arch");
+                }
                 spirv_notified_ = true;
             }
             ze_module_handle_t mod = load_spirv(spv, jit_build_flags);

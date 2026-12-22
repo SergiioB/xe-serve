@@ -97,7 +97,7 @@ public:
         const int uncaught_;
     };
     mutable bool spirv_notified_ = false;
-    uint64_t total_vram_bytes_ = 0;
+    uint64_t total_vram_bytes_ = 0; // On UMA iGPUs, includes vram_reserve_bytes() so downstream subtraction avoids double-reserving OS headroom
     uint64_t kmd_usable_vram_bytes_ = 0;
     bool vram_capped_ = false;
     uint64_t max_alloc_bytes_ = 0;
