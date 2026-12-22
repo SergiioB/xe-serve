@@ -924,7 +924,7 @@ def check_header_modularity_budget():
         "qwen4_model.hpp": 2387 + 40,
         "qwen4_moe_cpu_cold.hpp": 2138 + 40,
         "qwen4_nvme_prefix_cache.hpp": 2102 + 40,
-        "hardware_doctor.hpp": 1743 + 40,
+        "hardware_doctor.hpp": 1800 + 40,
         "qwen4_exl3.hpp": 1575 + 40,
         "agent_launcher.hpp": 1509 + 40,
         "dsv41_engram_coalesce.hpp": 1271 + 40,

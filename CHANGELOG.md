@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 - **`install.sh`: the kernel stamp still carried the `v0.18.0` prefix (`install.sh`):** `SRC_SHA` was not moved with the pack pin in the `v0.19.0` release, so `tests/test_install_pack_pin.py` failed (`SRC_SHA version prefix matches KERNEL_PACK_VERSION (got 0.18.0, want 0.19.0)`). That test runs in the `static-and-cpu` gate step and in `cpu_suites.py --group py`, so both CI jobs were red on `main` and on every branch based on it, and `static-and-cpu` never reached the C++ CPU suites. The prefix is `v0.19.0-abi1` now. A checkout whose kernels were installed on `v0.19.0` refreshes them once on the next `./install.sh` (verified pack or local build), because the stamp no longer matches.
+- **Static audit: G6 header ceiling for `hardware_doctor.hpp` (`tests/audit_static.py`):** the Lunar Lake / Panther Lake support (#411) grew `src/hardware_doctor.hpp` to `1800` lines, above its ceiling of `1743 + 40`, so `audit_static.py` failed on `main`. The baseline is `1800 + 40` now. No runtime code changed.
 
 ## [0.19.0] - 2026-12-22
 
