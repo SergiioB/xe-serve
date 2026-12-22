@@ -335,24 +335,8 @@ struct GpuSysInfo {
     bool xe_igpu = false;
 };
 
-inline std::string battlemage_arch(uint32_t device) {
-    // Match L0Runtime device-ID classification (src/l0_runtime.cpp):
-    //   0xE20x / 0xE21x -> bmg_g21 (Arc B570 / B580 / Pro B50 / Pro B60)
-    //   0xE22x          -> bmg_g31 (Arc Pro B65 / B65 Super / Pro B70, incl. 0xE223)
-    const uint32_t masked = device & 0xFFF0u;
-    if (masked == 0xE200u || masked == 0xE210u) return "bmg_g21";
-    if (masked == 0xE220u) return "bmg_g31";
-    return {};
-}
-
-inline std::string integrated_xe_arch(uint32_t device) {
-    // Match L0Runtime integrated Xe2/Xe3 classification (src/l0_runtime.cpp):
-    //   0x64A0..0x64BF -> lnl_m (Lunar Lake Xe2-LPG, Arc 130V / 140V)
-    //   0xB080..0xB0BF -> ptl   (Panther Lake Xe3-LPG, Arc B390)
-    if ((device & 0xFFE0u) == 0x64A0u) return "lnl_m";
-    if ((device & 0xFFC0u) == 0xB080u) return "ptl";
-    return {};
-}
+using xe2::battlemage_arch;
+using xe2::integrated_xe_arch;
 
 inline std::vector<GpuSysInfo> scan_intel_gpus(const std::string& sys_root) {
     std::vector<GpuSysInfo> out;
@@ -1019,9 +1003,7 @@ inline Report collect_report(const Options& input_opts) {
                       "The inference GPU is not driving a monitor.");
         }
 
-        if (g.xe_igpu) {
-            continue;
-        }
+        if (g.xe_igpu) continue;
 
         const PcieLink link = read_pcie_link(g.device_path);
         const std::string& cur_speed_s = link.cur_speed_s;
