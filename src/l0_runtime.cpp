@@ -663,7 +663,8 @@ ze_module_handle_t L0Runtime::load_module(const std::string& kernel_dir, const s
                             force_spirv_ ? "--force-spirv requested" : "no prebuilt AOT for this GPU arch");
                 spirv_notified_ = true;
             }
-            ze_module_handle_t mod = load_spirv(spv, jit_build_flags);
+            const std::string spv_flags = l0_resolve_spirv_build_flags(stem, jit_build_flags);
+            ze_module_handle_t mod = load_spirv(spv, spv_flags);
             if (l0_debug) std::fprintf(stderr, "[L0] loaded SPIR-V module %s\n", spv.c_str());
             return mod;
         }

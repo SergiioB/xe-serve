@@ -709,7 +709,7 @@ inline bool probe_odirect(const fs::path& dir, std::string& error) {
 inline hwpolicy::GpuTopology gpu_topology(const std::vector<GpuSysInfo>& gpus) {
     hwpolicy::GpuTopology t;
     for (const auto& g : gpus) {
-        if (!g.battlemage) continue;
+        if (!g.battlemage && !g.xe_igpu) continue;
         uint64_t vram = read_u64_file(g.device_path / "mem_info_vram_total");
         if (vram == 0) vram = read_u64_file(g.card_path / "mem_info_vram_total");
         if (vram == 0) vram = known_vram_bytes(g.device);   // the xe driver does not expose mem_info_vram_total
@@ -719,9 +719,7 @@ inline hwpolicy::GpuTopology gpu_topology(const std::vector<GpuSysInfo>& gpus) {
         }
         if (t.count == 0) {
             t.arch = g.arch;
-            const PcieLink link = read_pcie_link(g.device_path);
-            t.pcie_gt_s = parse_link_speed(link.cur_speed_s);
-            t.pcie_width = link.cur_width;
+            if (!g.xe_igpu) { const PcieLink l = read_pcie_link(g.device_path); t.pcie_gt_s = parse_link_speed(l.cur_speed_s); t.pcie_width = l.cur_width; }
         }
         ++t.count;
         if (vram > 0 && (t.vram_bytes == 0 || vram < t.vram_bytes)) t.vram_bytes = vram;
