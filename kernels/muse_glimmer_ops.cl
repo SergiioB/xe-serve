@@ -3699,6 +3699,178 @@ kernel void mg_q4_t16_xmx_m16_i8_bf16(
     }
 }
 
+// W5.2d. Half-row tiled projection: 0-ULP identical to mg_q4_xmx_m16_i8_bf16 and mg_q4_t16_xmx_m16_i8_bf16.
+//        Each subgroup takes 8 of the 16 rows, so narrow projections (N = 6656) keep twice as many hardware threads
+//        busy, and the freed registers hold the four weight blocks of a 256-column group in flight at once. The two
+//        subgroups of a tile read the same weights from L2. Group order and FP32 accumulation order are unchanged.
+// Grid: (N / 32, ceil(M / 16), 1), Local: (64, 1, 1)  (requires N % 32 == 0, K % 256 == 0)
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_q4_t16_xmx_m8x2_i8_bf16(
+    const global char*  restrict A_i8,
+    const global half*  restrict A_sc,
+    const global float* restrict A_gsum_T,
+    const global uint*  restrict Wp_t16,
+    const global half*  restrict Wsc_T,
+    const global half*  restrict Woff_T,
+    global ushort*      restrict C,
+    const int M, const int K, const int N
+) {
+    const int sg   = (int)get_sub_group_id();       // 0..3 = 2 tiles x 2 row halves
+    const int lane = (int)get_sub_group_local_id(); // 0..15
+    const int n0   = (int)get_group_id(0) * 32 + (sg >> 1) * 16;
+    const int rm0  = (int)get_group_id(1) * 16 + (sg & 1) * 8;
+    if (rm0 >= M || n0 >= N) return;
+
+    const int col = n0 + lane;
+    const int G   = K >> 8;
+    const global uint* wtile = Wp_t16 + (size_t)(n0 >> 4) * (size_t)(K >> 5) * 64ULL;
+    const float8 sa = mg_load_half8_bounded(A_sc + rm0, M - rm0);
+    float8 f = (float8)(0.0f);
+
+    for (int g = 0; g < G; ++g) {
+        uint8 wq[4];
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) wq[s] = intel_sub_group_block_read8(wtile + (size_t)((g << 3) + (s << 1)) * 64ULL);
+        int8 c = (int8)(0);
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int k0 = (g << 8) + (s << 6);
+            ushort ab[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_i8, K, M, K, (int2)(k0 >> 1, rm0), ab);
+            {
+                const uint2 p0 = mg_q4_u32_to_i8x8(wq[s].s0), p1 = mg_q4_u32_to_i8x8(wq[s].s1);
+                const uint2 p2 = mg_q4_u32_to_i8x8(wq[s].s2), p3 = mg_q4_u32_to_i8x8(wq[s].s3);
+                const int8 b0 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+                c = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[0])), b0, c);
+            }
+            {
+                const uint2 p0 = mg_q4_u32_to_i8x8(wq[s].s4), p1 = mg_q4_u32_to_i8x8(wq[s].s5);
+                const uint2 p2 = mg_q4_u32_to_i8x8(wq[s].s6), p3 = mg_q4_u32_to_i8x8(wq[s].s7);
+                const int8 b1 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+                c = intel_sub_group_i8_i8_matrix_mad_k32(as_short8(vload8(0, &ab[8])), b1, c);
+            }
+        }
+        const size_t gn    = (size_t)g * (size_t)N + (size_t)col;
+        const float sc_w   = (float)Wsc_T[gn];
+        const float sc_off = sc_w * (float)Woff_T[gn];
+        const float8 gs = mg_load_f8_bounded(A_gsum_T + (size_t)g * (size_t)M + (size_t)rm0, M - rm0);
+        f = fma(convert_float8(c) * sc_w, sa, fma(gs, (float8)(sc_off), f));
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        if (rm0 + r < M) C[(size_t)(rm0 + r) * (size_t)N + (size_t)col] = mg_f2bf(f[r]);
+    }
+}
+
+// W5.2d1. Single-row tiled projection: 0-ULP identical to mg_q4_gemv_2r_i8_bf16. Eight subgroups compute the exact int32
+//         dots of their own 256-column groups in parallel; subgroup 0 then folds all groups in ascending order, so the
+//         FP32 order never changes. s_v holds [dot * scale] and [scale * offset] per group and lane.
+// Grid: (N / 16, 1, 1), Local: (128, 1, 1) -> 16 KiB SLM  (requires M == 1, N % 16 == 0, K % 256 == 0, K <= 32768)
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_q4_t16_gemv_i8_bf16(
+    const global char*  restrict A_i8,
+    const global half*  restrict A_sc,
+    const global float* restrict A_gsum_T,
+    const global uint*  restrict Wp_t16,
+    const global half*  restrict Wsc_T,
+    const global half*  restrict Woff_T,
+    global ushort*      restrict y,
+    const int M, const int K, const int N
+) {
+    local float s_v[128][2][16];
+    const int sg   = (int)get_sub_group_id();       // 0..7
+    const int lane = (int)get_sub_group_local_id(); // 0..15
+    const int n0   = (int)get_group_id(0) * 16;
+    const int G    = K >> 8;
+    if (M != 1 || n0 >= N || G > 128) return;
+
+    const global uint* wtile = Wp_t16 + (size_t)(n0 >> 4) * (size_t)(K >> 5) * 64ULL;
+    const int g_begin = (G * sg) >> 3;
+    const int g_end   = (G * (sg + 1)) >> 3;
+    for (int g = g_begin; g < g_end; ++g) {
+        uint8 wq[4];
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) wq[s] = intel_sub_group_block_read8(wtile + (size_t)((g << 3) + (s << 1)) * 64ULL);
+        const ushort8 a = intel_sub_group_block_read_us8((const global ushort*)(A_i8 + ((size_t)g << 8)));
+        int c = 0;
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            {
+                const uint2 p0 = mg_q4_u32_to_i8x8(wq[s].s0), p1 = mg_q4_u32_to_i8x8(wq[s].s1);
+                const uint2 p2 = mg_q4_u32_to_i8x8(wq[s].s2), p3 = mg_q4_u32_to_i8x8(wq[s].s3);
+                const int8 b0 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+                c = intel_sub_group_i8_i8_matrix_mad_k32(as_short(a[s * 2]), b0, c);
+            }
+            {
+                const uint2 p0 = mg_q4_u32_to_i8x8(wq[s].s4), p1 = mg_q4_u32_to_i8x8(wq[s].s5);
+                const uint2 p2 = mg_q4_u32_to_i8x8(wq[s].s6), p3 = mg_q4_u32_to_i8x8(wq[s].s7);
+                const int8 b1 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+                c = intel_sub_group_i8_i8_matrix_mad_k32(as_short(a[s * 2 + 1]), b1, c);
+            }
+        }
+        const size_t gn  = (size_t)g * (size_t)N + (size_t)(n0 + lane);
+        const float sc_w = (float)Wsc_T[gn];
+        s_v[g][0][lane] = (float)c * sc_w;
+        s_v[g][1][lane] = sc_w * (float)Woff_T[gn];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        const float sa = (float)A_sc[0];
+        float acc = 0.0f;
+        #pragma unroll 1
+        for (int g = 0; g < G; ++g) acc = fma(s_v[g][0][lane], sa, fma(A_gsum_T[g], s_v[g][1][lane], acc));
+        y[n0 + lane] = mg_f2bf(acc);
+    }
+}
+
+// W5.2e. Row-major fractional_q4 [16 rows, K/8] uint32 -> 16-row tile [K/32, 4, 16] uint32 (load time, lossless).
+//        Rows are addressed from 0 in both buffers; n_cnt % 16 == 0, K % 32 == 0.
+// Grid: (n_cnt / 16, K / 128, 1), Local: (16, 1, 1)
+__attribute__((reqd_work_group_size(16, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_q4_repack_t16(
+    const global uint* restrict Wp,
+    global uint*       restrict Wp_t16,
+    const int K
+) {
+    const int lane = (int)get_sub_group_local_id();
+    const int nt   = (int)get_group_id(0);
+    const int w0   = (int)get_group_id(1) * 16;
+    const size_t words = (size_t)(K >> 3);
+    const global uint* row = Wp + ((size_t)nt * 16 + (size_t)lane) * words + (size_t)w0;
+    global uint*       out = Wp_t16 + ((size_t)nt * words + (size_t)w0) * 16;
+    const uint16 v = vload16(0, row);
+    intel_sub_group_block_write8(out, v.lo);
+    intel_sub_group_block_write8(out + 128, v.hi);
+}
+
+// W5.2f. mg_q4_strip_dequant_i8 for 16-row tiles: same Wq_strip bytes, no SLM transpose.
+// Grid: (ceil(n_cnt / 64), K / 256, 1), Local: (64, 1, 1)
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_q4_t16_strip_dequant_i8(
+    const global uint* restrict Wp_t16,
+    global uint*       restrict Wq_strip,
+    const int n_begin, const int n_cnt, const int K
+) {
+    const int nt = (int)get_group_id(0) * 4 + (int)get_sub_group_id();
+    if (nt >= (n_cnt >> 4)) return;
+    const size_t kb_tot = (size_t)(K >> 5);
+    const size_t kb0    = (size_t)get_group_id(1) * 8;
+    const global uint* src = Wp_t16 + ((size_t)((n_begin >> 4) + nt) * kb_tot + kb0) * 64;
+    global uint*       dst = Wq_strip + ((size_t)nt * kb_tot + kb0) * 128;
+    #pragma unroll
+    for (int kb = 0; kb < 8; ++kb) {
+        const uint4 w = intel_sub_group_block_read4(src + kb * 64);
+        const uint2 p0 = mg_q4_u32_to_i8x8(w.x), p1 = mg_q4_u32_to_i8x8(w.y);
+        const uint2 p2 = mg_q4_u32_to_i8x8(w.z), p3 = mg_q4_u32_to_i8x8(w.w);
+        intel_sub_group_block_write8(dst + kb * 128, (uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+    }
+}
+
 // W5.2b. Single-Launch Direct Register-Unpack M<=16 XMX INT8 LM-Head Verify GEMM -> FP32 + softcap (0 B SLM, 0 barriers!).
 // Grid: (ceil(N / 64), ceil(M / 16), 1), Local: (64, 1, 1)
 __attribute__((reqd_work_group_size(64, 1, 1)))
