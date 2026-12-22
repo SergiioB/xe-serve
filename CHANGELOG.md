@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- **`install.sh`: the kernel stamp still carried the `v0.18.0` prefix (`install.sh`):** `SRC_SHA` was not moved with the pack pin in the `v0.19.0` release, so `tests/test_install_pack_pin.py` failed (`SRC_SHA version prefix matches KERNEL_PACK_VERSION (got 0.18.0, want 0.19.0)`). That test runs in the `static-and-cpu` gate step and in `cpu_suites.py --group py`, so both CI jobs were red on `main` and on every branch based on it, and `static-and-cpu` never reached the C++ CPU suites. The prefix is `v0.19.0-abi1` now. A checkout whose kernels were installed on `v0.19.0` refreshes them once on the next `./install.sh` (verified pack or local build), because the stamp no longer matches.
+
 ## [0.19.0] - 2026-12-22
 
 > **Minor feature & community PR release — new 0-spill kernel pack required.** `v0.19.0` ships `xe-serve-kernels-v0.19.0.tar.gz`, SHA-256 `b2ced98dc736582aec7a0e07528d64bea842a2da56b3eec087e724fb8ff6af39`: `114` required files (`38` required modules x `.spv` + `_bmg_g21.bin` + `_bmg_g31.bin`; `141` files total across `47` modules including `9` optional modules; `1,281` unique kernels, `0 B` spill across `bmg_g21` and `bmg_g31`, `0/47` `.spv` declaring `OpCapability Float64`). Upgrade steps: [`docs/AGENT-UPGRADE-v0.19.0.md`](docs/AGENT-UPGRADE-v0.19.0.md).
