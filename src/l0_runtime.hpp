@@ -67,7 +67,8 @@ public:
     std::string device_name_;
     uint32_t device_id_ = 0;
     uint32_t ip_version_ = 0;
-    std::string arch_tag_; // "bmg_g21" (B50/B60/B580), "bmg_g31" (B65/B70), or "" (SPIR-V JIT)
+    std::string arch_tag_; // "bmg_g21" (B50/B60/B580), "bmg_g31" (B65/B70), "lnl_m" (LNL), "ptl" (PTL), or "" (SPIR-V JIT)
+    bool is_integrated_ = false;
     bool force_spirv_ = false;
     // Optional owner-provided result, initially false. Must outlive this runtime.
     bool* teardown_confirmed_ = nullptr;

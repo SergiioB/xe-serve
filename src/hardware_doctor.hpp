@@ -332,6 +332,7 @@ struct GpuSysInfo {
     std::string driver;
     std::string arch;
     bool battlemage = false;
+    bool xe_igpu = false;
 };
 
 inline std::string battlemage_arch(uint32_t device) {
@@ -341,6 +342,15 @@ inline std::string battlemage_arch(uint32_t device) {
     const uint32_t masked = device & 0xFFF0u;
     if (masked == 0xE200u || masked == 0xE210u) return "bmg_g21";
     if (masked == 0xE220u) return "bmg_g31";
+    return {};
+}
+
+inline std::string integrated_xe_arch(uint32_t device) {
+    // Match L0Runtime integrated Xe2/Xe3 classification (src/l0_runtime.cpp):
+    //   0x64A0..0x64BF -> lnl_m (Lunar Lake Xe2-LPG, Arc 130V / 140V)
+    //   0xB080..0xB0BF -> ptl   (Panther Lake Xe3-LPG, Arc B390)
+    if ((device & 0xFFE0u) == 0x64A0u) return "lnl_m";
+    if ((device & 0xFFC0u) == 0xB080u) return "ptl";
     return {};
 }
 
@@ -367,6 +377,10 @@ inline std::vector<GpuSysInfo> scan_intel_gpus(const std::string& sys_root) {
         if (!sl_ec) g.driver = driver.filename().string();
         g.arch = battlemage_arch(g.device);
         g.battlemage = !g.arch.empty();
+        if (!g.battlemage) {
+            g.arch = integrated_xe_arch(g.device);
+            g.xe_igpu = !g.arch.empty();
+        }
         out.push_back(std::move(g));
     }
     std::sort(out.begin(), out.end(), [](const GpuSysInfo& a, const GpuSysInfo& b) { return a.card < b.card; });
@@ -934,17 +948,25 @@ inline Report collect_report(const Options& input_opts) {
 
     const std::vector<GpuSysInfo> gpus = scan_intel_gpus(sys);
     int battlemage_count = 0;
-    for (const auto& g : gpus) if (g.battlemage) ++battlemage_count;
+    int xe_igpu_count = 0;
+    for (const auto& g : gpus) {
+        if (g.battlemage) ++battlemage_count;
+        if (g.xe_igpu) ++xe_igpu_count;
+    }
     if (gpus.empty()) {
         add_check(r, "gpu.intel", "gpu", Status::Fail,
                   "No Intel GPU found in sysfs",
                   "No PCI device with vendor 0x8086 was found under " + sys + "/class/drm.",
                   "Check `lspci -nnk | grep -A3 -E 'VGA|3D|Display'` and enable the Arc GPU in BIOS/firmware.");
-    } else if (battlemage_count == 0) {
+    } else if (battlemage_count == 0 && xe_igpu_count == 0) {
         add_check(r, "gpu.battlemage", "gpu", Status::Fail,
-                  "Intel display hardware is present, but no Arc Battlemage GPU was detected",
-                  "xe-serve supports Arc B570/B580 and Arc Pro B50/B60/B65/B70 Xe2 cards.",
-                  "Use a supported Battlemage card, or run xe-serve on the host that has it installed.");
+                  "Intel display hardware is present, but no supported Arc GPU was detected",
+                  "xe-serve supports Arc B570/B580, Arc Pro B50/B60/B65/B70 (Xe2), and Lunar Lake / Panther Lake Xe2/Xe3 iGPUs.",
+                  "Use a supported Intel Arc GPU, or run xe-serve on the host that has it installed.");
+    } else if (battlemage_count == 0) {
+        add_check(r, "gpu.xe_igpu", "gpu", Status::Pass,
+                  std::to_string(xe_igpu_count) + " Intel Arc Xe2/Xe3 integrated GPU" + (xe_igpu_count == 1 ? "" : "s") + " detected (SPIR-V JIT / UMA)",
+                  "Lunar Lake (lnl_m) / Panther Lake (ptl) PCI IDs are visible in sysfs; kernels compile via portable SPIR-V JIT.");
     } else {
         add_check(r, "gpu.battlemage", "gpu", Status::Pass,
                   std::to_string(battlemage_count) + " Intel Arc Battlemage GPU" + (battlemage_count == 1 ? "" : "s") + " detected",
@@ -960,7 +982,7 @@ inline Report collect_report(const Options& input_opts) {
     }
 
     for (const auto& g : gpus) {
-        if (!g.battlemage) continue;
+        if (!g.battlemage && !g.xe_igpu) continue;
         const std::string prefix = "gpu." + g.card;
         if (g.driver == "xe") {
             add_check(r, prefix + ".driver", "driver", Status::Pass,
@@ -995,6 +1017,10 @@ inline Report collect_report(const Options& input_opts) {
             add_check(r, prefix + ".display", "performance", Status::Pass,
                       g.card + " has no connected display output",
                       "The inference GPU is not driving a monitor.");
+        }
+
+        if (g.xe_igpu) {
+            continue;
         }
 
         const PcieLink link = read_pcie_link(g.device_path);

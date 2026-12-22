@@ -29,6 +29,8 @@ inline int gpu_bandwidth_gbps(uint32_t pci) {
     if (pci == 0xE20Cu) return 380;               // Arc B570
     if (pci == 0xE20Bu || pci == 0xE211u) return 456; // Arc B580 / Arc Pro B60
     if (pci == 0xE212u) return 224;               // Arc Pro B50
+    if ((pci & 0xFFE0u) == 0x64A0u) return 136;   // Lunar Lake Xe2-LPG iGPU (LPDDR5X UMA)
+    if ((pci & 0xFFC0u) == 0xB080u) return 136;   // Panther Lake Xe3-LPG iGPU (LPDDR5X UMA)
     return 0;
 }
 
