@@ -13917,11 +13917,6 @@ static int run_main(int argc, char** original_argv) {
                 }
             } catch (...) {}
         }
-        if (prefill_chunk == 0 && l0.arch_tag_ == "ptl") {
-            chunk = 8;
-            std::printf("[Qwen4] Panther Lake (ptl) SPIR-V JIT: defaulting --prefill-chunk to 8 for exact output "
-                        "(M>8 Xe3 DPAS prefill pending native AOT)\n");
-        }
         req_decode_batch = std::clamp(req_decode_batch, 8, std::min(32, chunk));
         xe2::Qwen4Engine engine(l0, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, 0, 1, nullptr, moe_cache, kv_layout,
                                 0, -1, kv_unified, kv_pool_bytes, req_decode_batch);

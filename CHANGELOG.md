@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- **Panther Lake (`ptl`, Xe3-LPG) Qwen4 `M > 8` prefill & Gemma-4 D=512 0-spill (`kernels/qwen4_ops.cl`, `kernels/xe2_ops.cl`, `src/main.cpp`, `tests/audit_static.py`, `docs/LAPTOP-IGPU-GUIDE.md`):** added the missing `__attribute__((intel_reqd_sub_group_size(16)))` on `qwen4_gdn_conv_silu_prefill_bf16` (Xe3-LPG IGC had compiled it as SIMD32, breaking subgroup-uniform `cbase` addressing and corrupting Qwen4 prefill above `M = 8`), added a permanent static audit gate in `tests/audit_static.py` requiring `intel_reqd_sub_group_size` on every kernel using subgroup ops, lifted the temporary `ptl` `--prefill-chunk 8` cap in `src/main.cpp` (`6.48x` faster 910-token prefill on Arc B390 with exact greedy parity and `ndiff = 0` under `1207` MTP-K2), and eliminated the `64 B` (1-GRF) register spill in `gemma4_attn_prefill_xmx_su_bf16_d512` under Xe3-LPG IGC by computing the tile mask on-the-fly (`0 B` spill across `ptl`, `bmg_g21`, and `bmg_g31`).
+
 ## [0.19.0] - 2026-12-22
 
 > **Minor feature & community PR release — new 0-spill kernel pack required.** `v0.19.0` ships `xe-serve-kernels-v0.19.0.tar.gz`, SHA-256 `b2ced98dc736582aec7a0e07528d64bea842a2da56b3eec087e724fb8ff6af39`: `114` required files (`38` required modules x `.spv` + `_bmg_g21.bin` + `_bmg_g31.bin`; `141` files total across `47` modules including `9` optional modules; `1,281` unique kernels, `0 B` spill across `bmg_g21` and `bmg_g31`, `0/47` `.spv` declaring `OpCapability Float64`). Upgrade steps: [`docs/AGENT-UPGRADE-v0.19.0.md`](docs/AGENT-UPGRADE-v0.19.0.md).
