@@ -77,6 +77,7 @@ inline const char* effort_for_budget(int64_t budget_tokens) {
 
 // stop_reason for the final message.
 inline std::string stop_reason_for(const std::string& finish_reason, bool has_tool_calls, bool stop_sequence_hit) {
+    if (finish_reason == "tool_loop") return "tool_loop";
     if (has_tool_calls) return "tool_use";
     if (finish_reason == "length") return "max_tokens";
     if (stop_sequence_hit) return "stop_sequence";
@@ -240,7 +241,8 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
         return false;
     }
     // Copied whatever their type: prepare_openai_request refuses a wrong type instead of defaulting it.
-    for (const char* k : {"temperature", "top_p", "top_k"}) {
+    for (const char* k : {"temperature", "top_p", "top_k", "repetition_guard",
+                          "repetition_guard_window", "max_generation_seconds", "x_priority"}) {
         if (const JsonVal* v = jget(in, k); v && v->type != JsonVal::Null) out.obj[k] = *v;
     }
     // The Messages API accepts temperature 0..1 (the shared validator allows OpenAI's 0..2).
@@ -293,6 +295,22 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
         }
     }
 
+    // Anthropic cache_control breakpoints, in render order (tools -> system -> messages).
+    // The integer is the translated message index the breakpoint closes; -1 is the tools-only prefix.
+    auto has_ephemeral_cc = [](const JsonVal& obj) -> bool {
+        const JsonVal* cc = jget(obj, "cache_control");
+        return cc && cc->type == JsonVal::Object && jget_str(*cc, "type") == "ephemeral";
+    };
+    std::vector<int> cache_bps;
+    auto note_cache_bp = [&](int msg_idx) {
+        if (std::ranges::find(cache_bps, msg_idx) != cache_bps.end()) return;
+        if (cache_bps.size() >= 4) {
+            warnings.push_back("cache_control breakpoints beyond the first 4 were ignored");
+            return;
+        }
+        cache_bps.push_back(msg_idx);
+    };
+
     // Tools.
     if (const JsonVal* tools = jget(in, "tools"); tools && tools->type != JsonVal::Null) {
         if (tools->type != JsonVal::Array) { err = "tools: must be an array"; return false; }
@@ -323,6 +341,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
             ot.obj["type"] = jv_str("function");
             ot.obj["function"] = std::move(fn);
             otools.arr.push_back(std::move(ot));
+            if (has_ephemeral_cc(t)) note_cache_bp(-1);
         }
         if (!otools.arr.empty()) out.obj["tools"] = std::move(otools);
     }
@@ -350,11 +369,6 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
     }
 
     // System prompt (honor Anthropic cache_control: {"type": "ephemeral"} breakpoints for Tier-2 pinning).
-    auto has_ephemeral_cc = [](const JsonVal& obj) -> bool {
-        const JsonVal* cc = jget(obj, "cache_control");
-        return cc && cc->type == JsonVal::Object && jget_str(*cc, "type") == "ephemeral";
-    };
-    int cache_bp_msg_idx = -1;
     JsonVal msgs = jv_arr();
     if (const JsonVal* sys = jget(in, "system"); sys && sys->type != JsonVal::Null) {
         std::string text;
@@ -382,7 +396,12 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
         }
         if (!text.empty()) {
             detail::push_msg(msgs, "system", text);
-            if (sys_cc) cache_bp_msg_idx = (int)msgs.arr.size() - 1;
+            if (sys_cc) {
+                // A system breakpoint already covers the complete tools prefix (render order is
+                // tools -> system), so the stable leading breakpoint is the combined system+tools boundary.
+                cache_bps.erase(std::remove(cache_bps.begin(), cache_bps.end(), -1), cache_bps.end());
+                note_cache_bp((int)msgs.arr.size() - 1);
+            }
         }
     }
 
@@ -413,6 +432,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
             std::string pending;
             bool any_user_part = false;
             bool has_real_image = false;
+            bool user_cc = false;
             JsonVal mm_parts = jv_arr();
             auto flush_pending_text_to_mm = [&]() {
                 if (any_user_part && !pending.empty()) {
@@ -425,6 +445,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                 any_user_part = false;
             };
             auto flush = [&]() {
+                const size_t before = msgs.arr.size();
                 if (has_real_image) {
                     flush_pending_text_to_mm();
                     JsonVal um = jv_obj();
@@ -436,6 +457,8 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                 } else if (any_user_part) {
                     detail::push_msg(msgs, "user", pending);
                 }
+                if (user_cc && msgs.arr.size() > before) note_cache_bp((int)msgs.arr.size() - 1);
+                user_cc = false;
                 pending.clear();
                 any_user_part = false;
             };
@@ -444,7 +467,6 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                 pending += t;
                 any_user_part = true;
             };
-            bool user_cc = false;
             for (const auto& b : content->arr) {
                 if (b.type == JsonVal::String) { add_text(b.str); continue; }
                 const bool block_cc = has_ephemeral_cc(b);
@@ -479,7 +501,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                     t.obj["content"] = parts.type == JsonVal::Array ? std::move(parts)
                                                                     : jv_str(detail::tool_result_text(b, warnings));
                     msgs.arr.push_back(std::move(t));
-                    if (block_cc) cache_bp_msg_idx = (int)msgs.arr.size() - 1;
+                    if (block_cc) note_cache_bp((int)msgs.arr.size() - 1);
                 } else if (ty == "thinking" || ty == "redacted_thinking") {
                     // not meaningful on a user turn
                 } else {
@@ -487,7 +509,6 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                 }
             }
             flush();
-            if (user_cc && !msgs.arr.empty()) cache_bp_msg_idx = (int)msgs.arr.size() - 1;
         } else {
             JsonVal a = jv_obj();
             a.obj["role"] = jv_str("assistant");
@@ -527,11 +548,13 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
             if (!reasoning.empty()) a.obj["reasoning"] = jv_str(reasoning);
             if (!calls.arr.empty()) a.obj["tool_calls"] = std::move(calls);
             msgs.arr.push_back(std::move(a));
-            if (asst_cc) cache_bp_msg_idx = (int)msgs.arr.size() - 1;
+            if (asst_cc) note_cache_bp((int)msgs.arr.size() - 1);
         }
     }
-    if (cache_bp_msg_idx >= 0) {
-        out.obj["_xe_cache_breakpoint_msg_idx"] = jv_int(cache_bp_msg_idx);
+    if (!cache_bps.empty()) {
+        JsonVal bps = jv_arr();
+        for (int bp : cache_bps) bps.arr.push_back(jv_int(bp));
+        out.obj["_xe_cache_breakpoints_msg_idx"] = std::move(bps);
     }
     out.obj["messages"] = std::move(msgs);
     return true;
@@ -549,13 +572,15 @@ public:
 
     const std::string& id() const { return id_; }
 
-    std::string start(int prompt_tokens, int cached_tokens = 0) const {
+    std::string start(int prompt_tokens, int cached_tokens = 0, int cache_creation_tokens = 0) const {
         const int cached = std::max(0, std::min(cached_tokens, prompt_tokens));
+        const int created = std::max(0, std::min(cache_creation_tokens, prompt_tokens - cached));
         std::string msg = "{\"type\":\"message_start\",\"message\":{\"id\":" + json_escape(id_) +
                           ",\"type\":\"message\",\"role\":\"assistant\",\"model\":" + json_escape(model_) +
                           ",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":" +
-                          std::to_string(prompt_tokens - cached) +
-                          ",\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":" + std::to_string(cached) +
+                          std::to_string(prompt_tokens - cached - created) +
+                          ",\"cache_creation_input_tokens\":" + std::to_string(created) +
+                          ",\"cache_read_input_tokens\":" + std::to_string(cached) +
                           ",\"output_tokens\":0}}}";
         return proto::sse_event("message_start", msg) + ping_event();
     }
@@ -637,6 +662,35 @@ public:
         return out;
     }
 
+    // A tool_use block streamed while the call decodes: tool_start opens it once the name is known and sends the empty
+    // input_json_delta Anthropic's stream opens with, tool_args sends each piece of the input's JSON, tool_end closes it.
+    // ARGS_JSON is the input the block records for message_json(); it equals the pieces joined.
+    std::string tool_start(const std::string& call_id, const std::string& name) {
+        std::string out = close_open();
+        lead_ws_.clear();
+        open_ = Open::Tool;
+        tool_id_ = to_tool_use_id(call_id);
+        tool_name_ = name;
+        out += proto::sse_event("content_block_start",
+            "{\"type\":\"content_block_start\",\"index\":" + std::to_string(index_) +
+            ",\"content_block\":{\"type\":\"tool_use\",\"id\":" + json_escape(tool_id_) + ",\"name\":" + json_escape(name) +
+            ",\"input\":{}}}");
+        out += delta("input_json_delta", "partial_json", "");
+        return out;
+    }
+
+    std::string tool_args(const std::string& piece) {
+        if (open_ != Open::Tool || piece.empty()) return "";
+        buf_ += piece;
+        return delta("input_json_delta", "partial_json", piece);
+    }
+
+    std::string tool_end(const std::string& args_json = std::string()) {
+        if (open_ != Open::Tool) return "";
+        tool_input_ = args_json;
+        return close_open();
+    }
+
     int tool_call_count() const { return tool_calls_; }
 
     // Closes any open block and emits message_delta + message_stop.
@@ -666,16 +720,19 @@ public:
                ",\"usage\":" + usage_json(u) + "}";
     }
 
-    // input_tokens excludes cache reads in this API: total prompt = input + cache_read + cache_creation.
+    // input_tokens excludes cache reads and writes in this API:
+    // total prompt = input + cache_read + cache_creation.
     static std::string usage_json(const proto::UsageCounts& u) {
         const int cached = std::max(0, std::min(u.cached_tokens, u.prompt_tokens));
-        return "{\"input_tokens\":" + std::to_string(u.prompt_tokens - cached) +
-               ",\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":" + std::to_string(cached) +
+        const int created = std::max(0, std::min(u.cache_creation_tokens, u.prompt_tokens - cached));
+        return "{\"input_tokens\":" + std::to_string(u.prompt_tokens - cached - created) +
+               ",\"cache_creation_input_tokens\":" + std::to_string(created) +
+               ",\"cache_read_input_tokens\":" + std::to_string(cached) +
                ",\"output_tokens\":" + std::to_string(u.completion_tokens) + "}";
     }
 
 private:
-    enum class Open { None, Thinking, Text };
+    enum class Open { None, Thinking, Text, Tool };
 
     std::string delta(const char* dtype, const char* field, const std::string& t) const {
         return proto::sse_event("content_block_delta",
@@ -694,6 +751,14 @@ private:
         } else if (open_ == Open::Text) {
             blocks_.push_back("{\"type\":\"text\",\"text\":" + json_escape(buf_) + "}");
             tail_ws_.clear();
+        } else if (open_ == Open::Tool) {
+            const std::string raw = !tool_input_.empty() ? tool_input_ : buf_.empty() ? std::string("{}") : buf_;
+            JsonVal input;
+            if (!JsonParser::try_parse_strict(raw, input, false, JsonParser::Order::All) || input.type != JsonVal::Object) input = jv_obj();
+            blocks_.push_back("{\"type\":\"tool_use\",\"id\":" + json_escape(tool_id_) + ",\"name\":" + json_escape(tool_name_) +
+                              ",\"input\":" + json_stringify_ordered(input) + "}");
+            tool_input_.clear();
+            ++tool_calls_;
         } else {
             return out;
         }
@@ -714,6 +779,7 @@ private:
     std::string lead_ws_;
     std::string tail_ws_;
     std::vector<std::string> blocks_;
+    std::string tool_id_, tool_name_, tool_input_; // the streamed tool_use block that is open
 };
 
 } // namespace xe2::anthropic

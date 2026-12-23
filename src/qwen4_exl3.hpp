@@ -9,9 +9,12 @@
 // fail-closed gate, integer + fractional (2.5 / 3.5 bpw) super-tile repacker, and
 // embedding/matrix unpacker without a GPU.
 
+#include "xe_core/linear_desc.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -119,7 +122,8 @@ enum class Exl3PrefillDtype {
     Auto = 0, // Routed MoE & Gemma-4: exact FP16 DPAS (Gemma-4 uses exact FP16 L2-strip at M >= 1536).
               // Dense EXL3 on Qwen3 hybrid & Llama (exl3_dense_prefill_plan.hpp): INT8 L2-strip prefill for bits2 <= 10, exact FP16 above.
     Int8 = 1, // Zero-Bias INT8 (W8 x g128 A8) for all bits2 <= 10 (K <= 5); exact FP16 for bits2 >= 12 and lm_head
-    Fp16 = 2  // Exact FP16 DPAS everywhere
+    Fp16 = 2, // Exact FP16 DPAS everywhere
+    Int4 = 3  // Opt-in 734 TOPS INT4xINT4 DPAS (K=64) L2-strip for dense projections bits2 <= 10 (falls back to Int8/Fp16 elsewhere)
 };
 
 inline const char* exl3_prefill_dtype_name(Exl3PrefillDtype d) noexcept {
@@ -127,6 +131,7 @@ inline const char* exl3_prefill_dtype_name(Exl3PrefillDtype d) noexcept {
         case Exl3PrefillDtype::Auto: return "auto";
         case Exl3PrefillDtype::Int8: return "int8";
         case Exl3PrefillDtype::Fp16: return "fp16";
+        case Exl3PrefillDtype::Int4: return "int4";
     }
     return "auto";
 }
@@ -136,9 +141,10 @@ inline Exl3PrefillDtype parse_exl3_prefill_dtype(const char* raw) {
         return Exl3PrefillDtype::Auto;
     }
     if (std::strcmp(raw, "int8") == 0) return Exl3PrefillDtype::Int8;
+    if (std::strcmp(raw, "int4") == 0) return Exl3PrefillDtype::Int4;
     if (std::strcmp(raw, "fp16") == 0) return Exl3PrefillDtype::Fp16;
     throw std::runtime_error(
-        "Fail-closed: --exl3-prefill-dtype / XE_EXL3_PREFILL_DTYPE must be auto, int8, or fp16 (got '" +
+        "Fail-closed: --exl3-prefill-dtype / XE_EXL3_PREFILL_DTYPE must be auto, int8, int4, or fp16 (got '" +
         std::string(raw) + "')");
 }
 
@@ -153,6 +159,7 @@ inline constexpr bool exl3_prefill_uses_int8(Exl3PrefillDtype policy, int bits2,
         case Exl3PrefillDtype::Auto:
             return false;
         case Exl3PrefillDtype::Int8:
+        case Exl3PrefillDtype::Int4:
             return bits2 <= 10;
     }
     return false;
@@ -280,15 +287,7 @@ inline void exl3_fwht_inplace(float* v, int n) noexcept {
 // Device Descriptor for One EXL3 Projection Part (1..3 parts per Q4Linear)
 // =========================================================================
 
-struct Q4Exl3Part {
-    int   bits2 = 0;          // 4, 5, 6, 7, 8, 10, 12, 14, 16
-    int   K = 0;
-    int   N = 0;
-    int   col_offset = 0;     // column offset inside parent fused output [0..parent_N)
-    void* w_pack = nullptr;   // [(K/128) * (2*bits2), N] uint32 (device)
-    void* suh = nullptr;      // [K] fp16 (device)
-    void* svh = nullptr;      // [N] fp16 (device)
-};
+using Q4Exl3Part = core::XeExl3Part;
 
 template<class Parts>
 inline size_t exl3_parts_bytes(const Parts& parts) {
@@ -330,6 +329,7 @@ struct Exl3Config {
     std::string codebook;
     double      bits = 0.0;
     int         head_bits = 0;
+    double      mtp_bits = 0.0;
     std::unordered_map<std::string, Exl3TensorMeta> tensors;
 
     const Exl3TensorMeta* find(const std::string& base) const noexcept {
@@ -340,6 +340,37 @@ struct Exl3Config {
     const Exl3TensorMeta* find_matrix(const std::string& base) const noexcept {
         const Exl3TensorMeta* m = find(base);
         return (m && m->is_exl3) ? m : nullptr;
+    }
+
+    int mtp_bits2() const noexcept {
+        const double b2d = mtp_bits * 2.0;
+        const int b2 = static_cast<int>(std::llround(b2d));
+        return (mtp_bits > 0.0 && std::fabs(b2d - static_cast<double>(b2)) <= 1e-6 && exl3_valid_bits2(b2)) ? b2 : 0;
+    }
+
+    // Embedded Flash-Next MTP sidecars are EXL3-packed in the main shard set, but upstream
+    // quantization_config.json currently omits every mtp.* tensor_storage entry. The root-level
+    // mtp_bits scalar is the checkpoint contract for those matrices; expose it only for mtp.*
+    // names and let the shape validator (words_per_tile == 8*bits2) fail closed on any mismatch.
+    static bool is_mtp_base(const std::string& base) {
+        return base.rfind("mtp.", 0) == 0 || base.rfind("model.mtp.", 0) == 0;
+    }
+
+    Exl3TensorMeta mtp_fallback_meta(const std::string& base) const {
+        Exl3TensorMeta meta;
+        if (is_mtp_base(base) && mtp_bits2() != 0) {
+            meta.is_exl3 = true;
+            meta.bits2 = mtp_bits2();
+            meta.codebook = "mul1";
+        }
+        return meta;
+    }
+
+    // Value-returning lookup used by loading paths that must honor the root-level embedded
+    // Flash-Next MTP contract when tensor_storage omits every mtp.* entry.
+    Exl3TensorMeta matrix_meta_with_mtp_fallback(const std::string& base) const {
+        if (const Exl3TensorMeta* m = find_matrix(base)) return *m;
+        return mtp_fallback_meta(base);
     }
 
     const Exl3TensorMeta& require_exl3_mul1(const std::string& base) const {
@@ -371,7 +402,13 @@ struct Exl3Config {
         const std::string lp = layer_prefix + ".mlp.experts.";
         for (int e = 0; e < E; ++e) {
             const std::string base = lp + std::to_string(e) + "." + suffix;
-            const auto& meta = require_exl3_mul1(base);
+            const Exl3TensorMeta meta = matrix_meta_with_mtp_fallback(base);
+            if (!meta.is_exl3) {
+                throw std::runtime_error("Fail-closed: EXL3 tensor_storage missing EXL3 entry for '" + base + "'");
+            }
+            if (meta.codebook != "mul1" || !exl3_valid_bits2(meta.bits2)) {
+                throw std::runtime_error("Fail-closed: unsupported EXL3 MoE metadata at '" + base + "'");
+            }
             if (e == 0) {
                 bits2_ref = meta.bits2;
             } else if (meta.bits2 != bits2_ref) {
@@ -425,82 +462,72 @@ struct Exl3Config {
                 }
                 ++p;
             }
-            std::string parse_str() {
-                expect('"');
-                std::string out;
+            void parse_str_into(std::string& out) {
+                expect('"'); out.clear();
                 while (p < end && *p != '"') {
                     if (*p == '\\') {
-                        ++p;
-                        if (p >= end) throw std::runtime_error("Fail-closed: EXL3 JSON truncated escape");
+                        if (++p >= end) throw std::runtime_error("Fail-closed: EXL3 JSON truncated escape");
                         switch (*p) {
-                            case '"':  out.push_back('"');  break;
-                            case '\\': out.push_back('\\'); break;
-                            case '/':  out.push_back('/');  break;
-                            case 'b':  out.push_back('\b'); break;
-                            case 'f':  out.push_back('\f'); break;
-                            case 'n':  out.push_back('\n'); break;
-                            case 'r':  out.push_back('\r'); break;
-                            case 't':  out.push_back('\t'); break;
-                            case 'u': {
-                                if (end - p < 5) throw std::runtime_error("Fail-closed: EXL3 JSON bad \\u escape");
-                                p += 4;
-                                out.push_back('?');
-                                break;
-                            }
+                            case '"': case '\\': case '/': out.push_back(*p); break;
+                            case 'b': out.push_back('\b'); break; case 'f': out.push_back('\f'); break;
+                            case 'n': out.push_back('\n'); break; case 'r': out.push_back('\r'); break;
+                            case 't': out.push_back('\t'); break;
+                            case 'u': if (end - p < 5) throw std::runtime_error("Fail-closed: EXL3 JSON bad \\u escape"); p += 4; out.push_back('?'); break;
                             default: out.push_back(*p); break;
                         }
                         ++p;
                     } else {
-                        out.push_back(*p++);
+                        const char* s0 = p;
+                        while (p < end && *p != '"' && *p != '\\') ++p;
+                        out.append(s0, static_cast<size_t>(p - s0));
                     }
                 }
                 expect('"');
-                return out;
             }
-            double parse_num() {
-                ws();
-                const char* start = p;
+            std::string parse_str() { std::string out; parse_str_into(out); return out; }
+            void skip_str() {
+                expect('"');
+                while (p < end && *p != '"') {
+                    if (*p == '\\') {
+                        if (++p >= end) throw std::runtime_error("Fail-closed: EXL3 JSON truncated escape");
+                        if (*p == 'u') { if (end - p < 5) throw std::runtime_error("Fail-closed: EXL3 JSON bad \\u escape"); p += 4; }
+                    }
+                    ++p;
+                }
+                expect('"');
+            }
+            const char* scan_num_tok() {
+                ws(); const char* s = p;
                 if (p < end && (*p == '-' || *p == '+')) ++p;
                 while (p < end && ((*p >= '0' && *p <= '9') || *p == '.' || *p == 'e' || *p == 'E' || *p == '-' || *p == '+')) ++p;
-                if (p == start) throw std::runtime_error("Fail-closed: EXL3 JSON expected number");
-                char* eptr = nullptr;
-                const std::string num_s(start, static_cast<size_t>(p - start));
-                const double val = std::strtod(num_s.c_str(), &eptr);
-                if (eptr != num_s.c_str() + num_s.size() || !std::isfinite(val)) {
-                    throw std::runtime_error("Fail-closed: EXL3 JSON invalid number '" + num_s + "'");
-                }
+                if (p == s) throw std::runtime_error("Fail-closed: EXL3 JSON expected number");
+                return s;
+            }
+            double parse_num() {
+                const char* s = scan_num_tok(); const size_t n = static_cast<size_t>(p - s);
+                char buf[64]; char* ep = nullptr;
+                const bool small = n < sizeof(buf);
+                std::string big; if (!small) big.assign(s, n); else { std::memcpy(buf, s, n); buf[n] = '\0'; }
+                const char* c = small ? buf : big.c_str();
+                const double val = std::strtod(c, &ep);
+                if (ep != c + n || !std::isfinite(val)) throw std::runtime_error("Fail-closed: EXL3 JSON invalid number '" + std::string(s, n) + "'");
                 return val;
             }
             void skip_value() {
-                ws();
-                if (p >= end) throw std::runtime_error("Fail-closed: EXL3 JSON unexpected EOF");
-                if (*p == '"') { (void)parse_str(); return; }
+                ws(); if (p >= end) throw std::runtime_error("Fail-closed: EXL3 JSON unexpected EOF");
+                if (*p == '"') { skip_str(); return; }
                 if (*p == '{') {
-                    ++p;
-                    if (peek_ch('}')) { ++p; return; }
-                    for (;;) {
-                        (void)parse_str();
-                        expect(':');
-                        skip_value();
-                        if (peek_ch(',')) { ++p; continue; }
-                        expect('}');
-                        return;
-                    }
+                    ++p; if (peek_ch('}')) { ++p; return; }
+                    for (;;) { skip_str(); expect(':'); skip_value(); if (peek_ch(',')) { ++p; continue; } expect('}'); return; }
                 }
                 if (*p == '[') {
-                    ++p;
-                    if (peek_ch(']')) { ++p; return; }
-                    for (;;) {
-                        skip_value();
-                        if (peek_ch(',')) { ++p; continue; }
-                        expect(']');
-                        return;
-                    }
+                    ++p; if (peek_ch(']')) { ++p; return; }
+                    for (;;) { skip_value(); if (peek_ch(',')) { ++p; continue; } expect(']'); return; }
                 }
                 if (*p == 't' && end - p >= 4 && std::memcmp(p, "true", 4) == 0) { p += 4; return; }
                 if (*p == 'f' && end - p >= 5 && std::memcmp(p, "false", 5) == 0) { p += 5; return; }
                 if (*p == 'n' && end - p >= 4 && std::memcmp(p, "null", 4) == 0) { p += 4; return; }
-                (void)parse_num();
+                (void)scan_num_tok();
             }
         };
 
@@ -521,30 +548,37 @@ struct Exl3Config {
                     cfg.bits = sc.parse_num();
                 } else if (key == "head_bits") {
                     cfg.head_bits = static_cast<int>(std::llround(sc.parse_num()));
+                } else if (key == "mtp_bits") {
+                    cfg.mtp_bits = sc.parse_num();
                 } else if (key == "tensor_storage") {
                     sc.expect('{');
-                    cfg.tensors.reserve(32768);
+                    cfg.tensors.reserve(81920);
                     if (!sc.peek_ch('}')) {
+                        std::string base, ek, qfmt, tkey;
+                        base.reserve(96);
+                        ek.reserve(32);
+                        qfmt.reserve(16);
+                        tkey.reserve(128);
                         for (;;) {
-                            const std::string base = sc.parse_str();
+                            sc.parse_str_into(base);
                             sc.expect(':');
                             sc.expect('{');
-                            std::string qfmt;
+                            qfmt.clear();
                             double bpw = -1.0;
                             bool has_mul1 = false, has_mcg = false, has_3inst = false;
                             if (!sc.peek_ch('}')) {
                                 for (;;) {
-                                    const std::string ek = sc.parse_str();
+                                    sc.parse_str_into(ek);
                                     sc.expect(':');
                                     if (ek == "quant_format") {
-                                        qfmt = sc.parse_str();
+                                        sc.parse_str_into(qfmt);
                                     } else if (ek == "bits_per_weight") {
                                         bpw = sc.parse_num();
                                     } else if (ek == "stored_tensors") {
                                         sc.expect('{');
                                         if (!sc.peek_ch('}')) {
                                             for (;;) {
-                                                const std::string tkey = sc.parse_str();
+                                                sc.parse_str_into(tkey);
                                                 sc.expect(':');
                                                 sc.skip_value();
                                                 if (tkey.size() > 5 && tkey.compare(tkey.size() - 5, 5, ".mul1") == 0) has_mul1 = true;
@@ -625,17 +659,21 @@ struct Exl3Config {
     }
 
     static Exl3Config load_dir(const std::string& model_dir) {
+        const auto t0 = std::chrono::steady_clock::now();
         const std::string path = model_dir + "/quantization_config.json";
-        std::ifstream ifs(path, std::ios::binary);
-        if (!ifs) {
-            throw std::runtime_error("Fail-closed: cannot open " + path);
-        }
-        ifs.seekg(0, std::ios::end);
-        const std::streamoff sz = ifs.tellg();
-        ifs.seekg(0, std::ios::beg);
+        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        if (!ifs) throw std::runtime_error("Fail-closed: cannot open " + path);
+        const std::streamoff sz = ifs.tellg(); ifs.seekg(0, std::ios::beg);
         std::string txt(static_cast<size_t>(sz), '\0');
         if (sz > 0) ifs.read(txt.data(), sz);
-        return parse_json(txt);
+        const auto t1 = std::chrono::steady_clock::now();
+        Exl3Config cfg = parse_json(txt);
+        if (const char* lp = std::getenv("XE_LOAD_PROFILE"); lp && lp[0] == '1') {
+            std::fprintf(stderr, "[load-prof] Exl3Config::load_dir read=%.1fms parse=%.1fms entries=%zu\n",
+                         std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count(), cfg.tensors.size());
+        }
+        return cfg;
     }
 };
 

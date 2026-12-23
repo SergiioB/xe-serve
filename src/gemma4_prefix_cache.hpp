@@ -2,15 +2,16 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
-// Gemma-4 Tier-2 host prefix cache, format gemma4_t2_v1.
+// Gemma-4 Tier-2 host prefix cache, format gemma4_t2_v2.
 //
 // Gemma-4 carries no recurrent state between steps: the only cross-step state is the KV cache (plus the
-// per-row shared-u scales in INT8_SHARED mode). PLE inputs and every other buffer are recomputed per step.
+// per-row shared-u scales in INT8_SHARED mode, and DFlash K/V/scale planes when attached). PLE inputs and
+// every other buffer are recomputed per step.
 // A snapshot of prefix length `len` is therefore exactly the KV rows of positions [lo, len) of every
 // KV-owning layer, where:
 //   - linear (full-attention) layers store slot == pos, lo = 0;
-//   - sliding layers store a ring with slot == pos % ring_cap, and only positions [len - ring_cap, len)
-//     survive on the device, so lo = max(0, len - ring_cap).
+//   - sliding layers store a ring with slot == pos % ring_cap, and only positions
+//     [len - min(ring_cap, window + 192), len) are snapshotted, keeping T2 DMA flat as prefill max_batch grows.
 // Rows are stored de-rotated, in position order, in 1024-position blocks. A block whose positions are all
 // present and whose token prefix matches an existing entry is shared (copy-on-write: blocks are immutable).
 // Layers that alias another layer's buffers (kv_source[l] != l, including k_eq_v sharing) own no bytes.
@@ -25,6 +26,7 @@
 //   void flush();  // every queued read/write is complete; host buffers may be released after it
 // with slot ranges that never wrap (the cache splits ring ranges at the wrap point).
 #include "host_page_alloc.hpp"
+#include "prefix_dma.hpp"
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -39,28 +41,24 @@
 
 namespace xe2 {
 
-inline constexpr uint32_t kGemma4T2FormatVersion = 1;
+inline constexpr uint32_t kGemma4T2FormatVersion = 2;
 inline constexpr int kGemma4T2BlockTokens = 1024;
-inline constexpr int kGemma4T2Planes = 3; // 0 = K, 1 = V, 2 = per-row scale
+inline constexpr int kGemma4T2Planes = 4; // 0 = K, 1 = V, 2 = K/shared-u scale, 3 = V scale
 
-// Policy for enabling the Gemma-4 Tier-2 host prefix cache (gemma4_t2_v1).
-// Default ON when XE_GEMMA4_PREFIX_CACHE is unset/empty, --no-prefix-cache is not set, and no drafter
-// (--dflash / --mtp-k) is active. Explicit XE_GEMMA4_PREFIX_CACHE=0 disables; explicit
-// XE_GEMMA4_PREFIX_CACHE=1 enables (and fails closed if a drafter is active, because gemma4_t2_v1
-// does not snapshot drafter state); any other non-empty value fails closed.
-inline bool gemma4_t2_should_enable(const char* env_value, bool has_drafter, bool prefix_cache_cli_enabled = true) {
+// Policy for enabling the Gemma-4 Tier-2 host prefix cache (gemma4_t2_v2).
+// Default ON when XE_GEMMA4_PREFIX_CACHE is unset/empty and --no-prefix-cache is not set,
+// both with and without drafters:
+//   - MTP shares target KV directly (zero extra planes).
+//   - DFlash attaches its context K/V (and INT8 scale) planes as extra owners in the same COW snapshot.
+// Explicit XE_GEMMA4_PREFIX_CACHE=0 disables; explicit XE_GEMMA4_PREFIX_CACHE=1 enables;
+// any other non-empty value fails closed.
+inline bool gemma4_t2_should_enable(const char* env_value, bool /*has_drafter*/, bool prefix_cache_cli_enabled = true) {
     if (env_value && *env_value) {
         if (std::strcmp(env_value, "0") == 0) return false;
-        if (std::strcmp(env_value, "1") == 0) {
-            if (has_drafter) {
-                throw std::runtime_error("Fail-closed: XE_GEMMA4_PREFIX_CACHE=1 (gemma4_t2_v1) does not snapshot "
-                                         "drafter state; drop --dflash / --mtp-k or set XE_GEMMA4_PREFIX_CACHE=0");
-            }
-            return true;
-        }
+        if (std::strcmp(env_value, "1") == 0) return true;
         throw std::runtime_error("Fail-closed: XE_GEMMA4_PREFIX_CACHE must be 0 or 1");
     }
-    return prefix_cache_cli_enabled && !has_drafter;
+    return prefix_cache_cli_enabled;
 }
 
 // One KV-owning layer (kv_source[l] == l). Positions are rows of `row_bytes[plane]` bytes in each plane.
@@ -71,7 +69,11 @@ struct Gemma4T2OwnerLayout {
     uint32_t cap = 0;                               // rows in each device plane
     std::array<uint32_t, kGemma4T2Planes> row_bytes{}; // 0 => plane absent (e.g. V under k_eq_v shared-u)
 
-    size_t position_bytes() const { return (size_t)row_bytes[0] + row_bytes[1] + row_bytes[2]; }
+    size_t position_bytes() const {
+        size_t total = 0;
+        for (int p = 0; p < kGemma4T2Planes; ++p) total += (size_t)row_bytes[(size_t)p];
+        return total;
+    }
     bool operator==(const Gemma4T2OwnerLayout&) const = default;
 };
 
@@ -81,6 +83,7 @@ struct Gemma4T2Identity {
     uint32_t kv_dtype = 0;          // KvDtype as u32
     uint32_t max_batch = 0;         // ring_cap depends on it
     uint64_t model_fingerprint = 0; // hash of config.json + quantization_config.json
+    uint64_t drafter_fingerprint = 0; // hash of drafter config.json + KV dtype; 0 when no separate drafter KV planes are attached
     std::vector<Gemma4T2OwnerLayout> owners;
 
     bool operator==(const Gemma4T2Identity&) const = default;
@@ -276,7 +279,8 @@ public:
     // Snapshots the device KV of positions [0, tokens.size()). Returns false when not stored (too short,
     // over budget). Blocks already held by the entry sharing the longest token prefix are reused, not read.
     template <class Dev>
-    bool capture(Dev& dev, const std::vector<int>& tokens) {
+    bool capture(Dev& dev, const std::vector<int>& tokens, bool dflash_ready = false) {
+        if (id_.drafter_fingerprint != 0 && !dflash_ready) return refuse_capture();
         const int len = (int)tokens.size();
         if (len < min_capture_) return false;
         for (const auto& e : entries_) {
@@ -297,7 +301,7 @@ public:
             }
         }
 
-        auto entry = std::make_shared<Gemma4T2Entry>();
+        auto entry = std::make_unique<Gemma4T2Entry>();
         entry->tokens = tokens;
         entry->id = id_;
         entry->owners.resize(id_.owners.size());
@@ -308,7 +312,10 @@ public:
             const auto& o = id_.owners[oi];
             if (!o.ring_cap && (uint32_t)len > o.cap) return refuse_capture(); // rings wrap; linear caches end
             auto& snap = entry->owners[oi];
-            snap.lo = o.ring_cap ? std::max(0, len - (int)o.ring_cap) : 0;
+            // Cap sliding-ring snapshots to window + 192 slack rows (matching the baseline max_batch=128 ring)
+            // instead of the full ring_cap, so raising prefill max_batch (128 -> 1024..2048) never bloats T2 DMA.
+            const uint32_t keep = o.ring_cap ? std::min<uint32_t>(o.ring_cap, o.window + 192u) : 0u;
+            snap.lo = keep ? std::max(0, len - (int)keep) : 0;
             for (int b = snap.lo / kGemma4T2BlockTokens; b * kGemma4T2BlockTokens < len; ++b) {
                 const int r0 = std::max(b * kGemma4T2BlockTokens, snap.lo);
                 const int r1 = std::min((b + 1) * kGemma4T2BlockTokens, len);
@@ -331,16 +338,20 @@ public:
         for (auto& [oi, blk] : fresh) {
             const auto& o = id_.owners[oi];
             blk->bytes.resize((size_t)blk->rows * o.position_bytes());
-            size_t off = 0;
-            for (int p = 0; p < kGemma4T2Planes; ++p) {
-                if (!o.row_bytes[p]) continue;
-                for_each_segment(o, blk->row0, blk->rows, [&](int slot0, int rows, int row_off) {
-                    dev.read_rows(oi, p, slot0, rows, blk->bytes.data() + off + (size_t)row_off * o.row_bytes[p]);
-                });
-                off += (size_t)blk->rows * o.row_bytes[p];
-            }
         }
-        dev.flush();
+        read_prefix_blocks(dev, entry, [&] {
+            for (auto& [oi, blk] : fresh) {
+                const auto& o = id_.owners[oi];
+                size_t off = 0;
+                for (int p = 0; p < kGemma4T2Planes; ++p) {
+                    if (!o.row_bytes[p]) continue;
+                    for_each_segment(o, blk->row0, blk->rows, [&](int slot0, int rows, int row_off) {
+                        dev.read_rows(oi, p, slot0, rows, blk->bytes.data() + off + (size_t)row_off * o.row_bytes[p]);
+                    });
+                    off += (size_t)blk->rows * o.row_bytes[p];
+                }
+            }
+        });
         for (auto& [oi, blk] : fresh) {
             blk->checksum = gemma4_t2_checksum(blk->bytes.data(), blk->bytes.size());
             stats_.d2h_bytes += blk->bytes.size();

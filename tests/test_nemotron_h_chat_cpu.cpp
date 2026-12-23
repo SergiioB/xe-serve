@@ -76,17 +76,17 @@ int main(int argc, char** argv) {
               c.at("name").str.c_str());
     }
 
-    // Tools: the template's tool format is not rendered, so a request with tools must be refused.
+    // Tools: nemotron_h renders the full XML <tools>/<function>/<parameter> contract.
     {
+        CHECK(tok.supports_tool_calling("nemotron_h"), "nemotron_h must report tool calling supported");
+        CHECK(tok.supports_tool_calling("nemotron_h_cascade3"), "nemotron_h_cascade3 must report tool calling supported");
         ChatTemplateOptions opt;
         opt.tools_json = {R"({"type":"function","function":{"name":"f","parameters":{"type":"object"}}})"};
-        bool refused = false;
-        try {
-            (void)tok.encode_chat("nemotron_h", {{"user", "hi"}}, opt);
-        } catch (const std::invalid_argument&) {
-            refused = true;
-        }
-        CHECK(refused, "tools must be refused for nemotron_h");
+        const std::string rendered = tok.apply_chat_template("nemotron_h", {{"user", "hi"}}, opt);
+        CHECK(rendered.find("<tools>\n<function>\n<name>f</name>") != std::string::npos,
+              "nemotron_h renders XML tools block");
+        const auto ids = tok.encode_chat("nemotron_h", {{"user", "hi"}}, opt);
+        CHECK(!ids.empty(), "nemotron_h encodes tool prompt");
     }
 
     // Template gate: the real directory passes; a missing, edited, or tokenizer_config-only template behaves as declared.

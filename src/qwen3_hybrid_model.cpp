@@ -6,11 +6,12 @@
 #include "loader_common.hpp"
 #include "vram_reserve.hpp"
 #include "qwen3_exl3.hpp"
-#include "qwen4_model.hpp"
+#include "int8_vnni_upload.hpp"
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
 #include "qwen4_i8_tiers.hpp"
 #include "qwen4_topk_merge.hpp"
+#include "sampler.hpp"
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -574,7 +575,7 @@ bool q3_is_slm_attn(const L0Runtime& rt, ze_kernel_handle_t k) {
 } // namespace
 
 Q3PackedLinear upload_q3_i8_vnni(L0Runtime& l0, const uint16_t* rows, int N, int K) {
-    Q4Linear lin4 = upload_bf16_rows_as_int8_vnni(l0, rows, N, K);
+    core::XeLinear lin4 = upload_bf16_rows_as_int8_vnni(l0, rows, N, K);
     Q3PackedLinear out;
     out.q_pack = lin4.q_pack;
     out.d_row = lin4.d_row;
@@ -588,9 +589,23 @@ Q3PackedLinear upload_q3_i8_vnni(L0Runtime& l0, const uint16_t* rows, int N, int
 Qwen3HybridEngine::Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_dir,
                                      const std::string& model_dir, int max_seq, int prefill_chunk,
                                      Q3KvQuant kv_quant, Q3Shard shard, uint64_t auto_vram_bytes,
-                                     const std::string& mtp_weights_path)
-    : l0_(l0), max_seq_(max_seq), kv_quant_(kv_quant), shard_(shard), model_dir_(model_dir), mtp_weights_path_(mtp_weights_path) {
+                                     const std::string& mtp_weights_path, int num_slots)
+    : l0_(l0), max_seq_(max_seq), num_slots_(num_slots), kv_quant_(kv_quant), shard_(shard),
+      model_dir_(model_dir), mtp_weights_path_(mtp_weights_path) {
+    if (num_slots < 1 || num_slots > 32) {
+        throw std::runtime_error("Fail-closed: Qwen3HybridEngine num_slots must be in 1..32 (got " +
+                                 std::to_string(num_slots) + ")");
+    }
+    if (num_slots > 1 && shard_.size != 1) {
+        throw std::runtime_error("Fail-closed: Qwen3HybridEngine multi-slot batching is single-GPU only");
+    }
     auto t0 = std::chrono::steady_clock::now();
+    // Strict parse (throws on anything but unset / "fp32" / "bf16"); load_kernels picks the S_state kernels from it.
+    gdn_state_dtype_ = parse_gdn_sstate_dtype(std::getenv("XE_GDN_SSTATE"));
+    if (gdn_state_dtype_ == GdnStateDtype::BF16 && shard_.rank == 0) {
+        std::printf("[qwen3_hybrid] XE_GDN_SSTATE=bf16 active (BF16 S_state storage / FP32 recurrence: half the GDN "
+                    "state bytes and per-step state traffic; opt-in, the state is rounded to BF16 at every store)\n");
+    }
     is_exl3_ = Exl3Config::is_exl3_dir(model_dir);
     if (is_exl3_ && shard_.size != 1) {
         throw std::runtime_error("Fail-closed: native EXL3 on Qwen3 hybrid does not support --tp yet");
@@ -607,13 +622,13 @@ Qwen3HybridEngine::Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_di
     int n_gdn = 0, n_full = 0;
     for (bool b : cfg_.is_linear) { if (b) ++n_gdn; else ++n_full; }
     std::printf("[qwen3_hybrid] Loaded [%s] %d layers (%d GDN + %d FullAttn, H=%d, I=%d, V=%d [%d..%d %s], max_seq=%d, "
-                "kv=%s, prefill_chunk=%d, verify<=%d, gdn_sub=%d, mtp=%d, rank %d/%d) in %.1f ms | GPU alloc: %.2f GiB\n",
+                "kv=%s, prefill_chunk=%d, verify<=%d, slots=%d, gdn_sub=%d, mtp=%d, rank %d/%d) in %.1f ms | GPU alloc: %.2f GiB\n",
                 xebit_tier_.c_str(),
                 cfg_.num_layers, n_gdn, n_full, cfg_.hidden_size, cfg_.intermediate_size,
                 cfg_.vocab_size, vocab_.begin, vocab_.begin + vocab_.count,
                 (lm_scales_ != nullptr) ? "INT8-W8A16" : "BF16",
                 max_seq_, kv_quant_ == Q3KvQuant::Int8 ? "int8" : "bf16",
-                max_batch_, max_decode_batch_, wy_sub_, cfg_.has_mtp ? 1 : 0, shard_.rank, shard_.size, ms,
+                max_batch_, max_decode_batch_, num_slots_, wy_sub_, cfg_.has_mtp ? 1 : 0, shard_.rank, shard_.size, ms,
                 l0_.alloc_device_bytes_ / 1073741824.0);
 }
 
@@ -631,13 +646,14 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
     ze_module_handle_t mod_xe2_128 = mod_xe2_;
     const bool allow_slm_attn = !env_flag_on("XE_NO_SLM_ATTN");
     const bool allow_gdn_m1   = !env_flag_on("XE_NO_GDN_FUSED_M1");
-    if (allow_slm_attn || allow_gdn_m1) {
-        try {
-            mod_xe2_128 = l0_.load_module(kernel_dir, "xe2_ops_decode128",
-                                          "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
-        } catch (...) {
-            mod_xe2_128 = mod_xe2_;
-        }
+    try {
+        mod_xe2_128_ = l0_.load_module(kernel_dir, "xe2_ops_decode128",
+                                       "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
+    } catch (...) {
+        mod_xe2_128_ = nullptr;
+    }
+    if ((allow_slm_attn || allow_gdn_m1) && mod_xe2_128_ != nullptr) {
+        mod_xe2_128 = mod_xe2_128_;
     }
     mod_gdn_ = l0_.load_module(kernel_dir, "qwen3_gdn", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
     mod_dec_ = l0_.load_module(kernel_dir, "hf_int4_kernels_decode128", "-cl-std=CL3.0 -cl-mad-enable");
@@ -662,8 +678,14 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
     if (!k_attn_dec_) {
         k_attn_dec_ = l0_.get_kernel(mod_xe2_, use_attn_pf ? "attn_gqa_bf16_d256_pf" : "attn_gqa_bf16_d256");
     }
+    // The fused M = 1 core must match the S_state dtype: with XE_GDN_SSTATE=bf16 only the bf16s twin may touch the
+    // state. A pack without it simply leaves the fused core off (the conv + step + norm-gate chain is bit-exact).
     ze_kernel_handle_t k_gdn_core_m1 = nullptr;
-    if (allow_gdn_m1) k_gdn_core_m1 = l0_.try_get_kernel(mod_xe2_128, "qwen3_gdn_decode_core_m1");
+    if (allow_gdn_m1) {
+        k_gdn_core_m1 = l0_.try_get_kernel(mod_xe2_128,
+                                           gdn_state_dtype_ == GdnStateDtype::BF16 ? "qwen3_gdn_decode_core_m1_bf16s"
+                                                                                    : "qwen3_gdn_decode_core_m1");
+    }
     require_zero_spill(k_gdn_core_m1, "qwen3_gdn_decode_core_m1");
     if (k_gdn_core_m1) {
         std::lock_guard<std::mutex> lk(g_q3_gdn_m1_mu);
@@ -687,6 +709,8 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
     k_argmax_s2_       = l0_.get_kernel(mod_xe2_, "argmax_reduce_stage2");
     k_topk_s1_         = l0_.get_kernel(mod_xe2_, "topk_f32_stage1");
     k_topk_s2_         = l0_.get_kernel(mod_xe2_, "topk_f32_stage2");
+    k_mass_s1_         = l0_.get_kernel(mod_xe2_, "logit_mass_f32_stage1");
+    k_mass_s2_         = l0_.get_kernel(mod_xe2_, "logit_mass_f32_stage2");
 
     mod_q4_     = l0_.load_module(kernel_dir, "qwen4_ops", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
     mod_q4_128_ = l0_.load_module(kernel_dir, "qwen4_ops_decode128", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
@@ -737,6 +761,25 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
     k_attn_gate_mul_        = l0_.get_kernel(mod_gdn_, "qwen3_attn_gate_mul_bf16");
     k_attn_gate_mul_fwht_   = l0_.get_kernel(mod_gdn_, "qwen3_attn_gate_mul_fwht128_actq");
     k_silu_mul_fwht_        = l0_.get_kernel(mod_gdn_, "qwen3_silu_mul_fwht128_actq");
+
+    // XE_GDN_SSTATE=bf16: every kernel that reads or writes S_state switches to its BF16-stored twin (same argument
+    // lists, FP32 recurrence, state rounded to BF16 at the store). A pack without one of them fails closed: the FP32
+    // kernel would read BF16 rows as FP32 garbage.
+    if (gdn_state_dtype_ == GdnStateDtype::BF16) {
+        k_gdn_wy_recur_ = l0_.try_get_kernel(mod_q4_,     "qwen4_gdn_wy_recur_c64_bf16s");
+        k_gdn_step_m8_  = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_step_m8_bf16s");
+        k_gdn_step_     = l0_.try_get_kernel(mod_gdn_,    "qwen3_gdn_step_bf16s");
+        std::vector<std::string> missing_bf16s;
+        if (k_gdn_wy_recur_ == nullptr) missing_bf16s.push_back("qwen4_gdn_wy_recur_c64_bf16s");
+        if (k_gdn_step_m8_  == nullptr) missing_bf16s.push_back("qwen4_gdn_step_m8_bf16s");
+        if (k_gdn_step_     == nullptr) missing_bf16s.push_back("qwen3_gdn_step_bf16s");
+        if (!missing_bf16s.empty()) {
+            std::string msg = "Fail-closed: XE_GDN_SSTATE=bf16 needs BF16 S_state kernel(s) missing from the loaded kernel pack:";
+            for (const auto& k : missing_bf16s) msg += " " + k;
+            msg += ". Rebuild the pack with ./kernels/build_all.sh or unset XE_GDN_SSTATE.";
+            throw std::runtime_error(msg);
+        }
+    }
 
     for (int m = 1; m <= 8; ++m) {
         k_dec128_[m] = l0_.get_kernel(mod_dec_, "hf_decode_fused_m" + std::to_string(m));
@@ -790,6 +833,51 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
         k_i8_prefill_       = l0_.get_kernel(mod_i8_tiers_, "qwen4_i8_row_w8a8_prefill");
     }
     if (is_exl3_) load_exl3_kernels(kernel_dir);
+    if (num_slots_ > 1) {
+        // Batched multi-slot pointer-table kernels (shared with Qwen4). One launch per layer for every active slot.
+        mod_ms_ = l0_.load_module(kernel_dir, "qwen4_multislot",
+                                  "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
+        k_ms_build_        = l0_.try_get_kernel(mod_ms_, "qwen4_ms_build_tables");
+        k_ms_gdn_core_     = l0_.try_get_kernel(mod_ms_, gdn_state_dtype_ == GdnStateDtype::BF16
+                                                             ? "qwen4_ms_gdn_decode_core_m1_bf16s"
+                                                             : "qwen4_ms_gdn_decode_core_m1");
+        k_ms_attn_s1_      = l0_.try_get_kernel(mod_ms_, "qwen4_ms_attn_gqa_bf16_d256_s1");
+        k_ms_attn_s1_i8_   = l0_.try_get_kernel(mod_ms_, "qwen4_ms_attn_gqa_i8_d256_s1");
+        k_ms_attn_s2_      = l0_.try_get_kernel(mod_ms_, "qwen4_ms_attn_stage2");
+        k_ms_qkv_rope_     = l0_.try_get_kernel(mod_ms_, "qwen4_ms_qkv_gate_rope_store_bf16");
+        k_ms_qkv_rope_i8_  = l0_.try_get_kernel(mod_ms_, "qwen4_ms_qkv_gate_rope_store_i8");
+        const bool kv_i8 = (kv_quant_ == Q3KvQuant::Int8);
+        std::vector<const char*> missing;
+        if (!k_ms_build_) missing.push_back("qwen4_ms_build_tables");
+        if (!k_ms_gdn_core_) missing.push_back(gdn_state_dtype_ == GdnStateDtype::BF16
+                                                   ? "qwen4_ms_gdn_decode_core_m1_bf16s"
+                                                   : "qwen4_ms_gdn_decode_core_m1");
+        if (!k_ms_attn_s2_) missing.push_back("qwen4_ms_attn_stage2");
+        if (kv_i8) {
+            if (!k_ms_qkv_rope_i8_) missing.push_back("qwen4_ms_qkv_gate_rope_store_i8");
+            if (!k_ms_attn_s1_i8_) missing.push_back("qwen4_ms_attn_gqa_i8_d256_s1");
+        } else {
+            if (!k_ms_qkv_rope_) missing.push_back("qwen4_ms_qkv_gate_rope_store_bf16");
+            if (!k_ms_attn_s1_) missing.push_back("qwen4_ms_attn_gqa_bf16_d256_s1");
+        }
+        if (!missing.empty()) {
+            std::string msg = "Fail-closed: --max-concurrent > 1 on qwen3_5 needs the qwen4_multislot kernel module with:";
+            for (const char* m : missing) msg += std::string(" ") + m;
+            msg += ". Rebuild the kernel pack with ./kernels/build_all.sh or run with --max-concurrent 1.";
+            throw std::runtime_error(msg);
+        }
+        for (ze_kernel_handle_t k : {k_ms_build_, k_ms_gdn_core_, k_ms_attn_s1_, k_ms_attn_s1_i8_, k_ms_attn_s2_,
+                                     k_ms_qkv_rope_, k_ms_qkv_rope_i8_}) {
+            if (k == nullptr) continue;
+            require_zero_spill(k, "qwen4_multislot");
+        }
+        for (ze_kernel_handle_t k : {k_ms_gdn_core_, k_ms_attn_s1_, k_ms_attn_s1_i8_, k_ms_attn_s2_,
+                                     k_ms_qkv_rope_, k_ms_qkv_rope_i8_}) {
+            if (k == nullptr) continue;
+            ze_check(zeKernelSetIndirectAccess(k, ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE),
+                     "zeKernelSetIndirectAccess(qwen3 ms)");
+        }
+    }
 }
 
 // The dense EXL3 kernels are the Qwen4 ones (kernels/qwen4_exl3.cl): no Qwen3-specific kernel module exists. Every kernel
@@ -824,12 +912,13 @@ void Qwen3HybridEngine::load_exl3_kernels(const std::string& kernel_dir) {
     // INT8 prefill kernels: only looked up when the policy can reach them (an explicit int8 policy, or auto when the
     // quality gate made INT8 the auto choice for <= 5 bpw projections).
     const Exl3PrefillDtype policy = parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE"));
+    const bool explicit_i8_or_i4 = (policy == Exl3PrefillDtype::Int8 || policy == Exl3PrefillDtype::Int4);
     exl3_dp_enabled_ = exl3_dp_parse_enable_env(std::getenv("XE_EXL3_DENSE_STRIP"));
-    exl3_dp_int8_ = policy == Exl3PrefillDtype::Int8 || (policy == Exl3PrefillDtype::Auto && kExl3DpAutoInt8);
-    if (policy == Exl3PrefillDtype::Int8 || (exl3_dp_enabled_ && exl3_dp_int8_)) {
+    exl3_dp_int8_ = explicit_i8_or_i4 || (policy == Exl3PrefillDtype::Auto && kExl3DpAutoInt8);
+    if (explicit_i8_or_i4 || (exl3_dp_enabled_ && exl3_dp_int8_)) {
         k_exl3_in_i8_ = zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_input_had128_actq_g128"), "exl3_input_had128_actq_g128");
     }
-    if (policy == Exl3PrefillDtype::Int8) {
+    if (explicit_i8_or_i4) {
         for (size_t i = 0; i < (size_t)kExl3NumI8Bitrates; ++i) {
             const std::string nm = std::string("exl3_mul1_dense_pre_i8_") + kBitNames[i];
             k_exl3_dense_pre_i8_[i] = zero_spill(l0_.get_kernel(mod_exl3_, nm), nm);
@@ -837,7 +926,8 @@ void Qwen3HybridEngine::load_exl3_kernels(const std::string& kernel_dir) {
     }
     // L2-strip dequant-once engine (kernels/exl3_dense_prefill_l2.cl): prefill chunks of >= exl3_dp_min_rows(path) rows.
     if (exl3_dp_enabled_) {
-        exl3_dp_ = exl3_dp_load_kernels(l0_, kernel_dir, exl3_dp_int8_, k_exl3_in_f16_, k_exl3_in_i8_);
+        exl3_dp_ = exl3_dp_load_kernels(l0_, kernel_dir, exl3_dp_int8_, k_exl3_in_f16_, k_exl3_in_i8_,
+                                        policy == Exl3PrefillDtype::Int4);
     }
 }
 
@@ -953,7 +1043,8 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir,
             throw std::runtime_error("XE_Q3_VERIFY_SHARED_KV=1 requires Q=24, KV=4, head_dim=256");
         }
         try {
-            auto module = l0_.load_module(kernel_dir, "qwen3_verify_shared_kv");
+            auto module = l0_.load_module(kernel_dir, "qwen3_verify_shared_kv",
+                                          "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
             k_attn_verify_shared_kv_ = l0_.get_kernel(module, "q3_attn_verify_shared_kv");
         } catch (const std::runtime_error& e) {
             throw std::runtime_error(
@@ -1103,7 +1194,7 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir,
         if (k_lm_head_i8_) emb_b += (size_t)vocab_.count * ((size_t)cfg_.hidden_size + sizeof(float));
         else if (!cfg_.tie_word_embeddings) emb_b += (size_t)vocab_.count * (size_t)cfg_.hidden_size * 2;
         est_w += emb_b;
-        size_t est_gdn = (size_t)n_gdn * ((size_t)local_.Hv * 128 * 128 * 4 + 16ULL * c_qkv_ * 2);
+        size_t est_gdn = (size_t)n_gdn * ((size_t)local_.Hv * 128 * 128 * gdn_sstate_elem_bytes(gdn_state_dtype_) + 16ULL * c_qkv_ * 2);
         size_t est_kv = (size_t)n_full * q3_kv_layer_bytes(kv_quant_, local_, max_seq_);
         l0_.check_vram_budget(est_w + est_gdn + est_kv + (384ULL << 20), "Qwen3Hybrid (weights + GDN + KV + scratch)");
     }
@@ -1281,9 +1372,10 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir,
     l0_.sync();
 
     const char* nm_env = std::getenv("XE_NO_MTP");
-    const bool no_mtp = (nm_env != nullptr && nm_env[0] != '\0' && std::strcmp(nm_env, "0") != 0);
+    const bool no_mtp = (nm_env != nullptr && nm_env[0] != '\0' && std::strcmp(nm_env, "0") != 0) || num_slots_ > 1;
     const bool has_embedded_mtp = st.has("mtp.pre_fc_norm_embedding.weight") ||
                                   st.has("model.mtp.pre_fc_norm_embedding.weight");
+    checkpoint_mtp_ = !no_mtp && (has_embedded_mtp || !mtp_weights_path_.empty());
     if (shard_.rank == 0 && !no_mtp && (!mtp_weights_path_.empty() || has_embedded_mtp)) {
         SafetensorsStore mtp_st_owned;
         if (!mtp_weights_path_.empty()) {
@@ -1419,14 +1511,6 @@ void Qwen3HybridEngine::load_exl3_weights(const std::string& model_dir) {
     const Exl3Config ecfg = Exl3Config::load_dir(model_dir);
     exl3_prefill_dtype_ = parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE"));
     (void)exl3_parse_dense_i8_env(std::getenv("XE_EXL3_DENSE_I8")); // validated; the spine stays native EXL3 here
-    {
-        const char* nm = std::getenv("XE_NO_MTP");
-        const bool no_mtp = (nm != nullptr && nm[0] != '\0' && std::strcmp(nm, "0") != 0);
-        if (!no_mtp && !mtp_weights_path_.empty()) {
-            throw std::runtime_error("Fail-closed: native MTP is not wired for Qwen3 hybrid EXL3 checkpoints yet "
-                                     "(drop --mtp-k / --mtp-weights, or use --dflash)");
-        }
-    }
     std::ostringstream tier;
     tier << "EXL3-" << std::fixed << std::setprecision(2) << ecfg.bits << "bpw";
     xebit_tier_ = tier.str();
@@ -1542,10 +1626,114 @@ void Qwen3HybridEngine::load_exl3_weights(const std::string& model_dir) {
 
     const bool has_embedded_mtp = st.has("mtp.pre_fc_norm_embedding.weight") || st.has("model.mtp.pre_fc_norm_embedding.weight");
     const char* nm_env = std::getenv("XE_NO_MTP");
-    const bool no_mtp = (nm_env != nullptr && nm_env[0] != '\0' && std::strcmp(nm_env, "0") != 0);
-    if (has_embedded_mtp && !no_mtp) {
-        throw std::runtime_error("Fail-closed: this EXL3 checkpoint ships an MTP head, which is not wired for native EXL3 "
-                                 "yet; run without --mtp-k (the head is ignored) or use --dflash");
+    const bool no_mtp = (nm_env != nullptr && nm_env[0] != '\0' && std::strcmp(nm_env, "0") != 0) || num_slots_ > 1;
+    checkpoint_mtp_ = !no_mtp && (has_embedded_mtp || !mtp_weights_path_.empty());
+    if (shard_.rank == 0 && !no_mtp && (has_embedded_mtp || !mtp_weights_path_.empty())) {
+        SafetensorsStore mtp_st_owned;
+        if (!mtp_weights_path_.empty()) {
+            std::filesystem::path mp(mtp_weights_path_);
+            if (!std::filesystem::exists(mp)) {
+                throw std::runtime_error("Fail-closed: --mtp-weights path does not exist: " + mtp_weights_path_);
+            }
+            if (std::filesystem::is_directory(mp)) {
+                std::string cfg_path = (mp / "config.json").string();
+                std::ifstream mifs(cfg_path);
+                if (mifs) {
+                    std::string mtxt((std::istreambuf_iterator<char>(mifs)), std::istreambuf_iterator<char>());
+                    JsonVal mroot = JsonParser::parse(mtxt);
+                    const JsonVal& mtc = mroot.has("text_config") ? mroot.at("text_config") : mroot;
+                    int mh  = mtc.has("hidden_size") ? (int)mtc.at("hidden_size").as_int() : global_.H;
+                    int mi  = mtc.has("intermediate_size") ? (int)mtc.at("intermediate_size").as_int() : global_.I;
+                    int mhq = mtc.has("num_attention_heads") ? (int)mtc.at("num_attention_heads").as_int() : global_.Hq;
+                    int mhkv = mtc.has("num_key_value_heads") ? (int)mtc.at("num_key_value_heads").as_int() : global_.Hkv;
+                    int md  = mtc.has("head_dim") ? (int)mtc.at("head_dim").as_int() : global_.D;
+                    int ml  = mtc.has("mtp_num_hidden_layers") ? (int)mtc.at("mtp_num_hidden_layers").as_int(1) : 1;
+                    if (!q3_validate_mtp_geometry(global_, mh, mi, mhq, mhkv, md, ml)) {
+                        throw std::runtime_error("Fail-closed: EXL3 MTP checkpoint geometry mismatch in " + mtp_weights_path_);
+                    }
+                    if (mtc.has("mtp_pos_shift")) cfg_.mtp_pos_shift = (int)mtc.at("mtp_pos_shift").as_int(0);
+                    else if (mroot.has("mtp_pos_shift")) cfg_.mtp_pos_shift = (int)mroot.at("mtp_pos_shift").as_int(0);
+                }
+                mtp_st_owned.open_dir(mtp_weights_path_);
+            } else {
+                mtp_st_owned.open_file(mtp_weights_path_);
+            }
+        }
+        const SafetensorsStore& mst = mtp_weights_path_.empty() ? st : mtp_st_owned;
+        std::string mpfx = mst.has("mtp.pre_fc_norm_embedding.weight") ? "mtp"
+                         : (mst.has("model.mtp.pre_fc_norm_embedding.weight") ? "model.mtp" : "");
+        if (mpfx.empty()) {
+            throw std::runtime_error("Fail-closed: no mtp.pre_fc_norm_embedding.weight found in " +
+                                     (mtp_weights_path_.empty() ? model_dir_ : mtp_weights_path_));
+        }
+        if (cfg_.mtp_num_hidden_layers > 1) {
+            throw std::runtime_error("Fail-closed: Qwen3 EXL3 MTP supports at most mtp_num_hidden_layers=1 (got " +
+                                     std::to_string(cfg_.mtp_num_hidden_layers) + ")");
+        }
+        const int g_H = global_.H, g_I = global_.I, g_Hq = global_.Hq, g_Hkv = global_.Hkv, g_D = global_.D;
+        const int g_qkv_n = global_.qkv_gate_n();
+        const int g_o_k = global_.q_n();
+        if ((g_H % 128) != 0 || ((2 * g_H) % 128) != 0 || (g_o_k % 128) != 0 ||
+            (g_I % 128) != 0 || (g_qkv_n % 128) != 0) {
+            throw std::runtime_error("Fail-closed: Qwen3 EXL3 MTP dims must align to 128");
+        }
+        d_mtp_pre_fc_norm_emb_ = upload_as_bf16(l0_, mst, mpfx + ".pre_fc_norm_embedding.weight", (size_t)g_H);
+        d_mtp_pre_fc_norm_hid_ = upload_as_bf16(l0_, mst, mpfx + ".pre_fc_norm_hidden.weight", (size_t)g_H);
+        d_mtp_norm_w_          = upload_as_bf16(l0_, mst, mpfx + ".norm.weight", (size_t)g_H);
+        const std::string mlp0 = mpfx + ".layers.0";
+        mtp_layer_.is_linear = false;
+        mtp_layer_.input_layernorm          = upload_as_bf16(l0_, mst, mlp0 + ".input_layernorm.weight", (size_t)g_H);
+        mtp_layer_.post_attention_layernorm = upload_as_bf16(l0_, mst, mlp0 + ".post_attention_layernorm.weight", (size_t)g_H);
+        mtp_layer_.q_norm                   = upload_as_bf16(l0_, mst, mlp0 + ".self_attn.q_norm.weight", (size_t)g_D);
+        mtp_layer_.k_norm                   = upload_as_bf16(l0_, mst, mlp0 + ".self_attn.k_norm.weight", (size_t)g_D);
+        const Q3Exl3MtpPlan mplan = q3_exl3_mtp_plan(mpfx, global_);
+        const bool fc_exl3 = mst.has(mpfx + ".fc.trellis");
+        if (fc_exl3) {
+            mtp_fc_w_ = load_q3_exl3_linear(l0_, mst, ecfg, mplan.fc, threads);
+        } else {
+            auto fc_rows = read_tv_bf16_2d(mst, mpfx + ".fc.weight", g_H, 2 * g_H);
+            mtp_fc_w_ = upload_q3_i8_vnni(l0_, fc_rows.data(), g_H, 2 * g_H);
+        }
+        const bool layer_exl3 = mst.has(mlp0 + ".self_attn.q_proj.trellis");
+        if (layer_exl3) {
+            if (!mst.has(mlp0 + ".self_attn.k_proj.trellis") || !mst.has(mlp0 + ".self_attn.v_proj.trellis") ||
+                !mst.has(mlp0 + ".self_attn.o_proj.trellis") || !mst.has(mlp0 + ".mlp.gate_proj.trellis") ||
+                !mst.has(mlp0 + ".mlp.up_proj.trellis") || !mst.has(mlp0 + ".mlp.down_proj.trellis")) {
+                throw std::runtime_error("Fail-closed: EXL3 MTP layer is partially quantized under " + mpfx +
+                                         " (q_proj.trellis present but a sibling projection lacks trellis)");
+            }
+            mtp_layer_.qkv_gate_proj = load_q3_exl3_linear(l0_, mst, ecfg, mplan.qkv_gate, threads);
+            mtp_layer_.attn_o_proj   = load_q3_exl3_linear(l0_, mst, ecfg, mplan.o_proj, threads);
+            mtp_layer_.mlp_gate_up   = load_q3_exl3_linear(l0_, mst, ecfg, mplan.gate_up, threads);
+            mtp_layer_.mlp_down      = load_q3_exl3_linear(l0_, mst, ecfg, mplan.down, threads);
+        } else {
+            auto qw = read_tv_bf16_2d(mst, mlp0 + ".self_attn.q_proj.weight", (int64_t)g_Hq * 2 * g_D, g_H);
+            auto kw = read_tv_bf16_2d(mst, mlp0 + ".self_attn.k_proj.weight", (int64_t)g_Hkv * g_D, g_H);
+            auto vw = read_tv_bf16_2d(mst, mlp0 + ".self_attn.v_proj.weight", (int64_t)g_Hkv * g_D, g_H);
+            std::vector<uint16_t> qkv_w;
+            qkv_w.reserve(qw.size() + kw.size() + vw.size());
+            qkv_w.insert(qkv_w.end(), qw.begin(), qw.end());
+            qkv_w.insert(qkv_w.end(), kw.begin(), kw.end());
+            qkv_w.insert(qkv_w.end(), vw.begin(), vw.end());
+            mtp_layer_.qkv_gate_proj = upload_q3_i8_vnni(l0_, qkv_w.data(), g_qkv_n, g_H);
+            auto ow = read_tv_bf16_2d(mst, mlp0 + ".self_attn.o_proj.weight", g_H, g_o_k);
+            mtp_layer_.attn_o_proj = upload_q3_i8_vnni(l0_, ow.data(), g_H, g_o_k);
+            auto gw = read_tv_bf16_2d(mst, mlp0 + ".mlp.gate_proj.weight", g_I, g_H);
+            auto uw = read_tv_bf16_2d(mst, mlp0 + ".mlp.up_proj.weight", g_I, g_H);
+            std::vector<uint16_t> gu_w;
+            gu_w.reserve(gw.size() + uw.size());
+            gu_w.insert(gu_w.end(), gw.begin(), gw.end());
+            gu_w.insert(gu_w.end(), uw.begin(), uw.end());
+            mtp_layer_.mlp_gate_up = upload_q3_i8_vnni(l0_, gu_w.data(), 2 * g_I, g_H);
+            auto dw = read_tv_bf16_2d(mst, mlp0 + ".mlp.down_proj.weight", g_H, g_I);
+            mtp_layer_.mlp_down = upload_q3_i8_vnni(l0_, dw.data(), g_H, g_I);
+        }
+        cfg_.has_mtp = true;
+        cfg_.mtp_num_hidden_layers = std::max(1, cfg_.mtp_num_hidden_layers);
+        if (!mtp_weights_path_.empty()) mtp_st_owned.close_all();
+        std::printf("[qwen3_mtp] Loaded native MTP layer (fc=%s, layer=%s, pos_shift=%d, src=%s)\n",
+                    fc_exl3 ? "EXL3" : "INT8_VNNI", layer_exl3 ? "EXL3" : "INT8_VNNI",
+                    cfg_.mtp_pos_shift, mtp_weights_path_.empty() ? "model" : mtp_weights_path_.c_str());
     }
     std::string hist;
     for (int b2 : kExl3AllBits2) {
@@ -1567,18 +1755,23 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
     const size_t kv_data = q3_kv_rows(max_seq_) * d.Hkv * kv_row.data;
     const size_t kv_scale = q3_kv_rows(max_seq_) * d.Hkv * kv_row.scale;
     const size_t kv_per_mtp = q3_kv_rows(max_seq_) * global_.Hkv * global_.D * sizeof(uint16_t);
-    size_t s_per_gdn   = (size_t)d.Hv * 128 * 128 * sizeof(float);
+    size_t s_per_gdn   = gdn_sstate_layer_bytes();
     size_t ring_per_gdn = 16ULL * c_qkv_ * sizeof(uint16_t);
     size_t save_per_gdn = (size_t)kQ3MaxVerifyRows * (c_qkv_ + 2 * d.Hv) * sizeof(uint16_t);
 
+    const size_t slots = (size_t)num_slots_;
     size_t state_bytes = 0;
     for (const auto& lw : layers_) {
-        if (lw.is_linear) state_bytes += s_per_gdn + ring_per_gdn + save_per_gdn;
-        else state_bytes += q3_kv_layer_bytes(kv_quant_, d, max_seq_);
+        if (lw.is_linear) state_bytes += (s_per_gdn + ring_per_gdn) * slots + save_per_gdn;
+        else state_bytes += q3_kv_layer_bytes(kv_quant_, d, max_seq_) * slots;
     }
     if (rank0_mtp) state_bytes += 2ULL * kv_per_mtp;
     // Logits, chunked-GDN sub-range buffers and small fixed scratch.
-    size_t fixed_bytes = (size_t)kQ3MaxVerifyRows * vocab_.count * sizeof(float) + (256ULL << 20);
+    const size_t rows_cap_est = (size_t)std::max(kQ3MaxVerifyRows, num_slots_);
+    const size_t mid_rows = std::max(local_.Hq, global_.Hq);
+    size_t fixed_bytes = rows_cap_est * vocab_.count * sizeof(float) +
+                         rows_cap_est * mid_rows * (size_t)max_splits_ * (size_t)local_.D * sizeof(float) +
+                         (256ULL << 20);
 
     const Q3ScratchPerRow per_local = q3_scratch_per_row(d);
     const Q3ScratchPerRow per_sd    = q3_scratch_per_row(sd);
@@ -1609,24 +1802,50 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
     }
     max_batch_ = q3_pick_prefill_chunk(prefill_chunk, per.total() + mtp_per_row + i8_rot_per_row, free_bytes);
     max_decode_batch_ = std::min(kQ3MaxVerifyRows, max_batch_);
+    max_logits_rows_ = std::max(max_decode_batch_, num_slots_);
+    const size_t rows_cap = (size_t)max_logits_rows_;
     const char* sub_env = std::getenv("XE_WY_SUB");
     wy_sub_ = env_flag_on("XE_NO_WY_GDN") ? 0 : q3_wy_sub_rows(max_batch_, sub_env ? std::atoi(sub_env) : 0);
 
-    l0_.check_vram_budget(state_bytes + fixed_bytes + (per.total() + mtp_per_row + i8_rot_per_row) * (size_t)max_batch_,
+    l0_.check_vram_budget(state_bytes + fixed_bytes + (per.total() + mtp_per_row + i8_rot_per_row) * (size_t)std::max(max_batch_, num_slots_),
                           "Qwen3Hybrid (GDN + KV + scratch)");
 
     for (auto& lw : layers_) {
         if (lw.is_linear) {
-            lw.S_state      = l0_.alloc_device(s_per_gdn, 64);
-            lw.conv_ring    = l0_.alloc_device(ring_per_gdn, 64);
+            lw.slot_S_state.resize(slots, nullptr);
+            lw.slot_conv_ring.resize(slots, nullptr);
+            void* s_blk = l0_.alloc_device(s_per_gdn * slots, 64);
+            void* r_blk = l0_.alloc_device(ring_per_gdn * slots, 64);
+            for (size_t s = 0; s < slots; ++s) {
+                lw.slot_S_state[s] = static_cast<uint8_t*>(s_blk) + s * s_per_gdn;
+                lw.slot_conv_ring[s] = static_cast<uint8_t*>(r_blk) + s * ring_per_gdn;
+            }
+            lw.S_state      = lw.slot_S_state[0];
+            lw.conv_ring    = lw.slot_conv_ring[0];
             lw.raw_qkv_save = l0_.alloc_device((size_t)max_decode_batch_ * c_qkv_ * 2, 64);
             lw.ab_save      = l0_.alloc_device((size_t)max_decode_batch_ * 2 * d.Hv * 2, 64);
         } else {
-            lw.k_cache = l0_.alloc_device(kv_data, 64);
-            lw.v_cache = l0_.alloc_device(kv_data, 64);
+            lw.slot_k_cache.resize(slots, nullptr);
+            lw.slot_v_cache.resize(slots, nullptr);
+            lw.slot_k_scale.assign(slots, nullptr);
+            lw.slot_v_scale.assign(slots, nullptr);
+            void* k_blk = l0_.alloc_device(kv_data * slots, 64);
+            void* v_blk = l0_.alloc_device(kv_data * slots, 64);
+            for (size_t s = 0; s < slots; ++s) {
+                lw.slot_k_cache[s] = static_cast<uint8_t*>(k_blk) + s * kv_data;
+                lw.slot_v_cache[s] = static_cast<uint8_t*>(v_blk) + s * kv_data;
+            }
+            lw.k_cache = lw.slot_k_cache[0];
+            lw.v_cache = lw.slot_v_cache[0];
             if (kv_scale != 0) {
-                lw.k_scale = l0_.alloc_device(kv_scale, 64);
-                lw.v_scale = l0_.alloc_device(kv_scale, 64);
+                void* ks_blk = l0_.alloc_device(kv_scale * slots, 64);
+                void* vs_blk = l0_.alloc_device(kv_scale * slots, 64);
+                for (size_t s = 0; s < slots; ++s) {
+                    lw.slot_k_scale[s] = static_cast<uint8_t*>(ks_blk) + s * kv_scale;
+                    lw.slot_v_scale[s] = static_cast<uint8_t*>(vs_blk) + s * kv_scale;
+                }
+                lw.k_scale = lw.slot_k_scale[0];
+                lw.v_scale = lw.slot_v_scale[0];
             }
         }
     }
@@ -1634,9 +1853,37 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
         mtp_layer_.k_cache = l0_.alloc_device(kv_per_mtp, 64);
         mtp_layer_.v_cache = l0_.alloc_device(kv_per_mtp, 64);
     }
+    if (num_slots_ > 1) {
+        const int L = cfg_.num_layers;
+        const size_t S = slots;
+        std::vector<uint64_t> reg((size_t)10 * L * S, 0);
+        auto put = [&](int col, int lay, size_t sid, void* p) {
+            reg[((size_t)col * L + lay) * S + sid] = p ? (uint64_t)(uintptr_t)p : 0ULL;
+        };
+        for (int lay = 0; lay < L; ++lay) {
+            Q3LayerWeights& lw = layers_[(size_t)lay];
+            for (size_t sid = 0; sid < S; ++sid) {
+                if (lw.is_linear) {
+                    put(6, lay, sid, lw.slot_conv_ring[sid]);
+                    put(7, lay, sid, lw.slot_S_state[sid]);
+                } else {
+                    put(0, lay, sid, lw.slot_k_cache[sid]);
+                    put(1, lay, sid, lw.slot_v_cache[sid]);
+                    if (kv_scale != 0) {
+                        put(2, lay, sid, lw.slot_k_scale[sid]);
+                        put(3, lay, sid, lw.slot_v_scale[sid]);
+                    }
+                }
+            }
+        }
+        d_ms_reg_ = l0_.alloc_device(reg.size() * sizeof(uint64_t), 64);
+        l0_.h2d(d_ms_reg_, reg.data(), reg.size() * sizeof(uint64_t));
+        l0_.sync();
+        d_ms_tbl_ = l0_.alloc_device((size_t)10 * L * 32 * sizeof(uint64_t), 64);
+    }
 
-    const size_t M = (size_t)max_batch_;
-    const size_t gdn_rows = (size_t)(wy_sub_ > 0 ? wy_sub_ : max_batch_);
+    const size_t M = std::max<size_t>((size_t)max_batch_, slots);
+    const size_t gdn_rows = std::max<size_t>((size_t)(wy_sub_ > 0 ? wy_sub_ : max_batch_), slots);
     const size_t xi8_rows = std::max<size_t>(M, 2 * (size_t)max_decode_batch_); // the digit split quantizes 2*M rows
 
     d_dummy_     = l0_.alloc_device(64, 64);
@@ -1654,8 +1901,8 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
     d_gate_      = l0_.alloc_device(M * per.gate, 64);
     d_attn_out_  = l0_.alloc_device(M * per.attn_out, 64);
     d_gdn_y_     = d_attn_out_;
-    d_mid_o_     = l0_.alloc_device((size_t)max_decode_batch_ * std::max(d.Hq, sd.Hq) * max_splits_ * d.D * 4, 64);
-    d_mid_ml_    = l0_.alloc_device((size_t)max_decode_batch_ * std::max(d.Hq, sd.Hq) * max_splits_ * 2 * 4, 64);
+    d_mid_o_     = l0_.alloc_device(rows_cap * std::max(d.Hq, sd.Hq) * max_splits_ * d.D * 4, 64);
+    d_mid_ml_    = l0_.alloc_device(rows_cap * std::max(d.Hq, sd.Hq) * max_splits_ * 2 * 4, 64);
     d_o_out_     = l0_.alloc_device(M * per.o_out, 64);
     d_mlp_act_   = l0_.alloc_device(M * per.mlp_act, 64);
     d_mlp_out_   = l0_.alloc_device(M * per.mlp_out, 64);
@@ -1679,12 +1926,14 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
             };
             for (const auto& lw : layers_) note_layer(lw);
             note_layer(mtp_layer_);
-            if (all_i8_strip) exl3_rows = std::max<size_t>({256u, (size_t)kQ3MaxVerifyRows, (size_t)max_decode_batch_});
+            if (all_i8_strip) exl3_rows = std::max<size_t>({256u, (size_t)kQ3MaxVerifyRows, rows_cap});
         }
-        d_exl3_a_f16_ = l0_.alloc_device(std::max<size_t>(exl3_rows, (size_t)kQ3MaxVerifyRows) * exl3_dims.max_k * 2, 64);
+        exl3_rows = std::max<size_t>(exl3_rows, (size_t)kQ3MaxVerifyRows);
+        d_exl3_a_f16_ = l0_.alloc_device(exl3_rows * exl3_dims.max_k * 2, 64);
         d_exl3_part_out_ = l0_.alloc_device(exl3_rows * (size_t)exl3_dims.max_part_n * 2, 64);
         exl3_part_out_rows_ = exl3_rows;
-        if (exl3_prefill_dtype_ == Exl3PrefillDtype::Int8 || (exl3_dp_enabled_ && exl3_dp_int8_)) {
+        if (exl3_prefill_dtype_ == Exl3PrefillDtype::Int8 || exl3_prefill_dtype_ == Exl3PrefillDtype::Int4 ||
+            (exl3_dp_enabled_ && exl3_dp_int8_)) {
             d_exl3_sx_ = l0_.alloc_device(M * (size_t)(exl3_dims.max_k / 128) * sizeof(float), 64);
             d_exl3_xhat_ = l0_.alloc_device(M * sizeof(float), 64);
         }
@@ -1719,16 +1968,18 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
     int lm_tile = k_lm_head_i8_ ? 128 : 1024;
     num_lm_wg_      = (vocab_.count + lm_tile - 1) / lm_tile;
     const int wg_cap = std::max(num_lm_wg_, (shard_.rank == 0) ? ((cfg_.vocab_size + 127) / 128) : num_lm_wg_);
-    d_wg_max_val_   = l0_.alloc_device((size_t)max_decode_batch_ * wg_cap * sizeof(float), 64);
-    d_wg_max_idx_   = l0_.alloc_device((size_t)max_decode_batch_ * wg_cap * sizeof(int), 64);
-    d_out_tok_      = l0_.alloc_device((size_t)max_decode_batch_ * sizeof(int), 64);
-    const size_t logits_floats = std::max<size_t>((size_t)max_decode_batch_ * vocab_.count,
+    d_wg_max_val_   = l0_.alloc_device(rows_cap * wg_cap * sizeof(float), 64);
+    d_wg_max_idx_   = l0_.alloc_device(rows_cap * wg_cap * sizeof(int), 64);
+    d_out_tok_      = l0_.alloc_device(rows_cap * sizeof(int), 64);
+    const size_t logits_floats = std::max<size_t>(rows_cap * vocab_.count,
                                                   (shard_.rank == 0) ? (size_t)cfg_.vocab_size : 0ULL);
     d_logits_       = l0_.alloc_device(logits_floats * sizeof(float), 64);
-    d_topk_part_val_= l0_.alloc_device((size_t)max_decode_batch_ * 128 * 64 * sizeof(float), 64);
-    d_topk_part_idx_= l0_.alloc_device((size_t)max_decode_batch_ * 128 * 64 * sizeof(int), 64);
-    d_topk_val_     = l0_.alloc_device((size_t)max_decode_batch_ * 64 * sizeof(float), 64);
-    d_topk_idx_     = l0_.alloc_device((size_t)max_decode_batch_ * 64 * sizeof(int), 64);
+    d_topk_part_val_= l0_.alloc_device(rows_cap * 128 * 64 * sizeof(float), 64);
+    d_topk_part_idx_= l0_.alloc_device(rows_cap * 128 * 64 * sizeof(int), 64);
+    d_topk_val_     = l0_.alloc_device(rows_cap * 64 * sizeof(float), 64);
+    d_topk_idx_     = l0_.alloc_device(rows_cap * 64 * sizeof(int), 64);
+    d_mass_part_    = l0_.alloc_device(rows_cap * (size_t)(2 * GpuTop64Mass::kMassWorkGroups) * sizeof(float), 64);
+    d_mass_         = l0_.alloc_device(rows_cap * 2 * sizeof(float), 64);
 
     d_xi8_        = l0_.alloc_device(xi8_rows * per.xi8, 64);
     if (is_exl3_ && exl3_dp_enabled_) {
@@ -1740,12 +1991,15 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
         d_i8_x_rot_ = l0_.alloc_device(M * per.xi8 * sizeof(uint16_t), 64);
     }
 
-    h_tok_ids_   = static_cast<int*>(l0_.alloc_host(M * 256 * sizeof(int), 64));
-    h_positions_ = static_cast<int*>(l0_.alloc_host(M * 256 * sizeof(int), 64));
-    h_out_tok_   = static_cast<int*>(l0_.alloc_host(M * sizeof(int), 64));
-    h_graph_tok_ = static_cast<int*>(l0_.alloc_host(kQ3MaxVerifyRows * sizeof(int), 64));
-    h_graph_pos_ = static_cast<int*>(l0_.alloc_host(kQ3MaxVerifyRows * sizeof(int), 64));
-    h_graph_out_ = static_cast<int*>(l0_.alloc_host(kQ3MaxVerifyRows * sizeof(int), 64));
+    h_tok_ids_   = static_cast<int*>(l0_.alloc_host((size_t)max_batch_ * 256 * sizeof(int), 64));
+    h_positions_ = static_cast<int*>(l0_.alloc_host((size_t)max_batch_ * 256 * sizeof(int), 64));
+    h_out_tok_   = static_cast<int*>(l0_.alloc_host(rows_cap * sizeof(int), 64));
+    h_graph_tok_ = static_cast<int*>(l0_.alloc_host(rows_cap * sizeof(int), 64));
+    h_graph_pos_ = static_cast<int*>(l0_.alloc_host(rows_cap * sizeof(int), 64));
+    h_graph_out_ = static_cast<int*>(l0_.alloc_host(rows_cap * sizeof(int), 64));
+    h_topk_val_  = static_cast<float*>(l0_.alloc_host(rows_cap * 64 * sizeof(float), 64));
+    h_topk_idx_  = static_cast<int*>(l0_.alloc_host(rows_cap * 64 * sizeof(int), 64));
+    h_mass_      = static_cast<float*>(l0_.alloc_host(rows_cap * 2 * sizeof(float), 64));
 
     if (shard_.size > 1) {
         h_top64_val_ = static_cast<float*>(l0_.alloc_host((size_t)max_decode_batch_ * 64 * sizeof(float), 64));
@@ -1769,12 +2023,16 @@ void Qwen3HybridEngine::reset_state() {
         l0_.wait_submission(commit_seq_);
         commit_seq_ = 0;
     }
-    size_t s_bytes = (size_t)local_.Hv * 128 * 128 * sizeof(float);
+    size_t s_bytes = gdn_sstate_layer_bytes();   // BF16 zero is 0x0000: the same memset covers both dtypes
     size_t r_bytes = 16ULL * c_qkv_ * sizeof(uint16_t);
     for (auto& lw : layers_) {
-        if (lw.is_linear) {
-            l0_.memset_zero(lw.S_state, s_bytes);
-            l0_.memset_zero(lw.conv_ring, r_bytes);
+        if (!lw.is_linear) continue;
+        const size_t n = lw.slot_S_state.empty() ? 1 : lw.slot_S_state.size();
+        for (size_t s = 0; s < n; ++s) {
+            void* st = lw.slot_S_state.empty() ? lw.S_state : lw.slot_S_state[s];
+            void* rg = lw.slot_conv_ring.empty() ? lw.conv_ring : lw.slot_conv_ring[s];
+            l0_.memset_zero(st, s_bytes);
+            l0_.memset_zero(rg, r_bytes);
         }
     }
     if (cfg_.has_mtp && shard_.rank == 0) {
@@ -1789,7 +2047,127 @@ void Qwen3HybridEngine::reset_state() {
     l0_.sync();
     imm_dirty_ = false;
     mtp_full_logits_ready_ = false;
+    invalidate_m1_sample_cache();
+    last_slots_rows_ = 0;
+    slots_topk_ready_ = false;
     for (Qwen3HybridEngine* peer : peers_) peer->reset_state();
+}
+
+void Qwen3HybridEngine::reset_slot(int slot) {
+    if (slot < 0 || slot >= num_slots_) {
+        throw std::runtime_error("Qwen3HybridEngine::reset_slot slot out of range");
+    }
+    if (num_slots_ == 1 && slot == 0) {
+        reset_state();
+        return;
+    }
+    if (commit_seq_ != 0) {
+        l0_.wait_submission(commit_seq_);
+        commit_seq_ = 0;
+    }
+    if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
+    const size_t s_bytes = gdn_sstate_layer_bytes();
+    const size_t r_bytes = 16ULL * c_qkv_ * sizeof(uint16_t);
+    for (auto& lw : layers_) {
+        if (!lw.is_linear) continue;
+        void* st = lw.slot_S_state.empty() ? lw.S_state : lw.slot_S_state[(size_t)slot];
+        void* rg = lw.slot_conv_ring.empty() ? lw.conv_ring : lw.slot_conv_ring[(size_t)slot];
+        l0_.memset_zero(st, s_bytes);
+        l0_.memset_zero(rg, r_bytes);
+    }
+    l0_.sync();
+    imm_dirty_ = false;
+    m1_topk_ready_ = false;
+    m1_mass_ready_ = false;
+    last_slots_rows_ = 0;
+    slots_topk_ready_ = false;
+}
+
+size_t Qwen3HybridEngine::prefix_snapshot_bytes() const {
+    int n_linear = 0;
+    for (bool lin : cfg_.is_linear) if (lin) ++n_linear;
+    return (size_t)(1 + peers_.size()) *
+           q3_gdn_snapshot_rank_bytes(n_linear, c_qkv_, local_.Hv, gdn_state_dtype_);
+}
+
+Qwen3GdnSnapshot Qwen3HybridEngine::capture_prefix_snapshot() {
+    drain_deferred();
+    std::vector<Qwen3HybridEngine*> ranks{this};
+    ranks.insert(ranks.end(), peers_.begin(), peers_.end());
+    Qwen3GdnSnapshot snap;
+    snap.state_dtype = (int)gdn_state_dtype_;
+    snap.linear_layers = 0;
+    for (bool lin : cfg_.is_linear) if (lin) ++snap.linear_layers;
+    snap.c_qkv = c_qkv_;
+    snap.n_v_heads = local_.Hv;
+    if (snap.linear_layers <= 0) throw std::logic_error("Qwen3 hybrid checkpoint has no GDN layer");
+    const size_t s_bytes = gdn_sstate_layer_bytes();
+    const size_t r_bytes = 16ULL * (size_t)c_qkv_ * sizeof(uint16_t);
+    const size_t rank_bytes = q3_gdn_snapshot_rank_bytes(snap.linear_layers, c_qkv_, local_.Hv, gdn_state_dtype_);
+    snap.rank_state.reserve(ranks.size());
+    for (Qwen3HybridEngine* e : ranks) {
+        if (e->local_.Hv != local_.Hv || e->c_qkv_ != c_qkv_)
+            throw std::logic_error("Qwen3 hybrid prefix snapshot: TP ranks disagree on GDN geometry");
+        e->drain_deferred();
+        e->l0_.sync();
+        e->imm_dirty_ = false;
+        std::vector<uint8_t> blob(rank_bytes);
+        L0Runtime::DmaUnwindGuard guard(e->l0_);
+        size_t off = 0;
+        for (const auto& lw : e->layers_) {
+            if (!lw.is_linear) continue;
+            void* st = lw.slot_S_state.empty() ? lw.S_state : lw.slot_S_state[0];
+            void* rg = lw.slot_conv_ring.empty() ? lw.conv_ring : lw.slot_conv_ring[0];
+            e->l0_.d2h(blob.data() + off, st, s_bytes);
+            off += s_bytes;
+            e->l0_.d2h(blob.data() + off, rg, r_bytes);
+            off += r_bytes;
+        }
+        e->l0_.sync();
+        if (off != rank_bytes) throw std::logic_error("Qwen3 hybrid prefix snapshot size mismatch");
+        snap.rank_state.push_back(std::move(blob));
+    }
+    if (!q3_gdn_snapshot_valid(snap, (int)ranks.size(), snap.linear_layers, c_qkv_, local_.Hv, gdn_state_dtype_))
+        throw std::logic_error("Qwen3 hybrid prefix snapshot validation failed");
+    return snap;
+}
+
+void Qwen3HybridEngine::restore_prefix_snapshot(const Qwen3GdnSnapshot& snap) {
+    std::vector<Qwen3HybridEngine*> ranks{this};
+    ranks.insert(ranks.end(), peers_.begin(), peers_.end());
+    int n_linear = 0;
+    for (bool lin : cfg_.is_linear) if (lin) ++n_linear;
+    if (!q3_gdn_snapshot_valid(snap, (int)ranks.size(), n_linear, c_qkv_, local_.Hv, gdn_state_dtype_)) {
+        throw std::invalid_argument("Fail-closed: Qwen3 hybrid prefix snapshot geometry/dtype/rank mismatch");
+    }
+    const size_t s_bytes = gdn_sstate_layer_bytes();
+    const size_t r_bytes = 16ULL * (size_t)c_qkv_ * sizeof(uint16_t);
+    for (size_t r = 0; r < ranks.size(); ++r) {
+        Qwen3HybridEngine* e = ranks[r];
+        e->drain_deferred();
+        e->l0_.sync();
+        e->imm_dirty_ = false;
+        L0Runtime::DmaUnwindGuard guard(e->l0_);
+        size_t off = 0;
+        const auto& blob = snap.rank_state[r];
+        for (const auto& lw : e->layers_) {
+            if (!lw.is_linear) continue;
+            void* st = lw.slot_S_state.empty() ? lw.S_state : lw.slot_S_state[0];
+            void* rg = lw.slot_conv_ring.empty() ? lw.conv_ring : lw.slot_conv_ring[0];
+            e->l0_.h2d(st, blob.data() + off, s_bytes); // h2d-batch-synced
+            off += s_bytes;
+            e->l0_.h2d(rg, blob.data() + off, r_bytes); // h2d-batch-synced
+            off += r_bytes;
+        }
+        e->l0_.sync();
+        if (off != blob.size()) throw std::logic_error("Qwen3 hybrid prefix snapshot restore size mismatch");
+        e->mtp_full_logits_ready_ = false;
+        e->eval_prefill_rows_ = 0;
+    }
+    invalidate_m1_sample_cache();
+    last_slots_rows_ = 0;
+    last_slots_serial_ = false;
+    slots_topk_ready_ = false;
 }
 
 void Qwen3HybridEngine::launch_dense_linear_prequant(const Q3PackedLinear& lin, void* out, int M, int row_off) {
@@ -2293,7 +2671,8 @@ void Qwen3HybridEngine::enqueue_gdn_step(const Q3LayerWeights& lw, void* ab_ptr,
     }
 }
 
-void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm_head, bool is_verify) {
+void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm_head, bool is_verify,
+                                          int out_mode, float mass_temp) {
     const int H = cfg_.hidden_size;
     const int Hq = local_.Hq;
     const int Hkv = local_.Hkv;
@@ -2581,6 +2960,22 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                        d_logits_, d_wg_max_val_, d_wg_max_idx_, vocab_.count, num_lm_wg_);
         l0_.launch(k_argmax_s2_, (uint32_t)lm_M, 1, 1, 256, 1, 1,
                    d_wg_max_val_, d_wg_max_idx_, d_out_tok_, num_lm_wg_);
+        if (out_mode > 0) {
+            if (lm_M != 1) throw std::logic_error("Qwen3 fused top-k/mass graph requires lm_M == 1");
+            constexpr int num_wg = 128;
+            constexpr int K = GpuTop64Mass::K;
+            l0_.launch(k_topk_s1_, (uint32_t)num_wg, 1, 1, 256, 1, 1,
+                       d_logits_, d_topk_part_val_, d_topk_part_idx_, cfg_.vocab_size, K, num_wg);
+            l0_.launch(k_topk_s2_, 1, 1, 1, 256, 1, 1,
+                       d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_,
+                       num_wg * K, K, cfg_.vocab_size);
+            if (out_mode >= 2) {
+                l0_.launch(k_mass_s1_, (uint32_t)GpuTop64Mass::kMassWorkGroups, 1, 1, 256, 1, 1,
+                           d_logits_, d_topk_val_, d_mass_part_, cfg_.vocab_size, mass_temp);
+                l0_.launch(k_mass_s2_, 1, 1, 1, 256, 1, 1,
+                           d_mass_part_, d_mass_, GpuTop64Mass::kMassWorkGroups);
+            }
+        }
     }
 }
 
@@ -2602,7 +2997,8 @@ void Qwen3HybridEngine::project_head(void* hidden, void* logits, int rows) {
                        mv_ptr, mi_ptr, mr, vocab_.count, local_.H);
         }
     } else {
-        l0_.launch(k_lm_head_xmx_, gx, 1, 1, 64, 1, 1, hidden, lm_head_, logits, rows, vocab_.count, local_.H, 0.0f);
+        const uint32_t gy = (uint32_t)((rows + 15) / 16);
+        l0_.launch(k_lm_head_xmx_, gx, gy, 1, 64, 1, 1, hidden, lm_head_, logits, rows, vocab_.count, local_.H, 0.0f);
     }
 }
 
@@ -2640,6 +3036,55 @@ ze_command_list_handle_t Qwen3HybridEngine::get_or_record_step(int M, int bucket
     return cl;
 }
 
+ze_command_list_handle_t Qwen3HybridEngine::get_or_record_m1_topk_graph(int bucket) {
+    invalidate_step_graphs();
+    auto& cl = graph_m1_topk_[bucket];
+    if (cl != nullptr) return cl;
+    auto list = l0_.begin_record();
+    l0_.h2d(d_tok_ids_,   h_graph_tok_, sizeof(int));
+    l0_.h2d(d_positions_, h_graph_pos_, sizeof(int));
+    enqueue_step_body(1, q3_bucket_splits(kv_quant_, bucket), true, false, /*out_mode=*/1, 0.0f);
+    l0_.d2h(h_topk_val_, d_topk_val_, (size_t)GpuTop64Mass::K * sizeof(float));
+    l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)GpuTop64Mass::K * sizeof(int));
+    l0_.end_record(list);
+    cl = list;
+    return cl;
+}
+
+ze_command_list_handle_t Qwen3HybridEngine::get_or_record_m1_mass_graph(int bucket, float temperature) {
+    invalidate_step_graphs();
+    if (m1_mass_graph_temp_ != temperature) {
+        for (auto& c : graph_m1_mass_) { l0_.destroy_recorded(c); c = nullptr; }
+        m1_mass_graph_temp_ = temperature;
+    }
+    auto& cl = graph_m1_mass_[bucket];
+    if (cl != nullptr) return cl;
+    auto list = l0_.begin_record();
+    l0_.h2d(d_tok_ids_,   h_graph_tok_, sizeof(int));
+    l0_.h2d(d_positions_, h_graph_pos_, sizeof(int));
+    enqueue_step_body(1, q3_bucket_splits(kv_quant_, bucket), true, false, /*out_mode=*/2, temperature);
+    l0_.d2h(h_topk_val_, d_topk_val_, (size_t)GpuTop64Mass::K * sizeof(float));
+    l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)GpuTop64Mass::K * sizeof(int));
+    l0_.d2h(h_mass_, d_mass_, 2 * sizeof(float));
+    l0_.end_record(list);
+    cl = list;
+    return cl;
+}
+
+void Qwen3HybridEngine::invalidate_m1_sample_cache() {
+    if (m1_topk_ready_ && !m1_topk_consumed_) m1_sample_hint_ = 0;
+    m1_topk_ready_ = false;
+    m1_mass_ready_ = false;
+    m1_topk_consumed_ = false;
+}
+
+void Qwen3HybridEngine::destroy_m1_sample_graphs() {
+    if (!l0_.dma_fault_poisoned_) l0_.sync();
+    for (auto& cl : graph_m1_topk_) { l0_.destroy_recorded(cl); cl = nullptr; }
+    for (auto& cl : graph_m1_mass_) { l0_.destroy_recorded(cl); cl = nullptr; }
+    m1_mass_graph_temp_ = 0.0f;
+}
+
 void Qwen3HybridEngine::invalidate_step_graphs() {
     const int mode = int(use_dpas_m1_) + 2 * int(verify_w4a8_);
     if (mode == graph_mode_) return;
@@ -2647,6 +3092,11 @@ void Qwen3HybridEngine::invalidate_step_graphs() {
     for (auto& verify : graph_step_)
         for (auto& row : verify)
             for (auto& cl : row) { l0_.destroy_recorded(cl); cl = nullptr; }
+    for (auto& cl : graph_slot_ms_) { l0_.destroy_recorded(cl.second); cl.second = nullptr; }
+    graph_slot_ms_.clear();
+    for (auto& cl : graph_m1_topk_) { l0_.destroy_recorded(cl); cl = nullptr; }
+    for (auto& cl : graph_m1_mass_) { l0_.destroy_recorded(cl); cl = nullptr; }
+    m1_mass_graph_temp_ = 0.0f;
     graph_mode_ = mode;
 }
 
@@ -2765,10 +3215,43 @@ void Qwen3HybridEngine::forward_batch(const int* tok_ids, const int* positions, 
         return;
     }
 
+    invalidate_m1_sample_cache();
+    last_slots_rows_ = 0;
+    last_slots_serial_ = false;
+    slots_topk_ready_ = false;
     const int bucket = q3_split_bucket(positions[M - 1]);
-    const bool replay = use_graph_replay_ && compute_lm_head && !l0_.ts_enabled_;
+    const bool replay = use_graph_replay_ && compute_lm_head && !l0_.ts_enabled_ &&
+                        active_slot_ == 0 && !slot_prefill_call_;
     const bool replay_m1 = replay && M == 1 && !is_verify;
     const bool replay_verify = replay && is_verify && M <= max_decode_batch_;
+    if (replay_m1 && dump_last_logits == nullptr && shard_.size == 1 && peers_.empty() &&
+        cfg_.vocab_size <= 128 * 256 * 12) {
+        int mode = 0;
+        if (m1_sample_hint_ == 2 && m1_mass_hint_temp_ > 0.0f) mode = 2;
+        else if (m1_sample_hint_ == 1) mode = 1;
+        if (mode == 2) {
+            h_graph_tok_[0] = tok_ids[0];
+            h_graph_pos_[0] = positions[0];
+            if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
+            l0_.execute_recorded(get_or_record_m1_mass_graph(bucket, m1_mass_hint_temp_));
+            if (out_next_tokens) out_next_tokens[0] = h_topk_idx_[0];
+            m1_topk_ready_ = true;
+            m1_mass_ready_ = true;
+            m1_mass_ready_temp_ = m1_mass_hint_temp_;
+            m1_topk_consumed_ = false;
+            return;
+        }
+        if (mode == 1) {
+            h_graph_tok_[0] = tok_ids[0];
+            h_graph_pos_[0] = positions[0];
+            if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
+            l0_.execute_recorded(get_or_record_m1_topk_graph(bucket));
+            if (out_next_tokens) out_next_tokens[0] = h_topk_idx_[0];
+            m1_topk_ready_ = true;
+            m1_topk_consumed_ = false;
+            return;
+        }
+    }
     if (replay_m1 || replay_verify) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
         ze_command_list_handle_t cl = get_or_record_step(M, bucket, is_verify);
@@ -2841,6 +3324,287 @@ void Qwen3HybridEngine::forward_batch(const int* tok_ids, const int* positions, 
     }
 }
 
+void Qwen3HybridEngine::launch_slot_linear(const Q3PackedLinear& lin, void* x, void* out, int M) {
+    if (M <= max_decode_batch_) {
+        launch_dense_linear(lin, x, out, M);
+        return;
+    }
+    const int step = std::max(1, max_decode_batch_);
+    for (int off = 0; off < M; off += step) {
+        const int cnt = std::min(step, M - off);
+        launch_dense_linear(lin, row_ptr(x, off, lin.K), row_ptr(out, off, lin.N), cnt);
+    }
+}
+
+void Qwen3HybridEngine::prefill_slot(int slot, const int* tok_ids, const int* positions, int M,
+                                     int* out_next_tokens, bool compute_lm_head, float* dump_last_logits) {
+    if (slot < 0 || slot >= num_slots_) {
+        throw std::runtime_error("Qwen3HybridEngine::prefill_slot slot out of range");
+    }
+    if (M < 1 || M > max_batch_) {
+        throw std::runtime_error("Qwen3HybridEngine::prefill_slot M out of range [1.." + std::to_string(max_batch_) + "]");
+    }
+    for (int i = 0; i < M; ++i) {
+        if (tok_ids[i] < 0 || tok_ids[i] >= cfg_.vocab_size) {
+            throw std::runtime_error("Qwen3HybridEngine::prefill_slot token ID out of range");
+        }
+        if (positions[i] < 0 || positions[i] >= max_seq_) {
+            throw std::runtime_error("Qwen3HybridEngine::prefill_slot position out of range");
+        }
+        if (i > 0 && positions[i] != positions[i - 1] + 1) {
+            throw std::runtime_error("Qwen3HybridEngine::prefill_slot positions must be contiguous and increasing");
+        }
+    }
+    if (peers_.size() != 0 || shard_.size != 1) {
+        throw std::runtime_error("Fail-closed: Qwen3HybridEngine::prefill_slot requires a single-GPU engine");
+    }
+
+    struct Saved {
+        void *S_state, *conv_ring, *k_cache, *v_cache, *k_scale, *v_scale;
+    };
+    std::vector<Saved> saved;
+    if (slot != 0) {
+        saved.reserve(layers_.size());
+        for (auto& lw : layers_) {
+            saved.push_back({lw.S_state, lw.conv_ring, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale});
+            if (lw.is_linear) {
+                if (!lw.slot_S_state.empty()) lw.S_state = lw.slot_S_state[(size_t)slot];
+                if (!lw.slot_conv_ring.empty()) lw.conv_ring = lw.slot_conv_ring[(size_t)slot];
+            } else {
+                if (!lw.slot_k_cache.empty()) lw.k_cache = lw.slot_k_cache[(size_t)slot];
+                if (!lw.slot_v_cache.empty()) lw.v_cache = lw.slot_v_cache[(size_t)slot];
+                if (!lw.slot_k_scale.empty()) lw.k_scale = lw.slot_k_scale[(size_t)slot];
+                if (!lw.slot_v_scale.empty()) lw.v_scale = lw.slot_v_scale[(size_t)slot];
+            }
+        }
+    }
+    auto restore = [&]() {
+        if (slot == 0) return;
+        for (size_t l = 0; l < layers_.size(); ++l) {
+            layers_[l].S_state = saved[l].S_state;
+            layers_[l].conv_ring = saved[l].conv_ring;
+            layers_[l].k_cache = saved[l].k_cache;
+            layers_[l].v_cache = saved[l].v_cache;
+            layers_[l].k_scale = saved[l].k_scale;
+            layers_[l].v_scale = saved[l].v_scale;
+        }
+    };
+
+    const bool want_head = compute_lm_head || out_next_tokens != nullptr || dump_last_logits != nullptr;
+    std::vector<int> tmp_out;
+    if (want_head) tmp_out.resize((size_t)M);
+    active_slot_ = slot;
+    slot_prefill_call_ = true;
+    try {
+        forward_batch(tok_ids, positions, M, want_head ? tmp_out.data() : nullptr, want_head,
+                      dump_last_logits, false);
+    } catch (...) {
+        restore();
+        active_slot_ = 0;
+        slot_prefill_call_ = false;
+        throw;
+    }
+    restore();
+    active_slot_ = 0;
+    slot_prefill_call_ = false;
+    if (out_next_tokens && want_head) out_next_tokens[0] = tmp_out[(size_t)M - 1];
+}
+
+void Qwen3HybridEngine::enqueue_slots_body(int M, const int* slot_ids, int bucket) {
+    const int H = local_.H, Hq = local_.Hq, Hkv = local_.Hkv, D = local_.D, I = local_.I;
+    const int Hk = local_.Hk, Hv = local_.Hv, hv_d = local_.hv_d();
+    const int gqa = Hq / Hkv;
+    const int L = cfg_.num_layers;
+    const int S = num_slots_;
+    const float eps = cfg_.rms_norm_eps;
+    const float attn_scale = 1.0f / std::sqrt((float)D);
+    const bool kv_int8 = (kv_quant_ == Q3KvQuant::Int8);
+    const int num_splits = q3_bucket_splits(kv_quant_, bucket);
+
+    uint64_t sid[4] = {0u, 0u, 0u, 0u};
+    for (int m = 0; m < M; ++m) sid[m >> 3] |= (uint64_t)(slot_ids[m] & 0xFF) << ((m & 7) * 8);
+    l0_.launch(k_ms_build_, (uint32_t)((10 * L * 32 + 255) / 256), 1u, 1u, 256, 1, 1,
+               d_ms_reg_, d_ms_tbl_, M, L, S, sid[0], sid[1], sid[2], sid[3]);
+    auto col = [&](int c, int lay) -> void* {
+        return static_cast<uint8_t*>(d_ms_tbl_) + ((size_t)c * (size_t)L + (size_t)lay) * 32ULL * sizeof(uint64_t);
+    };
+
+    l0_.launch(k_embed_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+               embed_tokens_, d_tok_ids_, d_hidden_, H, 1.0f);
+
+    for (int l = 0; l < L; ++l) {
+        Q3LayerWeights& lw = layers_[(size_t)l];
+        q3_slot_input_norm(*this, l, M, H, lw.input_layernorm, eps);
+
+        if (lw.is_linear) {
+            int qkvz_stride = c_qkv_ + hv_d;
+            void* ab_ptr = nullptr;
+            int ab_stride = 2 * Hv;
+            if (lw.ab_fused) {
+                qkvz_stride = c_qkv_ + hv_d + 2 * Hv;
+                launch_slot_linear(lw.in_proj_qkvz, d_norm_, d_qkvz_, M);
+                ab_ptr = static_cast<uint16_t*>(d_qkvz_) + c_qkv_ + hv_d;
+                ab_stride = qkvz_stride;
+            } else {
+                launch_slot_linear(lw.in_proj_qkvz, d_norm_, d_qkvz_, M);
+                launch_slot_linear(lw.in_proj_ab, d_norm_, d_ab_, M);
+                ab_ptr = d_ab_;
+            }
+            l0_.launch(k_ms_gdn_core_, (uint32_t)Hv, 1u, (uint32_t)M, 512, 1, 1,
+                       d_qkvz_, ab_ptr, lw.A_log, lw.dt_bias, lw.conv1d_w,
+                       col(6, l), col(7, l), d_positions_, d_gdn_o_,
+                       Hk, Hv, qkvz_stride, ab_stride, 1);
+            l0_.launch(k_gdn_norm_gate_, (uint32_t)Hv, (uint32_t)M, 1, 16, 1, 1,
+                       d_gdn_o_, d_qkvz_, lw.gdn_norm_w, d_gdn_y_, c_qkv_, qkvz_stride, Hv, eps);
+            launch_slot_linear(lw.gdn_out_proj, d_gdn_y_, d_o_out_, M);
+        } else {
+            launch_slot_linear(lw.qkv_gate_proj, d_norm_, d_qkv_gate_, M);
+            if (kv_int8) {
+                l0_.launch(k_ms_qkv_rope_i8_, (uint32_t)(Hq + Hkv), 1u, (uint32_t)M, 128, 1, 1,
+                           d_qkv_gate_, d_positions_, d_inv_freq_, lw.q_norm, lw.k_norm,
+                           col(0, l), col(1, l), col(2, l), col(3, l), d_q_, d_gate_, Hq, Hkv, eps);
+                l0_.launch(k_ms_attn_s1_i8_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
+                           (uint32_t)(gqa * 16), 1, 1,
+                           d_q_, col(0, l), col(1, l), col(2, l), col(3, l), d_positions_,
+                           d_mid_o_, d_mid_ml_, d_attn_out_, Hq, Hkv, D, num_splits, attn_scale);
+            } else {
+                l0_.launch(k_ms_qkv_rope_, (uint32_t)(Hq + Hkv), 1u, (uint32_t)M, 16, 1, 1,
+                           d_qkv_gate_, d_positions_, d_inv_freq_, lw.q_norm, lw.k_norm,
+                           col(0, l), col(1, l), d_q_, d_gate_, Hq, Hkv, eps);
+                l0_.launch(k_ms_attn_s1_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
+                           (uint32_t)(gqa * 16), 1, 1,
+                           d_q_, col(0, l), col(1, l), d_positions_,
+                           d_mid_o_, d_mid_ml_, d_attn_out_, Hq, Hkv, D, num_splits, attn_scale);
+            }
+            if (num_splits > 1) {
+                l0_.launch(k_ms_attn_s2_, (uint32_t)Hq, (uint32_t)M, 1, 256, 1, 1,
+                           d_mid_o_, d_mid_ml_, d_attn_out_, Hq, D, num_splits);
+            }
+            l0_.launch(k_attn_gate_mul_, (uint32_t)((Hq * D + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1,
+                       d_attn_out_, d_gate_, Hq * D);
+            launch_slot_linear(lw.attn_o_proj, d_attn_out_, d_o_out_, M);
+        }
+
+        l0_.launch(k_add_rmsnorm_1pw_, (uint32_t)M, 1, 1, 256, 1, 1,
+                   d_hidden_, d_o_out_, lw.post_attention_layernorm, d_norm_, H, eps);
+        launch_slot_linear(lw.mlp_gate_up, d_norm_, d_mlp_gu_, M);
+        l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1,
+                   d_mlp_gu_, d_mlp_act_, I);
+        launch_slot_linear(lw.mlp_down, d_mlp_act_, d_mlp_out_, M);
+    }
+
+    l0_.launch(k_add_rmsnorm_1pw_, (uint32_t)M, 1, 1, 256, 1, 1,
+               d_hidden_, d_mlp_out_, final_norm_, d_norm_, H, eps);
+    project_head(d_norm_, d_logits_, M);
+    if (!lm_scales_) {
+        l0_.launch(k_argmax_s1_, (uint32_t)num_lm_wg_, (uint32_t)M, 1, 256, 1, 1,
+                   d_logits_, d_wg_max_val_, d_wg_max_idx_, vocab_.count, num_lm_wg_);
+    }
+    l0_.launch(k_argmax_s2_, (uint32_t)M, 1, 1, 256, 1, 1,
+               d_wg_max_val_, d_wg_max_idx_, d_out_tok_, num_lm_wg_);
+    constexpr int topk_wg = 128;
+    constexpr int topk_k = GpuTop64Mass::K;
+    l0_.launch(k_topk_s1_, (uint32_t)topk_wg, (uint32_t)M, 1, 256, 1, 1,
+               d_logits_, d_topk_part_val_, d_topk_part_idx_, cfg_.vocab_size, topk_k, topk_wg);
+    l0_.launch(k_topk_s2_, 1, (uint32_t)M, 1, 256, 1, 1,
+               d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_,
+               topk_wg * topk_k, topk_k, cfg_.vocab_size);
+}
+
+void Qwen3HybridEngine::decode_slots(int num_active, const int* slot_ids, const int* tok_ids,
+                                     const int* positions, int* out_next_tokens, float* dump_out_logits) {
+    if (peers_.size() != 0 || shard_.size != 1) {
+        throw std::runtime_error("Fail-closed: Qwen3HybridEngine::decode_slots requires a single-GPU engine");
+    }
+    if (num_active < 1 || num_active > num_slots_ || num_active > 32) {
+        throw std::runtime_error("Qwen3HybridEngine::decode_slots num_active out of range");
+    }
+    int max_pos = 0;
+    uint32_t seen = 0;
+    for (int i = 0; i < num_active; ++i) {
+        if (slot_ids[i] < 0 || slot_ids[i] >= num_slots_) {
+            throw std::runtime_error("Qwen3HybridEngine::decode_slots invalid slot_id");
+        }
+        if (seen & (1u << slot_ids[i])) {
+            throw std::runtime_error("Qwen3HybridEngine::decode_slots duplicate slot_id");
+        }
+        seen |= 1u << slot_ids[i];
+        if (tok_ids[i] < 0 || tok_ids[i] >= cfg_.vocab_size) {
+            throw std::runtime_error("Qwen3HybridEngine::decode_slots token ID out of range");
+        }
+        if (positions[i] < 0 || positions[i] >= max_seq_) {
+            throw std::runtime_error("Qwen3HybridEngine::decode_slots position out of range");
+        }
+        if (positions[i] > max_pos) max_pos = positions[i];
+    }
+
+    if (num_active == 1 && slot_ids[0] == 0) {
+        // Exact serial single-slot path (also keeps the M = 1 sampler graph hints and fused top-k/mass active).
+        int tok = 0;
+        forward_batch(tok_ids, positions, 1, &tok, true, dump_out_logits, false);
+        last_slots_rows_ = 1;
+        last_slots_serial_ = true;
+        slots_topk_ready_ = false;
+        if (out_next_tokens) out_next_tokens[0] = tok;
+        return;
+    }
+
+    invalidate_m1_sample_cache();
+    if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
+    for (int i = 0; i < num_active; ++i) {
+        h_graph_tok_[i] = tok_ids[i];
+        h_graph_pos_[i] = positions[i];
+    }
+    const int bucket = q3_split_bucket(max_pos);
+    std::string key;
+    key.reserve((size_t)num_active + 2);
+    key.push_back((char)(unsigned char)num_active);
+    key.push_back((char)(unsigned char)bucket);
+    for (int i = 0; i < num_active; ++i) key.push_back((char)(unsigned char)slot_ids[i]);
+
+    ze_command_list_handle_t cl = nullptr;
+    if (use_graph_replay_ && !l0_.ts_enabled_) {
+        auto it = graph_slot_ms_.find(key);
+        if (it != graph_slot_ms_.end()) {
+            cl = it->second;
+        } else if (graph_slot_ms_.size() < 256) {
+            auto list = l0_.begin_record();
+            l0_.h2d(d_tok_ids_, h_graph_tok_, (size_t)num_active * sizeof(int));
+            l0_.h2d(d_positions_, h_graph_pos_, (size_t)num_active * sizeof(int));
+            enqueue_slots_body(num_active, slot_ids, bucket);
+            l0_.d2h(h_graph_out_, d_out_tok_, (size_t)num_active * sizeof(int));
+            l0_.d2h(h_topk_val_, d_topk_val_, (size_t)num_active * 64u * sizeof(float));
+            l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)num_active * 64u * sizeof(int));
+            l0_.end_record(list);
+            graph_slot_ms_.emplace(key, list);
+            cl = list;
+        }
+    }
+    if (cl != nullptr) {
+        l0_.execute_recorded(cl);
+    } else {
+        l0_.h2d(d_tok_ids_, h_graph_tok_, (size_t)num_active * sizeof(int));
+        l0_.h2d(d_positions_, h_graph_pos_, (size_t)num_active * sizeof(int));
+        enqueue_slots_body(num_active, slot_ids, bucket);
+        l0_.d2h(h_graph_out_, d_out_tok_, (size_t)num_active * sizeof(int));
+        l0_.d2h(h_topk_val_, d_topk_val_, (size_t)num_active * 64u * sizeof(float));
+        l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)num_active * 64u * sizeof(int));
+        l0_.sync();
+        imm_dirty_ = false;
+    }
+    last_slots_rows_ = num_active;
+    last_slots_serial_ = false;
+    slots_topk_ready_ = true;
+    if (out_next_tokens) {
+        for (int i = 0; i < num_active; ++i) out_next_tokens[i] = h_graph_out_[i];
+    }
+    if (dump_out_logits != nullptr) {
+        l0_.d2h(dump_out_logits, d_logits_, (size_t)num_active * (size_t)cfg_.vocab_size * sizeof(float));
+        l0_.sync();
+        imm_dirty_ = false;
+    }
+}
+
 // Every rank's command list is recorded before any is submitted: the all-reduce kernels spin on their peers, so no
 // rank may start while the host is still building another rank's work.
 void Qwen3HybridEngine::forward_batch_tp(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
@@ -2861,8 +3625,8 @@ void Qwen3HybridEngine::forward_batch_tp(const int* tok_ids, const int* position
         Qwen3HybridEngine& e = *ranks[r];
         if (e.l0_.dma_fault_poisoned_) throw std::runtime_error("Qwen3 TP device submission failed; restart the server");
         // Sequence-parallel prefill leaves each rank with its own rows, so MTP and DFlash taps (which read every prompt
-        // row) prefill with all-reduce instead. The two schedules are not bit-identical: --mtp-k 0 (XE_NO_MTP) and
-        // --mtp-k > 0 prefill differently under --tp 2 unless XE_Q3_TP_SP=0 (#159).
+        // row) prefill with all-reduce instead. MTP-capable checkpoints already force tp_.sp off in the group
+        // constructor so changing --mtp-k cannot change target-model prefill parity.
         e.tp_.active_sp = tp_.sp && M > max_decode_batch_ && aux_tap_layers_.empty() && !cfg_.has_mtp;
         e.tp_.copies.clear();
         e.verify_w4a8_ = verify_w4a8_;
@@ -3263,7 +4027,7 @@ void Qwen3HybridEngine::read_logits_rows(float* dst, int start, int rows) {
 }
 
 void Qwen3HybridEngine::read_all_logits(float* dst, int rows) {
-    if (rows < 1 || rows > max_decode_batch_) throw std::runtime_error("Qwen3: invalid logits row count");
+    if (rows < 1 || rows > max_logits_rows_) throw std::runtime_error("Qwen3: invalid logits row count");
     if (mtp_full_logits_ready_) {
         if (rows != 1) throw std::runtime_error("Qwen3: MTP full-vocab logits buffer holds 1 row");
         l0_.d2h(dst, d_logits_, (size_t)cfg_.vocab_size * sizeof(float));
@@ -3328,7 +4092,7 @@ void Qwen3HybridEngine::draft_candidates(void* hidden, void* local_logits, int r
 }
 
 void Qwen3HybridEngine::read_topk_logits(int rows, int K, float* out_val, int* out_idx) {
-    if (rows < 1 || rows > max_decode_batch_ || K < 1 || K > 64) {
+    if (rows < 1 || rows > max_logits_rows_ || K < 1 || K > 64) {
         throw std::runtime_error("read_topk_logits invalid rows/K");
     }
     if (!peers_.empty() && !mtp_full_logits_ready_) {
@@ -3341,8 +4105,25 @@ void Qwen3HybridEngine::read_topk_logits(int rows, int K, float* out_val, int* o
     if (mtp_full_logits_ready_ && rows != 1) {
         throw std::runtime_error("Qwen3: MTP full-vocab top-K holds 1 row");
     }
+    if (rows == 1 && m1_topk_ready_) {
+        m1_topk_consumed_ = true;
+        std::memcpy(out_val, h_topk_val_, (size_t)K * sizeof(float));
+        std::memcpy(out_idx, h_topk_idx_, (size_t)K * sizeof(int));
+        return;
+    }
+    // Multi-slot decode fused top-k (K = 64 per row stride) into h_topk_val_/h_topk_idx_.
+    if (slots_topk_ready_ && last_slots_rows_ == rows) {
+        for (int r = 0; r < rows; ++r) {
+            std::memcpy(out_val + (size_t)r * K, h_topk_val_ + (size_t)r * 64, (size_t)K * sizeof(float));
+            std::memcpy(out_idx + (size_t)r * K, h_topk_idx_ + (size_t)r * 64, (size_t)K * sizeof(int));
+        }
+        return;
+    }
     if (cfg_.vocab_size > 128 * 256 * 12) {
         throw std::runtime_error("GPU top-K supports vocab_size <= 393216 (got " + std::to_string(cfg_.vocab_size) + ")");
+    }
+    if (rows == 1 && use_graph_replay_ && shard_.size == 1 && peers_.empty() && !mtp_full_logits_ready_) {
+        m1_sample_hint_ = 1;
     }
     const int num_wg = 128;
     l0_.launch(k_topk_s1_, (uint32_t)num_wg, (uint32_t)rows, 1, 256, 1, 1,
@@ -3353,6 +4134,150 @@ void Qwen3HybridEngine::read_topk_logits(int rows, int K, float* out_val, int* o
                n_cand, K, cfg_.vocab_size);
     l0_.d2h(out_val, d_topk_val_, (size_t)rows * K * sizeof(float));
     l0_.d2h(out_idx, d_topk_idx_, (size_t)rows * K * sizeof(int));
+    l0_.sync();
+    imm_dirty_ = false;
+}
+
+void Qwen3HybridEngine::read_top64_and_mass(float temperature, GpuTop64Mass& out) {
+    if (shard_.size != 1 || !peers_.empty()) {
+        throw std::runtime_error("Fail-closed: read_top64_and_mass requires a single-GPU Qwen3HybridEngine");
+    }
+    if (cfg_.vocab_size > 128 * 256 * 12) {
+        throw std::runtime_error("GPU top-64 supports vocab_size <= 393216 (got " + std::to_string(cfg_.vocab_size) + ")");
+    }
+    constexpr int K = GpuTop64Mass::K;
+    constexpr int num_wg = GpuTop64Mass::kMassWorkGroups;
+    if (temperature > 0.0f && m1_mass_ready_ && m1_mass_ready_temp_ == temperature) {
+        m1_topk_consumed_ = true;
+        std::memcpy(out.val, h_topk_val_, (size_t)K * sizeof(float));
+        std::memcpy(out.idx, h_topk_idx_, (size_t)K * sizeof(int));
+        out.mass = h_mass_[0];
+        out.row_has_nan = h_mass_[1] != 0.0f;
+        return;
+    }
+    if (temperature <= 0.0f) {
+        if (m1_topk_ready_) {
+            m1_topk_consumed_ = true;
+            std::memcpy(out.val, h_topk_val_, (size_t)K * sizeof(float));
+            std::memcpy(out.idx, h_topk_idx_, (size_t)K * sizeof(int));
+        } else {
+            l0_.launch(k_topk_s1_, (uint32_t)num_wg, 1, 1, 256, 1, 1,
+                       d_logits_, d_topk_part_val_, d_topk_part_idx_, cfg_.vocab_size, K, num_wg);
+            l0_.launch(k_topk_s2_, 1, 1, 1, 256, 1, 1,
+                       d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_,
+                       num_wg * K, K, cfg_.vocab_size);
+            l0_.d2h(h_topk_val_, d_topk_val_, (size_t)K * sizeof(float));
+            l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)K * sizeof(int));
+            l0_.sync();
+            imm_dirty_ = false;
+            std::memcpy(out.val, h_topk_val_, (size_t)K * sizeof(float));
+            std::memcpy(out.idx, h_topk_idx_, (size_t)K * sizeof(int));
+        }
+        out.mass = 0.0f;
+        out.row_has_nan = false;
+        return;
+    }
+    if (use_graph_replay_ && !l0_.ts_enabled_) {
+        m1_sample_hint_ = 2;
+        m1_mass_hint_temp_ = temperature;
+    }
+    const bool reuse_topk = m1_topk_ready_;
+    if (!reuse_topk) {
+        l0_.launch(k_topk_s1_, (uint32_t)num_wg, 1, 1, 256, 1, 1,
+                   d_logits_, d_topk_part_val_, d_topk_part_idx_, cfg_.vocab_size, K, num_wg);
+        l0_.launch(k_topk_s2_, 1, 1, 1, 256, 1, 1,
+                   d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_,
+                   num_wg * K, K, cfg_.vocab_size);
+    } else {
+        m1_topk_consumed_ = true;
+    }
+    l0_.launch(k_mass_s1_, (uint32_t)num_wg, 1, 1, 256, 1, 1,
+               d_logits_, d_topk_val_, d_mass_part_, cfg_.vocab_size, temperature);
+    l0_.launch(k_mass_s2_, 1, 1, 1, 256, 1, 1,
+               d_mass_part_, d_mass_, num_wg);
+    if (!reuse_topk) {
+        l0_.d2h(h_topk_val_, d_topk_val_, (size_t)K * sizeof(float));
+        l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)K * sizeof(int));
+    }
+    l0_.d2h(h_mass_, d_mass_, 2 * sizeof(float));
+    l0_.sync();
+    imm_dirty_ = false;
+    std::memcpy(out.val, h_topk_val_, (size_t)K * sizeof(float));
+    std::memcpy(out.idx, h_topk_idx_, (size_t)K * sizeof(int));
+    out.mass = h_mass_[0];
+    out.row_has_nan = h_mass_[1] != 0.0f;
+}
+
+void Qwen3HybridEngine::read_top64_and_mass_rows(int n, const float* temperatures, GpuTop64Mass* out) {
+    if (shard_.size != 1 || !peers_.empty()) {
+        throw std::runtime_error("Fail-closed: read_top64_and_mass_rows requires a single-GPU Qwen3HybridEngine");
+    }
+    if (n < 1 || n > max_logits_rows_) {
+        throw std::runtime_error("read_top64_and_mass_rows invalid row count");
+    }
+    if (last_slots_rows_ != 0 && last_slots_rows_ != n) {
+        throw std::runtime_error("read_top64_and_mass_rows needs n to match the last decode_slots call");
+    }
+    if (n == 1 && last_slots_serial_) {
+        read_top64_and_mass(temperatures[0], out[0]);
+        return;
+    }
+    constexpr int K = GpuTop64Mass::K;
+    constexpr int num_wg = GpuTop64Mass::kMassWorkGroups;
+    const bool have_topk = slots_topk_ready_ && last_slots_rows_ == n;
+    if (!have_topk) {
+        l0_.launch(k_topk_s1_, (uint32_t)num_wg, (uint32_t)n, 1, 256, 1, 1,
+                   d_logits_, d_topk_part_val_, d_topk_part_idx_, cfg_.vocab_size, K, num_wg);
+        l0_.launch(k_topk_s2_, 1, (uint32_t)n, 1, 256, 1, 1,
+                   d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_,
+                   num_wg * K, K, cfg_.vocab_size);
+    }
+    bool any_mass = false;
+    for (int r = 0; r < n; ++r) {
+        if (!(temperatures[r] > 0.0f)) continue;
+        void* logits_row = static_cast<float*>(d_logits_) + (size_t)r * (size_t)cfg_.vocab_size;
+        void* top_row    = static_cast<float*>(d_topk_val_) + (size_t)r * K;
+        void* mpart_row  = static_cast<float*>(d_mass_part_) + (size_t)r * (size_t)(2 * num_wg);
+        void* mass_row   = static_cast<float*>(d_mass_) + (size_t)r * 2;
+        l0_.launch(k_mass_s1_, (uint32_t)num_wg, 1, 1, 256, 1, 1,
+                   logits_row, top_row, mpart_row, cfg_.vocab_size, temperatures[r]);
+        l0_.launch(k_mass_s2_, 1, 1, 1, 256, 1, 1, mpart_row, mass_row, num_wg);
+        any_mass = true;
+    }
+    if (!have_topk) {
+        l0_.d2h(h_topk_val_, d_topk_val_, (size_t)n * K * sizeof(float));
+        l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)n * K * sizeof(int));
+    }
+    if (any_mass) l0_.d2h(h_mass_, d_mass_, (size_t)n * 2 * sizeof(float));
+    if (!have_topk || any_mass) {
+        l0_.sync();
+        imm_dirty_ = false;
+    }
+    for (int r = 0; r < n; ++r) {
+        std::memcpy(out[r].val, h_topk_val_ + (size_t)r * K, (size_t)K * sizeof(float));
+        std::memcpy(out[r].idx, h_topk_idx_ + (size_t)r * K, (size_t)K * sizeof(int));
+        if (temperatures[r] > 0.0f) {
+            out[r].mass = h_mass_[(size_t)r * 2 + 0];
+            out[r].row_has_nan = h_mass_[(size_t)r * 2 + 1] != 0.0f;
+        } else {
+            out[r].mass = 0.0f;
+            out[r].row_has_nan = false;
+        }
+    }
+}
+
+void Qwen3HybridEngine::read_last_logits_row(int row, float* dst) {
+    if (shard_.size != 1 || !peers_.empty()) {
+        throw std::runtime_error("Fail-closed: read_last_logits_row requires a single-GPU Qwen3HybridEngine");
+    }
+    if (row < 0 || row >= max_logits_rows_) {
+        throw std::runtime_error("read_last_logits_row invalid row");
+    }
+    if (last_slots_rows_ != 0 && row >= last_slots_rows_) {
+        throw std::runtime_error("read_last_logits_row row is beyond the last decode_slots call");
+    }
+    const float* src = static_cast<const float*>(d_logits_) + (size_t)row * (size_t)cfg_.vocab_size;
+    l0_.d2h(dst, src, (size_t)cfg_.vocab_size * sizeof(float));
     l0_.sync();
     imm_dirty_ = false;
 }
@@ -3398,9 +4323,11 @@ Qwen3HybridTPGroup::Qwen3HybridTPGroup(const std::vector<int>& device_indices, b
         ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE | ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST | ZE_KERNEL_INDIRECT_ACCESS_FLAG_SHARED;
     const size_t slot_stride = (size_t)ranks_[0]->tp_.slot_stride;
     const size_t recv_bytes = (size_t)2 * size * slot_stride * 2;
-    // Enabled by default on 2-GPU TP (opt-out XE_Q3_TP_SP=0; disabled automatically when DFlash/MTP consumes full prompt hidden states).
+    // Enabled by default on 2-GPU TP (opt-out XE_Q3_TP_SP=0). An MTP-capable checkpoint forces
+    // all-reduce prefill because draft verification consumes rows outside the sequence-parallel shard.
     const char* sp_env = std::getenv("XE_Q3_TP_SP");
-    const bool sp = (size == 2) && !(sp_env && std::strcmp(sp_env, "0") == 0);
+    const bool mtp_ar = ranks_[0]->checkpoint_mtp_ || ranks_[0]->cfg_.has_mtp;
+    const bool sp = size == 2 && !mtp_ar && !(sp_env && std::strcmp(sp_env, "0") == 0);
     const char* bcs_env = std::getenv("XE_Q3_TP_BCS");
     bool overlap = sp && size == 2 && !(bcs_env && std::string(bcs_env) == "0");
     if (overlap) {
@@ -3411,12 +4338,10 @@ Qwen3HybridTPGroup::Qwen3HybridTPGroup(const std::vector<int>& device_indices, b
         e->tp_.sp = sp;
         e->tp_.overlap = overlap;
     }
-    // Report the schedule forward_batch_tp runs: a loaded MTP head forces all-reduce prefill (DFlash taps, enabled
-    // later, do the same).
-    const bool mtp_ar = sp && ranks_[0]->cfg_.has_mtp;
+    // Report the schedule forward_batch_tp runs.
     std::fprintf(stderr, "[Qwen3-TP%d] head=%s vocab rows/rank=%d..%d; prefill=%s\n", size,
                  ranks_[0]->lm_scales_ ? "W8A16" : "BF16", ranks_[0]->vocab_.count, ranks_.back()->vocab_.count,
-                 !sp ? "all-reduce" : mtp_ar ? "all-reduce (MTP reads every prompt row)"
+                 mtp_ar ? "all-reduce (MTP checkpoint parity)" : !sp ? "all-reduce"
                  : overlap ? "RS/AG + aligned BCS AG/RS overlap" : "RS/AG");
     if (peer_p2p_) {
         std::vector<uint64_t> recv_ptrs, flag_ptrs, norms;

@@ -11,6 +11,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace xe2 {
@@ -29,10 +30,27 @@ struct SamplingParams {
     // Server-internal hard veto (not a client sampling knob): currently the reasoning close token
     // after a prompt that already closed reasoning. CPU selection must treat it as -inf.
     int suppressed_token_id = -1;
+    // Engine-side loop guards (RFC #167): abort degenerate n-gram cycles with finish_reason
+    // "repetition", and cap the wall-clock budget from admission to the last token with
+    // finish_reason "timeout" (0 = unlimited). Both limits are opt-in.
+    bool repetition_guard = false;
+    int repetition_guard_window = 64; // tokens remembered for the repetition guard (>= 16)
+    float max_generation_seconds = 0.0f;
+    static constexpr size_t kMaxLogitBias = 1024;
+    std::vector<std::pair<int32_t, float>> logit_bias; // sorted, unique token IDs
 
     bool reports_logprobs() const { return logprob_top >= 0; }
-    bool has_penalties() const {
+    bool has_history_penalties() const {
         return presence_penalty != 0.0f || frequency_penalty != 0.0f || repetition_penalty != 1.0f;
+    }
+    bool has_penalties() const {
+        return has_history_penalties() || !logit_bias.empty();
+    }
+    bool vetoes(int id) const {
+        if (id == suppressed_token_id) return true;
+        const auto it = std::lower_bound(logit_bias.begin(), logit_bias.end(), id,
+            [](const auto& entry, int token) { return entry.first < token; });
+        return it != logit_bias.end() && it->first == id && it->second <= -100.0f;
     }
     bool needs_cpu_selection() const { return temperature > 0.0f || has_penalties() || reports_logprobs(); }
     bool uses_gpu_topk() const {
@@ -84,6 +102,11 @@ public:
                 if (!gen_counts_.contains(token)) adjust(token, 0);
             }
         }
+        for (auto [id, bias] : p.logit_bias) {
+            if (id < 0 || id >= vocab) continue;
+            if (bias <= -100.0f) logits[id] = -std::numeric_limits<float>::infinity();
+            else if (std::isfinite(logits[id])) logits[id] += bias;
+        }
     }
 };
 
@@ -117,6 +140,10 @@ inline const SamplingFilterOption* sampling_filter_for_flag(std::string_view fla
 inline void copy_sampling_filters(const SamplingParams& from, SamplingParams& to) {
     for (const auto& option : sampling_filter_options) to.*option.field = from.*option.field;
     to.penalty_last_n = from.penalty_last_n;
+    to.repetition_guard = from.repetition_guard;
+    to.repetition_guard_window = from.repetition_guard_window;
+    to.max_generation_seconds = from.max_generation_seconds;
+    to.logit_bias = from.logit_bias;
 }
 
 } // namespace xe2

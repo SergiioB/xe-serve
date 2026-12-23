@@ -376,6 +376,8 @@ void test_gemma4_l2strip_policy_and_contracts() {
     check(g4_src.find("kGemma4Exl3DpAutoInt8") != std::string::npos, "gemma4_model.cpp uses kGemma4Exl3DpAutoInt8 policy");
     check(g4_src.find("exl3_dp_scratch_bytes") != std::string::npos, "gemma4_model.cpp allocates L2-strip scratch");
     check(g4_src.find("l2strip=") != std::string::npos, "gemma4_model.cpp logs l2strip mode");
+    check(g4_src.find("qwen4_moe_group_m8") != std::string::npos, "gemma4_model.cpp wires qwen4_moe_group_m8 for EXL3 MoE verify");
+    check(g4_src.find("gelu_tanh_mul_split_bf16") != std::string::npos, "gemma4_model.cpp eliminates d2d_2d copies via gelu_tanh_mul_split_bf16");
 }
 
 } // namespace

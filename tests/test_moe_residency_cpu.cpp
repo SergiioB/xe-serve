@@ -153,8 +153,16 @@ static void test_fail_closed() {
     std::vector<int32_t> ids(8, 3);
     ids[0] = 256;
     CHECK(throws([&] { r.route_decode(0, ids.data(), 8, 8, 0); }), "expert id outside [0, E) must throw");
-    std::vector<int32_t> ids72(72, 1);
-    CHECK(throws([&] { r.route_decode(0, ids72.data(), 72, 8, 0); }), "more than 64 decode pairs must throw");
+    std::vector<int32_t> ids136(136, 1);
+    CHECK(throws([&] { r.route_decode(0, ids136.data(), 136, 8, 0); }), "more than 128 decode pairs must throw");
+    // Flash-Next top_k=10 at M=7 (P=70) and M=8 (P=80), and full M=8 x top_k=16 (P=128) must fit without throwing.
+    std::vector<int32_t> ids128(128, 0);
+    for (int p = 0; p < 128; ++p) ids128[(size_t)p] = p % 16;
+    CHECK(!throws([&] { (void)r.route_decode(0, ids128.data(), 70, 10, 0); }), "top_k=10 M=7 (70 pairs) must fit");
+    CHECK(!throws([&] { (void)r.route_decode(0, ids128.data(), 80, 10, 0); }), "top_k=10 M=8 (80 pairs) must fit");
+    CHECK(!throws([&] { (void)r.route_decode(0, ids128.data(), 128, 16, 0); }), "top_k=16 M=8 (128 pairs) must fit");
+    std::vector<int32_t> ids129(129, 1);
+    CHECK(throws([&] { r.route_decode(0, ids129.data(), 129, 16, 0); }), "more than 128 decode pairs (129) must throw");
 }
 
 static void test_random_decode(bool global, int L, int E, int S, int F, int steps, unsigned seed, bool rrip = false) {
@@ -501,7 +509,7 @@ static void test_trace_prefill_chunks(const Traces& tr) {
 // tier-1 load whose key is already mapped in tier 2.
 static void test_flash_180b_geometry_and_t2_warming() {
     constexpr int L = 48, E = 512, S = 12843, W = 32, T2 = 21781, top_k = 10;
-    static_assert(top_k * 6 <= MoeDecodePlan::kMaxPairs);
+    static_assert(top_k * 8 <= MoeDecodePlan::kMaxPairs);
     MoeResidency res(L, E, S, W, true);
     MoeHostTier host(L * E, T2);
     Model model(L, E, S);
@@ -561,7 +569,7 @@ static void test_flash_180b_geometry_and_t2_warming() {
     };
 
     for (int step = 0; step < 8; ++step) {
-        const int M = 1 + step % 6;
+        const int M = 1 + step % 8;
         for (int l = 0; l < L; ++l) {
             const auto ids = ids_for(M, l, (uint64_t)step);
             const auto plan = res.route_decode(l, ids.data(), (int)ids.size(), top_k, clock);
@@ -697,6 +705,70 @@ static void test_flash_180b_geometry_and_t2_warming() {
                 (unsigned long long)(dec_t3_reads - t3_before));
 }
 
+static void test_flash_180b_m8_80_pairs() {
+    constexpr int L = 4, E = 512, S = 4 * 128 + 64, W = 32, top_k = 10, M = 8, P = M * top_k;
+    static_assert(MoeDecodePlan::kMaxPairs == 128);
+    static_assert(P <= MoeDecodePlan::kMaxPairs);
+    MoeResidency res(L, E, S, W, true);
+    Model model(L, E, S);
+    std::mt19937 rng(0x8010);
+    uint64_t clock = 0;
+
+    for (int step = 0; step < 24; ++step) {
+        for (int l = 0; l < L; ++l) {
+            std::vector<int32_t> ids;
+            ids.reserve(P);
+            for (int row = 0; row < M; ++row) {
+                std::set<int> used;
+                while ((int)used.size() < top_k) {
+                    const bool hot = (rng() % 100) < 60;
+                    const int e = hot ? (int)((l * 19 + rng() % 48) % E) : (int)(rng() % E);
+                    used.insert(e);
+                }
+                for (int e : used) ids.push_back(e);
+            }
+            CHECK((int)ids.size() == 80, "expected 80 pairs");
+            if (step % 3 == 0) {
+                // Partial skip mask for CPU-offloaded cold experts on M=8, top_k=10.
+                std::vector<uint8_t> skip(P, 0);
+                std::set<int> skipped_e;
+                for (int p = 0; p < P; ++p) {
+                    if (!res.resident(l, ids[p]) && (ids[p] % 5 == 0)) skipped_e.insert(ids[p]);
+                }
+                for (int p = 0; p < P; ++p) {
+                    if (skipped_e.count(ids[p])) skip[p] = 1;
+                }
+                const auto plan = res.route_decode_partial(l, ids.data(), skip.data(), P, top_k, clock, (step & 1) == 0);
+                CHECK(plan.n_pairs == 80, "partial plan n_pairs == 80");
+                for (const auto& ld : plan.loads) {
+                    CHECK(ld.slot >= 0 && ld.slot < S, "load slot in range");
+                    model.content[ld.slot] = ld.key;
+                }
+                for (int p = 0; p < P; ++p) {
+                    if (skip[p]) {
+                        CHECK(plan.slot_ids[p] == -1, "skipped pair must get slot -1");
+                    } else {
+                        CHECK(plan.slot_ids[p] >= 0 && plan.slot_ids[p] < S, "active pair slot in range");
+                        CHECK(model.content[plan.slot_ids[p]] == l * E + ids[p], "slot content mismatch");
+                        CHECK(plan.slot_ids[p] == res.slot_of(l, ids[p]), "slot_of mismatch");
+                    }
+                }
+            } else {
+                const auto plan = res.route_decode(l, ids.data(), P, top_k, clock);
+                CHECK(plan.n_pairs == 80, "full plan n_pairs == 80");
+                model.apply_decode(l, ids.data(), P, plan, "flash M=8 80-pair decode");
+                for (int p = 0; p < P; ++p) {
+                    CHECK(plan.slot_ids[p] >= 0 && plan.slot_ids[p] < S, "slot in range");
+                    CHECK(plan.slot_ids[p] == res.slot_of(l, ids[p]), "slot_of mismatch");
+                }
+            }
+        }
+        res.check_invariants();
+        clock += M;
+    }
+    std::printf("  flash-180b M=8 top_k=10 (80 pairs, full + partial): ok\n");
+}
+
 int main() {
     test_cache_bits();
     std::printf("== fail-closed\n");
@@ -721,6 +793,7 @@ int main() {
     test_all_touching(false);
     std::printf("== flash-180b geometry + tier-2 warming\n");
     test_flash_180b_geometry_and_t2_warming();
+    test_flash_180b_m8_80_pairs();
 
     const char* dir = std::getenv("XE_MOE_TRACES_DIR");
     if (dir == nullptr) {

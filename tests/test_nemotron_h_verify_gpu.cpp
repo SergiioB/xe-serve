@@ -19,11 +19,13 @@
 #include "../src/l0_runtime.hpp"
 #include "../src/nemotron_h_model.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace xe2;
@@ -92,7 +94,14 @@ int main(int argc, char** argv) {
                 std::vector<int> v((size_t)K + 1), out((size_t)K + 1, -1);
                 for (int r = 0; r <= K; ++r) v[(size_t)r] = t[(size_t)r];
                 if (j < K) v[(size_t)j + 1] = (t[(size_t)j + 1] + 7919) % e.cfg_.vocab_size;  // the wrong draft
+                const uint64_t records_before_verify = l0.records_;
                 e.verify_rows(v.data(), n, K + 1, out.data());
+                if (n == 124 || n == 2044) {
+                    CHECK(l0.records_ == records_before_verify, "n=%d j=%d: bucket-crossing verify recorded a command list", n, j);
+                }
+                if (n == 40 && j == 0 && extra == 0 && !l0.ts_enabled_) {
+                    CHECK(l0.records_ == records_before_verify + 1, "first same-bucket verify did not record");
+                }
                 bool rows_ok = true;
                 for (int r = 0; r <= j; ++r) rows_ok = rows_ok && out[(size_t)r] == t[(size_t)r + 1];
                 CHECK(rows_ok, "n=%d j=%d: verify rows 0..j differ from serial decode", n, j);
@@ -120,7 +129,11 @@ int main(int argc, char** argv) {
                     }
                 }
                 const int commit = j + 1 + extra;  // extra == 1: the negative control also commits the wrong row
+                const uint64_t records_before_commit = l0.records_;
                 e.commit_verify(commit);
+                if (n == 40 && j == 0 && extra == 0 && !l0.ts_enabled_) {
+                    CHECK(l0.records_ == records_before_commit + 1, "first commit did not record");
+                }
                 const std::vector<uint8_t> st = e.read_recurrent_state();
                 if (extra == 0) {
                     CHECK(st == S[(size_t)commit], "n=%d j=%d: state after commit(%d) != serial state", n, j, commit);
@@ -148,6 +161,26 @@ int main(int argc, char** argv) {
             CHECK(ok, "n=%d M=%d: verify rows differ from serial", n, m);
             e.commit_verify(m);
             CHECK(e.read_recurrent_state() == S[(size_t)m], "n=%d M=%d: state after full commit differs", n, m);
+        }
+        if (n == 40) {
+            // Two successive same-shape verifies replay their recorded lists: commit(2) was already recorded by the
+            // acceptance loop above, and verify/commit(3) by the short-verify loop. No shape records again here.
+            int first = 0;
+            prefill(e, prompt, first);
+            const uint64_t records_before = l0.records_;
+            for (const auto& cs : {std::pair<int, int>{0, 2}, std::pair<int, int>{2, 3}}) {
+                const int off = cs.first, count = cs.second;
+                std::vector<int> out(3, -1);
+                e.verify_rows(t.data() + off, n + off, 3, out.data());
+                bool ok = true;
+                for (int r = 0; r < 3; ++r) ok = ok && out[(size_t)r] == t[(size_t)off + r + 1];
+                CHECK(ok, "n=%d offset=%d: successive verify rows differ from serial", n, off);
+                CHECK(e.read_recurrent_state() == S[(size_t)off], "n=%d offset=%d: verify moved the recurrent state", n, off);
+                e.commit_verify(count);
+                CHECK(e.read_recurrent_state() == S[(size_t)(off + count)],
+                      "n=%d offset=%d: state after commit(%d) differs", n, off, count);
+                CHECK(l0.records_ == records_before, "n=%d offset=%d: same-shape verify/commit recorded again", n, off);
+            }
         }
         std::printf("n=%d: serial tokens", n);
         for (int x : t) std::printf(" %d", x);

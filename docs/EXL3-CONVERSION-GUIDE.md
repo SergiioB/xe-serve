@@ -10,6 +10,8 @@
 | NemotronH 30B-A3B | `YeahItsHunter/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-exl3-4bpw` | Experts `4.0 bpw`, spine + head `6.0 bpw` |
 | Llama-3.1 8B | community `mul1` `4.00 bpw` (`hb6`) | turboderp's `Llama-3.1-8B-Instruct-exl3` `4.0bpw` branch is legacy `3inst`; `xe-serve` rejects it |
 | Inkling-2 | none public | Tested on a synthetic full-size checkpoint only |
+| Muse Glimmer 1.5 30B | `aktor-lab/Muse-Glimmer-1.5-30B-EXL3-4.0bpw` (BF16 vision) or `SharkQuant/Muse-Glimmer-1.5-30B-EXL3-5.0bpw` + `SharkQuant/Muse-Glimmer-1.5-30B-assistant-EXL3-5.0bpw` | Verified live on `1×` & `2× B70 --tp 2` (`mul1`, `head_bits=6`); `aktor-lab` keeps unquantized BF16 50L Vision (`3.58 GiB`), while checkpoints with `*.trellis` vision (`Honkware`, `SharkQuant`) auto-disable vision cleanly. Note: use a `1.5` DFlash-2 assistant with `dflash_config` (`SharkQuant/...-1.5-...-assistant-EXL3-5.0bpw`) |
+| Nemotron-Labs-Cascade-3-30B-A3B | Convert from `nvidia/Nemotron-Labs-Cascade-3-30B-A3B` (`mul1`, `-b 4.0 -hb 6`) | Shares `NemotronH` EXL3 `mul1` engine + native Cascade-3 XML tool calling across OpenAI Chat, Anthropic `/v1/messages`, and OpenAI `/v1/responses` |
 
 ## 1. What you need
 
@@ -136,6 +138,8 @@ xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-3.65 --ngram-table $PLE/ngram
 xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram_int8_row128.bin \
   --mtp-weights $PLE/qwen4_mtp_1207_xebit4.safetensors --mtp-k 2 --kv-quant int8 --max-seq 262144 --prefill-layer-slice 2 --port 8000
 # Qwen4, 2 GPUs: add --tp 2 --tp-collective-dtype int8 (no --moe-cache-slots with --tp 2)
+# Large Qwen4 EXL3 checkpoints can instead use VRAM-resident --pp 2 / --pp auto
+# (for capacity or heterogeneous cards; --tp 2 remains the lower-latency homogeneous default)
 # Gemma-4 12B (DFlash: add --dflash ~/models/gemma4-12B-it-DFlash --dflash-k 4)
 xe-serve serve --model ~/models/gemma-4-12B-it-exl3 --kv-dtype bf16 --max-seq 32768 --port 8000
 # Qwen3.8-27B
@@ -147,14 +151,14 @@ xe-serve --model ~/models/Nemotron-3.5-Lightning-30B-A3B-exl3 --max-seq 8192 --c
 # Inkling-2: xe-serve serve --model <dir>   (no public EXL3 checkpoint yet)
 ```
 
-## 6. `--exl3-prefill-dtype auto|fp16|int8` (env `XE_EXL3_PREFILL_DTYPE`)
+## 6. `--exl3-prefill-dtype auto|fp16|int8|int4` (env `XE_EXL3_PREFILL_DTYPE`)
 
-| Engine | `auto` (default) | `fp16` | `int8` |
-|---|---|---|---|
-| Qwen4 | INT8 zero-bias kernels for routed experts at `<= 5 bpw`; exact FP16 above | Exact FP16 | INT8 W8xA8 at `<= 5 bpw` |
-| Qwen3.8 / Llama-3.1 | INT8 **L2-Strip** (dequant once into L2, one XMX GEMM) for `<= 5 bpw`, from `256` rows | Exact FP16 strips from `1,536` rows | Same as `auto` |
-| Gemma-4 12B | Exact FP16 L2-Strip (`--prefill-chunk 2048`): the 48-layer residual + logit softcap amplifies INT8 prefill noise past the KL gate | Same | Opt-in INT8 (`1.38–1.56×` faster, DFlash `K=4` `ndiff = 0`) |
-| NemotronH | Spine INT8 at load, experts on FP16 prefill kernels | Not tested | Not tested |
+| Engine | `auto` (default) | `fp16` | `int8` | `int4` *(strictly opt-in)* |
+|---|---|---|---|---|
+| Qwen4 | INT8 zero-bias kernels for routed experts at `<= 5 bpw`; exact FP16 above | Exact FP16 | INT8 W8xA8 at `<= 5 bpw` | `734 TOPS` `INT4×INT4` (`K=64`) L2-Strip on dense spine (`<= 5 bpw`, `M >= 256`; keep `auto` on MoE where routed experts dominate) |
+| Qwen3.8 / Llama-3.1 | INT8 **L2-Strip** (dequant once into L2, one XMX GEMM) for `<= 5 bpw`, from `256` rows | Exact FP16 strips from `1,536` rows | Same as `auto` | Opt-in `734 TOPS` `INT4×INT4` L2-Strip (`0.5 B/wt`, `2×` L2 strip width; gate on KL + AB/BA wall time) |
+| Gemma-4 12B | Exact FP16 L2-Strip (`--prefill-chunk 2048`): the 48-layer residual + logit softcap amplifies INT8 prefill noise past the KL gate | Same | Opt-in INT8 (`1.38–1.56×` faster, DFlash `K=4` `ndiff = 0`) | Opt-in `INT4×INT4` L2-Strip (experimental; check KL first) |
+| NemotronH | Spine INT8 at load, experts on FP16 prefill kernels | Not tested | Not tested | Not wired |
 
 `XE_EXL3_DENSE_STRIP=0` restores per-tile kernels (same-binary A/B). L2-Strip ran on silicon only on `bmg_g31` (B70); `bmg_g21` cards pass the `0 B` spill gate but are untested.
 

@@ -175,7 +175,7 @@ void test_k8v4_flashnext_g12() {
     check("Flash-Next 48L k8v4 snapshot rejects tampered payload checksum",
           throws_any([&] { (void)q4_snapshot_v2_decode(wire); }));
 
-    // XMX prefill dispatch threshold with Flash-Next top_k=10 (--moe-cache-slots caps step_decode_rows=6).
+    // XMX prefill dispatch threshold with Flash-Next top_k=10 (--moe-cache-slots now keeps step_decode_rows=8).
     check("k8v4 XMX prefill gate respects Flash-Next step_decode_rows=6",
           !q4_k8v4_use_xmx_prefill(true, 1, 6) && !q4_k8v4_use_xmx_prefill(true, 6, 6) &&
           q4_k8v4_use_xmx_prefill(true, 7, 6) && q4_k8v4_use_xmx_prefill(true, 512, 6) &&
@@ -233,9 +233,10 @@ void test_cpu_cold_moe_flashnext() {
           !cpu_cold_moe_layer_eligible(8, 8, true, true, top_k, H, I, H, 2 * I, H) &&
           !cpu_cold_moe_layer_eligible(4, 4, false, false, 17, H, I, H, 2 * I, H) &&
           !cpu_cold_moe_layer_eligible(4, 4, false, false, 0, H, I, H, 2 * I, H));
-    check("cpu_cold_moe_step_eligible caps M*top_k <= 64 (M=1..6 ok, M=7 rejected for top_k=10)",
-          cpu_cold_moe_step_eligible(1, 6, 10) && cpu_cold_moe_step_eligible(6, 6, 10) &&
-          !cpu_cold_moe_step_eligible(7, 8, 10) && !cpu_cold_moe_step_eligible(0, 6, 10));
+    check("cpu_cold_moe_step_eligible caps M<=8 and M*top_k<=128 (M=1..8 ok, M=9 rejected for top_k=10)",
+          cpu_cold_moe_step_eligible(1, 8, 10) && cpu_cold_moe_step_eligible(8, 8, 10) &&
+          cpu_cold_moe_step_eligible(8, 8, 16) && !cpu_cold_moe_step_eligible(8, 8, 17) &&
+          !cpu_cold_moe_step_eligible(9, 10, 10) && !cpu_cold_moe_step_eligible(0, 8, 10));
 
     // Miss tracker for 48L x 512E (including expert 511 on layer 47).
     CpuColdMissTracker tracker;
@@ -247,33 +248,33 @@ void test_cpu_cold_moe_flashnext() {
     check("CpuColdMissTracker(48, 512): clear_expert resets streak",
           tracker.should_offload_to_cpu(47, 511) == true);
 
-    // MoeResidency partial routing for M=6, top_k=10 (P=60 <= 64) on 48L x 512E.
+    // MoeResidency partial routing for M=8, top_k=10 (P=80 <= 128) on 48L x 512E.
     {
         MoeResidency res(L, E, /*S=*/512, /*W=*/32, /*global=*/true);
-        std::array<int32_t, 60> ids{};
-        std::array<uint8_t, 60> skip{};
-        for (int p = 0; p < 60; ++p) {
+        std::array<int32_t, 80> ids{};
+        std::array<uint8_t, 80> skip{};
+        for (int p = 0; p < 80; ++p) {
             ids[(size_t)p] = (p * 7) % E;
-            skip[(size_t)p] = (p % 3 == 0) ? 1 : 0; // skip 20 cold experts, route 40 hot/promoted
+            skip[(size_t)p] = (p % 3 == 0) ? 1 : 0; // skip cold experts, route hot/promoted
         }
         // Make skip mask consistent per expert id (required by route_decode_partial).
         std::array<int, E> e_skip{};
         e_skip.fill(-1);
-        for (int p = 0; p < 60; ++p) {
+        for (int p = 0; p < 80; ++p) {
             const int e = ids[(size_t)p];
             if (e_skip[(size_t)e] < 0) e_skip[(size_t)e] = skip[(size_t)p];
             skip[(size_t)p] = (uint8_t)e_skip[(size_t)e];
         }
-        const MoeDecodePlan plan = res.route_decode_partial(/*layer=*/47, ids.data(), skip.data(), 60, top_k, /*clock=*/1);
-        bool slots_ok = (plan.n_pairs == 60);
-        for (int p = 0; p < 60; ++p) {
+        const MoeDecodePlan plan = res.route_decode_partial(/*layer=*/47, ids.data(), skip.data(), 80, top_k, /*clock=*/1);
+        bool slots_ok = (plan.n_pairs == 80);
+        for (int p = 0; p < 80; ++p) {
             if (skip[(size_t)p]) {
                 if (plan.slot_ids[p] != -1) slots_ok = false;
             } else {
                 if (plan.slot_ids[p] < 0 || plan.slot_ids[p] >= 512) slots_ok = false;
             }
         }
-        check("MoeResidency(48, 512) route_decode_partial M=6 top_k=10 (P=60)", slots_ok);
+        check("MoeResidency(48, 512) route_decode_partial M=8 top_k=10 (P=80)", slots_ok);
     }
 
     // End-to-end CpuColdMoePool execution at H=2560, I=640, top_k=10, M=2 (20 tasks) for 3b/3b, 3b/4b, 4b/4b.
@@ -399,7 +400,7 @@ std::string make_flashnext_dflash2_json(const std::string& extra_root = "",
 
 void test_dflash2_flashnext_config() {
     const Q4DFlash2TargetGeometry fn_resident{2560, 48, 248320, 8};
-    const Q4DFlash2TargetGeometry fn_moecache{2560, 48, 248320, 6}; // 1x B70 --moe-cache-slots: 64 / 10 = 6
+    const Q4DFlash2TargetGeometry fn_moecache{2560, 48, 248320, 8}; // 1x B70 --moe-cache-slots: 80 / 10 = 8
     const Q4DFlash2TargetGeometry fn_b16{2560, 48, 248320, 16};
 
     // Valid non-causal Flash-Next DFlash-2 with num_target_layers omitted, null, and explicit 48.
@@ -443,11 +444,12 @@ void test_dflash2_flashnext_config() {
               !q4_dflash2_needs_chain(7, 8, 6));
     }
 
-    // 1x B70 --moe-cache-slots (max_decode_batch=6) accepts block_size=8 drafter and caps max_draft to 5.
+    // 1x B70 --moe-cache-slots (max_decode_batch=8) accepts block_size=8 drafter with full max_draft=7.
     {
         const auto c_mc = parse_qwen4_dflash2_config_json(make_flashnext_dflash2_json(), fn_moecache);
-        check("DFlash-2 Flash-Next: block_size=8 loads under --moe-cache-slots (max_decode_batch=6 -> max_draft=5)",
-              c_mc.block_size == 8 && q4_dflash2_effective_max_draft(c_mc.block_size, fn_moecache.max_decode_batch) == 5 &&
+        check("DFlash-2 Flash-Next: block_size=8 loads under --moe-cache-slots (max_decode_batch=8 -> max_draft=7)",
+              c_mc.block_size == 8 && q4_dflash2_effective_max_draft(c_mc.block_size, fn_moecache.max_decode_batch) == 7 &&
+              q4_dflash2_effective_max_draft(c_mc.block_size, 6) == 5 &&
               q4_dflash2_effective_max_draft(c_mc.block_size, fn_resident.max_decode_batch) == 7 &&
               q4_dflash2_effective_max_draft(16, fn_b16.max_decode_batch) == 15);
     }

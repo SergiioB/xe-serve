@@ -14,10 +14,12 @@
 //   tracked by `${XDG_RUNTIME_DIR:-/tmp}/xe-serve/agent-<port>.pid`, and launch the
 //   chosen harness using environment variables and CLI flags only (no config file
 //   writes unless `--sync` is explicitly passed for `pi` or `omp`).
+#include "adaptive_wait.hpp"
 #include "addons.hpp"
 #include "json_mini.hpp"
 #include "proto_common.hpp"
 #include "qwen4_vision_residency.hpp"
+#include "secret_args.hpp"
 #include "version.hpp"
 
 #include <arpa/inet.h>
@@ -777,7 +779,7 @@ inline bool sync_agent_models_json(const std::string& harness, const std::string
         if (!ofs) { err = "Cannot write " + tmp.string(); return false; }
         ofs << json_stringify(root) << "\n";
     }
-    if (::rename(tmp.c_str(), file.c_str()) != 0) {
+    if (::rename(tmp.string().c_str(), file.string().c_str()) != 0) {
         err = "Failed to replace " + file.string() + ": " + std::strerror(errno);
         return false;
     }
@@ -965,11 +967,7 @@ inline int run_stop_subcommand(int argc, char** argv) {
             continue;
         }
         ::kill(pid, SIGTERM);
-        bool dead = false;
-        for (int t = 0; t < 50; ++t) {
-            if (::kill(pid, 0) != 0 && errno == ESRCH) { dead = true; break; }
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        }
+        const bool dead = wait_pid_exit(pid, 5000);
         std::error_code ec;
         fs::remove(pf, ec);
         std::printf("[xe-serve] Stopped server pid=%lld (%s)%s\n",
@@ -1106,6 +1104,8 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
             extra_args.push_back(a);
         }
     }
+    // All flags above are already copied into locals; hide the key from /proc/<pid>/cmdline.
+    xe2::mask_secret_argv(argc, argv);
 
     if (!vision_path.empty() && no_vision) {
         std::fprintf(stderr, "Error: --vision and --no-vision cannot both be specified\n");
@@ -1276,7 +1276,12 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
                 if (vision_enabled) {
                     xe2::Qwen4VisionConfig vcfg;
                     xe2::vision::load_vision_config_from_dir(model_dir, vcfg);
-                    csi.vision_vram_bytes = xe2::vision::vision_vram_reserve_bytes(vcfg, vision_residency);
+                    const uint64_t rank0 = chosen_tp > 1 && !gpus.empty() ? gpus.front().vram_bytes : per_gpu_vram;
+                    const auto effective = vision_residency == xe2::VisionWeightResidency::Auto &&
+                            !xe2::vision_lazy(vision_residency, !vision_path.empty(), rank0)
+                        ? xe2::VisionWeightResidency::Device
+                        : vision_residency;
+                    csi.vision_vram_bytes = xe2::vision::vision_vram_reserve_bytes(vcfg, effective);
                 }
                 csi.loop_depth = eff_loop_depth;
                 csi.kv = im.kv;
@@ -1393,6 +1398,8 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
             std::fprintf(stderr, "[agent] Waiting for model to finish loading...\n");
 
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(300);
+            PidExitWaiter child_wait(child);
+            int backoff_ms = 10;
             while (std::chrono::steady_clock::now() < deadline) {
                 int wstatus = 0;
                 pid_t wr = ::waitpid(child, &wstatus, WNOHANG);
@@ -1420,7 +1427,8 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
                         }
                     }
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                if (child_wait.wait_slice(backoff_ms)) continue;
+                backoff_ms = pid_backoff_next_ms(backoff_ms);
             }
             if (!have_cap) {
                 std::fprintf(stderr, "Error: Timed out waiting for xe-serve on %s:%d. Check log: %s\n",

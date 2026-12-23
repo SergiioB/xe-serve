@@ -1,0 +1,116 @@
+{
+  "track": "Q38-W5-C",
+  "base_commit": "971070eb",
+  "branch": "perf/q38-w5c-2xb70-c8-c16-batching",
+  "model": "r0b0tlab/Qwen3.8-Flash-Next-EXL3-2.50bpw",
+  "hardware": {
+    "arch": "bmg_g31",
+    "gpus": 2,
+    "mode": "tp2",
+    "p2p": "direct P2P VRAM",
+    "usable_vram_gib_per_gpu": 30.30,
+    "peak_bw_gbps_per_gpu": 608
+  },
+  "config": {
+    "max_concurrent": 16,
+    "kv_quant": "int8",
+    "max_seq": 32768,
+    "ngram_residency": "nvme",
+    "vision": false,
+    "env": {
+      "XE_GDN_SSTATE": "bf16"
+    },
+    "sampling": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "prefix_cache_hits": 0
+    }
+  },
+  "vram_gib": {
+    "gpu0": {"weights": 20.82, "kv_pool": 4.72, "scratch": 3.74, "reserve": 1.00, "load_s": 16.35},
+    "gpu1": {"weights": 19.62, "kv_pool": 4.12, "scratch": 3.34, "reserve": 1.00, "load_s": 8.27},
+    "host_ple_nvme_gib": 18.48
+  },
+  "results": {
+    "baseline_971070eb": {
+      "max_tokens": 128,
+      "trials": 2,
+      "C1":  {"sum_per_stream_tok_s": 86.55,  "agg_decode_tok_s": 86.55,  "agg_e2e_tok_s": 76.52,  "median_stream_tok_s": 86.55, "median_ttft_s": 0.20, "cached": 0},
+      "C4":  {"sum_per_stream_tok_s": 169.95, "agg_decode_tok_s": 148.77, "agg_e2e_tok_s": 141.45, "median_stream_tok_s": 42.43, "median_ttft_s": 0.59, "cached": 0},
+      "C8":  {"sum_per_stream_tok_s": 266.89, "agg_decode_tok_s": 216.24, "agg_e2e_tok_s": 209.12, "median_stream_tok_s": 32.85, "median_ttft_s": 0.96, "cached": 0},
+      "C16": {"sum_per_stream_tok_s": 316.97, "agg_decode_tok_s": 241.34, "agg_e2e_tok_s": 237.41, "median_stream_tok_s": 19.30, "median_ttft_s": 1.86, "cached": 0},
+      "parity_c8_vs_c1_greedy": {"exact": false, "first_diff_char": 201, "single_len": 217, "batch_len": 220}
+    },
+    "iter1_ms_rows_fuse_ar": {
+      "max_tokens": 256,
+      "trials": 2,
+      "C1":  {"steady_decode_tok_s": 107.14, "sum_per_stream_tok_s": 106.72, "agg_decode_tok_s": 106.72, "agg_e2e_tok_s": 99.74,  "median_stream_tok_s": 106.72, "median_ttft_s": 0.18, "cached": 0},
+      "C4":  {"steady_decode_tok_s": 263.85, "sum_per_stream_tok_s": 247.83, "agg_decode_tok_s": 230.03, "agg_e2e_tok_s": 222.03, "median_stream_tok_s": 61.84,  "median_ttft_s": 0.46, "cached": 0},
+      "C8":  {"steady_decode_tok_s": 381.16, "sum_per_stream_tok_s": 344.38, "agg_decode_tok_s": 304.21, "agg_e2e_tok_s": 297.75, "median_stream_tok_s": 42.86,  "median_ttft_s": 0.86, "cached": 0},
+      "C16": {"steady_decode_tok_s": 489.84, "sum_per_stream_tok_s": 431.00, "agg_decode_tok_s": 363.28, "agg_e2e_tok_s": 358.93, "median_stream_tok_s": 26.67,  "median_ttft_s": 1.67, "cached": 0}
+    },
+    "iter3_with_t5": {
+      "max_tokens": 256,
+      "trials": 3,
+      "C1":  {"steady_decode_tok_s": 104.22, "raw_steady": [85.16, 104.22, 108.61],  "sum_per_stream_tok_s": 103.81, "agg_decode_tok_s": 103.81, "agg_e2e_tok_s": 96.97,  "median_stream_tok_s": 103.81, "median_ttft_s": 0.18, "cached": 0},
+      "C4":  {"steady_decode_tok_s": 273.07, "raw_steady": [273.07, 277.12, 265.95], "sum_per_stream_tok_s": 255.51, "agg_decode_tok_s": 236.70, "agg_e2e_tok_s": 228.42, "median_stream_tok_s": 63.72,  "median_ttft_s": 0.46, "cached": 0},
+      "C8":  {"steady_decode_tok_s": 395.42, "raw_steady": [395.42, 393.61, 397.54], "sum_per_stream_tok_s": 356.09, "agg_decode_tok_s": 314.70, "agg_e2e_tok_s": 308.12, "median_stream_tok_s": 44.36,  "median_ttft_s": 0.83, "cached": 0},
+      "C16": {"steady_decode_tok_s": 550.63, "raw_steady": [555.96, 550.63, 547.42], "sum_per_stream_tok_s": 481.11, "agg_decode_tok_s": 403.20, "agg_e2e_tok_s": 397.82, "median_stream_tok_s": 29.79,  "median_ttft_s": 1.61, "cached": 0},
+      "parity_c8_vs_c1_greedy": {"exact": true, "first_diff_char": -1, "single_len": 217, "batch_len": 217}
+    },
+    "iter4_final": {
+      "max_tokens": 256,
+      "trials": 3,
+      "note": "Ran iter2 binary with XE_HC_NO_T5=1, matching reverted n_tiles=1 final source with vload4 retained.",
+      "C1":  {"steady_decode_tok_s": 96.46,  "raw_steady": [88.84, 98.86, 96.46],    "sum_per_stream_tok_s": 96.08,  "agg_decode_tok_s": 96.08,  "agg_e2e_tok_s": 90.36,  "median_stream_tok_s": 96.08, "median_ttft_s": 0.18, "cached": 0},
+      "C4":  {"steady_decode_tok_s": 226.57, "raw_steady": [255.82, 221.37, 226.57], "sum_per_stream_tok_s": 214.32, "agg_decode_tok_s": 197.59, "agg_e2e_tok_s": 191.68, "median_stream_tok_s": 53.83, "median_ttft_s": 0.48, "cached": 0},
+      "C8":  {"steady_decode_tok_s": 410.21, "raw_steady": [410.33, 405.46, 410.21], "sum_per_stream_tok_s": 368.81, "agg_decode_tok_s": 325.09, "agg_e2e_tok_s": 317.52, "median_stream_tok_s": 45.80, "median_ttft_s": 0.84, "cached": 0},
+      "C16": {"steady_decode_tok_s": 551.27, "raw_steady": [554.71, 551.27, 547.86], "sum_per_stream_tok_s": 481.51, "agg_decode_tok_s": 401.39, "agg_e2e_tok_s": 396.02, "median_stream_tok_s": 29.80, "median_ttft_s": 1.63, "cached": 0},
+      "parity_c8_vs_c1_greedy": {"exact": true, "first_diff_char": -1, "single_len": 217, "batch_len": 217}
+    }
+  },
+  "ts_profile_min_ms": {
+    "M8": {
+      "iter1": {"launches": 1226, "gpu_active_ms": 17.024, "gpu_span_ms": 18.193, "gaps_ms": 1.169},
+      "iter4": {"launches": 1178, "gpu_active_ms": 15.678, "gpu_span_ms": 16.805, "gaps_ms": 1.128},
+      "deltas": {
+        "qwen4_moe_group_m8": [0.614, 0.128],
+        "exl3_sh_sk_silu_down_b8": [1.044, 0.769],
+        "exl3_mul1_moe_dec_b6_to_nk2_nk1": [2.531, 2.304],
+        "exl3_mul1_moe_dec_b4_to_b4_nk1": [2.322, 2.122],
+        "qwen4_hc_comb_norm_actq8_inj_ar_bf16": [1.813, 1.697],
+        "qwen4_hc_up_w8g32_dec_fast_sk8_m8": [1.629, 1.563],
+        "qwen4_router_gemv_topk10_e512_m8": [null, 0.795]
+      }
+    },
+    "M16": {
+      "iter2": {"launches": 1426, "gpu_active_ms": 26.299, "gpu_span_ms": 27.688, "gaps_ms": 1.389},
+      "iter4": {"launches": 1332, "gpu_active_ms": 23.657, "gpu_span_ms": 24.970, "gaps_ms": 1.313},
+      "deltas": {
+        "qwen4_moe_group_m16": [1.172, 0.172],
+        "exl3_mul1_moe_dec_b4_to_b4_nk1": [4.127, 3.231],
+        "exl3_mul1_moe_dec_b6_to_nk2_nk1": [4.349, 3.685],
+        "qwen4_tp_ar_small_rows_bf16": [2.563, 0.109]
+      }
+    }
+  },
+  "aot_sizes_bytes": {
+    "qwen4_ops": {"bmg_g21": 5867256, "bmg_g31": 5867256, "spv": 2479804, "spills": 0},
+    "qwen4_ops_decode128": {"bmg_g21": 4865552, "bmg_g31": 4865552, "spv": 2179632, "spills": 0},
+    "qwen4_moe_kernels": {"bmg_g21": 6244496, "bmg_g31": 6244496, "spv": 2532540, "spills": 0},
+    "qwen4_moe_kernels_decode128": {"bmg_g21": 2805664, "bmg_g31": 2805664, "spv": 1099220, "spills": 0},
+    "qwen4_exl3": {"bmg_g21": 28097720, "bmg_g31": 28097720, "spv": 12407008, "spills": 0},
+    "qwen4_exl3_decode128": {"bmg_g21": 7220360, "bmg_g31": 7220360, "spv": 3442196, "spills": 0},
+    "qwen4_i8_tiers": {"bmg_g21": 2392560, "bmg_g31": 2392560, "spv": 990252, "spills": 0},
+    "qwen4_i8_tiers_decode128": {"bmg_g21": 1476712, "bmg_g31": 1476712, "spv": 582960, "spills": 0}
+  },
+  "gates": {
+    "cmake_release_warnings": 0,
+    "audit_static": "PASS",
+    "test_kernel_manifest": "PASS",
+    "test_engine_parity_matrix": "PASS",
+    "test_kernel_spill_gate": "PASS",
+    "cpu_suites_cpp_py": "218/218 passed (461s)"
+  }
+}

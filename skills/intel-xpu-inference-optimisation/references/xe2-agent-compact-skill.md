@@ -1,11 +1,11 @@
 # Xe2 Agent Compact Skill — first-principles kernel playbook
 
-Token count: `915` whitespace-delimited tokens (`python3` regex `\S+`). Treat xe-serve `v0.11.0` as the primitive floor, not the ceiling.
+Token count: compact card. Treat xe-serve `v0.16–v0.17` (`35+` zero-spill dual-SKU modules, `-D*_DECODE128_ONLY` lean 128-GRF twins, `KernelDispatchCache`, dual-BCS DMA) as the primitive floor, not the ceiling.
 
 ## 1. Hardware model
 
-- B70/`bmg_g31`: 32 Xe2 cores, 24 MiB L2 (`src/qwen4_model.cpp` comment), 128 KiB SLM/Xe-core, 608 GB/s pin GDDR6; use 525 GB/s sustained for conservative rooflines, while tuned `M=1` streams report 560–574 GB/s (`docs/BENCHMARKS.md`).
-- XMX: BF16/FP16 peak ~157 TFLOPS; practical large-GEMM BF16 ~75–85 TFLOPS. INT8 `s8×s8` is the 2× matrix path (`references/ceilings.md`; `docs/DRAFTING-ARCHITECTURE.md`). No native FP4/FP8 DPAS: sub-byte/FP8 is storage plus register unpack.
+- B70/`bmg_g31`: 32 Xe2 cores, 24 MiB L2 (`src/qwen4_model.cpp` comment), 128 KiB SLM/Xe-core, 608 GB/s pin GDDR6; use ~590 GB/s sustained Level-Zero read roof (`564 GB/s = 95.6%` achieved on `EXL3 mul1 lm_head`) and 525 GB/s conservative copy floor (`docs/BENCHMARKS.md`).
+- XMX (@ ~2.80 GHz): BF16/FP16 (`K=16`) peak ~183.5 TFLOPS (practical large-GEMM floor ~75–85 TFLOPS @ 230 W); INT8 `s8×s8`/`s8×u8` (`K=32`) **367 TOPS** (2× matrix path); INT4 `s4×s4`/`u4×u4` (`K=64`) **734 TOPS** (4× BF16 / 2× INT8 when activations are `H128` group-64 rotated, $M \gtrsim 453$ GDDR6 or $M \gtrsim 64$ L2 strip). No native FP4/FP8 DPAS: sub-byte/FP8 is storage plus register/L2-strip unpack.
 - SIMD16 is the working default; use SIMD32 only after measuring fewer, wider subgroups against occupancy. Mark kernels `intel_reqd_sub_group_size(16)` when operand layout assumes it.
 - GRF: 128 mode gives more threads; 256 mode halves threads/Xe-core (64→32) but holds tall DPAS tiles (`docs/optimization_playbook.md`). Build decode/verify 128-GRF, prefill GEMM 256-GRF, both `0 B` spill on `bmg_g21`+`bmg_g31` (`kernels/build_all.sh`).
 - Arithmetic before edits: `achieved_GB_s = bytes / median_us / 1e3`; `pct_of_525 = achieved_GB_s / 525 * 100`; `tok_s <= active_bytes_per_tok / BW`. For compute: `achieved_TFLOPS = flops / median_us / 1e6`.

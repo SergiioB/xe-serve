@@ -13,6 +13,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -50,6 +51,12 @@ struct FakeKv {
     Gemma4T2Identity id;
     std::vector<std::array<std::vector<uint8_t>, kGemma4T2Planes>> planes;
     bool bad_access = false;
+    bool throw_on_second_read = false;
+    bool flush_fail_once = false;
+    int reads = 0;
+    int flushes = 0;
+    uint8_t* retained_dst = nullptr;
+    uint8_t retained_marker = 0;
 
     explicit FakeKv(const Gemma4T2Identity& ident) : id(ident), planes(ident.owners.size()) {
         for (size_t o = 0; o < id.owners.size(); ++o)
@@ -65,12 +72,25 @@ struct FakeKv {
         return planes[o][p].data() + (size_t)slot0 * L.row_bytes[p];
     }
     void read_rows(size_t o, int p, int slot0, int rows, uint8_t* dst) {
+        ++reads;
+        if (throw_on_second_read && reads == 1) retained_dst = dst;
+        if (throw_on_second_read && reads == 2) throw std::runtime_error("injected gemma read failure");
         if (uint8_t* s = row(o, p, slot0, rows)) std::memcpy(dst, s, (size_t)rows * id.owners[o].row_bytes[p]);
     }
     void write_rows(size_t o, int p, int slot0, int rows, const uint8_t* src) {
         if (uint8_t* d = row(o, p, slot0, rows)) std::memcpy(d, src, (size_t)rows * id.owners[o].row_bytes[p]);
     }
-    void flush() {}
+    void flush() {
+        ++flushes;
+        if (retained_dst) {
+            *retained_dst = 0xA5u;
+            retained_marker = *retained_dst;
+        }
+        if (flush_fail_once) {
+            flush_fail_once = false;
+            throw std::runtime_error("injected gemma flush failure");
+        }
+    }
 };
 
 uint64_t prefix_hash(const std::vector<int>& tokens, int pos) {
@@ -271,12 +291,12 @@ void t6_identity_mismatch_refused() {
     const auto other = make_identity(0, 64); // different max_batch => different ring_cap
     check(!Gemma4PrefixCache::why_not_restorable(e, other, 1000).empty(),
           "Gl-T6 restore into a process with a different max_batch / ring_cap is refused");
-    auto v2 = id;
-    v2.format_version = 2;
-    check(Gemma4PrefixCache::why_not_restorable(e, v2, 1000) == "format_version", "Gl-T6 unknown format_version is refused");
+    auto bad_ver = id;
+    bad_ver.format_version = kGemma4T2FormatVersion + 1;
+    check(Gemma4PrefixCache::why_not_restorable(e, bad_ver, 1000) == "format_version", "Gl-T6 unknown format_version is refused");
     bool threw = false;
     try {
-        Gemma4PrefixCache bad(v2, 1);
+        Gemma4PrefixCache bad(bad_ver, 1);
     } catch (const std::exception&) {
         threw = true;
     }
@@ -422,13 +442,158 @@ void t11_default_on_policy() {
     };
     check(gemma4_t2_should_enable(nullptr, false, true), "default ON when env unset and no drafter");
     check(gemma4_t2_should_enable("", false, true), "default ON when env empty and no drafter");
-    check(!gemma4_t2_should_enable(nullptr, true, true), "default auto-disabled when drafter active (no fail-closed)");
+    check(gemma4_t2_should_enable(nullptr, true, true), "default ON when drafter active (gemma4_t2_v2 snapshots drafter KV)");
     check(!gemma4_t2_should_enable(nullptr, false, false), "--no-prefix-cache disables default ON");
+    check(!gemma4_t2_should_enable(nullptr, true, false), "--no-prefix-cache disables default ON with drafter");
     check(!gemma4_t2_should_enable("0", false, true), "XE_GEMMA4_PREFIX_CACHE=0 disables");
     check(!gemma4_t2_should_enable("0", true, true), "XE_GEMMA4_PREFIX_CACHE=0 disables with drafter");
     check(gemma4_t2_should_enable("1", false, false), "XE_GEMMA4_PREFIX_CACHE=1 explicitly enables");
-    check(throws("1", true, true), "XE_GEMMA4_PREFIX_CACHE=1 with drafter fails closed");
+    check(gemma4_t2_should_enable("1", true, true), "XE_GEMMA4_PREFIX_CACHE=1 enables with drafter");
     check(throws("true", false, true), "invalid XE_GEMMA4_PREFIX_CACHE value fails closed");
+}
+
+void t12_dflash_4plane_int8_owners() {
+    auto id = make_identity(0);
+    id.drafter_fingerprint = 0xD1A54ULL;
+    // Append 2 synthetic DFlash INT8 owners (1 sliding ring, 1 full linear) using all 4 planes (K, V, k_scale, v_scale).
+    Gemma4T2OwnerLayout df_sl;
+    df_sl.layer = 7;
+    df_sl.ring_cap = 2048 + 256;
+    df_sl.window = 2048;
+    df_sl.cap = df_sl.ring_cap;
+    df_sl.row_bytes = {1024, 1024, 32, 32};
+    Gemma4T2OwnerLayout df_fl;
+    df_fl.layer = 8;
+    df_fl.ring_cap = 0;
+    df_fl.window = 0;
+    df_fl.cap = kMaxSeq;
+    df_fl.row_bytes = {1024, 1024, 32, 32};
+    id.owners.push_back(df_sl);
+    id.owners.push_back(df_fl);
+
+    Gemma4PrefixCache cache(id, 1ull << 30);
+    const auto p1 = make_tokens(2600, 91);
+    auto p2 = p1;
+    p2.resize(2650, 777);
+    FakeKv dev(id);
+    const auto target_only = std::vector<int>(p1.begin(), p1.begin() + 2048);
+    check(!cache.capture(dev, target_only) && cache.num_entries() == 0,
+          "t12 target-only capture of attached DFlash planes is refused by default");
+    check(dev.reads == 0, "t12 refused target-only capture performs no device reads");
+    auto [stale_entry, stale_len] = cache.find_best(concat(target_only, make_tokens(32, 92)));
+    check(!stale_entry && stale_len == 0, "t12 refused stale/zero draft planes leave no strict-extension prefix hit");
+    forward(dev, p1, 0, 2600);
+    check(cache.capture(dev, p1, true), "t12 captures target + 4-plane INT8 DFlash owners past ring wrap once DFlash ingest is ready");
+    FakeKv fresh(id);
+    auto [e, len] = cache.find_best(p2);
+    std::string why;
+    const Gemma4T2Hit hit = cache.restore(fresh, *e, len, why);
+    check(why.empty() && hit.len == 2600, "t12 restores target + 4-plane INT8 DFlash prefix cleanly");
+    forward(fresh, p2, hit.len, 2650);
+    FakeKv ref(id);
+    forward(ref, p2, 0, 2650);
+    bool exact = true;
+    for (size_t oi = 0; oi < id.owners.size(); ++oi) {
+        const auto& L = id.owners[oi];
+        const int lo = L.ring_cap ? std::max(0, 2650 - (int)L.window) : 0;
+        for (int pos = lo; pos < 2650; ++pos) {
+            const int sl = L.ring_cap ? pos % (int)L.ring_cap : pos;
+            for (int p = 0; p < kGemma4T2Planes; ++p) {
+                if (!L.row_bytes[p]) continue;
+                const size_t off = (size_t)sl * L.row_bytes[p];
+                for (size_t b = 0; b < L.row_bytes[p]; ++b) {
+                    if (fresh.planes[oi][p][off + b] != ref.planes[oi][p][off + b]) exact = false;
+                }
+            }
+        }
+    }
+    check(exact, "t12 4-plane INT8 DFlash + target KV restore is byte-identical to cold prefill");
+
+    // Cross-identity refusal: non-DFlash entry must refuse restore into DFlash identity.
+    const auto base_id = make_identity(0);
+    Gemma4PrefixCache base_cache(base_id, 1ull << 30);
+    FakeKv base_dev(base_id);
+    forward(base_dev, p1, 0, 2600);
+    base_cache.capture(base_dev, p1);
+    check(!Gemma4PrefixCache::why_not_restorable(*base_cache.entries()[0], id, 2600).empty(),
+          "t12 non-DFlash entry refused on DFlash identity");
+}
+
+void t13_large_max_batch_ring_capture_cap() {
+    const auto id = make_identity(0, 1024); // ring_cap = 1024 + 1024 + 64 = 2112
+    Gemma4PrefixCache cache(id, 1ull << 30);
+    const int L = 3000;
+    const auto base = make_tokens(L, 123);
+    FakeKv dev(id);
+    forward(dev, base, 0, L);
+    check(cache.capture(dev, base), "t13 captures with max_batch=1024 ring_cap=2112");
+    const size_t expect_ring_rows = (size_t)kWindow + 192;
+    const size_t expect_bytes = 3 * expect_ring_rows * (2 * 2 * 8 * 2) + 2 * (size_t)L * (2 * 1 * 16 * 2);
+    check(cache.stats().d2h_bytes == expect_bytes,
+          "t13 sliding ring D2H capped at window+192 rows (not full 2112-row ring_cap)");
+    bool eq = false, bad = false;
+    const int got = cold_vs_cached(cache, concat(base, make_tokens(64, 124)), eq, bad);
+    check(got == L && eq && !bad, "t13 capped ring restore + 64 continuation is byte-identical");
+    // Partial match 128 tokens before end stays restorable inside the 192-row slack.
+    auto p_short = base;
+    p_short[L - 128] ^= 1;
+    auto [e_ok, len_ok] = cache.find_best(p_short);
+    check(e_ok && len_ok == L - 128, "t13 partial match at L-128 stays restorable within window+192 slack");
+    // Partial match 220 tokens before end exceeds the 192-row slack and must be refused cleanly.
+    auto p_far = base;
+    p_far[L - 220] ^= 1;
+    auto [e_no, len_no] = cache.find_best(p_far);
+    check(!e_no || len_no == 0, "t13 partial match below lo+window is refused cleanly");
+}
+
+void t14_capture_dma_failure_safety() {
+    const auto id = make_identity(0);
+    const auto toks = make_tokens(2048, 310);
+
+    {
+        Gemma4PrefixCache cache(id, 1ull << 30);
+        FakeKv dev(id);
+        forward(dev, toks, 0, (int)toks.size());
+        dev.throw_on_second_read = true;
+        bool saw_read_error = false;
+        try {
+            (void)cache.capture(dev, toks);
+        } catch (const std::runtime_error& e) {
+            saw_read_error = std::string(e.what()) == "injected gemma read failure";
+        }
+        check(saw_read_error, "t14 original Gemma read exception escapes capture");
+        check(dev.flushes == 1, "t14 Gemma capture drains once after an enqueue failure");
+        check(dev.retained_dst != nullptr && dev.retained_marker == 0xA5u,
+              "t14 Gemma recovery flush completes the retained first read before host storage is released");
+        check(cache.num_entries() == 0, "t14 Gemma failed capture is not published");
+        dev.throw_on_second_read = false;
+        dev.retained_dst = nullptr;
+        dev.retained_marker = 0;
+        check(cache.capture(dev, toks) && cache.num_entries() == 1, "t14 Gemma capture retry works after recovered enqueue failure");
+    }
+
+    {
+        Gemma4PrefixCache cache(id, 1ull << 30);
+        FakeKv dev(id);
+        forward(dev, toks, 0, (int)toks.size());
+        dev.flush_fail_once = true;
+        bool saw_flush_error = false;
+        try {
+            (void)cache.capture(dev, toks);
+        } catch (const std::runtime_error& e) {
+            saw_flush_error = std::string(e.what()) == "injected gemma flush failure";
+        }
+        check(saw_flush_error && dev.flushes == 2 && cache.num_entries() == 0,
+              "t14 Gemma transient first flush failure is retried, original error escapes, nothing publishes");
+        check(cache.capture(dev, toks) && cache.num_entries() == 1, "t14 Gemma capture retry works after transient flush failure");
+    }
+
+    {
+        Gemma4PrefixCache cache(id, 1ull << 30);
+        FakeKv dev(id);
+        forward(dev, toks, 0, (int)toks.size());
+        check(cache.capture(dev, toks) && dev.flushes == 1, "t14 normal Gemma capture flushes exactly once");
+    }
 }
 
 } // namespace
@@ -445,6 +610,9 @@ int main() {
     t9_lru_budget_eviction();
     t10_capture_floor();
     t11_default_on_policy();
+    t12_dflash_4plane_int8_owners();
+    t13_large_max_batch_ring_capture_cap();
+    t14_capture_dma_failure_safety();
     std::printf("%s: %d failure(s)\n", g_fail ? "FAILED" : "ALL PASS", g_fail);
     return g_fail ? 1 : 0;
 }

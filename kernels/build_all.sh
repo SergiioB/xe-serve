@@ -5,17 +5,22 @@
 # Build ALL xe-serve OpenCL kernels for:
 #   - bmg_g21 (Intel Arc Pro B50 / B60 / Arc B580 / B570)
 #   - bmg_g31 (Intel Arc Pro B65 / B70)
+#   - lnl_m (Intel Lunar Lake Xe2-LPG iGPU — Arc 130V / 140V, optional)
+#   - ptl (Intel Panther Lake Xe3-LPG iGPU — Arc B390, optional)
 #   - acm_g10 (Intel Arc A770 / A750 / A580 / A770M — DG2/Xe1, DG2 fork)
 #   - Portable SPIR-V (.spv) fallback for any other Intel Xe GPU
 # Enforces hard 0-spill + exact kernel count gate via .ze_info on the Xe2 targets.
 # With KERNEL_DEVS=...,acm_g10 the DG2 target is built too; GATE_FREE_DEVS and
 # ALLOW_MISSING_KERNELS relax the gates for bring-up (see docs/DG2.md).
+# With --igpu-targets (or KERNEL_DEVS=lnl_m,ptl), native iGPU AOT binaries are
+# built when supported by the host ocloc toolchain (default release pack stays
+# bmg_g21 + bmg_g31 + portable SPIR-V).
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p build
 
-python3 - << "INNER_PY"
-import os, re, struct, subprocess, shutil
+python3 - "$@" << "INNER_PY"
+import os, re, struct, subprocess, shutil, hashlib, json, sys, tempfile, fcntl
 from pathlib import Path
 
 root = Path(".")
@@ -32,19 +37,27 @@ TARGETS = [
     # qwen4_ms_attn_gqa_xmx_d256_s1, and 3 Llama INT8 KV kernels).
     # 67 = 64 + 3 (Gemma-4 shared-U D512 BF16/INT8 XMX prefill + Llama D256 XMX prefill).
     # 75 = 67 + 8 (Wave 3B 128-GRF cooperative SLM FlashDecoding attn_gqa_slm_* x7 + qwen3_gdn_decode_core_m1).
+    # 77 = 74 + 3 (Gemma-4 26B-A4B prefill kernels: gemma4_router_rows8_bf16, gemma4_qkv_norm_rope_store_tab_bf16, gemma4_rope_table_f32, #110).
+    # 79 = 77 + 2 (GPU sampler filters: xe2_logit_sparse_penalties_f32, xe2_logit_bitmask_f32).
+    # 81 = 79 + 2 (gemma4_ple_inputs_int8 + qwen3_gdn_decode_core_m1_bf16s).
+    # 85 = 81 + 4 NemotronH multi-slot decode kernels (nh_mamba_conv_silu_step_slots_bf16,
+    # nh_mamba_ssm_step_slots_bf16, nh_qkv_rope_store_slots_bf16, attn_gqa_bf16_d128_slots).
+    # 86 = 85 + nh_mamba_ssm_rows128_bf16 (direct register scan with optional speculative checkpoints).
+    # 87 = 86 + gelu_tanh_mul_split_bf16 (eliminates 2x d2d_2d copies on Gemma-4 EXL3 MoE).
+    # 94 = 87 + 7 Llama M9 multi-slot / m32 kernels.
     ("xe2_ops", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     75, True, None),
+     97, True, None),
     ("xe2_ops_decode128", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DXE2_OPS_DECODE128_ONLY",
-     8, False, ("attn_gqa_slm_", "qwen3_gdn_decode_core_m1")),
-    # 40 = 39 live kernels (removed 6 dead kernels) + 1 Intel_Symbol_Table_Void_Program entry.
+     14, False, ("attn_gqa_slm_", "qwen3_gdn_decode_core_m1", "xe2_logit_")),
+    # 61 = 60 (39 pruned live kernels + 21 Inkling-2 XMX prefill & decode kernels, #126) + 1 sorted softcap SwiGLU+asum.
     ("inkling2_ops", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     40, True, None),
+     61, True, None),
     ("inkling2_ops_decode128", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DINKLING2_DECODE128_ONLY",
-     26, False, (
+     25, False, (
          "ink2_embed_norm", "ink2_rms_norm", "ink2_pair_rms_norm", "ink2_blend_rms_norm", "ink2_msg_pair_rms",
          "ink2_attn_res", "ink2_attn_prologue_all", "ink2_rel_attn_s", "ink2_rel_attn_decode", "ink2_rel_attn_prefill_s",
          "ink2_rel_attn_local_1pass", "ink2_rel_attn_combine_gate_sink", "ink2_sconv_", "ink2_moe_reduce_sconv",
@@ -56,10 +69,13 @@ TARGETS = [
     ("qwen3_gdn", "qwen3_gdn.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      15, True, None),
-    # 9 = 12 - 3 dead pre-shared-DFlash prototypes (dflash2_qkv_norm_rope_bf16, block_attn_bf16, score_all_edges_f32).
+    # 9 original DFlash kernels plus Nano convolution and two tree masks.
     ("qwen3_dflash2", "qwen3_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     9, True, None),
+     12, True, None),
+    ("lfm3_ops", "lfm3_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     5, True, None),
     ("qwen3_verify_shared_kv", "qwen3_verify_shared_kv.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      1, True, None),
@@ -68,8 +84,7 @@ TARGETS = [
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      8, True, None),
     # 12 = 11 + qwen4_qsa_indexer_pool_mrope_ptr_bf16 (device-pointer prev_mrope for
-    # event-gated recorded slab decode graphs); base 11 = 10 vision/M-RoPE kernels
-    # + Intel_Symbol_Table_Void_Program.
+    # event-gated recorded slab decode graphs); vision includes single-launch vis_sdpa_xmx_bf16.
     ("qwen4_vision", "qwen4_vision.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      12, True, None),
@@ -92,13 +107,14 @@ TARGETS = [
          "q4df_gconv_post_add_rmsnorm_inj_bf16",
          "q4df_i8_dpas_m8_", "q4df_i8_dpas_m16_", "q4df_i8_lm_head_inplace_",
      )),
-    # Loaded only for the drafter XMX/W4 switches; install.sh still requires it in every pack.
+    # Loaded only for the drafter XMX/W4 switches (14 = 9 + q4df_w4a4_actq_g128, q4df_w4a4_dpas_k64 + 3 opt-in XeDraft-v2 head kernels);
+    # install.sh still requires it in every pack.
     ("dflash_xmx", "dflash_xmx.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     9, False, ("q4df_",)),
+     14, False, ("q4df_", "xedraft_v2_head_")),
     ("inkling2_dspark", "inkling2_dspark.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     15, True, None),
+     14, True, None),
     ("xebit3_kernels", "xebit3_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
      12, True, None),
@@ -119,25 +135,23 @@ TARGETS = [
          "hf_dpas_m8", "hf_dpas_m16", "hf_dpas_m32", "hf_dpas_m64",
          "hf_moe_i8_scatter",
      )),
-    # DG2-only SG8 native-DPAS kernels (QSA/GDN/W4A8 prompt GEMM + T7 XeBit3 row-set MoE),
-    # isolated from qwen4_ops/hf_int4. 11 = 6 + 5 T7 row-set kernels; T13 adds +3
-    # (QSA hoisted-Q prefill, indexer K_pool pack, indexer packed score) -> 14; T18 adds
-    # qwen4_qsa_indexer_score_exact_bf16 (bit-exact decode indexer score) -> 15.
-    ("qwen4_dg2_sg8", "qwen4_dg2_sg8.cl",
-     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     15, True, None),
-    # 145 = 142 + decode-slab qwen4_qsa_sparse_attn_stage1_i8_slab,
-    #         qwen4_qkv_gate_norm_rope_store_i8_v2_slab,
-    #         qwen4_qkv_gate_norm_mrope_store_i8_v2_slab
-    # (the base 142 already includes the upstream v0.16.1 prune of 8 dead pre-W8G32
-    #  HC/router/LM-head prototypes).
-    # DG2 (acm_g10) adds 18 SG8 kernels -> 163 (decode128 139), see DEV_EXPECTED_COUNTS.
+    # 144 = 142 (v0.16.1 pruned) + 1 (qwen4_hc_comb_norm_actq8_pre_bf16, #102) + 1 (qwen4_router_gemv_topk8_group_m4, #156).
+    # 145 = 144 + 1 (qwen4_qsa_sparse_attn_stage1_i8_fast cooperative GQA + 16-tok double-buffered decode).
+    # 147 = 145 + 2 (qwen4_qsa_sparse_attn_stage1_g12 & qwen4_qsa_sparse_attn_stage1_i8_fast_g12).
+    # 152 = 147 + 5 (qwen4_ep_* pure Expert Parallelism helpers).
+    # 156 = 153 (upstream: 152 + qwen4_router_topk_e512_k10_sg16) + 3 decode-slab kernels:
+    #       qwen4_qsa_sparse_attn_stage1_i8_slab,
+    #       qwen4_qkv_gate_norm_rope_store_i8_v2_slab,
+    #       qwen4_qkv_gate_norm_mrope_store_i8_v2_slab.
+    # DG2 (acm_g10) additionally compiles the T6/T14 SG8 kernels; DEV_EXPECTED_COUNTS is 174.
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     145, True, None),
+     156, True, None),
+    # 140 = 137 (upstream decode128) + 3 decode-slab kernels. DG2 override is 174
+    # (acm_g10 builds it unguarded at 128 GRF; see DEV_EXPECTED_COUNTS).
     ("qwen4_ops_decode128", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_OPS_DECODE128_ONLY",
-     121, False, (
+     140, False, (
          "qwen4_embed_", "qwen4_hc_combine", "qwen4_hc_silu", "qwen4_hc_up_gate",
          "qwen4_hc_comb_norm_", "qwen4_hc_down_silu_", "qwen4_hc_up_mix_", "qwen4_hc_lr_actq8", "qwen4_hc_down_i8_vnni_dec", "qwen4_hc_up_i8_vnni_dec", "qwen4_lm_head_actq8", "qwen4_lm_head_i8_vnni_dpas",
          "qwen4_bf16_gemv", "qwen4_ple_",
@@ -147,14 +161,20 @@ TARGETS = [
          "qwen4_qkv_gate_norm_rope_store_i8", "qwen4_qkv_gate_norm_mrope_store_i8",
          "qwen4_attn_gqa_i8_d256", "qwen4_qsa_sparse_attn_stage1_i8",
          "qwen4_qsa_sparse_attn_stage1_i8_slab", "qwen4_qkv_gate_norm_rope_store_i8_v2_slab",
-         "qwen4_moe_reduce", "qwen4_mtp_", "qwen4_bf16_to_f32", "qwen4_lm_head_i8_", "qwen4_tp_",
+         "qwen4_moe_reduce", "qwen4_mtp_", "qwen4_bf16_to_f32", "qwen4_lm_head_i8_", "qwen4_tp_", "qwen4_ep_",
          "qwen4_topk64_", "qwen4_actq8_rows", "qwen4_i8_vnni_dpas_m8",
          "qwen4_x4_bf16_dpas_", "qwen4_gdn_step_m8", "qwen4_gdn_conv_silu_m8", "qwen4_gdn_decode_core_m1",
-         "qwen4_gdn_core_m8", "qwen4_ue_",
+         "qwen4_gdn_core_m4", "qwen4_gdn_core_m8", "qwen4_ue_",
          "qwen4_bf16_pack_sg8", "qwen4_bf16_gemm_sg8_t32", "qwen4_bf16_gemm_sg8_t64",
          "qwen4_bf16_gemm_sg8_t8", "qwen4_bf16_gemm_sg8_m64n64", "qwen4_actq_i8_pack_sg8",
          "qwen4_dense_x4_i8_sg8_m32n128", "qwen4_dense_x4_i8_sg8_m64n128_v2",
      )),
+    # DG2-only SG8 native-DPAS kernels (QSA/GDN/W4A8 prompt GEMM + T7 XeBit3 row-set MoE),
+    # isolated from qwen4_ops/hf_int4. 15 = 6 + 5 T7 row-set + 3 T13 (QSA hoisted-Q prefill,
+    # indexer K_pool pack, indexer packed score) + 1 T18 qwen4_qsa_indexer_score_exact_bf16.
+    ("qwen4_dg2_sg8", "qwen4_dg2_sg8.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     15, True, None),
     # Packed INT4 QSA KV cache (--kv-quant int4): XMX prefill from the 256-GRF build, store/decode from 128-GRF.
     ("qwen4_kv_int4", "qwen4_kv_int4.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
@@ -165,26 +185,26 @@ TARGETS = [
          "qwen4_qkv_gate_norm_rope_store_i4", "qwen4_qkv_gate_norm_mrope_store_i4",
          "qwen4_attn_gqa_i4_d256", "qwen4_qsa_sparse_attn_stage1_i4",
      )),
-    # ManifoldKV QSA KV cache (--kv-quant manifold_{2b,3b,4b,5b}): XMX prefill from 256-GRF, store/decode from 128-GRF.
-    # 26 = 20 symmetric + 5 asymmetric K=INT8 / V=Manifold4b (*_ki8_vmf4) source kernels + 1 entry ocloc adds to .ze_info.
+    # ManifoldKV QSA KV cache (--kv-quant manifold_{2b,s4d2b,3b,4b,5b}): XMX prefill from 256-GRF, store/decode/multislot from 128-GRF (#99).
+    # 51 = 47 + 4 (qwen4_qsa_sparse_s1_ki8_vmf4_g12_{lut256,h2}, qwen4_qsa_tile16_union, qwen4_qsa_xmx_prefill_v2_ki8_vmf4_g4_m16).
     ("qwen4_kv_manifold", "qwen4_kv_manifold.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     26, True, None),
+     51, True, None),
     ("qwen4_kv_manifold_decode128", "qwen4_kv_manifold.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_KV_MANIFOLD_DECODE128_ONLY",
-     20, False, (
+     42, False, (
          "qwen4_qkv_gate_norm_rope_store_m", "qwen4_qkv_gate_norm_mrope_store_m",
-         "qwen4_attn_gqa_m", "qwen4_qsa_sparse_attn_stage1_m",
+         "qwen4_attn_gqa_m", "qwen4_attn_gqa_stage2_mf", "qwen4_qsa_sparse_attn_stage1_m",
+         "qwen4_ms_qkv_gate_rope_store_m", "qwen4_ms_attn_gqa_m", "qwen4_ms_qsa_sparse_s1_m",
          "qwen4_qkv_gate_rope_ki8_vmf4", "qwen4_attn_gqa_ki8_vmf4_d256", "qwen4_qsa_sparse_s1_ki8_vmf4",
      )),
-    # 86 = 89 - 3 dead kernels (qwen4_moe_bucket_scan32, qwen4_moe_w4a8_dpas_tile_bf16, qwen4_moe_w3a8_dpas_tile_bf16).
-    # DG2 (acm_g10) SG8 replacements/tiles -> 91 (decode128 80), see DEV_EXPECTED_COUNTS.
+    # 89 = 86 (v0.16.1 pruned) + 2 (grouped M=2..8 XeBit3 MoE verify kernels, #145) + 1 (nh_moe_relu2_had128_actq8).
     ("qwen4_moe_kernels", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     86, True, None),
+     89, True, None),
     ("qwen4_moe_kernels_decode128", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DQWEN4_MOE_DECODE128_ONLY",
-     69, False, (
+     72, False, (
          "qwen4_moe_x4_", "qwen4_moe_x3_", "qwen4_moe_xebit3_", "qwen4_fwht128_", "qwen4_x4_dec_prerot_",
          "qwen4_moe_group_", "qwen4_moe_bucket_slm", "qwen4_moe_gather_bf16", "qwen4_silu_mul_vec_bf16",
          "qwen4_moe_gather_i8", "qwen4_moe_silu_actq8_had128", "qwen4_moe_bucket_scan_par",
@@ -197,32 +217,34 @@ TARGETS = [
     # qback/vproj XMX) + 5 prefill-only kernels from glm5_next_ops_prefill.h (kda_chunk_prep, kda_chunk_recur,
     # hc_fn_split, hc_mix_xmx, hc_sinkhorn). IGC inlines the float math builtins here, so no
     # Intel_Symbol_Table_Void_Program.
+    # 28 = 26 + 2 (glm5_topk64_mass_s1, glm5_topk64_mass_s2 certified GPU top-64 + mass reduction).
+    # 30 = 28 + 2 (glm5_mla_qback_vnni_bf16, glm5_mla_vproj_vnni_bf16 VNNI-packed MLA + single-pass M=9..16).
+    # 32 = 30 + 2 (grouped multi-expert FP8 XMX prefill + pair-row weighted accumulation).
     ("glm5_next_ops", "glm5_next_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     26, True, None),
+     32, True, None),
     # Same source without the prefill-only kernels (GLM5_DECODE128_ONLY): the decode and verify kernels at 128 GRF.
     ("glm5_next_ops_decode128", "glm5_next_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DGLM5_DECODE128_ONLY",
-     21, False, ("glm5_",)),
+     25, False, ("glm5_",)),
     # DeepSeek-V4.1-Flash: one source, two GRF budgets; every kernel must be spill-free in both builds.
-    # Kernel counts include Intel_Symbol_Table_Void_Program for the math builtins.
-    # 59 = 58 kernels (incl. dsv41_fp8_xmx_gemm multi-row XMX FP8) + Intel_Symbol_Table_Void_Program.
+    # 62 executable kernels (incl. dsv41_fp8_xmx_gemm multi-row XMX FP8 and 4 32-WG radix top-k kernels).
     ("deepseek_v41_ops", "deepseek_v41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     59, True, None),
+     62, True, None),
     # One 8-head group per subgroup on the narrower register file.
     ("deepseek_v41_ops_decode128", "deepseek_v41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DDSV41_GRF128",
-     59, False, ("dsv41_",)),
+     62, False, ("dsv41_",)),
     # W8A16 INT8 tiers (XeBit4.9 / 5.5 / 6.2 / 8.3): one source, two GRF budgets. The prefill GEMMs are
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
-    # DG2 (acm_g10) SG8 replacements/tiles -> 49 (decode128 39), see DEV_EXPECTED_COUNTS.
+    # 56 = 54 (PR #322 m32_n320) + 2 (PR #326 m16_n160_sk2, m32_n160_sk2).
     ("qwen4_i8_tiers", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread -ze-opt-large-register-file",
-     48, True, None),
+     57, True, None),
     ("qwen4_i8_tiers_decode128", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_I8_TIERS_DECODE128_ONLY",
-     34, False, (
+     39, False, (
          "qwen4_i8_g128_decode", "qwen4_i8_row_decode", "qwen4_i8_row_decode_nosplit", "qwen4_i8_row_decode_pf",
          "qwen4_i8_moe_decode", "qwen4_i8_silu_mul_had128", "qwen4_i8_silu_had128_row_decode", "qwen4_i8_lm_head_row_w8a16",
          "qwen4_silu_mul_fwht128_actq",
@@ -230,48 +252,88 @@ TARGETS = [
          "qwen4_hc_down_w8a16_dec_sk4", "qwen4_hc_down_sk4_reduce",
          "qwen4_hc_up_w8a16_dec_fast", "qwen4_hc_up_w8a16_dec_fast_sk4_m1", "qwen4_hc_up_w8a16_dec_fast_sk4_m8",
          "qwen4_hc_down_w8a16_pre_s16", "qwen4_hc_down_w8a16_pre_n64", "qwen4_hc_up_w8a16_pre_v2", "qwen4_hc_up_w8a16_pre_v3",
-         "qwen4_hc_down_w8g32_dec_sk4", "qwen4_hc_up_w8g32_dec_fast_sk4_m",
+         "qwen4_hc_down_w8g32_dec_sk", "qwen4_hc_up_w8g32_dec_fast_sk",
          "qwen4_hc_down_w8g32_pre_s16", "qwen4_hc_down_w8g32_pre_n64", "qwen4_hc_up_w8g32_pre_v3",
-         "qwen4_hc_down_w8g32_pre_s16_xn", "qwen4_hc_up_w8g32_pre_v3_xn",
-         "qwen4_hc_down_w8g32_pre_m32n32_v2", "qwen4_hc_up_w8g32_pre_v3_m16",
+         "qwen4_hc_down_w8g32_pre_m32n32_v2",
      )),
     # Batched multi-slot pointer-table decode (kernels/qwen4_multislot.cl): one launch per step for all
     # concurrent slots. Pure 128-GRF decode kernels, so every kernel is on the all-kernel 0-spill gate.
     ("qwen4_multislot", "qwen4_multislot.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
      21, True, None),
-    # Native EXL3 MUL1 Xe2 kernels (kernels/qwen4_exl3.cl): all 9 bitrates (b4..b16, incl. fractional b5/b7).
-    # 118 = 12 prep/glue + 9 dense dec + 4 lm_head FP32 dec + 7 MoE dec (grouped M=1..16 + dual gate/up)
-    #     + 6 dense i8 pre + 6 MoE i8 pre + 9 dense f16 pre + 7 MoE 128M f16 pre + 7 MoE 32M 128-GRF f16 pre
-    #     + 21 MoE 128M raw1024 fast H128/fused-SiLU pre (t128/t256/t256_silu x b4..b12)
-    #     + 30 MoE 128M Zero-Bias i8 x u8 fast H128/fused-SiLU pre (t256/t256_silu/t256_silu_row/t512/t512_silu_row x b4..b10)
-    #     + 11 expert-slab grouped MoE decode (1 input rotation + 10 dec b3..b16, DeepSeek-V4.1 VRAM pool)
-    #     + 7 expert-slab grouped MoE prefill (1 INT8 input quantization + 6 Zero-Bias i8 pre b4..b10).
+    # EXL3 MUL1 (qwen4_exl3.cl), 149 executable entries excluding the optional symbol table stub.
+    # Dense: 10 decode + 12 Split-K (10 partial, 2 reduce) + 16 prefill, plus 4 LM-head projections.
+    # MoE: 17 decode + 70 prefill + 7 pre32, including DeepSeek expert-slab kernels.
+    # The remaining 13 handle input transforms, activations and weighted reduction.
+    # 191 = 179 + 12 (t384 and t384_silu_row x b4..b10 for I_moe=384 TP=2 rank-0 AR straggler).
     ("qwen4_exl3", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     150, True, None),
+     191, True, None),
+    # 83 = 82 (main #324) + 1 (exl3_moe_input_had128_pos_f16).
+    # 84 = 83 + 1 (exl3_pair_dec_b10_ks2 single-wave qkv + z decode).
+    # 86 = 84 + 2 (b8 LM-head rotation and projection with four hoisted sums).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     66, False, (
-         "exl3_pair_",
+     86, False, (
+         "exl3_pair_", "exl3_sh_",
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",
      )),
     # L2-strip dequant-once dense EXL3 prefill (kernels/exl3_dense_prefill_l2.cl): decode a 128-multiple column strip of the
     # trellis weights into an L2-resident VNNI scratch once, then run a pure XMX GEMM with a fused H128/svh/bias epilogue.
-    # 24 = 6 INT8 strip dequant (b4,b5,b6,b7,b8,b10) + 9 exact FP16 strip dequant (b4..b16) + INT8 g128 GEMM + FP16 GEMM
-    #    + 6 expert-slab INT8 strip dequant + grouped INT8 GEMM (DeepSeek-V4.1 routed-expert prefill).
+    # 35 = 6 INT4 strip dequant (b4..b10) + 6 INT8 strip dequant (b4..b10) + 9 exact FP16 strip dequant (b4..b16)
+    #    + INT8 g128 GEMM + INT8 row actq + fused SwiGLU INT8 row actq + INT8 row pure-int32 GEMM + FP16 GEMM
+    #    + INT4 g64 actq + INT4 K=64 DPAS GEMM + 6 expert-slab INT8 strip dequant + grouped INT8 GEMM.
     ("exl3_dense_prefill_l2", "exl3_dense_prefill_l2.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     24, True, None),
+     35, True, None),
     # Mistral 5 / NemoChonk (Nano 95B-A7B & Flash 422B-A24B): Wide Residual, GDP H=3, Shortcut Latent MXFP4 MoE,
     # FP8 1x32 UE8M0 & BF16 XMX linear, DSA MQA (528B FP8 KV + BF16 MTP KV + FP8 indexer + radix top-k).
     ("nemochonk_ops", "nemochonk_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     93, True, None),
+     109, True, None),
     ("nemochonk_ops_decode128", "nemochonk_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DNC_DECODE128_ONLY",
-     59, False, ("nc_",)),
+     76, False, ("nc_",)),
+    # NemoChonk EXL3 experts: weighted accumulation for the wide prefill (the projections run in qwen4_exl3).
+    # 4 = 1 + 3 (nc_exl3_plan_small, nc_exl3_pair_slots, nc_exl3_expert_rot_f16: GPU-planned experts without the RAM tier).
+    ("nemochonk_exl3_ops", "nemochonk_exl3_ops.cl",
+     "-cl-std=CL3.0",
+     4, True, None),
+    # Muse Glimmer 1.5 (30B) + DFlash-2 Assistant + Native ViT-G/14 Vision Encoder: fractional_q4 (gs=256), NVFP4 (gs=16),
+    # BF16, int4_affine/int8_symmetric (gs=32) vision, centered sandwich RMSNorm, QAT fractional_q4 (gs=32) global KV,
+    # cooperative 128-GRF SLM FlashDecoding, DFlash-2 grouped conv + bidirectional attn, and 256-GRF Xe2 XMX DPAS prefill.
+    ("muse_glimmer_ops", "muse_glimmer_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     87, True, None),
+    ("muse_glimmer_ops_decode128", "muse_glimmer_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMG_DECODE128_ONLY",
+     75, False, ("mg_",)),
+    # 8 = Mistral 5 / NemoChonk Pixtral vision tower helpers (RMSNorm, 2D RoPE, scalar + XMX D128 attention,
+    # SwiGLU, add, 2x2 patch merge, GELU-tanh); GEMMs reuse nemochonk_ops' nc_bf16_xmx_gemm_nt. 256-GRF, 0-spill gated.
+    ("nemochonk_vision", "nemochonk_vision.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     8, True, None),
+    # Optional DFlash-2 1-fork tree verification kernels (kernels/qwen4_tree_kernels.cl): pure 128-GRF, 0-spill gated.
+    ("qwen4_tree", "qwen4_tree_kernels.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     5, True, None),
+    # Optional C-RHT-2b 34 B/group QSA indexer kernels (XE_QSA_INDEX=crht2b, 7.53x vs BF16 idx_pool): pure 128-GRF, 0-spill gated.
+    ("qwen4_qsa_crht2b", "qwen4_qsa_crht2b.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     3, True, None),
+    # Optional zero-copy shared-prefix paged KV kernels (XE_KV_ZEROCOPY_PREFIX=1): INT8 KV, 0-spill gated.
+    ("qwen4_paged_kv", "qwen4_paged_kv.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     9, True, None),
+    # Optional zero-copy shared-prefix paged BF16 global KV kernels for Muse Glimmer (XE_MUSE_KV_ZEROCOPY=1): 0-spill gated.
+    ("muse_paged_kv", "muse_paged_kv.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     4, True, None),
+    # Optional XeDraft-v2 L2-resident 16K INT4 g128 shortlist draft head (kernels/xedraft_v2_l2_head.cl): pure 128-GRF, 0-spill gated.
+    ("xedraft_v2_l2_head", "xedraft_v2_l2_head.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     6, True, None),
 ]
 
 def ze_info_text(payload: bytes) -> str:
@@ -287,73 +349,245 @@ def ze_info_text(payload: bytes) -> str:
 
 def parse_stats(ze_yaml: str) -> dict[str, tuple[int, int]]:
     kblock = ze_yaml.split("kernels_misc_info:", 1)[0]
+    if "per_thread_scratch_size" in kblock and "spill_size:" not in kblock:
+        raise SystemExit("HARD 0-SPILL GATE FAILED: .ze_info schema drift (per_thread_scratch_size without spill_size)")
     stats = {}
     for m in re.finditer(r"- name:\s+([A-Za-z0-9_]+)\n(.*?)(?=\n  - name:|\Z)", kblock, re.S):
         kname, sec = m.group(1), m.group(2)
+        if kname == "Intel_Symbol_Table_Void_Program":
+            continue
+        if "spill_size:" not in sec and "execution_environment:" not in sec and "simd_size:" not in sec:
+            raise SystemExit(f"HARD 0-SPILL GATE FAILED: .ze_info schema missing spill_size and execution metadata on {kname}")
         grf = re.search(r"grf_count:\s+(\d+)", sec)
         spill = re.search(r"spill_size:\s+(\d+)", sec)
         if grf:
             stats[kname] = (int(grf.group(1)), int(spill.group(1)) if spill else 0)
     return stats
 
-import concurrent.futures
-
 # Per-device kernel count overrides for modules whose DG2 build has a different count
-# (DG2-only headers replace some Xe2 kernels and add T6/T13/T14/T15/T18 SG8 kernels).
+# (DG2-only headers replace some Xe2 kernels and add native SG8 prefill/decode kernels).
 DEV_EXPECTED_COUNTS = {
-    ("xe2_ops", "acm_g10"): 71,                    # 75 - 4 Gemma-4 D=512 96 KiB SLM kernels
-    ("xebit3_kernels_decode128", "acm_g10"): 12,   # DG2 SG8 replacements of the 256-GRF set
-    ("hf_int4_kernels", "acm_g10"): 39,            # 40 - 1 Xe2 flat block-read tile
-    ("qwen4_ops", "acm_g10"): 163,                 # 145 + 18 DG2 SG8 kernels
-    ("qwen4_ops_decode128", "acm_g10"): 139,       # 121 + 18 DG2 SG8 kernels
-    ("qwen4_kv_manifold", "acm_g10"): 25,          # 26 - 1 g12 72 KiB SLM kernel
-    ("qwen4_moe_kernels", "acm_g10"): 91,          # 86 + 5 DG2 SG8 tiles/pack kernels
-    ("qwen4_moe_kernels_decode128", "acm_g10"): 80,
-    ("qwen4_i8_tiers", "acm_g10"): 49,
-    ("qwen4_i8_tiers_decode128", "acm_g10"): 39,
-    ("qwen4_exl3", "acm_g10"): 144,                # 150 - 6 t512 65 KiB SLM kernels
+    # acm_g10 builds qwen4_ops_decode128 without the upstream DECODE128_ONLY guard
+    # at 128 GRF: the guarded module miscompiles natively on IGC 2.28 while the
+    # unguarded build is bit-exact and keeps the DG2 SG8 dense/pack kernels at
+    # their designed 128-GRF occupancy (256 GRF slows them ~1.7x). Same 174-kernel
+    # set as qwen4_ops on acm_g10.
+    ("qwen4_ops", "acm_g10"): 174,
+    ("qwen4_ops_decode128", "acm_g10"): 174,
+    # T13/T15 DG2 W3A8 tile/pack variants (both GRF builds) + upstream v0.18 verify kernels
+    # + upstream NemotronH nh_moe_relu2_had128_actq8 (both GRF builds).
+    ("qwen4_moe_kernels", "acm_g10"): 92,
+    ("qwen4_moe_kernels_decode128", "acm_g10"): 81,
+    # T13/T14 DG2 HC traffic kernels + upstream m16/m32_n160 kernels.
+    ("qwen4_i8_tiers", "acm_g10"): 57,
+    ("qwen4_i8_tiers_decode128", "acm_g10"): 44,
 }
+
+import concurrent.futures
 
 ocloc_bin = os.environ.get("OCLOC", "ocloc")
 only = {x.strip() for x in os.environ.get("ONLY_STEMS", "").split(",") if x.strip()}
 DEVS = [d.strip() for d in os.environ.get("KERNEL_DEVS", "bmg_g21,bmg_g31").split(",") if d.strip()]
 GATE_FREE = {d.strip() for d in os.environ.get("KERNEL_GATE_FREE_DEVS", "").split(",") if d.strip()}
 ALLOW_MISSING = os.environ.get("ALLOW_MISSING_KERNELS", "") not in ("", "0")
+IGPU_DEVS = ("lnl_m", "ptl")
+FORCE = "--force" in sys.argv[1:]
+IGPU_TARGETS = "--igpu-targets" in sys.argv[1:]
+unknown_args = [a for a in sys.argv[1:] if a not in ("--force", "--igpu-targets")]
+if unknown_args:
+    raise SystemExit(f"Unknown build_all.sh argument(s): {unknown_args} (supported: --force, --igpu-targets)")
+if IGPU_TARGETS:
+    for ig in IGPU_DEVS:
+        if ig not in DEVS:
+            DEVS.append(ig)
+if not DEVS:
+    raise SystemExit("KERNEL_DEVS is empty")
+# ocloc device target per fork architecture tag. A770M (PCI 0x5690) needs
+# the generic acm_g10 target (productConfig 0x030dc008), not PCI 0x5690:
+# ocloc resolves 0x5690 to dg2-g10-a0 (productConfig 0x030dc000), which NEO
+# rejects at zeModuleCreate on the A770M and silently rebuilds from the
+# embedded .spv, adding ~2 minutes to the first engine start.
+# Override with XE_DG2_OCLOC_DEVICE when targeting another DG2 stepping.
+OCLOC_DEV = {"acm_g10": os.environ.get("XE_DG2_OCLOC_DEVICE", "acm_g10")}
+
+def probe_ocloc_device(dev: str) -> tuple[bool, str]:
+    ocloc_dev = OCLOC_DEV.get(dev, dev)
+    with tempfile.TemporaryDirectory(prefix=f"ocloc-probe-{dev}-", dir=outdir) as td:
+        probe_cl = Path(td) / "probe.cl"
+        probe_cl.write_text("__kernel void xe_probe(void) {}\n")
+        try:
+            r = subprocess.run(
+                [ocloc_bin, "compile", "-file", str(probe_cl), "-device", ocloc_dev,
+                 "-64", "--format", "zebin", "-output", "probe", "-output_no_suffix",
+                 "-out_dir", td],
+                capture_output=True, text=True, timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return False, str(e)
+        if r.returncode == 0:
+            return True, ""
+        lines = [ln.strip() for ln in (r.stderr or r.stdout or "").splitlines() if ln.strip()]
+        errs = [ln for ln in lines if "error" in ln.lower() or "invalid" in ln.lower() or "unknown" in ln.lower()]
+        return False, (errs[0] if errs else (lines[0] if lines else f"rc={r.returncode}"))[:160]
+
+skipped_igpu = []
+if any(d in IGPU_DEVS for d in DEVS):
+    supported_devs = []
+    for dev in DEVS:
+        if dev in IGPU_DEVS:
+            ok, reason = probe_ocloc_device(dev)
+            if not ok:
+                skipped_igpu.append(dev)
+                print(f"  [SKIP] iGPU target '{dev}' unsupported by host ocloc ({reason}); '{dev}' will use portable SPIR-V JIT")
+                continue
+        supported_devs.append(dev)
+    DEVS = supported_devs
+    if not DEVS:
+        raise SystemExit(
+            f"No requested KERNEL_DEVS are supported by host ocloc (skipped: {', '.join(skipped_igpu)}); "
+            "LNL/PTL GPUs can still run via portable SPIR-V JIT."
+        )
 missing = []
 unknown = only - {t[0] for t in TARGETS}
 if unknown:
     raise SystemExit(f"Unknown ONLY_STEMS: {sorted(unknown)}")
-
 selected = [t for t in TARGETS if not only or t[0] in only]
-max_jobs = int(os.environ.get("BUILD_ALL_JOBS", str(min(os.cpu_count() or 4, 8))))
 
-def compile_one(task):
-    stem, cl_file, opts, expected_n, check_all, dec_prefixes, dev = task
-    out_name = f"{stem}_{dev}"
-    task_dir = outdir / out_name
-    task_dir.mkdir(parents=True, exist_ok=True)
-    r = subprocess.run(
-        [ocloc_bin, "compile", "-file", cl_file, "-device", dev, "-64",
-         "--format", "zebin", "-output", out_name, "-output_no_suffix",
-         "-out_dir", str(task_dir), "-options",
-         opts + (" -DXE_TARGET_DG2" if dev == "acm_g10" else "")],
-        capture_output=True, text=True
-    )
-    if r.returncode != 0:
-        if ALLOW_MISSING:
-            lines = (r.stderr or r.stdout or "").splitlines()
-            errs  = [ln for ln in lines if "error" in ln.lower()] or lines
-            first = " ".join(errs[:1])[:170]
-            missing.append((stem, dev, first))
-            print(f"  [SKIP] {stem:26s} | {dev} | {first}")
-            return None
-        raise RuntimeError(f"ocloc FAILED for {stem} on {dev}:\n{r.stdout}\n{r.stderr}")
-    bin_path = task_dir / f"{out_name}.bin"
-    spv_path = task_dir / f"{out_name}.spv"
-    stats = parse_stats(ze_info_text(bin_path.read_bytes()))
+def memtotal_gb():
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) / (1024.0 * 1024.0)
+    except OSError:
+        pass
+    return 0.0
+
+def default_jobs():
+    cpus = os.cpu_count() or 4
+    mem_gb = memtotal_gb()
+    mem_cap = int(mem_gb // 2) if mem_gb else cpus
+    return max(1, min(cpus, 32, max(2, mem_cap)))
+
+max_jobs = int(os.environ.get("BUILD_ALL_JOBS", str(default_jobs())))
+cache_root = Path(os.environ.get("XE_KERNEL_BUILD_CACHE", str(outdir / "cache")))
+cache_root.mkdir(parents=True, exist_ok=True)
+(cache_root / "locks").mkdir(parents=True, exist_ok=True)
+(cache_root / "tmp").mkdir(parents=True, exist_ok=True)
+
+INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.M)
+
+def source_fingerprint(cl_file):
+    h = hashlib.sha256()
+    deps = []
+    seen = set()
+
+    def add(path):
+        path = Path(path)
+        key = str(path)
+        if key in seen:
+            return
+        seen.add(key)
+        if not path.is_file():
+            raise SystemExit(f"OpenCL include not found while hashing {cl_file}: {path}")
+        data = path.read_bytes()
+        deps.append(key)
+        h.update(key.encode())
+        h.update(b"\0")
+        h.update(str(len(data)).encode())
+        h.update(b"\0")
+        h.update(data)
+        for inc in INCLUDE_RE.findall(data.decode(errors="ignore")):
+            dep = path.parent / inc
+            if not dep.is_file():
+                dep = root / inc
+            add(dep)
+
+    add(root / cl_file)
+    return h.hexdigest(), sorted(deps)
+
+SOURCE_FP = {cl_file: source_fingerprint(cl_file) for _stem, cl_file, *_rest in selected}
+
+def ocloc_version_tag():
+    values = []
+    errors = []
+    with tempfile.TemporaryDirectory(prefix="ocloc-query-", dir=outdir) as td:
+        for query in ("OCL_DRIVER_VERSION", "NEO_REVISION", "IGC_REVISION"):
+            try:
+                r = subprocess.run(
+                    [ocloc_bin, "query", query], cwd=td, capture_output=True, text=True, timeout=20
+                )
+                text = "\n".join(x.strip() for x in (r.stdout, r.stderr) if x and x.strip())
+                generated = Path(td) / query
+                if generated.is_file():
+                    file_text = generated.read_text(errors="ignore").strip()
+                    if file_text and file_text not in text:
+                        text = (text + "\n" + file_text).strip()
+                if r.returncode == 0 and text:
+                    values.append(f"{query}={text}")
+                else:
+                    errors.append(f"{query}: rc={r.returncode}")
+            except (OSError, subprocess.TimeoutExpired) as e:
+                errors.append(f"{query}: {e}")
+    if values:
+        return ";".join(values + [f"unavailable({','.join(errors)})"] if errors else values)
+    try:
+        exe = Path(shutil.which(ocloc_bin) or ocloc_bin).resolve()
+        digest = hashlib.sha256(exe.read_bytes()).hexdigest()
+        return f"ocloc-binary-sha256={digest}"
+    except OSError as e:
+        raise SystemExit(f"ocloc is required but could not be inspected: {e}")
+
+OCLOC_VERSION = ocloc_version_tag()
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def spv_declares_fp64(path):
+    data = Path(path).read_bytes()
+    if len(data) < 20 or len(data) % 4:
+        raise RuntimeError(f"invalid SPIR-V artifact {path}: truncated or misaligned")
+    words = struct.unpack("<%dI" % (len(data) // 4), data)
+    if words[0] != 0x07230203:
+        raise RuntimeError(f"invalid SPIR-V artifact {path}: bad magic")
+    idx = 5
+    while idx < len(words):
+        word = words[idx]
+        wc = word >> 16
+        op = word & 0xFFFF
+        if wc == 0 or idx + wc > len(words):
+            raise RuntimeError(f"invalid SPIR-V artifact {path}: malformed instruction stream")
+        if op == 17 and wc >= 2 and words[idx + 1] == 10:
+            return True
+        idx += wc
+    return False
+
+def validate_spv(path, label, zero_fp64=True):
+    if not Path(path).is_file():
+        raise RuntimeError(f"SPIR-V not emitted for {label}: {path}")
+    has_fp64 = spv_declares_fp64(path)
+    if zero_fp64 and has_fp64:
+        raise RuntimeError(f"HARD ZERO-FP64 SPIR-V GATE FAILED for {label}: OpCapability Float64 present")
+
+def validate_aot(job, bin_path):
+    stem = job["stem"]
+    dev = job["target"]
+    kernel_count = job["kernel_count"]
+    check_all = job["check_all"]
+    dec_prefixes = job["dec_prefixes"]
+    stats = parse_stats(ze_info_text(Path(bin_path).read_bytes()))
+    # Some ocloc versions add a symbol table stub to qwen4_exl3.
+    # Count executable kernels only, but keep the full spill check below.
+    expected_n = kernel_count
+    if stem == "qwen4_exl3" and "Intel_Symbol_Table_Void_Program" in stats:
+        expected_n += 1
+    relaxed = ALLOW_MISSING and dev in GATE_FREE
     exp_n = DEV_EXPECTED_COUNTS.get((stem, dev), expected_n)
     if len(stats) != exp_n:
-        if ALLOW_MISSING and dev in GATE_FREE:
+        if relaxed:
             print(f"  [WARN] {stem:26s} | {dev} | kernel count {len(stats)} != {exp_n} (gate relaxed)")
         else:
             raise RuntimeError(f"KERNEL COUNT GATE FAILED on {stem} ({dev}): got {len(stats)}, expected {exp_n}")
@@ -368,54 +602,254 @@ def compile_one(task):
         spills = {k: sp for k, (g, sp) in stats.items()
                   if k.startswith(dec_prefixes) and (g != 128 or sp != 0)}
     if spills:
-        if ALLOW_MISSING and dev in GATE_FREE:
+        if relaxed:
             worst = max(spills.values())
             print(f"  [SPILL] {stem:26s} | {dev} | {len(spills)}/{checked} kernels spill, worst {worst} B (gate relaxed)")
         else:
             raise RuntimeError(f"HARD 0-SPILL GATE FAILED on {stem} ({dev}): {spills}")
-    return (stem, dev, bin_path, spv_path, checked, len(stats), bin_path.stat().st_size // 1024)
+    return checked, len(stats)
 
-tasks = [(*t, dev) for t in selected for dev in DEVS
-         if t[0] != "qwen4_dg2_sg8" or dev == "acm_g10"]
-built_stems = set()
-results_by_stem = {}
+def artifact_meta(outputs):
+    return {
+        name: {
+            "file": str(Path(path).name),
+            "sha256": sha256_file(path),
+            "size": Path(path).stat().st_size,
+        }
+        for name, path in outputs.items()
+        if Path(path).is_file()
+    }
+
+def cache_entry_valid(job, entry):
+    meta_path = entry / "meta.json"
+    if not meta_path.is_file():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    if meta.get("schema") != 1 or meta.get("key") != job["key"]:
+        return None
+    outputs = {}
+    for name, rec in meta.get("outputs", {}).items():
+        path = entry / rec.get("file", "")
+        if not path.is_file() or path.stat().st_size != rec.get("size") or sha256_file(path) != rec.get("sha256"):
+            return None
+        outputs[name] = path
+    if job["kind"] == "aot":
+        if "bin" not in outputs or "spv" not in outputs:
+            return None
+        try:
+            checked, total_k = validate_aot(job, outputs["bin"])
+            validate_spv(outputs["spv"], f"{job['stem']} ({job['target']})", zero_fp64=False)
+        except (RuntimeError, SystemExit, struct.error, UnicodeDecodeError, KeyError):
+            return None
+        if meta.get("checked") != checked or meta.get("total_kernels") != total_k:
+            return None
+    else:
+        if "spv" not in outputs:
+            return None
+        try:
+            validate_spv(outputs["spv"], f"{job['stem']} portable SPIR-V")
+        except (RuntimeError, struct.error):
+            return None
+    return {"job": job, "outputs": outputs, "checked": meta.get("checked"), "total_kernels": meta.get("total_kernels"), "cache": "hit"}
+
+def job_key(job):
+    src_sha, deps = SOURCE_FP[job["cl_file"]]
+    payload = {
+        "schema": 1,
+        "stem": job["stem"],
+        "kind": job["kind"],
+        "target": job["target"],
+        "device": job["device"],
+        "cl_file": job["cl_file"],
+        "source_sha256": src_sha,
+        "source_deps": deps,
+        "options": job["options"],
+        "ocloc_version": OCLOC_VERSION,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+def build_job(job):
+    key = job_key(job)
+    job["key"] = key
+    entry = cache_root / key
+    lock_path = cache_root / "locks" / f"{key}.lock"
+    with open(lock_path, "w") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        if not FORCE:
+            hit = cache_entry_valid(job, entry)
+            if hit is not None:
+                return hit
+
+        tmp = cache_root / "tmp" / key
+        if tmp.exists():
+            shutil.rmtree(tmp)
+        tmp.mkdir(parents=True)
+        try:
+            if job["kind"] == "aot":
+                cmd = [
+                    ocloc_bin, "compile", "-file", job["cl_file"], "-device", job["device"], "-64",
+                    "--format", "zebin", "-output", job["out_name"], "-output_no_suffix",
+                    "-out_dir", str(tmp), "-options", job["options"],
+                ]
+            else:
+                cmd = [
+                    ocloc_bin, "compile", "-spv_only", "-file", job["cl_file"], "-device", job["device"], "-64",
+                    "-output", job["out_name"], "-output_no_suffix",
+                    "-out_dir", str(tmp), "-options", job["options"],
+                ]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode != 0:
+                if ALLOW_MISSING and job["kind"] == "aot":
+                    lines = (r.stderr or r.stdout or "").splitlines()
+                    errs = [ln for ln in lines if "error" in ln.lower()] or lines
+                    first = " ".join(errs[:1])[:170]
+                    missing.append((job["stem"], job["target"], first))
+                    print(f"  [SKIP] {job['stem']:26s} | {job['target']} | {first}")
+                    return None
+                raise RuntimeError(f"ocloc FAILED for {job['stem']} ({job['kind']}:{job['target']}):\n{r.stdout}\n{r.stderr}")
+
+            if job["kind"] == "aot":
+                outputs = {"bin": tmp / f"{job['out_name']}.bin", "spv": tmp / f"{job['out_name']}.spv"}
+                if not outputs["bin"].is_file():
+                    raise RuntimeError(f"AOT binary not emitted for {job['stem']} ({job['target']}): {outputs['bin']}")
+                validate_spv(outputs["spv"], f"{job['stem']} ({job['target']})", zero_fp64=False)
+                checked, total_k = validate_aot(job, outputs["bin"])
+            else:
+                outputs = {"spv": tmp / f"{job['out_name']}.spv"}
+                validate_spv(outputs["spv"], f"{job['stem']} portable SPIR-V")
+                checked, total_k = 0, 0
+
+            meta = {
+                "schema": 1,
+                "key": key,
+                "stem": job["stem"],
+                "kind": job["kind"],
+                "target": job["target"],
+                "checked": checked,
+                "total_kernels": total_k,
+                "outputs": artifact_meta(outputs),
+            }
+            (tmp / "meta.json").write_text(json.dumps(meta, sort_keys=True, indent=2) + "\n")
+            if entry.exists():
+                shutil.rmtree(entry)
+            os.replace(tmp, entry)
+            return {
+                "job": job,
+                "outputs": {name: entry / rec["file"] for name, rec in meta["outputs"].items()},
+                "checked": checked,
+                "total_kernels": total_k,
+                "cache": "miss",
+            }
+        except BaseException:
+            if tmp.exists():
+                shutil.rmtree(tmp)
+            raise
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+jobs = []
+for stem, cl_file, opts, kernel_count, check_all, dec_prefixes in selected:
+    for dev in DEVS:
+        # DG2-only SG8 module: never attempt Xe2 targets.
+        if stem == "qwen4_dg2_sg8" and dev != "acm_g10":
+            continue
+        effective_opts = opts
+        if stem == "qwen4_ops_decode128" and dev == "acm_g10":
+            # IGC 2.28 miscompiles the DECODE128_ONLY guard subset at 128 GRF on DG2.
+            # The unguarded build is bit-exact and keeps the SG8 dense/pack kernels at
+            # their designed 128-GRF occupancy; the full 256-GRF module is ~1.7x slower.
+            effective_opts = effective_opts.replace(" -DQWEN4_OPS_DECODE128_ONLY", "")
+        effective_opts += (" -DXE_TARGET_DG2" if dev == "acm_g10" else "")
+        jobs.append({
+            "stem": stem,
+            "cl_file": cl_file,
+            "kernel_count": kernel_count,
+            "check_all": check_all,
+            "dec_prefixes": dec_prefixes,
+            "kind": "aot",
+            "target": dev,
+            "device": OCLOC_DEV.get(dev, dev),
+            "out_name": f"{stem}_{dev}",
+            "options": effective_opts,
+        })
+    if "XE2_PORTABLE_SPV" in (root / cl_file).read_text():
+        jobs.append({
+            "stem": stem,
+            "cl_file": cl_file,
+            "kernel_count": kernel_count,
+            "check_all": check_all,
+            "dec_prefixes": dec_prefixes,
+            "kind": "spv",
+            "target": "spv",
+            "device": "bmg_g21",
+            "out_name": stem,
+            "options": opts + " -DXE2_PORTABLE_SPV=1",
+        })
+
+results = {}
 with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_jobs)) as ex:
-    futs = [ex.submit(compile_one, t) for t in tasks]
-    for fut in futs:
+    futs = [ex.submit(build_job, job) for job in jobs]
+    for fut in concurrent.futures.as_completed(futs):
         res = fut.result()
         if res is None:
             continue
-        results_by_stem.setdefault(res[0], {})[res[1]] = res
+        job = res["job"]
+        results[(job["stem"], job["kind"], job["target"])] = res
 
-for stem, *_ in selected:
-    if stem not in results_by_stem:
+cache_hits = sum(1 for r in results.values() if r["cache"] == "hit")
+cache_misses = sum(1 for r in results.values() if r["cache"] == "miss")
+
+for stem, cl_file, opts, *_ in selected:
+    aot_results = []
+    for dev in DEVS:
+        res = results.get((stem, "aot", dev))
+        if res is not None:
+            aot_results.append((dev, res))
+    if not aot_results:
         continue
     spv_saved = False
-    # ocloc device string per target: the A770 family (PCI 0x5690-0x569x) is
-    # DG2 G12, not the desktop G10; using the wrong stepping makes
-    # zeModuleCreate reject the binary at load time.
-    OCLOC_DEV = {"acm_g10": os.environ.get("XE_DG2_OCLOC_DEVICE", "0x5690")}
-    for dev in DEVS:
-        if dev not in results_by_stem[stem]:
-            continue
-        ocloc_dev = OCLOC_DEV.get(dev, dev)
-        _, _, bin_path, spv_path, checked, total_k, bin_kb = results_by_stem[stem][dev]
-        shutil.copy2(bin_path, root / f"{stem}_{dev}.bin")
-        if spv_path.exists():
-            # Arch-specific SPIR-V: ocloc's SPIR-V is emitted for the device it was
-            # compiled for, so keep <stem>_<dev>.spv next to the AOT binary (the
-            # portable <stem>.spv below stays the first target's).
-            shutil.copy2(spv_path, root / f"{stem}_{dev}.spv")
-            if not spv_saved:
-                shutil.copy2(spv_path, root / f"{stem}.spv")
-                spv_saved = True
-        print(f"  [PASS] {stem:26s} | {dev} | {checked:2d}/{total_k:2d} checked kernels | 0 spills | {bin_kb:4d} KiB")
-    assert spv_saved, f"SPIR-V not emitted for {stem}"
-    built_stems.add(stem)
+    spv_cache = "hit"
+    if "XE2_PORTABLE_SPV" in (root / cl_file).read_text():
+        spv_res = results.get((stem, "spv", "spv"))
+        if spv_res is None:
+            raise RuntimeError(f"portable SPIR-V job missing for {stem}")
+        shutil.copy2(spv_res["outputs"]["spv"], root / f"{stem}.spv")
+        spv_saved = True
+        spv_cache = spv_res["cache"]
+    for dev, res in aot_results:
+        shutil.copy2(res["outputs"]["bin"], root / f"{stem}_{dev}.bin")
+        # Only the separate DG2/Xe1 fork consumes arch-specific SPIR-V. Battlemage
+        # uses the validated portable fallback, so stale bmg_* SPIR-V is never published.
+        if dev == "acm_g10":
+            validate_spv(res["outputs"]["spv"], f"{stem} ({dev})")
+            shutil.copy2(res["outputs"]["spv"], root / f"{stem}_{dev}.spv")
+        if not spv_saved:
+            shutil.copy2(res["outputs"]["spv"], root / f"{stem}.spv")
+            spv_saved = True
+            spv_cache = res["cache"]
+        bin_kb = res["outputs"]["bin"].stat().st_size // 1024
+        print(
+            f"  [PASS] {stem:26s} | {dev} | {res['checked']:2d}/{res['total_kernels']:2d} checked kernels | "
+            f"0 spills | {bin_kb:4d} KiB | cache {res['cache']}"
+        )
+    if not spv_saved:
+        raise RuntimeError(f"SPIR-V not emitted for {stem}")
+    validate_spv(root / f"{stem}.spv", f"{stem}.spv")
     spv_kb = (root / (stem + ".spv")).stat().st_size // 1024
-    print(f"  [SPV ] {stem}.spv ({spv_kb} KiB)")
+    print(f"  [SPV ] {stem}.spv ({spv_kb} KiB, zero FP64, cache {spv_cache})")
 
-print(f"\n{len(built_stems)} KERNEL MODULE(S) BUILT IN PARALLEL ({max_jobs} jobs) FOR {', '.join(DEVS)} + SPIR-V")
+print(
+    f"\n{len(selected)} KERNEL MODULE(S) BUILT IN PARALLEL ({max_jobs} jobs) FOR {', '.join(DEVS)} + SPIR-V "
+    f"({cache_hits} cache hits, {cache_misses} compiled)"
+)
+if FORCE:
+    print("CACHE: --force used; every selected module/target pair was recompiled and re-gated")
+if skipped_igpu:
+    print(f"SKIPPED iGPU TARGET(S): {', '.join(skipped_igpu)} (unsupported by host ocloc; portable SPIR-V JIT available)")
 if missing:
     print(f"UNPORTED: {len(missing)} module/target pairs failed to compile (see [SKIP] above)")
 INNER_PY

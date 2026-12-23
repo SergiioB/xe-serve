@@ -1,20 +1,63 @@
 cmake_minimum_required(VERSION 3.20)
-project(xe_serve VERSION 0.16.1 LANGUAGES CXX)
+project(xe_serve VERSION 0.19.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(CheckCXXCompilerFlag)
 
+option(XE_USE_PCH "Use precompiled headers to accelerate C++ builds" ON)
 option(XE_SERVE_USE_PCH "Use precompiled headers to accelerate C++ builds" ON)
-option(XE_SERVE_USE_CCACHE "Use ccache compiler launcher when available" ON)
+option(XE_SERVE_USE_CCACHE "Use ccache or sccache compiler launcher when available" ON)
 option(XE_SERVE_USE_FAST_LINKER "Use mold or lld linker when available" ON)
+option(XE_SERVE_LTO "Enable interprocedural optimization (LTO) for release builds" OFF)
+
+set(XE_SERVE_PCH_ENABLED OFF)
+if(XE_USE_PCH AND XE_SERVE_USE_PCH)
+    set(XE_SERVE_PCH_ENABLED ON)
+endif()
 
 if(XE_SERVE_USE_CCACHE AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
     find_program(XE_CCACHE_PROGRAM ccache)
     if(XE_CCACHE_PROGRAM)
-        set(CMAKE_CXX_COMPILER_LAUNCHER "${XE_CCACHE_PROGRAM}")
-        message(STATUS "xe-serve: using ccache (${XE_CCACHE_PROGRAM})")
+        set(XE_CCACHE_SLOPPINESS "$ENV{CCACHE_SLOPPINESS}" CACHE STRING "ccache sloppiness used for reproducible PCH cache hits")
+        if(NOT XE_CCACHE_SLOPPINESS)
+            set(XE_CCACHE_SLOPPINESS "pch_defines,time_macros")
+        endif()
+        set(CMAKE_CXX_COMPILER_LAUNCHER
+            "${CMAKE_COMMAND}" "-E" "env" "CCACHE_SLOPPINESS=${XE_CCACHE_SLOPPINESS}" "${XE_CCACHE_PROGRAM}"
+        )
+        message(STATUS "xe-serve: using ccache (${XE_CCACHE_PROGRAM}, sloppiness=${XE_CCACHE_SLOPPINESS})")
+    else()
+        find_program(XE_SCCACHE_PROGRAM sccache)
+        if(XE_SCCACHE_PROGRAM)
+            set(CMAKE_CXX_COMPILER_LAUNCHER "${XE_SCCACHE_PROGRAM}")
+            message(STATUS "xe-serve: using sccache (${XE_SCCACHE_PROGRAM})")
+        endif()
     endif()
+endif()
+
+set(XE_LTO_FLAG "")
+if(XE_SERVE_LTO)
+    check_cxx_compiler_flag("-flto=auto" XE_HAS_FLTO_AUTO)
+    if(XE_HAS_FLTO_AUTO)
+        set(XE_LTO_FLAG "-flto=auto")
+    else()
+        check_cxx_compiler_flag("-flto" XE_HAS_FLTO)
+        if(XE_HAS_FLTO)
+            set(XE_LTO_FLAG "-flto")
+        endif()
+    endif()
+    if(XE_LTO_FLAG)
+        message(STATUS "xe-serve: using LTO (${XE_LTO_FLAG})")
+    else()
+        message(WARNING "xe-serve: XE_SERVE_LTO=ON requested, but compiler does not support -flto")
+    endif()
+endif()
+
+set(XE_PIPE_FLAG "")
+check_cxx_compiler_flag("-pipe" XE_HAS_PIPE)
+if(XE_HAS_PIPE)
+    set(XE_PIPE_FLAG "-pipe")
 endif()
 
 set(XE_FAST_LINKER_FLAG "")
@@ -66,25 +109,74 @@ set(XE_SERVE_PCH_HEADERS
     <utility>
     <vector>
     <level_zero/ze_api.h>
+    <json_mini.hpp>
 )
 
-# Single target avoids Make inter-target barriers; longest TUs are listed first so parallel
-# builds schedule the critical path at t=0.
-add_executable(xe-serve
+if(WIN32)
+    set(XE_LEVEL_ZERO_INCLUDE_DIR "" CACHE PATH "Directory containing level_zero/ze_api.h")
+    set(XE_LEVEL_ZERO_LIB "" CACHE FILEPATH "Path to ze_loader.lib")
+    if(NOT XE_LEVEL_ZERO_INCLUDE_DIR AND DEFINED ENV{ONEAPI_ROOT})
+        if(EXISTS "$ENV{ONEAPI_ROOT}/compiler/latest/include/level_zero/ze_api.h")
+            set(XE_LEVEL_ZERO_INCLUDE_DIR "$ENV{ONEAPI_ROOT}/compiler/latest/include")
+        endif()
+    endif()
+    if(NOT XE_LEVEL_ZERO_LIB AND DEFINED ENV{ONEAPI_ROOT})
+        if(EXISTS "$ENV{ONEAPI_ROOT}/compiler/latest/lib/ze_loader.lib")
+            set(XE_LEVEL_ZERO_LIB "$ENV{ONEAPI_ROOT}/compiler/latest/lib/ze_loader.lib")
+        endif()
+    endif()
+    if(NOT XE_LEVEL_ZERO_LIB)
+        set(XE_LEVEL_ZERO_LIB "ze_loader")
+    endif()
+    set(XE_WIN32_INC "${CMAKE_CURRENT_SOURCE_DIR}/src/win32_compat")
+    set(XE_WIN32_FI "/FI${CMAKE_CURRENT_SOURCE_DIR}/src/platform_compat.hpp")
+    set(XE_CLI_FLAGS /O2 /EHsc /utf-8 /bigobj /arch:AVX2 /Zc:lambda /W2 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS /D_CRT_RAND_S ${XE_WIN32_FI})
+    set(XE_HTTP_FLAGS /O2 /EHsc /utf-8 /bigobj /arch:AVX2 /Zc:lambda /W2 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS /D_CRT_RAND_S ${XE_WIN32_FI})
+    set(XE_ENGINE_FLAGS /O2 /EHsc /utf-8 /bigobj /arch:AVX2 /Zc:lambda /W2 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS /D_CRT_RAND_S ${XE_WIN32_FI})
+    set(XE_LINK_LIBS ${XE_LEVEL_ZERO_LIB} ws2_32 Threads::Threads)
+else()
+    set(XE_CLI_FLAGS -Os -Wall -Wextra ${XE_LTO_FLAG} ${XE_PIPE_FLAG})
+    set(XE_HTTP_FLAGS -O2 -Wall -Wextra ${XE_LTO_FLAG} ${XE_PIPE_FLAG})
+    set(XE_ENGINE_FLAGS -O3 -Wall -Wextra ${XE_LTO_FLAG} ${XE_PIPE_FLAG})
+    set(XE_LINK_LIBS ze_loader Threads::Threads)
+endif()
+
+# Dedicated -O2 and -Os object libraries give large CLI/HTTP/launcher glue TUs their own
+# matching precompiled headers (zero flag-mismatch overhead and no SKIP_PRECOMPILE_HEADERS).
+add_library(xe_serve_cli_os OBJECT
     src/main.cpp
+)
+target_include_directories(xe_serve_cli_os PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
+target_compile_options(xe_serve_cli_os PRIVATE ${XE_CLI_FLAGS})
+
+add_library(xe_serve_http_o2 OBJECT
     src/http_server.cpp
     src/launcher_server.cpp
     src/checkpoint_inspect.cpp
+    src/xecores_bench.cpp
+)
+target_include_directories(xe_serve_http_o2 PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
+target_compile_options(xe_serve_http_o2 PRIVATE ${XE_HTTP_FLAGS})
+
+# Longest TUs are listed first so parallel builds schedule the critical path at t=0.
+add_executable(xe-serve
+    $<TARGET_OBJECTS:xe_serve_cli_os>
+    $<TARGET_OBJECTS:xe_serve_http_o2>
     src/qwen4_model.cpp
     src/deepseek_v41_model.cpp
     src/glm5_next_engine.cpp
     src/glm5_next_model.cpp
     src/nemochonk_model.cpp
+    src/muse_glimmer_model.cpp
+    src/muse_glimmer_vision.cpp
+    src/nemochonk_vision.cpp
     src/gemma4_model.cpp
     src/qwen3_hybrid_model.cpp
     src/nemotron_h_model.cpp
     src/inkling2_model.cpp
     src/llama_model.cpp
+    src/lfm3_model.cpp
+    src/lfm3_dflash2.cpp
     src/qwen4_vision.cpp
     src/qwen4_dflash2.cpp
     src/deepseek_v41_engram.cpp
@@ -99,33 +191,24 @@ add_executable(xe-serve
     src/safetensors.cpp
     src/l0_runtime.cpp
 )
-target_include_directories(xe-serve PRIVATE src)
-target_compile_options(xe-serve PRIVATE -O3 -Wall -Wextra)
-target_link_libraries(xe-serve PRIVATE ze_loader Threads::Threads)
-if(XE_FAST_LINKER_FLAG)
+target_include_directories(xe-serve PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
+target_compile_options(xe-serve PRIVATE ${XE_ENGINE_FLAGS})
+target_link_libraries(xe-serve PRIVATE ${XE_LINK_LIBS})
+if(XE_FAST_LINKER_FLAG AND NOT WIN32)
     target_link_options(xe-serve PRIVATE ${XE_FAST_LINKER_FLAG})
 endif()
-
-# Hot inference engine TUs stay at -O3 and share the -O3 precompiled header.
-# Large CLI/HTTP/launcher glue TUs use -O2 / -Os (and skip the -O3 PCH so GCC has zero
-# flag-mismatch overhead and they begin compiling immediately at t=0).
-if(XE_SERVE_USE_PCH)
-    target_precompile_headers(xe-serve PRIVATE ${XE_SERVE_PCH_HEADERS})
+if(XE_LTO_FLAG AND NOT WIN32)
+    target_link_options(xe-serve PRIVATE ${XE_LTO_FLAG})
 endif()
-set_source_files_properties(
-    src/http_server.cpp
-    src/launcher_server.cpp
-    src/checkpoint_inspect.cpp
-    PROPERTIES
-        COMPILE_OPTIONS "-O2"
-        SKIP_PRECOMPILE_HEADERS ON
-)
-set_source_files_properties(
-    src/main.cpp
-    PROPERTIES
-        COMPILE_OPTIONS "-Os"
-        SKIP_PRECOMPILE_HEADERS ON
-)
+
+# Hot inference engine TUs share the -O3 PCH; CLI (-Os) and HTTP/launcher (-O2) glue TUs
+# each get a matching PCH so incremental rebuilds of src/main.cpp and src/http_server.cpp
+# skip reparsing STL and Level-Zero headers.
+if(XE_SERVE_PCH_ENABLED AND NOT WIN32)
+    target_precompile_headers(xe-serve PRIVATE ${XE_SERVE_PCH_HEADERS})
+    target_precompile_headers(xe_serve_cli_os PRIVATE ${XE_SERVE_PCH_HEADERS})
+    target_precompile_headers(xe_serve_http_o2 PRIVATE ${XE_SERVE_PCH_HEADERS})
+endif()
 
 # Build commit for --version and /v1/capabilities. Resolved at configure time; outside a git
 # checkout (Docker context, release tarball) src/version.hpp falls back to "unknown".
@@ -142,12 +225,28 @@ if(NOT XE_SERVE_BUILD_COMMIT)
     endif()
 endif()
 if(XE_SERVE_BUILD_COMMIT MATCHES "^[0-9a-f]+$")
-    target_compile_definitions(xe-serve PRIVATE XE_SERVE_BUILD_COMMIT="${XE_SERVE_BUILD_COMMIT}")
+    foreach(_xe_tgt xe-serve xe_serve_cli_os xe_serve_http_o2)
+        target_compile_definitions(${_xe_tgt} PRIVATE XE_SERVE_BUILD_COMMIT="${XE_SERVE_BUILD_COMMIT}")
+    endforeach()
 endif()
 
 option(XE_SERVE_FAULT_INJECT "Test-only fault injection hooks (never for release builds)" OFF)
 if(XE_SERVE_FAULT_INJECT)
-    target_compile_definitions(xe-serve PRIVATE XE_SERVE_FAULT_INJECT)
+    foreach(_xe_tgt xe-serve xe_serve_cli_os xe_serve_http_o2)
+        target_compile_definitions(${_xe_tgt} PRIVATE XE_SERVE_FAULT_INJECT)
+    endforeach()
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_muse_prefix_gpu.cpp")
+    add_executable(test_muse_prefix_gpu EXCLUDE_FROM_ALL
+        tests/test_muse_prefix_gpu.cpp
+        src/muse_glimmer_model.cpp
+        src/l0_runtime.cpp
+        src/safetensors.cpp
+    )
+    target_include_directories(test_muse_prefix_gpu PRIVATE src)
+    target_compile_options(test_muse_prefix_gpu PRIVATE -O2 -Wall -Wextra -Werror)
+    target_link_libraries(test_muse_prefix_gpu PRIVATE ze_loader Threads::Threads)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen3_tp_gpu.cpp")
@@ -190,6 +289,22 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen4_vision_residency_gpu.cpp
     target_include_directories(test_qwen4_vision_residency_gpu PRIVATE src)
     target_compile_options(test_qwen4_vision_residency_gpu PRIVATE -O2 -Wall -Wextra)
     target_link_libraries(test_qwen4_vision_residency_gpu PRIVATE ze_loader Threads::Threads)
+endif()
+
+# GPU check of the NemoChonk Pixtral vision encoder against reference embeddings (no text model loaded).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemochonk_vision_gpu.cpp")
+    add_executable(test_nemochonk_vision_gpu EXCLUDE_FROM_ALL
+        tests/test_nemochonk_vision_gpu.cpp
+        src/nemochonk_vision.cpp
+        src/qwen4_vision.cpp
+        src/safetensors.cpp
+        src/l0_runtime.cpp
+        src/tokenizer.cpp
+        src/structured_output.cpp
+    )
+    target_include_directories(test_nemochonk_vision_gpu PRIVATE src)
+    target_compile_options(test_nemochonk_vision_gpu PRIVATE -O2 -Wall -Wextra)
+    target_link_libraries(test_nemochonk_vision_gpu PRIVATE ze_loader Threads::Threads)
 endif()
 
 # CPU-only unit test for runtime PEFT LoRA loading/validation/reference math (no GPU, no Level Zero).
@@ -261,6 +376,11 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nvme_prefix_cache_cpu.cpp")
     target_compile_options(test_nvme_prefix_cache_cpu PRIVATE -O2 -Wall -Wextra -Werror)
     target_link_libraries(test_nvme_prefix_cache_cpu PRIVATE Threads::Threads)
 endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_snapshot_restore_mirror_cpu.cpp")
+    add_executable(test_snapshot_restore_mirror_cpu EXCLUDE_FROM_ALL tests/test_snapshot_restore_mirror_cpu.cpp)
+    target_include_directories(test_snapshot_restore_mirror_cpu PRIVATE src)
+    target_compile_options(test_snapshot_restore_mirror_cpu PRIVATE -O2 -Wall -Wextra -Werror)
+endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_moe_cpu_cold_cpu.cpp")
     add_executable(test_moe_cpu_cold_cpu EXCLUDE_FROM_ALL tests/test_moe_cpu_cold_cpu.cpp)
     target_include_directories(test_moe_cpu_cold_cpu PRIVATE src)
@@ -292,6 +412,21 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemotron_h_verify_gpu.cpp")
     target_include_directories(test_nemotron_h_verify_gpu PRIVATE src)
     target_compile_options(test_nemotron_h_verify_gpu PRIVATE -O2 -Wall -Wextra)
     target_link_libraries(test_nemotron_h_verify_gpu PRIVATE ze_loader Threads::Threads)
+endif()
+# NemotronH multi-slot kernels against their single-sequence kernels, bit for bit (GPU, kernel dir, random inputs).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemotron_h_slots_ops_gpu.cpp")
+    add_executable(test_nemotron_h_slots_ops_gpu EXCLUDE_FROM_ALL tests/test_nemotron_h_slots_ops_gpu.cpp src/l0_runtime.cpp)
+    target_include_directories(test_nemotron_h_slots_ops_gpu PRIVATE src)
+    target_compile_options(test_nemotron_h_slots_ops_gpu PRIVATE -O2 -Wall -Wextra)
+    target_link_libraries(test_nemotron_h_slots_ops_gpu PRIVATE ze_loader Threads::Threads)
+endif()
+# NemotronH multi-slot decode (prefill_slot / decode_slots) vs serial decode on the real checkpoint (GPU, model dir).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemotron_h_slots_gpu.cpp")
+    add_executable(test_nemotron_h_slots_gpu EXCLUDE_FROM_ALL tests/test_nemotron_h_slots_gpu.cpp src/l0_runtime.cpp
+                   src/nemotron_h_model.cpp src/nemotron_h_verify.cpp src/safetensors.cpp)
+    target_include_directories(test_nemotron_h_slots_gpu PRIVATE src)
+    target_compile_options(test_nemotron_h_slots_gpu PRIVATE -O2 -Wall -Wextra)
+    target_link_libraries(test_nemotron_h_slots_gpu PRIVATE ze_loader Threads::Threads)
 endif()
 foreach(nh_gpu test_nemotron_h_moe_gpu test_nemotron_h_ops_gpu)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${nh_gpu}.cpp")

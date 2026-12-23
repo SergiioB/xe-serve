@@ -84,6 +84,13 @@ inline constexpr bool dense_exl3_prefill_uses_int8(Exl3PrefillDtype policy, int 
 // quality parity (WT2 KL 1.06e-3, code KL 1.41e-3 <= 2e-3 vs exact FP16; greedy 128/128 ndiff=0; C=16 ndiff=0).
 inline constexpr bool kLlamaExl3DpAutoInt8 = true;
 
+// Inkling-2 Auto-policy switches, mirroring the Llama precedent: INT8 L2-strip dense prefill and the
+// i8u8 (per-row-INT8) grouped MoE gate/up prefill are default-ON under --exl3-prefill-dtype auto once
+// their KL gates pass against the exact-FP16 path on a native B70 (rollback: --exl3-prefill-dtype fp16,
+// XE_EXL3_DENSE_STRIP=0 or XE_EXL3_NO_I8U8_GU=1).
+inline constexpr bool kInk2Exl3DpAutoInt8 = true;
+inline constexpr bool kInk2MoeAutoI8u8 = true;
+
 // =========================================================================
 // Exact Super-Tile Merge Along N (for QKV / Gate+Up with Shared suh & bits2)
 // =========================================================================

@@ -673,7 +673,7 @@ void test_source_contracts() {
                 "silent all-slots-protected fallback removed");
         require(eng.find("h_raw_lanes_ = (cold_pipe_ && use_bcs && gpu_repack_ok) ? 2 : 1;") != std::string::npos &&
                     eng.find("h_raw_stage_bytes = h_raw_lane_bytes_ * (uint64_t)h_raw_lanes_;") != std::string::npos &&
-                    eng.find("const int hlane = pipelined ? (cold_pipe_lane_++ & 1) : 0;") != std::string::npos &&
+                    eng.find("pipelined ? (cold_pipe_lane_++ & 1) : 0") != std::string::npos &&
                     eng.find("cold_host_lane_up_ev_[hlane]") != std::string::npos &&
                     eng.find("alloc_cold_ev()") != std::string::npos,
                 "double-buffered pinned host cold-read staging (2 host lanes + BCS upload events)");
@@ -1108,6 +1108,16 @@ void test_warroom_scratch_arena() {
             "batched-decode and per-expert chunk scratch are absent from the Compact arena");
     require(plan.regions[kGabPreTok].bytes == 993024ull,
             "grouped prefill pair tables are sized by M (31030 * 8 * 4, aligned), not kMaxPrefill");
+    auto fp8_geo = geo;
+    fp8_geo.exl3 = false;
+    const Glm5ArenaPlan fp8_plan = glm5_plan_arena(fp8_geo, kBudget);
+    require(fp8_plan.regions[kGabPreAG].bytes == 4194304ull,
+            "FP8 grouped prefill SwiGLU activation slab covers kMoeMaxPairs rows");
+    require(fp8_plan.regions[kGabPreWq].bytes == 8388608ull,
+            "FP8 grouped prefill down-projection slab covers kMoeMaxPairs rows");
+    require(plan.regions[kGabPreAG].bytes == 2097152ull &&
+                plan.regions[kGabPreWq].bytes == 8388608ull,
+            "EXL3 grouped prefill scratch sizes are unchanged");
 
     // With unlimited device memory the whole aliased layout fits one pool.
     const Glm5ArenaPlan full = glm5_plan_arena(geo, (size_t)-1);

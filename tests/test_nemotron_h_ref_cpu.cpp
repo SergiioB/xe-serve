@@ -70,11 +70,11 @@ static void test_norms() {
 
 static void test_relu2_mlp() {
     // up = [[1,-1],[2,0],[-1,0]], x = [3,1] -> up x = [2, 6, -3] -> relu2 = [4, 36, 0];
-    // down = [[1, 0.5, 100]] -> 4 + 18 + 0 = 22. The 100 proves the negative pre-activation contributes nothing.
-    const double up[6] = {1, -1, 2, 0, -1, 0}, down[3] = {1, 0.5, 100}, x[2] = {3, 1};
-    double y[1];
+    // The large third-column weights prove that the negative pre-activation contributes nothing.
+    const double up[6] = {1, -1, 2, 0, -1, 0}, down[6] = {1, 0.5, 100, -1, 1, 100}, x[2] = {3, 1};
+    double y[2];
     relu2_mlp(up, down, x, y, 2, 3);
-    CHECK(y[0] == 22.0, "relu2 mlp %f", y[0]);
+    CHECK(y[0] == 22.0 && y[1] == 32.0, "relu2 mlp %f %f", y[0], y[1]);
     CHECK(relu2(-0.0) == 0.0 && relu2(3.0) == 9.0 && relu2(-2.0) == 0.0, "relu2 scalar");
 }
 

@@ -11,8 +11,10 @@
 //   g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_http_boundary_cpu.cpp src/http_server.cpp src/tokenizer.cpp src/structured_output.cpp -lpthread -o /tmp/t_hb
 //   /tmp/t_hb
 #include "../src/http_server.hpp"
+#include "../src/model_residency.hpp"
 #include "../src/json_mini.hpp"
 #include "../src/sampler.hpp"
+#include "../src/proto_common.hpp"
 #include "http_test_client.hpp"
 
 #include <signal.h>
@@ -65,6 +67,7 @@ struct Backend {
     std::atomic<bool> fail{false};    // throw std::runtime_error instead of generating
     std::atomic<bool> blocked{false};
     std::atomic<int> token_ms{0};     // pause before each token
+    std::atomic<int> cached{0};       // prefix-hit length to report, like an engine cache lookup
     GenerateRequest last;             // copy of the most recent request
     std::vector<int> script;          // token ids to emit instead of `tokens` x id 0 (guarded by mu)
     std::mutex mu;
@@ -74,6 +77,7 @@ struct Backend {
         tokens = 2;
         fail = false;
         token_ms = 0;
+        cached = 0;
         std::lock_guard lock(mu);
         script.clear();
     }
@@ -89,11 +93,19 @@ struct Backend {
         if (fail) throw std::runtime_error("Fail-closed: stub engine failure");
         GenerateStats s;
         s.prompt_tokens = (int)req.prompt_ids.size();
+        s.cached_tokens = std::max(0, std::min(cached.load(), s.prompt_tokens));
+        if (req.cache_read_tokens) req.cache_read_tokens->store(s.cached_tokens, std::memory_order_release);
+        if (s.cached_tokens > 0) {
+            s.prefill_tokens = s.prompt_tokens - s.cached_tokens;
+            s.prefix_result = PrefixCacheResult::Snapshot;
+        }
         const int n = ids.empty() ? tokens.load() : (int)ids.size();
         for (int i = 0; i < n && i < req.max_tokens; ++i) {
             if (token_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(token_ms));
             ++s.completion_tokens;
-            if (!cb(ids.empty() ? 0 : ids[(size_t)i], nullptr)) break;
+            const int token = ids.empty() ? 0 : ids[(size_t)i];
+            const xe2::TokenLogprobInfo report{token, -0.5, {}};
+            if (!cb(token, req.sampling.reports_logprobs() ? &report : nullptr)) break;
         }
         s.finish_reason = s.completion_tokens >= req.max_tokens ? "length" : "stop";
         return s;
@@ -127,6 +139,12 @@ std::string request(int port, std::string_view path, std::string_view json) {
     return c.response();
 }
 
+std::string request_closed(int port, std::string_view path, std::string_view json) {
+    Client c(port);
+    c.send(post(json, path, true));
+    return c.until_closed();
+}
+
 // --- scalar knobs of the wrong JSON type are refused, never replaced by a default ------------------
 
 void test_scalar_types(int port) {
@@ -142,6 +160,11 @@ void test_scalar_types(int port) {
         {"/v1/completions", R"({"prompt":"a","top_p":"0.9"})", "top_p must be a number"},
         {"/v1/completions", R"({"prompt":"a","top_k":true})", "top_k must be a number"},
         {"/v1/completions", R"({"prompt":"a","seed":"7"})", "seed must be a number"},
+        {"/v1/completions", R"({"prompt":"a","x_priority":0})", "x_priority must be"},
+        {"/v1/completions", R"({"prompt":"a","x_priority":-1})", "x_priority must be"},
+        {"/v1/completions", R"({"prompt":"a","x_priority":1e999})", "x_priority must be"},
+        {"/v1/completions", R"({"prompt":"a","x_priority":"urgent"})", "x_priority must be"},
+        {"/v1/completions", R"({"prompt":"a","x_priority":true})", "x_priority must be"},
         {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"a"}],"enable_thinking":"false"})",
          "enable_thinking must be a boolean"},
         {"/v1/chat/completions",
@@ -293,6 +316,48 @@ std::string stream_to_end(int port, std::string_view path, std::string_view json
     return c.until_closed();
 }
 
+void test_stop_logprobs(int port, int think_end, int merged) {
+    auto script = [](std::vector<int> ids) {
+        std::lock_guard lock(g_backend.mu);
+        g_backend.script = std::move(ids);
+    };
+    constexpr auto route = "/v1/completions";
+    constexpr auto body = R"({"prompt":"a","stop":"BC","logprobs":1})";
+    script({'X', 'A', 'B', 'C'});
+    const auto plain = body_of(request(port, route, body));
+    check(has(plain, R"("text":"XA")") && has(plain, R"("tokens":["X","A"])") &&
+          has(plain, R"("text_offset":[0,1])"), "stop prefix is absent from completion logprobs", plain);
+    const auto sse = stream_to_end(port, route, R"({"prompt":"a","stop":"BC","logprobs":1,"stream":true})");
+    check(has(sse, R"("text":"X","finish_reason":null,"logprobs":{"tokens":["X"])") &&
+          has(sse, R"("text":"A","finish_reason":null,"logprobs":{"tokens":["A"])") &&
+          !has(sse, R"("B")") && has(sse, "[DONE]"), "each text delta carries only its own reports", sse);
+
+    // The safe substring of a partially stopped token may be shown. Its ID would disclose the rest.
+    script({'X', merged, 'C'}); // merged = "AB"
+    const auto cut = body_of(request(port, route, body));
+    check(has(cut, R"("text":"XA")") && has(cut, R"("tokens":["X"])") &&
+          has(cut, R"("token_ids":[88])"), "stop inside a token omits its whole report", cut);
+
+    // A non-matching suffix must drain at EOF. The two bytes of é count as one character.
+    script({0xc3, 0xa9, 'B'});
+    const auto eof = body_of(request(port, route, body));
+    check(has(eof, R"("text":"éB")") && has(eof, R"("token_ids":[195,169,66])") &&
+          has(eof, R"("text_offset":[0,1,1])"), "split UTF-8 token reports and pending suffix drain at EOF", eof);
+
+    // A stop in reasoning is ordinary text. The same stop in content must suppress both reports.
+    script({'B', 'C', think_end, 'A', 'B', 'C'});
+    for (bool stream : {false, true}) {
+        const std::string chat = R"({"messages":[{"role":"user","content":"hi"}],"enable_thinking":true,)"
+                                 R"("stop":"BC","logprobs":true,"stream":)" + std::string(stream ? "true}" : "false}");
+        const auto response = stream ? stream_to_end(port, "/v1/chat/completions", chat)
+                                     : request(port, "/v1/chat/completions", chat);
+        for (const char* chosen : {R"("token":"A")", R"("token":"B")", R"("token":"C")"}) {
+            check(has(response, chosen) && response.find(chosen) == response.rfind(chosen),
+                  "chat delivers each visible or reasoning report exactly once", response);
+        }
+    }
+}
+
 JsonVal completed_response(const std::string& stream) {
     constexpr std::string_view event = "event: response.completed\ndata: ";
     const auto start = stream.find(event);
@@ -300,6 +365,64 @@ JsonVal completed_response(const std::string& stream) {
     const auto payload = start + event.size();
     return JsonParser::parse(stream.substr(payload, stream.find('\n', payload) - payload))
         .at("response");
+}
+
+void test_response_token_budget(const Tokenizer& tok) {
+    using History = xe2::responses::ResponseHistory;
+    const auto store = [&](History& h, const std::string& id, History::Clock::time_point now = History::Clock::now()) {
+        auto body = JsonParser::parse(R"({"store":true,"input":"a"})");
+        History::Request req;
+        check(h.resolve(body, req) == History::Error::None, "create a cacheable response");
+        Tokenizer::ChatEncoding encoding;
+        Tokenizer::ChatReuse reuse{nullptr, &encoding};
+        tok.encode_chat("qwen4", {{"user", "a"}}, ChatTemplateOptions{}, &reuse);
+        h.stage_tokens(req, std::move(encoding), 0);
+        check(h.remember(id, std::move(req), {}, now), "cache pressure does not prevent retention");
+    };
+    History probe({.token_cache_bytes = 1 << 20});
+    store(probe, "probe");
+    const auto one = probe.stats().token_cache_bytes;
+    check(one > 0, "test encoding consumes space");
+
+    History h({.responses = 2, .token_cache_bytes = one});
+    store(h, "first");
+    store(h, "second");
+    auto read = [&](const std::string& id) {
+        auto body = JsonParser::parse(R"({"input":"a","previous_response_id":)" + json_escape(id) + "}");
+        History::Request req;
+        check(h.resolve(body, req) == History::Error::None, "cached or uncached response ID remains valid");
+        return req;
+    };
+    check(!read("first").prior_tokens, "only the oldest encoding was dropped");
+    {
+        auto pinned = read("second");
+        store(h, "third");
+        store(h, "fourth");
+        check(pinned.prior_tokens && !read("fourth").prior_tokens && h.stats().token_cache_bytes == one,
+              "an in-flight reader keeps its charge even after ID eviction");
+    }
+    check(h.stats().token_cache_bytes == 0, "the last reader releases the token cache lease");
+
+    // Let stats() itself expire both entries. A lookup before the first
+    // scrape would mask a stale charge for the entry without a reader.
+    const auto ttl = std::chrono::seconds(1);
+    const auto start = History::Clock::now();
+    History expiring({.ttl = ttl, .token_cache_bytes = 2 * one});
+    store(expiring, "held", start);
+    store(expiring, "free", start);
+    {
+        History::Request reader;
+        auto body = JsonParser::parse(R"({"input":"a","previous_response_id":"held"})");
+        check(expiring.resolve(body, reader, start) == History::Error::None && reader.prior_tokens,
+              "reader pins one of the two encodings");
+        check(expiring.stats(start).token_cache_bytes == 2 * one, "both encodings are charged before TTL");
+        const auto first = expiring.stats(start + ttl);
+        check(first.entries == 0 && first.expirations == 2 && first.token_cache_bytes == one,
+              "the first scrape after TTL charges only the pinned encoding");
+    }
+    check(expiring.stats(start + ttl).token_cache_bytes == 0, "expired encoding released by last reader");
+    store(expiring, "unheld", start + ttl);
+    check(expiring.stats(start + 2 * ttl).token_cache_bytes == 0, "TTL clears an unpinned charge on the first scrape");
 }
 
 void test_responses_continuation(int port) {
@@ -362,7 +485,8 @@ void test_responses_expiration(int port) {
     check(status_of(expired) == "HTTP/1.1 404 Not Found" &&
               header_of(expired, "Content-Type").starts_with("application/json") &&
               has(body_of(expired), "previous_response_not_found") &&
-              metric(port, "xe_serve_response_history_expirations_total") == 1.0,
+              metric(port, "xe_serve_response_history_expirations_total") == 1.0 &&
+              metric(port, "xe_serve_response_token_cache_bytes") == 0.0,
           "expired IDs fail before SSE and increment TTL metrics", expired);
 }
 
@@ -445,6 +569,75 @@ void test_backend_failure(int port) {
     check(metric(port, "xe_serve_requests_failed_total") == 5.0, "a successful request does not count as a failure");
 }
 
+// --- Anthropic cache_control breakpoints and truthful cache usage ------------------------------------------
+
+int json_int_value(const std::string& text, const std::string& key) {
+    const size_t at = text.find(key);
+    if (at == std::string::npos) return -1;
+    const size_t colon = text.find(':', at + key.size());
+    return colon == std::string::npos ? -1 : std::atoi(text.c_str() + colon + 1);
+}
+
+void test_anthropic_cache_control_boundary(int port) {
+    g_backend.tokens = 1;
+    const std::string turn1 = R"({"max_tokens":2,"system":[{"type":"text","text":"static system","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"turn one"},{"role":"assistant","content":"working"},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"result","cache_control":{"type":"ephemeral"}}]}]})";
+    const std::string turn2 = R"({"max_tokens":2,"system":[{"type":"text","text":"static system","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"turn one"},{"role":"assistant","content":"working"},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"result","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":"continuing"},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"new result","cache_control":{"type":"ephemeral"}}]}]})";
+    check(status_of(request(port, "/v1/messages", turn1)) == "HTTP/1.1 200 OK", "Anthropic cache turn 1 succeeds");
+    int split1 = 0;
+    {
+        std::lock_guard lock(g_backend.mu);
+        split1 = g_backend.last.system_prefix_tokens;
+    }
+    check(status_of(request(port, "/v1/messages", turn2)) == "HTTP/1.1 200 OK", "Anthropic cache turn 2 succeeds");
+    int split2 = 0;
+    {
+        std::lock_guard lock(g_backend.mu);
+        split2 = g_backend.last.system_prefix_tokens;
+    }
+    check(split1 > 0 && split1 == split2,
+          "breakpoint #0 pins the same engine split boundary across agentic turns",
+          std::to_string(split1) + " vs " + std::to_string(split2));
+
+    const std::string tools_only = R"({"max_tokens":2,"tools":[{"name":"lookup","input_schema":{"type":"object","properties":{"q":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"turn one"}]})";
+    check(status_of(request(port, "/v1/messages", tools_only)) == "HTTP/1.1 200 OK", "Anthropic tools-only cache request succeeds");
+    {
+        std::lock_guard lock(g_backend.mu);
+        check(g_backend.last.system_prefix_tokens > 0,
+              "cache_control inside tools[] produces a nonzero tools-prefix split boundary",
+              std::to_string(g_backend.last.system_prefix_tokens));
+    }
+
+    g_backend.cached = 1;
+    const std::string stream = stream_to_end(port, "/v1/messages",
+        R"({"max_tokens":2,"stream":true,"system":[{"type":"text","text":"static system","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"turn one"}]})");
+    const size_t start_at = stream.find("event: message_start");
+    const size_t block_at = stream.find("content_block_start");
+    check(start_at != std::string::npos && block_at != std::string::npos && start_at < block_at,
+          "Anthropic message_start precedes the first content block", stream);
+    const size_t start_end = stream.find("\n\n", start_at);
+    const std::string start_event = stream.substr(start_at, start_end == std::string::npos ? std::string::npos : start_end - start_at);
+    check(json_int_value(start_event, "cache_read_input_tokens") == 1,
+          "Anthropic message_start reports the resolved nonzero cache read", start_event);
+    check(json_int_value(start_event, "cache_creation_input_tokens") > 0,
+          "Anthropic message_start reports cache creation at the explicit breakpoint", start_event);
+    const size_t delta_at = stream.find("event: message_delta");
+    check(delta_at != std::string::npos &&
+              json_int_value(stream.substr(delta_at), "cache_read_input_tokens") == 1,
+          "Anthropic streaming final usage keeps the nonzero cache read", stream);
+
+    const auto plain = request(port, "/v1/messages",
+        R"({"max_tokens":2,"system":[{"type":"text","text":"static system","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"turn one"}]})");
+    check(json_int_value(plain, "cache_read_input_tokens") == 1 &&
+              json_int_value(plain, "cache_creation_input_tokens") > 0,
+          "Anthropic non-streaming usage reports nonzero cache read and creation", plain);
+
+    const auto implicit = request(port, "/v1/messages",
+        R"({"max_tokens":2,"system":[{"type":"text","text":"static system"}],"messages":[{"role":"user","content":"turn one"}]})");
+    check(json_int_value(implicit, "cache_read_input_tokens") == 0 &&
+              json_int_value(implicit, "cache_creation_input_tokens") == 0,
+          "ordinary engine prefix reuse is not reported without explicit cache_control", implicit);
+}
+
 // --- temperature and top_p outside their documented range are refused, not clamped -------------------------
 
 void test_sampling_ranges(int port) {
@@ -516,6 +709,40 @@ void test_sampling_ranges(int port) {
     check(g_backend.last.sampling.temperature == 2.0f, "temperature 2 reaches the backend unchanged");
 }
 
+
+void test_logit_bias(int port) {
+    const struct { const char* path; const char* prefix; } routes[] = {
+        {"/v1/completions", R"({"prompt":"a")"},
+        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"a"}])"},
+        {"/v1/responses", R"({"input":"a")"},
+    };
+    const std::vector<std::pair<int32_t, float>> expected{{0, -100.f}, {1, 0.5f}, {2, 100.f}};
+    for (const auto& route : routes) {
+        const auto prefix = std::string(route.prefix) + ",\"logit_bias\":";
+        for (const char* value : {"null", "{}", R"({"2":100,"0":-100,"1":0.5})"}) {
+            const auto response = request(port, route.path, prefix + value + "}");
+            std::lock_guard lock(g_backend.mu);
+            const auto& bias = g_backend.last.sampling.logit_bias;
+            check(has(status_of(response), " 200 ") && (std::string_view(value).size() <= 4 ? bias.empty() : bias == expected),
+                  std::string(route.path) + " forwards sorted logit_bias", response);
+        }
+        const int before = g_backend.calls;
+        for (const char* value : {"[]", "1", "true", R"({"":1})", R"({"-1":1})", R"({"+1":1})", R"({"01":2})",
+                                  R"({"1x":1})", R"({" 1":1})", R"({"1.0":1})", R"({"3":2})", R"({"4294967296":0})",
+                                  R"({"0":100.0000001})", R"({"0":-100.0000001})", R"({"0":1e999})", R"({"0":NaN})",
+                                  R"({"0":"1"})", R"({"0":true})", R"({"0":null})"}) {
+            const auto r = request(port, route.path, prefix + value + ",\"stream\":true}");
+            check(has(status_of(r), " 400 ") && !has(r, "text/event-stream"),
+                  std::string(route.path) + " rejects invalid logit_bias " + value, r);
+        }
+        check(g_backend.calls == before, "invalid logit_bias never reached generation");
+    }
+    std::string many = R"({"prompt":"a","logit_bias":{)";
+    for (int i = 0; i <= 1024; ++i) many += (i ? ",\"" : "\"") + std::to_string(i) + "\":0";
+    const auto r = request(port, "/v1/completions", many + "}}");
+    check(has(status_of(r), " 400 ") && has(r, "1024"), "reject logit_bias above 1024 entries", r);
+}
+
 void test_penalty_window(int port) {
     const struct { const char* path; const char* body_prefix; bool stream; } routes[] = {
         {"/v1/completions", R"({"prompt":"a")", false},
@@ -555,6 +782,17 @@ void test_penalty_window(int port) {
     check(status_of(messages) == "HTTP/1.1 400 Bad Request" &&
               has(messages, "penalty_last_n is only supported on OpenAI-compatible endpoints"),
           "Messages rejects the OpenAI-compatible request override", messages);
+
+    for (const auto& route : {std::pair{"/v1/responses", R"({"input":"a")"},
+                              std::pair{"/v1/messages", R"({"max_tokens":3,"messages":[{"role":"user","content":"a"}])"}}) {
+        const auto response = request(port, route.first, std::string(route.second) +
+            R"(,"repetition_guard":true,"repetition_guard_window":32,"max_generation_seconds":1.5})");
+        std::lock_guard lock(g_backend.mu);
+        const auto& sampling = g_backend.last.sampling;
+        check(status_of(response) == "HTTP/1.1 200 OK" && sampling.repetition_guard &&
+                  sampling.repetition_guard_window == 32 && sampling.max_generation_seconds == 1.5f,
+              std::string(route.first) + " forwards per-request generation limits", response);
+    }
 }
 
 // --- everything that can fail fast fails before the 200 header of a stream ---------------------------------
@@ -878,41 +1116,21 @@ void test_http_topk_model_card_inheritance(int port) {
     }
 }
 
-// --- NemotronH (model_family nemotron_h): no tool calling, <think> reasoning, thinking budget ids -------
-// The engine serves one sequence (src/main.cpp); what the HTTP layer decides for this family is checked here
+// --- NemotronH (nemotron_h / nemotron_h_cascade3): XML tool calling, <think> reasoning, thinking budget ids -------
+// The engine serves one sequence (src/main.cpp); what the HTTP layer decides for both variants is checked here
 // with a byte-level test tokenizer that carries the template's control tokens.
 
-struct NemotronIds { int im_start, im_end, think, think_end; };
+struct NemotronIds { int im_start, im_end, think, think_end, tool_call, tool_call_end, tool_resp, tool_resp_end; };
 
-void test_nemotron_h(int port, const Tokenizer& tok, NemotronIds id) {
-    const std::string tool = R"([{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{}}}}])";
-    const struct { const char* path; std::string body; const char* message; } bad[] = {
-        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"tools":)" + tool + "}", "unavailable for model family 'nemotron_h'"},
-        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"stream":true,"tools":)" + tool + "}", "unavailable for model family 'nemotron_h'"},
-        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"tool_choice":"required","tools":)" + tool + "}", "unavailable for model family 'nemotron_h'"},
-        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"},{"role":"tool","tool_call_id":"a","content":"1"}]})",
-         "unavailable for model family 'nemotron_h'"},
-        {"/v1/chat/completions",
-         R"({"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"","tool_calls":[{"id":"a","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"user","content":"ok"}],"stream":true})",
-         "unavailable for model family 'nemotron_h'"},
-        {"/v1/messages", R"({"max_tokens":3,"stream":true,"tools":[{"name":"f","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]})", "unavailable for model family 'nemotron_h'"},
-        {"/v1/responses", R"({"input":"hi","stream":true,"tools":[{"type":"function","name":"f","parameters":{"type":"object"}}]})", "unavailable for model family 'nemotron_h'"},
-    };
-    for (const auto& c : bad) {
-        const auto r = request(port, c.path, c.body);
-        check(status_of(r) == "HTTP/1.1 400 Bad Request", "nemotron_h: 400 for " + c.body, status_of(r));
-        check(!has(header_of(r, "Content-Type"), "event-stream"), "nemotron_h: the refusal is not a stream: " + c.body, r);
-        check(has(body_of(r), c.message), std::string("nemotron_h: message '") + c.message + "' for " + c.body, body_of(r));
-    }
-    check(g_backend.calls == 0, "nemotron_h: a refused tool request never reaches the backend");
-
+void test_nemotron_h(int port, const Tokenizer& tok, NemotronIds id, bool is_cascade3) {
+    const std::string fam = is_cascade3 ? "nemotron_h_cascade3" : "nemotron_h";
     Client caps(port);
     caps.send("GET /v1/capabilities HTTP/1.1\r\nHost: localhost\r\n\r\n");
     const auto cap = body_of(caps.response());
-    check(has(cap, "\"tools\":false") && has(cap, "\"reasoning\":true") && has(cap, "\"family\":\"nemotron_h\""),
-          "nemotron_h: capabilities say reasoning without tools", cap);
+    check(has(cap, "\"tools\":true") && has(cap, "\"reasoning\":true") && has(cap, "\"family\":\"" + fam + "\""),
+          fam + ": capabilities say reasoning with tools", cap);
 
-    // Thinking on: the prompt ends "<|im_start|>assistant\n<think>\n" and generation starts inside the block; the
+    // Thinking on: Nano ends "<think>\n", Cascade-3 ends "<think>"; generation starts inside the block; the
     // text up to </think> is reasoning, the rest is content. Stream and plain bodies carry the same split.
     const std::vector<int> a = tok.encode("a", false);
     {
@@ -921,26 +1139,31 @@ void test_nemotron_h(int port, const Tokenizer& tok, NemotronIds id) {
     }
     const std::string on = R"({"messages":[{"role":"system","content":"s"},{"role":"user","content":"hi"}],"enable_thinking":true,"thinking_token_budget":4)";
     const auto plain = request(port, "/v1/chat/completions", on + "}");
-    check(status_of(plain) == "HTTP/1.1 200 OK", "nemotron_h: thinking chat is served", plain);
+    check(status_of(plain) == "HTTP/1.1 200 OK", fam + ": thinking chat is served", plain);
     check(has(body_of(plain), R"("reasoning_content":"a")") && has(body_of(plain), R"("content":"aa")"),
-          "nemotron_h: </think> splits reasoning from content", body_of(plain));
+          fam + ": </think> splits reasoning from content", body_of(plain));
     {
         std::lock_guard lock(g_backend.mu);
         const auto& p = g_backend.last.prompt_ids;
         const std::vector<int> nl = tok.encode("\n", false);
-        check(p.size() > 3 && p[0] == id.im_start && p[p.size() - 2] == id.think && p.back() == nl[0],
-              "nemotron_h: the prompt starts with <|im_start|> and ends with the open <think>\\n");
+        if (is_cascade3) {
+            check(p.size() > 2 && p[0] == id.im_start && p.back() == id.think,
+                  fam + ": the prompt starts with <|im_start|> and ends with open <think>");
+        } else {
+            check(p.size() > 3 && p[0] == id.im_start && p[p.size() - 2] == id.think && p.back() == nl[0],
+                  fam + ": the prompt starts with <|im_start|> and ends with the open <think>\\n");
+        }
         const xe2::ThinkingBudget& tb = g_backend.last.thinking_budget;
         xe2::ThinkingBudget closed = tb;
         closed.on_token(id.think_end);
         check(tb.phase() == xe2::ThinkingBudget::Phase::InThink && tb.budget() == 4 &&
                   tb.forced_close_token() == id.think_end && g_backend.last.thinking_close_id == id.think_end &&
                   closed.phase() == xe2::ThinkingBudget::Phase::Closed,
-              "nemotron_h: the backend gets the budget, starts inside <think> and closes at </think>");
+              fam + ": the backend gets the budget, starts inside <think> and closes at </think>");
     }
     const auto streamed = stream_to_end(port, "/v1/chat/completions", on + R"(,"stream":true})");
     check(has(streamed, R"("reasoning_content":"a")") && has(streamed, R"("content":"a")") && has(streamed, "[DONE]"),
-          "nemotron_h: the stream carries the same split", streamed);
+          fam + ": the stream carries the same split", streamed);
 
     // Thinking off: the prompt closes an empty block ("<think></think>"); generation is content only.
     {
@@ -948,15 +1171,64 @@ void test_nemotron_h(int port, const Tokenizer& tok, NemotronIds id) {
         g_backend.script = {a[0], a[0]};
     }
     const auto off = request(port, "/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"enable_thinking":false})");
-    check(has(body_of(off), R"("content":"aa")") && !has(body_of(off), "reasoning_content\":\"a"), "nemotron_h: thinking off is content", body_of(off));
+    check(has(body_of(off), R"("content":"aa")") && !has(body_of(off), "reasoning_content\":\"a"), fam + ": thinking off is content", body_of(off));
     {
         std::lock_guard lock(g_backend.mu);
         const auto& p = g_backend.last.prompt_ids;
         check(p.size() > 2 && p[p.size() - 2] == id.think && p.back() == id.think_end &&
                   g_backend.last.thinking_budget.phase() != xe2::ThinkingBudget::Phase::InThink,
-              "nemotron_h: thinking off ends the prompt with <think></think>");
+              fam + ": thinking off ends the prompt with <think></think>");
     }
-    check(metric(port, "xe_serve_requests_failed_total") == 0.0, "nemotron_h: nothing counted as a backend failure");
+
+    // XML tool calling across OpenAI Chat, Anthropic /v1/messages, and OpenAI /v1/responses (streaming & non-streaming).
+    const std::string call_txt = "\n<function=f>\n<parameter=x>\n1\n</parameter>\n</function>\n";
+    std::vector<int> call_script = {a[0], id.think_end, id.tool_call};
+    const auto body_ids = tok.encode(call_txt, false);
+    call_script.insert(call_script.end(), body_ids.begin(), body_ids.end());
+    call_script.push_back(id.tool_call_end);
+    const std::string tool_spec =
+        R"([{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}}}])";
+    const struct { const char* path; std::string body; const char* want_name; const char* want_arg; bool stream; } tc_cases[] = {
+        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"tools":)" + tool_spec + "}",
+         R"("name":"f")", R"(\"x\":1)", false},
+        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"stream":true,"tools":)" + tool_spec + "}",
+         R"("name":"f")", R"(\"x\":1)", true},
+        {"/v1/messages", R"({"max_tokens":128,"tools":[{"name":"f","input_schema":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}}],"messages":[{"role":"user","content":"hi"}]})",
+         R"("name":"f")", R"("x":1)", false},
+        {"/v1/messages", R"({"max_tokens":128,"stream":true,"tools":[{"name":"f","input_schema":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}}],"messages":[{"role":"user","content":"hi"}]})",
+         R"("name":"f")", R"(\"x\":1)", true},
+        {"/v1/responses", R"({"input":"hi","tools":[{"type":"function","name":"f","parameters":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}}]})",
+         R"("name":"f")", R"(\"x\":1)", false},
+        {"/v1/responses", R"({"input":"hi","stream":true,"tools":[{"type":"function","name":"f","parameters":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}}]})",
+         R"("name":"f")", R"(\"x\":1)", true},
+    };
+    for (const auto& c : tc_cases) {
+        {
+            std::lock_guard lock(g_backend.mu);
+            g_backend.script = call_script;
+        }
+        const std::string resp = c.stream ? stream_to_end(port, c.path, c.body) : request(port, c.path, c.body);
+        if (!c.stream) {
+            check(status_of(resp) == "HTTP/1.1 200 OK", fam + ": tool call 200 for " + c.path, resp);
+        }
+        check(has(resp, c.want_name) && has(resp, c.want_arg),
+              fam + ": XML <tool_call> parsed on " + std::string(c.path) + (c.stream ? " (stream)" : " (plain)"), resp);
+    }
+
+    // tool_choice="function" with thinking off prefills "<tool_call>\n<function=f>\n" and completes cleanly.
+    {
+        std::vector<int> cont = tok.encode("<parameter=x>\n7\n</parameter>\n</function>\n", false);
+        cont.push_back(id.tool_call_end);
+        std::lock_guard lock(g_backend.mu);
+        g_backend.script = cont;
+    }
+    const auto forced = request(
+        port, "/v1/chat/completions",
+        R"({"messages":[{"role":"user","content":"hi"}],"enable_thinking":false,"tools":)" + tool_spec +
+            R"(,"tool_choice":{"type":"function","function":{"name":"f"}}})");
+    check(status_of(forced) == "HTTP/1.1 200 OK" && has(body_of(forced), R"("name":"f")") && has(body_of(forced), R"(\"x\":7)"),
+          fam + ": forced tool_choice prefill completes XML tool call", forced);
+    check(metric(port, "xe_serve_requests_failed_total") == 0.0, fam + ": nothing counted as a backend failure");
 }
 
 // --- a thinking budget is applied or refused before any header, never ignored ------------------------
@@ -1024,6 +1296,153 @@ void test_thinking_budget_applied(int port) {
           "no budget field: the backend's budget stays disabled");
 }
 
+void test_model_residency(const Tokenizer& tok) {
+    const std::string secret(32, 'x');
+    ModelResidency::validate(secret, "127.0.0.1", true);
+    auto invalid = [](std::string key, std::string host, bool supported) {
+        try { ModelResidency::validate(key, host, supported); }
+        catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    check(invalid("short", "127.0.0.1", true) && invalid(secret, "0.0.0.0", true) &&
+          invalid(secret, "127.0.0.1", false), "invalid opt-in rejected");
+    with_server(tok, {}, [](int port) {
+        check(has(status_of(request(port, "/v1/unload", "{}")), " 404 "), "disabled by default");
+    });
+    ModelResidency repeat(secret, [](ModelResidency* owner) { return owner->publish({}, {}); });
+    for (int cycle = 0; cycle < 20; ++cycle) {
+        check(repeat.change(true) == 200, "repeated load");
+        {
+            ModelResidency::Lease lease(&repeat);
+            check(lease && repeat.change(false) == 409, "active lease prevents unload");
+        }
+        check(repeat.change(false) == 200, "repeated unload");
+    }
+    ModelResidency dirty(secret, [](ModelResidency* owner) {
+        owner->track_release();
+        return 1;
+    });
+    check(dirty.change(true) == 503 && std::string(dirty.status()) == "failed", "dirty rollback prevents retry");
+
+    HttpServerConfig cfg;
+    cfg.port = test_port();
+    cfg.model_id = "stub";
+    cfg.model_family = "qwen4";
+    cfg.default_thinking = false;
+    g_backend.reset();
+    std::atomic<int> loads{0}, releases{0};
+    std::atomic<bool> pause{true}, hold_teardown{true};
+    ModelResidency model(secret, [&](ModelResidency* owner) {
+        const int generation = ++loads;
+        if (generation == 2) throw std::runtime_error("injected reload failure");
+        auto* released = owner->track_release();
+        if (generation == 3) pause.wait(true);
+        auto live = cfg;
+        live.kv_pool_exhausted = [&] { return uint64_t(generation); };
+        live.vram_bytes = [&] { return uint64_t(generation) << 30; };
+        const int rc = owner->publish(std::move(live), [](const GenerateRequest& req, TokenCallback cb) {
+            return g_backend.run(req, cb);
+        });
+        if (generation == 1) hold_teardown.wait(true);
+        *released = generation == 1;
+        ++releases;
+        return rc;
+    });
+    assert(model.change(true) == 200);
+    auto listener = model.listener();
+    int exit_code = -1;
+    std::thread server([&] { exit_code = run_openai_http_server(listener, tok, {}, &model); });
+    auto control = [&](std::string_view path, std::string extra = "", std::string body = "{}") {
+        Client c(cfg.port);
+        auto wire = post(body, path);
+        wire.insert(wire.find("Content-Length:"), extra + "X-XE-Residency-Key: " + model.key + "\r\n");
+        c.send(wire);
+        return c.response();
+    };
+    check(has(status_of(request(cfg.port, "/v1/unload", "{}")), " 403 "), "control requires a key");
+    check(has(status_of(control("/v1/unload", "Origin: null\r\n")), " 403 "), "browser control refused");
+
+    auto state = [&](std::string headers = "") {
+        Client c(cfg.port);
+        c.send("GET /v1/residency HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n" + headers +
+               "X-XE-Residency-Key: " + secret + "\r\n\r\n");
+        return c.response();
+    };
+    check(has(status_of(state("Origin: null\r\n")), " 403 "), "browser probe refused");
+    check(has(status_of(control("/v1/unload?model=x")), " 400 "), "query rejected");
+    check(has(status_of(control("/v1/unload", "", R"({"model":"x"})")), " 400 "), "body rejected");
+    check(has(status_of(control("/v1/unload", "X-XE-Residency-Key: x\r\n")), " 400 "), "duplicate key rejected");
+    check(has(status_of(control("/v1/residency")), " 405 "), "wrong method rejected");
+    g_backend.blocked = true;
+    const auto generate = [&] { return request_closed(cfg.port, "/v1/completions", R"({"prompt":"a","max_tokens":2})"); };
+    std::string first;
+    std::jthread active([&] { first = stream_to_end(cfg.port, "/v1/completions", R"({"prompt":"a","stream":true})"); });
+    for (int attempt = 0; g_backend.calls == 0 && attempt < 400; ++attempt)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    check(has(status_of(control("/v1/unload")), " 409 "), "active generation keeps its model");
+    g_backend.blocked = false;
+    g_backend.blocked.notify_all();
+    active.join();
+    check(has(status_of(first), " 200 "), "active generation completes");
+    const auto saved = completed_response(stream_to_end(cfg.port, "/v1/responses",
+        R"({"input":"a","stream":true,"store":true})"));
+    const auto tokens = metric(cfg.port, "xe_serve_generation_tokens_total");
+    std::string unloaded;
+    std::jthread unloading([&] { unloaded = control("/v1/unload"); });
+    for (int attempt = 0; std::string(model.status()) != "unloading" && attempt < 400; ++attempt)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    check(has(body_of(state()), "unloading") && releases == 0, "teardown remains visible until confirmed");
+    check(has(status_of(control("/v1/load")), " 409 "), "reload cannot race teardown");
+    hold_teardown = false;
+    hold_teardown.notify_all();
+    unloading.join();
+    check(has(body_of(unloaded), "sleeping") && releases == 1, "release acknowledged after teardown");
+    check(has(status_of(control("/v1/unload")), " 200 ") && releases == 1, "idempotent unload");
+    check(has(status_of(generate()), " 503 ") && g_backend.calls == 2, "sleeping refuses inference");
+    check(has(status_of(request(cfg.port, "/tokenize", R"({"prompt":"a"})")), " 200 "), "tokenizer survives unload");
+    check(metric(cfg.port, "xe_serve_kv_pool_exhausted_total") == 1, "sleep retains counters");
+    check(has(status_of(control("/v1/load")), " 503 "), "reload failure reported");
+    check(has(status_of(generate()), " 503 "), "failed reload leaves inference unavailable");
+    std::string result;
+    std::jthread loading([&] { result = control("/v1/load"); });
+    for (int attempt = 0; loads < 3 && attempt < 400; ++attempt)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    check(has(body_of(state()), "loading"), "status remains available during load");
+    check(has(status_of(control("/v1/unload")), " 409 "), "transition excludes competing unload");
+    check(has(status_of(generate()), " 503 "), "loading refuses inference");
+    pause = false;
+    pause.notify_all();
+    loading.join();
+    check(has(body_of(result), "loaded"), "reload retry succeeds");
+    check(tokens > 0 && metric(cfg.port, "xe_serve_generation_tokens_total") == tokens &&
+          metric(cfg.port, "xe_serve_kv_pool_exhausted_total") == 4, "HTTP and scheduler counters survive reload");
+    const auto next = completed_response(stream_to_end(cfg.port, "/v1/responses",
+        R"({"input":"a","stream":true,"previous_response_id":)" + json_escape(saved.at("id").str) + "}"));
+    check(next.at("previous_response_id").str == saved.at("id").str, "Responses history survives reload");
+    check(has(status_of(control("/v1/load")), " 200 ") && loads == 3, "idempotent load");
+    Client probe(cfg.port);
+    probe.send(health);
+    check(has(body_of(probe.response()), R"("vram_gib":3.00)"), "health uses the current model callbacks");
+    check(has(status_of(generate()), " 200 "), "inference after reload");
+    check(has(status_of(control("/v1/unload")), " 503 ") && has(body_of(state()), "failed"),
+          "unconfirmed release fails closed");
+    check(has(status_of(control("/v1/load")), " 503 ") && loads == 3, "unsafe reload refused");
+    assert(::kill(getpid(), SIGINT) == 0);
+    server.join();
+    check(exit_code == 0, "residency server exits cleanly");
+
+    listener.api_key = "api";
+    listener.port = cfg.port = test_port();
+    std::thread secured([&] { exit_code = run_openai_http_server(listener, tok, {}, &model); });
+    check(has(status_of(state()), " 401 "), "controller key alone insufficient");
+    check(has(status_of(state("Authorization: Bearer api\r\n")), " 200 "), "both keys accepted");
+    Client api(cfg.port);
+    api.send("GET /v1/residency HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer api\r\n\r\n");
+    check(has(status_of(api.response()), " 403 "), "API key alone insufficient");
+    assert(::kill(getpid(), SIGINT) == 0);
+    secured.join();
+}
+
 } // namespace
 
 int main() {
@@ -1033,6 +1452,7 @@ int main() {
     Tokenizer tok;
     assert(tok.load(temp.string()));
     std::filesystem::remove_all(temp);
+    test_model_residency(tok);
 
     with_server(tok, HttpServerConfig{}, [](int port) {
         test_scalar_types(port);
@@ -1046,6 +1466,8 @@ int main() {
         test_backend_failure(port);
         g_backend.reset();
         test_sampling_ranges(port);
+        g_backend.reset();
+        test_logit_bias(port);
     });
 
     {
@@ -1053,10 +1475,22 @@ int main() {
         cfg.default_sampling.penalty_last_n = 64;
         with_server(tok, cfg, test_penalty_window);
     }
-    with_server(tok, HttpServerConfig{}, test_responses_continuation);
+    test_response_token_budget(tok);
+    for (size_t budget : {0, 1, 1 << 20}) {
+        HttpServerConfig cfg;
+        cfg.response_history.token_cache_bytes = budget;
+        with_server(tok, cfg, [&](int port) {
+            test_responses_continuation(port);
+            const auto used = metric(port, "xe_serve_response_token_cache_bytes");
+            const auto reused = metric(port, "xe_serve_response_token_cache_reused_tokens_total");
+            check(used <= budget && (budget > 1 ? used > 0 && reused > 0 : used == 0 && reused == 0),
+                  "read-only continuation reuses tokens only when the encoding fits");
+        });
+    }
     {
         HttpServerConfig cfg;
         cfg.response_history.ttl = std::chrono::seconds(1);
+        cfg.response_history.token_cache_bytes = 1 << 20;
         with_server(tok, cfg, test_responses_expiration);
     }
     {
@@ -1132,9 +1566,12 @@ int main() {
             if (u == "\"" || u == "\\") u = "\\" + u;
             add_vocab(u);
         }
+        const int merged = add_vocab("AB");
         NemotronIds id{};
         for (auto [name, slot] : {std::pair<const char*, int*>{"<|im_start|>", &id.im_start}, {"<|im_end|>", &id.im_end},
-                                  {"<think>", &id.think}, {"</think>", &id.think_end}}) {
+                                  {"<think>", &id.think}, {"</think>", &id.think_end},
+                                  {"<tool_call>", &id.tool_call}, {"</tool_call>", &id.tool_call_end},
+                                  {"<tool_response>", &id.tool_resp}, {"</tool_response>", &id.tool_resp_end}}) {
             *slot = add_vocab(name);
             added += (added.empty() ? "" : ",") + std::string(R"({"id":)") + std::to_string(*slot) + R"(,"content":")" + name +
                      R"(","special":false})";
@@ -1144,10 +1581,24 @@ int main() {
         Tokenizer nh;
         assert(nh.load(dir.string()));
         std::filesystem::remove_all(dir);
-        HttpServerConfig cfg;
-        cfg.model_family = "nemotron_h";
-        cfg.thinking_budget_enforced = true; // as the NemotronH serve path in src/main.cpp
-        with_server(nh, cfg, [&](int port) { test_nemotron_h(port, nh, id); });
+        for (bool is_cascade3 : {false, true}) {
+            HttpServerConfig cfg;
+            cfg.model_family = is_cascade3 ? "nemotron_h_cascade3" : "nemotron_h";
+            cfg.thinking_budget_enforced = true; // as the NemotronH serve path in src/main.cpp
+            with_server(nh, cfg, [&](int port) {
+                test_nemotron_h(port, nh, id, is_cascade3);
+                if (!is_cascade3) {
+                    g_backend.reset();
+                    test_stop_logprobs(port, id.think_end, merged);
+                }
+            });
+        }
+        {
+            HttpServerConfig cfg;
+            cfg.model_family = "nemotron_h";
+            cfg.prefix_cache = true;
+            with_server(nh, cfg, test_anthropic_cache_control_boundary);
+        }
     }
 
     {
@@ -1356,6 +1807,37 @@ int main() {
                   "compact_threshold=0 omits X-Xe-Compact-Recommended on in-budget requests", r);
         });
     }
+
+
+    // x_priority is an opt-in scheduling hint: named values reach every protocol's GenerateRequest,
+    // numeric values are clamped, and omitted/null keeps the ordinary 1.0 weight.
+    with_server(tok, HttpServerConfig{}, [](int port) {
+        auto last_priority = [&] {
+            std::lock_guard lock(g_backend.mu);
+            return g_backend.last.priority_weight;
+        };
+        const std::string chat = R"({"messages":[{"role":"user","content":"a"}],"max_tokens":1,"x_priority":"interactive"})";
+        check(has(status_of(request(port, "/v1/chat/completions", chat)), " 200 "), "x_priority chat accepted");
+        check(last_priority() == 4.0, "x_priority interactive propagates as 4.0", std::to_string(last_priority()));
+        const std::string completion = R"({"prompt":"a","max_tokens":1,"x_priority":"background"})";
+        check(has(status_of(request(port, "/v1/completions", completion)), " 200 "), "x_priority completion accepted");
+        check(last_priority() == 0.25, "x_priority background propagates as 0.25", std::to_string(last_priority()));
+        const std::string numeric = R"({"prompt":"a","max_tokens":1,"x_priority":2.5})";
+        check(has(status_of(request(port, "/v1/completions", numeric)), " 200 "), "x_priority numeric accepted");
+        check(last_priority() == 2.5, "x_priority numeric propagates unchanged", std::to_string(last_priority()));
+        const std::string clamped = R"({"prompt":"a","max_tokens":1,"x_priority":1e99})";
+        check(has(status_of(request(port, "/v1/completions", clamped)), " 200 "), "x_priority finite huge accepted and clamped");
+        check(last_priority() == xe2::proto::kMaxRequestPriorityWeight, "x_priority huge clamps cleanly", std::to_string(last_priority()));
+        const std::string msg = R"({"max_tokens":1,"x_priority":"high","messages":[{"role":"user","content":"a"}]})";
+        check(has(status_of(request(port, "/v1/messages", msg)), " 200 "), "x_priority Messages accepted");
+        check(last_priority() == 4.0, "x_priority propagates through Messages translation", std::to_string(last_priority()));
+        const std::string resp = R"({"input":"a","max_output_tokens":1,"x_priority":"low"})";
+        check(has(status_of(request(port, "/v1/responses", resp)), " 200 "), "x_priority Responses accepted");
+        check(last_priority() == 0.25, "x_priority propagates through Responses translation", std::to_string(last_priority()));
+        const std::string omitted = R"({"prompt":"a","max_tokens":1})";
+        check(has(status_of(request(port, "/v1/completions", omitted)), " 200 "), "omitted x_priority accepted");
+        check(last_priority() == 1.0, "omitted x_priority defaults to 1.0", std::to_string(last_priority()));
+    });
 
     if (g_failures) {
         std::fprintf(stderr, "test_http_boundary_cpu: %d failure(s)\n", g_failures);

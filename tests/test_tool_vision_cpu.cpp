@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -48,6 +49,9 @@ Tokenizer make_tokenizer() {
     std::ofstream(dir / "tokenizer.json") << R"({
       "model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2},"merges":[]},
       "added_tokens":[
+        {"id":7,"content":"[TOOL_RESULTS]","special":true},{"id":8,"content":"[/TOOL_RESULTS]","special":true},
+        {"id":10,"content":"[IMG]","special":true},{"id":12,"content":"[IMG_BREAK]","special":true},
+        {"id":13,"content":"[IMG_END]","special":true},
         {"id":248044,"content":"<|im_start|>","special":true},{"id":248045,"content":"<|im_end|>","special":true},
         {"id":248053,"content":"<|vision_start|>","special":true},{"id":248054,"content":"<|vision_end|>","special":true},
         {"id":248056,"content":"<|image_pad|>","special":true}]
@@ -118,6 +122,63 @@ const char* kCall = R"({"role":"assistant","content":"","tool_calls":[{"id":"cal
 const char* kCall2 = R"({"role":"assistant","content":"","tool_calls":[)"
                      R"({"id":"call_1","type":"function","function":{"name":"shot","arguments":"{}"}},)"
                      R"({"id":"call_2","type":"function","function":{"name":"shot","arguments":"{}"}}]})";
+
+// Chat Completions: only a lone trailing image moves ahead of the tool text.
+// Check the exact Tekken token IDs and the image order seen by the encoder.
+void test_nemochonk_chat(const Tokenizer& tok) {
+    const auto cfg = make_cfg("nemochonk");
+    auto check_tool = [&](const std::string& name, const std::string& parts,
+                          const std::vector<int>& expected, const std::vector<int>& image_tokens) {
+        const auto body = JsonParser::parse(std::string(R"({"enable_thinking":false,"messages":[)"
+            R"({"role":"user","content":"a"},)") + kCall +
+            R"(,{"role":"tool","tool_call_id":"call_1","content":[)" + parts + "]}]}");
+        PreparedChat p;
+        PrepError e;
+        const bool ok = prepare_openai_request(cfg, tok, body, true, false, p, e);
+        check(ok, "NemoChonk Chat " + name + " preparation " + e.message);
+        if (!ok) return;
+        const auto& ids = p.greq.prompt_ids;
+        std::vector<int> actual;
+        for (const auto& img : p.greq.images) actual.push_back(img.num_tokens);
+        check(actual == image_tokens &&
+                  std::search(ids.begin(), ids.end(), expected.begin(), expected.end()) != ids.end() &&
+                  std::ranges::count(ids, 13) == std::ssize(image_tokens),
+              "NemoChonk Chat " + name + " tool delimiters, grid and image order");
+    };
+    const auto text_image = text_part("b") + "," + image_part(kImg4);
+    check_tool("text/image", text_image, {7, 10, 10, 12, 10, 10, 13, 1, 8}, {4});
+    check_tool("text/image/text", text_image + "," + text_part("c"),
+               {7, 1, 10, 10, 12, 10, 10, 13, 2, 8}, {4});
+    check_tool("text/image/image", text_image + "," + image_part(kImg6),
+               {7, 1, 10, 10, 12, 10, 10, 13, 10, 10, 10, 12, 10, 10, 10, 13, 8}, {4, 6});
+}
+
+// Responses must preserve images inside the tool turn all the way through
+// request preparation. The stub probe maps kImg6 to two rows of three.
+void test_nemochonk_response(const Tokenizer& tok) {
+    const auto cfg = make_cfg("nemochonk");
+    const auto in = JsonParser::parse(std::string(R"({"input":[{"role":"user","content":"a"},
+        {"type":"function_call","call_id":"abc123xyz","name":"shot","arguments":"{}"},
+        {"type":"function_call_output","call_id":"abc123xyz","output":[
+          {"type":"input_text","text":"b"},{"type":"input_image","image_url":")") + kImg6 + R"("}]}]})");
+    JsonVal chat;
+    std::string err;
+    std::vector<std::string> warnings;
+    std::set<std::string> tools;
+    const bool translated = xe2::responses::translate_request(in, chat, err, warnings, tools, cfg.vision);
+    check(translated, "NemoChonk multimodal tool translation " + err);
+    if (!translated) return;
+    PreparedChat p;
+    PrepError e;
+    const bool ok = prepare_openai_request(cfg, tok, chat, true, false, p, e);
+    check(ok, "NemoChonk tool request preparation " + e.message);
+    if (!ok) return;
+    const auto& ids = p.greq.prompt_ids;
+    const std::vector<int> expected{7, 10, 10, 10, 12, 10, 10, 10, 13, 1, 8};
+    check(p.greq.images.size() == 1 && p.greq.images[0].num_tokens == 6 &&
+              std::search(ids.begin(), ids.end(), expected.begin(), expected.end()) != ids.end(),
+          "NemoChonk tool image precedes text within tool delimiters");
+}
 
 void test_issue46_cases(const Tokenizer& tok) {
     const auto cfg = make_cfg("qwen4_moe");
@@ -209,6 +270,32 @@ void test_templates(const Tokenizer& tok) {
     ChatMessage img_tool = image_msg("tool", 2);
     img_tool.tool_call_id = "call_1";
     const std::vector<ChatMessage> with_image{{"user", "hi"}, call, img_tool};
+    Tokenizer::ChatEncoding prior;
+    Tokenizer::ChatReuse capture{nullptr, &prior};
+    const auto original = tok.encode_chat("qwen4_moe", with_image, opt, &capture);
+    Tokenizer::ChatReuse reuse{&prior};
+    int cold_prefix = 0, warm_prefix = 0;
+    const auto cold = tok.encode_chat_with_prefix("qwen4_moe", with_image, opt, 1, &cold_prefix);
+    const auto warm = tok.encode_chat_with_prefix("qwen4_moe", with_image, opt, 1, &warm_prefix, &reuse);
+    check(cold == warm && cold_prefix > 0 && warm_prefix == cold_prefix && reuse.reused_tokens == cold.size(),
+          "reusing spans beyond the requested prefix preserves its exact token boundary");
+    auto changed = with_image;
+    changed.back().parts.back().num_image_tokens = 6;
+    auto matches_full = [&] {
+        auto actual = tok.encode_chat("qwen4_moe", changed, opt, &reuse);
+        return actual == tok.encode_chat("qwen4_moe", changed, opt) && actual != original;
+    };
+    check(matches_full() && reuse.reused_tokens > 0 && reuse.reused_tokens < original.size(),
+          "a different image pad count ends reuse at the direct span");
+    changed = with_image;
+    changed[0].content = "abc<|image_pad|>";
+    check(matches_full(), "edited user text with a literal control token is re-encoded as plain text");
+    changed = with_image;
+    changed[1].tool_calls[0].arguments_json = R"({"a":"abc"})";
+    check(matches_full(), "changed tool arguments invalidate the suffix");
+    check(tok.encode_chat("qwen4_moe", with_image, opt, &reuse) == original &&
+              reuse.reused_tokens == original.size(), "branches leave the original encoding intact");
+
     const std::string rendered = bare.apply_chat_template("qwen4_moe", with_image, opt);
     check(rendered.find("<|im_start|>tool\nx<|vision_start|><|image_pad|><|image_pad|><|vision_end|>\n<|im_end|>\n") !=
               std::string::npos,
@@ -249,6 +336,8 @@ void test_templates(const Tokenizer& tok) {
 
 int main() {
     const Tokenizer tok = make_tokenizer();
+    test_nemochonk_chat(tok);
+    test_nemochonk_response(tok);
     test_issue46_cases(tok);
     test_templates(tok);
     std::printf("%s: %d checks passed, %d failed\n", g_fail ? "FAILED" : "ALL PASSED", g_pass, g_fail);

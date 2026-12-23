@@ -27,8 +27,7 @@ struct JsonVal {
     std::vector<JsonVal> arr;
     std::map<std::string, JsonVal> obj;
     // Order of the keys of an Object. JsonParser records each key once, at its first occurrence, and only when asked
-    // (JsonParser::Order); the XML tool-call branch of parse_tool_call_body fills it by hand and may list a repeated
-    // parameter again, which json_stringify_ordered emits once; other objects leave it empty.
+    // (JsonParser::Order); the XML tool-call parser fills it by hand and rejects duplicate parameters.
     // `obj` stays the source of truth: json_stringify() still emits sorted keys, and the order is read by
     // json_stringify_ordered() and by the Qwen4 render in tokenizer.cpp (tool-call `arguments`, where the key order
     // the model generated must survive a client round trip so the re-rendered prompt matches).

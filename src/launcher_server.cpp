@@ -3,7 +3,9 @@
 
 #include "launcher_server.hpp"
 
+#include "adaptive_wait.hpp"
 #include "json_mini.hpp"
+#include "platform_compat.hpp"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -824,11 +826,10 @@ void LauncherServer::stop_child() {
     if (pid > 0) {
         ::kill(-pid, SIGTERM);
         int st = 0;
-        pid_t r = 0;
-        const int64_t deadline = now_ms() + kStopGraceMs;
-        while ((r = ::waitpid(pid, &st, WNOHANG)) == 0 && now_ms() < deadline) {
-            pollfd none{-1, 0, 0};
-            ::poll(&none, 0, 20); // bounded wait for the exit the SIGTERM asked for
+        pid_t r = ::waitpid(pid, &st, WNOHANG);
+        if (r == 0) {
+            (void)wait_pid_exit(pid, kStopGraceMs);
+            r = ::waitpid(pid, &st, WNOHANG);
         }
         if (r == 0) {
             ::kill(-pid, SIGKILL);
@@ -1022,7 +1023,7 @@ void LauncherServer::shutdown_all() {
     cancel_download_and_join();
     if (browser_thread_.joinable()) browser_thread_.join();
     if (listen_fd_ >= 0) {
-        ::close(listen_fd_);
+        xe_close_socket(listen_fd_);
         listen_fd_ = -1;
     }
 }

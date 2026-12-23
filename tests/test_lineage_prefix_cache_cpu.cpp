@@ -3,8 +3,12 @@
 
 #include "../src/lineage_prefix_cache.hpp"
 
+#include <atomic>
+#include <barrier>
 #include <cassert>
 #include <cstdio>
+#include <memory>
+#include <thread>
 #include <vector>
 
 struct FakeSnap {
@@ -41,6 +45,48 @@ int main() {
         // Disabled checkpoints produce all-zero plan.
         const auto bp_off = xe2::plan_lineage_breakpoints(p1, 0, 1536, kThink, false);
         assert(bp_off.system_pos == 0 && bp_off.pre_think_pos == 0 && !bp_off.capture_prompt_end);
+    }
+
+    // 1b. A short user turn after a large system block still plans the system checkpoint, so a
+    //     later session can restore it instead of re-prefilling the whole block.
+    {
+        const int kThink = 99999;
+        const auto bp_short = xe2::plan_lineage_breakpoints(seq(2060), /*matched_len=*/0,
+                                                            /*system_prefix_tokens=*/2048, kThink, true);
+        assert(bp_short.system_pos == 2048);
+        assert(bp_short.capture_prompt_end);
+
+        // One token left to evaluate: still a usable strict prefix.
+        const auto bp_one = xe2::plan_lineage_breakpoints(seq(2049), 0, 2048, kThink, true);
+        assert(bp_one.system_pos == 2048);
+
+        // No suffix: the system block is the whole prompt, so it cannot be a strict prefix checkpoint.
+        const auto bp_none = xe2::plan_lineage_breakpoints(seq(2048), 0, 2048, kThink, true);
+        assert(bp_none.system_pos == 0);
+    }
+
+    // 1c. Client that sends the latest reasoning once and drops it on the next call (tool loop without a trailing <think>).
+    {
+        const int kThink = 99999;
+        Cache c(/*enabled=*/true, /*max_bytes=*/1024, /*max_checkpoints=*/4);
+        auto cat = [](std::vector<int> a, const std::vector<int>& b) { a.insert(a.end(), b.begin(), b.end()); return a; };
+        const std::vector<int> base = seq(3000), answer(40, 7), tool(500, 8), answer2(30, 9), tool2(400, 10);
+        std::vector<int> think(60, 5);
+        think.front() = kThink;
+        const auto turn2 = cat(cat(cat(base, think), answer), tool);
+        const auto bp = xe2::plan_lineage_breakpoints(turn2, /*matched_len=*/1200, /*system_prefix_tokens=*/0, kThink, true);
+        assert(bp.history_think_pos == 3000 && bp.pre_think_pos == 0 && bp.capture_prompt_end);
+        assert(xe2::plan_lineage_breakpoints(turn2, 3000, 0, kThink, true).history_think_pos == 0); // already covered
+        assert(xe2::plan_lineage_breakpoints(base, 0, 0, kThink, true).history_think_pos == 0);
+        assert(c.record_checkpoint(base, false, 10, FakeSnap{1}));
+        assert(c.record_checkpoint(turn2, false, 10, FakeSnap{2}));
+        c.set_live(cat(turn2, answer2), false);
+        const auto turn3 = cat(cat(cat(cat(base, answer), tool), answer2), tool2);
+        assert(c.reusable_len(turn3) == 3000 && c.num_checkpoints() == 2); // asking changes nothing
+        assert(c.held_tokens() == (int)(turn2.size() + answer2.size()));
+        FakeSnap snap{};
+        const auto m = c.match_and_prepare(turn3, false, &snap);
+        assert(m.kind == Cache::MatchKind::Snapshot && m.matched_len == 3000 && snap.id == 1);
     }
 
     // 2. Full multi-turn thinking-agent lifecycle:
@@ -144,7 +190,41 @@ int main() {
         assert(m.kind == Cache::MatchKind::Snapshot && m.matched_len == 100 && out.id == 1);
     }
 
-    // 5. Disabled cache always misses and stores nothing.
+    // 5. Concurrent scrapes of cur_bytes() race owner mutation and eviction through the
+    // cache's atomic byte accounting; the final value matches the owner's exact byte count.
+    {
+        Cache c(true, /*max_bytes=*/300, /*max_checkpoints=*/4);
+        std::atomic<bool> stop{false};
+        std::atomic<bool> scraper_ok{true};
+        std::thread scraper([&] {
+            while (!stop.load(std::memory_order_relaxed)) {
+                if (c.cur_bytes() > 300)
+                    scraper_ok.store(false, std::memory_order_relaxed);
+            }
+        });
+        auto p = seq(500);
+        for (int i = 0; i < 80; ++i) {
+            const int end = 100 + (i % 3) * 100;
+            c.record_checkpoint(std::vector<int>(p.begin(), p.begin() + end), true, 100, FakeSnap{i, end});
+            c.set_live(std::vector<int>(p.begin(), p.begin() + std::min(500, end + 25)), true);
+            if ((i % 17) == 16) c.clear();
+        }
+        stop.store(true, std::memory_order_relaxed);
+        scraper.join();
+        assert(scraper_ok.load(std::memory_order_relaxed));
+
+        // Exact final accounting: two fresh 100B checkpoints evict the middle one past 300B,
+        // leaving system (100B) + newest (100B); a clear returns the gauge to zero.
+        Cache exact(true, /*max_bytes=*/250, /*max_checkpoints=*/4);
+        assert(exact.record_checkpoint(std::vector<int>(p.begin(), p.begin() + 100), true, 100, FakeSnap{1, 100}));
+        assert(exact.record_checkpoint(std::vector<int>(p.begin(), p.begin() + 200), true, 100, FakeSnap{2, 200}));
+        assert(exact.record_checkpoint(std::vector<int>(p.begin(), p.begin() + 300), true, 100, FakeSnap{3, 300}));
+        assert(exact.cur_bytes() == 200);
+        exact.clear();
+        assert(exact.cur_bytes() == 0);
+    }
+
+    // 6. Disabled cache always misses and stores nothing.
     {
         Cache c(/*enabled=*/false, 1024, 4);
         auto p = seq(64);
@@ -153,6 +233,31 @@ int main() {
         FakeSnap out{};
         auto m = c.match_and_prepare(seq(80), true, &out);
         assert(m.kind == Cache::MatchKind::Miss && m.matched_len == 0 && c.cur_bytes() == 0);
+    }
+
+    // 6. Byte gauge concurrency: one owner thread mutates checkpoints while a reader samples cur_bytes()
+    // through a const reference. Only the gauge is thread-safe; the owner remains the sole writer.
+    {
+        Cache c(true, /*max_bytes=*/512, /*max_checkpoints=*/4);
+        std::barrier sync(2);
+        std::atomic<bool> stop{false};
+        std::thread writer([&] {
+            sync.arrive_and_wait();
+            for (int i = 0; i < 700; ++i) {
+                auto toks = seq(32 + (i % 41), 1000 + i * 97);
+                (void)c.record_checkpoint(toks, false, 64 + (uint64_t)(i % 5) * 16, FakeSnap{i, (int)toks.size()});
+                if ((i % 23) == 0) c.clear();
+            }
+            c.clear();
+            stop.store(true, std::memory_order_release);
+        });
+        sync.arrive_and_wait();
+        const Cache& const_view = c;
+        do {
+            assert(const_view.cur_bytes() <= 512);
+        } while (!stop.load(std::memory_order_acquire));
+        writer.join();
+        assert(const_view.cur_bytes() == 0);
     }
 
     std::printf("test_lineage_prefix_cache_cpu: ALL PASSED\n");

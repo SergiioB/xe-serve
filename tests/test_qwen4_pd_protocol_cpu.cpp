@@ -147,7 +147,7 @@ int main() {
         for (size_t byte_i = 0; byte_i < payload.size(); ++byte_i) {
             for (int bit = 0; bit < 8; ++bit) {
                 auto corrupted = frame;
-                corrupted[sizeof(xe2::PdHeader) + byte_i] ^= (uint8_t)(1u << bit);
+                corrupted.at(sizeof(xe2::PdHeader) + byte_i) ^= (uint8_t)(1u << bit);
                 xe2::PdHeader h2{};
                 std::span<const uint8_t> p2;
                 size_t c2 = 0;

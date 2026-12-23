@@ -6,9 +6,11 @@
 // Pure host logic, so a CPU test covers it (tests/test_qwen4_pp_split_cpu.cpp).
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace xe2 {
@@ -17,17 +19,35 @@ namespace xe2 {
 // (stage bytes / usable[s]). Every stage then fills the same fraction of its own card, so a 30.3 GiB and a 22.5 GiB card split
 // the model 57 : 43. `front_extra` / `back_extra` are the VRAM bytes only the first / last stage hold (lm_head, final mixer).
 // Returns usable.size() + 1 layer boundaries: stage s owns [b[s], b[s + 1]). Ties take the earliest cut, so it is deterministic.
+// A complete positive `bandwidth` vector switches the DP to the fit-dominant latency/capacity cost used by topology-aware
+// `--pp auto`; empty or unknown bandwidth preserves the original fill-only objective.
 inline std::vector<int> pp_capacity_bounds(const std::vector<uint64_t>& layer_bytes, uint64_t front_extra, uint64_t back_extra,
-                                           const std::vector<uint64_t>& usable) {
+                                           const std::vector<uint64_t>& usable, const std::vector<int>& bandwidth = {}) {
     const int L = (int)layer_bytes.size();
     const int pp = (int)usable.size();
     if (pp < 1 || pp > L) throw std::runtime_error("Fail-closed: --pp " + std::to_string(pp) + " needs 1.." + std::to_string(L) + " stages");
+    if (!bandwidth.empty() && (int)bandwidth.size() != pp)
+        throw std::runtime_error("Fail-closed: pipeline bandwidth vector size must match the stage count");
     for (uint64_t u : usable) if (u == 0) throw std::runtime_error("Fail-closed: a pipeline stage has no usable VRAM");
     std::vector<uint64_t> pre((size_t)L + 1, 0);
     for (int l = 0; l < L; ++l) pre[(size_t)l + 1] = pre[(size_t)l] + layer_bytes[(size_t)l];
-    auto cost = [&](int a, int b, int stage) -> double {   // fill fraction of layers [a, b) as stage `stage`
+    const uint64_t total_bytes = pre[(size_t)L] + front_extra + back_extra;
+    bool bandwidth_known = !bandwidth.empty() && total_bytes > 0;
+    uint64_t sum_bandwidth = 0;
+    if (bandwidth_known) {
+        for (int bw : bandwidth) {
+            if (bw <= 0) bandwidth_known = false;
+            else sum_bandwidth += (uint64_t)bw;
+        }
+    }
+    auto cost = [&](int a, int b, int stage) -> double {   // layers [a, b) as stage `stage`
         const uint64_t bytes = pre[(size_t)b] - pre[(size_t)a] + (stage == 0 ? front_extra : 0) + (stage == pp - 1 ? back_extra : 0);
-        return (double)bytes / (double)usable[(size_t)stage];
+        const double fill = (double)bytes / (double)usable[(size_t)stage];
+        if (!bandwidth_known) return fill;
+        if (fill > 1.0) return 2.0 + fill;   // fitting dominates latency/capacity balance
+        const double time = ((double)bytes / (double)bandwidth[(size_t)stage]) *
+                            ((double)sum_bandwidth / (double)total_bytes);
+        return 0.5 * (fill + time / (1.0 + time));
     };
     // best[k][i]: smallest possible fullest stage when the first i layers fill k stages.
     const double INF = 1e300;
@@ -73,15 +93,120 @@ struct PPCensus {
     }
 };
 
+struct PPCensusTensor {
+    std::string name;
+    uint64_t nbytes = 0;
+    std::vector<uint64_t> shape;
+};
+
+inline bool pp_census_ends_with(const std::string& s, const char* suffix) {
+    const size_t n = std::strlen(suffix);
+    return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
+inline std::string pp_census_strip_suffix(const std::string& s, const char* suffix) {
+    return s.substr(0, s.size() - std::strlen(suffix));
+}
+
+inline bool pp_census_direct_bf16_proj(const std::string& prefix) {
+    return pp_census_ends_with(prefix, ".ple.key_proj") || pp_census_ends_with(prefix, ".ple.value_proj") ||
+           pp_census_ends_with(prefix, ".self_attn.indexer.index_qk_proj");
+}
+
+inline uint64_t pp_census_align64(uint64_t n) { return (n + 63) & ~uint64_t{63}; }
+
+// Device-resident byte census used by explicit --pp and --pp auto. EXL3 needs its loader contract rather
+// than raw-file bytes: .mul1 is host-only metadata, scales are always uploaded as uint16, dense spine
+// projections with bits2 >= 12 can become int8_had128 under the default XE_EXL3_DENSE_I8 path, and the
+// small PLE/QSA-indexer side projections are unpacked to BF16. Routed experts repack bit-for-bit.
+inline PPCensus pp_census_from_tensor_infos(const std::vector<PPCensusTensor>& infos, bool is_exl3,
+                                            bool exl3_dense_i8, bool bf16_lm_head) {
+    PPCensus c;
+    const std::string lp = "model.language_model.layers.";
+    int L = 0;
+    for (const auto& t : infos) {
+        if (t.name.compare(0, lp.size(), lp) != 0) continue;
+        const char* p = t.name.c_str() + lp.size();
+        int layer = 0;
+        bool digits = false;
+        while (*p >= '0' && *p <= '9') { layer = layer * 10 + (*p - '0'); digits = true; ++p; }
+        if (digits && *p == '.') L = std::max(L, layer + 1);
+    }
+    c.layer_bytes.assign((size_t)L, 0);
+    c.expert_bytes.assign((size_t)L, 0);
+
+    std::unordered_set<std::string> exl3_i8_dense;
+    std::unordered_set<std::string> exl3_bf16_direct;
+    if (is_exl3) {
+        for (const auto& t : infos) {
+            if (!pp_census_ends_with(t.name, ".trellis") || t.shape.size() != 3) continue;
+            const std::string prefix = pp_census_strip_suffix(t.name, ".trellis");
+            const uint64_t K = t.shape[0] * 16;
+            const uint64_t N = t.shape[1] * 16;
+            const uint64_t bits2 = t.shape[2] / 8;
+            if (pp_census_direct_bf16_proj(prefix)) {
+                exl3_bf16_direct.insert(prefix);
+            } else if (prefix != "lm_head" && prefix.find(".mlp.experts.") == std::string::npos &&
+                       exl3_dense_i8 && bits2 >= 12 && (K % 128) == 0 && (N % 128) == 0) {
+                exl3_i8_dense.insert(prefix);
+            }
+        }
+    }
+
+    auto census_bytes = [&](const PPCensusTensor& t) -> uint64_t {
+        if (!is_exl3) return pp_census_align64(t.nbytes);
+        if (pp_census_ends_with(t.name, ".mul1")) return 0;
+        if (pp_census_ends_with(t.name, ".suh") || pp_census_ends_with(t.name, ".svh")) {
+            const std::string prefix = pp_census_strip_suffix(t.name, pp_census_ends_with(t.name, ".suh") ? ".suh" : ".svh");
+            if (exl3_i8_dense.count(prefix) || exl3_bf16_direct.count(prefix)) return 0;
+            uint64_t elems = 1;
+            for (uint64_t d : t.shape) elems *= d;
+            return pp_census_align64(elems * 2);   // every EXL3 scale copy is resident as uint16
+        }
+        if (pp_census_ends_with(t.name, ".trellis") && t.shape.size() == 3) {
+            const std::string prefix = pp_census_strip_suffix(t.name, ".trellis");
+            const uint64_t K = t.shape[0] * 16;
+            const uint64_t N = t.shape[1] * 16;
+            if (exl3_i8_dense.count(prefix)) return pp_census_align64(K * N + N * 4);
+            if (exl3_bf16_direct.count(prefix)) return pp_census_align64(K * N * 2);
+        }
+        return pp_census_align64(t.nbytes);
+    };
+
+    for (const auto& t : infos) {
+        const uint64_t bytes = census_bytes(t);
+        if (bytes == 0) continue;
+        if (t.name.compare(0, lp.size(), lp) == 0) {
+            const char* p = t.name.c_str() + lp.size();
+            int layer = 0;
+            bool digits = false;
+            while (*p >= '0' && *p <= '9') { layer = layer * 10 + (*p - '0'); digits = true; ++p; }
+            if (digits && *p == '.' && layer >= 0 && layer < L) {
+                c.layer_bytes[(size_t)layer] += bytes;
+                if (t.name.find(".mlp.experts.") != std::string::npos) c.expert_bytes[(size_t)layer] += bytes;
+            }
+            continue;
+        }
+        // lm_head runs as per-row INT8 by default for dense checkpoints; EXL3 keeps its trellis layout.
+        if (!is_exl3 && t.name == "lm_head.weight") {
+            c.back_extra += t.nbytes / (bf16_lm_head ? 1 : 2);
+        } else if (t.name.compare(0, 8, "lm_head.") == 0) {
+            c.back_extra += bytes;
+        }
+    }
+    return c;
+}
+
 struct PPDevice {
     int index = 0;            // Level Zero device index
     uint64_t vram_bytes = 0;  // total device memory (after any --vram-cap simulation)
+    int bandwidth_gbps = 0;   // nominal memory bandwidth, zero means unknown
 };
 
 enum class PPCacheMode { Auto, Off, On };   // --moe-cache-slots absent, off, N|auto
 
 struct PPPlan {
-    std::vector<int> devices;             // pipeline order (ascending device index)
+    std::vector<int> devices;             // pipeline order
     std::vector<int> bounds;              // devices.size() + 1 layer boundaries
     std::vector<uint64_t> stage_bytes;    // resident bytes each stage will hold (experts excluded when the cache is on)
     std::vector<uint64_t> stage_usable;   // VRAM each stage may use
@@ -102,9 +227,21 @@ inline uint64_t pp_usable_bytes(uint64_t vram_bytes) { return vram_bytes > kPPSt
 inline PPPlan pp_make_plan(const PPCensus& c, const std::vector<PPDevice>& devs, bool cache) {
     PPPlan p;
     p.devices.reserve(devs.size());
-    for (const auto& d : devs) { p.devices.push_back(d.index); p.stage_usable.push_back(pp_usable_bytes(d.vram_bytes)); }
+    std::vector<int> bandwidth;
+    bandwidth.reserve(devs.size());
+    for (const auto& d : devs) {
+        p.devices.push_back(d.index);
+        p.stage_usable.push_back(pp_usable_bytes(d.vram_bytes));
+        bandwidth.push_back(d.bandwidth_gbps);
+    }
     const std::vector<uint64_t> w = cache ? c.without_experts() : c.layer_bytes;
-    p.bounds = pp_capacity_bounds(w, c.front_extra, c.back_extra, p.stage_usable);
+    std::vector<uint64_t> dp_usable = p.stage_usable;
+    if (cache) {
+        for (uint64_t& u : dp_usable) {
+            if (u > kPPMinSlotRoomBytes) u -= kPPMinSlotRoomBytes;   // keep slot room out of the DP weight budget when possible
+        }
+    }
+    p.bounds = pp_capacity_bounds(w, c.front_extra, c.back_extra, dp_usable, bandwidth);
     const int n = p.pp();
     for (int k = 0; k < n; ++k) {
         uint64_t b = (k == 0 ? c.front_extra : 0) + (k == n - 1 ? c.back_extra : 0);
@@ -121,9 +258,46 @@ inline bool pp_plan_fits(const PPPlan& p, uint64_t room) {
     return true;
 }
 
+inline bool pp_device_stronger(const PPDevice& a, const PPDevice& b) {
+    if (a.vram_bytes != b.vram_bytes) return a.vram_bytes > b.vram_bytes;
+    if (a.bandwidth_gbps != b.bandwidth_gbps) return a.bandwidth_gbps > b.bandwidth_gbps;
+    return a.index < b.index;
+}
+
+// Pipeline order for a selected set. Unknown bandwidth keeps the legacy ordinal order.
+// When every card reports bandwidth, the two strongest cards close the pipeline ends and
+// the strongest sits at the heavier end extra (normally the lm_head end); homogeneous
+// rigs retain ascending ordinals so their plans stay stable across reboots.
+inline std::vector<PPDevice> pp_pipeline_order(std::vector<PPDevice> pick, const PPCensus& c) {
+    std::sort(pick.begin(), pick.end(), [](const PPDevice& a, const PPDevice& b) { return a.index < b.index; });
+    if (pick.size() < 2) return pick;
+    bool bandwidth_known = true;
+    for (const auto& d : pick) bandwidth_known = bandwidth_known && d.bandwidth_gbps > 0;
+    if (!bandwidth_known) return pick;
+    bool homogeneous = true;
+    for (size_t i = 1; i < pick.size(); ++i) {
+        homogeneous = homogeneous && pick[i].vram_bytes == pick[0].vram_bytes &&
+                      pick[i].bandwidth_gbps == pick[0].bandwidth_gbps;
+    }
+    if (homogeneous) return pick;
+    std::stable_sort(pick.begin(), pick.end(), pp_device_stronger);
+    std::vector<PPDevice> out;
+    out.reserve(pick.size());
+    const bool strongest_at_back = c.back_extra >= c.front_extra;
+    if (pick.size() == 2) {
+        out.push_back(pick[strongest_at_back ? 1 : 0]);
+        out.push_back(pick[strongest_at_back ? 0 : 1]);
+        return out;
+    }
+    out.push_back(pick[strongest_at_back ? 1 : 0]);
+    for (size_t i = 2; i < pick.size(); ++i) out.push_back(pick[i]);
+    out.push_back(pick[strongest_at_back ? 0 : 1]);
+    return out;
+}
+
 // Picks the topology for `--pp auto` over the candidate GPUs `pool`:
 //   1. The whole model fits on one GPU (the one with the most VRAM): pp = 1.
-//   2. Otherwise the fewest GPUs that hold it resident: the k largest cards, in device order, split by usable VRAM.
+//   2. Otherwise the fewest GPUs that hold it resident: the k largest cards, split by usable VRAM.
 //   3. Otherwise every candidate GPU runs a stage and the routed experts stream through the VRAM slot cache, unless the user
 //      set `--moe-cache-slots off` (then it fails closed). An explicit cache request skips step 2 and uses every candidate.
 // `cache == On` keeps the user's cache setting on every path. Resident and fully-resident-on-one-card choices never turn it on.
@@ -136,9 +310,9 @@ inline PPPlan pp_auto_plan(const PPCensus& c, std::vector<PPDevice> pool, PPCach
         if (pool[i].index == pool[i - 1].index) throw std::runtime_error("Fail-closed: --devices lists a GPU twice");
     pool.erase(std::remove_if(pool.begin(), pool.end(), [](const PPDevice& d) { return pp_usable_bytes(d.vram_bytes) == 0; }), pool.end());
     if (pool.empty()) throw std::runtime_error("Fail-closed: no selected GPU has VRAM beyond the per-stage reserve");
-    // Candidates by capacity: largest first, lower index on ties.
+    // Candidates by capacity, then bandwidth, lower index on ties.
     std::vector<PPDevice> by_size = pool;
-    std::stable_sort(by_size.begin(), by_size.end(), [](const PPDevice& a, const PPDevice& b) { return a.vram_bytes > b.vram_bytes; });
+    std::stable_sort(by_size.begin(), by_size.end(), pp_device_stronger);
     const uint64_t total = c.resident_total();
     if (total <= pp_usable_bytes(by_size[0].vram_bytes)) {
         PPPlan p;
@@ -154,7 +328,7 @@ inline PPPlan pp_auto_plan(const PPCensus& c, std::vector<PPDevice> pool, PPCach
     if (mode != PPCacheMode::On) {
         for (int k = 2; k <= max_k; ++k) {
             std::vector<PPDevice> pick(by_size.begin(), by_size.begin() + k);
-            std::sort(pick.begin(), pick.end(), [](const PPDevice& a, const PPDevice& b) { return a.index < b.index; });
+            pick = pp_pipeline_order(pick, c);
             PPPlan p = pp_make_plan(c, pick, false);
             if (pp_plan_fits(p, 0)) { p.resident = true; return p; }
         }
@@ -165,7 +339,8 @@ inline PPPlan pp_auto_plan(const PPCensus& c, std::vector<PPDevice> pool, PPCach
     if (mode == PPCacheMode::Off)
         throw std::runtime_error("Fail-closed: the model needs " + gib(total) + " GiB resident but the selected GPUs offer " + gib(sum) +
                                  " GiB usable, and --moe-cache-slots off forbids streaming experts from host RAM");
-    std::vector<PPDevice> all(pool.begin(), pool.begin() + std::min<size_t>(pool.size(), (size_t)L));
+    std::vector<PPDevice> all(by_size.begin(), by_size.begin() + std::min<size_t>(by_size.size(), (size_t)L));
+    all = pp_pipeline_order(all, c);
     PPPlan p = pp_make_plan(c, all, true);
     if (!pp_plan_fits(p, kPPMinSlotRoomBytes))
         throw std::runtime_error("Fail-closed: even with the expert cache the non-expert weights need " +

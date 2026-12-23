@@ -35,6 +35,14 @@ void check(bool ok, const char* what, long detail) {
 
 constexpr int K = GpuTop64Mass::K;
 
+#if defined(__SANITIZE_ADDRESS__)
+constexpr bool kAsanBuild = true;
+#elif defined(__has_feature)
+constexpr bool kAsanBuild = __has_feature(address_sanitizer);
+#else
+constexpr bool kAsanBuild = false;
+#endif
+
 // What the reference keeps: the double mass in weight-sorted order and the nucleus size at top_p.
 struct RefCut {
     double mass = 0.0;
@@ -113,22 +121,66 @@ struct Counts {
     int min_wide = 1 << 30, max_wide = 0;
 };
 
+// One speculative round per seed: a proposal from the certified row, then its verification against the same row. Both must
+// match sample_with_probs / verify_draft_token_dist on the full row in tokens, probabilities and RNG state. `s1` is the
+// second --tp 2 shard or null.
+void check_spec_row(const std::vector<float>& row, const std::vector<float>& draft_row, const GpuTop64Mass& s0, int V0,
+                    const GpuTop64Mass* s1, int V1, SamplingParams p, uint64_t seed, const char* what) {
+    const int V = (int)row.size();
+    Sampler full(seed), top(seed);
+    std::vector<int> fi, ti;
+    std::vector<float> fp, tp;
+    int tt = -1;
+    const int ft = full.sample_with_probs(row.data(), V, p, fi, fp);
+    if (!top.sample_nucleus_with_probs(s0, V0, s1, V1, p, ti, tp, tt)) tt = top.sample_with_probs(row.data(), V, p, ti, tp);
+    check(tt == ft && ti == fi && tp == fp, what, (long)seed);
+    // A proposal from another distribution, so that acceptance, rejection and the residual draw all occur.
+    std::vector<int> qi;
+    std::vector<float> qp;
+    Sampler q(seed + 17);
+    const int spec_rounds = kAsanBuild ? 2 : 4;
+    for (int round = 0; round < spec_rounds; ++round) {
+        const int d = q.sample_with_probs(draft_row.data(), V, p, qi, qp);
+        int fr = -1, tr = -1;
+        bool ta = false;
+        const bool fa = full.verify_draft_token_dist(row.data(), V, d, qi.data(), qp.data(), (int)qi.size(), p, fr);
+        if (!top.verify_draft_nucleus(s0, V0, s1, V1, p, d, qi.data(), qp.data(), (int)qi.size(), ta, tr)) {
+            ta = top.verify_draft_token_dist(row.data(), V, d, qi.data(), qp.data(), (int)qi.size(), p, tr);
+        }
+        check(ta == fa && (fa || tr == fr), what, (long)seed * 10 + round);
+    }
+    check(top.sample_one(row.data(), V, p) == full.sample_one(row.data(), V, p), "same RNG state after a speculative round", (long)seed);
+}
+
+std::vector<float> perturbed(const std::vector<float>& row) {
+    std::mt19937 rng(99);
+    std::normal_distribution<float> nd(0.0f, 0.7f);
+    std::vector<float> out(row);
+    for (auto& v : out) v += nd(rng);
+    return out;
+}
+
 // Every mass variant and tie order, `draws` consecutive draws per seed, each compared with the reference draw.
 void check_row(const std::vector<float>& row, SamplingParams p, int seeds, int draws, std::mt19937& gen, Counts& c,
                const char* what) {
     const int V = (int)row.size();
+    if (kAsanBuild && V >= 4096) {
+        seeds = std::min(seeds, 2);
+        draws = std::min(draws, 2);
+    }
     const RefCut ref = reference_cut(row, p);
     const bool fits = ref.nucleus <= K;
     if (!fits) { c.min_wide = std::min(c.min_wide, ref.nucleus); c.max_wide = std::max(c.max_wide, ref.nucleus); }
     ++c.rows;
     const double err = logit_mass_rel_bound(V);
+    const std::vector<float> draft_row = perturbed(row);
     for (int ties_high = 0; ties_high < 2; ++ties_high) {
         GpuTop64Mass base = gpu_top64(row, ties_high != 0);
         std::vector<float> masses = {(float)ref.mass, emulated_gpu_mass(row, p, gen), (float)(ref.mass * (1.0 - 0.9 * err)),
                                      (float)(ref.mass * (1.0 + 0.9 * err))};
-        for (float m : masses) {
+        for (size_t mi = 0; mi < masses.size(); ++mi) {
             GpuTop64Mass g = base;
-            g.mass = m;
+            g.mass = masses[mi];
             for (int seed = 0; seed < seeds; ++seed) {
                 p.seed = (uint64_t)seed;
                 ReferenceSampler full(p, {});
@@ -149,6 +201,9 @@ void check_row(const std::vector<float>& row, SamplingParams p, int seeds, int d
                         check(false, what, seed);
                     }
                     ++c.draws;
+                }
+                if (!kAsanBuild || (ties_high == 0 && mi == 1 && seed == 0)) {
+                    check_spec_row(row, draft_row, g, V, nullptr, 0, p, (uint64_t)seed, "speculative round from the top-64");
                 }
             }
         }
@@ -174,12 +229,13 @@ int main() {
     Counts grid;
     {
         constexpr int V = 32768;
+        const int grid_reps = kAsanBuild ? 1 : 3;
         for (float scale : {12.0f, 8.0f, 6.0f, 5.0f, 4.0f, 3.0f, 2.0f, 1.0f}) {
-            for (int rep = 0; rep < 3; ++rep) {
+            for (int rep = 0; rep < grid_reps; ++rep) {
                 std::normal_distribution<float> nd(0.0f, 1.0f);
                 std::vector<float> row(V);
                 for (auto& v : row) v = nd(gen) * scale;
-                if (rep == 2) { row[77] = row[5000] = row[30000] = 9.0f * scale; }  // three-way tie for the maximum
+                if (rep == grid_reps - 1) { row[77] = row[5000] = row[30000] = 9.0f * scale; }  // three-way tie for the maximum
                 for (float tp : {0.95f, 0.8f}) {
                     SamplingParams p = card;
                     p.top_p = tp;
@@ -198,8 +254,9 @@ int main() {
         constexpr int V = 131072;
         std::uniform_real_distribution<float> ud(0.0f, 1.0f);
         std::uniform_int_distribution<int> pick(0, V - 1);
+        const int wide_reps = kAsanBuild ? 1 : 2;
         for (int plateau : {72, 80, 100, 400, 1000, 2500, 5300}) {
-            for (int rep = 0; rep < 2; ++rep) {
+            for (int rep = 0; rep < wide_reps; ++rep) {
                 const float sigma = 1.5f;
                 const float mu = std::log(0.02f * 1.72f * (float)plateau / (float)(V - plateau)) - 0.5f * sigma * sigma;
                 std::normal_distribution<float> bg(mu, sigma);
@@ -316,12 +373,114 @@ int main() {
     q.top_p = 0.95f;
     q.temperature = 1.0f; q.repetition_penalty = 1.1f; check(!Sampler::nucleus_from_topk_ok(q), "penalties edit logits", 11);
 
+    // Dual-shard (--tp 2) certified top-p: merge two shard top-64 lists + per-shard float masses (different local maxes).
+    Counts tp2;
+    {
+        auto check_tp2_row = [&](const std::vector<float>& row, int V0, SamplingParams p, int seeds, int draws,
+                                 const char* what) {
+            const int V = (int)row.size(), V1 = V - V0;
+            std::vector<float> r0(row.begin(), row.begin() + V0), r1(row.begin() + V0, row.end());
+            auto mk_shard = [&](const std::vector<float>& sub, int off, bool ties_high_first) {
+                GpuTop64Mass sh{};
+                std::vector<int> ord(sub.size());
+                std::iota(ord.begin(), ord.end(), 0);
+                auto key = [&](int i) { return std::isnan(sub[(size_t)i]) ? -INFINITY : sub[(size_t)i]; };
+                const int lim = std::min<int>(K, (int)sub.size());
+                std::partial_sort(ord.begin(), ord.begin() + lim, ord.end(), [&](int a, int b) {
+                    return key(a) != key(b) ? key(a) > key(b) : (ties_high_first ? a > b : a < b);
+                });
+                for (int i = 0; i < K; ++i) {
+                    if (i < lim) { sh.val[i] = sub[(size_t)ord[(size_t)i]]; sh.idx[i] = ord[(size_t)i] + off; }
+                    else { sh.val[i] = -INFINITY; sh.idx[i] = 0; }
+                }
+                for (float v : sub) sh.row_has_nan |= std::isnan(v);
+                sh.mass = emulated_gpu_mass(sub, p, gen);
+                return sh;
+            };
+            const RefCut ref = reference_cut(row, p);
+            const std::vector<float> draft_row = perturbed(row);
+            ++tp2.rows;
+            for (int variant = 0; variant < 2; ++variant) {
+                const GpuTop64Mass s0 = mk_shard(r0, 0, variant == 1);
+                const GpuTop64Mass s1 = mk_shard(r1, V0, variant == 1);
+                for (int seed = 1; seed <= seeds; ++seed) {
+                    p.seed = (uint64_t)seed * 31337ULL + (uint64_t)variant;
+                    ReferenceSampler full(p, {});
+                    Sampler top(p.seed);
+                    for (int d = 0; d < draws; ++d) {
+                        int got = -1;
+                        const bool ok = top.sample_nucleus_from_tp2_topk(s0, V0, s1, V1, p, got);
+                        const int want = full.sample_one(row.data(), V, p);
+                        ++tp2.draws;
+                        if (ok) { ++tp2.accepted; check(got == want, what, (long)got * 1000000L + want); }
+                        else {
+                            ++tp2.fallbacks;
+                            if (ref.nucleus <= K) ++tp2.fit_fallbacks;
+                            check(top.sample_one(row.data(), V, p) == want, "tp2 fallback draw matches reference", d);
+                        }
+                    }
+                    check_spec_row(row, draft_row, s0, V0, &s1, V1, p, p.seed, "tp2 speculative round from the top-64");
+                }
+            }
+        };
+        // Normal Gaussian rows split evenly, unequal shard maxes (mx0 < mx1 and mx0 > mx1), large mx + small T,
+        // one entire shard -inf, NaN in shard 1, and cross-shard weight tie at boundary 64.
+        std::normal_distribution<float> nd(0.0f, 3.0f);
+        for (float sigma : {1.2f, 2.5f, 4.0f}) {
+            std::normal_distribution<float> g(0.0f, sigma);
+            std::vector<float> row(4096);
+            for (auto& v : row) v = g(gen);
+            row[3000] += 8.0f;  // shard 1 dominates (mx0 < mx1, within 30*T)
+            check_tp2_row(row, 2048, card, 4, 3, "tp2 shard1-max gaussian");
+            row[3000] += 40.0f; // shard 0 < mx - 30*T
+            check_tp2_row(row, 2048, card, 4, 3, "tp2 shard0-below-cutoff");
+            row[3000] -= 48.0f;
+            row[10] += 10.0f;   // shard 0 dominates (mx0 == mx)
+            check_tp2_row(row, 2048, card, 4, 3, "tp2 shard0-max gaussian");
+        }
+        {
+            std::vector<float> row(4096);
+            for (auto& v : row) v = nd(gen) + 25.0f;
+            row[100] = 35.0f;
+            row[2500] = 34.5f;
+            SamplingParams pt = card;
+            pt.temperature = 0.6f;
+            check_tp2_row(row, 2048, pt, 4, 3, "tp2 shifted-mx T=0.6");
+            pt.temperature = 0.05f;
+            row[100] = 200.0f;
+            row[2500] = 199.9f;
+            check_tp2_row(row, 2048, pt, 4, 2, "tp2 huge-mx tiny-T");
+        }
+        {
+            std::vector<float> row(2048, -INFINITY);
+            for (int i = 1024; i < 1120; ++i) row[(size_t)i] = nd(gen);
+            check_tp2_row(row, 1024, card, 4, 3, "tp2 shard0 all -inf");
+            row[1050] = NAN;
+            const long before = tp2.accepted;
+            check_tp2_row(row, 1024, card, 2, 2, "tp2 NaN in shard1");
+            check(tp2.accepted == before, "tp2 NaN in shard1 forces fallback", tp2.accepted - before);
+        }
+        {
+            std::vector<float> row(130, 0.0f);
+            row[0] = -1e-8f;
+            for (int i = 65; i < 130; ++i) row[(size_t)i] = -50.0f;
+            check_tp2_row(row, 65, card, 20, 3, "tp2 cross-boundary weight tie");
+        }
+        {
+            // Complete support (< 64 finite logits across both shards)
+            std::vector<float> row(256, -INFINITY);
+            for (int i = 0; i < 12; ++i) row[(size_t)(i * 17)] = nd(gen);
+            check_tp2_row(row, 128, card, 10, 3, "tp2 complete support < 64 finite");
+        }
+    }
+
     report("gaussian rows", grid);
     report("plateau rows", wide);
     report("weight-tie row", tie);
     report("mass-edge row", edge);
     report("inner mass-edge row", inner);
     report("non-finite rows", odd);
+    report("tp2 dual-shard rows", tp2);
     std::printf("mass error bound: %.3g (V = 131072), %.3g (V = 248320)\n", logit_mass_rel_bound(131072),
                 logit_mass_rel_bound(248320));
     std::printf("%s\n", failures ? "FAIL" : "PASS");

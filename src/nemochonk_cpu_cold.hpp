@@ -7,6 +7,8 @@
 // in parallel with GPU Wave 0 (VRAM experts) and NVMe io_uring reads, eliminating 11.5 MiB/expert PCIe H2D copies
 // and VRAM probation-slot thrashing during M=1..4 decode/verify steps.
 
+#include "adaptive_wait.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -453,18 +455,9 @@ private:
                     }
                 }
             }
-            // Wait for all workers to finish Phase 1 (bounded spin then yield -> never stalls oversubscribed CPUs!)
+            // Wait for all workers to finish Phase 1 (batched pause-spin then yield -> no yield storm or dead-spin).
             w1_done_.fetch_add(1, std::memory_order_release);
-            int spins = 0;
-            while (w1_done_.load(std::memory_order_acquire) < n_workers_) {
-                if (++spins < 256) {
-#if NC_CPU_COLD_X86_64
-                    _mm_pause();
-#endif
-                } else {
-                    std::this_thread::yield();
-                }
-            }
+            spin_until_bounded([&] { return w1_done_.load(std::memory_order_acquire) >= n_workers_; });
 
             // Phase 2: W2 -> y_bf16_
             while (true) {

@@ -22,6 +22,20 @@ class StructuredVocabulary;
 class Sampler;
 struct SamplingParams;
 
+// Opaque process-wide runtime for descriptor-confined live-repository constraints.
+// Implementations are private to structured_output.cpp; servers construct one runtime
+// per tokenizer/repository root and pass it to every constrained StructuredOutput.
+class LiveRepoConstraintRuntime {
+public:
+    virtual ~LiveRepoConstraintRuntime() = default;
+};
+
+// Creates a fail-closed live-repository runtime rooted at an existing directory.
+// The root is pinned as an already-open directory file descriptor; all constrained
+// file opens use beneath/no-symlink descriptor resolution.
+std::shared_ptr<LiveRepoConstraintRuntime> create_live_repo_runtime(const Tokenizer& tokenizer,
+                                                                    const std::string& root);
+
 struct StructuredConstraintSpec {
     enum class Mode { None, JsonObject, JsonSchema };
     Mode mode = Mode::None;
@@ -35,6 +49,16 @@ struct StructuredGrammarStats {
     uint64_t mask_misses = 0;
 };
 
+struct GrammarGpuMaskView {
+    enum class Kind { Passthrough, ForcedSingle, Bitmask };
+    Kind kind = Kind::Passthrough;
+    int forced_token_id = -1;
+    int suppressed_token_id = -1;
+    const uint32_t* bitmask_words = nullptr;
+    int num_words = 0;
+    int vocab_size = 0;
+};
+
 StructuredConstraintSpec parse_response_format(const JsonVal& body);
 StructuredGrammarStats grammar_cache_stats(const StructuredConstraintSpec& spec);
 std::shared_ptr<const StructuredVocabulary> build_structured_vocabulary(const Tokenizer& tokenizer);
@@ -43,7 +67,8 @@ class StructuredOutput {
 public:
     StructuredOutput(const StructuredConstraintSpec& spec, const Tokenizer& tokenizer,
                      std::shared_ptr<const StructuredVocabulary> vocabulary, bool starts_in_thinking,
-                     std::string_view thinking_end = "</think>", int thinking_start = -1);
+                     std::string_view thinking_end = "</think>", int thinking_start = -1,
+                     std::shared_ptr<LiveRepoConstraintRuntime> live_repo = nullptr);
     ~StructuredOutput();
 
     // The grammar position. Valid only for the object that saved it.
@@ -53,11 +78,19 @@ public:
         int current = 0;
         std::string pending;
         std::string text;
+        // Type-erased deep copy of the live-repository controller. It is created and
+        // interpreted only inside structured_output.cpp, keeping the public ABI opaque.
+        std::shared_ptr<void> live_state;
     };
     Checkpoint save_state() const;
     void restore_state(const Checkpoint& checkpoint);
 
     void mask(float* logits, int size, const std::set<int>& eos);
+    // Borrowed until the next prepare. While thinking, validate this fast top-k view
+    // with thinking_topk_unblocked before drawing. Use the EOS overload for an exact mask.
+    GrammarGpuMaskView prepare_gpu_bitmask(int suppressed_token_id = -1);
+    GrammarGpuMaskView prepare_gpu_bitmask(const std::set<int>& eos, int suppressed_token_id = -1,
+                                           int vocab_size = 0);
     void accept(int token);
     bool prefix_is_valid(std::string_view text);
     bool complete() const;

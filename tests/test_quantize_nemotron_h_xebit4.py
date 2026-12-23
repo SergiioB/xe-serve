@@ -243,11 +243,33 @@ def test_rejects(tmp):
     check(code != 0 and "use a new output directory" in log, f"non-empty output dir accepted: {log}")
 
 
+def test_hybrid_override_pattern(tmp):
+    src, out = tmp / "hop_src", tmp / "hop_out"
+
+    def use_hop(_t, c):
+        del c["layers_block_type"]
+        c["hybrid_override_pattern"] = "ME*"
+
+    make_source(src, use_hop)
+    code, log = run("quantize", src, out)
+    check(code == 0 and "quantize complete: 4 shards" in log, f"hybrid_override_pattern: {log}")
+    bad_src, bad_out = tmp / "hop_bad_src", tmp / "hop_bad_out"
+
+    def bad_hop(_t, c):
+        del c["layers_block_type"]
+        c["hybrid_override_pattern"] = "MX*"
+
+    make_source(bad_src, bad_hop)
+    code, log = run("quantize", bad_src, bad_out)
+    check(code != 0 and "layers_block_type" in log and "fail-closed" in log, f"bad hybrid_override_pattern: {log}")
+
+
 def main():
     torch.manual_seed(0)
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         test_convert_and_resume(tmp)
+        test_hybrid_override_pattern(tmp)
         test_rejects(tmp)
     print(f"{'FAIL' if rt.FAILED else 'PASS'}: {rt.CHECKS} checks, {rt.FAILED} failed")
     return 1 if rt.FAILED else 0

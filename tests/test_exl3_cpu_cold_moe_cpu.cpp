@@ -551,12 +551,17 @@ static void test_benchmark() {
     std::printf("[test] CPU throughput self-test on production supertile sizes\n");
     std::mt19937 rng(0xBEEFu);
     const int E = 8;
-    const int threads = exl3_cpu_cold_default_threads();
+    const int threads = std::min(8, exl3_cpu_cold_default_threads());
 
     struct BenchShape { const char* name; int H; int I; int bits2; };
     const BenchShape shapes[] = {
         {"DeepSeek", 5120, 2304, 5},  // 10.59 MiB/expert at 2.5 bpw
         {"GLM",      4096, 2048, 5},  // 7.54 MiB/expert at 2.5 bpw
+        {"Q38-b4",   2560,  640, 4},  // Qwen3.8-Flash-Next 180B routed expert
+        {"Q38-b5",   2560,  640, 5},
+        {"Q38-b6",   2560,  640, 6},
+        {"Q38-b7",   2560,  640, 7},
+        {"Q38-b8",   2560,  640, 8},
     };
     for (const BenchShape& sh : shapes) {
         struct BenchSlot {
@@ -628,33 +633,36 @@ static void test_benchmark() {
                     sh.name, sh.H, sh.I, sh.bits2, slot_bytes / 1048576.0, ms_per_expert, gbs,
                     E, threads, exl3_cpu_cold_isa_name(pool.isa()));
 
-        // Speculative verify batching benchmark: M=4 rows sharing each expert's supertile unpack + mul1 dequant.
-        std::vector<uint16_t> x4(static_cast<size_t>(4 * sh.H));
-        for (auto& v : x4) v = exl3_f32_to_bf16_rtne(std::sin(0.01f * static_cast<float>(rng() % 1000u)));
-        std::vector<Exl3CpuColdTask> tasks4 = tasks;
-        for (int e = 0; e < E; ++e) {
-            tasks4[static_cast<size_t>(e)].n_rows = 4;
-            for (int r = 0; r < 4; ++r) {
-                tasks4[static_cast<size_t>(e)].rows[r] = r;
-                tasks4[static_cast<size_t>(e)].weights[r] = 1.0f / static_cast<float>(E);
+        // Speculative verify batching benchmark: M=2/4/8 rows share each expert's supertile
+        // unpack + mul1 dequant pass (the MTP verify batching case).
+        for (int rows : {2, 4, 8}) {
+            std::vector<uint16_t> xm(static_cast<size_t>(rows * sh.H));
+            for (auto& v : xm) v = exl3_f32_to_bf16_rtne(std::sin(0.01f * static_cast<float>(rng() % 1000u)));
+            std::vector<Exl3CpuColdTask> tasksm = tasks;
+            for (int e = 0; e < E; ++e) {
+                tasksm[static_cast<size_t>(e)].n_rows = rows;
+                for (int r = 0; r < rows; ++r) {
+                    tasksm[static_cast<size_t>(e)].rows[r] = r;
+                    tasksm[static_cast<size_t>(e)].weights[r] = 1.0f / static_cast<float>(E);
+                }
             }
+            std::vector<float> outm(static_cast<size_t>(rows * sh.H), 0.0f);
+            pool.run_sync(xm.data(), rows, tasksm.data(), E, 10.0f, outm.data());
+            double total_msm = 0.0;
+            for (int it = 0; it < iters; ++it) {
+                std::fill(outm.begin(), outm.end(), 0.0f);
+                Exl3CpuColdStats st;
+                pool.run_sync(xm.data(), rows, tasksm.data(), E, 10.0f, outm.data(), &st);
+                total_msm += st.last_cpu_ms;
+            }
+            const double avg_msm = total_msm / iters;
+            const double ms_per_pairm = avg_msm / static_cast<double>(E * rows);
+            const double eff_gbsm = slot_bytes * static_cast<double>(E * rows) / (avg_msm * 1e-3) / 1e9;
+            std::printf("  [bench] %-8s H=%d I=%d bits2=%d slot=%.2f MiB: %.3f ms/pair (%.3f ms/expert), %.2f GB/s eff "
+                        "(E=%d, M=%d, threads=%d, isa=%s)\n",
+                        sh.name, sh.H, sh.I, sh.bits2, slot_bytes / 1048576.0, ms_per_pairm, avg_msm / E, eff_gbsm,
+                        E, rows, threads, exl3_cpu_cold_isa_name(pool.isa()));
         }
-        std::vector<float> out4(static_cast<size_t>(4 * sh.H), 0.0f);
-        pool.run_sync(x4.data(), 4, tasks4.data(), E, 10.0f, out4.data());
-        double total_ms4 = 0.0;
-        for (int it = 0; it < iters; ++it) {
-            std::fill(out4.begin(), out4.end(), 0.0f);
-            Exl3CpuColdStats st;
-            pool.run_sync(x4.data(), 4, tasks4.data(), E, 10.0f, out4.data(), &st);
-            total_ms4 += st.last_cpu_ms;
-        }
-        const double avg_ms4 = total_ms4 / iters;
-        const double ms_per_pair4 = avg_ms4 / static_cast<double>(E * 4);
-        const double eff_gbs4 = slot_bytes * static_cast<double>(E * 4) / (avg_ms4 * 1e-3) / 1e9;
-        std::printf("  [bench] %-8s H=%d I=%d bits2=%d slot=%.2f MiB: %.3f ms/pair (%.3f ms/expert), %.2f GB/s eff "
-                    "(E=%d, M=4, threads=%d, isa=%s)\n",
-                    sh.name, sh.H, sh.I, sh.bits2, slot_bytes / 1048576.0, ms_per_pair4, avg_ms4 / E, eff_gbs4,
-                    E, threads, exl3_cpu_cold_isa_name(pool.isa()));
     }
 }
 

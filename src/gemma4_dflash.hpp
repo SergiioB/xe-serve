@@ -4,7 +4,7 @@
 #pragma once
 #include "dspine_b16.hpp"
 #include "gemma4_model.hpp"
-#include "qwen4_model.hpp"
+#include "xe_core/linear_desc.hpp"
 #include "sampler.hpp"
 #include <algorithm>
 #include <map>
@@ -55,11 +55,11 @@ struct G4DFlashLayer {
     void* post_attention_layernorm = nullptr; // BF16 [H]
     void* q_norm = nullptr;                   // BF16 [128]
     void* k_norm = nullptr;                   // BF16 [128]
-    Q4Linear qkv;                             // INT8 VNNI [(Hq + 2 Hkv) * 128, H]
-    Q4Linear kv;                              // zero-copy view of qkv's K|V rows (context projection)
-    Q4Linear o;                               // INT8 VNNI [H, Hq * 128]
-    Q4Linear gate_up;                         // INT8 VNNI [2 I, H] (gate rows, then up rows)
-    Q4Linear down;                            // INT8 VNNI [H, I]
+    core::XeLinear qkv;                             // INT8 VNNI [(Hq + 2 Hkv) * 128, H]
+    core::XeLinear kv;                              // zero-copy view of qkv's K|V rows (context projection)
+    core::XeLinear o;                               // INT8 VNNI [H, Hq * 128]
+    core::XeLinear gate_up;                         // INT8 VNNI [2 I, H] (gate rows, then up rows)
+    core::XeLinear down;                            // INT8 VNNI [H, I]
     void* k_cache = nullptr;                  // BF16 [ring_cap, Hkv, 128]; INT8 with XE_DF_KV_INT8=1
     void* v_cache = nullptr;                  // BF16 [ring_cap, Hkv, 128]; INT8 with XE_DF_KV_INT8=1
     void* k_scale = nullptr;                  // FP32 [ring_cap, Hkv] (XE_DF_KV_INT8=1)
@@ -133,7 +133,7 @@ private:
     ze_kernel_handle_t k_lmh_blk_m8_ = nullptr;      // q4df_i8_lm_head_inplace_m8 (XE_G4DF_COMPACT_V)
 
     // Weights
-    Q4Linear fc_;                 // INT8 VNNI [H, n_taps * H]
+    core::XeLinear fc_;                 // INT8 VNNI [H, n_taps * H]
     void* hidden_norm_w_ = nullptr;
     void* final_norm_w_ = nullptr;
     void* d_inv_freq_ = nullptr;  // FP32 [64]
@@ -205,7 +205,7 @@ private:
     // XE_G4DF_COMPACT_V=N (0 = off, else a multiple of 16 in [16, V]): compact INT8 draft head over ids [0, N).
     // Compact row r is token r, so its indices need no remap.
     int compact_v_ = 0;
-    Q4Linear head_i8_;               // INT8 VNNI [compact_v_, H] + FP32 row scales
+    core::XeLinear head_i8_;               // INT8 VNNI [compact_v_, H] + FP32 row scales
     void* d_head_blk_ = nullptr;     // I32 [compact_v_ / 16] block table: every entry a copied block
     void* d_head_logits_ = nullptr;  // FP32 [kMaxBlock, compact_v_] raw logits (softcap applied on the host)
     int head_lm_wg_ = 0;             // argmax stage-1 work-groups over compact_v_
@@ -215,7 +215,7 @@ private:
     void load_weights(const std::string& draft_dir);
     void alloc_scratch();
     void build_compact_head();
-    void launch_proj(void* x, const Q4Linear& w, void* y, int B);
+    void launch_proj(void* x, const core::XeLinear& w, void* y, int B);
     void enqueue_ingest_dev(int n);
     ze_command_list_handle_t get_or_record_ingest_graph(int n);
     void enqueue_propose_body(int K, int q_top_k, int splits_sl, int splits_fl);

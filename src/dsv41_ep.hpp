@@ -132,12 +132,23 @@ inline Dsv41EpFiltered dsv41_ep_filter_pairs(const std::vector<Dsv41EpPair>& in,
     return out;
 }
 
-inline bool dsv41_ep_parse_barrier_spin(const char* val) {
-    if (!val || !*val) return false;
+enum class Dsv41EpBarrierMode : uint8_t {
+    Futex = 0,    // XE_EP_BARRIER_SPIN=0: legacy mutex + condition_variable wait
+    Adaptive = 1, // default / auto: pause-spin 50 us -> yield 200 us -> Dekker futex cv.wait
+    Spin = 2,     // XE_EP_BARRIER_SPIN=1: pause-spin 200 us -> yield 2000 us -> Dekker futex cv.wait
+};
+
+inline Dsv41EpBarrierMode dsv41_ep_parse_barrier_mode(const char* val) {
+    if (!val || !*val) return Dsv41EpBarrierMode::Adaptive;
     const std::string s(val);
-    if (s == "0" || s == "off" || s == "false") return false;
-    if (s == "1" || s == "on" || s == "true") return true;
-    throw std::runtime_error("Fail-closed: XE_EP_BARRIER_SPIN must be 0 or 1 (got '" + s + "')");
+    if (s == "auto") return Dsv41EpBarrierMode::Adaptive;
+    if (s == "0" || s == "off" || s == "false") return Dsv41EpBarrierMode::Futex;
+    if (s == "1" || s == "on" || s == "true") return Dsv41EpBarrierMode::Spin;
+    throw std::runtime_error("Fail-closed: XE_EP_BARRIER_SPIN must be 0, 1, or auto (got '" + s + "')");
+}
+
+inline bool dsv41_ep_parse_barrier_spin(const char* val) {
+    return dsv41_ep_parse_barrier_mode(val) != Dsv41EpBarrierMode::Futex;
 }
 
 inline void dsv41_ep_check_sync_error(uint32_t err_word, int rank) {
@@ -166,9 +177,11 @@ struct Dsv41EpPeer {
     int arrived = 0;
     int generation = 0;
     bool abort = false;
-    bool spin_barrier = dsv41_ep_parse_barrier_spin(std::getenv("XE_EP_BARRIER_SPIN"));
+    Dsv41EpBarrierMode barrier_mode = dsv41_ep_parse_barrier_mode(std::getenv("XE_EP_BARRIER_SPIN"));
+    bool spin_barrier = (barrier_mode != Dsv41EpBarrierMode::Futex);
     std::atomic<int> spin_arrived{0};
     std::atomic<int> spin_gen{0};
+    std::atomic<int> spin_waiters{0};
     std::atomic<bool> spin_abort{false};
     std::atomic<uint64_t> barrier_calls{0};
     std::atomic<uint64_t> barrier_wait_ns{0};
@@ -196,30 +209,58 @@ struct Dsv41EpPeer {
         linked[rank] = true;
     }
     // Waits until all `n` ranks reach the barrier. Throws if the peer thread failed and called notify_failure().
+    // Default Adaptive mode avoids OS futex wakeup overhead (~10-30 us) in the common fast case while falling back
+    // to a Dekker-synchronized condition_variable wait when a peer stalls (e.g. cold NVMe read), avoiding CPU burn.
     void host_barrier(int n) {
-        if (spin_barrier) {
+        if (spin_barrier && barrier_mode != Dsv41EpBarrierMode::Futex) {
             if (spin_abort.load(std::memory_order_acquire)) {
                 throw std::runtime_error("Fail-closed: EP peer rank aborted");
             }
             const int gen = spin_gen.load(std::memory_order_acquire);
             if (spin_arrived.fetch_add(1, std::memory_order_acq_rel) + 1 >= n) {
                 spin_arrived.store(0, std::memory_order_relaxed);
-                spin_gen.store(gen + 1, std::memory_order_release);
+                // seq_cst pairs with waiter's seq_cst fetch_add(spin_waiters) + seq_cst load(spin_gen) (Dekker).
+                spin_gen.store(gen + 1, std::memory_order_seq_cst);
+                if (spin_waiters.load(std::memory_order_seq_cst) > 0) {
+                    std::lock_guard<std::mutex> lk(mu);
+                    cv.notify_all();
+                }
                 barrier_calls.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
+            const bool aggressive = (barrier_mode == Dsv41EpBarrierMode::Spin);
+            const auto spin_lim = std::chrono::microseconds(aggressive ? 200 : 50);
+            const auto yield_lim = std::chrono::microseconds(aggressive ? 2000 : 200);
             const auto t0 = std::chrono::steady_clock::now();
-            uint32_t spins = 0;
-            while (spin_gen.load(std::memory_order_acquire) == gen) {
-                if (spin_abort.load(std::memory_order_acquire)) {
-                    throw std::runtime_error("Fail-closed: EP peer rank aborted");
-                }
-                if (++spins < 4000u) {
-#if defined(__x86_64__) || defined(__i386__)
+            bool woke = false;
+            for (;;) {
+                for (int i = 0; i < 32; ++i) {
+                    if (spin_abort.load(std::memory_order_acquire)) {
+                        throw std::runtime_error("Fail-closed: EP peer rank aborted");
+                    }
+                    if (spin_gen.load(std::memory_order_acquire) != gen) {
+                        woke = true;
+                        break;
+                    }
+#if defined(__x86_64__) || defined(_M_X64)
                     __builtin_ia32_pause();
 #endif
-                } else {
-                    std::this_thread::yield();
+                }
+                if (woke) break;
+                const auto waited = std::chrono::steady_clock::now() - t0;
+                if (waited >= yield_lim) break;
+                if (waited >= spin_lim) std::this_thread::yield();
+            }
+            if (!woke) {
+                std::unique_lock<std::mutex> lk(mu);
+                spin_waiters.fetch_add(1, std::memory_order_seq_cst);
+                cv.wait(lk, [&] {
+                    return spin_gen.load(std::memory_order_seq_cst) != gen ||
+                           spin_abort.load(std::memory_order_seq_cst);
+                });
+                spin_waiters.fetch_sub(1, std::memory_order_relaxed);
+                if (spin_abort.load(std::memory_order_acquire)) {
+                    throw std::runtime_error("Fail-closed: EP peer rank aborted");
                 }
             }
             const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -245,7 +286,7 @@ struct Dsv41EpPeer {
         barrier_wait_ns.fetch_add((uint64_t)(dt > 0 ? dt : 0), std::memory_order_relaxed);
     }
     void notify_failure() {
-        spin_abort.store(true, std::memory_order_release);
+        spin_abort.store(true, std::memory_order_seq_cst);
         std::lock_guard<std::mutex> lk(mu);
         abort = true;
         cv.notify_all();

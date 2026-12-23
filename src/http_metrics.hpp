@@ -34,6 +34,7 @@ class HttpMetricsRegistry {
     std::function<Q4CaptureRefusalStats()> cache_refusals_;
     std::function<uint64_t()> kv_pool_exhausted_;
     std::shared_ptr<const QueueWaitStats> queue_wait_;
+    std::function<HttpServerConfig::MoeMetricsSnapshot()> moe_metrics_;
 
     static double seconds(double milliseconds) {
         return std::isfinite(milliseconds) && milliseconds > 0 ? milliseconds / 1000.0 : 0.0;
@@ -43,9 +44,11 @@ public:
     explicit HttpMetricsRegistry(std::function<uint64_t()> cache_bytes = {},
                                  std::function<Q4CaptureRefusalStats()> cache_refusals = {},
                                  std::function<uint64_t()> kv_pool_exhausted = {},
-                                 std::shared_ptr<const QueueWaitStats> queue_wait = {})
+                                 std::shared_ptr<const QueueWaitStats> queue_wait = {},
+                                 std::function<HttpServerConfig::MoeMetricsSnapshot()> moe_metrics = {})
         : cache_bytes_(std::move(cache_bytes)), cache_refusals_(std::move(cache_refusals)),
-          kv_pool_exhausted_(std::move(kv_pool_exhausted)), queue_wait_(std::move(queue_wait)) {}
+          kv_pool_exhausted_(std::move(kv_pool_exhausted)), queue_wait_(std::move(queue_wait)),
+          moe_metrics_(std::move(moe_metrics)) {}
 
     class Request {
         std::shared_ptr<HttpMetricsRegistry> metrics_;
@@ -141,6 +144,15 @@ public:
         append("xe_serve_prefix_cache_bytes", "gauge", "Bytes currently held in host prefix snapshots.", cache_bytes_ ? cache_bytes_() : 0);
         append("xe_serve_kv_pool_exhausted_total", "counter", "Unified KV-pool exhaustion events handled by the batch scheduler.",
                kv_pool_exhausted_ ? kv_pool_exhausted_() : 0);
+        if (moe_metrics_) {
+            const auto ms = moe_metrics_();
+            append("xe_serve_moe_decode_hits_total", "counter", "MoE routed-expert VRAM cache hits during decode/verify.", ms.decode_hits);
+            append("xe_serve_moe_decode_misses_total", "counter", "MoE routed-expert VRAM cache misses during decode/verify.", ms.decode_misses);
+            append("xe_serve_moe_prefill_hits_total", "counter", "MoE routed-expert VRAM cache hits during prefill.", ms.prefill_hits);
+            append("xe_serve_moe_prefill_misses_total", "counter", "MoE routed-expert VRAM cache misses during prefill.", ms.prefill_misses);
+            append("xe_serve_moe_active_slots", "gauge", "Currently active MoE VRAM cache slots.", ms.active_slots);
+            append("xe_serve_moe_total_slots", "gauge", "Configured MoE VRAM cache slot capacity.", ms.total_slots);
+        }
         if (queue_wait_) queue_wait_->append_prometheus(out);
         if (cache_refusals_) {
             const Q4CaptureRefusalStats r = cache_refusals_();
@@ -153,6 +165,8 @@ public:
                    "Prefix length of the largest declined snapshot.", r.max_tokens);
         }
         append("xe_serve_response_history_bytes", "gauge", "Bytes accounted to stored Responses history.", history.bytes);
+        append("xe_serve_response_token_cache_bytes", "gauge", "Bytes charged for cached Responses prompt encodings.", history.token_cache_bytes);
+        append("xe_serve_response_token_cache_reused_tokens_total", "counter", "Prompt tokens reused during Responses encoding.", history.reused_tokens);
         append("xe_serve_response_history_entries", "gauge", "Response IDs available for continuation.", history.entries);
         append("xe_serve_response_history_hits_total", "counter", "Successful previous response lookups.", history.hits);
         append("xe_serve_response_history_misses_total", "counter", "Unavailable previous response lookups.", history.misses);

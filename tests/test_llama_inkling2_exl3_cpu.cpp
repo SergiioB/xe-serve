@@ -296,6 +296,47 @@ void test_inkling2_softcap_and_embed_ring() {
     check(out_st == out_mt, "Inkling-2 H=2304 EXL3 embed ring unpack ST == MT");
 }
 
+void test_inkling2_prefill_policies() {
+    // Inkling-2 L2-strip Auto policy mirrors Llama: INT8 strips for bits2 <= 10 at M >= 256,
+    // exact FP16 strips above that, per-tile kernels below the path minimums, lm_head excluded.
+    for (int b2 : kExl3AllBits2) {
+        check(exl3_dp_choose(Exl3PrefillDtype::Auto, kInk2Exl3DpAutoInt8, b2, 255, 6528, 2304) == Exl3DpPath::Legacy,
+              "Inkling-2 Auto M=255 stays Legacy");
+        check(exl3_dp_choose(Exl3PrefillDtype::Auto, kInk2Exl3DpAutoInt8, b2, 256, 6528, 2304) ==
+                  (b2 <= 10 ? Exl3DpPath::StripInt8 : Exl3DpPath::Legacy),
+              "Inkling-2 Auto M=256 uses StripInt8 for bits2<=10");
+        check(exl3_dp_choose(Exl3PrefillDtype::Auto, kInk2Exl3DpAutoInt8, b2, 2048, 2304, 3072) ==
+                  (b2 <= 10 ? Exl3DpPath::StripInt8 : Exl3DpPath::StripFp16),
+              "Inkling-2 Auto M=2048 uses StripInt8 for bits2<=10 else StripFp16");
+        check(exl3_dp_choose(Exl3PrefillDtype::Fp16, kInk2Exl3DpAutoInt8, b2, 2048, 6528, 2304) == Exl3DpPath::StripFp16,
+              "Inkling-2 Fp16 policy forces exact StripFp16");
+        check(exl3_dp_choose(Exl3PrefillDtype::Auto, kInk2Exl3DpAutoInt8, b2, 2048, 200058, 2304, true) == Exl3DpPath::Legacy,
+              "Inkling-2 lm_head stays Legacy");
+        check(!dense_exl3_prefill_uses_int8(Exl3PrefillDtype::Auto, b2), "Inkling-2 dense per-tile Auto keeps exact FP16");
+    }
+
+    // Strip plans for the Inkling-2 projection shapes (qside 6528x2304, wk/wv 1024x2304, wo 2304x3072)
+    const int shapes[][2] = {{6528, 2304}, {1024, 2304}, {2304, 3072}};
+    for (const auto& sh : shapes) {
+        const auto pi = exl3_dp_plan_strips(sh[0], sh[1], Exl3DpPath::StripInt8, 2048);
+        check(pi.num_strips >= 1 && pi.strip_cols >= 128 && (pi.strip_cols % 128) == 0 && pi.strip_bytes <= kExl3DpStripBytes,
+              "Inkling-2 projection StripInt8 plan valid");
+        const auto pf = exl3_dp_plan_strips(sh[0], sh[1], Exl3DpPath::StripFp16, 2048);
+        check(pf.num_strips >= 1 && pf.strip_cols >= 128 && (pf.strip_cols % 128) == 0 && pf.strip_bytes <= kExl3DpStripBytes,
+              "Inkling-2 projection StripFp16 plan valid");
+    }
+
+    // The raw1024 grouped MoE prefill covers every Inkling-2 expert bitrate for gate/up (t128) and
+    // down (t256, D=2304 % 256 == 0); i8u8 gate/up covers bits2 <= 10 (b4..b10).
+    for (int b2 : {4, 5, 6, 7, 8, 10}) {
+        check(exl3_moe_bits2_index(b2) >= 0, "i8u8-eligible expert bitrate indexes the MoE table");
+        check(exl3_dp_choose(Exl3PrefillDtype::Auto, true, b2, 256, 2304, 1152) == Exl3DpPath::StripInt8,
+              "down proj N=2304 K=1152 takes StripInt8");
+    }
+    check(exl3_moe_bits2_index(12) == 6, "b12 stays on exact-FP16 raw kernels");
+    check((2304 % 256) == 0 && (1152 % 128) == 0, "Inkling-2 MoE shapes fit raw t128 gate/up + t256 down");
+}
+
 void test_source_contracts() {
     namespace fs = std::filesystem;
     fs::path root = fs::absolute(__FILE__).parent_path().parent_path();
@@ -322,6 +363,30 @@ void test_source_contracts() {
     check(ink_src.find("spillMemSize != 0") != std::string::npos, "inkling2 enforces 0-spill EXL3 gate");
     check(ink_src.find("ink2_exl3_swiglu_softcap_had128_f16") != std::string::npos, "inkling2 uses softcapped EXL3 SwiGLU");
     check(ink_src.find("ink2_logit_softcap_f32") != std::string::npos, "inkling2 uses EXL3 logit softcap");
+    check(ink_src.find("exl3_dp_load_kernels") != std::string::npos, "inkling2 loads L2-strip kernels");
+    check(ink_src.find("exl3_dp_launch_part") != std::string::npos, "inkling2 dispatches L2-strip prefill");
+    check(ink_src.find("kInk2Exl3DpAutoInt8") != std::string::npos, "inkling2 uses kInk2Exl3DpAutoInt8 policy");
+    check(ink_src.find("exl3_dp_scratch_bytes") != std::string::npos, "inkling2 allocates L2-strip scratch");
+    check(ink_src.find("exl3_mul1_moe_pre_raw_t128_") != std::string::npos, "inkling2 wires raw1024 grouped MoE gate/up prefill");
+    check(ink_src.find("exl3_mul1_moe_pre_raw_t256_") != std::string::npos, "inkling2 wires raw1024 grouped MoE down prefill");
+    check(ink_src.find("exl3_mul1_moe_pre_i8u8_t128_") != std::string::npos, "inkling2 wires i8u8 grouped MoE gate/up prefill");
+    check(ink_src.find("ink2_exl3_swiglu_softcap_had128_sorted_asum_f16") != std::string::npos,
+          "inkling2 uses the sorted softcap SwiGLU for the raw down_proj");
+    check(ink_src.find("slot_ids_dev_") != std::string::npos, "inkling2 batched slot kernels take device slot ids");
+    check(ink_src.find("capture_slot_prefix") != std::string::npos, "inkling2 exposes Tier-2 prefix capture");
+    check(ink_src.find("restore_slot_prefix") != std::string::npos, "inkling2 exposes Tier-2 prefix restore");
+
+    const std::string ink_cl = read_all(root / "kernels" / "inkling2_ops.cl");
+    check(ink_cl.find("ink2_exl3_swiglu_softcap_had128_sorted_asum_f16") != std::string::npos,
+          "sorted softcap SwiGLU kernel exists in inkling2_ops.cl");
+    check(ink_cl.find("slot_ids") != std::string::npos, "inkling2_ops.cl batched kernels take slot_ids");
+    const std::string sched_src = read_all(root / "src" / "dense_batch_scheduler.hpp");
+    check(sched_src.find("DensePrefixTier2") != std::string::npos, "scheduler exposes the Tier-2 prefix hook");
+    check(sched_src.find("PrefixCacheResult::Snapshot") != std::string::npos, "scheduler tags Tier-2 restores as Snapshot");
+    check(sched_src.find("PrefixCacheResult::Live") != std::string::npos, "scheduler tags slot reuse as Live");
+    const std::string t2_src = read_all(root / "src" / "inkling2_prefix_cache.hpp");
+    check(t2_src.find("restore_slot_prefix") != std::string::npos, "Tier-2 cache restores via the engine");
+    check(t2_src.find("capture_slot_prefix") != std::string::npos, "Tier-2 cache captures via the engine");
 }
 
 } // namespace
@@ -330,6 +395,7 @@ int main() {
     test_llama_rope_scaling();
     test_llama_and_inkling2_tensor_mapping();
     test_dense_prefill_policy();
+    test_inkling2_prefill_policies();
     test_supertile_fusion_and_cpu_parity();
     test_inkling2_softcap_and_embed_ring();
     test_source_contracts();

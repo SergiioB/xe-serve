@@ -18,7 +18,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace xe2 {
@@ -120,6 +122,26 @@ inline KvAdmitVerdict kv_admit_worse(const KvAdmitVerdict& a, const KvAdmitVerdi
     return ha <= hb ? a : b;
 }
 
+
+// Admission target policy. Strict reserves the whole prompt+generation envelope up front. Rolling reserves
+// only a 2K-token horizon beyond the current/prompt position, except that an already reserved high-water
+// mark is retained until the sequence is within 32 tokens of it.
+enum class KvAdmitMode { Strict, Rolling };
+
+inline KvAdmitMode kv_admit_mode(const char* strict) {
+    if (!strict || std::string_view(strict) == "0") return KvAdmitMode::Rolling;
+    if (std::string_view(strict) == "1") return KvAdmitMode::Strict;
+    throw std::invalid_argument("XE_KV_ADMIT_STRICT must be 0 or 1");
+}
+
+inline int kv_admit_target(KvAdmitMode mode, int prompt, int max_tokens, int max_seq, int position, int reserved = 0) {
+    const int64_t limit = std::min<int64_t>(max_seq, int64_t(prompt) + std::max(1, max_tokens));
+    if (mode == KvAdmitMode::Strict || reserved >= limit) return (int)limit;
+    if (reserved > 0 && int64_t(position) + 32 < reserved) return reserved;
+    return (int)std::min<int64_t>(limit, int64_t(std::max(prompt, position)) + 2048);
+}
+
+
 // One job's claim on the pool: its slot, the positions it may write, and whether its slot is reset first
 // (fresh) or keeps the pages it has (live prefix reuse, or a job already running).
 struct KvSlotTarget {
@@ -127,6 +149,42 @@ struct KvSlotTarget {
     int tokens = 0;
     bool fresh = false;
 };
+
+// Growth arbitration seam shared by the production scheduler and CPU tests. Jobs are shared-pointer-like
+// objects with `prefilling`, `slot_id` and `kv_reserved` members. `target(job)` returns the next desired
+// reservation; `admit(others, incoming)` is the engine/rank admission functor. When every needed extension
+// fits, reservations are updated in place and active.size() is returned. Otherwise the newest
+// non-prefilling job is selected for parking. Extension vectors are allocated only once a job is near its
+// watermark (need > reserved).
+template <class Jobs, class Target, class Admit>
+size_t kv_growth_victim(Jobs& active, Target target, Admit admit) {
+    size_t victim = active.size();
+    for (size_t i = 0; i < active.size(); ++i) {
+        auto& j = active[i];
+        if (j->prefilling) continue;
+        const int need = target(*j);
+        if (need <= j->kv_reserved) continue;
+        std::vector<KvSlotTarget> others;
+        others.reserve(active.size() ? active.size() - 1 : 0);
+        for (size_t k = 0; k < active.size(); ++k) {
+            if (k != i) others.push_back({active[k]->slot_id, active[k]->kv_reserved, false});
+        }
+        const auto verdict = admit(others, KvSlotTarget{j->slot_id, need, false});
+        if (verdict.kind == KvAdmit::Fits) {
+            j->kv_reserved = need;
+        } else {
+            // Pressure evicts the newest decoder in the batch, not necessarily the job whose watermark
+            // extension first discovered the pressure. Prefillers are never victims.
+            for (size_t k = active.size(); k-- > 0;) {
+                if (!active[k]->prefilling) {
+                    victim = k;
+                    break;
+                }
+            }
+        }
+    }
+    return victim;
+}
 
 inline std::string kv_admit_message(const KvAdmitVerdict& v, int request_tokens, int capacity_tokens, uint64_t chunk_bytes) {
     const std::string mib = std::to_string(chunk_bytes >> 20);
