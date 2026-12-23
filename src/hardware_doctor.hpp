@@ -6,7 +6,10 @@
 // Every Linux input root is injectable, so the complete diagnostic matrix is CPU-testable
 // against synthetic sysfs/procfs/dev fixtures without root, a GPU, or Level Zero.
 
+#include "platform_compat.hpp"
+#include "device_topology.hpp"
 #include "hardware_policy.hpp"
+#include "pcie_root_port_reader.hpp"
 #include "json_mini.hpp"
 #include "version.hpp"
 
@@ -83,6 +86,7 @@ using ODirectProbe = std::function<bool(const std::string&, std::string&)>;
 using AccessProbe = std::function<bool(const std::string&)>; // read+write access to one device node
 using StorageTotalProbe = std::function<uint64_t(const std::string&)>; // total bytes of the filesystem at a path
 using HostReadProbe = std::function<double(int)>;             // measured host read GB/s with N threads, 0 = unavailable
+using TopologyProbe = std::function<std::vector<TopologyGpu>()>; // Level Zero ordinals, VRAM, bandwidth, displays and peers
 
 struct Options {
     FsRoots roots;
@@ -101,6 +105,7 @@ struct Options {
     AccessProbe access_probe;
     StorageTotalProbe storage_total_probe;
     HostReadProbe host_read_probe;
+    TopologyProbe topology_probe;
     std::string ngram_table;
     std::function<uint64_t(const std::string&)> block_size_probe;  // st_blksize, zero if unavailable
 };
@@ -322,22 +327,17 @@ struct GpuSysInfo {
     std::string card;
     fs::path card_path;
     fs::path device_path;
+    std::string bdf;                 // PCI domain:bus:device.function when sysfs resolves it
     uint32_t vendor = 0;
     uint32_t device = 0;
     std::string driver;
     std::string arch;
     bool battlemage = false;
+    bool xe_igpu = false;
 };
 
-inline std::string battlemage_arch(uint32_t device) {
-    // Match L0Runtime device-ID classification (src/l0_runtime.cpp):
-    //   0xE20x / 0xE21x -> bmg_g21 (Arc B570 / B580 / Pro B50 / Pro B60)
-    //   0xE22x          -> bmg_g31 (Arc Pro B65 / B65 Super / Pro B70, incl. 0xE223)
-    const uint32_t masked = device & 0xFFF0u;
-    if (masked == 0xE200u || masked == 0xE210u) return "bmg_g21";
-    if (masked == 0xE220u) return "bmg_g31";
-    return {};
-}
+using xe2::battlemage_arch;
+using xe2::integrated_xe_arch;
 
 inline std::vector<GpuSysInfo> scan_intel_gpus(const std::string& sys_root) {
     std::vector<GpuSysInfo> out;
@@ -351,6 +351,9 @@ inline std::vector<GpuSysInfo> scan_intel_gpus(const std::string& sys_root) {
         g.card = name;
         g.card_path = ent.path();
         g.device_path = ent.path() / "device";
+        std::error_code canon_ec;
+        const fs::path canonical_device = fs::canonical(g.device_path, canon_ec);
+        if (!canon_ec) g.bdf = canonical_device.filename().string();
         if (!read_hex_file(g.device_path / "vendor", g.vendor)) continue;
         if (g.vendor != 0x8086U) continue;
         (void)read_hex_file(g.device_path / "device", g.device);
@@ -359,6 +362,10 @@ inline std::vector<GpuSysInfo> scan_intel_gpus(const std::string& sys_root) {
         if (!sl_ec) g.driver = driver.filename().string();
         g.arch = battlemage_arch(g.device);
         g.battlemage = !g.arch.empty();
+        if (!g.battlemage) {
+            g.arch = integrated_xe_arch(g.device);
+            g.xe_igpu = !g.arch.empty();
+        }
         out.push_back(std::move(g));
     }
     std::sort(out.begin(), out.end(), [](const GpuSysInfo& a, const GpuSysInfo& b) { return a.card < b.card; });
@@ -389,10 +396,8 @@ inline bool connector_state_known(const std::string& sys_root, const std::string
 }
 
 inline double parse_link_speed(const std::string& s) {
-    std::istringstream is(s);
     double v = 0.0;
-    is >> v;
-    return is ? v : 0.0;
+    return xe2::pcie::parse_link_speed_gtps(s, v) ? v : 0.0;
 }
 
 inline int parse_link_width(const std::string& s) {
@@ -417,33 +422,25 @@ struct PcieLink {
     bool via_bridge = false;   // the values come from an upstream port, not the endpoint
 };
 
-inline PcieLink read_pcie_link_at(const fs::path& dir) {
-    PcieLink l;
-    l.cur_speed_s = read_trimmed(dir / "current_link_speed");
+inline void read_pcie_max_link_at(const fs::path& dir, PcieLink& l) {
     l.max_speed_s = read_trimmed(dir / "max_link_speed");
-    l.cur_width = parse_link_width(read_trimmed(dir / "current_link_width"));
     l.max_width = parse_link_width(read_trimmed(dir / "max_link_width"));
-    return l;
 }
 
 inline PcieLink read_pcie_link(const fs::path& device_path) {
-    PcieLink l = read_pcie_link_at(device_path);
-    const double max_speed = parse_link_speed(l.max_speed_s);
-    if (!hwpolicy::is_virtual_bridge_link(max_speed, l.max_width)) return l;
-    std::error_code ec;
-    fs::path p = fs::canonical(device_path, ec);
-    if (ec) return l;
-    for (int level = 0; level < 3; ++level) {
-        const fs::path parent = p.parent_path();
-        if (parent.empty() || parent == p) break;
-        p = parent;
-        PcieLink up = read_pcie_link_at(p);
-        const double up_speed = parse_link_speed(up.max_speed_s);
-        if (up.max_width == 0 && up_speed <= 0.0) break;   // left the PCI tree
-        if (!hwpolicy::is_virtual_bridge_link(up_speed, up.max_width)) {
-            up.via_bridge = true;
-            return up;
-        }
+    // Select the directory by negotiated *current* link state. The endpoint can expose the
+    // Battlemage low-power 2.5 GT/s x1 sentinel even when max_link_* truthfully describes the
+    // physical slot; judging the sentinel from max_link_* therefore misses exactly the case that
+    // needs the parent root/upstream port. pcie_root_port_reader walks PCI-function ancestors and
+    // fails closed if no non-sentinel current link exists.
+    const xe2::pcie::LinkTelemetry telemetry = xe2::pcie::read_pcie_link_telemetry(device_path);
+    const fs::path selected = telemetry.selected_path.empty() ? device_path : telemetry.selected_path;
+    PcieLink l;
+    read_pcie_max_link_at(selected, l);
+    if (telemetry.valid() && telemetry.source != xe2::pcie::LinkSource::EndpointSentinelUnresolved) {
+        l.cur_speed_s = telemetry.speed_text;
+        l.cur_width = telemetry.lanes;
+        l.via_bridge = telemetry.source == xe2::pcie::LinkSource::ParentBridge;
     }
     return l;
 }
@@ -664,7 +661,8 @@ inline const std::vector<std::string>& required_kernel_stems() {
         "qwen4_moe_kernels", "qwen4_moe_kernels_decode128", "qwen4_i8_tiers", "qwen4_i8_tiers_decode128",
         "qwen4_multislot", "qwen4_exl3", "qwen4_exl3_decode128", "exl3_dense_prefill_l2",
         "glm5_next_ops", "glm5_next_ops_decode128", "deepseek_v41_ops", "deepseek_v41_ops_decode128",
-        "nemochonk_ops", "nemochonk_ops_decode128",
+        "nemochonk_ops", "nemochonk_ops_decode128", "nemochonk_exl3_ops",
+        "muse_glimmer_ops", "muse_glimmer_ops_decode128",
     };
     return stems;
 }
@@ -687,17 +685,17 @@ inline bool probe_odirect(const fs::path& dir, std::string& error) {
         return false;
     }
     std::memset(aligned, 0, 4096);
-    const int fd = ::open(probe.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_DIRECT, 0600);
+    const int fd = ::open(probe.string().c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_DIRECT, 0600);
     if (fd < 0) {
         error = std::strerror(errno);
-        std::free(aligned);
+        xe_aligned_free(aligned);
         return false;
     }
-    ::unlink(probe.c_str());
+    ::unlink(probe.string().c_str());
     const ssize_t n = ::write(fd, aligned, 4096);
     const int write_errno = errno;
     ::close(fd);
-    std::free(aligned);
+    xe_aligned_free(aligned);
     if (n != 4096) {
         error = n < 0 ? std::strerror(write_errno) : "short O_DIRECT write";
         return false;
@@ -712,7 +710,7 @@ inline bool probe_odirect(const fs::path& dir, std::string& error) {
 inline hwpolicy::GpuTopology gpu_topology(const std::vector<GpuSysInfo>& gpus) {
     hwpolicy::GpuTopology t;
     for (const auto& g : gpus) {
-        if (!g.battlemage) continue;
+        if (!g.battlemage && !g.xe_igpu) continue;
         uint64_t vram = read_u64_file(g.device_path / "mem_info_vram_total");
         if (vram == 0) vram = read_u64_file(g.card_path / "mem_info_vram_total");
         if (vram == 0) vram = known_vram_bytes(g.device);   // the xe driver does not expose mem_info_vram_total
@@ -722,9 +720,7 @@ inline hwpolicy::GpuTopology gpu_topology(const std::vector<GpuSysInfo>& gpus) {
         }
         if (t.count == 0) {
             t.arch = g.arch;
-            const PcieLink link = read_pcie_link(g.device_path);
-            t.pcie_gt_s = parse_link_speed(link.cur_speed_s);
-            t.pcie_width = link.cur_width;
+            if (!g.xe_igpu) { const PcieLink l = read_pcie_link(g.device_path); t.pcie_gt_s = parse_link_speed(l.cur_speed_s); t.pcie_width = l.cur_width; }
         }
         ++t.count;
         if (vram > 0 && (t.vram_bytes == 0 || vram < t.vram_bytes)) t.vram_bytes = vram;
@@ -775,24 +771,63 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
     if (m.model_type.empty()) return m;
     known = true;
 
-    std::string quant;
-    std::ifstream qf(fs::path(dir) / "quantization_config.json");
-    if (qf) {
-        std::stringstream qb;
-        qb << qf.rdbuf();
-        JsonVal q;
-        if (JsonParser::try_parse_strict(qb.str(), q) && q.type == JsonVal::Object) quant = str_of(q, "quant_method");
+    std::string quant, quant_fmt, quant_algo;
+    auto inspect_quant_obj = [&](const JsonVal& q) {
+        if (q.type != JsonVal::Object) return;
+        if (quant.empty()) quant = str_of(q, "quant_method");
+        if (quant.empty()) quant = str_of(q, "quant_type");
+        if (quant.empty() && q.has("language_model") && q.at("language_model").type == JsonVal::Object)
+            quant = str_of(q.at("language_model"), "scheme");
+        if (quant_algo.empty()) quant_algo = str_of(q, "quant_algo");
+        if (quant_algo.empty() && q.has("quantization") && q.at("quantization").type == JsonVal::Object)
+            quant_algo = str_of(q.at("quantization"), "quant_algo");
+        if (quant_fmt.empty()) quant_fmt = str_of(q, "format");
+    };
+    for (const char* qname : {"quantization_config.json", "packed_quant_config.json", "hf_quant_config.json"}) {
+        std::ifstream qf(fs::path(dir) / qname);
+        if (!qf) continue;
+        std::stringstream qb; qb << qf.rdbuf(); JsonVal q;
+        if (JsonParser::try_parse_strict(qb.str(), q)) inspect_quant_obj(q);
+    }
+    if (cfg.has("quantization_config")) inspect_quant_obj(cfg.at("quantization_config"));
+    if (cfg.has("text_config") && cfg.at("text_config").type == JsonVal::Object &&
+        cfg.at("text_config").has("quantization_config")) {
+        inspect_quant_obj(cfg.at("text_config").at("quantization_config"));
     }
     const hwpolicy::Engine eng = hwpolicy::engine_from_model_type(m.model_type);
     if (quant == "exl3") m.format = hwpolicy::ModelFormat::Exl3Mul1;
     else if (quant == "fp8") m.format = hwpolicy::ModelFormat::Fp8;
     else if (quant == "mxfp4") m.format = hwpolicy::ModelFormat::Mxfp4;
-    else if (eng == hwpolicy::Engine::Qwen4Moe) m.format = hwpolicy::ModelFormat::XeBit;   // non-EXL3 Qwen4 checkpoints are XeBit
-    m.moe = eng != hwpolicy::Engine::Other || cfg.has("num_experts") || cfg.has("n_routed_experts") || cfg.has("num_local_experts");
+    else if (quant == "nvfp4" || quant_fmt.find("nvfp4") != std::string::npos ||
+             quant_algo.find("NVFP4") != std::string::npos || quant_algo.find("nvfp4") != std::string::npos)
+        m.format = hwpolicy::ModelFormat::Nvfp4;
+    else if (quant == "fractional_q4" || quant.rfind("fractional_q4 ", 0) == 0 || quant == "int4" || quant == "qat_int4" ||
+             (quant == "compressed-tensors" &&
+              (quant_fmt.find("int") != std::string::npos || quant_fmt.find("pack-quantized") != std::string::npos))) {
+        m.format = hwpolicy::ModelFormat::Int4;
+    } else if (eng == hwpolicy::Engine::Qwen4Moe) {
+        m.format = hwpolicy::ModelFormat::XeBit;   // non-EXL3 Qwen4 checkpoints are XeBit
+    } else if (eng == hwpolicy::Engine::MuseGlimmer && quant.empty() && quant_algo.empty()) {
+        std::string dt = str_of(cfg, "torch_dtype");
+        if (dt.empty()) dt = str_of(cfg, "dtype");
+        if (dt.empty() && cfg.has("text_config") && cfg.at("text_config").type == JsonVal::Object) {
+            dt = str_of(cfg.at("text_config"), "torch_dtype");
+            if (dt.empty()) dt = str_of(cfg.at("text_config"), "dtype");
+        }
+        if (dt == "bfloat16" || dt == "bf16") m.format = hwpolicy::ModelFormat::Bf16;
+    }
+    const bool moe_engine = (eng == hwpolicy::Engine::Qwen4Moe || eng == hwpolicy::Engine::DeepSeekV41 ||
+                             eng == hwpolicy::Engine::GlmFlash || eng == hwpolicy::Engine::NemoChonk);
+    m.moe = moe_engine || cfg.has("num_experts") || cfg.has("n_routed_experts") || cfg.has("num_local_experts");
 
     for (const auto& ent : fs::directory_iterator(dir, ec)) {
         if (ent.path().extension() == ".safetensors") m.weights_bytes += fs::file_size(ent.path(), ec);
     }
+    m.routed_expert_bytes = hwpolicy::scan_safetensors_expert_bytes(dir); m.ngram_sidecar_bytes = hwpolicy::ngram_sidecar_file_bytes(dir);
+    const auto has_mtp = [](const JsonVal& v) {
+        return v.type == JsonVal::Object && (v.has("mtp") || (v.has("mtp_num_hidden_layers") && v.at("mtp_num_hidden_layers").as_int() > 0));
+    };
+    m.embedded_mtp = has_mtp(cfg) || (cfg.has("text_config") && has_mtp(cfg.at("text_config")));
     const uint64_t vram_total = gpu.vram_bytes * static_cast<uint64_t>(std::max(0, gpu.count));
     const uint64_t usable = vram_total / 100ULL * 85ULL;   // keep ~15% of VRAM for KV, scratch and activations
     if (m.moe && vram_total > 0 && m.weights_bytes > usable) {
@@ -800,6 +835,54 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
         m.cold_expert_bytes = m.weights_bytes - usable;
     }
     return m;
+}
+
+inline int nominal_gpu_gb(uint64_t vram_bytes) {
+    if (vram_bytes == 0) return 0;
+    static constexpr int sizes[] = {10, 12, 16, 24, 32, 48, 64};
+    const double gib = (double)vram_bytes / 1073741824.0;
+    int best = 0;
+    double best_dist = 1e100;
+    for (int s : sizes) {
+        const double d = std::abs((double)s - gib);
+        if (d < best_dist) { best_dist = d; best = s; }
+    }
+    return best;
+}
+
+// Informational mixed-rig topology recipe. `cards` uses Level Zero ordinals supplied by main;
+// it deliberately does not infer anything from DRM card numbering.
+inline void add_mixed_topology_check(Report& r, const std::vector<TopologyGpu>& cards) {
+    if (cards.size() < 3) return;
+    std::vector<TopologyGpu> ranked = topology_ranked(cards);
+    const int strongest = nominal_gpu_gb(ranked[0].vram_bytes);
+    const int weakest = nominal_gpu_gb(ranked.back().vram_bytes);
+    if (strongest == 0 || weakest == 0 || strongest == weakest) return;
+    size_t pair_end = 1;
+    while (pair_end < ranked.size() && nominal_gpu_gb(ranked[pair_end].vram_bytes) == strongest) ++pair_end;
+    if (pair_end < 2 || pair_end >= ranked.size()) return;   // need one matched pair plus at least one auxiliary card
+    std::vector<int> pair;
+    try {
+        pair = select_devices(cards, {}, 2, true);   // prefer the matched mutual-P2P pair, not merely the first two ranked cards
+    } catch (...) {
+        return;
+    }
+    if (pair.size() != 2) return;
+    const TopologyGpu& aux = ranked.back();
+    uint64_t nominal = 0;
+    for (const auto& g : cards) if (g.vram_bytes > 0) nominal += (uint64_t)nominal_gpu_gb(g.vram_bytes);
+    const std::string pair_ids = topology_ids(pair);
+    std::ostringstream detail;
+    detail << "Nominal pooled capacity: " << nominal << " GB across " << cards.size() << " GPUs. "
+           << "Keep the matched pair on the tensor-parallel endpoint and the auxiliary card free for a second serving lane.\n"
+           << "A. Unified heterogeneous pipeline\n"
+           << "  xe-serve serve --model \"$POOLED_MODEL\" --pp auto --devices all\n"
+           << "B. Dual-server split fleet (run separately)\n"
+           << "  xe-serve serve --model \"$FLAGSHIP_MODEL\" --tp 2 --devices " << pair_ids << " --port 8000\n"
+           << "  xe-serve serve --model \"$CODING_MODEL\" --devices " << aux.index << " --port 8001";
+    add_check(r, "gpu.mixed_topology", "gpu", Status::Pass,
+              "Mixed GPU host: matched pair " + pair_ids + " plus auxiliary GPU " + std::to_string(aux.index),
+              detail.str());
 }
 
 // Host topology for `serve --moe-cpu-cold auto`: CPU, memory and GPU facts from real /proc and /sys.
@@ -848,25 +931,41 @@ inline Report collect_report(const Options& input_opts) {
 
     const std::vector<GpuSysInfo> gpus = scan_intel_gpus(sys);
     int battlemage_count = 0;
-    for (const auto& g : gpus) if (g.battlemage) ++battlemage_count;
+    int xe_igpu_count = 0;
+    for (const auto& g : gpus) {
+        if (g.battlemage) ++battlemage_count;
+        if (g.xe_igpu) ++xe_igpu_count;
+    }
     if (gpus.empty()) {
         add_check(r, "gpu.intel", "gpu", Status::Fail,
                   "No Intel GPU found in sysfs",
                   "No PCI device with vendor 0x8086 was found under " + sys + "/class/drm.",
                   "Check `lspci -nnk | grep -A3 -E 'VGA|3D|Display'` and enable the Arc GPU in BIOS/firmware.");
-    } else if (battlemage_count == 0) {
+    } else if (battlemage_count == 0 && xe_igpu_count == 0) {
         add_check(r, "gpu.battlemage", "gpu", Status::Fail,
-                  "Intel display hardware is present, but no Arc Battlemage GPU was detected",
-                  "xe-serve supports Arc B570/B580 and Arc Pro B50/B60/B65/B70 Xe2 cards.",
-                  "Use a supported Battlemage card, or run xe-serve on the host that has it installed.");
+                  "Intel display hardware is present, but no supported Arc GPU was detected",
+                  "xe-serve supports Arc B570/B580, Arc Pro B50/B60/B65/B70 (Xe2), and Lunar Lake / Panther Lake Xe2/Xe3 iGPUs.",
+                  "Use a supported Intel Arc GPU, or run xe-serve on the host that has it installed.");
+    } else if (battlemage_count == 0) {
+        add_check(r, "gpu.xe_igpu", "gpu", Status::Pass,
+                  std::to_string(xe_igpu_count) + " Intel Arc Xe2/Xe3 integrated GPU" + (xe_igpu_count == 1 ? "" : "s") + " detected (SPIR-V JIT / UMA)",
+                  "Lunar Lake (lnl_m) / Panther Lake (ptl) PCI IDs are visible in sysfs; kernels compile via portable SPIR-V JIT.");
     } else {
         add_check(r, "gpu.battlemage", "gpu", Status::Pass,
                   std::to_string(battlemage_count) + " Intel Arc Battlemage GPU" + (battlemage_count == 1 ? "" : "s") + " detected",
                   "Battlemage PCI IDs are visible in sysfs.");
     }
 
+    if (opt.topology_probe) {
+        try {
+            add_mixed_topology_check(r, opt.topology_probe());
+        } catch (...) {
+            // Topology recipes are informational; the hard Level Zero visibility check below remains authoritative.
+        }
+    }
+
     for (const auto& g : gpus) {
-        if (!g.battlemage) continue;
+        if (!g.battlemage && !g.xe_igpu) continue;
         const std::string prefix = "gpu." + g.card;
         if (g.driver == "xe") {
             add_check(r, prefix + ".driver", "driver", Status::Pass,
@@ -902,6 +1001,8 @@ inline Report collect_report(const Options& input_opts) {
                       g.card + " has no connected display output",
                       "The inference GPU is not driving a monitor.");
         }
+
+        if (g.xe_igpu) continue;
 
         const PcieLink link = read_pcie_link(g.device_path);
         const std::string& cur_speed_s = link.cur_speed_s;
@@ -1127,10 +1228,11 @@ inline Report collect_report(const Options& input_opts) {
         const auto source = mount_source_for_path(path, proc + "/mounts", &type);
         if (type != "zfs") return source;
         // st_blksize is an I/O hint, not a query of the dataset property.
-        struct stat st {};
-        uint64_t bytes = 0;
+        struct stat st {}; uint64_t bytes = 0;
         if (opt.block_size_probe) bytes = opt.block_size_probe(path);
+#if !defined(_WIN32)
         else if (::stat(path.c_str(), &st) == 0 && st.st_blksize > 0) bytes = st.st_blksize;
+#endif
         if (!bytes) return source;
         const bool large = bytes > 16384;
         add_check(r, id, "storage", large ? Status::Warn : Status::Pass,
@@ -1156,7 +1258,7 @@ inline Report collect_report(const Options& input_opts) {
             double free_gib = 0.0;
             if (opt.storage_free_probe) {
                 free_gib = static_cast<double>(opt.storage_free_probe(anc.string())) / 1073741824.0;
-            } else if (::statvfs(anc.c_str(), &vfs) == 0) {
+            } else if (::statvfs(anc.string().c_str(), &vfs) == 0) {
                 free_gib = static_cast<double>(vfs.f_bavail) * static_cast<double>(vfs.f_frsize) / 1073741824.0;
             }
             const std::string source = check_mount(anc.string(), "storage.zfs_recordsize");
@@ -1340,7 +1442,7 @@ inline Report collect_report(const Options& input_opts) {
                       "Run on an AVX2-or-newer x86-64 host to use --moe-cpu-cold.");
         } else {
             add_check(r, "cpu.isa", "cpu", Status::Pass, "CPU: " + cpu_line.str(),
-                      std::string("CPU-cold kernels run the ") + hwpolicy::cpu_isa_name(hwpolicy::cpu_cold_kernel_isa(topo.cpu.isa)) + " path.");
+                      std::string("CPU-cold kernels run the ") + hwpolicy::cpu_isa_name(topo.cpu.isa) + " path.");
         }
 
         if (topo.cpu.logical_cores > 0 && topo.cpu.isa != hwpolicy::CpuIsa::Scalar && topo.mem.budget > (3ULL << 30)) {
@@ -1474,7 +1576,7 @@ inline std::string policy_json(const PolicyReport& p) {
     std::string o;
     o += "  \"hardware\": {\n";
     o += "    \"cpu\": {\"isa\": " + json_escape(hwpolicy::cpu_isa_name(t.cpu.isa)) +
-         ", \"cpu_cold_kernel_isa\": " + json_escape(hwpolicy::cpu_isa_name(hwpolicy::cpu_cold_kernel_isa(t.cpu.isa))) +
+         ", \"cpu_cold_kernel_isa\": " + json_escape(hwpolicy::cpu_isa_name(t.cpu.isa)) +
          ", \"logical_cores\": " + std::to_string(t.cpu.logical_cores) +
          ", \"physical_cores\": " + std::to_string(t.cpu.physical_cores) +
          ", \"l3_mib\": " + std::to_string(t.cpu.l3_bytes >> 20) + "},\n";
@@ -1589,7 +1691,7 @@ inline std::string usage() {
            "Diagnoses Intel Arc Battlemage Linux setup pitfalls: xe/i915 driver binding,\n"
            "render-node permissions, displays attached to the inference GPU (#29), PCIe link\n"
            "and Resizable BAR, power/thermal caps, host RAM/mmap/memlock hazards, model-disk\n"
-           "tier/free space/O_DIRECT, and the 99-file xe-serve kernel pack. It also reports CPU ISA,\n"
+           "tier/free space/O_DIRECT, and the xe-serve kernel pack. It also reports CPU ISA,\n"
            "cores, L3, host memory bandwidth, NVMe link generation, the --moe-cpu-cold decision and the\n"
            "recommended launch command for this GPU x RAM x CPU (--model <dir> tailors it to a checkpoint).\n"
            "Exit code is 1 when any check fails, otherwise 0 (warnings included).\n";
@@ -1616,7 +1718,8 @@ inline bool env_no_color(const EnvLookup& env) {
 }
 
 inline int run_doctor_subcommand(int argc, char** argv, const LevelZeroProbe& level_zero_probe,
-                                 std::string* captured_out = nullptr, std::string* captured_err = nullptr) {
+                                 std::string* captured_out = nullptr, std::string* captured_err = nullptr,
+                                 const TopologyProbe& topology_probe = {}) {
     auto emit_out = [&](const std::string& s) {
         if (captured_out) *captured_out += s;
         else { std::fputs(s.c_str(), stdout); std::fflush(stdout); }
@@ -1669,6 +1772,7 @@ inline int run_doctor_subcommand(int argc, char** argv, const LevelZeroProbe& le
 
     opt.kernel_dir = resolve_kernel_dir(kernel_arg);
     opt.level_zero_probe = level_zero_probe;
+    opt.topology_probe = topology_probe;
     opt.color = !no_color && !env_no_color(opt.env_lookup) && ::isatty(STDOUT_FILENO) != 0;
     const Report report = collect_report(opt);
     emit_out(opt.json ? report_json(report) : report_human(report, opt.color));

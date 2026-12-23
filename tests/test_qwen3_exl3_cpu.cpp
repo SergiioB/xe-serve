@@ -267,6 +267,74 @@ void test_fused_projection_cpu_parity() {
     }
 }
 
+void test_mtp_plan_and_embedded_fallback() {
+    const Q3Dims g = dims_27b();
+    const Q3Exl3MtpPlan p = q3_exl3_mtp_plan("mtp", g);
+    check(p.fc.K == 10240 && p.fc.N == 5120 && p.fc.parts.size() == 1 && p.fc.parts[0].base == "mtp.fc", "mtp fc geometry");
+    check(p.qkv_gate.parts.size() == 3 && p.qkv_gate.K == 5120 && p.qkv_gate.N == 14336, "mtp qkv_gate geometry");
+    check(p.qkv_gate.parts[0].base == "mtp.layers.0.self_attn.q_proj" && p.qkv_gate.parts[0].N == 12288, "mtp q_proj");
+    check(p.qkv_gate.parts[1].base == "mtp.layers.0.self_attn.k_proj" && p.qkv_gate.parts[1].N == 1024, "mtp k_proj");
+    check(p.qkv_gate.parts[2].base == "mtp.layers.0.self_attn.v_proj" && p.qkv_gate.parts[2].N == 1024, "mtp v_proj");
+    check(p.o_proj.K == 6144 && p.o_proj.N == 5120 && p.o_proj.parts[0].base == "mtp.layers.0.self_attn.o_proj", "mtp o_proj");
+    check(p.gate_up.parts.size() == 2 && p.gate_up.K == 5120 && p.gate_up.N == 34816, "mtp gate_up geometry");
+    check(p.down.K == 17408 && p.down.N == 5120 && p.down.parts[0].base == "mtp.layers.0.mlp.down_proj", "mtp down geometry");
+    const auto bases = q3_exl3_mtp_bases(p);
+    check(bases.size() == 8, "mtp projection bases");
+    check((q3_exl3_col_offsets(p.qkv_gate) == std::vector<int>{0, 12288, 13312}), "mtp qkv offsets");
+    check((q3_exl3_col_offsets(p.gate_up) == std::vector<int>{0, 17408}), "mtp gate_up offsets");
+
+    const Q3Exl3MtpPlan model_p = q3_exl3_mtp_plan("model.mtp", g);
+    check(model_p.fc.parts[0].base == "model.mtp.fc", "model.mtp prefix");
+
+    // Embedded Flash-Next/Qwen3.8 MTP entries may be absent from tensor_storage: root mtp_bits + trellis words decide.
+    const std::string body = tensor_entry("model.language_model.layers.0.mlp.gate_proj", 4.0);
+    const Exl3Config cfg = Exl3Config::parse_json(
+        "{\"quant_method\": \"exl3\", \"codebook\": \"mul1\", \"mtp_bits\": 4, \"tensor_storage\": {" + body + "}}");
+    check(cfg.find_matrix("mtp.fc") == nullptr, "mtp.fc omitted from tensor_storage");
+    check(cfg.matrix_meta_with_mtp_fallback("mtp.fc").is_exl3 &&
+          cfg.matrix_meta_with_mtp_fallback("mtp.fc").bits2 == 8, "mtp.fc fallback to mtp_bits");
+    check(cfg.matrix_meta_with_mtp_fallback("model.mtp.fc").is_exl3 &&
+          cfg.matrix_meta_with_mtp_fallback("model.mtp.fc").bits2 == 8, "model.mtp fallback to mtp_bits");
+    check(!cfg.matrix_meta_with_mtp_fallback("mtp_other.weight").is_exl3, "only mtp.* gets fallback");
+
+    std::mt19937 rng(424242u);
+    const int K = 256, N = 128;
+    for (int bits2 : {8, 12}) {
+        auto raw = random_trellis(rng, K, N, bits2);
+        Q3Exl3TrellisView tr;
+        tr.data = raw.data();
+        tr.shape = {K / 16, N / 16, 8 * bits2};
+        tr.dtype_i16 = true;
+        const auto suh = random_scales(rng, K), svh = random_scales(rng, N);
+        // Even with root mtp_bits=4, the 96-word trellis uniquely resolves b6 for an MTP projection.
+        const Q3Exl3HostPart hp = q3_exl3_pack_part(cfg, Q3Exl3PartSpec{"mtp.fc", K, N}, tr, suh, svh, 0);
+        check(hp.bits2 == bits2, "mtp trellis word width resolves per-matrix bits2");
+        const Q3Exl3HostPart model_hp = q3_exl3_pack_part(cfg, Q3Exl3PartSpec{"model.mtp.fc", K, N}, tr, suh, svh, 0);
+        check(model_hp.bits2 == bits2 && model_hp.w_pack == hp.w_pack, "model.mtp fallback packs identically");
+    }
+    {
+        auto raw = random_trellis(rng, K, N, 8);
+        // 72 words is not 8 * any valid bits2; it must fail closed instead of silently using mtp_bits=4.
+        Q3Exl3TrellisView tr;
+        tr.data = raw.data();
+        tr.shape = {K / 16, N / 16, 72};
+        tr.dtype_i16 = true;
+        const auto suh = random_scales(rng, K), svh = random_scales(rng, N);
+        expect_throw([&] { (void)q3_exl3_pack_part(cfg, Q3Exl3PartSpec{"mtp.fc", K, N}, tr, suh, svh, 0); },
+                     "mtp trellis words mismatch with root mtp_bits fails closed");
+    }
+    {
+        auto raw = random_trellis(rng, K, N, 8);
+        Q3Exl3TrellisView tr;
+        tr.data = raw.data();
+        tr.shape = {K / 16, N / 16, 64};
+        tr.dtype_i16 = true;
+        const auto suh = random_scales(rng, K), svh = random_scales(rng, N);
+        expect_throw([&] { (void)q3_exl3_pack_part(cfg, Q3Exl3PartSpec{"body.not_in_storage", K, N}, tr, suh, svh, 0); },
+                     "no fallback outside mtp.*");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -274,6 +342,7 @@ int main() {
     test_quantization_config_contract();
     test_pack_part_and_fail_closed_gates();
     test_fused_projection_cpu_parity();
+    test_mtp_plan_and_embedded_fallback();
     std::printf("test_qwen3_exl3_cpu: %d checks passed\n", g_pass);
     return 0;
 }

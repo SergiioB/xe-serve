@@ -83,7 +83,7 @@ public:
         std::exception_ptr err;
         {
             std::lock_guard<std::mutex> lk(job->err_mu);
-            err = job->first_error;
+            err = std::move(job->first_error);
         }
         if (err) std::rethrow_exception(err);
     }

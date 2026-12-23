@@ -97,9 +97,14 @@ inline std::vector<int> take_forced_run(Sampler& sampler, const SamplingParams& 
 }
 
 // Maximum exact M-invariant verify/forward batch size for Agentic Turbo forced-run feeding.
-inline constexpr int kAgenticTurboMaxBatch = 8;
+inline constexpr int kAgenticTurboMaxBatch = 16;
 
-// Result of one Agentic Turbo forced-run decode step (up to kAgenticTurboMaxBatch = 8 rows).
+// Engine-specific decode batches can be narrower than the exact M-invariant kernel maximum.
+inline constexpr int agentic_turbo_row_cap(int max_decode_batch) {
+    return max_decode_batch < 1 ? 0 : std::min(max_decode_batch, kAgenticTurboMaxBatch);
+}
+
+// Result of one Agentic Turbo forced-run decode step (up to kAgenticTurboMaxBatch = 16 rows).
 struct ForcedRunStep {
     // Tokens fed into the target model at [pos .. pos + batch_size()): [cur_tok, forced[0], ...].
     std::vector<int> input_tokens;
@@ -117,9 +122,9 @@ struct ForcedRunStep {
 };
 
 // Agentic Turbo loop controller: when XE_STRUCTURED_SPEC=1 and the committed grammar state forces k >= 1
-// tokens (p = 1.0, not EOS, outside reasoning, no logprobs), batch-feeds up to max_batch <= 8 tokens through
+// tokens (p = 1.0, not EOS, outside reasoning, no logprobs), batch-feeds up to max_batch <= 16 tokens through
 // forward_fn(toks, positions, M, out_last_logits). When the forced run ends strictly before min(max_batch,
-// remaining, max_seq - pos), the same M = k + 1 <= 8 forward pass also fetches row (M - 1) logits to sample
+// remaining, max_seq - pos), the same M = k + 1 <= 16 forward pass also fetches row (M - 1) logits to sample
 // the first non-forced bonus token in one GPU call. Preserves exact parity (greedy & sampled RNG) with serial.
 template <class ForwardFn>
 inline ForcedRunStep step_forced_run(int cur_tok, int pos, int remaining, int max_seq,
@@ -131,7 +136,8 @@ inline ForcedRunStep step_forced_run(int cur_tok, int pos, int remaining, int ma
     if (!agentic_turbo_enabled(structured)) return step;
     if (remaining <= 0 || pos >= max_seq) return step;
     if (budget && budget->must_force_close()) return step;
-    const int batch_cap = std::clamp(max_batch, 1, kAgenticTurboMaxBatch);
+    if (max_batch <= 0) return step;
+    const int batch_cap = std::min(max_batch, kAgenticTurboMaxBatch);
     const int seq_space = max_seq - pos;
     const int max_take = std::min({batch_cap, remaining, seq_space});
     if (max_take <= 0) return step;

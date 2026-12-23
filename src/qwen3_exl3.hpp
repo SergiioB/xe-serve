@@ -19,6 +19,7 @@
 
 #include "qwen3_hybrid_layout.hpp"
 #include "qwen4_exl3.hpp"
+#include "qwen4_exl3_mtp.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -90,6 +91,36 @@ inline Q3Exl3LayerPlan q3_exl3_layer_plan(const std::string& lp, bool is_linear,
     return p;
 }
 
+// Native MTP layer projections (rank 0). Embedded qwen3.8 EXL3 checkpoints carry these under "mtp." (or
+// "model.mtp.") with the same trellis/suh/svh layout as the body. fc maps [2*H -> H] (embeds | hidden).
+struct Q3Exl3MtpPlan {
+    Q3Exl3LinearPlan fc;
+    Q3Exl3LinearPlan qkv_gate;
+    Q3Exl3LinearPlan o_proj;
+    Q3Exl3LinearPlan gate_up;
+    Q3Exl3LinearPlan down;
+};
+
+inline Q3Exl3MtpPlan q3_exl3_mtp_plan(const std::string& mpfx, const Q3Dims& g) {
+    Q3Exl3MtpPlan p;
+    p.fc = q3_exl3_make_plan({{mpfx + ".fc", 2 * g.H, g.H}});
+    const std::string ml0 = mpfx + ".layers.0";
+    p.qkv_gate = q3_exl3_make_plan({{ml0 + ".self_attn.q_proj", g.H, g.Hq * 2 * g.D},
+                                    {ml0 + ".self_attn.k_proj", g.H, g.Hkv * g.D},
+                                    {ml0 + ".self_attn.v_proj", g.H, g.Hkv * g.D}});
+    p.o_proj = q3_exl3_make_plan({{ml0 + ".self_attn.o_proj", g.q_n(), g.H}});
+    p.gate_up = q3_exl3_make_plan({{ml0 + ".mlp.gate_proj", g.H, g.I}, {ml0 + ".mlp.up_proj", g.H, g.I}});
+    p.down = q3_exl3_make_plan({{ml0 + ".mlp.down_proj", g.I, g.H}});
+    return p;
+}
+
+inline std::vector<std::string> q3_exl3_mtp_bases(const Q3Exl3MtpPlan& p) {
+    std::vector<std::string> out;
+    for (const Q3Exl3LinearPlan* lin : {&p.fc, &p.qkv_gate, &p.o_proj, &p.gate_up, &p.down})
+        for (const auto& part : lin->parts) out.push_back(part.base);
+    return out;
+}
+
 // Every EXL3 base of one layer, in a stable order (used by the CPU test and by the load-time presence gate).
 inline std::vector<std::string> q3_exl3_layer_bases(const Q3Exl3LayerPlan& p) {
     std::vector<std::string> out;
@@ -133,33 +164,47 @@ struct Q3Exl3TrellisView {
 inline Q3Exl3HostPart q3_exl3_pack_part(const Exl3Config& cfg, const Q3Exl3PartSpec& spec,
                                         const Q3Exl3TrellisView& tr, std::vector<uint16_t> suh,
                                         std::vector<uint16_t> svh, int col_offset, int num_threads = 0) {
-    const Exl3TensorMeta* meta = cfg.find_matrix(spec.base);
-    if (!meta) {
+    // Embedded MTP matrices may omit tensor_storage entries and rely on the root-level mtp_bits scalar; the trellis
+    // word width (8 * bits2) then resolves the per-matrix contract, and the shape gate below fails closed on mismatch.
+    Exl3TensorMeta meta = cfg.matrix_meta_with_mtp_fallback(spec.base);
+    if (!meta.is_exl3) {
         throw std::runtime_error("Fail-closed: EXL3 tensor '" + spec.base + "' missing from quantization_config.json");
     }
-    cfg.require_exl3_mul1(spec.base);
-    q3_exl3_check_part_geometry(spec, meta->bits2);
+    if (meta.codebook != "mul1") {
+        throw std::runtime_error("Fail-closed: unsupported EXL3 codebook '" + meta.codebook +
+                                 "' at '" + spec.base + "' (only 'mul1' 0x83DCD12D is supported)");
+    }
     if (!tr.dtype_i16 || tr.shape.size() != 3 || tr.data == nullptr) {
         throw std::runtime_error("Fail-closed: EXL3 trellis shape/dtype for " + spec.base);
     }
     const int64_t k_tiles = tr.shape[0], n_tiles = tr.shape[1], words = tr.shape[2];
-    if (k_tiles * 16 != spec.K || n_tiles * 16 != spec.N || words != 8 * meta->bits2) {
+    if (Exl3Config::is_mtp_base(spec.base)) {
+        meta.bits2 = exl3_mtp_shape_bits2(cfg, spec.base, (int)words);
+    } else if (!cfg.find_matrix(spec.base)) {
+        throw std::runtime_error("Fail-closed: EXL3 tensor '" + spec.base + "' missing from quantization_config.json");
+    }
+    if (!exl3_valid_bits2(meta.bits2)) {
+        throw std::runtime_error("Fail-closed: unsupported EXL3 bits2=" + std::to_string(meta.bits2) +
+                                 " at '" + spec.base + "'");
+    }
+    q3_exl3_check_part_geometry(spec, meta.bits2);
+    if (k_tiles * 16 != spec.K || n_tiles * 16 != spec.N || words != 8 * meta.bits2) {
         throw std::runtime_error("Fail-closed: EXL3 geometry mismatch for " + spec.base + " (trellis K=" +
                                  std::to_string(k_tiles * 16) + " N=" + std::to_string(n_tiles * 16) + " words=" +
                                  std::to_string(words) + ", expected K=" + std::to_string(spec.K) + " N=" +
-                                 std::to_string(spec.N) + " words=" + std::to_string(8 * meta->bits2) + ")");
+                                 std::to_string(spec.N) + " words=" + std::to_string(8 * meta.bits2) + ")");
     }
     if ((int)suh.size() != spec.K || (int)svh.size() != spec.N) {
         throw std::runtime_error("Fail-closed: EXL3 suh/svh length mismatch for " + spec.base);
     }
     Q3Exl3HostPart out;
-    out.bits2 = meta->bits2;
+    out.bits2 = meta.bits2;
     out.K = spec.K;
     out.N = spec.N;
     out.col_offset = col_offset;
     out.suh = std::move(suh);
     out.svh = std::move(svh);
-    exl3_pack_supertile(tr.data, spec.K, spec.N, meta->bits2, out.w_pack, num_threads);
+    exl3_pack_supertile(tr.data, spec.K, spec.N, meta.bits2, out.w_pack, num_threads);
     return out;
 }
 

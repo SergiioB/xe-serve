@@ -31,12 +31,21 @@ inline bool gemma4_is_dense(const Gemma4Config& cfg) {
     return !cfg.enable_moe;
 }
 
-// Default W4A16 16-bit digit-split XMX DPAS decode/verify path: enabled by default on dense non-E4B
-// Gemma-4 (e.g. 12B Dense) so M = 1 serial decode and M = 2..8 speculative verify run the exact same
-// integer-accumulated XMX DPAS path (bit-identical ndiff = 0, flat V(8)/V(1) scaling). E4B keeps its
-// existing MTP-activated path unless XE_G4_DEC_W4A8=1 is set; MoE keeps SIMT decode.
+// Gemma-4 26B-A4B MoE: XMX attention prefill and large prefill chunks, like E4B. Its full-attention layers
+// are K=V (attention_k_eq_v); in BF16 KV mode they still hold separate post-norm K and V caches, which is the
+// layout the XMX kernels read. The shared-u KV modes (v_cache == nullptr) keep the scalar kernels.
+inline bool gemma4_xmx_attn_family(const Gemma4Config& cfg) {
+    return gemma4_is_e4b(cfg) || cfg.enable_moe;
+}
+
+// Default W4A16 16-bit digit-split XMX DPAS decode/verify path: enabled by default on dense Gemma-4
+// (12B and E4B) so M = 1 serial decode and M = 2..8 speculative verify run the exact same
+// integer-accumulated XMX DPAS path (bit-identical ndiff = 0, flat V(8)/V(1) scaling). The choice must not
+// depend on whether a drafter is loaded: the float M = 1 path differs from it by more than a greedy
+// near-tie, so a target-only launch and a drafter launch would give different text. XE_G4_DEC_W4A8=0
+// selects the float path for both; MoE keeps SIMT decode.
 inline bool gemma4_default_decode_w4a16_dpas(const Gemma4Config& cfg, bool decode_xmx) {
-    return decode_xmx && gemma4_is_dense(cfg) && !gemma4_is_e4b(cfg);
+    return decode_xmx && gemma4_is_dense(cfg);
 }
 
 // Narrow-N / tall-K split-K=8 WG_N=1 DPAS schedule (bit-identical to sk4 under exact int32 accumulation):
@@ -45,18 +54,58 @@ inline bool gemma4_use_sk8_wgn1(int N, int K) {
     return N > 0 && N <= 6144 && (K >> 6) >= 8;
 }
 
+// Estimated per-row VRAM cost (bytes) for Gemma-4 prefill activation scratch + sliding-window ring slack.
+// Used by the default prefill-chunk VRAM headroom guard so 10-12 GB cards stay safe while 24-32 GB cards
+// run large XMX prefill chunks (1024..2048).
+inline uint64_t gemma4_prefill_bytes_per_row(const Gemma4Config& cfg, bool is_exl3 = false) {
+    const uint64_t H = (uint64_t)cfg.hidden_size;
+    const uint64_t I = (uint64_t)(is_exl3 ? ((cfg.intermediate_size + 127) & ~127) : cfg.intermediate_size);
+    const uint64_t qkv_sl = (uint64_t)(cfg.num_heads + 2 * cfg.num_kv_heads_sliding) * (uint64_t)cfg.head_dim_sliding;
+    const uint64_t qkv_fl = (uint64_t)(cfg.num_heads + (cfg.attention_k_eq_v ? 1 : 2) * cfg.num_kv_heads_full) *
+                            (uint64_t)cfg.head_dim_full;
+    const uint64_t max_qkv = qkv_sl > qkv_fl ? qkv_sl : qkv_fl;
+    const uint64_t max_d = (uint64_t)(cfg.head_dim_sliding > cfg.head_dim_full ? cfg.head_dim_sliding : cfg.head_dim_full);
+    const uint64_t max_k_act = (I > 8192ULL ? (I > H ? I : H) : (H > 8192ULL ? H : 8192ULL));
+    // hidden, norm, o_out, mlp_out (4*H*2) + qkv (max_qkv*2) + q, attn_out (2*Hq*max_d*2)
+    // + mlp_gu, mlp_act (3*I*2) + d_xi8 (max_k_act).
+    uint64_t bpr = 8ULL * H + 2ULL * max_qkv + 4ULL * (uint64_t)cfg.num_heads * max_d + 6ULL * I + max_k_act;
+    if (cfg.per_layer_input > 0) bpr += 4ULL * (uint64_t)cfg.num_layers * (uint64_t)cfg.per_layer_input;
+    if (cfg.enable_moe) {
+        const uint64_t Im = (uint64_t)(is_exl3 ? ((cfg.moe_intermediate_size + 127) & ~127) : cfg.moe_intermediate_size);
+        const uint64_t P = (uint64_t)cfg.top_k;
+        bpr += 6ULL * H + P * (6ULL * Im + 2ULL * H + 2ULL * (H > Im ? H : Im));
+    }
+    // Sliding-window KV ring grows by max_batch rows per unique sliding KV owner.
+    for (int l = 0; l < cfg.num_layers; ++l) {
+        if (cfg.kv_source[l] == l && cfg.is_sliding[l]) {
+            bpr += 4ULL * (uint64_t)cfg.num_kv_heads_sliding * (uint64_t)cfg.head_dim_sliding;
+        }
+    }
+    return bpr;
+}
+
+// Clamps an auto-selected default chunk down along 1024 -> 512 -> 256 -> 128 when free VRAM headroom is tight.
+inline int gemma4_clamp_prefill_chunk_for_vram(const Gemma4Config& cfg, int chunk, uint64_t free_bytes,
+                                               bool is_exl3 = false, int min_chunk = 128) {
+    if (chunk <= min_chunk) return chunk;
+    const uint64_t bpr = gemma4_prefill_bytes_per_row(cfg, is_exl3);
+    if (bpr == 0) return chunk;
+    // Never spend more than 35% of post-weight/post-KV free VRAM on extra prefill chunk rows.
+    const uint64_t budget = free_bytes / 3ULL;
+    while (chunk > min_chunk && (uint64_t)chunk * bpr > budget) {
+        chunk /= 2;
+    }
+    return chunk < min_chunk ? min_chunk : chunk;
+}
+
 inline int gemma4_prefill_max_batch(const Gemma4Config& cfg, int requested, int base_max_batch = 128) {
-    if (gemma4_is_e4b(cfg)) {
+    if (gemma4_xmx_attn_family(cfg) || gemma4_is_dense(cfg)) {
         constexpr int kDefaultChunk = 1024;
         const int chunk = requested > 0 ? requested : kDefaultChunk;
         if (chunk < 16 || chunk > 4096 || chunk % 16 != 0) {
-            throw std::runtime_error("Gemma-4 E4B --prefill-chunk must be a multiple of 16 in [16, 4096]");
+            throw std::runtime_error("Gemma-4 --prefill-chunk must be a multiple of 16 in [16, 4096]");
         }
         return chunk;
-    }
-    if (requested > base_max_batch) {
-        throw std::runtime_error("--prefill-chunk > " + std::to_string(base_max_batch) +
-                                 " needs Gemma-4 E4B (got " + gemma4_model_label(cfg) + ")");
     }
     return base_max_batch;
 }
@@ -81,7 +130,7 @@ inline bool gemma4_use_xmx_decode_full(const Gemma4Config& /*cfg*/, bool enabled
 }
 
 inline bool gemma4_use_xmx_lm_head(const Gemma4Config& cfg, bool decode_xmx, bool default_logits) {
-    return decode_xmx && gemma4_is_dense(cfg) && default_logits;
+    return decode_xmx && (gemma4_is_dense(cfg) || cfg.enable_moe) && default_logits;
 }
 
 inline bool gemma4_use_xmx_ple(const Gemma4Config& cfg, bool prefill_xmx, bool decode_xmx,

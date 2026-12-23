@@ -2,8 +2,8 @@
 // Copyright 2026 xe-serve contributors
 
 // GPU-free regression for the JSON/SSE `timings` object and the Prometheus decode counters.
-// `predicted_per_second` counts only tokens produced inside `predicted_ms`: the first completion
-// token comes from prefill. `predicted_n` stays the full completion count.
+// `predicted_per_second` and `predicted_per_token_ms` count only tokens produced inside `predicted_ms`:
+// the first completion token comes from prefill. `predicted_n` stays the full completion count.
 //
 // Build & run (needs the Level Zero headers, not a GPU):
 //   g++ -std=c++20 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -Isrc tests/test_http_timings.cpp -Wl,--gc-sections -lpthread -o /tmp/test_http_timings
@@ -38,6 +38,8 @@ int main() {
         const JsonVal t = timings(4, 125.0, drafted);
         check(t.at("predicted_n").as_int() == 4, "predicted_n keeps the full completion count");
         check(t.at("predicted_per_second").num == 24.0, "predicted_per_second excludes the prefill token");
+        check(t.at("prompt_per_token_ms").num == 2.0, "prompt_per_token_ms uses processed prompt tokens");
+        check(t.at("predicted_per_token_ms").num == 41.67, "predicted_per_token_ms uses decode tokens");
         check(t.at("predicted_ms").num == 125.0, "predicted_ms unchanged");
         check(t.has("spec_drafted") == (drafted > 0), "spec fields only when drafting");
         check(!t.has("spec_batched_steps"), "spec_batched_steps omitted when zero");
@@ -77,6 +79,8 @@ int main() {
               "prompt_n + cache_n == prompt_tokens");
         check(t.at("prompt_per_second").num == 1000.0 * 60.0 / 50.0,
               "prompt_per_second is consistent with prompt_n on cache hits");
+        check(t.at("prompt_per_token_ms").num == 0.83, "prompt_per_token_ms is consistent with prompt_n");
+        check(t.at("predicted_per_token_ms").num == 33.33, "predicted_per_token_ms uses decode tokens");
         check(t.at("draft_n").as_int() == 8 && t.at("draft_n_accepted").as_int() == 5,
               "draft_n/draft_n_accepted mirror spec_drafted/spec_accepted");
         check(t.at("draft_rounds").as_int() == 3, "draft_rounds emitted when > 0");
@@ -92,6 +96,8 @@ int main() {
         const JsonVal t = JsonParser::parse(build_timings_json(st));
         check(t.at("cache_n").as_int() == 10, "cache_n emitted without speculation");
         check(t.at("prompt_n").as_int() == 0, "fully cached prompt has prompt_n 0");
+        check(t.at("prompt_per_token_ms").num == 0.0, "fully cached prompt has no prompt per-token time");
+        check(t.at("prompt_per_second").num == 0.0, "fully cached prompt has no prompt rate");
         check(!t.has("draft_rounds"), "draft_rounds omitted when zero (non-spec branch)");
         check(!t.has("draft_n"), "draft_n omitted when not drafting");
         st.spec_drafted = 4;
@@ -124,10 +130,12 @@ int main() {
     for (int n : {-1, 0, 1}) {
         const JsonVal t = timings(n, 0.001);
         check(t.at("predicted_per_second").num == 0.0, "<= 1 token has no decode rate");
+        check(t.at("predicted_per_token_ms").num == 0.0, "<= 1 token has no decode per-token time");
     }
     // Zero or negative decode time: no rate (no division by zero, no negative rate).
     for (double ms : {0.0, -5.0}) {
         check(timings(4, ms).at("predicted_per_second").num == 0.0, "<= 0 ms has no decode rate");
+        check(timings(4, ms).at("predicted_per_token_ms").num == 0.0, "<= 0 ms has no decode per-token time");
     }
 
     // Prometheus counters use the same rule.

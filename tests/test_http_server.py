@@ -58,6 +58,7 @@ def http_post_sse(base: str, path: str, payload: dict):
     chunks = 0
     saw_done = False
     usage = None
+    timings = None
     with urllib.request.urlopen(req, timeout=120) as r:
         for raw in r:
             line = raw.decode("utf-8").strip()
@@ -71,13 +72,28 @@ def http_post_sse(base: str, path: str, payload: dict):
             chunks += 1
             if "usage" in obj:
                 usage = obj["usage"]
+            if "timings" in obj:
+                timings = obj["timings"]
             if obj.get("choices"):
                 delta = obj["choices"][0].get("delta", {})
                 if "reasoning_content" in delta:
                     reasoning.append(delta["reasoning_content"])
                 if "content" in delta:
                     content.append(delta["content"])
-    return chunks, saw_done, "".join(reasoning), "".join(content), usage
+    return chunks, saw_done, "".join(reasoning), "".join(content), usage, timings
+
+
+def assert_llama_timings(timings, usage=None):
+    required = {
+        "prompt_n", "cache_n", "prompt_ms", "prompt_per_token_ms", "prompt_per_second",
+        "predicted_n", "predicted_ms", "predicted_per_token_ms", "predicted_per_second",
+    }
+    assert required <= timings.keys(), timings
+    assert timings["prompt_n"] >= 0 and timings["cache_n"] >= 0
+    assert timings["prompt_per_token_ms"] >= 0 and timings["predicted_per_token_ms"] >= 0
+    if usage is not None:
+        assert timings["prompt_n"] + timings["cache_n"] == usage["prompt_tokens"]
+        assert timings["predicted_n"] == usage["completion_tokens"]
 
 
 def wait_for_metrics(base, predicate, timeout=15):
@@ -208,6 +224,7 @@ def main():
         st, r1 = http_post_json(base, "/v1/chat/completions", p1)
         assert st == 200
         m1 = r1["choices"][0]["message"]
+        assert_llama_timings(r1["timings"], r1["usage"])
         print(f"[PASS] non-stream: content={m1.get('content', '')[:80]!r} usage={r1['usage']}")
 
         filtered = dict(p1, max_tokens=8, temperature=0.7,
@@ -234,15 +251,26 @@ def main():
             "stream": True,
             "stream_options": {"include_usage": True},
         }
-        chunks, done, reas2, cont2, u2 = http_post_sse(base, "/v1/chat/completions", p2)
+        chunks, done, reas2, cont2, u2, t2 = http_post_sse(base, "/v1/chat/completions", p2)
         assert done and chunks > 0
         assert "\ufffd" not in reas2 and "\ufffd" not in cont2
+        assert_llama_timings(t2, u2)
         print(f"[PASS] SSE stream ({chunks} chunks, UTF-8 clean): content={cont2[:80]!r} usage={u2}")
         assert u2 is not None
         # Every completion served since metrics_before counts: the JSON request, the sampling-filter
         # request above (its rejected variants return 400 before any token is processed) and the stream.
         assert_http_metrics(metrics_before, http_metrics(base), [r1["usage"], out["usage"], u2])
         print("[PASS] Prometheus accounting for JSON and SSE")
+
+        no_usage_payload = dict(p2)
+        no_usage_payload.pop("stream_options")
+        no_usage_payload["max_tokens"] = 8
+        _, no_usage_done, _, _, no_usage, no_usage_timings = http_post_sse(
+            base, "/v1/chat/completions", no_usage_payload)
+        assert no_usage_done and no_usage is None
+        assert_llama_timings(no_usage_timings)
+        print("[PASS] SSE timings without include_usage")
+
         check_live_generation_metrics(base, mid)
 
         st, r3 = http_post_json(base, "/v1/chat/completions", p1)

@@ -5,6 +5,8 @@
 #include "l0_runtime.hpp"
 #include "qwen3_hybrid_layout.hpp"
 #include "qwen4_exl3.hpp"
+#include "qwen4_gdn_state.hpp"
+#include "qwen3_gdn_snapshot.hpp"
 #include "exl3_dense_dec_sk.hpp"
 #include "exl3_dense_prefill.hpp"
 #include "safetensors.hpp"
@@ -16,6 +18,8 @@
 #include <vector>
 
 namespace xe2 {
+
+struct GpuTop64Mass;
 
 struct Qwen3HybridConfig {
     std::string model_type = "qwen3_5";
@@ -79,7 +83,7 @@ struct Q3LayerWeights {
     void* A_log = nullptr;       // FP32 [Hv]
     void* dt_bias = nullptr;     // FP32 [Hv]
     void* gdn_norm_w = nullptr;  // BF16 [Dv] (plain w, NOT 1+w!)
-    void* S_state = nullptr;     // FP32 [Hv, 128, 128]
+    void* S_state = nullptr;     // [Hv, 128, 128] FP32, or BF16 with XE_GDN_SSTATE=bf16
     void* conv_ring = nullptr;   // BF16 [16, C_qkv]
     void* raw_qkv_save = nullptr;// BF16 [max_decode_batch_, C_qkv] (for speculative verify->commit)
     void* ab_save = nullptr;     // BF16 [max_decode_batch_, 2*Hv]
@@ -93,11 +97,25 @@ struct Q3LayerWeights {
     void* v_cache = nullptr;
     void* k_scale = nullptr;     // FP32 [max_seq, Hkv], INT8 only
     void* v_scale = nullptr;
+    // Per-slot state pointers (index 0 aliases the base pointers above). Allocated for num_slots_ > 1.
+    std::vector<void*> slot_S_state, slot_conv_ring, slot_k_cache, slot_v_cache, slot_k_scale, slot_v_scale;
 
     // Dense SwiGLU MLP
     Q3PackedLinear mlp_gate_up;
     Q3PackedLinear mlp_down;
 };
+
+template<class Engine>
+inline void q3_slot_input_norm(Engine& e, int layer, int rows, int H, void* weight, float eps) {
+    if (layer == 0) {
+        e.l0_.launch(e.k_rmsnorm_1pw_, (uint32_t)rows, 1, 1, 256, 1, 1,
+                     e.d_hidden_, weight, e.d_norm_, H, eps);
+    } else {
+        // The post-attention norm already added the attention projection.
+        e.l0_.launch(e.k_add_rmsnorm_1pw_, (uint32_t)rows, 1, 1, 256, 1, 1,
+                     e.d_hidden_, e.d_mlp_out_, weight, e.d_norm_, H, eps);
+    }
+}
 
 // Qwen3.5 / Qwen3.6 / Qwen3.8 Hybrid GDN + Full-Attention XeBit4 Engine (ADR-006).
 class Qwen3HybridEngine {
@@ -107,7 +125,18 @@ public:
     int max_seq_ = 32768;
     int max_batch_ = 128;        // largest forward_batch(): the prefill chunk
     int max_decode_batch_ = kQ3MaxVerifyRows; // widest verify batch (min(16, max_batch_))
+    int num_slots_ = 1;          // independent GDN state + KV slots for DenseBatchScheduler (1 on serial/CLI)
+    int max_logits_rows_ = kQ3MaxVerifyRows; // largest read_topk_logits()/read_all_logits() row count
+    int active_slot_ = 0;        // slot whose state pointers are installed by prefill_slot()
+    bool slot_prefill_call_ = false; // disables slot-0 recorded replay while prefill_slot() swaps state pointers
     Q3KvQuant kv_quant_ = Q3KvQuant::Bf16;
+    // GDN recurrent S_state storage dtype (XE_GDN_SSTATE, the contract Qwen4 uses in src/qwen4_gdn_state.hpp):
+    // FP32 by default; opt-in BF16 halves the resident state bytes and the state traffic of every decode step while
+    // the recurrence stays FP32. Every kernel that reads or writes S_state is then its *_bf16s twin.
+    GdnStateDtype gdn_state_dtype_ = GdnStateDtype::F32;
+    size_t gdn_sstate_layer_bytes() const {
+        return xe2::gdn_sstate_layer_bytes(gdn_state_dtype_, local_.Hv, 128, 128);
+    }
     int max_splits_ = 128;
     bool use_graph_replay_ = true;
     bool imm_dirty_ = false;
@@ -120,6 +149,7 @@ public:
     std::vector<Qwen3HybridEngine*> peers_; // rank 0 only: ranks 1..N-1 of its Qwen3HybridTPGroup
 
     ze_module_handle_t mod_xe2_ = nullptr;
+    ze_module_handle_t mod_xe2_128_ = nullptr;
     ze_module_handle_t mod_gdn_ = nullptr;
     ze_module_handle_t mod_dec_ = nullptr;
     ze_module_handle_t mod_xmx_ = nullptr;
@@ -201,6 +231,17 @@ public:
     ze_kernel_handle_t k_argmax_s2_ = nullptr;
     ze_kernel_handle_t k_topk_s1_ = nullptr;
     ze_kernel_handle_t k_topk_s2_ = nullptr;
+    ze_kernel_handle_t k_mass_s1_ = nullptr; // logit_mass_f32_stage1 (GPU top-64 softmax mass)
+    ze_kernel_handle_t k_mass_s2_ = nullptr; // logit_mass_f32_stage2
+    // Batched multi-slot pointer-table kernels (module qwen4_multislot; loaded when num_slots_ > 1).
+    ze_module_handle_t mod_ms_ = nullptr;
+    ze_kernel_handle_t k_ms_build_ = nullptr;
+    ze_kernel_handle_t k_ms_gdn_core_ = nullptr;
+    ze_kernel_handle_t k_ms_attn_s1_ = nullptr;
+    ze_kernel_handle_t k_ms_attn_s1_i8_ = nullptr;
+    ze_kernel_handle_t k_ms_attn_s2_ = nullptr;
+    ze_kernel_handle_t k_ms_qkv_rope_ = nullptr;
+    ze_kernel_handle_t k_ms_qkv_rope_i8_ = nullptr;
 
     ze_kernel_handle_t k_dec128_[9]{};
     ze_kernel_handle_t k_dec64_[9]{};
@@ -324,6 +365,7 @@ public:
     void* d_aux_taps_ = nullptr;                    // BF16 [max_batch_, num_taps * H]
     std::string model_dir_;
     std::string mtp_weights_path_;
+    bool checkpoint_mtp_ = false;
     std::vector<uint16_t> h_embed_tokens_;          // lazy-loaded host BF16 embed_tokens [vocab_size * H] (rank 0)
     void* lm_head_i8_w_ = nullptr;                  // lazy-built INT8 VNNI lm_head weights (rank 0)
     void* lm_head_i8_sc_ = nullptr;                 // lazy-built F32 lm_head scales (rank 0)
@@ -374,6 +416,28 @@ public:
     int* h_graph_out_ = nullptr;
     float* h_top64_val_ = nullptr;
     int* h_top64_idx_ = nullptr;
+    // Single-GPU fused top-k / top-64+mass staging and multi-slot pointer tables.
+    void* d_mass_part_ = nullptr; // FP32 [rows_cap, 128 * 2]
+    void* d_mass_ = nullptr;      // FP32 [rows_cap, 2] {mass, has_nan}
+    float* h_topk_val_ = nullptr; // pinned [rows_cap * 64]
+    int* h_topk_idx_ = nullptr;   // pinned [rows_cap * 64]
+    float* h_mass_ = nullptr;     // pinned [rows_cap * 2]
+    void* d_ms_reg_ = nullptr;    // ulong [10][num_layers][num_slots_]
+    void* d_ms_tbl_ = nullptr;    // ulong [10][num_layers][32]
+    int last_slots_rows_ = 0;     // rows of the latest decode_slots call
+    bool last_slots_serial_ = false; // true when decode_slots(n=1, slot 0) ran the serial path
+    bool slots_topk_ready_ = false;  // h_topk_val_/h_topk_idx_ hold the latest decode_slots top-64 rows
+    // Fused M = 1 sampling graphs (top-k only / top-64 + softmax mass). The graph reads/writes the same pinned
+    // h_topk_val_/h_topk_idx_/h_mass_ buffers, so the next readback needs no second launch or sync.
+    std::array<ze_command_list_handle_t, kQ3SplitBuckets> graph_m1_topk_{};
+    std::array<ze_command_list_handle_t, kQ3SplitBuckets> graph_m1_mass_{};
+    float m1_mass_graph_temp_ = 0.0f;
+    int m1_sample_hint_ = 0;      // 0 argmax, 1 top-k, 2 top-64 + mass for the next M = 1 graph
+    float m1_mass_hint_temp_ = 0.0f;
+    bool m1_topk_ready_ = false, m1_mass_ready_ = false, m1_topk_consumed_ = false;
+    float m1_mass_ready_temp_ = 0.0f;
+    // Multi-slot recorded graphs keyed by packed slot ids + split bucket (canonical repeated active sets replay).
+    std::unordered_map<std::string, ze_command_list_handle_t> graph_slot_ms_;
     float merged_val_[kQ3MaxVerifyRows * 64]{};
     int merged_idx_[kQ3MaxVerifyRows * 64]{};
     int graph_mode_ = -1;
@@ -385,10 +449,29 @@ public:
     Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_dir,
                       const std::string& model_dir, int max_seq = 32768, int prefill_chunk = 0,
                       Q3KvQuant kv_quant = Q3KvQuant::Bf16, Q3Shard shard = {}, uint64_t auto_vram_bytes = 0,
-                      const std::string& mtp_weights_path = "");
+                      const std::string& mtp_weights_path = "", int num_slots = 1);
     ~Qwen3HybridEngine();
 
     void reset_state();
+    // Clear one slot's GDN state (conv ring + S_state); required before a new sequence starts on that slot.
+    void reset_slot(int slot);
+
+    // DenseBatchScheduler multi-slot API (slot 0 is also the serial/CLI slot).
+    void prefill_slot(int slot, const int* tok_ids, const int* positions, int M,
+                      int* out_next_tokens, bool compute_lm_head, float* dump_last_logits);
+    void decode_slots(int num_active, const int* slot_ids, const int* tok_ids, const int* positions,
+                      int* out_next_tokens, float* dump_out_logits);
+
+    // Tier-2 lineage prefix cache access: host snapshot of slot 0's GDN state across every TP rank. Full-attention
+    // KV rows stay resident in VRAM and remain valid for every position < restored prefix length.
+    Qwen3GdnSnapshot capture_prefix_snapshot();
+    void restore_prefix_snapshot(const Qwen3GdnSnapshot& snap);
+    size_t prefix_snapshot_bytes() const;
+
+    // GPU top-64 + softmax mass (single GPU; serial nucleus path and scheduler nucleus rows).
+    void read_top64_and_mass(float temperature, GpuTop64Mass& out);
+    void read_top64_and_mass_rows(int n, const float* temperatures, GpuTop64Mass* out);
+    void read_last_logits_row(int row, float* dst);
 
     // Activation precision of the projections. Drops the recorded graphs that baked in the old choice.
     void set_gemm_numerics(bool verify_w4a8, bool dpas_m1);
@@ -440,6 +523,10 @@ private:
     ze_command_list_handle_t get_or_record_mtp_graph(int M, int bucket, bool from_target_h);
     ze_command_list_handle_t record_step(int M, int bucket, bool compute_lm_head, bool is_verify,
                                          const int* h_tok, const int* h_pos);
+    ze_command_list_handle_t get_or_record_m1_topk_graph(int bucket);
+    ze_command_list_handle_t get_or_record_m1_mass_graph(int bucket, float temperature);
+    void invalidate_m1_sample_cache();
+    void destroy_m1_sample_graphs();
     void forward_batch_tp(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
                           bool compute_lm_head, float* dump_last_logits, bool is_verify);
     void launch_dense_linear(const Q3PackedLinear& lin, void* x, void* out, int M);
@@ -465,7 +552,10 @@ private:
     void merge_candidates(int rows, float* vals, int* ids, int* next);
     void read_logits_rows(float* dst, int start, int rows);
     void invalidate_step_graphs();
-    void enqueue_step_body(int M, int num_splits, bool compute_lm_head, bool is_verify);
+    void enqueue_step_body(int M, int num_splits, bool compute_lm_head, bool is_verify,
+                           int out_mode = 0, float mass_temp = 0.0f);
+    void enqueue_slots_body(int M, const int* slot_ids, int bucket);
+    void launch_slot_linear(const Q3PackedLinear& lin, void* x, void* out, int M);
     void enqueue_mtp_body(int M, int num_splits, bool from_target_h, bool compute_lm_head, bool compute_topk);
 };
 

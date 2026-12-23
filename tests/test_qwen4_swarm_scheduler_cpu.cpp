@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <limits>
 #include <string>
 
 using namespace xe2;
@@ -196,6 +197,111 @@ static void test_mixed_states_c16() {
     check("C=16 mixed states: 200 rounds without starving a drafting lane", spread);
 }
 
+
+static void test_finite_dp_wiring() {
+    std::array<int8_t, kSwarmMaxSlots> w;
+    w.fill(-1);
+    w[0] = 7;
+    w[1] = 7;
+
+    SwarmRoundState legacy_state, explicit_legacy_state;
+    const auto legacy = plan_swarm_round(SwarmCaps{}, 8, lanes(2), w, legacy_state);
+    SwarmRoundTuning off;
+    const auto explicit_legacy = plan_swarm_round(SwarmCaps{}, 8, lanes(2), w, explicit_legacy_state, &off);
+    check("finite-DP tuning defaults off and preserves legacy rows exactly",
+          legacy.rows == explicit_legacy.rows && legacy.k_plan == explicit_legacy.k_plan &&
+          legacy.row_base == explicit_legacy.row_base && legacy.row_count == explicit_legacy.row_count);
+
+    SwarmRoundTuning dp;
+    dp.use_finite_dp = true;
+    dp.acceptance[0] = 0.99;
+    dp.priority_weight[0] = 10.0;
+    dp.acceptance[1] = 0.05;
+    dp.priority_weight[1] = 1.0;
+    SwarmRoundState dp_state;
+    const auto adaptive = plan_swarm_round(SwarmCaps{}, 8, lanes(2), w, dp_state, &dp);
+    check("finite-DP opt-in is live and prioritizes the high-value/high-acceptance lane",
+          adaptive.rows == 6 && adaptive.k_plan[0] == 4 && adaptive.k_plan[1] == 0 &&
+          plan_ok(adaptive, 8, lanes(2), w));
+
+    SwarmRoundTuning corrupt = dp;
+    corrupt.acceptance[0] = -0.5;
+    SwarmRoundState corrupt_state;
+    const auto rejected = plan_swarm_round(SwarmCaps{}, 8, lanes(2), w, corrupt_state, &corrupt);
+    check("finite-DP corrupt acceptance telemetry fails closed (rows = 0), no silent fallback", rejected.rows == 0);
+}
+
+static void test_plan_status_contract() {
+    SwarmRoundState zero_state;
+    auto zero = plan_swarm_round(SwarmCaps{}, 4, lanes(8), want_all(7), zero_state);
+    check("capacity exhaustion is PlanStatus::ZeroCapacity, not corrupt telemetry",
+          zero.rows == 0 && zero.status == PlanStatus::ZeroCapacity);
+
+    SwarmRoundTuning corrupt;
+    corrupt.use_finite_dp = true;
+    corrupt.acceptance[0] = std::numeric_limits<double>::quiet_NaN();
+    SwarmRoundState corrupt_state;
+    auto bad = plan_swarm_round(SwarmCaps{}, 8, lanes(2), want_all(7), corrupt_state, &corrupt);
+    check("corrupt DP telemetry is PlanStatus::InvalidTelemetry",
+          bad.rows == 0 && bad.status == PlanStatus::InvalidTelemetry);
+
+    SwarmRoundState ok_state;
+    auto ok = plan_swarm_round(SwarmCaps{}, 8, lanes(2), want_all(2), ok_state);
+    check("successful uniform plan is PlanStatus::Ok", ok.rows > 0 && ok.status == PlanStatus::Ok);
+}
+
+static void test_exl3_dp_participant_selection_c16() {
+    std::array<SwarmParticipantCandidate, 16> candidates{};
+    std::array<uint8_t, 32> lag{};
+    std::array<size_t, 16> selected{};
+    for (int i = 0; i < 16; ++i) {
+        candidates[(size_t)i] = SwarmParticipantCandidate{(size_t)i, i, i < 2 ? 4.0 : 0.25};
+    }
+
+    std::array<int, 16> participation{};
+    bool fg_always = true;
+    bool fg_strictly_more_drafts = true;
+    bool rows_ok = true;
+    for (int round = 0; round < 24; ++round) {
+        const size_t n = select_swarm_participants(
+            std::span<const SwarmParticipantCandidate>(candidates.data(), candidates.size()),
+            lag, 8, std::span<size_t>(selected.data(), selected.size()));
+        if (n != 8) rows_ok = false;
+        std::array<int8_t, kSwarmMaxSlots> want;
+        want.fill(7);
+        SwarmRoundTuning tuning;
+        tuning.use_finite_dp = true;
+        for (size_t i = 0; i < n; ++i) {
+            ++participation[selected[i]];
+            tuning.priority_weight[i] = selected[i] < 2 ? 4.0 : 0.25;
+            tuning.acceptance[i] = 0.8;
+        }
+        SwarmCaps caps;
+        caps.max_verify_rows = 16;
+        SwarmRoundState state;
+        const auto plan = plan_swarm_round(caps, 16, (uint16_t)((1u << n) - 1u), want, state, &tuning);
+        rows_ok &= plan.status == PlanStatus::Ok && plan.rows == 16;
+        int min_fg = 99;
+        int max_bg = -1;
+        bool has_fg0 = false, has_fg1 = false;
+        for (size_t i = 0; i < n; ++i) {
+            if (selected[i] == 0) has_fg0 = true;
+            if (selected[i] == 1) has_fg1 = true;
+            if (selected[i] < 2) min_fg = std::min(min_fg, (int)plan.k_plan[i]);
+            else max_bg = std::max(max_bg, (int)plan.k_plan[i]);
+        }
+        fg_always &= has_fg0 && has_fg1;
+        fg_strictly_more_drafts &= min_fg > max_bg;
+    }
+    int min_bg_participation = 24;
+    for (int i = 2; i < 16; ++i) min_bg_participation = std::min(min_bg_participation, participation[(size_t)i]);
+    check("2 FG + 14 BG EXL3 DP: FG always selected and receives strictly more draft rows",
+          fg_always && fg_strictly_more_drafts && rows_ok);
+    check("2 FG + 14 BG EXL3 DP: every background lane participates (no starvation)",
+          min_bg_participation >= 6 && participation[0] == 24 && participation[1] == 24);
+    check("EXL3 16-row DP participant capacity is 8", swarm_dp_participant_capacity(16, 16) == 8);
+}
+
 static void test_slot_lease_epochs() {
     SlotLease l;
     check("fresh lease accepts nothing", !l.accepts(0));
@@ -227,6 +333,15 @@ static void test_gdn_sstate() {
     const uint64_t bf_step = gdn_sstate_step_traffic_bytes(GdnStateDtype::BF16, 30, 32, 128, 128, 32);
     check("C=32 step traffic: FP32 4.03 GB -> BF16 2.01 GB",
           f32_step == 4026531840ull && bf_step == 2013265920ull && f32_step == 2 * bf_step);
+    // Qwen3.8-27B hybrid (Qwen3HybridEngine): 48 GDN layers x 48 v-heads x 128 x 128. One serial decode step reads
+    // and writes every state once: 144 MiB resident, 288 MiB of traffic at FP32, half of both at BF16.
+    const uint64_t q3_f32 = gdn_sstate_step_traffic_bytes(GdnStateDtype::F32, 48, 48, 128, 128, 1);
+    const uint64_t q3_bf16 = gdn_sstate_step_traffic_bytes(GdnStateDtype::BF16, 48, 48, 128, 128, 1);
+    check("Qwen3.8-27B S_state layer bytes: FP32 3 MiB -> BF16 1.5 MiB",
+          gdn_sstate_layer_bytes(GdnStateDtype::F32, 48, 128, 128) == 3ull << 20 &&
+          gdn_sstate_layer_bytes(GdnStateDtype::BF16, 48, 128, 128) == 3ull << 19);
+    check("Qwen3.8-27B per-token S_state traffic: FP32 288 MiB -> BF16 144 MiB (-151 MB/tok)",
+          q3_f32 == 301989888ull && q3_bf16 == 150994944ull && q3_f32 - q3_bf16 == 150994944ull);
 }
 
 int main() {
@@ -235,6 +350,9 @@ int main() {
     test_legacy_c_le_4();
     test_fairness();
     test_mixed_states_c16();
+    test_finite_dp_wiring();
+    test_plan_status_contract();
+    test_exl3_dp_participant_selection_c16();
     test_slot_lease_epochs();
     test_gdn_sstate();
     std::printf("test_qwen4_swarm_scheduler_cpu: %d passed, %d failed\n", g_passed, g_failed);

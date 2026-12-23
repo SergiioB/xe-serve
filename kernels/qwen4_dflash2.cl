@@ -20,9 +20,7 @@
 // arguments. anchor = {anchor_pos, anchor_tok} is a device int[2] that the step's first H2D copy writes.
 
 inline ushort q4df_f32_to_bf16(float f) {
-    uint u = as_uint(f);
-    uint lsb = (u >> 16) & 1u;
-    return (ushort)((u + 0x7FFFu + lsb) >> 16);
+    return intel_convert_bfloat16_as_ushort(f);
 }
 inline float q4df_bf16(ushort b) {
     return as_float(((uint)b) << 16);
@@ -280,7 +278,7 @@ inline uint q4df_xmx_open_key_mask(
     return all_rows & ~((1u << j) - 1u);
 }
 
-#ifndef QWEN4_DFLASH2_DECODE128_ONLY
+#if !defined(QWEN4_DFLASH2_DECODE128_ONLY)
 #if defined(XE_TARGET_DG2)
 // DG2/Xe1: native Xe-HPG SG8 BF16 DPAS replacement (all 32 SG8 groups compute; no 2-D block IO).
 // Each query head is split into 4 SG8 groups, each owning 32 dims: partial QK scores meet in x_slm,
@@ -752,8 +750,8 @@ kernel void q4df_block_attn_xmx_bf16(
         #undef Q4DF_STORE_PART
     }
 }
-#endif
-#endif // QWEN4_DFLASH2_DECODE128_ONLY
+#endif // XE_TARGET_DG2
+#endif // !QWEN4_DFLASH2_DECODE128_ONLY
 #if defined(XE_TARGET_DG2)
 #define intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, c) dg2_dpas_bf16_k16((a), (b), (c))
 #endif

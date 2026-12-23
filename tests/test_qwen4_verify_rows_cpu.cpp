@@ -23,6 +23,30 @@ static void check(const std::string& name, bool ok) {
     if (!ok) ++g_failed;
 }
 
+// PR #114: a batched DFlash round commits only up to the token that ends the request.
+static void check_dflash_commit_count() {
+    using namespace xe2;
+    constexpr int kEos = 99;
+    const std::array<int, 7> plain{1, 2, 3, 4, 5, 6, 7}, eos_mid{1, 2, kEos, 4, 5, 6, 7},
+        eos_first{kEos, 2, 3, 4, 5, 6, 7}, eos_last{1, 2, 3, 4, 5, 6, kEos};
+    auto is_eos = [](int t) { return t == kEos; };
+    auto never = [](int) { return false; };
+    auto count = [](const std::array<int, 7>& d, int accepted, int done, int max_tokens, auto eos) {
+        return q4_dflash_commit_count(d.data(), accepted, done, max_tokens, eos);
+    };
+    check("dflash commit: no stop commits the anchor and every accepted draft", count(plain, 7, 10, 1000, is_eos) == 8);
+    check("dflash commit: nothing accepted commits the anchor only", count(eos_first, 0, 10, 1000, is_eos) == 1);
+    check("dflash commit: EOS in the span is not fed", count(eos_mid, 7, 10, 1000, is_eos) == 3);
+    check("dflash commit: EOS as the first draft commits the anchor only", count(eos_first, 7, 10, 1000, is_eos) == 1);
+    check("dflash commit: EOS as the last accepted draft is not fed", count(eos_last, 7, 10, 1000, is_eos) == 7);
+    check("dflash commit: EOS after the accepted prefix is ignored", count(eos_mid, 2, 10, 1000, is_eos) == 3);
+    check("dflash commit: ignore_eos commits the full span", count(eos_mid, 7, 10, 1000, never) == 8);
+    check("dflash commit: max_tokens inside the span stops there", count(plain, 7, 10, 14, is_eos) == 4);
+    check("dflash commit: max_tokens on the bonus token commits the full span", count(plain, 7, 10, 18, is_eos) == 8);
+    check("dflash commit: the earlier of EOS and max_tokens wins",
+          count(eos_mid, 7, 10, 12, is_eos) == 2 && count(eos_mid, 7, 10, 16, is_eos) == 3);
+}
+
 static void check_mtp_logits() {
     using namespace xe2;
     constexpr int shadow = 320, local = 256, vocab = 512;
@@ -77,6 +101,13 @@ static void check_mtp_options() {
           q4_exl3_mtp_cols(nullptr, vocab) == 0 && q4_exl3_mtp_cols("0", vocab) == 0);
     check("aligned EXL3 prefix", q4_exl3_mtp_cols("32768", vocab) == 32768);
     check("second row may abut its source", q4_exl3_mtp_cols("512", 1024) == 512);
+    check("auto EXL3 draft cols: 1x=65536, TP2=0 (full shard), small vocab=0, clamped to half shard",
+          q4_exl3_mtp_auto_cols(vocab, vocab, 1) == 65536 &&
+          q4_exl3_mtp_auto_cols(vocab / 2, vocab, 2) == 0 &&
+          q4_exl3_mtp_auto_cols(65536, 65536, 1) == 0 &&
+          q4_exl3_mtp_auto_cols(1024, vocab, 2) == 0 &&
+          q4_exl3_mtp_auto_cols(1024, vocab, 1) == 512 &&
+          q4_exl3_mtp_auto_cols(128, vocab, 1) == 0);
     for (const char* bad : {"", "x", "-128", " 128", "128 ", "128x", "64", "129", "124288", "99999999999"}) {
         bool rejected = false;
         try { (void)q4_exl3_mtp_cols(bad, vocab); }
@@ -100,6 +131,7 @@ static void check_mtp_options() {
 int main() {
     using namespace xe2;
     check_mtp_logits();
+    check_dflash_commit_count();
     check_mtp_options();
 
     bool exact_range = true;

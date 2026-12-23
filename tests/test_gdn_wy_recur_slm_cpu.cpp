@@ -119,6 +119,7 @@ bool parse(const std::string& k, Layout& L) {
     // The two pack writes and their component lists.
     const std::regex wr_re(R"(intel_sub_group_block_write8\(S_blk \+ \(sg \* (\d+) \+ (\d+)\) \* (\d+), \(uint8\)\(([^;]*)\);)");
     const std::regex comp_re(R"(\(uint\)f32_to_bf16\(s([AB])([01])\.s(\d)\) \| \(\(uint\)f32_to_bf16\(s([AB])([01])\.s(\d)\) << 16\))");
+    const std::regex hw_re(R"(as_uint4\(intel_convert_bfloat168_as_ushort8\(s([AB])([01])\)\))");
     int w = 0;
     size_t last_write_end = 0;
     for (auto it = std::sregex_iterator(k.begin(), k.end(), wr_re); it != std::sregex_iterator(); ++it, ++w) {
@@ -135,6 +136,16 @@ bool parse(const std::string& k, Layout& L) {
             // Flat element id: (sA: 0, sB: 16) + vector (0 / 1) * 8 + component (0..7).
             L.comp_vec[w][j][0] = (c[1] == "A" ? 0 : 16) + std::stoi(c[2]) * 8 + std::stoi(c[3]);
             L.comp_vec[w][j][1] = (c[4] == "A" ? 0 : 16) + std::stoi(c[5]) * 8 + std::stoi(c[6]);
+        }
+        if (j == 0) {
+            for (auto hi = std::sregex_iterator(comps.begin(), comps.end(), hw_re); hi != std::sregex_iterator(); ++hi) {
+                const auto& h = *hi;
+                const int base = (h[1] == "A" ? 0 : 16) + std::stoi(h[2]) * 8;
+                for (int p = 0; p < 4 && j < 8; ++p, ++j) {
+                    L.comp_vec[w][j][0] = base + 2 * p;
+                    L.comp_vec[w][j][1] = base + 2 * p + 1;
+                }
+            }
         }
         if (j != 8) return false;
         last_write_end = (size_t)(mm.position(0) + mm.length(0));

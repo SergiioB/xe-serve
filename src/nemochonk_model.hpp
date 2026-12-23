@@ -10,6 +10,9 @@
 #include "dsv41_ep.hpp"
 #include "l0_runtime.hpp"
 #include "nemochonk_config.hpp"
+#include "nemochonk_slot_rows.hpp"
+#include "sampler.hpp"
+#include "nc_dflash_tree.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -22,7 +25,16 @@ namespace xe2 {
 
 inline constexpr int kNemoChonkMtpMaxK = 3;
 
+// A run of consecutive prompt positions whose input embeddings come from `rows_bf16` ([count, dim] BF16,
+// owned by the caller and alive until cleared) instead of tok_embeddings: Pixtral vision [IMG] rows.
+struct NemoChonkEmbedSpan {
+    int pos = 0;
+    int count = 0;
+    const uint16_t* rows_bf16 = nullptr;
+};
+
 struct NemoChonkOptions {
+    std::string dflash2_dir;
     std::string kernel_dir = "kernels";
     int device = 0;
     int max_seq_len = 8192;
@@ -32,7 +44,10 @@ struct NemoChonkOptions {
     int block_begin = 0;
     int block_end = -1;                        // half-open block range [block_begin, block_end); -1 = all blocks
     uint64_t vram_reserve_bytes = 0;
-    bool rollback = false;                     // allocate GDP/conv verify snapshots for MTP rollback()
+    bool rollback = false;                     // allocate GDP/conv verify snapshots for rollback()
+    int verify_rows = kNemoChonkMtpMaxK + 1;   // pending token plus proposal rows, at most 16
+    int slots = 1;                             // independent sequences (KV, recurrent and MTP state each); see activate_slot()
+    int prefill_chunk = 0;                     // --prefill-chunk the pipeline prefills with (sizes the slot-mode scratch)
     bool mtp_disable = false;                  // --no-mtp: skip loading built-in MTP block
     bool use_fp8_dense = true;                 // quantize qscale_weight BF16 linears to FP8 1x32 UE8M0 on load
     std::string moe_hot_profile;               // --moe-hot-profile: preload/save hottest VRAM+RAM experts (.nchp)
@@ -61,6 +76,22 @@ struct NemoChonkValidateReport {
 
 // Exact GPU top-K readback row for fast zero-full-vocab-D2H sampling (greedy, top_k <= 64, or min_p certificate).
 // Every unreturned vocabulary logit is strictly <= tail_bound (max of shard kTopK-th logits).
+// Next token of one sequence slot for a shared decode step. Several rows of one slot are its pending token and the drafts
+// after it: consecutive rows, consecutive positions.
+struct NemoChonkSlotRow {
+    int slot = 0;
+    int32_t token = 0;
+    int pos = 0;
+};
+// Steps above kNemoChonkRowChunk rows run their linear layers and routed experts in chunks of at most that many rows.
+constexpr int kNemoChonkMaxSlotRows = kNemoChonkSlotRowsMax;
+// One MTP draft for a slot: `hist` holds the tokens 0..pos, the pending token last.
+struct NemoChonkSlotDraft {
+    int slot = 0;
+    const std::vector<int32_t>* hist = nullptr;
+    int pos = 0;
+};
+
 struct NemoChonkTopKRow {
     static constexpr int kShardK = 64;
     static constexpr int kMaxCand = 128; // 64 on 1 GPU, 128 on TP=2 (two 64-element shards)
@@ -69,6 +100,42 @@ struct NemoChonkTopKRow {
     int   count = 0;
     float tail_bound = -1e38f;
 };
+
+struct NemoChonkTop64MassRow {
+    GpuTop64Mass s0{};
+    GpuTop64Mass s1{};
+    int v0 = 0;
+    int v1 = 0;
+    bool is_tp2 = false;
+};
+
+// Strict total order for GPU top-K candidates: descending value, smaller token id on ties, NaNs last.
+inline bool nc_topk_better(float av, int aid, float bv, int bid) noexcept {
+    const bool a_nan = (av != av);
+    const bool b_nan = (bv != bv);
+    if (a_nan != b_nan) return !a_nan;
+    if (a_nan) return aid < bid;
+    if (av != bv) return av > bv;
+    return aid < bid;
+}
+
+// Sort a NemoChonkTopKRow in-place by nc_topk_better so idx[0] is guaranteed exact argmax.
+inline void nc_sort_topk_row(NemoChonkTopKRow& row) noexcept {
+    const int n = (row.count < 0) ? 0 : (row.count > NemoChonkTopKRow::kMaxCand ? NemoChonkTopKRow::kMaxCand : row.count);
+    row.count = n;
+    for (int i = 1; i < n; ++i) {
+        const float v = row.val[i];
+        const int id = row.idx[i];
+        int j = i - 1;
+        while (j >= 0 && nc_topk_better(v, id, row.val[j], row.idx[j])) {
+            row.val[j + 1] = row.val[j];
+            row.idx[j + 1] = row.idx[j];
+            --j;
+        }
+        row.val[j + 1] = v;
+        row.idx[j + 1] = id;
+    }
+}
 
 class NemoChonkModel {
 public:
@@ -88,14 +155,22 @@ public:
     int forward_stage(const std::vector<int32_t>& tokens, int start_pos, NemoChonkStageState* io,
                       std::vector<float>* logits, bool all_logits = false, bool skip_logits = false,
                       const std::function<bool()>* abort_fn = nullptr);
+    // Prepare the standard mixer scratch and return its safe deterministic EXL3 sweep width.
+    int prepare_exl3_wide_rows();
     int forward_stage_wide_3tier(const std::vector<int32_t>& tokens, int start_pos, uint16_t* h_streams,
                                  std::vector<float>* logits, bool skip_logits = false,
                                  const std::function<bool()>* abort_fn = nullptr);
     void forward_argmax_rows(const std::vector<int32_t>& tokens, int start_pos, NemoChonkStageState* io,
                              std::vector<int>& out_toks, std::vector<float>* out_vals = nullptr);
+    // One token for each of several sequence slots in one step; out_rows[i] belongs to rows[i].
+    void forward_slots_topk(const std::vector<NemoChonkSlotRow>& rows, std::vector<NemoChonkTopKRow>& out_rows);
     void forward_topk(const std::vector<int32_t>& tokens, int start_pos, NemoChonkStageState* io,
                       bool all_rows, std::vector<NemoChonkTopKRow>& out_rows);
     void read_last_logits_row(int row, float* dst_shard);
+    void read_top64_and_mass_rows(int rows, const float* temperatures, GpuTop64Mass* out);
+    // Input-embedding overrides for prompt positions this stage embeds (sorted, non-overlapping spans).
+    void set_embed_overrides(std::vector<NemoChonkEmbedSpan> spans);
+    void clear_embed_overrides();
 
     // Compact host-RAM checkpoint of the stage's recurrent/ring state (GDP FP32 states + conv rings +
     // MTP hidden state). Large DSA FP8 KV and indexer caches stay in VRAM at 0..pos-1 along token lineage.
@@ -119,11 +194,35 @@ public:
     };
 
     StagePrefixSnap capture_prefix_snapshot();
+    void activate_slot(int slot);
+    // Several slots share one KV memory. slot_memory_fits gives the slot memory for that many tokens, false when the pool
+    // is short; the make-room callback runs when a request outgrows its memory and frees an idle slot's.
+    bool slot_memory_fits(int slot, int tokens);
+    // Maps the slot memory a forward writing positions below `tokens` needs (same rounding as the forward's own check),
+    // without the make-room callback. --tp 2 reserves this way on both ranks before a parallel forward.
+    bool reserve_slot_memory(int slot, int tokens);
+    // With several slots (non-EXL3) the forward scratch is allocated once at load for this many rows and never grows;
+    // 0 = it grows on demand (one slot, or EXL3 whose 3-tier reserve covers it).
+    int scratch_rows_reserved() const;
+    // First MTP draft of several slots in one pass. ok[i] is false when the slot has no hidden state to draft from.
+    void mtp_propose_slots(const std::vector<NemoChonkSlotDraft>& reqs, std::vector<NemoChonkTopKRow>& out_rows, std::vector<bool>& ok);
+    void rollback_slot(int slot, int keep_pos);
+    void release_slot_memory(int slot);
+    void set_make_room(std::function<bool()> fn);
+    int slot_memory_tokens() const;
     void restore_prefix_snapshot(const StagePrefixSnap& snap);
     void rollback(int keep_pos);
     void reset();
 
     // Built-in Depth-3 MoE MTP (last stage; no-op elsewhere).
+    bool has_dflash() const;
+    void dflash_sampling(float temperature, float min_p);
+    void dflash_commit(int pos, int count);
+    int dflash_propose(int anchor, int pos, int k, std::vector<int32_t>& out);
+    NcDFlashTree dflash_plan(int anchor, int pos, int k, bool branch, float temperature,
+                             const NcDFlashDraw& draw = {});
+    void tree_forward(int anchor, int pos, const NcDFlashTree& plan, std::vector<NemoChonkTopKRow>& rows);
+    void tree_commit(int pos, const NcDFlashTree& plan, int last);
     bool has_mtp() const;
     void mtp_begin(int n_prompt);
     void mtp_catchup(const std::vector<int32_t>& hist, int up_to_pos);
@@ -178,6 +277,7 @@ struct NemoChonkPipelineOptions {
     bool force_spirv = false;
     uint64_t host_budget_bytes = 0;
     bool host_tier_disabled = false;
+    uint64_t primary_vram_reserve_bytes = 0;  // vision encoder reserve, charged to the first/primary GPU only
     NemoChonkOptions model;
 };
 
@@ -211,15 +311,44 @@ public:
     int forward(const std::vector<int32_t>& tokens, int pos, std::vector<float>* logits = nullptr,
                 bool all_logits = false, bool skip_logits = false);
     void forward_argmax_rows(const std::vector<int32_t>& tokens, int pos, std::vector<int>& out_toks);
+    void forward_slots_topk(const std::vector<NemoChonkSlotRow>& rows, std::vector<NemoChonkTopKRow>& out_rows);
     void forward_topk(const std::vector<int32_t>& tokens, int pos, bool all_rows,
                       std::vector<NemoChonkTopKRow>& out_rows);
     void read_last_logits_row(int row, std::vector<float>& out_row);
+    void read_top64_and_mass_rows(int rows, const float* temperatures, NemoChonkTop64MassRow* out);
+    // Vision: replace the input embeddings of prompt positions (applied on every stage that embeds tokens).
+    void set_embed_overrides(const std::vector<NemoChonkEmbedSpan>& spans);
+    void clear_embed_overrides();
+    L0Runtime& primary_runtime() { return *runtimes_.at(0); }
     void rollback(int keep_pos);
     void reset();
+    // All later calls work on this sequence. The caller serialises calls and switches only between whole calls.
+    void activate_slot(int slot);
+    int num_slots() const { return opt_.model.slots; }
+    void mtp_propose_slots(const std::vector<NemoChonkSlotDraft>& reqs, std::vector<NemoChonkTopKRow>& out_rows, std::vector<bool>& ok);
+    void rollback_slot(int slot, int keep_pos);
+    bool slot_memory_fits(int slot, int tokens);
+    void release_slot_memory(int slot);
+    // --tp 2 keeps the callback here and reserves on both ranks before every parallel forward: freeing a slot from
+    // inside a rank's forward would synchronise the other rank's runtime mid-step.
+    void set_make_room(std::function<bool()> fn);
+    int slot_memory_tokens() const;
 
     const NemoChonkConfig& config() const;
     int max_seq_len() const;
     int num_stages() const { return (int)stages_.size(); }
+    bool has_dflash() const;
+    void dflash_sampling(float temperature, float min_p) { stages_[0]->dflash_sampling(temperature, min_p); }
+    void dflash_commit(int pos, int count);
+    int dflash_propose(int anchor, int pos, int k, std::vector<int32_t>& out);
+    NcDFlashTree dflash_plan(int anchor, int pos, int k, bool branch, float temperature,
+                             const NcDFlashDraw& draw = {}) {
+        return stages_[0]->dflash_plan(anchor, pos, k, branch, temperature, draw);
+    }
+    void tree_forward(int anchor, int pos, const NcDFlashTree& plan, std::vector<NemoChonkTopKRow>& rows) {
+        stages_[0]->tree_forward(anchor, pos, plan, rows);
+    }
+    void tree_commit(int pos, const NcDFlashTree& plan, int last) { stages_[0]->tree_commit(pos, plan, last); }
     bool has_mtp() const;
     int mtp_propose(const std::vector<int32_t>& hist, int pos, int k, std::vector<int32_t>& out_drafts);
     int mtp_propose_sampled(const std::vector<int32_t>& hist, int pos, int k, const NemoChonkModel::MtpSampleFn& sample_fn,
@@ -237,6 +366,11 @@ public:
 
 private:
     void ep_parallel(std::function<void()> rank0_job, std::function<void()> rank1_job);
+    // --tp 2 with several slots: map the memory slot `slot` needs below `tokens` on both ranks (fail-closed).
+    void tp_reserve_slot(int slot, int tokens);
+    // Several slots: a forward of `rows` must fit the scratch reserved at load; checked before any rank runs, since a
+    // failure inside a parallel call aborts the TP group for good.
+    void check_scratch_rows(int rows) const;
     void ensure_decode_pinned(size_t elems, size_t n_bufs = 2);
     void release_pinned();
     bool setup_link();
@@ -253,6 +387,8 @@ private:
     bool peer_p2p_ = false;
     bool ep_mode_ = false;
     bool tp_mode_ = false;
+    int active_slot_ = 0;
+    std::function<bool()> make_room_;          // --tp 2 with several slots (see set_make_room)
     Dsv41EpPeer ep_peer_;
     std::unique_ptr<NemoChonkEpWorkers> ep_workers_;
     std::unique_ptr<NemoChonkPpWorkers> pp_workers_;

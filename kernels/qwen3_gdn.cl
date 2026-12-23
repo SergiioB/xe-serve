@@ -12,9 +12,7 @@ inline float bf16_to_f32(ushort b) {
     return as_float(((uint)b) << 16);
 }
 inline ushort f32_to_bf16(float f) {
-    uint u = as_uint(f);
-    uint lsb = (u >> 16) & 1u;
-    return (ushort)((u + 0x7FFFu + lsb) >> 16);
+    return intel_convert_bfloat16_as_ushort(f);
 }
 inline float dot8(float8 a, float8 b) {
     float8 p = a * b;
@@ -879,6 +877,9 @@ kernel void qwen3_rmsnorm_1pw_fwht128_actq(
     const float eps
 ) {
     local float sg_buf[16];
+    // The max reduction gets its own array: all sub-groups read the sum-of-squares partials in sg_buf[], and
+    // a sub-group that is already one pass ahead must not overwrite them with its next partial.
+    local float sg_max[16];
     const int m       = (int)get_group_id(0);
     const int lid     = (int)get_local_id(0);
     const int sg      = lid >> 4;
@@ -952,9 +953,9 @@ kernel void qwen3_rmsnorm_1pw_fwht128_actq(
     }
 
     local_max = sub_group_reduce_max(local_max);
-    if (lane == 0) sg_buf[sg] = local_max;
+    if (lane == 0) sg_max[sg] = local_max;
     barrier(CLK_LOCAL_MEM_FENCE);
-    const float rmax      = sub_group_reduce_max(sg_buf[lane]);
+    const float rmax      = sub_group_reduce_max(sg_max[lane]);
     const float inv_scale = 127.0f / rmax;
     if (lid == 0) sx_out[m] = rmax / 127.0f;
 
@@ -1003,6 +1004,9 @@ kernel void qwen3_add_rmsnorm_1pw_fwht128_actq(
     const float eps
 ) {
     local float sg_buf[16];
+    // The max reduction gets its own array: all sub-groups read the sum-of-squares partials in sg_buf[], and
+    // a sub-group that is already one pass ahead must not overwrite them with its next partial.
+    local float sg_max[16];
     const int m       = (int)get_group_id(0);
     const int lid     = (int)get_local_id(0);
     const int sg      = lid >> 4;
@@ -1090,9 +1094,9 @@ kernel void qwen3_add_rmsnorm_1pw_fwht128_actq(
     }
 
     local_max = sub_group_reduce_max(local_max);
-    if (lane == 0) sg_buf[sg] = local_max;
+    if (lane == 0) sg_max[sg] = local_max;
     barrier(CLK_LOCAL_MEM_FENCE);
-    const float rmax      = sub_group_reduce_max(sg_buf[lane]);
+    const float rmax      = sub_group_reduce_max(sg_max[lane]);
     const float inv_scale = 127.0f / rmax;
     if (lid == 0) sx_out[m] = rmax / 127.0f;
 

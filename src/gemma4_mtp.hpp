@@ -10,7 +10,8 @@
 
 namespace xe2 {
 
-// Single-position MTP for the official Gemma 4 E4B Assistant.
+// Single-position MTP for the official Gemma 4 Assistants: E4B (centroid-masked ordered head) and
+// 26B-A4B (full-vocabulary tied head, BF16 XMX projections).
 class Gemma4MtpDrafter {
 public:
     Gemma4MtpDrafter(Gemma4Engine& target, const std::string& model_dir);
@@ -39,6 +40,15 @@ private:
     std::array<Layer, 4> layers_{};
     int target_hidden_row_ = 0;
     float eps_ = 1e-6f;
+
+    // Geometry: E4B values by default; the 26B-A4B Assistant sets full_head_ and its own sizes.
+    bool full_head_ = false;
+    int hidden_ = 256;
+    int backbone_ = 2560;
+    int intermediate_ = 2048;
+    int query_heads_ = 4;
+    float embed_scale_ = 50.5f;
+    void* d_logits_ = nullptr;   // fp32 [vocab] (full head only)
 
     void* pre_projection_ = nullptr;
     void* post_projection_ = nullptr;
@@ -70,6 +80,7 @@ private:
     void* d_wg_ids_ = nullptr;
 
     void project(void* input, void* weight, void* output, int K, int N);
+    void load_26b(const std::string& model_dir);
     // Copies the target state and runs `count` draft steps (no host sync inside).
     void enqueue_propose(int bucket, int row, int count);
 };

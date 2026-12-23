@@ -3,15 +3,128 @@
 
 #include <algorithm>
 #include "l0_runtime.hpp"
+#include "platform_compat.hpp"
+#include "l0_module_path.hpp"
 #include "env_num.hpp"
+#include "host_pin_budget.hpp"
 #include "vram_reserve.hpp"
 #include "spin_wait.hpp"
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 
 namespace xe2 {
+
+// Ensure Intel NEO/IGC persistent on-disk compiler cache is enabled (without overriding explicit user
+// env vars) so 2nd-boot portable SPIR-V JIT on LNL/PTL iGPUs and --force-spirv runs is fast.
+static void ensure_neo_shader_cache_env() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const char* persist_env = std::getenv("NEO_CACHE_PERSISTENT");
+        if (persist_env != nullptr && persist_env[0] == '0' && persist_env[1] == '\0') {
+            return;
+        }
+        if (persist_env == nullptr) {
+            ::setenv("NEO_CACHE_PERSISTENT", "1", 0);
+        }
+        if (std::getenv("NEO_CACHE_DIR") == nullptr) {
+            const char* xdg = std::getenv("XDG_CACHE_HOME");
+            const char* home = std::getenv("HOME");
+#if defined(_WIN32)
+            if (!home || !home[0]) home = std::getenv("USERPROFILE");
+#endif
+            std::filesystem::path dir;
+            if (xdg != nullptr && xdg[0] != '\0' && std::filesystem::path(xdg).is_absolute()) {
+                dir = std::filesystem::path(xdg) / "neo_compiler_cache";
+            } else if (home != nullptr && home[0] != '\0' && std::filesystem::path(home).is_absolute()) {
+                dir = std::filesystem::path(home) / ".cache" / "neo_compiler_cache";
+            }
+            if (!dir.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(dir, ec);
+                if (!ec) {
+                    ::setenv("NEO_CACHE_DIR", dir.string().c_str(), 0);
+                } else if (std::getenv("XE_SERVE_L0_DEBUG") != nullptr) {
+                    std::fprintf(stderr, "[L0] debug: cannot create NEO shader cache dir %s: %s\n",
+                                 dir.string().c_str(), ec.message().c_str());
+                }
+            }
+        }
+    });
+}
+
+static uint64_t query_device_vram_bytes(ze_device_handle_t dev, uint64_t* out_kmd_usable = nullptr,
+                                        uint32_t* out_mem_cnt = nullptr) {
+    if (out_kmd_usable) *out_kmd_usable = 0;
+    if (out_mem_cnt) *out_mem_cnt = 0;
+    uint32_t mc = 0;
+    ze_result_t zr = zeDeviceGetMemoryProperties(dev, &mc, nullptr);
+    if (zr != ZE_RESULT_SUCCESS || mc == 0) {
+        if (zr != ZE_RESULT_SUCCESS) {
+            std::fprintf(stderr, "[L0] Warning: zeDeviceGetMemoryProperties(count) failed (code 0x%x)\n",
+                         static_cast<unsigned>(zr));
+        }
+        return 0;
+    }
+    std::vector<ze_device_memory_properties_t> mp(mc);
+#ifdef ZE_STRUCTURE_TYPE_DEVICE_MEMORY_EXT_PROPERTIES
+    std::vector<ze_device_memory_ext_properties_t> ext(mc);
+    for (uint32_t i = 0; i < mc; ++i) {
+        mp[i] = {};
+        mp[i].stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES;
+        ext[i] = {};
+        ext[i].stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_EXT_PROPERTIES;
+        mp[i].pNext = &ext[i];
+    }
+#else
+    for (uint32_t i = 0; i < mc; ++i) {
+        mp[i] = {};
+        mp[i].stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES;
+    }
+#endif
+    zr = zeDeviceGetMemoryProperties(dev, &mc, mp.data());
+    if (zr != ZE_RESULT_SUCCESS) {
+        std::fprintf(stderr, "[L0] Warning: zeDeviceGetMemoryProperties failed (code 0x%x)\n",
+                     static_cast<unsigned>(zr));
+        return 0;
+    }
+    uint64_t total = 0;
+    uint64_t kmd_usable = 0;
+    for (uint32_t i = 0; i < mc; ++i) {
+        total += mp[i].totalSize;
+#ifdef ZE_STRUCTURE_TYPE_DEVICE_MEMORY_EXT_PROPERTIES
+        kmd_usable += ext[i].physicalSize;
+#endif
+    }
+    if (out_kmd_usable) *out_kmd_usable = kmd_usable;
+    if (out_mem_cnt) *out_mem_cnt = mc;
+    return total;
+}
+
+static std::string classify_intel_gpu_arch(uint32_t ip_major, uint32_t ip_minor, uint32_t device_id) {
+    if ((ip_major == 20 && ip_minor == 1) || (device_id & 0xFFF0u) == 0xE200u || (device_id & 0xFFF0u) == 0xE210u) {
+        return "bmg_g21"; // Intel Arc Pro B50 / B60 / Arc B580 / B570
+    }
+    if ((ip_major == 20 && ip_minor == 2) || (device_id & 0xFFF0u) == 0xE220u) {
+        return "bmg_g31"; // Intel Arc Pro B65 / B70
+    }
+    if ((ip_major == 20 && ip_minor == 4) || (device_id & 0xFFE0u) == 0x64A0u) {
+        return "lnl_m"; // Intel Lunar Lake Xe2-LPG iGPU (Arc 130V / 140V)
+    }
+    if (ip_major == 30 || (device_id & 0xFFC0u) == 0xB080u) {
+        return "ptl"; // Intel Panther Lake Xe3-LPG iGPU (Arc B390)
+    }
+    if (ip_major == 12 && (ip_minor == 55 || ip_minor == 56 || ip_minor == 57)) {
+        return "acm_g10"; // DG2 / Xe1: A770, A770M, A750, A580 (DG2 fork target)
+    }
+    return {};
+}
+
+static bool is_supported_xe_igpu_arch(const std::string& arch) {
+    return arch == "lnl_m" || arch == "ptl";
+}
 
 void L0Runtime::list_devices() {
     ze_result_t zr = zeInit(ZE_INIT_FLAG_GPU_ONLY);
@@ -43,23 +156,34 @@ void L0Runtime::list_devices() {
             if (props.type != ZE_DEVICE_TYPE_GPU) continue;
             uint32_t ip_major = (ip_ext.ipVersion >> 22) & 0x3FFu;
             uint32_t ip_minor = (ip_ext.ipVersion >> 14) & 0xFFu;
-            const char* arch = "spirv-jit";
-            if ((ip_major == 20 && ip_minor == 1) || (props.deviceId & 0xFFF0u) == 0xE200u || (props.deviceId & 0xFFF0u) == 0xE210u) arch = "bmg_g21";
-            else if (ip_major == 12 && (ip_minor == 55 || ip_minor == 56 || ip_minor == 57)) arch = "acm_g10";
-            else if ((ip_major == 20 && ip_minor == 2) || (props.deviceId & 0xFFF0u) == 0xE220u) arch = "bmg_g31";
-            uint64_t vram = 0;
-            uint32_t mc = 0;
-            zeDeviceGetMemoryProperties(dev, &mc, nullptr);
-            if (mc > 0) {
-                std::vector<ze_device_memory_properties_t> mp(mc);
-                for (auto& m : mp) m.stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES;
-                zeDeviceGetMemoryProperties(dev, &mc, mp.data());
-                vram = mp[0].totalSize;
+            const std::string arch_str = classify_intel_gpu_arch(ip_major, ip_minor, props.deviceId);
+            const char* arch = arch_str.empty() ? "spirv-jit" : arch_str.c_str();
+            const bool integrated = (props.flags & ZE_DEVICE_PROPERTY_FLAG_INTEGRATED) != 0;
+            uint64_t kmd_usable = 0;
+            uint64_t vram = query_device_vram_bytes(dev, &kmd_usable);
+            if (integrated) {
+                const uint64_t avail = mem_available_bytes();
+                std::printf("  [%d] %s | pci=0x%04x | ip=%u.%u.%u | arch=%s | UMA=%.2f GiB (host MemAvailable=%.2f GiB)\n",
+                            idx++, props.name, props.deviceId,
+                            ip_major, ip_minor, ip_ext.ipVersion & 0x3FFFu,
+                            arch, vram / 1073741824.0, avail / 1073741824.0);
+            } else if (kmd_usable > vram) {
+                std::printf("  [%d] %s | pci=0x%04x | ip=%u.%u.%u | arch=%s | VRAM=%.2f GiB (KMD usable=%.2f GiB)\n",
+                            idx++, props.name, props.deviceId,
+                            ip_major, ip_minor, ip_ext.ipVersion & 0x3FFFu,
+                            arch, vram / 1073741824.0, kmd_usable / 1073741824.0);
+            } else {
+                std::printf("  [%d] %s | pci=0x%04x | ip=%u.%u.%u | arch=%s | VRAM=%.2f GiB\n",
+                            idx++, props.name, props.deviceId,
+                            ip_major, ip_minor, ip_ext.ipVersion & 0x3FFFu,
+                            arch, vram / 1073741824.0);
             }
-            std::printf("  [%d] %s | pci=0x%04x | ip=%u.%u.%u | arch=%s | VRAM=%.2f GiB\n",
-                        idx++, props.name, props.deviceId,
-                        ip_major, ip_minor, ip_ext.ipVersion & 0x3FFFu,
-                        arch, vram / 1073741824.0);
+            if (!integrated && is_legacy_95pct_neo_runtime(vram, kmd_usable, props.deviceId)) {
+                const uint64_t rec = estimated_98pct_recovery_bytes(vram, kmd_usable);
+                std::printf("      Hint: Level Zero reports ~95%% of VRAM (Intel compute-runtime < 26.44). "
+                            "Upgrade intel-compute-runtime >= 26.44.40734.8 to recover ~%.2f GiB.\n",
+                            rec / 1073741824.0);
+            }
         }
     }
     if (idx == 0) {
@@ -89,19 +213,9 @@ std::vector<L0Runtime::GpuDeviceInfo> L0Runtime::probe_devices() {
             if (props.type != ZE_DEVICE_TYPE_GPU) continue;
             uint32_t ip_major = (ip_ext.ipVersion >> 22) & 0x3FFu;
             uint32_t ip_minor = (ip_ext.ipVersion >> 14) & 0xFFu;
-            std::string arch = "spirv-jit";
-            if ((ip_major == 20 && ip_minor == 1) || (props.deviceId & 0xFFF0u) == 0xE200u || (props.deviceId & 0xFFF0u) == 0xE210u) arch = "bmg_g21";
-            else if (ip_major == 12 && (ip_minor == 55 || ip_minor == 56 || ip_minor == 57)) arch = "acm_g10";
-            else if ((ip_major == 20 && ip_minor == 2) || (props.deviceId & 0xFFF0u) == 0xE220u) arch = "bmg_g31";
-            uint64_t vram = 0;
-            uint32_t mc = 0;
-            if (zeDeviceGetMemoryProperties(dev, &mc, nullptr) == ZE_RESULT_SUCCESS && mc > 0) {
-                std::vector<ze_device_memory_properties_t> mp(mc);
-                for (auto& m : mp) m.stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES;
-                if (zeDeviceGetMemoryProperties(dev, &mc, mp.data()) == ZE_RESULT_SUCCESS) {
-                    vram = mp[0].totalSize;
-                }
-            }
+            std::string arch = classify_intel_gpu_arch(ip_major, ip_minor, props.deviceId);
+            if (arch.empty()) arch = "spirv-jit";
+            uint64_t vram = query_device_vram_bytes(dev);
             out.push_back(GpuDeviceInfo{props.name, vram, props.deviceId, arch});
         }
     }
@@ -117,6 +231,7 @@ bool L0Runtime::can_access_peer(const L0Runtime& a, const L0Runtime& b) {
 
 L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
     allow_kernel_spills_ = kernel_spill_override_enabled(std::getenv("XE_ALLOW_KERNEL_SPILLS"));
+    ensure_neo_shader_cache_env();
     ze_result_t zr = zeInit(ZE_INIT_FLAG_GPU_ONLY);
     if (zr != ZE_RESULT_SUCCESS) {
         throw std::runtime_error(
@@ -196,43 +311,41 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
     }
     ts_mask_ = (props.kernelTimestampValidBits >= 64) ? UINT64_MAX : ((1ULL << props.kernelTimestampValidBits) - 1ULL);
 
-    // This engine never drives integrated GPUs: the kernels are written for
-    // discrete Arc parts (Xe2 BMG or, in the DG2 fork, Xe1 ACM). Refusing here
-    // keeps an iGPU (for example an Alder Lake Iris Xe sitting at index 0 next
-    // to the Arc card) from being selected by a default `--device 0`.
-#if defined(ZE_DEVICE_PROPERTY_FLAG_INTEGRATED)
-    if (props.flags & ZE_DEVICE_PROPERTY_FLAG_INTEGRATED) {
-        throw std::runtime_error(
-            "device " + std::to_string(device_idx) + " (" + std::string(props.name) +
-            ") is an integrated GPU; xe-serve only runs on discrete Intel Arc cards "
-            "(use --list-devices and pass --device <index of the Arc card>)");
-    }
-#endif
-
     ip_version_ = ip_ext.ipVersion;
     uint32_t ip_major = (ip_version_ >> 22) & 0x3FFu;
     uint32_t ip_minor = (ip_version_ >> 14) & 0xFFu;
-    if (ip_major == 20 && ip_minor == 1) {
-        arch_tag_ = "bmg_g21"; // Intel Arc Pro B50 / B60 / Arc B580 / B570
-    } else if (ip_major == 20 && ip_minor == 2) {
-        arch_tag_ = "bmg_g31"; // Intel Arc Pro B65 / B70
-    } else if ((device_id_ & 0xFFF0u) == 0xE200u || (device_id_ & 0xFFF0u) == 0xE210u) {
-        arch_tag_ = "bmg_g21";
-    } else if ((device_id_ & 0xFFF0u) == 0xE220u) {
-        arch_tag_ = "bmg_g31";
-    } else if (ip_major == 12 && (ip_minor == 55 || ip_minor == 56 || ip_minor == 57)) {
-        arch_tag_ = "acm_g10"; // DG2 / Xe1: A770, A770M, A750, A580 (DG2 fork target)
-    } else {
-        arch_tag_.clear(); // Unknown Intel Xe stepping -> portable SPIR-V JIT fallback
+    arch_tag_ = classify_intel_gpu_arch(ip_major, ip_minor, device_id_);
+
+    // Allow Xe2/Xe3 integrated GPUs (Lunar Lake lnl_m, Panther Lake ptl) via portable
+    // SPIR-V JIT while still refusing legacy non-Xe2 iGPUs (e.g. Alder Lake Iris Xe
+    // sitting at index 0 next to a discrete Arc card).
+    is_integrated_ = (props.flags & ZE_DEVICE_PROPERTY_FLAG_INTEGRATED) != 0;
+    if (is_integrated_ && !is_supported_xe_igpu_arch(arch_tag_)) {
+        throw std::runtime_error(
+            "device " + std::to_string(device_idx) + " (" + std::string(props.name) +
+            ") is an unsupported integrated GPU; xe-serve supports discrete Intel Arc cards "
+            "and Lunar Lake / Panther Lake Xe2/Xe3 iGPUs "
+            "(use --list-devices and pass --device <index>)");
     }
 
-    uint32_t mem_cnt = 0;
-    zeDeviceGetMemoryProperties(device_, &mem_cnt, nullptr);
-    if (mem_cnt > 0) {
-        std::vector<ze_device_memory_properties_t> mp(mem_cnt);
-        for (auto& m : mp) m.stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES;
-        zeDeviceGetMemoryProperties(device_, &mem_cnt, mp.data());
-        total_vram_bytes_ = mp[0].totalSize;
+    total_vram_bytes_ = query_device_vram_bytes(device_, &kmd_usable_vram_bytes_);
+    uint64_t uma_mem_avail = 0;
+    if (is_integrated_) {
+        set_vram_reserve_uma(true);
+        (void)HostPinBudget::process().apply_uma_default();
+        uma_mem_avail = mem_available_bytes();
+        const uint64_t reserve = vram_reserve_bytes();
+        const uint64_t l0_reported = total_vram_bytes_;
+        const uint64_t uma_cap = uma_safe_total_vram_bytes(l0_reported, uma_mem_avail, reserve, kUmaOsHeadroomBytes);
+        if (uma_mem_avail > 0 && (l0_reported == 0 || uma_cap < l0_reported)) {
+            const uint64_t allocatable = vram_allocatable_bytes(uma_cap, reserve);
+            std::printf("[L0] Device %d: UMA integrated GPU -> capping allocatable memory to %.2f GiB "
+                        "(cap=%.2f GiB, reserve=%.2f GiB, L0 reported %.2f GiB, host MemAvailable %.2f GiB, OS headroom %.2f GiB)\n",
+                        device_idx, allocatable / 1073741824.0, uma_cap / 1073741824.0,
+                        reserve / 1073741824.0, l0_reported / 1073741824.0,
+                        uma_mem_avail / 1073741824.0, kUmaOsHeadroomBytes / 1073741824.0);
+            total_vram_bytes_ = uma_cap;
+        }
     }
     // Strict cap parsing: a set-but-empty or unparsable XE_VRAM_CAP_GIB stops startup instead of silently
     // leaving VRAM uncapped (the old atof() turned "", "abc" and "nan" into 0.0 and "8x" into 8.0, and
@@ -254,6 +367,38 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
                 (ip_version_ >> 22) & 0x3FFu, (ip_version_ >> 14) & 0xFFu, ip_version_ & 0x3FFFu,
                 arch_tag_.empty() ? "spirv-jit" : arch_tag_.c_str(),
                 total_vram_bytes_ / 1073741824.0);
+    if (!vram_capped_ && total_vram_bytes_ > 0) {
+        const uint64_t reserve = vram_reserve_bytes();
+        const uint64_t allocatable = vram_allocatable_bytes(total_vram_bytes_, reserve);
+        if (is_integrated_ && uma_mem_avail > 0) {
+            std::printf("[L0] Device %d: UMA accounting: cap=%.2f GiB, host MemAvailable=%.2f GiB, "
+                        "maxAlloc=%.2f GiB, xe-serve reserve=%.2f GiB -> %.2f GiB allocatable\n",
+                        device_idx,
+                        total_vram_bytes_ / 1073741824.0,
+                        uma_mem_avail / 1073741824.0,
+                        max_alloc_bytes_ / 1073741824.0,
+                        reserve / 1073741824.0,
+                        allocatable / 1073741824.0);
+        } else if (kmd_usable_vram_bytes_ > total_vram_bytes_) {
+            const double pct = 100.0 * static_cast<double>(total_vram_bytes_) /
+                               static_cast<double>(kmd_usable_vram_bytes_);
+            std::printf("[L0] Device %d: VRAM accounting: KMD usable=%.2f GiB, L0 reported=%.2f GiB (%.1f%%), "
+                        "maxAlloc=%.2f GiB, xe-serve reserve=%.2f GiB -> %.2f GiB allocatable\n",
+                        device_idx,
+                        kmd_usable_vram_bytes_ / 1073741824.0,
+                        total_vram_bytes_ / 1073741824.0,
+                        pct,
+                        max_alloc_bytes_ / 1073741824.0,
+                        reserve / 1073741824.0,
+                        allocatable / 1073741824.0);
+        }
+        if (!is_integrated_ && is_legacy_95pct_neo_runtime(total_vram_bytes_, kmd_usable_vram_bytes_, device_id_)) {
+            const uint64_t rec = estimated_98pct_recovery_bytes(total_vram_bytes_, kmd_usable_vram_bytes_);
+            std::printf("[L0] Device %d: Hint: Level Zero reports ~95%% of VRAM (Intel compute-runtime < 26.44). "
+                        "Upgrade intel-compute-runtime >= 26.44.40734.8 to recover ~%.2f GiB.\n",
+                        device_idx, rec / 1073741824.0);
+        }
+    }
     std::printf("[L0] Device %d: uncompressed policy=%s, compression-hints extension=%s\n", device_idx,
                 uncompressed_policy_ == UncompressedPolicy::Peer ? "peer" :
                 (uncompressed_policy_ == UncompressedPolicy::All ? "all" : "none"),
@@ -310,6 +455,8 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
         }
     }
     if (const char* e = std::getenv("XE_L0_SPIN_SYNC")) spin_sync_ = !(e[0] == '0' && e[1] == '\0');
+    spin_us_ = parse_wait_us_env("XE_L0_SPIN_US", std::getenv("XE_L0_SPIN_US"), 200u, 20000u);
+    yield_limit_us_ = parse_wait_us_env("XE_L0_YIELD_LIMIT_US", std::getenv("XE_L0_YIELD_LIMIT_US"), 2000u, 50000u);
 }
 
 bool L0Runtime::try_drain_for_teardown() noexcept {
@@ -329,55 +476,106 @@ L0Runtime::~L0Runtime() {
         std::fprintf(stderr, "[L0] warning: skipping destruction of unconfirmed GPU command lists and buffers after DMA drain fault\n");
         return;
     }
-    // Destroy command lists & queues BEFORE kernels, modules, and device memory!
-    for (auto ev : ts_events_) zeEventDestroy(ev);
-    if (ts_pool_) zeEventPoolDestroy(ts_pool_);
-    for (auto rc : recorded_bcs_cls_) zeCommandListDestroy(rc);
-    if (copy_queue_) zeCommandQueueDestroy(copy_queue_);
-    if (copy_cl2_) zeCommandListDestroy(copy_cl2_);
-    if (copy_cl_) zeCommandListDestroy(copy_cl_);
-    for (auto ev : copy_events_) zeEventDestroy(ev);
-    if (copy_pool_) zeEventPoolDestroy(copy_pool_);
-    for (auto rc : recorded_cls_) zeCommandListDestroy(rc);
-    if (queue_) zeCommandQueueDestroy(queue_);
-    if (cmdlist_) zeCommandListDestroy(cmdlist_);
-    for (auto& kv : kernels_) zeKernelDestroy(kv.second);
-    for (auto m : modules_) zeModuleDestroy(m);
+    bool ok = true;
+    auto record = [&](ze_result_t status) {
+        if (status != ZE_RESULT_SUCCESS) ok = false;
+        return status;
+    };
+    // Command lists and queues first: they may still refer to events, kernels, and backing memory.
+    for (auto rc : recorded_bcs_cls_) record(zeCommandListDestroy(rc));
+    if (copy_queue_) record(zeCommandQueueDestroy(copy_queue_));
+    if (copy_cl2_) record(zeCommandListDestroy(copy_cl2_));
+    if (copy_cl_) record(zeCommandListDestroy(copy_cl_));
+    for (auto rc : recorded_cls_) record(zeCommandListDestroy(rc));
+    if (queue_) record(zeCommandQueueDestroy(queue_));
+    if (cmdlist_) record(zeCommandListDestroy(cmdlist_));
+    for (auto ev : ts_events_) record(zeEventDestroy(ev));
+    if (ts_pool_) record(zeEventPoolDestroy(ts_pool_));
+    for (auto ev : copy_events_) record(zeEventDestroy(ev));
+    if (copy_pool_) record(zeEventPoolDestroy(copy_pool_));
+    for (auto& kv : kernels_) record(zeKernelDestroy(kv.second));
+    for (auto m : modules_) record(zeModuleDestroy(m));
     {
         std::lock_guard<std::mutex> lk(vmem_mu_);
+        // Cache arena leases are exact whole-handle mappings at slot == physical id. Unmap every live
+        // slot and release the arena VA before any backing physical object is destroyed.
+        if (vmem_cache_arena_ && vmem_chunk_bytes_ > 0) {
+            const size_t arena_chunks = vmem_lease_active_.size();
+            const size_t arena_bytes = arena_chunks * vmem_chunk_bytes_;
+            for (size_t id = 0; id < arena_chunks; ++id) {
+                if (vmem_lease_active_[id] == 0) continue;
+                record(vmem_result("zeVirtualMemUnmap(cache-teardown)",
+                    zeVirtualMemUnmap(context_, static_cast<uint8_t*>(vmem_cache_arena_) + id * vmem_chunk_bytes_,
+                                      vmem_chunk_bytes_)));
+            }
+            record(vmem_result("zeVirtualMemFree(cache-teardown)",
+                               zeVirtualMemFree(context_, vmem_cache_arena_, arena_bytes)));
+            vmem_cache_arena_ = nullptr;
+            vmem_lease_active_.clear();
+            vmem_leased_ = 0;
+        }
+        // First pass: unmap pooled pages and free every virtual reservation. Fixed physical handles are
+        // deliberately untouched here so no physical destroy can precede any VA free.
         for (auto& r : vmem_ranges_) {
             if (r.va_base && vmem_chunk_bytes_ > 0) {
-                for (size_t c = 0; c < r.mapped_chunks; ++c) {
-                    zeVirtualMemUnmap(context_, static_cast<uint8_t*>(r.va_base) + c * vmem_chunk_bytes_, vmem_chunk_bytes_);
+                size_t end = r.mapped_chunks;
+                while (end > 0) {
+                    const size_t len = end <= r.map_lengths.size() ? r.map_lengths[end - 1] : 0;
+                    if (len == 0 || len > end) break;
+                    const size_t start = end - len;
+                    const ze_result_t res = record(vmem_result("zeVirtualMemUnmap(teardown)",
+                        zeVirtualMemUnmap(context_, static_cast<uint8_t*>(r.va_base) + start * vmem_chunk_bytes_,
+                                          len * vmem_chunk_bytes_)));
+                    if (res == ZE_RESULT_SUCCESS) r.mapped_chunks = start;
+                    end = start; // a refused run is left owned, but later runs are still visited
                 }
-                zeVirtualMemFree(context_, r.va_base, r.reserved_bytes);
+                record(vmem_result("zeVirtualMemFree(teardown)", zeVirtualMemFree(context_, r.va_base, r.reserved_bytes)));
             }
-            for (auto pm : r.fixed_phys) if (pm) zePhysicalMemDestroy(context_, pm);
+        }
+        // Second pass: elastic fixed backing objects, only after all virtual reservations above are freed.
+        for (auto& r : vmem_ranges_) {
+            for (auto pm : r.fixed_phys) {
+                if (pm) record(vmem_result("zePhysicalMemDestroy(fixed teardown)", zePhysicalMemDestroy(context_, pm)));
+            }
         }
         vmem_ranges_.clear();
-        for (auto pm : vmem_phys_) {
-            if (pm) zePhysicalMemDestroy(context_, pm);
+        for (const auto& pc : vmem_phys_) {
+            if (pc.handle && pc.offset == 0)
+                record(vmem_result("zePhysicalMemDestroy(pool teardown)", zePhysicalMemDestroy(context_, pc.handle)));
         }
         vmem_phys_.clear();
         vmem_free_chunks_.clear();
+        vmem_reclaim_ = {};
+        vmem_reclaiming_ = false;
         vmem_ready_ = false;
         vmem_max_chunks_ = 0;
         vmem_chunk_bytes_ = 0;
+        vmem_slab_chunks_ = 1;
     }
-    for (auto p : device_allocs_) zeMemFree(context_, p);
-    for (auto p : host_allocs_) zeMemFree(context_, p);
     for (const auto& ip : imported_host_allocs_) {
+        bool released = true;
         if (zex_release_ext_ptr_ && driver_) {
             ze_result_t r = zex_release_ext_ptr_(driver_, ip.first);
             if (r != ZE_RESULT_SUCCESS) {
+                ok = false;
                 std::fprintf(stderr, "[L0] warning: zexDriverReleaseImportedPointer failed (0x%x)\n", (unsigned)r);
-                continue;
+                released = false;
             }
         }
-        std::free(ip.first);
+        if (released) {
+            xe_aligned_free(ip.first);
+            HostPinBudget::process().release(ip.second);
+        }
     }
     imported_host_allocs_.clear();
-    if (owns_context_ && context_) zeContextDestroy(context_);
+    for (const auto& hp : host_allocs_) {
+        if (record(zeMemFree(context_, hp.first)) == ZE_RESULT_SUCCESS) HostPinBudget::process().release(hp.second);
+    }
+    host_allocs_.clear();
+    for (const auto& dp : device_allocs_) record(zeMemFree(context_, dp.first));
+    device_allocs_.clear();
+    if (owns_context_ && context_) record(zeContextDestroy(context_));
+    if (teardown_confirmed_) *teardown_confirmed_ = ok;
 }
 
 namespace {
@@ -410,6 +608,8 @@ std::string describe_module_failure(const char* what, const std::string& path,
 }  // namespace
 
 ze_module_handle_t L0Runtime::load_zebin(const std::string& path) {
+    const bool prof = (std::getenv("XE_LOAD_PROFILE") != nullptr && std::getenv("XE_LOAD_PROFILE")[0] == '1');
+    const auto t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs) throw std::runtime_error("Cannot open zebin: " + path);
     size_t sz = (size_t)ifs.tellg();
@@ -427,7 +627,17 @@ ze_module_handle_t L0Runtime::load_zebin(const std::string& path) {
     if (arch_tag_ == "acm_g10") mdesc.pBuildFlags = "-ze-opt-large-register-file";
     ze_module_handle_t mod = nullptr;
     ze_module_build_log_handle_t log = nullptr;
+    const auto t1 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     ze_result_t r = zeModuleCreate(context_, device_, &mdesc, &mod, &log);
+    const auto t2 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (prof) {
+        const auto sl = path.rfind('/');
+        const char* base = (sl == std::string::npos) ? path.c_str() : path.c_str() + sl + 1;
+        std::fprintf(stderr, "[load-prof] zeModuleCreate %s sz=%.2fMiB read=%.1fms create=%.1fms\n",
+                     base, sz / 1048576.0,
+                     std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                     std::chrono::duration<double, std::milli>(t2 - t1).count());
+    }
     if (r != ZE_RESULT_SUCCESS) {
         std::string msg = describe_module_failure("zeModuleCreate(native)", path, r, log);
         if (log) zeModuleBuildLogDestroy(log);
@@ -447,12 +657,26 @@ ze_module_handle_t L0Runtime::load_spirv(const std::string& path, const std::str
     std::vector<uint8_t> spv(sz);
     ifs.read(reinterpret_cast<char*>(spv.data()), (std::streamsize)sz);
 
+    // Level Zero zeModuleCreate(IL_SPIRV) uses -ze-opt-large-register-file for 256-GRF mode,
+    // whereas ocloc OpenCL C callers pass -cl-intel-256-GRF-per-thread. Translate it so
+    // SPIR-V JIT modules on Xe2/Xe3 GPUs (e.g. LNL/PTL) compile with 256 GRF and 0 spills.
+    std::string effective_flags = build_flags;
+    {
+        const std::string ocl_256 = "-cl-intel-256-GRF-per-thread";
+        const std::string ze_256 = "-ze-opt-large-register-file";
+        size_t pos = effective_flags.find(ocl_256);
+        while (pos != std::string::npos) {
+            effective_flags.replace(pos, ocl_256.size(), ze_256);
+            pos = effective_flags.find(ocl_256, pos + ze_256.size());
+        }
+    }
+
     ze_module_desc_t mdesc{};
     mdesc.stype = ZE_STRUCTURE_TYPE_MODULE_DESC;
     mdesc.format = ZE_MODULE_FORMAT_IL_SPIRV;
     mdesc.inputSize = spv.size();
     mdesc.pInputModule = spv.data();
-    mdesc.pBuildFlags = build_flags.empty() ? nullptr : build_flags.c_str();
+    mdesc.pBuildFlags = effective_flags.empty() ? nullptr : effective_flags.c_str();
     ze_module_handle_t mod = nullptr;
     ze_module_build_log_handle_t log = nullptr;
     ze_result_t r = zeModuleCreate(context_, device_, &mdesc, &mod, &log);
@@ -485,22 +709,31 @@ ze_module_handle_t L0Runtime::load_module(const std::string& kernel_dir, const s
             std::fprintf(stderr, "[L0] no native module %s\n", aot.c_str());
         }
     }
-    std::string spv = kernel_dir + "/" + stem + ".spv";
-    if (!arch_tag_.empty()) {
-        // Prefer the SPIR-V emitted for this GPU arch (ocloc's SPIR-V is per-device);
-        // <stem>.spv is the portable fallback built for the default Xe2 target.
-        std::string arch_spv = kernel_dir + "/" + stem + "_" + arch_tag_ + ".spv";
-        if (std::ifstream(arch_spv, std::ios::binary).good()) spv = arch_spv;
-    }
+    // DG2/Xe1 is the only arch-specific SPIR-V consumer. Battlemage uses the
+    // validated portable SPIR-V rather than a stale arch-specific artifact.
+    std::string spv = l0_select_spv_path(kernel_dir, stem, arch_tag_);
     {
         std::ifstream test(spv, std::ios::binary);
         if (test.good()) {
             if (!spirv_notified_) {
-                std::printf("[L0] Notice: using portable SPIR-V JIT (%s); first compile takes a few seconds.\n",
-                            force_spirv_ ? "--force-spirv requested" : "no prebuilt AOT for this GPU arch");
+                const char* persist_env = std::getenv("NEO_CACHE_PERSISTENT");
+                const bool cache_on = !(persist_env != nullptr && persist_env[0] == '0' && persist_env[1] == '\0');
+                const char* cache_dir = std::getenv("NEO_CACHE_DIR");
+                if (cache_on) {
+                    std::printf("[L0] Notice: using portable SPIR-V JIT (%s); first compile takes a few seconds "
+                                "(persistent NEO cache enabled%s%s).\n",
+                                force_spirv_ ? "--force-spirv requested" : "no prebuilt AOT for this GPU arch",
+                                (cache_dir && cache_dir[0] != '\0') ? ": " : "",
+                                (cache_dir && cache_dir[0] != '\0') ? cache_dir : "");
+                } else {
+                    std::printf("[L0] Notice: using portable SPIR-V JIT (%s); first compile takes a few seconds "
+                                "(persistent NEO cache disabled).\n",
+                                force_spirv_ ? "--force-spirv requested" : "no prebuilt AOT for this GPU arch");
+                }
                 spirv_notified_ = true;
             }
-            ze_module_handle_t mod = load_spirv(spv, jit_build_flags);
+            const std::string spv_flags = l0_resolve_spirv_build_flags(stem, jit_build_flags);
+            ze_module_handle_t mod = load_spirv(spv, spv_flags);
             if (l0_debug) std::fprintf(stderr, "[L0] loaded SPIR-V module %s\n", spv.c_str());
             return mod;
         }
@@ -628,6 +861,26 @@ void* L0Runtime::alloc_device_peer(size_t bytes, size_t align) {
     return alloc_device_impl(bytes, align, uncompressed_policy_ != UncompressedPolicy::None);
 }
 
+namespace {
+class HostPinReservation {
+public:
+    explicit HostPinReservation(uint64_t bytes) : bytes_(bytes) {}
+    HostPinReservation(const HostPinReservation&) = delete;
+    HostPinReservation& operator=(const HostPinReservation&) = delete;
+    ~HostPinReservation() {
+        if (active_) HostPinBudget::process().release(bytes_);
+    }
+    void disarm() { active_ = false; }
+private:
+    uint64_t bytes_;
+    bool active_ = true;
+};
+
+inline uint64_t pin_current_available(uint64_t bytes) {
+    return bytes >= (1ULL << 20) ? mem_available_bytes() : 0;
+}
+} // namespace
+
 void* L0Runtime::alloc_device_impl(size_t bytes, size_t align, bool uncompressed) {
     if (bytes == 0) bytes = 64;
     check_vram_budget(bytes, vram_capped_ ? "simulated --vram-cap" : "device allocation");
@@ -647,67 +900,85 @@ void* L0Runtime::alloc_device_impl(size_t bytes, size_t align, bool uncompressed
     ddesc.ordinal = 0;
     void* ptr = nullptr;
     ze_check(zeMemAllocDevice(context_, &ddesc, bytes, align, device_, &ptr), "zeMemAllocDevice");
-    device_allocs_.push_back(ptr);
+    try {
+        device_allocs_.emplace(ptr, bytes);
+    } catch (...) {
+        (void)zeMemFree(context_, ptr);
+        throw;
+    }
     alloc_device_bytes_ += bytes;
     return ptr;
 }
 
 void L0Runtime::free_device(void* ptr, size_t bytes) {
+    (void)bytes; // the allocation table keeps the exact size requested at allocation time
     if (ptr == nullptr) return;
-    if (bytes == 0) bytes = 64;
-    auto it = std::find(device_allocs_.begin(), device_allocs_.end(), ptr);
+    auto it = device_allocs_.find(ptr);
     if (it == device_allocs_.end()) throw std::runtime_error("free_device: pointer was not allocated by alloc_device*");
+    const size_t alloc_bytes = it->second;
     sync(); // nothing queued may still read the allocation
+    if (copy_cl_) sync_bcs();
+    if (queue_) sync_queue();
     ze_check(zeMemFree(context_, ptr), "zeMemFree");
     kernel_dispatch_cache_.clear(); // prevent stale pointer-bit reuse across zeMemAlloc/zeMemFree
     device_allocs_.erase(it);
-    alloc_device_bytes_ = alloc_device_bytes_ >= bytes ? alloc_device_bytes_ - bytes : 0;
+    alloc_device_bytes_ = alloc_device_bytes_ >= alloc_bytes ? alloc_device_bytes_ - alloc_bytes : 0;
+}
+
+void* L0Runtime::alloc_host_impl(size_t bytes, size_t align, uint32_t flags) {
+    if (bytes == 0) bytes = 64;
+    if (!HostPinBudget::process().try_acquire(bytes, pin_current_available(bytes))) {
+        const uint64_t hr = HostPinBudget::process().headroom_bytes();
+        char hr_buf[64];
+        std::snprintf(hr_buf, sizeof(hr_buf), "%.0f MiB (%.2f GiB)", hr / 1048576.0, hr / 1073741824.0);
+        throw std::runtime_error("pinned host allocation of " + std::to_string(bytes) +
+                                 " bytes refused: host memory budget requires " + std::string(hr_buf) +
+                                 " of MemAvailable headroom (override with XE_HOST_PIN_HEADROOM_MB=<MiB>)");
+    }
+    HostPinReservation pin(bytes);
+    ze_host_mem_alloc_desc_t hdesc{}; hdesc.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;
+    hdesc.flags = flags;
+    void* ptr = nullptr;
+    ze_result_t res = zeMemAllocHost(context_, &hdesc, bytes, align, &ptr);
+    if (res != ZE_RESULT_SUCCESS && flags != 0) {
+        hdesc.flags = 0;
+        res = zeMemAllocHost(context_, &hdesc, bytes, align, &ptr);
+    }
+    ze_check(res, "zeMemAllocHost");
+    try {
+        host_allocs_.emplace(ptr, bytes);
+    } catch (...) {
+        (void)zeMemFree(context_, ptr);
+        throw;
+    }
+    pin.disarm();
+    return ptr;
 }
 
 void* L0Runtime::alloc_host(size_t bytes, size_t align) {
-    if (bytes == 0) bytes = 64;
-    ze_host_mem_alloc_desc_t hdesc{}; hdesc.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;
-    void* ptr = nullptr;
-    ze_check(zeMemAllocHost(context_, &hdesc, bytes, align, &ptr), "zeMemAllocHost");
-    host_allocs_.push_back(ptr);
-    return ptr;
+    return alloc_host_impl(bytes, align, 0);
 }
 
 void* L0Runtime::alloc_host_cached(size_t bytes, size_t align) {
-    if (bytes == 0) bytes = 64;
-    ze_host_mem_alloc_desc_t hdesc{}; hdesc.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;
-    hdesc.flags = ZE_HOST_MEM_ALLOC_FLAG_BIAS_CACHED;
-    void* ptr = nullptr;
-    if (zeMemAllocHost(context_, &hdesc, bytes, align, &ptr) != ZE_RESULT_SUCCESS) {
-        hdesc.flags = 0;
-        ze_check(zeMemAllocHost(context_, &hdesc, bytes, align, &ptr), "zeMemAllocHost");
-    }
-    host_allocs_.push_back(ptr);
-    return ptr;
+    return alloc_host_impl(bytes, align, ZE_HOST_MEM_ALLOC_FLAG_BIAS_CACHED);
 }
 
 void* L0Runtime::alloc_host_wc(size_t bytes, size_t align) {
-    if (bytes == 0) bytes = 64;
-    ze_host_mem_alloc_desc_t hdesc{}; hdesc.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;
-    hdesc.flags = ZE_HOST_MEM_ALLOC_FLAG_BIAS_WRITE_COMBINED;
-    void* ptr = nullptr;
-    if (zeMemAllocHost(context_, &hdesc, bytes, align, &ptr) != ZE_RESULT_SUCCESS) {
-        hdesc.flags = 0;
-        ze_check(zeMemAllocHost(context_, &hdesc, bytes, align, &ptr), "zeMemAllocHost");
-    }
-    host_allocs_.push_back(ptr);
-    return ptr;
+    return alloc_host_impl(bytes, align, ZE_HOST_MEM_ALLOC_FLAG_BIAS_WRITE_COMBINED);
 }
 
 void L0Runtime::free_host(void* ptr) {
     if (ptr == nullptr) return;
-    auto it = std::find(host_allocs_.begin(), host_allocs_.end(), ptr);
+    auto it = host_allocs_.find(ptr);
     if (it == host_allocs_.end()) throw std::runtime_error("free_host: pointer was not allocated by alloc_host");
+    const size_t alloc_bytes = it->second;
     sync();
     if (copy_cl_) sync_bcs();
+    if (queue_) sync_queue();
     ze_check(zeMemFree(context_, ptr), "zeMemFree(host)");
     kernel_dispatch_cache_.clear(); // prevent stale pointer-bit reuse across zeMemAlloc/zeMemFree
     host_allocs_.erase(it);
+    HostPinBudget::process().release(alloc_bytes);
 }
 
 void* L0Runtime::alloc_imported_host(size_t bytes) {
@@ -725,6 +996,8 @@ void* L0Runtime::alloc_imported_host(size_t bytes) {
     if (!zex_import_ext_ptr_ || !zex_release_ext_ptr_) return nullptr;
 
     const size_t alloc_bytes = ((bytes == 0 ? 4096u : bytes) + 4095u) & ~size_t(4095u);
+    if (!HostPinBudget::process().try_acquire(alloc_bytes, pin_current_available(alloc_bytes))) return nullptr;
+    HostPinReservation pin(alloc_bytes);
     imported_host_allocs_.reserve(imported_host_allocs_.size() + 1);
     void* ptr = nullptr;
     if (::posix_memalign(&ptr, 4096, alloc_bytes) != 0 || ptr == nullptr) return nullptr;
@@ -732,13 +1005,14 @@ void* L0Runtime::alloc_imported_host(size_t bytes) {
     for (size_t off = 0; off < alloc_bytes; off += 4096) p[off] = 0;
     const ze_result_t r = zex_import_ext_ptr_(driver_, ptr, alloc_bytes);
     if (r != ZE_RESULT_SUCCESS) {
-        std::free(ptr);
+        xe_aligned_free(ptr);
         return nullptr;
     }
     try { imported_host_allocs_.push_back({ptr, alloc_bytes}); } catch (...) {
-        if (zex_release_ext_ptr_(driver_, ptr) == ZE_RESULT_SUCCESS) std::free(ptr);
+        if (zex_release_ext_ptr_(driver_, ptr) == ZE_RESULT_SUCCESS) xe_aligned_free(ptr);
         throw;
     }
+    pin.disarm();
     return ptr;
 }
 
@@ -748,13 +1022,32 @@ void L0Runtime::free_imported_host(void* ptr, size_t bytes) {
     auto it = std::find_if(imported_host_allocs_.begin(), imported_host_allocs_.end(),
                            [ptr](const auto& ip) { return ip.first == ptr; });
     if (it == imported_host_allocs_.end()) throw std::runtime_error("free_imported_host: pointer was not allocated by alloc_imported_host");
+    const size_t alloc_bytes = it->second;
     sync();
     if (copy_cl_) sync_bcs();
     if (queue_) sync_queue();
     ze_check(zex_release_ext_ptr_(driver_, ptr), "zexDriverReleaseImportedPointer");
     kernel_dispatch_cache_.clear(); // prevent stale pointer-bit reuse across imported-host release
     imported_host_allocs_.erase(it);
-    std::free(ptr);
+    xe_aligned_free(ptr);
+    HostPinBudget::process().release(alloc_bytes);
+}
+
+ze_command_list_handle_t L0Runtime::make_copy_list() {
+    uint32_t n = 0;
+    if (zeDeviceGetCommandQueueGroupProperties(device_, &n, nullptr) != ZE_RESULT_SUCCESS || n == 0) return nullptr;
+    std::vector<ze_command_queue_group_properties_t> qgp(n);
+    for (auto& p : qgp) p.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES;
+    if (zeDeviceGetCommandQueueGroupProperties(device_, &n, qgp.data()) != ZE_RESULT_SUCCESS) return nullptr;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!(qgp[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY) || (qgp[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE)) continue;
+        ze_command_queue_desc_t qd{}; qd.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+        qd.ordinal = i; qd.index = qgp[i].numQueues > 1 ? 1 : 0; // beside copy_cl_ when the group has a second queue
+        qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS; qd.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL; qd.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
+        ze_command_list_handle_t cl = nullptr;
+        return zeCommandListCreateImmediate(context_, device_, &qd, &cl) == ZE_RESULT_SUCCESS ? cl : nullptr;
+    }
+    return nullptr;
 }
 
 bool L0Runtime::init_copy_engine(uint32_t n_events, bool all_devices) {
@@ -863,7 +1156,23 @@ void L0Runtime::event_host_reset(ze_event_handle_t ev) {
 
 void L0Runtime::event_host_sync(ze_event_handle_t ev) {
     const HostScope prof(HostPhase::Sync);
-    ze_check(host_wait([ev](uint64_t ns) { return zeEventHostSynchronize(ev, ns); }), "zeEventHostSynchronize");
+    ze_check(host_wait([ev] { return zeEventQueryStatus(ev); },
+                       [ev](uint64_t ns) { return zeEventHostSynchronize(ev, ns); }),
+             "zeEventHostSynchronize");
+}
+
+void L0Runtime::event_host_sync_spin(ze_event_handle_t ev, uint32_t spin_us) {
+    const HostScope prof(HostPhase::Sync);
+    if (!spin_sync_ || spin_us == 0) {
+        ze_check(zeEventHostSynchronize(ev, UINT64_MAX), "zeEventHostSynchronize");
+        return;
+    }
+    using std::chrono::microseconds;
+    const uint32_t yield_us = std::max(spin_us, yield_limit_us_);
+    ze_check(spin_then_block_batched(ZE_RESULT_NOT_READY, microseconds(spin_us), microseconds(yield_us),
+                                     [ev] { return zeEventQueryStatus(ev); },
+                                     [ev] { return zeEventHostSynchronize(ev, UINT64_MAX); }),
+             "zeEventHostSynchronize");
 }
 
 void L0Runtime::copy_bcs(void* dst, const void* src, size_t bytes, ze_event_handle_t signal,
@@ -885,9 +1194,13 @@ void L0Runtime::d2h_bcs(void* dst_host, const void* src_dev, size_t bytes, ze_ev
     ze_check(zeCommandListAppendMemoryCopy(copy_cl_, dst_host, src_dev, bytes, signal_or_null, 0, nullptr), "d2h_bcs");
 }
 
+
 void L0Runtime::h2d_bcs2(void* dst_dev, const void* src_host, size_t bytes, ze_event_handle_t signal_or_null,
                          uint32_t wait_count, ze_event_handle_t* waits) {
-    if (bytes == 0) return;
+    if (bytes == 0) {
+        if (signal_or_null != nullptr) throw std::runtime_error("h2d_bcs2 of zero bytes cannot signal its event");
+        return;
+    }
     ze_command_list_handle_t cl = copy_cl2_ ? copy_cl2_ : copy_cl_;
     if (!cl) throw std::runtime_error("h2d_bcs2 without a copy engine (call init_copy_engine first)");
     ze_check(zeCommandListAppendMemoryCopy(cl, dst_dev, src_host, bytes, signal_or_null, wait_count, waits), "h2d_bcs2");
@@ -895,7 +1208,10 @@ void L0Runtime::h2d_bcs2(void* dst_dev, const void* src_host, size_t bytes, ze_e
 
 void L0Runtime::d2h_bcs2(void* dst_host, const void* src_dev, size_t bytes, ze_event_handle_t signal_or_null,
                          uint32_t wait_count, ze_event_handle_t* waits) {
-    if (bytes == 0) return;
+    if (bytes == 0) {
+        if (signal_or_null != nullptr) throw std::runtime_error("d2h_bcs2 of zero bytes cannot signal its event");
+        return;
+    }
     ze_command_list_handle_t cl = copy_cl2_ ? copy_cl2_ : copy_cl_;
     if (!cl) throw std::runtime_error("d2h_bcs2 without a copy engine (call init_copy_engine first)");
     ze_check(zeCommandListAppendMemoryCopy(cl, dst_host, src_dev, bytes, signal_or_null, wait_count, waits), "d2h_bcs2");
@@ -921,6 +1237,13 @@ bool L0Runtime::create_host_event_pair(ze_event_pool_handle_t& pool, ze_event_ha
     ed.index = 1;
     if (zeEventCreate(pool, &ed, &ev1) != ZE_RESULT_SUCCESS) { zeEventDestroy(ev0); zeEventPoolDestroy(pool); pool = nullptr; ev0 = nullptr; return false; }
     return true;
+}
+
+void L0Runtime::destroy_host_event_pair(ze_event_pool_handle_t& pool, ze_event_handle_t& ev0, ze_event_handle_t& ev1) noexcept {
+    if (ev0) zeEventDestroy(ev0);
+    if (ev1) zeEventDestroy(ev1);
+    if (pool) zeEventPoolDestroy(pool);
+    pool = nullptr; ev0 = nullptr; ev1 = nullptr;
 }
 
 void L0Runtime::bcs_wait(ze_event_handle_t ev) {
@@ -1001,11 +1324,16 @@ void L0Runtime::barrier() {
     ze_check(zeCommandListAppendBarrier(active_cl_, nullptr, 0, nullptr), "barrier");
 }
 
-template <class Wait> ze_result_t L0Runtime::host_wait(Wait&& wait) {
-    if (!spin_sync_) return wait(UINT64_MAX);
+template <class Poll, class Wait> ze_result_t L0Runtime::host_wait(Poll&& poll, Wait&& wait) {
+    if (!spin_sync_ || yield_limit_us_ == 0) return wait(UINT64_MAX);
     using std::chrono::microseconds;
-    return spin_then_block(ZE_RESULT_NOT_READY, microseconds(200), microseconds(20000),
-                           [&] { return wait(0); }, [&] { return wait(UINT64_MAX); });
+    const uint32_t spin_us = std::min(spin_us_, yield_limit_us_);
+    return spin_then_block_batched(ZE_RESULT_NOT_READY, microseconds(spin_us), microseconds(yield_limit_us_),
+                                   std::forward<Poll>(poll), [&] { return wait(UINT64_MAX); });
+}
+
+template <class Wait> ze_result_t L0Runtime::host_wait(Wait&& wait) {
+    return host_wait([&] { return wait(0); }, wait);
 }
 
 void L0Runtime::sync() {
@@ -1130,6 +1458,18 @@ void L0Runtime::ts_dump(const char* tag, double wall_ms) {
     }
 }
 
+ze_result_t L0Runtime::vmem_result(const char* op, ze_result_t result) noexcept {
+    if (result == ZE_RESULT_SUCCESS) return result;
+    last_vmem_op_ = op;
+    last_vmem_result_ = result;
+    std::fprintf(stderr,
+                 "[L0] VMEM %s failed: 0x%08x (chunk=%zu bytes, mapped=%zu chunks, free=%zu chunks, "
+                 "physical=%zu chunks, max=%zu chunks, ranges=%zu)\n",
+                 op, static_cast<unsigned>(result), vmem_chunk_bytes_, vmem_used_chunks_unlocked(),
+                 vmem_free_chunks_.size(), vmem_phys_.size(), vmem_max_chunks_, vmem_ranges_.size());
+    return result;
+}
+
 bool L0Runtime::vmem_init(size_t pool_bytes) {
     std::lock_guard<std::mutex> lk(vmem_mu_);
     if (vmem_ready_) {
@@ -1137,37 +1477,129 @@ bool L0Runtime::vmem_init(size_t pool_bytes) {
         if (new_max > vmem_max_chunks_) vmem_max_chunks_ = new_max;
         return true;
     }
-    constexpr size_t kTargetChunk = 2ULL << 20; // 2 MiB: matches Xe2 2 MiB PPGTT pages & keeps handle count small
+    size_t target_chunk = 2ULL << 20; // 2 MiB: matches Xe2 2 MiB PPGTT pages & keeps handle count small
+    const long long env_chunk_mb = env_int("XE_VMEM_CHUNK_MB", 0, 0, 64);
+    if (env_chunk_mb > 0) {
+        target_chunk = static_cast<size_t>(env_chunk_mb) << 20;
+    } else if (pool_bytes > (4ULL << 30)) {
+        // Issue #139: stock Linux distros ship vm.max_map_count=65530. Widen 1:1 physical chunks on
+        // low-VMA hosts so multi-GiB KV pools stay well under the kernel VMA ceiling without slicing
+        // a single ze_physical_mem_handle_t across multiple mappings (which segfaults Intel NEO on unmap).
+        unsigned long long max_map_count = 0;
+        std::ifstream f("/proc/sys/vm/max_map_count");
+        if ((f >> max_map_count) && max_map_count > 0 && max_map_count < 131072ULL) {
+            target_chunk = (pool_bytes > (8ULL << 30)) ? (8ULL << 20) : (4ULL << 20);
+            std::fprintf(stderr,
+                         "[L0] VMEM auto-widened chunk 2 -> %zu MiB (vm.max_map_count=%llu; "
+                         "raise sysctl vm.max_map_count=1048576 for 2 MiB granularity)\n",
+                         target_chunk >> 20, max_map_count);
+        }
+    }
     size_t ps = 0;
-    if (zeVirtualMemQueryPageSize(context_, device_, kTargetChunk, &ps) != ZE_RESULT_SUCCESS || ps == 0) {
-        return false;
-    }
-    const size_t chunk = ((kTargetChunk + ps - 1) / ps) * ps;
+    const ze_result_t qr = vmem_result("zeVirtualMemQueryPageSize", zeVirtualMemQueryPageSize(context_, device_, target_chunk, &ps));
+    if (qr != ZE_RESULT_SUCCESS || ps == 0) return false;
+    const size_t chunk = ((target_chunk + ps - 1) / ps) * ps;
     if (pool_bytes < chunk) return false;
+    const size_t max_chunks = pool_bytes / chunk;
+    size_t slab_chunks = 1;
+    struct InitBookkeeping {
+        L0Runtime& rt;
+        bool keep = false;
+        ~InitBookkeeping() {
+            if (!keep) {
+                rt.vmem_chunk_bytes_ = 0;
+                rt.vmem_max_chunks_ = 0;
+            }
+        }
+    } init_bookkeeping{*this};
+    vmem_chunk_bytes_ = chunk;
+    vmem_max_chunks_ = max_chunks;
 
-    // One-chunk smoke check so drivers without working virtual-memory mapping fall back cleanly.
-    void* test_va = nullptr;
-    if (zeVirtualMemReserve(context_, nullptr, chunk, &test_va) != ZE_RESULT_SUCCESS || !test_va) {
-        return false;
+    // Intel NEO libze_intel_gpu.so.1 returns ZE_RESULT_SUCCESS when mapping sub-offsets of a single
+    // ze_physical_mem_handle_t, then segfaults inside zeVirtualMemUnmap on the remaining slice.
+    // Keep 1:1 whole-handle (offset == 0) backing objects by default; multi-slice slabs are opt-in only.
+    const bool allow_multi_slice_slab = env_bool("XE_VMEM_MULTI_SLICE_SLAB");
+    bool probe_cleanup_failed = false;
+    auto probe = [&](size_t pages) -> bool {
+        const bool slab = pages == 2;
+        const char* reserve_op = slab ? "zeVirtualMemReserve(probe-slab)" : "zeVirtualMemReserve(probe)";
+        const char* create_op = slab ? "zePhysicalMemCreate(probe-slab)" : "zePhysicalMemCreate(probe)";
+        const char* destroy_op = slab ? "zePhysicalMemDestroy(probe-slab)" : "zePhysicalMemDestroy(probe)";
+        const char* free_op = slab ? "zeVirtualMemFree(probe-slab)" : "zeVirtualMemFree(probe)";
+        void* test_va = nullptr;
+        ze_physical_mem_handle_t test_pm = nullptr;
+        size_t mapped = 0;
+        bool driver_ok = false;
+        ze_result_t res = vmem_result(reserve_op, zeVirtualMemReserve(context_, nullptr, pages * chunk, &test_va));
+        if (res == ZE_RESULT_SUCCESS && test_va) {
+            ze_physical_mem_desc_t pd{};
+            pd.stype = ZE_STRUCTURE_TYPE_PHYSICAL_MEM_DESC;
+            pd.size = pages * chunk;
+            res = vmem_result(create_op, zePhysicalMemCreate(context_, device_, &pd, &test_pm));
+            if (res == ZE_RESULT_SUCCESS && test_pm) {
+                driver_ok = true;
+                for (size_t i = 0; i < pages; ++i) {
+                    const char* map_op = slab ? (i == 0 ? "zeVirtualMemMap(probe-slab-offset0)" : "zeVirtualMemMap(probe-slab-offset1)")
+                                              : "zeVirtualMemMap(probe)";
+                    res = vmem_result(map_op,
+                        zeVirtualMemMap(context_, static_cast<uint8_t*>(test_va) + i * chunk, chunk, test_pm, i * chunk,
+                                        ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE));
+                    if (res != ZE_RESULT_SUCCESS) {
+                        driver_ok = false;
+                        break;
+                    }
+                    ++mapped;
+                }
+            }
+        }
+
+        bool cleanup_ok = true;
+        while (mapped > 0) {
+            --mapped;
+            const char* unmap_op = slab ? (mapped == 0 ? "zeVirtualMemUnmap(probe-slab-offset0)" : "zeVirtualMemUnmap(probe-slab-offset1)")
+                                        : "zeVirtualMemUnmap(probe)";
+            if (vmem_result(unmap_op,
+                            zeVirtualMemUnmap(context_, static_cast<uint8_t*>(test_va) + mapped * chunk, chunk)) != ZE_RESULT_SUCCESS)
+                cleanup_ok = false;
+        }
+        if (test_va && vmem_result(free_op, zeVirtualMemFree(context_, test_va, pages * chunk)) != ZE_RESULT_SUCCESS) cleanup_ok = false;
+        if (test_pm && vmem_result(destroy_op, zePhysicalMemDestroy(context_, test_pm)) != ZE_RESULT_SUCCESS) cleanup_ok = false;
+        if (!cleanup_ok) {
+            probe_cleanup_failed = true;
+            return false;
+        }
+        return driver_ok;
+    };
+
+    if (allow_multi_slice_slab && max_chunks >= 16) {
+        if (probe(2)) slab_chunks = 16;
+        else if (probe_cleanup_failed) return false;
     }
-    ze_physical_mem_desc_t pd{};
-    pd.stype = ZE_STRUCTURE_TYPE_PHYSICAL_MEM_DESC;
-    pd.size = chunk;
-    ze_physical_mem_handle_t test_pm = nullptr;
-    if (zePhysicalMemCreate(context_, device_, &pd, &test_pm) != ZE_RESULT_SUCCESS || !test_pm) {
-        zeVirtualMemFree(context_, test_va, chunk);
-        return false;
+    if (slab_chunks == 1) {
+        if (!probe(1)) return false;
+        last_vmem_op_ = nullptr;
+        last_vmem_result_ = ZE_RESULT_SUCCESS;
     }
-    ze_result_t mr = zeVirtualMemMap(context_, test_va, chunk, test_pm, 0, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE);
-    if (mr == ZE_RESULT_SUCCESS) {
-        zeVirtualMemUnmap(context_, test_va, chunk);
-    }
-    zeVirtualMemFree(context_, test_va, chunk);
-    zePhysicalMemDestroy(context_, test_pm);
-    if (mr != ZE_RESULT_SUCCESS) return false;
 
     vmem_chunk_bytes_ = chunk;
-    vmem_max_chunks_ = pool_bytes / chunk;
+    vmem_max_chunks_ = max_chunks;
+    vmem_slab_chunks_ = slab_chunks;
+
+    // The radix-cache arena is only a virtual-address reservation. Physical pages remain owned by the
+    // ordinary pool until they are leased; a reservation refusal must not disable ordinary KV paging.
+    if (slab_chunks == 1 && !env_flag_on("XE_NO_VRAM_RADIX_CACHE")) {
+        std::vector<uint8_t> inactive(max_chunks, uint8_t{0}); // allocated before the contiguous VA reservation
+        void* arena = nullptr;
+        const size_t arena_bytes = max_chunks * chunk;
+        const ze_result_t ar = vmem_result("zeVirtualMemReserve(cache-arena)",
+                                           zeVirtualMemReserve(context_, nullptr, arena_bytes, &arena));
+        if (ar == ZE_RESULT_SUCCESS && arena != nullptr) {
+            vmem_cache_arena_ = arena;
+            vmem_lease_active_ = std::move(inactive);
+        }
+    }
+
+    init_bookkeeping.keep = true;
     vmem_ready_ = true;
     return true;
 }
@@ -1178,86 +1610,222 @@ int L0Runtime::vmem_reserve(size_t bytes, void** out_va) {
         throw std::runtime_error("vmem_reserve called before vmem_init");
     }
     const size_t aligned = ((std::max<size_t>(bytes, 1) + vmem_chunk_bytes_ - 1) / vmem_chunk_bytes_) * vmem_chunk_bytes_;
-    void* va = nullptr;
-    ze_check(zeVirtualMemReserve(context_, nullptr, aligned, &va), "zeVirtualMemReserve");
     VmemRange r;
-    r.va_base = va;
-    r.reserved_bytes = aligned;
     r.mapped_chunks = 0;
     r.chunk_ids.assign(aligned / vmem_chunk_bytes_, -1);
+    r.map_lengths.assign(aligned / vmem_chunk_bytes_, 0);
+    void* va = nullptr;
+    ze_check(vmem_result("zeVirtualMemReserve", zeVirtualMemReserve(context_, nullptr, aligned, &va)), "zeVirtualMemReserve");
+    r.va_base = va;
+    r.reserved_bytes = aligned;
     const int id = static_cast<int>(vmem_ranges_.size());
-    vmem_ranges_.push_back(std::move(r));
+    try {
+        vmem_ranges_.push_back(std::move(r));
+    } catch (...) {
+        (void)vmem_result("zeVirtualMemFree(reserve-rollback)", zeVirtualMemFree(context_, va, aligned));
+        throw;
+    }
     if (out_va) *out_va = va;
     return id;
+}
+
+void L0Runtime::vmem_set_reclaim_callback(VmemReclaim cb) {
+    // vmem_grow_mu_ is held across every user reclaim invocation, so returning here after registering
+    // an empty callback also means no outstanding callback can still touch the unregistered owner.
+    std::lock_guard<std::mutex> grow(vmem_grow_mu_);
+    std::lock_guard<std::mutex> lk(vmem_mu_);
+    if (cb && vmem_reclaim_) throw std::logic_error("vmem reclaim callback is already registered");
+    vmem_reclaim_ = std::move(cb);
+}
+
+std::optional<L0Runtime::VmemLease> L0Runtime::vmem_lease_chunk(size_t min_free_reserve_chunks) {
+    std::lock_guard<std::mutex> lk(vmem_mu_);
+    if (!vmem_ready_ || vmem_cache_arena_ == nullptr || vmem_reclaiming_ || vmem_slab_chunks_ != 1 ||
+        vmem_chunk_bytes_ == 0 || vmem_free_chunks_.size() <= min_free_reserve_chunks) {
+        return std::nullopt;
+    }
+    const int id = vmem_free_chunks_.back();
+    if (id < 0 || static_cast<size_t>(id) >= vmem_phys_.size() ||
+        static_cast<size_t>(id) >= vmem_lease_active_.size() || vmem_lease_active_[static_cast<size_t>(id)] != 0) {
+        return std::nullopt;
+    }
+    const auto& pc = vmem_phys_[static_cast<size_t>(id)];
+    if (pc.handle == nullptr || pc.offset != 0) return std::nullopt;
+    void* va = static_cast<uint8_t*>(vmem_cache_arena_) + static_cast<size_t>(id) * vmem_chunk_bytes_;
+    const ze_result_t res = vmem_result("zeVirtualMemMap(cache-lease)",
+        zeVirtualMemMap(context_, va, vmem_chunk_bytes_, pc.handle, 0, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE));
+    if (res != ZE_RESULT_SUCCESS) return std::nullopt;
+
+    // Publish ownership only after the driver accepted the exact whole-handle mapping; a refusal leaves
+    // the chunk idle in the ordinary pool and leaves no arena bit behind.
+    vmem_free_chunks_.pop_back();
+    vmem_lease_active_[static_cast<size_t>(id)] = 1;
+    ++vmem_leased_;
+    return VmemLease{id, va, vmem_chunk_bytes_};
+}
+
+bool L0Runtime::vmem_release_leased_chunk(int lease_slot) {
+    std::lock_guard<std::mutex> lk(vmem_mu_);
+    if (!vmem_ready_ || vmem_cache_arena_ == nullptr || lease_slot < 0 ||
+        static_cast<size_t>(lease_slot) >= vmem_lease_active_.size() ||
+        static_cast<size_t>(lease_slot) >= vmem_phys_.size() ||
+        vmem_lease_active_[static_cast<size_t>(lease_slot)] == 0 || vmem_chunk_bytes_ == 0) {
+        return false;
+    }
+    void* va = static_cast<uint8_t*>(vmem_cache_arena_) + static_cast<size_t>(lease_slot) * vmem_chunk_bytes_;
+    const ze_result_t res = vmem_result("zeVirtualMemUnmap(cache-lease)",
+                                        zeVirtualMemUnmap(context_, va, vmem_chunk_bytes_));
+    if (res != ZE_RESULT_SUCCESS) return false; // ownership stays with the caller for a later retry
+
+    vmem_lease_active_[static_cast<size_t>(lease_slot)] = 0;
+    --vmem_leased_;
+    vmem_free_chunks_.push_back(lease_slot);
+    return true;
 }
 
 ze_result_t L0Runtime::vmem_trim_unlocked(VmemRange& r, size_t keep_chunks) {
     keep_chunks = std::max(keep_chunks, r.fixed_chunks);
     while (r.mapped_chunks > keep_chunks) {
-        const size_t c = r.mapped_chunks - 1;
-        const ze_result_t res =
-            zeVirtualMemUnmap(context_, static_cast<uint8_t*>(r.va_base) + c * vmem_chunk_bytes_, vmem_chunk_bytes_);
-        if (res != ZE_RESULT_SUCCESS) return res;
-        if (r.chunk_ids[c] >= 0) vmem_free_chunks_.push_back(r.chunk_ids[c]);
-        r.chunk_ids[c] = -1;
-        --r.mapped_chunks;
+        const size_t end = r.mapped_chunks;
+        const size_t len = end <= r.map_lengths.size() ? r.map_lengths[end - 1] : 0;
+        if (len == 0 || len > end) return ZE_RESULT_ERROR_UNKNOWN;
+        const size_t start = end - len;
+        const size_t unmap_start = std::max(keep_chunks, start);
+        const size_t unmap_len = end - unmap_start;
+        const ze_result_t res = vmem_result("zeVirtualMemUnmap",
+            zeVirtualMemUnmap(context_, static_cast<uint8_t*>(r.va_base) + unmap_start * vmem_chunk_bytes_,
+                              unmap_len * vmem_chunk_bytes_));
+        if (res != ZE_RESULT_SUCCESS) return res; // no pages are freed and the exact run is left intact
+
+        for (size_t c = end; c-- > unmap_start;) {
+            if (r.chunk_ids[c] >= 0) vmem_free_chunks_.push_back(r.chunk_ids[c]);
+            r.chunk_ids[c] = -1;
+        }
+        if (unmap_len == len) {
+            r.map_lengths[end - 1] = 0;
+        } else {
+            const size_t remaining_len = unmap_start - start;
+            r.map_lengths[unmap_start - 1] = remaining_len;
+            r.map_lengths[end - 1] = 0;
+        }
+        r.mapped_chunks = unmap_start;
     }
     return ZE_RESULT_SUCCESS;
 }
 
-bool L0Runtime::vmem_map_next_unlocked(VmemRange& r) {
+bool L0Runtime::vmem_map_next_unlocked(VmemRange& r, size_t want) {
     const size_t c = r.mapped_chunks;
-    int phys_id = -1;
-    if (!vmem_free_chunks_.empty()) {
-        phys_id = vmem_free_chunks_.back();
-        vmem_free_chunks_.pop_back();
-    } else {
+    if (c >= want || c >= r.chunk_ids.size()) return false;
+    size_t max_len = want - c;
+    if (r.elastic) max_len = 1; // elastic fixed/pooled mappings stay splittable at chunk granularity
+
+    if (vmem_free_chunks_.empty()) {
         if (vmem_phys_.size() >= vmem_max_chunks_) return false;
+        const size_t add = std::min(vmem_slab_chunks_, vmem_max_chunks_ - vmem_phys_.size());
+        if (add == 0) return false;
         ze_physical_mem_desc_t pd{};
         pd.stype = ZE_STRUCTURE_TYPE_PHYSICAL_MEM_DESC;
-        pd.size = vmem_chunk_bytes_;
+        pd.size = add * vmem_chunk_bytes_;
         ze_physical_mem_handle_t pm = nullptr;
-        const ze_result_t res = zePhysicalMemCreate(context_, device_, &pd, &pm);
-        if (res != ZE_RESULT_SUCCESS || !pm) {
-            last_vmem_op_ = "zePhysicalMemCreate";
-            last_vmem_result_ = res;
-            return false;
+        ze_result_t res = zePhysicalMemCreate(context_, device_, &pd, &pm);
+        if (res == ZE_RESULT_SUCCESS && pm == nullptr) res = ZE_RESULT_ERROR_UNKNOWN;
+        if (vmem_result("zePhysicalMemCreate", res) != ZE_RESULT_SUCCESS) return false;
+        const size_t base = vmem_phys_.size();
+        for (size_t i = 0; i < add; ++i) vmem_phys_.push_back({pm, i * vmem_chunk_bytes_});
+        for (size_t i = add; i-- > 0;) vmem_free_chunks_.push_back(static_cast<int>(base + i)); // reversed: back() is ascending
+        alloc_device_bytes_ += add * vmem_chunk_bytes_;
+    }
+
+    size_t count = 0;
+    size_t scan = vmem_free_chunks_.size();
+    int previous_id = -1;
+    while (count < max_len && scan > 0) {
+        const int id = vmem_free_chunks_[scan - 1];
+        if (id < 0 || static_cast<size_t>(id) >= vmem_phys_.size()) break;
+        if (count != 0) {
+            const auto& prev = vmem_phys_[static_cast<size_t>(previous_id)];
+            const auto& cur = vmem_phys_[static_cast<size_t>(id)];
+            if (cur.handle != prev.handle || cur.offset != prev.offset + vmem_chunk_bytes_) break;
         }
-        phys_id = static_cast<int>(vmem_phys_.size());
-        vmem_phys_.push_back(pm);
-        alloc_device_bytes_ += vmem_chunk_bytes_;
+        previous_id = id;
+        --scan;
+        ++count;
     }
-    void* chunk_va = static_cast<uint8_t*>(r.va_base) + c * vmem_chunk_bytes_;
-    const ze_result_t map_res = zeVirtualMemMap(context_, chunk_va, vmem_chunk_bytes_, vmem_phys_[static_cast<size_t>(phys_id)], 0,
-                                                ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE);
-    if (map_res != ZE_RESULT_SUCCESS) {
-        last_vmem_op_ = "zeVirtualMemMap";
-        last_vmem_result_ = map_res;
-        vmem_free_chunks_.push_back(phys_id);
-        return false;
+    if (count == 0) return false;
+
+    const int first_id = vmem_free_chunks_.back();
+    const auto& first = vmem_phys_[static_cast<size_t>(first_id)];
+    void* map_va = static_cast<uint8_t*>(r.va_base) + c * vmem_chunk_bytes_;
+    const ze_result_t map_res = vmem_result("zeVirtualMemMap",
+        zeVirtualMemMap(context_, map_va, count * vmem_chunk_bytes_, first.handle, first.offset,
+                        ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE));
+    if (map_res == ZE_RESULT_SUCCESS) {
+        // Pop the free ids and publish the exact run only after the driver has accepted the whole mapping.
+        for (size_t i = 0; i < count; ++i) {
+            const int id = vmem_free_chunks_.back();
+            vmem_free_chunks_.pop_back();
+            r.chunk_ids[c + i] = id;
+        }
+        r.map_lengths[c + count - 1] = count;
+        r.mapped_chunks = c + count;
+        return true;
     }
-    r.chunk_ids[c] = phys_id;
-    r.mapped_chunks = c + 1;
-    return true;
+    return false;
 }
 
 bool L0Runtime::vmem_ensure_mapped_all(std::span<const VmemGrow> grows) {
-    std::lock_guard<std::mutex> lk(vmem_mu_);
+    std::lock_guard<std::mutex> grow(vmem_grow_mu_);
+    std::unique_lock lk(vmem_mu_);
     if (!vmem_ready_) return false;
-    last_vmem_op_.clear();
+    last_vmem_op_ = nullptr;
     last_vmem_result_ = ZE_RESULT_SUCCESS;
-    size_t need = 0;
-    for (const VmemGrow& g : grows) {
-        if (g.range_id < 0 || static_cast<size_t>(g.range_id) >= vmem_ranges_.size()) return false;
-        if (g.byte_end == 0) continue;
-        const auto& r = vmem_ranges_[static_cast<size_t>(g.range_id)];
-        const size_t want = (g.byte_end + vmem_chunk_bytes_ - 1) / vmem_chunk_bytes_;
-        if (want > r.chunk_ids.size()) {
-            throw std::runtime_error("vmem_ensure_mapped: byte_end exceeds reserved virtual range");
+
+    // Recompute the checked plan after every reclaim unlock: another thread may trim a range while the
+    // user callback runs, and a stale preflight must never drive physical growth or rollback.
+    auto checked_need = [&](size_t& out) {
+        out = 0;
+        for (const VmemGrow& g : grows) {
+            if (g.range_id < 0 || static_cast<size_t>(g.range_id) >= vmem_ranges_.size()) return false;
+            if (g.byte_end == 0) continue;
+            const auto& r = vmem_ranges_[static_cast<size_t>(g.range_id)];
+            const size_t want = g.byte_end / vmem_chunk_bytes_ + (g.byte_end % vmem_chunk_bytes_ != 0 ? 1 : 0);
+            if (want > r.chunk_ids.size()) {
+                throw std::runtime_error("vmem_ensure_mapped: byte_end exceeds reserved virtual range");
+            }
+            if (want > r.mapped_chunks) out += want - r.mapped_chunks;
         }
-        if (want > r.mapped_chunks) need += want - r.mapped_chunks;
+        return true;
+    };
+
+    size_t need = 0;
+    if (!checked_need(need)) return false;
+    if (need > vmem_available_chunks_unlocked() + vmem_leased_) return false; // impossible: preserve hot cache entries
+
+    // Ordinary KV must not raise the physical high-water mark just because idle pages are parked in the
+    // radix cache. Ask the cache for whole leased pages before rejecting for capacity or creating memory;
+    // the callback's return is telemetry only, with the physical free list as the source of truth.
+    while (need > vmem_free_chunks_.size() && vmem_leased_ && vmem_reclaim_) {
+        const size_t before = vmem_leased_;
+        const size_t ask = std::min(before, need - vmem_free_chunks_.size());
+        vmem_reclaiming_ = true;
+        lk.unlock();
+        try {
+            (void)vmem_reclaim_(ask);
+        } catch (...) {
+            lk.lock();
+            vmem_reclaiming_ = false;
+            throw;
+        }
+        lk.lock();
+        vmem_reclaiming_ = false;
+        if (!checked_need(need)) return false;
+        if (vmem_leased_ >= before) break;
     }
+
     if (need > vmem_available_chunks_unlocked()) return false;
+    if (!need) return true;
+    vmem_phys_.reserve(vmem_max_chunks_);
+    vmem_free_chunks_.reserve(vmem_max_chunks_);
 
     // Range id and page count before this call, in first-touch order, so a refusal can undo exactly what
     // this call mapped.
@@ -1266,14 +1834,18 @@ bool L0Runtime::vmem_ensure_mapped_all(std::span<const VmemGrow> grows) {
     for (const VmemGrow& g : grows) {
         if (g.byte_end == 0) continue;
         auto& r = vmem_ranges_[static_cast<size_t>(g.range_id)];
-        const size_t want = (g.byte_end + vmem_chunk_bytes_ - 1) / vmem_chunk_bytes_;
+        const size_t want = g.byte_end / vmem_chunk_bytes_ + (g.byte_end % vmem_chunk_bytes_ != 0 ? 1 : 0);
         if (want <= r.mapped_chunks) continue;
         before.emplace_back(g.range_id, r.mapped_chunks);
         while (r.mapped_chunks < want) {
-            if (vmem_map_next_unlocked(r)) continue;
+            if (vmem_map_next_unlocked(r, want)) continue;
+            const char* failed_op = last_vmem_op_;
+            const ze_result_t failed_result = last_vmem_result_;
             for (auto it = before.rbegin(); it != before.rend(); ++it) {
                 (void)vmem_trim_unlocked(vmem_ranges_[static_cast<size_t>(it->first)], it->second);
             }
+            last_vmem_op_ = failed_op;
+            last_vmem_result_ = failed_result;
             return false;
         }
     }
@@ -1301,16 +1873,26 @@ int L0Runtime::vmem_reserve_elastic(size_t reserved_bytes, size_t fixed_bytes, v
     const size_t fixed = (fixed_bytes + chunk - 1) / chunk;
     if (fixed * chunk > aligned) throw std::invalid_argument("vmem_reserve_elastic: fixed part exceeds the reservation");
     check_vram_budget(fixed * chunk, vram_capped_ ? "simulated --vram-cap" : "device allocation");
-    void* va = nullptr;
-    ze_check(zeVirtualMemReserve(context_, nullptr, aligned, &va), "zeVirtualMemReserve");
     VmemRange r;
+    r.elastic = true;
+    r.chunk_ids.assign(aligned / chunk, -1);
+    r.map_lengths.assign(aligned / chunk, 0);
+    r.fixed_phys.reserve(fixed);
+    void* va = nullptr;
+    ze_check(vmem_result("zeVirtualMemReserve(elastic)", zeVirtualMemReserve(context_, nullptr, aligned, &va)), "zeVirtualMemReserve");
     r.va_base = va;
     r.reserved_bytes = aligned;
-    r.chunk_ids.assign(aligned / chunk, -1);
     auto undo = [&]() {
-        for (size_t c = 0; c < r.mapped_chunks; ++c) zeVirtualMemUnmap(context_, static_cast<uint8_t*>(va) + c * chunk, chunk);
-        for (auto pm : r.fixed_phys) zePhysicalMemDestroy(context_, pm);
-        zeVirtualMemFree(context_, va, aligned);
+        while (r.mapped_chunks > 0) {
+            const size_t end = r.mapped_chunks;
+            const size_t len = end <= r.map_lengths.size() ? r.map_lengths[end - 1] : 1;
+            const size_t start = len <= end ? end - len : 0;
+            (void)vmem_result("zeVirtualMemUnmap(elastic-rollback)",
+                              zeVirtualMemUnmap(context_, static_cast<uint8_t*>(va) + start * chunk, len * chunk));
+            r.mapped_chunks = start;
+        }
+        (void)vmem_result("zeVirtualMemFree(elastic-rollback)", zeVirtualMemFree(context_, va, aligned));
+        for (auto pm : r.fixed_phys) (void)vmem_result("zePhysicalMemDestroy(elastic-rollback)", zePhysicalMemDestroy(context_, pm));
     };
     for (size_t c = 0; c < fixed; ++c) {
         ze_physical_mem_desc_t pd{};
@@ -1318,15 +1900,18 @@ int L0Runtime::vmem_reserve_elastic(size_t reserved_bytes, size_t fixed_bytes, v
         pd.size = chunk;
         ze_physical_mem_handle_t pm = nullptr;
         ze_result_t res = zePhysicalMemCreate(context_, device_, &pd, &pm);
-        if (res == ZE_RESULT_SUCCESS && pm == nullptr) res = ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY;
+        if (res == ZE_RESULT_SUCCESS && pm == nullptr) res = ZE_RESULT_ERROR_UNKNOWN;
+        (void)vmem_result("zePhysicalMemCreate(fixed)", res);
         if (res == ZE_RESULT_SUCCESS) {
             r.fixed_phys.push_back(pm);
             res = zeVirtualMemMap(context_, static_cast<uint8_t*>(va) + c * chunk, chunk, pm, 0, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE);
+            (void)vmem_result("zeVirtualMemMap(fixed)", res);
         }
         if (res != ZE_RESULT_SUCCESS) {
             undo();
             ze_check(res, "vmem_reserve_elastic: fixed page");
         }
+        r.map_lengths[c] = 1;
         r.mapped_chunks = c + 1;
     }
     r.fixed_chunks = fixed;

@@ -22,6 +22,7 @@ struct HttpRequest {
     bool keep_alive = false;
     std::unordered_map<std::string, std::string> headers;
     std::string body;
+    bool has_query = false;
 };
 
 inline std::string to_lower_ascii(std::string s) {
@@ -43,7 +44,7 @@ inline bool add_request_header(std::unordered_map<std::string, std::string>& hea
     auto pos = headers.find(key);
     if (pos == headers.end()) {
         headers.emplace(std::move(key), std::move(value));
-    } else if (key == "transfer-encoding" || (key == "content-length" && pos->second != value)) {
+    } else if (key == "transfer-encoding" || key == "x-xe-residency-key" || (key == "content-length" && pos->second != value)) {
         return false;
     } else if (key == "connection") {
         pos->second += "," + value;

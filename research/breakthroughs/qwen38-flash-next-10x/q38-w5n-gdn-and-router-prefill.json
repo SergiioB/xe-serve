@@ -1,0 +1,162 @@
+{
+  "track": "q38-w5n",
+  "branch": "perf/q38-w5n-gdn-and-moe-reduce-prefill",
+  "base_commit": "a11799d0",
+  "hardware": "2x Intel Arc Pro B70 (bmg_g31, 608 GB/s per GPU, direct P2P VRAM)",
+  "model": "Qwen3.8-Flash-Next-EXL3-2.50bpw",
+  "sampling": {
+    "temp": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "trials": 3,
+    "seeds": [42, 43, 44],
+    "interleaving": "AB/BA (NEW, OLD, OLD, NEW, NEW, OLD)"
+  },
+  "flags": "--tp 2 --devices 0,1 --tp-collective-dtype int8 --kv-quant k8v4 --max-seq 65536 --no-vision --no-prefix-cache --ngram-residency nvme --no-mtp",
+  "env": {
+    "XE_GDN_SSTATE": "bf16"
+  },
+  "abba_wall_ts_off": {
+    "16k": {
+      "tokens": 16384,
+      "old_ms": [3649.66, 3656.07, 3647.43],
+      "old_median_ms": 3649.66,
+      "old_median_tps": 4489.2,
+      "new_ms": [3585.54, 3607.99, 3592.17],
+      "new_median_ms": 3592.17,
+      "new_median_tps": 4561.0,
+      "delta_ms": -57.49,
+      "speedup_pct": 1.60,
+      "rejected_decoupled_ms": [3589.97, 3608.74, 3601.27],
+      "rejected_decoupled_median_ms": 3601.27
+    },
+    "32k": {
+      "tokens": 32768,
+      "old_ms": [7457.22, 7554.96, 7579.12],
+      "old_median_ms": 7554.96,
+      "old_median_tps": 4337.3,
+      "new_ms": [7366.03, 7386.27, 7399.15],
+      "new_median_ms": 7386.27,
+      "new_median_tps": 4436.3,
+      "delta_ms": -168.69,
+      "speedup_pct": 2.28,
+      "rejected_decoupled_ms": [7475.63, 7599.96, 7488.56],
+      "rejected_decoupled_median_ms": 7488.56
+    }
+  },
+  "ts_profile_16k_diagnostic": {
+    "total_launches_old": 19511,
+    "total_launches_new": 14903,
+    "total_launches_delta": -4608,
+    "prefill_wall_ts1_old_ms": 3724.79,
+    "prefill_wall_ts1_new_ms": 3647.65,
+    "kernels": {
+      "router_topk": {
+        "old_name": "qwen4_router_topk_from_logits_gen",
+        "new_name": "qwen4_router_topk_e512_k10_sg16",
+        "old_launches": 96,
+        "new_launches": 96,
+        "old_ms": 54.173,
+        "new_ms": 4.170,
+        "delta_ms": -50.003,
+        "speedup": 12.99
+      },
+      "gdn_conv_silu_prefill_bf16": {
+        "old_launches": 2304,
+        "new_launches": 1152,
+        "old_ms": 41.225,
+        "new_ms": 32.892,
+        "delta_ms": -8.333,
+        "speedup": 1.25
+      },
+      "gdn_wy_recur_c64_bf16s_v2": {
+        "old_launches": 2304,
+        "new_launches": 1152,
+        "old_ms": 57.207,
+        "new_ms": 50.752,
+        "delta_ms": -6.455,
+        "speedup": 1.13
+      },
+      "gdn_wy_prep_c64": {
+        "old_launches": 2304,
+        "new_launches": 1152,
+        "old_ms": 66.291,
+        "new_ms": 63.039,
+        "delta_ms": -3.252,
+        "speedup": 1.05
+      },
+      "gdn_prep_qkab_f32": {
+        "old_launches": 2304,
+        "new_launches": 1152,
+        "old_ms": 8.579,
+        "new_ms": 8.296,
+        "delta_ms": -0.283,
+        "speedup": 1.03
+      },
+      "gdn_norm_sigmoid_gate_bf16": {
+        "old_launches": 72,
+        "new_launches": 72,
+        "old_ms": 21.964,
+        "new_ms": 22.509,
+        "delta_ms": 0.545,
+        "speedup": 0.98
+      },
+      "gdn_conv_commit_ring_bf16": {
+        "old_launches": 72,
+        "new_launches": 72,
+        "old_ms": 0.189,
+        "new_ms": 0.229,
+        "delta_ms": 0.040,
+        "speedup": 0.83
+      },
+      "moe_reduce_add_shared_inv": {
+        "old_name": "qwen4_moe_reduce_add_shared_inv_bf16",
+        "new_name": "qwen4_moe_reduce_add_shared_inv_w_bf16",
+        "old_launches": 96,
+        "new_launches": 96,
+        "old_ms": 91.118,
+        "new_ms": 90.748,
+        "delta_ms": -0.370,
+        "old_gbps": 530.4,
+        "new_gbps": 532.5,
+        "theoretical_floor_ms_at_608_gbps": 79.47
+      }
+    },
+    "wy_sub_ablation": {
+      "sub_256_wy_prep_plus_recur_ms": 123.498,
+      "sub_512_wy_prep_plus_recur_ms": 113.791,
+      "sub_640_wy_prep_plus_recur_ms": 116.320,
+      "sub_1024_wy_prep_plus_recur_ms": 130.475,
+      "decoupled_conv_sub_512_wy_prep_ms": 81.083
+    }
+  },
+  "greedy_parity_16k_32tok": {
+    "ndiff": 0,
+    "configs_verified": [
+      "old",
+      "new_512",
+      "only_gdn",
+      "only_moered",
+      "only_router",
+      "XE_MOE_RED_256=1"
+    ],
+    "tokens_prefix_32": [
+      4779, 32288, 11, 6830, 29997, 11, 77352, 44670, 11, 321, 15167, 6007,
+      47785, 3808, 1248, 61485, 41163, 321, 13094, 12, 51319, 13224, 383, 41755,
+      68022, 13, 79091, 279, 1328, 14246, 6355, 31410
+    ]
+  },
+  "gates": {
+    "bmg_g21_spills": 0,
+    "bmg_g31_spills": 0,
+    "spv_float64_capabilities": 0,
+    "cmake_release_warnings": 0,
+    "audit_static_gates": "19/19 passed",
+    "cpu_suites": "230/231 parallel + 1/1 standalone (test_muse_batch_cpu)"
+  },
+  "rollback_env_flags": [
+    "XE_NO_GDN_PREFILL_OPT=1",
+    "XE_NO_MOE_RED_PRE_OPT=1",
+    "XE_NO_ROUTER_TOPK_PRE_OPT=1"
+  ]
+}

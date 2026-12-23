@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -50,6 +51,50 @@ static bool has_vec_str(const std::vector<std::string>& v, const std::string& s)
         if (x == s) return true;
     }
     return false;
+}
+
+static void test_priority_weight_parser() {
+    auto parse_body = [](const std::string& body, double& weight, std::string& err) {
+        const JsonVal j = JsonParser::parse_document(body);
+        return proto::parse_priority_weight(j, weight, err);
+    };
+    double w = 0.0;
+    std::string err;
+    check(parse_body(R"({})", w, err) && w == 1.0, "x_priority: omitted defaults to 1.0");
+    check(parse_body(R"({"x_priority":null})", w, err) && w == 1.0, "x_priority: null defaults to 1.0");
+    check(parse_body(R"({"x_priority":"interactive"})", w, err) && w == 4.0, "x_priority: interactive -> 4.0");
+    check(parse_body(R"({"x_priority":"high"})", w, err) && w == 4.0, "x_priority: high -> 4.0");
+    check(parse_body(R"({"x_priority":"normal"})", w, err) && w == 1.0, "x_priority: normal -> 1.0");
+    check(parse_body(R"({"x_priority":"background"})", w, err) && w == 0.25, "x_priority: background -> 0.25");
+    check(parse_body(R"({"x_priority":"low"})", w, err) && w == 0.25, "x_priority: low -> 0.25");
+    check(parse_body(R"({"x_priority":" Interactive "})", w, err) && w == 4.0,
+          "x_priority: names trim whitespace and fold case");
+    check(parse_body(R"({"x_priority":2.5})", w, err) && w == 2.5, "x_priority: positive finite number passes through");
+    check(parse_body(R"({"x_priority":1e-9})", w, err) && w == proto::kMinRequestPriorityWeight,
+          "x_priority: tiny positive number clamps to the minimum");
+    check(parse_body(R"({"x_priority":1e99})", w, err) && w == proto::kMaxRequestPriorityWeight,
+          "x_priority: huge finite number clamps to the maximum");
+    for (const char* body : {
+             R"({"x_priority":0})", R"({"x_priority":-1})", R"({"x_priority":1e999})",
+             R"({"x_priority":"2"})", R"({"x_priority":"urgent"})", R"({"x_priority":true})",
+             R"({"x_priority":[]})", R"({"x_priority":{}})"}) {
+        err.clear();
+        check(!parse_body(body, w, err) && has_substr(err, "x_priority"),
+              std::string("x_priority: invalid input rejected fail-closed: ") + body);
+    }
+
+    std::vector<std::string> warnings;
+    JsonVal out;
+    const JsonVal msg_in = JsonParser::parse_document(
+        R"({"max_tokens":4,"x_priority":"interactive","messages":[{"role":"user","content":"hi"}]})");
+    check(anthropic::translate_request(msg_in, out, err, warnings) && out.has("x_priority") &&
+              out.at("x_priority").str == "interactive",
+          "x_priority: Messages translation preserves the field");
+    std::set<std::string> custom_tools;
+    const JsonVal resp_in = JsonParser::parse_document(R"({"input":"hi","x_priority":"background"})");
+    check(responses::translate_request(resp_in, out, err, warnings, custom_tools) && out.has("x_priority") &&
+              out.at("x_priority").str == "background",
+          "x_priority: Responses translation preserves the field");
 }
 
 // ---- 1. Anthropic Messages API tests --------------------------------------------------------
@@ -1006,6 +1051,7 @@ static void test_responses_format_and_sampling() {
 }
 
 int main() {
+    test_priority_weight_parser();
     test_anthropic_request_translation();
     test_anthropic_sse_and_cache_tokens();
     test_responses_request_and_sse();

@@ -4,6 +4,7 @@
 #include "eos_ids.hpp"
 #include "tokenizer.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <filesystem>
@@ -60,6 +61,9 @@ std::filesystem::path write_fixture() {
     {"rank": 7, "token_str": "[TOOL_RESULTS]", "is_control": true},
     {"rank": 8, "token_str": "[/TOOL_RESULTS]", "is_control": true},
     {"rank": 9, "token_str": "[TOOL_CALLS]", "is_control": true},
+    {"rank": 10, "token_str": "[IMG]", "is_control": true},
+    {"rank": 12, "token_str": "[IMG_BREAK]", "is_control": true},
+    {"rank": 13, "token_str": "[IMG_END]", "is_control": true},
     {"rank": 32, "token_str": "[ARGS]", "is_control": true},
     {"rank": 33, "token_str": "[CALL_ID]", "is_control": true},
     {"rank": 34, "token_str": "[THINK]", "is_control": false},
@@ -207,6 +211,28 @@ int main(int argc, char** argv) {
         "[INST]Thanks[/INST]";
     assert(rendered == expected);
 
+    {
+        auto pictured = msgs;
+        using Kind = ChatContentPart::Kind;
+        auto& tool = pictured.at(3);
+        tool.parts = {{Kind::Text, "x"}, {Kind::Image, "", 4, 2}};
+        auto check_parts = [&](std::vector<int> want) {
+            const auto got = tok.encode_chat("nemochonk", pictured, opt);
+            const auto start = std::find(got.begin(), got.end(), 7);
+            assert(start != got.end() && std::vector<int>(start, std::find(start, got.end(), 8)) == want);
+        };
+        check_parts({7, 10, 10, 12, 10, 10, 13, 1000 + 'x'});
+        tool.parts.push_back({Kind::Image, "", 1, 1});
+        check_parts({7, 1000 + 'x', 10, 10, 12, 10, 10, 13, 10, 13});
+        tool.parts = {{Kind::Image, "", 1, 1}};
+        check_parts({7, 10, 13});
+        tool.parts[0].image_cols = 2;
+        bool rejected = false;
+        try { (void)tok.encode_chat("nemochonk", pictured, opt); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        assert(rejected);
+    }
+
     // 3b. Thinking OFF appends closed [THINK][/THINK] generation prompt
     ChatTemplateOptions off_opt;
     off_opt.add_generation_prompt = true;
@@ -214,6 +240,23 @@ int main(int argc, char** argv) {
     off_opt.effort = ThinkEffort::Off;
     std::string rendered_off = tok.apply_chat_template("nemochonk", {{"user", "Hi"}}, off_opt);
     assert(rendered_off.ends_with("[INST]Hi[/INST][THINK][/THINK]"));
+
+    // 3c. tool_choice=required: final user turn carries the forced-call note, prompt opens [TOOL_CALLS].
+    ChatTemplateOptions req_opt;
+    req_opt.add_generation_prompt = true;
+    req_opt.enable_thinking = false;
+    req_opt.effort = ThinkEffort::Off;
+    req_opt.tools_json = {R"({"type": "function", "function": {"name": "get_weather", "parameters": {}}})"};
+    req_opt.tool_choice_mode = "required";
+    const std::string rendered_req =
+        tok.apply_chat_template("nemochonk", {{"user", "Tell me about Madrid."}}, req_opt);
+    const std::string expected_req =
+        "<s>"
+        R"([AVAILABLE_TOOLS][{"type": "function", "function": {"name": "get_weather", "parameters": {}}}][/AVAILABLE_TOOLS])"
+        R"([MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS])"
+        "[INST]Tell me about Madrid.\n\nYou MUST call at least one of the provided functions in your response.[/INST]"
+        "[TOOL_CALLS]";
+    assert(rendered_req == expected_req);
 
     // 4. ReasoningSplitter with [THINK] / [/THINK] (and verify special-token decode preserves tags for HTTP splitter)
     assert(tok.is_special_token(34) && tok.decode_token_raw(34) == "[THINK]");

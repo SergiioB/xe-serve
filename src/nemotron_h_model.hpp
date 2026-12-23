@@ -11,10 +11,18 @@
 // in token order inside one launch, XMX causal prefill attention, routed experts sorted by expert into tiles of up to
 // kMoeTile (token, expert) pairs that each read their expert's weights once).
 // The recurrent state only moves forward: a call must continue the sequence (positions[0] == the next position) or
-// restart it at position 0. `serve` runs one request at a time on this engine: every request restarts at position 0.
+// restart it at position 0. With one slot (the default) `serve` runs one request at a time: every request restarts at
+// position 0, and the single-slot lineage prefix cache (src/nemotron_h_prefix_cache.hpp) may continue a shared prefix.
 // Speculative verify (src/nemotron_h_verify.cpp) checks 1 + K rows with the decode kernels and leaves the Mamba state
-// alone until commit_verify replays the accepted rows. TP/PP, prefix cache and multi-slot batching are not implemented
-// and are rejected by the CLI.
+// alone until commit_verify advances the accepted rows. With nh_mamba_ssm_rows128_bf16 the default verify scan is
+// read-only and commit rescans the accepted prefix in place. XE_NH_SSM_CHECKPOINTS=1 is the single-pass alternative:
+// verify stores one exact state per row and commit promotes one checkpoint. Every rows128 path keeps the step
+// kernel's FP32 update, FMA and reduction order.
+// Multi-slot (num_slots = 2..kMaxSlots, serve --max-concurrent): every slot owns its conv / SSM state and K/V cache
+// (the Layer state pointers address [num_slots, ...] arrays, slot 0 first) and its position. prefill_slot runs the
+// prompt of one slot; decode_slots runs one token of every active slot in one pass (step_rows: the decode kernels
+// over M rows, the Mamba step and attention kernels reading each row's own slot state), so each sequence decodes
+// exactly as it does alone. DFlash and the prefix cache are single-slot (serial) and are rejected with several slots.
 #include "l0_runtime.hpp"
 #include "nemotron_h_config.hpp"
 #include "qwen4_exl3.hpp"
@@ -64,11 +72,11 @@ public:
         void* Dskip = nullptr;
         void* dt_bias = nullptr;
         void* gnorm = nullptr;
-        void* conv_state = nullptr;  // [conv_k - 1, conv_dim] BF16
-        void* ssm_state = nullptr;   // [heads, head_dim, state] FP32
+        void* conv_state = nullptr;  // [num_slots, conv_k - 1, conv_dim] BF16
+        void* ssm_state = nullptr;   // [num_slots, heads, head_dim, state] FP32
         // attention (q | k | v fused into one int8 linear)
         I8Linear qkv, o;
-        void* k_cache = nullptr;  // [max_seq, Hkv, D] BF16
+        void* k_cache = nullptr;  // [num_slots, max_seq, Hkv, D] BF16
         void* v_cache = nullptr;
         // MoE
         void* router = nullptr;       // BF16 [E, H]
@@ -81,15 +89,18 @@ public:
     // Prompt rows per batched pass (scratch is sized for it, about 0.9 GiB): 4,096 rows keep the int8 GEMMs and the
     // expert tiles fuller than 1,024 (4K prompt 6,187 -> 7,184 tok/s on 1x B70, TS profile).
     static constexpr int kMaxChunk = 4096;
+    static constexpr int kMoeTileI8 = 128;  // pairs per expert tile of qwen4_moe_w4a8_dpas_tile256_bf16
     static constexpr int kMoeTile = 16;     // pairs per expert tile (NH_X4T_ROWS in kernels/qwen4_moe_kernels.cl)
     static constexpr int kBucketChunk = 2048;  // Q4_BUCKET_CHUNK in kernels/qwen4_moe_kernels.cl
 
     L0Runtime& l0_;
     NemotronHConfig cfg_;
     int max_seq_ = 0;
+    int num_slots_ = 1;  // independent sequences (state arrays and positions); 1 = the serial engine
     bool use_graph_replay_ = true;
 
-    NemotronHEngine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir, int max_seq);
+    // num_slots > 1 needs no DFlash and no prefix cache (both stay on slot 0); throws outside [1, kMaxSlots].
+    NemotronHEngine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir, int max_seq, int num_slots = 1);
 
     // Runs tok_ids[0..M) at positions[0..M): M == 1 as one decode step, M >= 2 in batched chunks of <= kMaxChunk rows.
     // positions must be contiguous and either continue the current sequence or start a new one at 0 (which clears the
@@ -104,8 +115,28 @@ public:
     void read_top64_and_mass(float temperature, GpuTop64Mass& out);
     void read_all_logits(float* dst, int rows);
 
+    // ---- Multi-slot contract of src/dense_batch_scheduler.hpp (num_slots > 1) ----
+    // Prompt rows of one slot, continuing its sequence or (positions[0] == 0) restarting it: forward_batch on the
+    // slot's state. The greedy next token of the last row goes to out_next_tokens[M - 1] (compute_lm_head) and the
+    // last row's logits to dump_last_logits when given.
+    void prefill_slot(int slot, const int* tok_ids, const int* positions, int M, int* out_next_tokens, bool compute_lm_head,
+                      float* dump_last_logits);
+    // One decode step of n (1 <= n <= num_slots_) sequences: row i is token tok_ids[i] of slot_ids[i] at positions[i],
+    // which must be that slot's next position; every slot's position moves to positions[i] + 1 before this returns.
+    // out_next_tokens[i] is the greedy token of row i; out_logits (when given) receives the n FP32 logit rows in the
+    // same order (n * vocab_size floats), and read_topk_logits(n, K, ...) reads the GPU top-k of the same rows.
+    void decode_slots(int n, const int* slot_ids, const int* tok_ids, const int* positions, int* out_next_tokens,
+                      float* out_logits);
+    // GPU top-64 and softmax mass of the n rows of the last decode_slots call, each row at its own temperature
+    // (GpuTop64Mass, the read_top64_and_mass of serial decode), for Sampler::sample_nucleus_from_topk: one batched
+    // top-k, one mass pass per row, one sync. row order: decode_slots input order.
+    void read_top64_and_mass_rows(int n, const float* temperatures, GpuTop64Mass* out);
+    // FP32 logits of one row of the last decode_slots call (the full-row fallback of a nucleus draw).
+    void read_last_logits_row(int row, float* dst);
+
     // ---- Speculative verify (src/nemotron_h_verify.cpp) ----
     static constexpr int kMaxVerifyRows = 8;  // the anchor + up to 7 drafts
+    static constexpr int kMaxSlots = kMaxVerifyRows;  // serve --max-concurrent 1..kMaxSlots: one row per slot in step_rows
     // Copy the output of each listed layer (residual stream after that layer, HF hidden_states[L + 1]) for every row of
     // every later forward into tap slot j: d_taps_ [n_taps][kMaxChunk][H] BF16. Call before the first forward.
     void enable_taps(const std::vector<int>& layer_ids);
@@ -122,21 +153,31 @@ public:
     // Batched variants: enqueue all n_rows in-order and pay one l0_.sync() instead of n_rows sequential syncs.
     void read_verify_topk_batch(int n_rows, int K, float* out_val, int* out_idx);
     void read_verify_top64_and_mass_batch(int n_rows, float temperature, GpuTop64Mass* out);
-    // Debug / tests: every Mamba conv state then every SSM state, layer order (bytes as on the device).
-    std::vector<uint8_t> read_recurrent_state();
-    int next_pos() const { return next_pos_; }
+    // Debug / tests: every Mamba conv state then every SSM state of one slot, layer order (bytes as on the device).
+    std::vector<uint8_t> read_recurrent_state(int slot = 0);
+    int next_pos() const { return slot_pos_[0]; }  // slot 0: the serial sequence's next position
+    int slot_pos(int slot) const { return slot_pos_[(size_t)slot]; }
 
 private:
     friend class NemotronHDFlashDrafter;
-    ze_module_handle_t mod_xe2_ = nullptr, mod_moe_ = nullptr, mod_moe_pre_ = nullptr, mod_i8_ = nullptr, mod_i8_pre_ = nullptr;
+    friend struct NemotronHPrefixAccess;
+    ze_module_handle_t mod_xe2_ = nullptr, mod_moe_ = nullptr, mod_moe_pre_ = nullptr, mod_i8_ = nullptr, mod_i8_pre_ = nullptr,
+                       mod_hf128_ = nullptr;
     ze_kernel_handle_t k_embed_ = nullptr, k_rmsnorm_ = nullptr, k_add_rmsnorm_ = nullptr, k_fwht_ = nullptr,
                        k_i8_ = nullptr, k_conv_ = nullptr, k_ssm_ = nullptr, k_gnorm_ = nullptr, k_relu2_ = nullptr,
                        k_router_ = nullptr, k_up_ = nullptr, k_down_ = nullptr, k_qkv_store_ = nullptr, k_attn_ = nullptr,
                        k_attn_s2_ = nullptr, k_gemv_f32_ = nullptr, k_argmax_s1_ = nullptr, k_argmax_s2_ = nullptr,
                        k_topk_s1_ = nullptr, k_topk_s2_ = nullptr, k_conv_chunk_ = nullptr, k_conv_state_ = nullptr,
-                       k_ssm_chunk_ = nullptr, k_attn_pre_ = nullptr, k_i8_pre_ = nullptr, k_bucket_hist_ = nullptr,
+                       k_ssm_chunk_ = nullptr, k_ssm_rows128_ = nullptr, k_attn_pre_ = nullptr, k_i8_pre_ = nullptr,
+                       k_i8_w8a8_pre_ = nullptr, k_actq_g128_ = nullptr, k_relu2_actq_g128_ = nullptr,
+                       k_gnorm_actq_g128_ = nullptr, k_fwht128_actq_ = nullptr, k_gather_i8_ = nullptr,
+                       k_relu2_actq_ = nullptr, k_x4_tile_i8_ = nullptr,
+                       k_bucket_hist_ = nullptr,
                        k_bucket_scatter_ = nullptr, k_up_tile_ = nullptr, k_down_tile_ = nullptr, k_moe_reduce_ = nullptr,
                        k_mass_s1_ = nullptr, k_mass_s2_ = nullptr;
+    // multi-slot decode (kernels/xe2_ops.cl *_slots_*): conv step, SSM step, QKV store, split-KV attention stage 1
+    ze_kernel_handle_t k_conv_slots_ = nullptr, k_ssm_slots_ = nullptr, k_qkv_store_slots_ = nullptr,
+                       k_attn_slots_ = nullptr;
     // Exl3Mul1 kernels (kernels/qwen4_exl3.cl): 128-GRF decode / glue module and 256-GRF prefill module
     ze_module_handle_t mod_x3_ = nullptr, mod_x3_128_ = nullptr;
     ze_kernel_handle_t k_x3_in_ = nullptr, k_x3_moe_in_ = nullptr, k_x3_red_ = nullptr, k_x3_grp_ = nullptr;
@@ -151,6 +192,8 @@ private:
     void* lm_head_ = nullptr;      // BF16 [V, H] (xebit4_mixed); nullptr for Exl3Mul1
     Q4Exl3Part lm_x3_;             // Exl3Mul1: native mul1 lm_head (FP32 logits)
     bool exl3_ = false;            // cfg_.quant == Exl3Mul1
+    bool prefill_w8a8_ = true;      // prompt int8_had128 rows use native INT8 DPAS unless XE_NO_NH_W8A8_PREFILL is set
+    bool prefill_moe_w4a8_ = true;  // routed XeBit4 prompt tiles use W4A8 INT8 DPAS unless XE_NO_NH_MOE_W4A8 is set
     int zx_n_ = 0;                 // row width of in_proj's output rows: mamba_in_proj_n, or its 128-padded EXL3 width
     std::map<int, void*> signs_;  // Hadamard-128 sign vector per rotated input width K
     void* zero_inv_freq_ = nullptr;  // [head_dim / 2] zeros: the RoPE store with angle 0 is an exact copy (no RoPE)
@@ -163,6 +206,9 @@ private:
     void* d_hidden_ = nullptr;
     void* d_norm_ = nullptr;
     void* d_xr_ = nullptr;
+    void* d_xi8_ = nullptr;
+    void* d_sx_ = nullptr;
+    void* d_moe_sx_ = nullptr;
     void* d_zx_ = nullptr;
     void* d_conv_ = nullptr;
     void* d_y_ = nullptr;
@@ -201,7 +247,9 @@ private:
     void* d_bk_inv_ = nullptr;
     void* d_moe_y_ = nullptr;
     int num_lm_wg_ = 0;
-    int next_pos_ = 0;
+    std::vector<int> slot_pos_;  // per slot: the next position of its sequence (slot 0 = the serial sequence)
+    void set_pos(int slot, int pos) { slot_pos_[(size_t)slot] = pos; }
+    void set_next_pos(int pos) { set_pos(0, pos); }  // NemotronHPrefixAccess::restore_prefix_snapshot
 
     int* h_tok_ = nullptr;  // pinned ring for the immediate path
     int* h_pos_ = nullptr;
@@ -218,13 +266,29 @@ private:
     int chunk_stage_ = 0;
     ze_command_list_handle_t graphs_[6][2]{};  // [attention split bucket][with lm_head]
 
+    // multi-slot decode state
+    void* d_slot_ = nullptr;  // [kMaxVerifyRows] I32: slot of each row of step_rows
+    int* h_slot_tok_ = nullptr;  // pinned [kMaxVerifyRows] staging of one decode_slots call
+    int* h_slot_pos_ = nullptr;
+    int* h_slot_out_ = nullptr;
+    int* h_graph_slot_ = nullptr;  // pinned: the slot of the recorded one-row graph
+    ze_command_list_handle_t slot_graphs_[6]{};  // one-row step_rows, by attention split bucket
+    int last_rows_ = 0;         // rows of the last decode_slots call: read_topk_logits(last_rows_, K) reads their logits
+    std::vector<int> row_rank_;  // decode_slots input row -> row of the step (rows ordered by attention split bucket)
+    int* h_slot_ids_ = nullptr;  // pinned [kMaxVerifyRows]: slot of each step row (immediate path)
+    float* h_slot_tkv_ = nullptr;  // pinned [kMaxVerifyRows * 64]: GPU top-k of one decode_slots call, step row order
+    int* h_slot_tki_ = nullptr;
+
     // speculative verify state
+    ze_command_list_handle_t verify_graphs_[6][kMaxVerifyRows]{};  // [split bucket][M - 1]; one bucket per recorded call
+    ze_command_list_handle_t commit_graphs_[kMaxVerifyRows]{};     // [n - 1]
     std::vector<int> tap_slot_;     // per layer: tap slot or -1
     std::vector<int> tap_layers_;
     void* d_taps_ = nullptr;        // [n_taps][kMaxChunk][H] BF16
     std::vector<void*> v_zx_;       // per Mamba layer: verify rows of in_proj's output [kMaxVerifyRows, NP] BF16
     std::vector<void*> v_conv_;     // per Mamba layer: verify rows of the conv output [kMaxVerifyRows, CD] BF16
-    void* d_ssm_tmp_ = nullptr;     // one layer's SSM state, scanned by verify instead of the live state
+    std::vector<void*> v_ssm_;      // XE_NH_SSM_CHECKPOINTS: per Mamba layer, one FP32 state per verify row
+    void* d_ssm_tmp_ = nullptr;     // legacy verify path only: one layer's SSM state copy
     void* d_vmid_o_ = nullptr;      // verify split-attention partials [kMaxVerifyRows, Hq, 128, D] FP32
     void* d_vmid_ml_ = nullptr;
     void* d_vlogits_ = nullptr;     // [kMaxVerifyRows, V] FP32
@@ -238,9 +302,11 @@ private:
     size_t verify_vmid_bytes_ = 0;  // bytes of d_vmid_o_, idle after verify_body: reused for batched top-k partials
     int verify_m_ = 0;              // rows of the pending verify (0: none)
     int verify_pos_ = 0;
+    bool imm_dirty_ = true;         // conservative: tracks un-synced immediate-list work before graph replay
 
     void alloc_verify();
     void verify_body(int M);
+    void commit_body(int n);
     void capture_tap(int layer, int rows);
     void i8_dec_rows(const I8Linear& lin, void* x, void* y, int M);
 
@@ -254,18 +320,45 @@ private:
     void moe_x3_rows(const Layer& L, int M);
     void moe_x3_chunk(const Layer& L, int M);
     void reset_state();
+    void reset_slot(int slot);  // clear one slot's Mamba conv + SSM state
+    // State of one slot inside the [num_slots, ...] arrays of a layer (slot 0: the layer's base pointer).
+    void* conv_state_at(const Layer& L, int slot) const;
+    void* ssm_state_at(const Layer& L, int slot) const;
+    void* k_cache_at(const Layer& L, int slot) const;
+    void* v_cache_at(const Layer& L, int slot) const;
     void step_body(int num_splits, bool head);
-    void chunk_body(int M, bool head);
+    void chunk_body(int M, bool head, int slot = 0);
+    // Attention rows of step_rows in runs of one split bucket (rows r0..r1 - 1 of the step share splits).
+    struct SlotRun {
+        int r1, splits;
+    };
+    // One decode step of M rows (1 <= M <= kMaxVerifyRows): d_tok_[r] at d_pos_[r] is the next token of slot d_slot_[r].
+    // runs describes the rows grouped by split bucket, ascending (their concatenation is 0..M). Every kernel is the
+    // decode kernel of step_body with an M dimension whose per-row arithmetic does not depend on M; the conv and SSM
+    // steps and the K/V store and attention read and write the row's own slot state. Logits of row r go to d_vlogits_
+    // row r and its greedy token to d_vout_[r]. No host sync, so one row records into slot_graphs_.
+    void step_rows(int M, bool head, const SlotRun* runs, int n_runs);
+    // The n rows staged in h_slot_tok_ / h_slot_pos_ / h_slot_ids_ through step_rows: one row with the lm_head replays
+    // the recorded step of its split bucket (slot_graphs_), otherwise the immediate list. With head, the greedy tokens
+    // are in h_slot_out_ after a sync (the graph path syncs itself).
+    void run_slot_rows(int n, const SlotRun* runs, int n_runs, bool head);
     void i8(const I8Linear& lin, void* x, void* y);
+    bool use_w8a8_pre(const I8Linear& lin, int M) const;
     void i8_rows(const I8Linear& lin, void* x, void* y, int M);
+    void w8a8_rows(const I8Linear& lin, void* y, int M);  // d_xi8_ / d_sx_ [K/128, M] -> y
+    void i8_rows_unrotated(const I8Linear& lin, void* x, void* signs, void* rot, void* y, int M);
     void fwht(void* x, void* signs, void* y, int K, int rows);
     // Mamba-2 chunk kernels over M rows in token order; the one call site of each kernel's launch ABI.
     // GPU top-k / top-64 + softmax mass of one FP32 logits row (d_logits_ or a verify row); one launch site each.
     void topk_of_row(void* logits, int K, float* out_val, int* out_idx);
     void top64_and_mass_of_row(void* logits, float temperature, GpuTop64Mass& out);
-    void mamba_conv_rows(const Layer& L, void* xbc, void* conv_out, int M);  // conv + SiLU; reads L.conv_state only
-    void mamba_conv_state_rows(const Layer& L, void* xbc, int M);            // shift M rows into L.conv_state
+    // conv_state / ssm_state name the state the rows continue (a slot's slice of the [num_slots, ...] arrays, or a copy).
+    void mamba_conv_rows(const Layer& L, void* conv_state, void* xbc, void* conv_out, int M);  // conv + SiLU; reads conv_state only
+    void mamba_conv_state_rows(void* conv_state, void* xbc, int M);                          // shift M rows into conv_state
     void mamba_ssm_rows(const Layer& L, void* conv, void* dt, void* ssm_state, int M);  // scan; updates ssm_state
+    // Direct register scan at state size 128. dst == nullptr is read-only; dst == src commits in place; a nonzero
+    // stride instead writes the exact state after every row for speculative checkpointing.
+    void ssm_rows128(const Layer& L, void* conv, void* dt, void* src, void* dst, void* y, int M, int stride);
 };
 
 // Layout of one batched top-k pass over n_rows verify logits rows (topk_f32_stage1/2 already carry an M dimension).

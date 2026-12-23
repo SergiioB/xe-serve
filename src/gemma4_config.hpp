@@ -6,7 +6,10 @@
 // the DFlash drafter and the CPU tests. No Level-Zero dependency.
 #include "json_mini.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -49,7 +52,12 @@ inline Gemma4Config parse_gemma4_text_config(const JsonVal& tc) {
     };
     auto req_int = [&](const char* k) -> int {
         if (!tc.has(k) || tc.at(k).type != JsonVal::Number) fail(std::string("needs integer ") + k);
-        return (int)tc.at(k).as_int();
+        const double v = tc.at(k).as_double();
+        if (!std::isfinite(v) || std::floor(v) != v || v < (double)std::numeric_limits<int>::min() ||
+            v > (double)std::numeric_limits<int>::max()) {
+            fail(std::string("needs integer ") + k);
+        }
+        return (int)v;
     };
     Gemma4Config c;
     c.hidden_size          = req_int("hidden_size");
@@ -94,29 +102,50 @@ inline Gemma4Config parse_gemma4_text_config(const JsonVal& tc) {
     }
     if ((int)c.is_sliding.size() != c.num_layers) fail("layer_types size mismatch with num_hidden_layers");
 
-    const bool e4b = !c.enable_moe && !c.attention_k_eq_v && c.num_heads == 8 && c.hidden_size == 2560 &&
-                     c.num_layers == 42 && c.num_kv_heads_sliding == 2 && c.num_kv_heads_full == 2 &&
-                     c.per_layer_input == 256 && c.num_kv_shared_layers == 18 && c.vocab_size == 262144 &&
-                     tc.has("vocab_size_per_layer_input") && req_int("vocab_size_per_layer_input") == c.vocab_size &&
-                     (!tc.has("use_bidirectional_attention") || tc.at("use_bidirectional_attention").type == JsonVal::Null);
-    if (!e4b && (c.per_layer_input != 0 || c.num_kv_shared_layers != 0)) {
-        fail("per-layer embeddings or shared KV need a supported configuration");
+    const bool ple = c.per_layer_input != 0;
+    if (ple) {
+        if (c.enable_moe) fail("per-layer embeddings with MoE sharing are unsupported");
+        if (c.attention_k_eq_v || c.per_layer_input != 256) fail("per-layer embeddings need dense no-k_eq_v PLE 256 geometry");
+        if (!tc.has("vocab_size_per_layer_input") || req_int("vocab_size_per_layer_input") != c.vocab_size) {
+            fail("per-layer embeddings need vocab_size_per_layer_input matching vocab_size");
+        }
+        if (tc.has("use_bidirectional_attention") && tc.at("use_bidirectional_attention").type != JsonVal::Null) {
+            fail("use_bidirectional_attention is unsupported");
+        }
+        if (c.num_kv_shared_layers < 0 || c.num_kv_shared_layers >= c.num_layers) {
+            fail("num_kv_shared_layers must be >= 0 and < num_hidden_layers");
+        }
+    } else if (c.num_kv_shared_layers != 0) {
+        fail("shared KV needs per-layer embeddings");
     }
     if (tc.has("use_double_wide_mlp") && tc.at("use_double_wide_mlp").as_bool(false)) fail("double-width MLP is unsupported");
 
-    // Limits of the compiled kernels and the static scratch (d_qkv_ = 9216 cols, d_q_ = 16 x 512, MoE scratch).
-    if (c.hidden_size <= 0 || c.hidden_size > 4096 || c.hidden_size % 128 != 0 || (!e4b && c.num_heads != 16) ||
-        c.num_kv_heads_sliding <= 0 || c.num_kv_heads_sliding > 8 ||
-        c.num_kv_heads_full <= 0 || c.num_kv_heads_full > 8 ||
+    // Geometry contract of the compiled kernels. Widths are dynamic allocations now; reject only shapes whose
+    // element indexing cannot be represented for a full 4096-row prefill scratch, plus the hard kernel layout rules.
+    if (c.hidden_size <= 0 || c.hidden_size % 128 != 0 || c.num_layers <= 0 ||
+        c.num_kv_heads_sliding <= 0 || c.num_kv_heads_full <= 0 ||
+        c.num_heads <= 0 || c.num_heads % c.num_kv_heads_sliding != 0 ||
+        c.num_heads % c.num_kv_heads_full != 0 ||
         c.head_dim_sliding != 256 || c.head_dim_full != 512 ||
-        (c.num_heads + 2 * c.num_kv_heads_sliding) * c.head_dim_sliding > 9216 ||
-        (c.num_heads + (c.attention_k_eq_v ? 1 : 2) * c.num_kv_heads_full) * c.head_dim_full > 9216 ||
-        c.intermediate_size <= 0 || c.intermediate_size > 16384 || c.intermediate_size % 64 != 0 ||
-        c.sliding_window <= 0 || c.vocab_size <= 0 ||
-        (c.enable_moe && (c.hidden_size > 2816 || c.num_experts <= 0 || c.num_experts > 128 ||
-                          c.top_k <= 0 || c.top_k > 8 || c.moe_intermediate_size <= 0 ||
-                          c.moe_intermediate_size % 64 != 0))) {
+        c.intermediate_size <= 0 || c.intermediate_size % 64 != 0 ||
+        c.sliding_window <= 0 || c.vocab_size <= 0) {
         fail("unsupported geometry for the compiled kernels / static scratch");
+    }
+    const int64_t q_width = int64_t(c.num_heads) * 512;
+    if (q_width > std::max({8192, c.hidden_size, c.intermediate_size})) {
+        fail("query width exceeds activation scratch geometry");
+    }
+    const int64_t qkv_sliding = (int64_t(c.num_heads) + 2LL * c.num_kv_heads_sliding) * c.head_dim_sliding;
+    const int64_t qkv_full = (int64_t(c.num_heads) + (c.attention_k_eq_v ? 1LL : 2LL) * c.num_kv_heads_full) * c.head_dim_full;
+    const int64_t signed_row_limit = std::numeric_limits<int>::max() / 4096;
+    if (qkv_sliding > signed_row_limit || qkv_full > signed_row_limit || q_width > signed_row_limit ||
+        c.hidden_size > signed_row_limit || 2LL * c.intermediate_size > signed_row_limit) {
+        fail("matrix width does not fit signed indexing for 4096-row scratch");
+    }
+    if (c.enable_moe && (c.hidden_size > 2816 || c.num_experts <= 0 || c.num_experts > 128 ||
+                         c.top_k <= 0 || c.top_k > 8 || c.moe_intermediate_size <= 0 ||
+                         c.moe_intermediate_size % 64 != 0)) {
+        fail("unsupported MoE geometry for the compiled kernels / static scratch");
     }
     int last_by_type[2] = {-1, -1};
     for (int l = 0; l < c.num_layers; ++l) {

@@ -111,6 +111,10 @@ int main() {
         check("gemma4_text keeps its built-in ids", r.ids == S{1, 50, 106});
         r = xe2::load_eos_ids(make_dir(root, {{"config.json", R"({"model_type": "inkling2_loop"})"}}), "inkling2_loop", no_tok);
         check("Inkling-2 keeps its built-in id", r.ids == S{200006});
+        r = xe2::load_eos_ids(make_dir(root, {{"generation_config.json", R"({"eos_token_id": [200001, 200008]})"}}), "muse_glimmer", no_tok);
+        check("Muse Glimmer strips <|eom|> (200008) from generation_config.json so to=self->to=user completes", r.ids == S{200001});
+        r = xe2::load_eos_ids(make_dir(root, {{"config.json", R"({"model_type": "muse_glimmer"})"}}), "muse_glimmer", no_tok);
+        check("Muse Glimmer keeps its built-in <|eot|> id", r.ids == S{200001});
     }
     {
         auto r = xe2::load_eos_ids(make_dir(root, {{"config.json", R"({"model_type": "qwen3_5"})"}}), "qwen3_5", tok);

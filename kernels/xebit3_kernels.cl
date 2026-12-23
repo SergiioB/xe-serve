@@ -348,7 +348,6 @@ kernel void xebit3_decode_fused_had64_m1(
 // 32-K chunk); W_packed as one 32-byte coalesced word per row and N tile.
 // =========================================================================
 
-#define XEBIT3_DG2_REQ_SG8 __attribute__((intel_reqd_sub_group_size(8)))
 
 inline uint x3_dg2_load_w32(global const uint* W, const long row_off, const int N,
                             const int col_base, const int lane) {
@@ -455,7 +454,7 @@ inline int8 x3_dg2_load_b(global const uint* W, const int N, const long wr_base,
     }
 
 #define DEFINE_XEBIT3_DG2_SMALLM(NAME, SG_M, NTILES, K_SPLIT, WG_N)                               \
-XEBIT3_DG2_REQ_SG8 kernel void NAME(                                                              \
+__attribute__((intel_reqd_sub_group_size(8))) kernel void NAME(                                                              \
     global const char*   A_i8,                                                                    \
     global const uint*   W_packed,                                                                \
     global const ushort* U_packed,                                                                \
@@ -547,7 +546,7 @@ DEFINE_XEBIT3_DG2_SMALLM(xebit3_dpas_m32_sk4,     32, 2, 4, 2)
 DEFINE_XEBIT3_DG2_SMALLM(xebit3_dpas_m32_sk8_wgn1,32, 2, 8, 1)
 
 #define DEFINE_XEBIT3_DG2_TALL(NAME, SG_M, NTILES, K_SPLIT, WG_N, PANEL_N)                        \
-XEBIT3_DG2_REQ_SG8 kernel void NAME(                                                              \
+__attribute__((intel_reqd_sub_group_size(8))) kernel void NAME(                                                              \
     global const char*   A_i8,                                                                    \
     global const uint*   W_packed,                                                                \
     global const ushort* U_packed,                                                                \
@@ -615,7 +614,7 @@ XEBIT3_DG2_REQ_SG8 kernel void NAME(                                            
 }
 
 #define DEFINE_XEBIT3_DG2_TALL_PLAIN(NAME, SG_M, NTILES, WG_N, PANEL_N)                          \
-XEBIT3_DG2_REQ_SG8 kernel void NAME(                                                              \
+__attribute__((intel_reqd_sub_group_size(8))) kernel void NAME(                                                              \
     global const char*   A_i8,                                                                    \
     global const uint*   W_packed,                                                                \
     global const ushort* U_packed,                                                                \
@@ -656,7 +655,7 @@ DEFINE_XEBIT3_DG2_TALL_PLAIN(xebit3_dpas_m128_n16,     128, 1, 4, 8)
 // tile (R8=4, NTILES=4, 128 accumulator registers); a 256-thread work-group
 // covers 128x256 (4x8 subgroups) and a 512-thread work-group 256x256
 // (8x8 subgroups), matching the engine's lx=256/512 launch geometry.
-XEBIT3_DG2_REQ_SG8 kernel void xebit3_dpas_m256_n256(
+__attribute__((intel_reqd_sub_group_size(8))) kernel void xebit3_dpas_m256_n256(
     global const char*   A_i8,
     global const uint*   W_packed,
     global const ushort* U_packed,
@@ -1033,12 +1032,12 @@ kernel void NAME(                                                               
         _Pragma("unroll") for (int r = 0; r < 8; r++)                                            \
             sx_v[r] = (m0 + 8 * i + r < M) ? Sx[m0 + 8 * i + r] : 0.0f;                          \
         const float8 fv = convert_float8(acc[i]) * (sx_v * dc) + bc;                             \
-        ushort8 out_bf;                                                                          \
+        ushort out_bf[8];                                                                        \
         _Pragma("unroll") for (int r = 0; r < 8; r++)                                            \
             out_bf[r] = intel_convert_bfloat16_as_ushort(fv[r]);                                 \
         if (n0 + 16 <= N && m0 + 8 * i + 8 <= M) {                                               \
             intel_sub_group_2d_block_write_16b_8r16x1c(                                          \
-                (global void*)C_bf16, N * 2, M, N * 2, (int2)(n0, m0 + 8 * i), (private ushort*)&out_bf); \
+                (global void*)C_bf16, N * 2, M, N * 2, (int2)(n0, m0 + 8 * i), out_bf);          \
         } else if (col < N) {                                                                    \
             _Pragma("unroll") for (int r = 0; r < 8; r++) {                                      \
                 const int row = m0 + 8 * i + r;                                                  \

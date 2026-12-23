@@ -13,6 +13,7 @@
 // persistent worker pool, and accumulates weighted SwiGLU expert outputs into a caller-owned
 // FP32 [M, H] accumulator. Pure host C++20 with no Level-Zero dependency.
 
+#include "adaptive_wait.hpp"
 #include "qwen4_exl3.hpp"
 
 #include <algorithm>
@@ -394,8 +395,13 @@ static XE_EXL3_CPU_COLD_AVX2_TARGET void exl3_cpu_cold_projection_nblock_avx2_mu
                             const __m256i b32 = _mm256_madd_epi16(b16, vones16);
                             const __m256 f = _mm256_cvtepi32_ps(b32);
                             const __m256 ff = _mm256_fmadd_ps(f, vC, vD2);
-                            const __m128i hh = _mm256_cvtps_ph(ff, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-                            const __m256 w8 = _mm256_cvtph_ps(hh);
+                            // FP16 round-to-nearest-even in the FP32 bit domain.  All mul1 outputs
+                            // are normal in FP16, so adding the round/borrow carry into the exponent
+                            // and clearing the low 13 mantissa bits is exactly cvtps_ph+cvtph_ps.
+                            const __m256i fb = _mm256_castps_si256(ff);
+                            const __m256i rc = _mm256_and_si256(_mm256_srli_epi32(fb, 13), _mm256_set1_epi32(1));
+                            const __m256i rb = _mm256_add_epi32(fb, _mm256_add_epi32(_mm256_set1_epi32(0x0FFF), rc));
+                            const __m256 w8 = _mm256_castsi256_ps(_mm256_and_si256(rb, _mm256_set1_epi32(static_cast<int>(0xFFFFE000u))));
                             for (int r = 0; r < nr; ++r) acc[r][c0] = _mm256_fmadd_ps(w8, xv[r], acc[r][c0]);
                         }
                     }
@@ -420,6 +426,7 @@ static XE_EXL3_CPU_COLD_AVX2_TARGET void exl3_cpu_cold_projection_nblock_avx2_mu
         }
     }
 }
+
 
 template <int Bits2>
 static XE_EXL3_CPU_COLD_AVX2_TARGET void exl3_cpu_cold_projection_nblock_avx2(
@@ -766,9 +773,7 @@ public:
 
     void drain_noexcept() noexcept {
         if (!active_) return;
-        while (!job_done_.load(std::memory_order_acquire)) {
-            cpu_pause();
-        }
+        spin_until_bounded([&] { return job_done_.load(std::memory_order_acquire); });
         active_ = false;
     }
 
@@ -938,7 +943,7 @@ private:
         if (done0_.fetch_add(1, std::memory_order_acq_rel) == nt_ - 1) {
             ready0_.store(true, std::memory_order_release);
         }
-        while (!ready0_.load(std::memory_order_acquire)) cpu_pause();
+        spin_until_bounded([&] { return ready0_.load(std::memory_order_acquire); });
 
         for (;;) {
             const int i = next1_.fetch_add(1, std::memory_order_relaxed);
@@ -948,7 +953,7 @@ private:
         if (done1_.fetch_add(1, std::memory_order_acq_rel) == nt_ - 1) {
             ready1_.store(true, std::memory_order_release);
         }
-        while (!ready1_.load(std::memory_order_acquire)) cpu_pause();
+        spin_until_bounded([&] { return ready1_.load(std::memory_order_acquire); });
 
         for (;;) {
             const int i = next2a_.fetch_add(1, std::memory_order_relaxed);
@@ -958,7 +963,7 @@ private:
         if (done2a_.fetch_add(1, std::memory_order_acq_rel) == nt_ - 1) {
             ready2a_.store(true, std::memory_order_release);
         }
-        while (!ready2a_.load(std::memory_order_acquire)) cpu_pause();
+        spin_until_bounded([&] { return ready2a_.load(std::memory_order_acquire); });
 
         for (;;) {
             const int i = next2b_.fetch_add(1, std::memory_order_relaxed);

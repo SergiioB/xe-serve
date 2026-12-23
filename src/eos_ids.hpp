@@ -60,7 +60,16 @@ inline EosIds load_eos_ids(const std::string& model_dir, const std::string& mode
 
     EosIds r;
     JsonVal j;
+    auto filter_muse_eom = [&](std::set<int>& ids) {
+        if (model_type != "muse_glimmer" && model_type != "muse_glimmer_text") return;
+        // Muse Glimmer's generation_config.json lists both <|eot|> (200001) and <|eom|> (200008).
+        // <|eom|> separates sub-messages within an assistant turn (e.g. to=self -> to=user or parallel
+        // to=commentary tool calls); only <|eot|> ends the assistant turn.
+        const int eom_id = (token_to_id && token_to_id("<|eom|>") >= 0) ? token_to_id("<|eom|>") : 200008;
+        if (ids.size() > 1 && ids.count(eom_id)) ids.erase(eom_id);
+    };
     if (read_json(model_dir + "/generation_config.json", j) && add_ids(j, r.ids)) {
+        filter_muse_eom(r.ids);
         r.source = "generation_config.json";
         return r;
     }
@@ -98,6 +107,10 @@ inline EosIds load_eos_ids(const std::string& model_dir, const std::string& mode
     } else if (model_type == "inkling2_loop") {
         r.ids = {200006};
         r.source = "built-in Inkling-2 default";
+    } else if (model_type == "muse_glimmer" || model_type == "muse_glimmer_text") {
+        const int eot = token_to_id ? token_to_id("<|eot|>") : -1;
+        r.ids = {eot >= 0 ? eot : 200001};
+        r.source = eot >= 0 ? "tokenizer" : "built-in Muse Glimmer default";
     } else if (model_type == "nemochonk" || model_type == "nemochonk_text" ||
                model_type == "mistral5" || model_type == "mistral_large5") {
         int eos = token_to_id ? token_to_id("</s>") : -1;

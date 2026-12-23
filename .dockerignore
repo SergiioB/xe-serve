@@ -1,12 +1,37 @@
+# Build from an explicit allowlist: release metadata, the exact C++20 inputs,
+# the single stb header, and the kernel sources needed for BUILD_KERNELS=local.
+# Documentation, research notes, tests, VCS data, generated kernel binaries,
+# build trees, caches, logs, and local scratch never enter the Docker context.
 **
 !Dockerfile
 !CMakeLists.txt
+!install.sh
 !LICENSE
 !NOTICE
 !src/
+!src/**
 !third_party/
+!third_party/stb_image.h
 !kernels/
+!kernels/*.cl
+!kernels/*.h
+!kernels/build_all.sh
+
+# Belt-and-braces exclusions for scratch files below the re-included source trees.
+**/.git
+**/.git/**
+**/research
+**/research/**
+**/docs
+**/docs/**
+**/build
+**/build/**
+**/.cache
+**/.cache/**
+**/.ccache
+**/.ccache/**
+**/*.tmp
+**/*.log
 kernels/*.bin
 kernels/*.spv
-kernels/build/
 kernels/.src_sha256

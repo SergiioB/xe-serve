@@ -347,6 +347,60 @@ def classify_tensor(name: str) -> str:
         return "dense_attn_gdn"
     return "norms_other"
 
+def _metadata_int(meta: dict, key: str, base: str) -> int | None:
+    if key not in meta:
+        return None
+    try:
+        value = int(meta[key])
+    except Exception as exc:
+        raise RuntimeError(f"Fail-closed: invalid exl3_ngram_trellis metadata {key}={meta.get(key)!r} for {base}") from exc
+    return value
+
+
+def validate_exl3_ngram_group(base: str, eb: dict) -> int:
+    """Validate one native exl3_ngram_trellis sidecar table and return logical table params.
+
+    Qwen3.8-Flash-Next stores the PLE table as rows of bit-packed ring states. These
+    .trellis tensors are embedding-table payloads, not weight trellises; row_dim=160/K=3
+    uses exactly 31 uint16 words per row and must not be routed through the ordinary
+    [H/16, K/16, ...] EXL3 weight-shape validator.
+    """
+    meta = eb.get("file_metadata") or {}
+    if meta.get("format") != "exl3_ngram_trellis":
+        raise RuntimeError(
+            f"Fail-closed: rank-2 EXL3 trellis {base} lacks __metadata__.format=exl3_ngram_trellis"
+        )
+    if str(meta.get("version", "")) != "1":
+        raise RuntimeError(f"Fail-closed: unsupported exl3_ngram_trellis version {meta.get('version')!r} for {base}")
+    if meta.get("codebook") != "mul1":
+        raise RuntimeError(f"Fail-closed: exl3_ngram_trellis {base} uses unsupported codebook {meta.get('codebook')!r}")
+    k = _metadata_int(meta, "K", base)
+    row_dim = _metadata_int(meta, "row_dim", base)
+    rows_meta = _metadata_int(meta, "rows", base)
+    shard_rows_meta = _metadata_int(meta, "shard_rows", base)
+    if k is None or row_dim is None or rows_meta is None:
+        raise RuntimeError(f"Fail-closed: exl3_ngram_trellis {base} requires numeric K, row_dim, and rows metadata")
+    if not (1 <= k <= 8):
+        raise RuntimeError(f"Fail-closed: exl3_ngram_trellis {base} K={k} outside 1..8")
+    if not (0 < row_dim <= 256) or (row_dim * k) % 16 != 0:
+        raise RuntimeError(f"Fail-closed: unsupported exl3_ngram_trellis geometry K={k} row_dim={row_dim} for {base}")
+    words = 1 + (row_dim * k) // 16
+    tshape, dtype = eb["trellis"]
+    if dtype != "I16" or len(tshape) != 2 or int(tshape[1]) != words or int(tshape[0]) <= 0:
+        raise RuntimeError(
+            f"Fail-closed: invalid exl3_ngram_trellis row payload for {base}: "
+            f"dtype={dtype} shape={tshape}, expected I16 [rows,{words}]"
+        )
+    rows = int(tshape[0])
+    if shard_rows_meta is not None and shard_rows_meta != rows:
+        raise RuntimeError(
+            f"Fail-closed: exl3_ngram_trellis shard_rows={shard_rows_meta} does not match tensor rows={rows} for {base}"
+        )
+    if rows > rows_meta:
+        raise RuntimeError(f"Fail-closed: exl3_ngram_trellis {base} rows={rows} exceed metadata rows={rows_meta}")
+    return rows * row_dim
+
+
 def parse_safetensors_dir(path: Path) -> dict:
     files = sorted(glob.glob(str(path / "*.safetensors")))
     if not files:
@@ -368,10 +422,13 @@ def parse_safetensors_dir(path: Path) -> dict:
     plain_tensors = []
     warnings = []
 
+    ngram_rows_total = 0
+    ngram_rows_meta = None
     for fp in files:
         with open(fp, "rb") as f:
             hlen = struct.unpack("<Q", f.read(8))[0]
             hdr = json.loads(f.read(hlen))
+        file_metadata = hdr.get("__metadata__", {}) if isinstance(hdr.get("__metadata__"), dict) else {}
         for name, meta in hdr.items():
             if name == "__metadata__":
                 continue
@@ -389,7 +446,7 @@ def parse_safetensors_dir(path: Path) -> dict:
                 for leaf in (".trellis", ".suh", ".svh", ".mul1", ".mcg", ".3inst", ".signs"):
                     if name.endswith(leaf):
                         base = name[:-len(leaf)]
-                        eb = exl3_bases.setdefault(base, {"cat": cat})
+                        eb = exl3_bases.setdefault(base, {"cat": cat, "file_metadata": file_metadata})
                         eb[leaf[1:]] = (shape, dtype)
                         matched_exl3 = leaf
                         break
@@ -423,7 +480,15 @@ def parse_safetensors_dir(path: Path) -> dict:
         cat = eb["cat"]
         if "trellis" in eb:
             tshape, _ = eb["trellis"]
-            if len(tshape) == 3:
+            if cat == "ple_table" and len(tshape) == 2:
+                cats[cat]["params"] += validate_exl3_ngram_group(base, eb)
+                ngram_rows_total += int(tshape[0])
+                fmeta = eb.get("file_metadata") or {}
+                try:
+                    ngram_rows_meta = max(int(ngram_rows_meta or 0), int(fmeta.get("rows") or 0))
+                except Exception:
+                    pass
+            elif len(tshape) == 3:
                 K = tshape[0] * 16
                 N = tshape[1] * 16
                 if K <= 0 or N <= 0:
@@ -516,6 +581,11 @@ def parse_safetensors_dir(path: Path) -> dict:
             ne *= d
         cats[cat]["params"] += ne
 
+    if ngram_rows_meta is not None and ngram_rows_total and ngram_rows_total != ngram_rows_meta:
+        raise RuntimeError(
+            f"Fail-closed: exl3_ngram_trellis shard row total {ngram_rows_total} does not match metadata rows={ngram_rows_meta}"
+        )
+
     quantization = {
         "source": qcfg_source,
         "quant_method": qcfg.get("quant_method"),
@@ -528,11 +598,13 @@ def parse_safetensors_dir(path: Path) -> dict:
         "declared_groups": declared_groups,
         "shape_fallback_groups": len(fallback_bases),
         "sign_hashes": sign_stats,
+        "ngram_rows": ngram_rows_total or None,
     }
     return {
         "format": "safetensors",
         "path": str(path),
         "config": cfg,
+        "raw_config": raw_cfg,
         "categories": cats,
         "quantization": quantization,
         "warnings": warnings,
@@ -647,6 +719,119 @@ def compute_fit_table(weight_bytes_1gpu: int, cfg: dict, int8_kv: bool = False) 
             "max_context_label": fmt_ctx(max_ctx),
         })
     return rows
+
+def qwen4_k8v4_bytes_per_tok(cfg: dict) -> tuple[int, int]:
+    """Exact K=int8/V=manifold4b Qwen4 QSA KV bytes per token for the whole layer stack.
+
+    Every QSA KV row carries a 4-byte scale. The indexer pool contributes 64 bytes/token/layer.
+    Linear-attention/GDN state is constant-size rather than per-token and is therefore absent here.
+    """
+    max_pos = int(cfg.get("max_position_embeddings", 262144) or 262144)
+    hkv = int(cfg.get("num_key_value_heads", 2) or 2)
+    hd = int(cfg.get("head_dim", 256) or 256)
+    lt = cfg.get("layer_types")
+    if isinstance(lt, list) and lt:
+        n_qsa = sum(1 for x in lt if x == "full_attention")
+    else:
+        n_qsa = int(cfg.get("num_hidden_layers", 0) or 0)
+    per_head = (hd + 4) + (hd // 2 + 4)
+    per_layer = hkv * per_head + 64
+    return (n_qsa + 1) * per_layer, max_pos  # +1 embedded native MTP layer
+
+
+def qwen4_exp_fit(cats: dict, cfg: dict, raw_cfg: dict) -> dict | None:
+    """180B qwen4_exp topology fit table using native host-mirror / EP / PP / TP layouts."""
+    model_type = str(raw_cfg.get("model_type") or cfg.get("model_type") or "").lower()
+    if model_type not in ("qwen4_exp", "qwen4_exp_text") or "routed_moe" not in cats:
+        return None
+    gib = 1024.0 ** 3
+    aux = {"mtp", "shadow_head", "ple_table", "vision"}
+    routed = cats.get("routed_moe", {}).get("bytes", 0)
+    decoder = sum(v["bytes"] for k, v in cats.items() if k not in aux)
+    spine = max(0, decoder - routed)
+    mtp = cats.get("mtp", {}).get("bytes", 0)
+    shadow = cats.get("shadow_head", {}).get("bytes", 0)
+    vision = cats.get("vision", {}).get("bytes", 0)
+    # embed_tokens is host-resident in the Qwen4 loader, so it belongs to the reported spine census
+    # but not to per-GPU residency estimates.
+    embed = cats.get("embed", {}).get("bytes", 0)
+    core = max(0, spine - embed) + mtp + shadow
+    kv_bpt, max_pos = qwen4_k8v4_bytes_per_tok(cfg)
+    usable = 31.5
+    reserve = 1.25
+
+    def ctx_for(weight_gib: float, kv_scale: float) -> int:
+        avail = usable - weight_gib - reserve
+        if avail <= 0 or kv_bpt <= 0:
+            return 0
+        return min(max_pos, int((avail * gib) // (kv_bpt * kv_scale)))
+
+    host_gib = math.ceil((routed / gib) * 10.0) / 10.0
+    single_w = (core + vision) / gib
+    total_text = core + routed
+    modes = []
+
+    def add(key, label, weight_gib, kv_scale, command, note):
+        fit = weight_gib + reserve <= usable
+        modes.append({
+            "mode": key,
+            "label": label,
+            "fit": bool(fit),
+            "weights_gib_per_gpu": round(weight_gib, 2),
+            "max_context_k8v4": ctx_for(weight_gib, kv_scale) if fit else 0,
+            "host_expert_mirror_gib": round(host_gib, 1) if key == "1x_b70_host_mirror" else 0,
+            "command": command,
+            "note": note,
+        })
+
+    add(
+        "1x_b70_host_mirror",
+        "1x B70 host expert mirror",
+        single_w,
+        1.0,
+        "xe-serve serve --model <model-dir> --moe-cache-slots auto --moe-host-gb "
+        f"{host_gib:.1f} --ngram-residency nvme --kv-quant k8v4 --max-seq {max_pos} --mtp-k 2",
+        "routed experts live in pinned host RAM; the EXL3 PLE table is streamed from NVMe",
+    )
+    ep_w = (core + vision + routed / 2) / gib
+    add(
+        "2x_b70_ep2",
+        "2x B70 --ep 2",
+        ep_w,
+        1.0,
+        f"xe-serve serve --model <model-dir> --ep 2 --devices all --kv-quant k8v4 --max-seq {max_pos} --mtp-k 2",
+        "spine/shared/vision replicated; routed experts split exactly across two ranks",
+    )
+    pp_w = (total_text / 2 + vision) / gib
+    add(
+        "2x_b70_pp2",
+        "2x B70 --pp 2",
+        pp_w,
+        0.5,
+        f"xe-serve serve --model <model-dir> --pp 2 --devices all --kv-quant k8v4 --max-seq {max_pos} --mtp-k 2",
+        "layer-pipeline estimate; per-stage balance is computed by the native PP census at load time",
+    )
+    tp_w = ((total_text + vision) * (0.5 + 0.025)) / gib
+    add(
+        "2x_b70_tp2",
+        "2x B70 --tp 2",
+        tp_w,
+        0.5,
+        f"xe-serve serve --model <model-dir> --tp 2 --devices all --kv-quant k8v4 --max-seq {max_pos} --mtp-k 2",
+        "tensor-parallel estimate including 2.5% replicated small-tensor overhead",
+    )
+    return {
+        "model": "Qwen3.8-Flash-Next 180B EXL3",
+        "routed_experts_gib": round(routed / gib, 3),
+        "spine_gib": round(spine / gib, 3),
+        "embedded_mtp_gib": round(mtp / gib, 3),
+        "vision_gib": round(vision / gib, 3),
+        "ple_table_gib": round(cats.get("ple_table", {}).get("bytes", 0) / gib, 3),
+        "k8v4_kv_bytes_per_token": kv_bpt,
+        "max_position_embeddings": max_pos,
+        "modes": modes,
+    }
+
 
 # ---------------------------------------------------------------------------------------------------------------
 # MXFP4 exact-INT8 exponent-span census (--mxfp4-census)
@@ -862,6 +1047,7 @@ def main():
 
     fit_bf16 = compute_fit_table(gpu_bytes, info["config"], int8_kv=False)
     fit_i8kv = compute_fit_table(gpu_bytes, info["config"], int8_kv=True)
+    qwen4_exp = qwen4_exp_fit(cats, info["config"], info.get("raw_config", {}))
 
     is_exl3 = (info.get("quantization", {}).get("quant_method") == "exl3")
     warnings = list(info.get("warnings", []))
@@ -871,6 +1057,7 @@ def main():
             "no shipped quantization tier label applies"
         )
 
+    spine_bytes = max(0, dec_bytes - cats.get("routed_moe", {}).get("bytes", 0)) if "routed_moe" in cats else dec_bytes
     out = {
         "schema": "xe-serve.tier.v1",
         "path": info["path"],
@@ -878,6 +1065,8 @@ def main():
         "decoder_params": dec_params,
         "decoder_bytes": dec_bytes,
         "decoder_gib": round(dec_bytes / (1024 ** 3), 3),
+        "spine_gib": round(spine_bytes / (1024 ** 3), 3),
+        "routed_experts_gib": round(cats.get("routed_moe", {}).get("bytes", 0) / (1024 ** 3), 3),
         "effective_bpw": round(eff_bpw, 3),
         "tier_bpw_label": f"EXL3-{eff_bpw:.2f}" if is_exl3 else f"XeBit{eff_bpw:.1f}",
         "rung": "EXL3" if is_exl3 else rung,
@@ -887,6 +1076,7 @@ def main():
         "fit_bf16_kv": fit_bf16,
         "fit_int8_kv": fit_i8kv,
         "quantization": info.get("quantization", {"source": "none"}),
+        "qwen4_exp_fit": qwen4_exp,
         "warnings": warnings,
     }
 
@@ -899,6 +1089,8 @@ def main():
 
     print(f"=== xe_census: {Path(info['path']).name} ({info['format']}) ===")
     print(f"Decoder : {dec_params / 1e9:.4f} B params | {dec_bytes / 1024**3:.3f} GiB | {eff_bpw:.3f} eff bpw -> {out['tier_bpw_label']} ({rung})")
+    if "routed_moe" in cats:
+        print(f"MoE split: spine={spine_bytes / 1024**3:.3f} GiB | routed experts={cats['routed_moe']['bytes'] / 1024**3:.3f} GiB")
     print(f"GPU tot : {gpu_bytes / 1024**3:.3f} GiB (incl. MTP/shadow, excl. host PLE)")
     if out["sidecars_gib"]:
         sc_str = ", ".join(f"{k}={v:.3f} GiB" for k, v in out["sidecars_gib"].items())
@@ -907,6 +1099,12 @@ def main():
     for k, v in out["categories"].items():
         bpw_k = (8.0 * cats[k]["bytes"] / cats[k]["params"]) if cats[k]["params"] else 0.0
         print(f"  {k:16s} {v['gib']:7.3f} GiB  ({v['params_b']:7.4f} B params, {bpw_k:5.2f} bpw, {v['tensors']:4d} tensors)")
+    if qwen4_exp:
+        print("\nQwen3.8-Flash-Next 180B topology fit (k8v4 KV, EXL3 PLE row_dim=160):")
+        for mode in qwen4_exp["modes"]:
+            ctx = fmt_ctx(mode["max_context_k8v4"])
+            print(f"  {mode['label']:26s} {'FIT' if mode['fit'] else 'NO FIT':6s} weights~{mode['weights_gib_per_gpu']:5.2f} GiB/GPU | max: {ctx:>4s}")
+            print(f"    {mode['command']}")
     print("\nMax-Fitting Context Defaults (NO 128K cap):")
     fit_sel = fit_i8kv if args.int8_kv else fit_bf16
     kv_tag = "INT8 KV" if args.int8_kv else "BF16 KV"

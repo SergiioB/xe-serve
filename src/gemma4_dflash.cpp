@@ -4,6 +4,7 @@
 #include "gemma4_dflash.hpp"
 #include "draft_head_blocks.hpp"
 #include "env_num.hpp"
+#include "int8_vnni_upload.hpp"
 #include "json_mini.hpp"
 #include "safetensors.hpp"
 
@@ -45,7 +46,7 @@ void* upload_bf16(L0Runtime& l0, const TensorView& tv) {
 }
 
 // Row-wise INT8 VNNI of BF16 tensors [rows_i, K] concatenated along dim 0.
-Q4Linear int8_rows(L0Runtime& l0, const std::vector<const TensorView*>& parts, int64_t K) {
+core::XeLinear int8_rows(L0Runtime& l0, const std::vector<const TensorView*>& parts, int64_t K) {
     if (parts.size() == 1) {
         const auto* p = parts[0];
         return upload_bf16_rows_as_int8_vnni(l0, reinterpret_cast<const uint16_t*>(p->data), (int)(p->nbytes / 2 / K), (int)K);
@@ -138,6 +139,39 @@ Gemma4DFlashDrafter::Gemma4DFlashDrafter(Gemma4Engine& target, const std::string
     alloc_scratch();
     if (compact_v_ != 0) build_compact_head();
     target_.enable_dflash_taps(cfg_.target_layer_ids);
+    {
+        // Attach DFlash context K/V (and INT8 scale) planes to the target's Tier-2 COW prefix cache so
+        // multi-turn hits restore both target and drafter state atomically with checksum verification.
+        std::vector<Gemma4T2OwnerLayout> d_owners;
+        std::vector<std::array<void*, kGemma4T2Planes>> d_planes;
+        d_owners.reserve(layers_.size());
+        d_planes.reserve(layers_.size());
+        for (int dl = 0; dl < cfg_.num_layers; ++dl) {
+            const auto& lw = layers_[(size_t)dl];
+            Gemma4T2OwnerLayout o;
+            o.layer = (uint32_t)(target_.cfg_.num_layers + dl);
+            if (cfg_.is_sliding[(size_t)dl] && lw.ring_cap > lw.window) {
+                o.ring_cap = (uint32_t)lw.ring_cap;
+                o.window = (uint32_t)lw.window;
+                o.cap = (uint32_t)lw.ring_cap;
+            } else {
+                o.ring_cap = 0;
+                o.window = 0;
+                o.cap = (uint32_t)lw.ring_cap;
+            }
+            const uint32_t elem_bytes = kv_i8_ ? 1u : 2u;
+            const uint32_t kv_row = (uint32_t)cfg_.num_kv_heads * (uint32_t)cfg_.head_dim * elem_bytes;
+            const uint32_t sc_row = kv_i8_ ? (uint32_t)cfg_.num_kv_heads * 4u : 0u;
+            o.row_bytes = {kv_row, kv_row, sc_row, sc_row};
+            d_owners.push_back(o);
+            d_planes.push_back({lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale});
+        }
+        std::ifstream dfs(draft_dir + "/config.json");
+        std::string dcfg_txt((std::istreambuf_iterator<char>(dfs)), std::istreambuf_iterator<char>());
+        dcfg_txt += kv_i8_ ? "|kv=i8" : "|kv=bf16";
+        const uint64_t dfp = gemma4_t2_checksum(reinterpret_cast<const uint8_t*>(dcfg_txt.data()), dcfg_txt.size());
+        target_.attach_t2_drafter_owners(d_owners, d_planes, dfp);
+    }
 
     std::string taps, kinds;
     for (int L : cfg_.target_layer_ids) taps += (taps.empty() ? "" : ",") + std::to_string(L);
@@ -474,7 +508,7 @@ void Gemma4DFlashDrafter::build_compact_head() {
 
 // y[B, N] = x[B, K] W^T: row-wise INT8 activations, then XMX i8 DPAS with exact int32 sums.
 // Uses single-pass M=9..16 kernels when B in 9..16 and XE_DF_M16_PROJ != 0, else 8-row slices.
-void Gemma4DFlashDrafter::launch_proj(void* x, const Q4Linear& w, void* y, int B) {
+void Gemma4DFlashDrafter::launch_proj(void* x, const core::XeLinear& w, void* y, int B) {
     const int N = w.N, K = w.K;
     l0_.launch(k_actq8_, (uint32_t)B, 1, 1, 256, 1, 1, x, d_xi8_, d_xsx_, K);
     if (B > 8 && B <= 16 && m16_proj_) {

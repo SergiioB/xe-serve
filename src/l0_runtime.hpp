@@ -5,6 +5,7 @@
 #include "env_flag.hpp"
 #include "kernel_spill_gate.hpp"
 #include "host_profile.hpp"
+#include "prefill_abort_gate.hpp"
 #include "ts_mbu.hpp"
 #include <level_zero/ze_api.h>
 #include <array>
@@ -14,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -65,8 +67,11 @@ public:
     std::string device_name_;
     uint32_t device_id_ = 0;
     uint32_t ip_version_ = 0;
-    std::string arch_tag_; // "bmg_g21" (B50/B60/B580), "bmg_g31" (B65/B70), or "" (SPIR-V JIT)
+    std::string arch_tag_; // "bmg_g21" (B50/B60/B580), "bmg_g31" (B65/B70), "lnl_m" (LNL), "ptl" (PTL), or "" (SPIR-V JIT)
+    bool is_integrated_ = false;
     bool force_spirv_ = false;
+    // Optional owner-provided result, initially false. Must outlive this runtime.
+    bool* teardown_confirmed_ = nullptr;
     bool dma_fault_poisoned_ = false;
     bool try_drain_for_teardown() noexcept;
 
@@ -92,7 +97,8 @@ public:
         const int uncaught_;
     };
     mutable bool spirv_notified_ = false;
-    uint64_t total_vram_bytes_ = 0;
+    uint64_t total_vram_bytes_ = 0; // On UMA iGPUs, includes vram_reserve_bytes() so downstream subtraction avoids double-reserving OS headroom
+    uint64_t kmd_usable_vram_bytes_ = 0;
     bool vram_capped_ = false;
     uint64_t max_alloc_bytes_ = 0;
     std::atomic<uint64_t> alloc_device_bytes_{0};
@@ -128,8 +134,8 @@ public:
     std::unordered_map<ze_kernel_handle_t, KernelMemoryProps> kernel_mem_props_;
     size_t spilling_kernel_count_ = 0;
     bool allow_kernel_spills_ = false;
-    std::vector<void*> device_allocs_;
-    std::vector<void*> host_allocs_;
+    std::unordered_map<void*, size_t> device_allocs_;
+    std::unordered_map<void*, size_t> host_allocs_;
     ZexImportExtPtrFn  zex_import_ext_ptr_  = nullptr;
     ZexReleaseExtPtrFn zex_release_ext_ptr_ = nullptr;
     bool               zex_import_probed_   = false;
@@ -143,24 +149,41 @@ public:
         size_t reserved_bytes = 0;
         size_t mapped_chunks = 0;
         std::vector<int> chunk_ids; // -1 when unmapped or fixed, else index into vmem_phys_
+        std::vector<size_t> map_lengths; // exact driver mapping length, recorded at its last chunk
         size_t fixed_chunks = 0;    // elastic range: pages [0, fixed_chunks) map private memory outside the pool
+        bool elastic = false;
         std::vector<ze_physical_mem_handle_t> fixed_phys;
     };
     bool vmem_ready_ = false;
     size_t vmem_chunk_bytes_ = 0;
     size_t vmem_max_chunks_ = 0;
-    std::vector<ze_physical_mem_handle_t> vmem_phys_;
+    struct VmemChunk {
+        ze_physical_mem_handle_t handle = nullptr;
+        size_t offset = 0; // byte offset inside the backing physical-memory object
+    };
+    std::vector<VmemChunk> vmem_phys_; // one entry per logical chunk; only offset == 0 owns destroy
+    size_t vmem_slab_chunks_ = 1;
+    struct VmemLease { int lease_slot = -1; void* dev_ptr = nullptr; size_t bytes = 0; };
+    using VmemReclaim = std::function<size_t(size_t)>;
     std::vector<int> vmem_free_chunks_;
     std::vector<VmemRange> vmem_ranges_;
     mutable std::mutex vmem_mu_;
-    std::string last_vmem_op_;
+    const char* last_vmem_op_ = nullptr;
     ze_result_t last_vmem_result_ = ZE_RESULT_SUCCESS;
 
 private:
-    // Unmaps the range's pages above `keep_chunks`, top down, updating the book-keeping page by page.
+    void* vmem_cache_arena_ = nullptr;
+    std::vector<uint8_t> vmem_lease_active_; // arena slot is physical id, 0 = free, 1 = leased
+    size_t vmem_leased_ = 0;
+    std::mutex vmem_grow_mu_; // serializes growth; unregistering a callback waits for an outstanding callback
+    VmemReclaim vmem_reclaim_;
+    bool vmem_reclaiming_ = false;
+
+    // Unmaps the range's pages above `keep_chunks`, top down in exact driver-mapping runs.
     ze_result_t vmem_trim_unlocked(VmemRange& r, size_t keep_chunks);
-    // Maps one more page at r.mapped_chunks. False leaves the range and the pool unchanged.
-    bool vmem_map_next_unlocked(VmemRange& r);
+    // Maps the next contiguous physical run at r.mapped_chunks, bounded by want. False leaves ownership unchanged.
+    bool vmem_map_next_unlocked(VmemRange& r, size_t want);
+    ze_result_t vmem_result(const char* op, ze_result_t result) noexcept;
     size_t vmem_available_chunks_unlocked() const {
         if (!vmem_ready_) return 0;
         size_t unalloc = (vmem_phys_.size() < vmem_max_chunks_) ? (vmem_max_chunks_ - vmem_phys_.size()) : 0;
@@ -177,9 +200,21 @@ public:
     }
     bool vmem_init(size_t pool_bytes);
     int vmem_reserve(size_t bytes, void** out_va);
+    // The reclaim callback is serialized by the non-recursive grow mutex: it may release leases but must
+    // never invoke another VMEM growth operation or register/unregister a callback re-entrantly.
+    void vmem_set_reclaim_callback(VmemReclaim cb);
+    std::optional<VmemLease> vmem_lease_chunk(size_t min_free_reserve_chunks = 0);
+    bool vmem_release_leased_chunk(int lease_slot);
+    size_t vmem_leased_chunks() const { std::lock_guard lk(vmem_mu_); return vmem_leased_; }
+    bool vmem_cache_available() const {
+        std::lock_guard lk(vmem_mu_);
+        return vmem_ready_ && vmem_cache_arena_ != nullptr;
+    }
+    // mapped chunks are pages owned by ranges or cache leases right now; available chunks additionally
+    // count leased pages when a reclaim callback can return them to an ordinary KV growth request.
     size_t vmem_available_chunks() const {
         std::lock_guard<std::mutex> lk(vmem_mu_);
-        return vmem_available_chunks_unlocked();
+        return vmem_available_chunks_unlocked() + (vmem_reclaim_ ? vmem_leased_ : 0);
     }
     size_t vmem_used_chunks() const {
         std::lock_guard<std::mutex> lk(vmem_mu_);
@@ -219,10 +254,10 @@ public:
     // ensure request stopped for capacity rather than a driver error.
     std::string vmem_last_failure() const {
         std::lock_guard<std::mutex> lk(vmem_mu_);
-        if (last_vmem_op_.empty()) return {};
+        if (last_vmem_op_ == nullptr) return {};
         char hex[32];
         std::snprintf(hex, sizeof(hex), "0x%08x", static_cast<unsigned>(last_vmem_result_));
-        return " (L0 driver refused " + last_vmem_op_ + ": " + hex + ")";
+        return " (L0 driver refused " + std::string(last_vmem_op_) + ": " + hex + ")";
     }
     // Grow request: range `range_id` must have its first `byte_end` bytes mapped.
     struct VmemGrow {
@@ -314,7 +349,7 @@ public:
     void* alloc_host_cached(size_t bytes, size_t align = 64);
     void* alloc_host_wc(size_t bytes, size_t align = 64);
     void free_host(void* ptr);
-    void free_device(void* ptr, size_t bytes);   // returns a device allocation (and its bytes in alloc_device_bytes_) made by alloc_device*
+    void free_device(void* ptr, size_t bytes = 0); // returns a device allocation (and its bytes in alloc_device_bytes_) made by alloc_device*
     void* alloc_imported_host(size_t bytes);
     void  free_imported_host(void* ptr, size_t bytes = 0);
 
@@ -341,6 +376,8 @@ public:
     ze_event_handle_t copy_event(uint32_t i) const { return copy_events_.at(i); }
     void event_host_reset(ze_event_handle_t ev);
     void event_host_sync(ze_event_handle_t ev);   // blocks the host until `ev` is signalled (it must already be queued to signal)
+    // Low-latency bounded spin-poll using zeEventQueryStatus (checking the clock every 32 pauses) before yielding and blocking.
+    void event_host_sync_spin(ze_event_handle_t ev, uint32_t spin_us);
     void copy_bcs(void* dst, const void* src, size_t bytes, ze_event_handle_t signal,
                   uint32_t wait_count = 0, ze_event_handle_t* waits = nullptr);
     void h2d_bcs(void* dst_dev, const void* src_host, size_t bytes, ze_event_handle_t signal_or_null);
@@ -353,10 +390,13 @@ public:
                   uint32_t wait_count = 0, ze_event_handle_t* waits = nullptr);
     void bcs2_wait(ze_event_handle_t ev);
     bool create_host_event_pair(ze_event_pool_handle_t& pool, ze_event_handle_t& ev0, ze_event_handle_t& ev1);
+    void destroy_host_event_pair(ze_event_pool_handle_t& pool, ze_event_handle_t& ev0, ze_event_handle_t& ev1) noexcept;
     void bcs_wait(ze_event_handle_t ev);
     void ccs_wait(ze_event_handle_t ev);
     void ccs_barrier_signal(ze_event_handle_t ev);
     void sync_bcs();
+    // One more in-order immediate list on the copy-only queue group, for a thread of its own (null: no copy engine). The caller destroys it.
+    ze_command_list_handle_t make_copy_list();
 
     void h2d(void* dst_dev, const void* src_host, size_t bytes);
     void d2h(void* dst_host, const void* src_dev, size_t bytes);
@@ -387,9 +427,13 @@ public:
     // XE_L0_SPIN_SYNC=0 disables it (default on): sync()/sync_queue()/event_host_sync()/sync_bcs() poll with a zero
     // timeout (bounded pause spin, then yield) before they block.
     bool spin_sync_ = true;
+    uint32_t spin_us_ = 200;
+    uint32_t yield_limit_us_ = 2000;
     bool arg_cache_enabled_ = !env_flag_on("XE_L0_NO_ARG_CACHE");
     uint64_t arg_cache_hits_ = 0;
     uint64_t arg_cache_misses_ = 0;
+    void clear_dispatch_cache() noexcept { kernel_dispatch_cache_.clear(); }
+    size_t dispatch_cache_size() const noexcept { return kernel_dispatch_cache_.size(); }
     std::optional<HostScope> record_phase_; // XE_SERVE_HOST_PROFILE "record", open from begin_record* to the end
     // Drops a recording that failed: later appends go to the immediate list again.
     void abort_record() noexcept { active_cl_ = cmdlist_; record_phase_.reset(); }
@@ -478,10 +522,14 @@ private:
     void register_kernel_props(ze_kernel_handle_t k, const std::string& name, bool optional_kernel);
     void validate_kernel_dispatch(ze_kernel_handle_t k) const;
     void* alloc_device_impl(size_t bytes, size_t align, bool uncompressed);
+    void* alloc_host_impl(size_t bytes, size_t align, uint32_t flags);
+    template <class Poll, class Wait> ze_result_t host_wait(Poll&& poll, Wait&& wait); // poll() / wait(timeout_ns)
     template <class Wait> ze_result_t host_wait(Wait&& wait); // wait(timeout_ns) -> ze_result_t
     void drain_before_imm_append() {
         if (deferred_seq_ > synced_seq_ && active_cl_ == cmdlist_) sync_queue();
     }
 };
+
+using L0PrefillAbortGate = PrefillAbortGate<L0Runtime, ze_event_pool_handle_t, ze_event_handle_t>;
 
 } // namespace xe2

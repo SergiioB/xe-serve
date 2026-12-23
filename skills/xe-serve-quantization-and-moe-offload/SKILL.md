@@ -1,222 +1,42 @@
 ---
 name: xe-serve-quantization-and-moe-offload
-description: Deep contributor guide to xe-serve quantization formats and MoE offload: native EXL3 (mul1) contract, XeBit tiers, W8A16 INT8 storage, Hadamard rotation/sign validation, declared-format fail-closed loading, W3A8 packing, unified effective-bpw accounting, VRAM/pinned-host/O_DIRECT expert residency, LM4 PLE, cache policies, and CPU/live verification.
+description: Work on EXL3 (mul1), INT4 QAT W4A8, XeBit, FP8 1x32, or MXFP4 weight loaders, 3-tier VRAM->RAM->io_uring NVMe MoE slabs, HostPinBudget, --moe-cpu-cold, LoRA/loop adapters, or PLE n-gram tables.
 ---
 
 # xe-serve quantization and MoE offload
 
-Quantization and expert offload are format contracts plus memory schedulers. Never infer a format from a filename or shape, never let an offload race change arithmetic, and never report disk bytes as runtime VRAM. Ground every change in the current tier documentation, tensor names, layouts, and CPU tests.
+> **Jump:** §1 10-family format matrix · §2 EXL3 (`mul1`), QAT `W4A8` & XeBit/LoRA contracts · §3 3-tier MoE offload & `HostPinBudget` · §4 PLE ladder & dead ends
 
-## Read these first
+Unified metric (`tools/xe_census.py`): `effective_bpw = 8 * decoder_weight_bytes / decoder_params` (PLE/Engram and MTP/shadow heads reported separately). Never infer format from filename or tensor shape.
 
-| Topic | Canonical sources |
-|---|---|
-| Shipped tier ladder and effective-bpw numbers | `docs/QUANTIZATION-TIERS.md` |
-| EXL3 conversion, rules and launch recipes | `docs/EXL3-CONVERSION-GUIDE.md` |
-| W8A16 INT8 tensor contract | `src/qwen4_i8_tiers.hpp` |
-| Hadamard sign generation / validation | `src/hadamard_signs.hpp` |
-| W3A8 packed expert helpers | `src/qwen4_model.hpp` and `src/qwen4_model.cpp` |
-| Unified checkpoint census | `tools/xe_census.py` |
-| MoE expert tier metadata | `src/qwen4_moe_tiers.hpp` |
-| GPU-free cache policy planner | `src/qwen4_moe_residency.hpp` |
-| LM4 / PLE model format | `src/qwen4_ngram.hpp` |
-| Gemma dense XeBit4 converter | `tools/quantize_gemma4_12b_xebit4.py` |
+## 1. Format matrix across all 10 families
 
-Historical comments inside source can lag the shipped tier names. `docs/QUANTIZATION-TIERS.md` is authoritative for the current ladder; use old names only to understand legacy conversion code.
-
-## XeBit tier ladder
-
-The shipped `Qwen4-35B-A3B` ladder is:
-
-| Tier | Effective bpw | Runtime weight VRAM | Storage shape |
-|---|---:|---:|---|
-| XeBit4.3 Compact | 4.293 | 17.5 / 16.24 GiB | W8A16 dense+shared, XeBit3 MoE `gate_up`, XeBit4 MoE `down_proj` |
-| XeBit4.9 Standard | 4.906 | 20.0 / 18.74 GiB | W8A16 dense+shared, XeBit4 MoE |
-| XeBit6.1 Ultra | 6.113 | 24.9 / 23.66 GiB | W8A16 dense+shared and all 40 MoE `down_proj`, XeBit4 MoE `gate_up` |
-| XeBit8.6 Max | 8.555 | 34.9 / 32.22 GiB | all-W8A16 INT8 |
-
-The first VRAM number is the published approximate runtime footprint; the second is the measured value in the tier table. Runtime weight VRAM is smaller than disk shard size because embeddings remain host-resident and the lm head / hyper-connections compress at load. Vision adds about 1.0 GiB; DFlash-2 and loop adapters are optional separate memory.
-
-Use one metric everywhere:
-
-```text
-effective_bpw = 8 * decoder_weight_bytes / decoder_params
-```
-
-`tools/xe_census.py` computes this for safetensors and GGUF, reports host/NVMe PLE engrams and MTP/shadow heads separately, and avoids counting output embeddings as input embeddings. Do not mix `bpw` with file size, VRAM, or allocated KV bytes. In `v0.14.0`, `tools/xe_census.py` also honors declared `quantization_config.json` over `config.json`, validates Hadamard `sign_sha256_by_k` against tensor dimensions, drops the removed High tier label, and adds `--mxfp4-census` verifying the MXFP4-to-exact-INT8 exponent-span law (`tests/test_xe_census.py`, `tests/test_mxfp4_census.py`).
-
-## W8A16 INT8 storage contract
-
-`src/qwen4_i8_tiers.hpp` defines exactly two tensors per quantized module:
-
-- `<module>.i8_weight`
-- `<module>.i8_scale`
-
-Dense layout is `[N, K]`; routed expert layout is `[E, N, K]`. Group format `int8_g128` has scales `[N, K/128]` or `[E, N, K/128]`; row format `int8_had128` has one symmetric scale per row. Constants are `kGroup = 128`, `kHadBlock = 128`, and `kColTile = 16`.
-
-`int8_had128` stores FWHT128-rotated weights. It is valid only when activations are rotated with the same Hadamard basis. `src/hadamard_signs.hpp` derives deterministic ±1 signs from `had_seed * 100003 + K` and validates protected tensors against SHA-256 when a manifest requires it. Do not bypass manifest validation: the point is to catch silent corruption or a mismatched quantization recipe.
-
-The loader must know the intended format before touching bytes. Shape/name inference is intentionally rejected because it creates ambiguous formats and silent fallbacks. `qwen4_model.cpp` enforces routed expert tiers and rejects unsupported combinations such as INT8 routed experts with `--moe-cache-slots` and the shared-expert-fold tier.
-
-## XeBit3/XeBit4/XeBit6 family in practice
-
-XeBit names describe a compression recipe, not a permission to infer layout. When editing a kernel or converter:
-
-1. identify the exact tensor name, rank, group size, rotation, scale dtype, and packing order;
-2. compare the packed byte count against the declared shape;
-3. validate activation preprocessing (Hadamard or none) before the multiply;
-4. compare against a small CPU reference before comparing GPU output;
-5. run the OpenCL macro/argument static gate because kernel ABI mismatches are common.
-
-W3A8 means 3-bit weights with 8-bit activations. `src/qwen4_model.hpp` and `src/qwen4_model.cpp` owns packing/unpacking rules; `tests/test_w3a8_unpack_cpu.cpp` is the reference. Do not optimize unpacking by changing the bit order unless the converter, kernel, CPU test, and manifest all change together.
-
-`tools/quantize_gemma4_12b_xebit4.py` is the dense Gemma conversion path. Its validation requirements are intentionally strict; adding a model or variant requires declared tensor inventories rather than best-effort omission. In `v0.14.0`, `--gptq --calib-dir` adds Full-H GPTQ with a Cholesky damping ladder, masked Hessian calibration over post-template tokens, per-module `1.0001` RTN fallback, deterministic `recipe_id`, and `manifest_schema: 2`, validated fail-closed on load by `gemma4_validate_quant_manifest()` in `src/gemma4_config.hpp` (`tests/test_gemma4_gptq_cpu.py`, `tests/test_gemma4_dense_cpu.cpp`). This is a quantizer and manifest contract improvement, not a new measured quality tier claim.
-
-**Fast MoE decode/verify lookup invariant (`v0.14.0`):** `src/qwen4_model.cpp` previously had a `try_get_kernel` typo (`"qwen4_moe_x4_dn_bf16_xmx_grp_routed"` instead of `"qwen4_moe_x4_down_bf16_xmx_grp_routed"`) that silently disabled `moe_dec_fast_` and single-pass `M = 9..16` routed XMX MoE verification on INT8-shared tiers (`XeBit4.9`/`XeBit6.1`). Restoring the lookup improved `C=16` DFlash Swarm `+12.3%`, `C=2` DFlash-K7 `M=16` `+8.6%`, `DFlash-K7` `+2.9%`, and `XeBit4.9` serial `+1.8%` (`ndiff = 0`). Static gate 2 in `tests/audit_static.py` now permanently rejects any literal `get_kernel`/`try_get_kernel` name absent from `kernels/*.cl`.
-
-## Adapters and re-quantization
-
-Tiny FP32 deltas should not be merged into an INT8/XeBit checkpoint by requantizing the base model. Merging changes rounding across many unrelated weights, can invalidate Hadamard rotation assumptions, destroys the one-to-one checkpoint/manifest contract, and makes the adapter impossible to audit or disable. Runtime low-rank application keeps the base checkpoint fixed and the delta explicit.
-
-`src/qwen4_loop_adapter.hpp` currently fail-closes on unsupported adapter geometry and explicitly reports unsupported LoRA tensors. If a PR adds runtime LoRA support, it must define rank/orientation/layout, fail closed on mismatch, and prove bit-exact no-adapter behavior.
-
-## Three-tier MoE residency
-
-Qwen4 routed experts can live in three tiers:
-
-1. resident VRAM slots;
-2. pinned host RAM staging;
-3. O_DIRECT NVMe through the PLE path.
-
-`src/qwen4_moe_tiers.hpp` decodes per-expert tier flags and formats. `src/qwen4_moe_residency.hpp` is deliberately GPU-free: it plans hits, misses, victims, waves, fences, pins, and copies, while `qwen4_model.cpp` submits the resulting Level-Zero work. That separation makes race behavior CPU-testable in `tests/test_moe_residency_cpu.cpp`; preserve it.
-
-Vocabulary:
-
-- key: `layer * E + expert`;
-- slot: one expert-sized VRAM region;
-- stamp: `(clock + token_in_call) * L + layer`, so victims compare fairly across layers;
-- wave 0: experts already resident for a prefill layer;
-- later waves: bounded host/device copies of missing experts in last-token order;
-- fence: newest earlier wave whose completion must be awaited before reusing a victim slot.
-
-`--moe-cache-policy` modes are implemented in the planner:
-
-- `global` decode evicts the least-recently-used expert of any layer;
-- `per-layer` gives each layer its own quota;
-- `rrip` uses RRIP-FP frequency-priority replacement over the global pool;
-- prefill is per-layer under all three because a large chunk touches nearly every expert and global LRU would evict the next layer's residents.
-
-CLI validation lives in `src/main.cpp`: Qwen4 global/rrip accepts 5..512 slots and per-layer 64..512; Gemma-4 uses a separate per-layer expert-cache policy. `XE_MOE_CACHE_POLICY` applies only when the CLI flag is absent.
-
-## Fail-closed MoE constraints
-
-`src/qwen4_model.cpp` enforces, among others:
-
-- routed experts are required for the partial cache;
-- supported routed tiers are limited to the implemented XeBit3/XeBit4.3/XeBit4.9 forms;
-- INT8 routed experts are rejected with `--moe-cache-slots`;
-- shared-expert-fold is rejected;
-- `top_k` must be in 1..16;
-- graph recording is rejected because routing is host-dependent;
-- `--moe-cache-slots` supports only `--tp 1` in the current implementation;
-- `--loop` is incompatible with a partial MoE cache;
-- host-tier sizing checks `MemAvailable`, keeps 4 GiB headroom, accounts for the bounce ring, and fails closed if pinned memory cannot fit.
-
-`MoePreadPool` workers only pread and copy bounce memory; they never touch Level Zero. The caller must keep job arrays alive until `wait()` or drain. O_DIRECT can fall back to buffered reads for EOF/alignment/import failures, but correctness must never depend on page-cache residency.
-
-### Cold-expert execution paths on tight `10–12 GB` VRAM
-
-- **`L2 Design F` Direct Host-USM GPU reads — CLOSED dead end:** letting Xe2 GPU warps read uncached cold MoE experts directly over PCIe Host-USM regressed **`-31%`** vs BCS copy + VRAM because PCIe read latency stalls Xe2 warps. Do not re-attempt direct PCIe expert reads on Battlemage.
-- **`L1 / L1-v2` Hybrid CPU-GPU cold MoE (`XE_MOE_CPU_COLD`, opt-in approximate research arm, not shipped in `v0.14.0` serving):** evaluates uncached cold experts on write-back pinned host RAM via AVX2/VNNI K-split instead of evicting warm VRAM experts. Cuts PCIe H2D traffic `46–57%` and wins `-4%` to `-10%` true `ms/step` under tight `10–12 GB` VRAM (`B570`/`B580`) + MTP (`>= 15–20` misses/step), while staying explicitly approximate (outside `ndiff = 0`) and irrelevant on VRAM-resident `24–32 GB` cards.
-
-## Native EXL3 (`mul1`) EXL3-first strategy & contract (`v0.15.0`)
-
-### Why `xe-serve` is EXL3-first across all Intel Arc cards (10 GB to 2× 32 GB)
-
-Before `v0.15.0`, we evaluated **27 quantized `Qwen4-35B-A3B` checkpoints across 6 formats** (`EXL3`, `EXLR8`, `Unsloth GGUF`, `XeBit`, `FITQ`, `ISTA`) on the exact same `B=1` FP32 KL harness (`4,096` prose + code tokens, exact BF16 PLE):
-
-- **Trellis coding owns the entire practical frontier (`11.5–25.1 GiB`):** all `11` Pareto-frontier checkpoints in that range are trellis formats (`EXL3`/`EXLR8`/`FITQ`); zero scalar `XeBit` or `GGUF` checkpoints sit on it. On real Qwen4 weights at ~4 bpw, EXL3 reaches `23.67–23.70 dB` (`4.07–4.09 bpw`) vs shipped XeBit `22.17–22.22 dB` (`4.27–4.31 bpw`) — `~0.45 bpw` ahead, and only `0.41 dB` below the Shannon limit. **Do not invest in a proprietary `XeBit-v2` scalar format.**
-- **Zero conversion & open Hugging Face ecosystem:** standard `mul1` EXL3 checkpoints run natively on all 6 engines (`Qwen4-35B-A3B`, `Gemma-4 12B`, `Qwen3.8-27B` hybrid, `NemotronH 30B-A3B`, `Llama-3.1 8B`, `Inkling-2`). Loaders & kernels live in `src/*_exl3.hpp` and `src/exl3_dense_prefill*.hpp`; user guide: `docs/EXL3-CONVERSION-GUIDE.md`. Upstream `exllamav3` (`v1.7.4`) is MIT; `QTIP` and `QuIP#` reference repos are GPL-3.0, so never copy code from them.
-- **Native Xe2 ISA fit:** lookup-free shift-register `mul1` uses 1-cycle `dp4a` (`dot_acc_sat`) at `3.63–4.00 ops/wt` with zero SLM LUT traffic (unlike `QuIP# E8P` / `HYB-256`, which choke on Xe2 LSC SLM bank conflicts).
-- **Per-card EXL3 defaults (all `96/96` `ndiff = 0` verified):** `EXL3 4.17` (`17.19 GiB`) for `24–32 GB` / `2×` GPUs (`-1.08 GiB` weights vs `XeBit4.9`, `+0.51 GiB` / `+17.2%` KV on Pro B60, `1M k8v4` fits `1× B70`); **`EXL3 3.65`** (`15.33 GiB`, `13.27 GiB` experts, `-40%` net coding error vs `XeBit4.3`) or **`EXL3 3.17`** (`13.40 GiB`, `11.40 GiB` experts, beats `XeBit4.3` on B580 speed `94.3/122.1` vs `91.9/119.7` MTP-K2) for `10–16 GB` cards (`--moe-host-gb 14`; `4.17` on Pro B50 needs `--moe-host-gb 16`). Existing `XeBit` checkpoints keep working with zero regressions (`+22.6%` faster `256K` prefill in `v0.15.0`).
-
-### Four hard format rules a PR must keep
-
-1. **`mul1` codebook only.** Any other codebook (including turboderp's legacy `Llama-3.1-8B-Instruct-exl3` `4.0bpw` branch), a routed-expert bitrate outside `2.0 / 2.5 / 3.0 / 3.5 / 4.0 / 5.0 / 6.0`, or mixed `q/k/v` storage fails closed. Never infer the codebook from a filename or shape.
-2. **Spine at `>= 6.0 bpw`.** Dense spine tensors below 6 bpw hurt both speed and quality (5-bit spine: `-13.8%` decode, `-24.7%` prefill at `4K`, `1× B70`, `n=3`). At load the `>= 6 bpw` spine unpacks to INT8 `int8_had128` (`XE_EXL3_DENSE_I8=1`, default); `XE_EXL3_DENSE_I8=0` keeps the trellis form and makes `--tp 2` token-identical to 1 GPU.
-3. **Qwen4 calibrates with `-cc 4096`.** The QSA indexer first goes sparse at `first_sparse_pos=2051`; a 2K-token calibration set never exercises that path. `-cc 4096` crosses it.
-4. **Keep the PLE table exact.** A lossy count-pruned table cost `+46.4%` Code KL (`0.19152 -> 0.35759`) with identical GPU weights. Skip duplicate `ngram_embedding.safetensors` (`19.37 GiB`) when downloading upstream EXL3 repos (`--exclude ngram_embedding.safetensors`) and pass `--ngram-table`.
-
-### Gates, fallbacks & major `v0.15.0` breakthroughs (what WORKED)
-
-- **Zero-spill enforcement:** Every EXL3 kernel is checked at load with `zeKernelGetProperties().spillMemSize == 0` on top of the build-time `0 B` spill gate on `bmg_g21` & `bmg_g31`.
-- **Clean out-of-the-box HF startup:** Upstream EXL3 Qwen4 repos embed non-BF16 `model.visual.*` and EXL3-quantized `mtp3.safetensors`; both auto-disable cleanly with clear stderr notices when not explicitly requested (`--vision` / `--mtp-weights` still fail closed on bad sidecars).
-- **Zero-bias `W8×U8` 367-TOPS MoE prefill + shared HC/GDN BF16 conv:** Lifted `1× B70` Qwen4 EXL3 prefill `+39%` (`11,570 -> 8,873 tok/s`, `4K -> 256K`), `XeBit4.9` `+22.6%` at `256K`, and `2× B70 --tp 2` to `15,502 tok/s` (`32K`, peak `15,935`, `ndiff = 0` P2P vs Host-USM).
-- **L2-Strip dequant-once dense EXL3 prefill (`exl3_dense_prefill_l2`, `--exl3-prefill-dtype auto|fp16|int8`):** Uses Level-Zero cache discovery (with PCI fallback) to cap L2-resident column strips by SKU (`2 / 9 / 12 MiB` across `bmg_g21`/`bmg_g31`), decodes once, and runs one `256×128` XMX GEMM with fused `H128` + `svh` + zero-bias epilogue writing directly into fused output rows (`199 -> 3.4 ms` GPU gaps). Includes `b10` FP16 L2-Strip wiring on Qwen4 (`+12.98% / +17.84% / +16.47%` `4K/16K/32K` prefill), `kExl3DenseDefaultChunk = 1536` on Gemma-4 12B, and `max_m_ = 512` on Inkling-2.
-- **EXL3 mathematical & roofline audit (`docs/EXL3-CONVERSION-GUIDE.md`, `tools/xe_exl3_allocate.py`):** At `4 bpw` on Qwen4 routed experts (`K=2048, N=512`), EXL3 moves **`4.96%` fewer weight bytes** than symmetric W4A16-g64 (`529,408` vs `557,056 B`, break-even `BW_EXL3 / BW_W4 > 0.9504`). Exhaustive `65,536`-state `mul1` verification (`tests/test_exl3_dense_prefill_cpu.cpp`) confirms that the U8 OLS bridge (`0.0270677`, `-3.4427963`) and S8 fixed-slope bridge (`0.8080705`) target distinct numerical references (deferred affine vs FP16-rounded LUT) and must never be swapped. Use `tools/xe_exl3_allocate.py` for exact DP routed bitrate allocation.
-- **3-tier EXL3 MoE cache (`VRAM -> pinned RAM -> XEPK v1 O_DIRECT NVMe`), route overlap & ZFS check:** Cached-MoE route overlap is ON by default (`XE_MOE_ROUTE_OVERLAP=0` rollback, `+3.79%` `102.93→106.83 tok/s` on `11.2 GiB` VRAM-cap sim on B70, `ndiff = 0`). On DeepSeek `PRE_COLD`, always call `ensure_cold_ring()` before checking `cold_uring_active()` so `io_uring` actually activates. `src/hardware_doctor.hpp` probes ZFS block size on model/`--ngram-table` mounts and warns when `recordsize > 16K` (remediation: `recordsize=4K`). `EXL3 4.17` routed experts total `15.15 GiB` (`1.52 MiB`/expert) so Pro B50 needs `--moe-host-gb 16` (`92.97 / 123.49` MTP-K2 vs `43.40 / 51.20` NVMe spill at `14`). Smaller tiers fit `--moe-host-gb 14` with zero NVMe reads: `EXL3 3.65` (`13.27 GiB` experts, `4,861` B580 slots, `89.51 / 110.57`) and `EXL3 3.17` (`11.40 GiB` experts, `5,714` B580 slots, `94.32 / 122.13` — faster than `XeBit4.3` `91.92 / 119.66`, all `96/96` `ndiff = 0`). `--tp 2` stays Qwen4-only and fails closed with `--moe-cache-slots`.
-
-### Measured dead ends (what did NOT work — do not retry without new evidence)
-
-| Idea | Measured result | Verdict |
+| Family | Shipped weight formats | Key prefill / runtime contract |
 |---|---|---|
-| Proprietary `XeBit-v2` scalar codec | `0.45 bpw` behind trellis EXL3 on real weights; `0/11` frontier points | Closed — EXL3-first |
-| Per-expert bits from routing popularity | `0 / 72` cells pass the `+0.25` bit gate (median `+0.0244`) | Closed |
-| Data-free 4-bit spine | `+0.0348` prose / `+0.0717` code raw KL | Closed |
-| 5-bit calibrated spine | `-13.8%` decode, `-24.7%` prefill at `4K` (`1× B70`, `n=3`) | Keep spine `>= 6 bpw` |
-| Shared low-rank basis across experts | cosine `0.0000` on `up` / `down` | Closed |
-| Lossy pruned PLE tables | `+46.4%` Code KL with identical GPU weights | PLE stays exact |
-| Own trellis codebook | `<= +0.15 dB` over `mul1` at 4 bit (`0.41 dB` from Shannon) | Deferred |
-| Spine dither | layer-0 GDN drift `+16%`, `-1.6 dB` | Closed |
-| `XE_MOE_CPU_COLD` for EXL3 | `96.6%` hit rate, `70.03–72.15` vs `86.31 tok/s` (`VRAM-cap sim on B70`) | Off; outside `ndiff = 0` |
-| Gemma-4 12B `auto` INT8 L2-Strip prefill | 48L BF16 residual + logit softcap amplifies INT8 noise (`KL 0.18–0.41`, greedy drift @ tok 29) | Keep `auto` exact FP16; INT8 opt-in only |
-| `EXL3 4.17` with `--moe-host-gb 14` on Pro B50 | `15.15 GiB` experts spill to NVMe (`43.40` vs `92.97 tok/s`) | Use `--moe-host-gb 16` for `4.17` or `3.65`/`3.17` with `14` |
-| SLM LUT formats (`QuIP# E8P`, `HYB-256`) on Xe2 | LSC SLM bank conflicts cap bandwidth at `236–441 GB/s` | Use lookup-free `mul1` `dp4a` |
-| `2K` calibration (`-cc 2048`) on Qwen4 EXL3 | Never triggers QSA sparse indexer (`first_sparse_pos=2051`) | Always calibrate with `-cc 4096` |
+| **Meta Muse Glimmer 1.5** (`30B`) | **Native `INT4` QAT `W4A8` (`gs=256`)** + **EXL3 (`mul1`)** + **BF16** + 50L Vision | `0-ULP` 3-regime `W4A8` (`dp4a`/`m16` XMX/`L2-Strip`); `--exl3-prefill-dtype auto` = exact FP16; never `W4A4`. |
+| **Qwen4** (`35B-A3B`, `qwen4_exp` `180B`) | **EXL3 (`mul1`)** default (`3.17 / 3.65 / 4.17+`) + XeBit (`4.3 / 4.9 / 6.1 / 8.6`) | `4.17` (`24–32 GB`/`2×`), `3.65`/`3.17` (`10–16 GB`); `180B` `--tp 2` or `1× B70` + `64 GB` RAM. |
+| **Mistral 5 / NemoChonk** (`95B`, `422B`) | **Shortcut Latent MXFP4** (`E2M1+E8M0`, `0.53125 B/wt`) + **EXL3 (`mul1`)** + **FP8 `1×32 UE8M0`** dense/GDP/DSA | Strict `params.json` (`src/nemochonk_config.hpp`); signed-shift MXFP4 SWAR unpack (`#397`); GPU-resident EXL3 planning (`#399`) when local experts fit VRAM (`XE_NC_X3_TIER=1` rollback). |
+| **DeepSeek-V4.1-Flash** (`748B 1017`, `763B 1214`) | **EXL3 (`mul1` `2.25–2.9 bpw`)** + native **FP8 / MXFP4** + external FP8 Engram | Match `1214`↔`1214` and `1017`↔`1017` Engram shards fail-closed; MXFP4 pair-unpack (`#200`). |
+| **GLM-5.3-Flash** (`318B`) | **EXL3 (`mul1` `2.5 bpw`)** + `3.0 bpw` Layer-45 MTP + native FP8 | Exclusive 3-tier slab + Compact Arena; `2× 32 GB` + `>= 64 GB` RAM. |
+| **Qwen3.5/3.8 Hybrid** (`27B`) & **Llama** (`8B`+) | **EXL3 (`mul1`)** + XeBit (`XeBit3.6m`, `XeBit4`) | `--exl3-prefill-dtype auto` = INT8 L2-Strip (`<= 5 bpw`); `int4` strictly opt-in. |
+| **Gemma-4** (`E2B/E4B/12B/26B/31B`) | **EXL3 (`mul1`)** + `XeBit4` (`quantize_gemma4_12b_xebit4.py --gptq`) | `--exl3-prefill-dtype auto` = **exact FP16** on `12B` (48L residual + softcap amplifies INT8). |
+| **NemotronH** (`30B-A3B`) & **Inkling-2** | NemotronH: **EXL3 (`mul1`)** + `xebit4_mixed` · Inkling-2: **NVFP4/MXFP8** + **EXL3 (`mul1`)** | Fixed FP32 `add_rmsnorm_bf16` sum order on NemotronH; native XMX (`#126`, `max_m=2048`) on Inkling-2. |
 
-Hardware notes that still hold: on Xe2 decode, 1-cycle `dp4a` (`dot_acc_sat`) keeps `mul1` decode ALU at `3.63-4.00 ops/wt`, hidden behind GDDR6; prefill dequantizes once into L2 (L2-Strip) and runs one INT8 or FP16 XMX GEMM. For `Qwen3.8-Flash-Next 180B` (`XeBit3`, `46.05 GiB` routed experts), `256K` context runs on `1× B70` + `64 GB` RAM with `--kv-quant k8v4`.
+## 2. EXL3 (`mul1`), XeBit, W8A16 & runtime adapters
 
-## LM4 / n-gram PLE (3-tier ladder, `0` extra VRAM)
+- **EXL3 (`mul1` only, `1`-cycle `dp4a`, `0 B` SLM LUT, `~0.45 bpw` ahead of scalar XeBit):** (1) reject `mcg`/`3inst`, routed bitrates outside `{2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0}`, or mixed `q/k/v` naming the tensor; (2) keep dense spine `>= 6.0 bpw` (`XE_EXL3_DENSE_I8=1` default unpacks to `int8_had128`; `=0` keeps trellis for `1`-GPU ↔ `--tp 2` long-run token identity); (3) calibrate Qwen4 at `-cc 4096` (exercises sparse QSA `>= 2051`); (4) auto-disable incompatible embedded sidecars cleanly; (5) when all local EXL3 experts fit VRAM (e.g., NemoChonk `2× B70`), use **GPU-resident EXL3 slabs + GPU-side planning** (`#399`, `nc_exl3_plan_small`/`nc_exl3_pair_slots`/`nc_exl3_expert_rot_f16`, `2,048`-row non-TP prefill chunk) instead of the host RAM-LRU path (`+72.2%` `--tp 2` `4K` prefill, `+52.5%` `--pp auto`, `XE_NC_X3_TIER=1` rollback).
+- **MXFP4 / FP8 signed-shift SWAR unpack (`#397`, `kernels/xe2_common.h`):** 3-op arithmetic right shift (`E2M1 = (t >> 3) & 0x8E00`, `E4M3 = (t >> 1) & 0xBF80`) speeds up 1-code-at-a-time unpackers (`1.13–1.17×` NemoChonk MXFP4 kernels, `+3.4%` E2E `--tp 2` serial `102.40 → 105.88 tok/s` & `+2.8%` `12.4K` prefill; `1.06–1.13×` Muse NVFP4; `1.01–1.11×` Inkling-2 MXFP8, byte-identical). Leave 2-codes/dword unpackers (`DeepSeek-V4.1` MXFP4, `Inkling-2` NVFP4) untouched (measured `0` to `-4%`).
+- **XeBit / W8A16 / LoRA (`#190`/`#160`):** `<module>.i8_weight` + `.i8_scale` (`int8_g128` / `int8_had128` verified against `sign_sha256_by_k`); Gemma-4 GPTQ `manifest_schema: 2` fail-closed. Never merge FP32 adapters by requantizing weights: Qwen4 `--lora` supports `13` modules (incl. `mlp.moe_out` across all `17` MoE leaf exits via `~LoraMoeOutGuard() noexcept(false)`, plus `linear_attn.in_proj_{a,b}`), rank `1..128`, `tools/collapse_qwen4_moe_lora.py` for uniform 3D expert adapters, and bit-exact `--lora-scale 0` (`ndiff = 0`).
 
-| Table | Size | Needs |
-|---|---:|---|
-| `ngram_lm4_row128.bin` (`LM4`) | `9.54 GiB` | 16-32 GB RAM |
-| `ngram_int8_row128.bin` | `19.37 GiB` | 32-48 GB RAM |
-| `ngram_bf16.bin` (lossless) | `38.15 GiB` | 64+ GB RAM pinned, or `--ngram-residency nvme` |
+## 3. 3-tier MoE offload (`VRAM -> pinned RAM -> O_DIRECT / io_uring NVMe`)
 
-Export the lossless table with `python3 tools/export_qwen4_ngrams.py --bf16-dir <dir> --out-dir <dir> --formats bf16`.
+- **Union VRAM+RAM residency + background backfill (`#400`, `src/qwen4_moe_union.hpp`, `XE_MOE_UNION=1` default ON):** on single-GPU Qwen4 / `Qwen3.8-Flash-Next 180B` 3-tier offload (`global` policy), VRAM loads the hottest experts (`--moe-hot-profile` first, then round-robin) while Tier-2 pinned RAM loads the **exclusive complement** (zero VRAM duplicates). Promotions and evictions recycle duplicate RAM slots via background `pread` threads (`4` startup threads, `1` during generation, yielding immediately to foreground demand). Verified `ndiff = 0`: native `1× B70` `180B` (`--moe-host-gb 16`) **`2.18×`** plain decode (`32.36 → 70.53 tok/s`), **`2.21×`** MTP-K3 (`39.35 → 87.06 tok/s`), **`5.45×–11.90×`** prefill (`t3/tok 23.56 → 0.15`); `VRAM-cap sim on B70` (`35B`, `11.2 GiB`): **`1.16×–1.48×`** decode and **`2.20×–6.85×`** prefill. Automatically off with `--moe-kv-lend 1`, `--moe-cpu-cold`, or `per-layer`/`rrip`; rollback `XE_MOE_UNION=0`.
+- **Exclusive 3-tier slabs (`DeepSeek`, `GLM`, `NemoChonk Flash`):** fixed-stride VRAM slab + `<= 2 GiB` `alloc_host(..., 4096)` pinned host chunks (never `> 4 GiB` `alloc_imported_host()`, `DEVICE_LOST`) + `128-QD` raw-syscall `io_uring` `O_DIRECT` NVMe. Call `ensure_cold_ring()` before `cold_uring_active()`, GPU-repack cold EXL3 misses (`dsv41_exl3_repack_expert`), run 1-sweep strip-layered `16K–32K` prefill with Prefill Slab Loans + `2×8` zero-D2H tail streaming + `PRE_COLD` + `--moe-hot-profile`, and keep cached-MoE route overlap ON (`XE_MOE_ROUTE_OVERLAP=0` rollback).
+- **`HostPinBudget` (`src/host_pin_budget.hpp`) & `--moe-cpu-cold`:** enforce `--moe-host-gb <= min(missing_gb, floor(ram_gb - max(12, ram_gb * 0.22)))` (`<= 4` on `16 GB`, `<= 14–16` on `32 GB`, never `> 44` on `64 GB`) across process-wide `HostPinBudget`. `--moe-cpu-cold auto|on|off` stays **strictly opt-in** (turns ON under `auto` only when measured CPU rate `>= 1.25×` PCIe BCS and format supports it; outside `ndiff = 0` on approximate arms).
 
-`src/qwen4_ngram.hpp` parses the LM4 v3 row-interleaved format. Bucket 0 is exact back-off with per-order lane sums and parent-order inheritance; nonzero buckets are exact top-n entries with no inheritance. `tok = -1` is a sentinel and must not become a generated token.
+## 4. Exact PLE ladder (`0` VRAM) & dead ends
 
-The migration rule matters: n-gram predictions affect the *input token path* into PLE. Any behavior change can change generated tokens, so compare full token streams, not only table hits.
+- **PLE tables (`src/qwen4_ngram.hpp`, warns on `RLIMIT_MEMLOCK` failure `#146`):** `ngram_lm4_row128.bin` `9.54 GiB` (`16–32 GB` RAM) · `ngram_int8_row128.bin` `19.37 GiB` (`32–48+ GB` RAM) · `ngram_bf16.bin` `38.15 GiB` lossless (`64+ GB` RAM or `--ngram-residency nvme`). Skip duplicate `ngram_embedding.safetensors` when external `--ngram-table` is set.
+- **Dead ends:** inclusive host MoE cache (`55%` vs `96%` coverage); direct Host-USM GPU reads (`-31%`); scalar `XeBit-v2` (`0/11` vs EXL3); 4b/5b spine; per-expert popularity bits; shared expert low-rank basis (`cos = 0`); count-pruned PLE (`+46.4%` Code KL); SLM LUT codecs; `2K` Qwen4 calibration; `EXL3 4.17` with `--moe-host-gb 14` on Pro B50 (use `16`).
 
-## CPU and live verification
-
-Relevant tests:
-
-- `tests/test_moe_residency_cpu.cpp` — cache replacement, waves, fences, global/per-layer/RRIP invariants;
-- `tests/test_moe_tiers_cpu.cpp` — tier metadata decoding;
-- `tests/test_moe_bucket_cpu.cpp` — expert bucket/layout helpers;
-- `tests/test_ple_simd_cpu.cpp` — SIMD/plain parity for the PLE lookup path;
-- `tests/test_w3a8_unpack_cpu.cpp` — packed weight bit order;
-- `tests/test_qwen4_ngram_geometry.cpp` and `tests/test_ngram_nvme_cpu.cpp` — LM4 layout/NVMe path;
-- `tests/test_i8_tiers_and_prefix.cpp` — INT8 tier/Hadamard and prefix interactions;
-- `tests/test_vram_reserve_cpu.cpp` — host/device reserve accounting.
-
-Always finish with:
-
-```bash
-python3 tests/audit_static.py
-python3 tests/test_kernel_manifest.py
-python3 tests/release_smoke_matrix.py --model <model-dir>
-```
-
-## PR evidence checklist
-
-1. Name the exact tier, tensor format, layout, rotation, scale shape, kernel, converter, and test changed.
-2. Include `tools/xe_census.py` before/after output for format or packaging changes.
-3. Separate disk bytes, resident weight VRAM, KV bytes, host pinned bytes, and NVMe bytes.
-4. Prove fail-closed behavior for missing tensors, malformed scales, unsupported tier combinations, and insufficient host memory.
-5. For cache/offload changes, report hit rate, eviction behavior, and end-to-end token equality/performance at decode and prefill sizes.
-6. For kernel changes, prove zero spills and kernel/C++ argument alignment.
-7. Do not use stale tier names from comments as user-facing documentation.
+**CPU tests:** `test_moe_residency_cpu`, `test_moe_tiers_cpu`, `test_exl3_dense_prefill_cpu`, `test_qwen4_lora_cpu`, `test_collapse_qwen4_moe_lora.py`, `test_qwen4_ngram_geometry`, `test_ngram_nvme_cpu`, `test_xe_census.py`, `test_mxfp4_census.py`, `test_gemma4_gptq_cpu.py`, plus **`xe-serve-contracts §8`**.

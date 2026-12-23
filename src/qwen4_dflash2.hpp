@@ -402,6 +402,11 @@ public:
                         bool enable_chain = false);
     ~Qwen4DFlash2Drafter();
 
+    // 1-fork tree proposal populated by propose_finish() (<0.3 us CPU)
+    int   tree_d0_r2_     = -1;
+    int   tree_d1_cond_   = -1;
+    float tree_d0_margin_ = 1.0f;
+
     const Q4DFlash2Config& cfg() const { return cfg_; }
     bool is_xedraft() const { return is_xedraft_; }
     bool is_xedraft_v2() const { return is_xedraft_ && xedraft_cfg_.format_version == 2; }
@@ -572,6 +577,9 @@ private:
     std::vector<uint8_t> fixed_mask_; // XE_DFLASH_TP=1 CompactInt8: [V] 1 = the id has a fixed row on some GPU
     bool use_i8_ = true;        // XE_DFLASH_BF16=1: BF16 GEMV projections (A/B reference)
     bool use_w4_ = false, head_w4_ = false, fused_head_ = false, small_xmx_ = false, host_sel_ = false;
+    // XE_DFLASH_L2_HEAD=1: XeDraft compact head as a 12,288-row static + 4,096-row LRU-ring INT4 g128
+    // shortlist (17 MiB) with fused top-16 merge/remap. Opt-in and approximate past the first 16 candidates.
+    bool l2_head_ = false;
     // XE_DFLASH_HEAD_INPLACE=1: the compact head's fixed rows are whole 16-row blocks of the target's INT8 lm_head,
     // read in place by q4df_i8_lm_head_inplace_m8 / _m16 (0 copied weight bytes); only the ring is copied.
     bool head_inplace_ = false;
@@ -640,5 +648,89 @@ private:
 
 static_assert(kQ4DraftMaxRows == Qwen4Engine::kMaxSingleVerifyM,
               "one drafter block must fit one single-pass target verify");
+
+// Fail-closed target compatibility gate (#184) for DFlash-2 and Glimpse/XeDraft drafters.
+// Validates drafter hidden_size, num_target_layers, vocab_size, and target_layer_ids against the loaded
+// target model geometry with an explicit diagnostic (e.g. Qwen4-35B H=2048/L=40 drafter passed to
+// Qwen3.8-Flash-Next 180B qwen4_exp H=2560/L=48), while allowing matching qwen4_exp drafters cleanly.
+inline void validate_qwen4_dflash2_target_compatibility(const JsonVal& root,
+                                                        const Q4DFlash2TargetGeometry& tc) {
+    if (root.type != JsonVal::Object) return;
+    const bool is_q4_exp = (tc.hidden_size == 2560 && tc.num_layers == 48);
+    const std::string target_desc =
+        "target hidden_size=" + std::to_string(tc.hidden_size) +
+        ", num_hidden_layers=" + std::to_string(tc.num_layers) +
+        ", vocab_size=" + std::to_string(tc.vocab_size) +
+        (is_q4_exp ? " (Qwen3.8-Flash-Next 180B / qwen4_exp)" : "");
+    auto fail_compat = [&](const std::string& detail, bool hint_35b_on_180b) {
+        std::string msg = "DFlash2 (Qwen4): incompatible drafter for target model (" + detail + "; " + target_desc + ").";
+        if (hint_35b_on_180b) {
+            msg += " A Qwen4-35B drafter (hidden_size=2048, num_target_layers=40) cannot attach to "
+                   "Qwen3.8-Flash-Next 180B (qwen4_exp, hidden_size=2560, num_hidden_layers=48); "
+                   "pass a matching qwen4_exp DFlash-2/Glimpse drafter or omit --dflash.";
+        }
+        msg += " (fail-closed)";
+        throw std::runtime_error(msg);
+    };
+
+    const int dh = (root.has("hidden_size") && root.at("hidden_size").type == JsonVal::Number)
+                       ? (int)root.at("hidden_size").as_int(-1) : -1;
+    const bool has_dc = root.has("dflash_config") && root.at("dflash_config").type == JsonVal::Object;
+    int d_nl = -1;
+    if (has_dc && root.at("dflash_config").has("num_target_layers") &&
+        root.at("dflash_config").at("num_target_layers").type == JsonVal::Number) {
+        d_nl = (int)root.at("dflash_config").at("num_target_layers").as_int(-1);
+    } else if (root.has("num_target_layers") && root.at("num_target_layers").type == JsonVal::Number) {
+        d_nl = (int)root.at("num_target_layers").as_int(-1);
+    }
+    const bool looks_35b_on_180b = is_q4_exp && (dh == 2048 || d_nl == 40);
+
+    if (dh >= 0 && dh != tc.hidden_size) {
+        fail_compat("drafter hidden_size=" + std::to_string(dh) + " != target hidden_size=" +
+                        std::to_string(tc.hidden_size),
+                    looks_35b_on_180b);
+    }
+    if (d_nl >= 0 && d_nl != tc.num_layers) {
+        fail_compat("drafter num_target_layers=" + std::to_string(d_nl) + " != target num_hidden_layers=" +
+                        std::to_string(tc.num_layers),
+                    looks_35b_on_180b);
+    }
+    if (root.has("vocab_size") && root.at("vocab_size").type == JsonVal::Number) {
+        const int dv = (int)root.at("vocab_size").as_int(-1);
+        if (dv >= 0 && dv != tc.vocab_size) {
+            fail_compat("drafter vocab_size=" + std::to_string(dv) + " != target vocab_size=" +
+                            std::to_string(tc.vocab_size),
+                        looks_35b_on_180b);
+        }
+    }
+    const JsonVal* taps = nullptr;
+    if (has_dc && root.at("dflash_config").has("target_layer_ids") &&
+        root.at("dflash_config").at("target_layer_ids").type == JsonVal::Array) {
+        taps = &root.at("dflash_config").at("target_layer_ids");
+    } else if (root.has("target_layer_ids") && root.at("target_layer_ids").type == JsonVal::Array) {
+        taps = &root.at("target_layer_ids");
+    }
+    if (taps != nullptr) {
+        if (taps->arr.empty()) {
+            fail_compat("drafter target_layer_ids is empty", false);
+        }
+        std::vector<int> seen;
+        seen.reserve(taps->arr.size());
+        for (const auto& v : taps->arr) {
+            if (v.type != JsonVal::Number) fail_compat("drafter target_layer_ids must be integers", false);
+            const int L = (int)v.as_int(-1);
+            if (L < 0 || L + 1 >= tc.num_layers) {
+                fail_compat("drafter tap layer_id=" + std::to_string(L) + " out of valid range [0.." +
+                                std::to_string(std::max(0, tc.num_layers - 2)) + "] for target num_hidden_layers=" +
+                                std::to_string(tc.num_layers),
+                            looks_35b_on_180b);
+            }
+            for (int prev : seen) {
+                if (prev == L) fail_compat("duplicate drafter tap layer_id=" + std::to_string(L), false);
+            }
+            seen.push_back(L);
+        }
+    }
+}
 
 } // namespace xe2

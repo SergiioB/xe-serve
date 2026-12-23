@@ -548,8 +548,8 @@ static void test_source_contracts() {
         CHECK(maincpp.find("XE_DSV41_EP") != std::string::npos && maincpp.find("XE_GLM5_EP") != std::string::npos,
               "CLI reads XE_DSV41_EP and XE_GLM5_EP");
         CHECK(maincpp.find("glm5_ep_parse_flag") != std::string::npos, "CLI resolves GLM-5.3 --ep/env via helper");
-        CHECK(maincpp.find("if (!dsv41_type && !glm5_type && !nemochonk_type)") != std::string::npos,
-              "--ep 2 accepted for DeepSeek-V4.1, GLM-5.3, and NemoChonk, fail-closed for other model types");
+        CHECK(maincpp.find("if (!dsv41_type && !glm5_type && !nemochonk_type && !qwen4_ep_ok)") != std::string::npos,
+              "--ep 2 accepted for DeepSeek-V4.1, GLM-5.3, NemoChonk, and Qwen4 MoE, fail-closed for other model types");
         CHECK(maincpp.find("dsv41_ep_validate") != std::string::npos && maincpp.find("po.ep = ep_size") != std::string::npos,
               "CLI validates topology and passes ep into the GLM-5.3 pipeline");
         CHECK(maincpp.find("Fail-closed: --ep 2 cannot combine with --pp-split") != std::string::npos &&

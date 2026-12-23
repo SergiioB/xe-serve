@@ -4,15 +4,20 @@
 #include "structured_output.hpp"
 
 #include "json_mini.hpp"
+#include "live_repo_bitmask.hpp"
 #include "sampler.hpp"
 #include "tokenizer.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <bitset>
 #include <cmath>
 #include <limits>
 #include <list>
+#include <filesystem>
+#include <functional>
+#include <optional>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -166,6 +171,16 @@ void check_schema(const JsonVal& schema, const JsonVal& root, std::set<const Jso
     for (const auto& [key, val] : schema.obj) {
         if (key == "title" || key == "description" || key == "$schema" || key == "$comment" ||
             key == "default" || key == "examples" || key == "const") continue;
+        if (key == "x-xe-live-path" || key == "x-xe-live-substring" || key == "x-xe-require-unique-close") {
+            if (val.type != JsonVal::Bool) bad_schema(key + " must be boolean");
+            continue;
+        }
+        if (key == "x-xe-line-window") {
+            if (val.type != JsonVal::Array || val.arr.size() != 2 ||
+                !val.arr[0].is_integral_number() || !val.arr[1].is_integral_number())
+                bad_schema("x-xe-line-window must be [start_line,end_line]");
+            continue;
+        }
         if (key == "type") {
             if (val.type == JsonVal::Array && !val.arr.empty()) {
                 for (const auto& t : val.arr) check_type(t);
@@ -247,6 +262,8 @@ public:
         std::vector<std::pair<int, uint8_t>> entries;
         // Dense: full vocabulary status mask (only for non-free-string states with >kSparseLimit allowed).
         std::vector<uint8_t> dense;
+        std::vector<uint32_t> packed;
+        std::vector<int> conditional;
     };
     static constexpr size_t kSparseLimit = 4096;
     static constexpr size_t kMaxCompactMasks = 4096;
@@ -341,9 +358,16 @@ private:
 };
 
 JsonGrammar::JsonGrammar(JsonVal s, bool object) : schema(std::move(s)), object_only(object) {
-    const int space = term({{9, 10}, {13, 13}, {32, 32}});
-    ws_ = node();
-    rules[ws_] = {{}, {space, ws_}};
+    // Bounded JSON whitespace (#297): allows compact JSON (""), a single inline space (" "),
+    // or a newline (\n / \r\n) followed by up to 16 spaces/tabs for pretty-printed output.
+    // Prevents unbounded ws* self-loops under response_format: json_schema.
+    const int sp = ch(' ');
+    const int opt_sp = node({{}, {sp}});
+    const int indent_ch = term({{9, 9}, {32, 32}});
+    int indent = node({{}});
+    for (int i = 0; i < 16; ++i) indent = node({{}, {indent_ch, indent}});
+    const int nl = node({{ch('\n')}, {ch('\r'), ch('\n')}});
+    ws_ = node({{}, {sp}, {opt_sp, nl, indent}});
     const int hex = term({{'0', '9'}, {'a', 'f'}, {'A', 'F'}});
     const int cont = term({{0x80, 0xbf}});
     string_plain = term({{32, 33}, {35, 91}, {93, 127}});
@@ -504,13 +528,15 @@ public:
     std::vector<Edge> edges;
     std::vector<std::string> raw_tokens;
     std::vector<uint8_t> string_body_mask;
+    std::vector<uint32_t> string_body_words;
     std::vector<int> non_string_body_ids;
     std::vector<std::pair<int, std::string>> closing_strings;
     std::vector<std::pair<int, std::string>> reasoning_tails;
     std::unordered_map<int, std::string_view> reasoning_tail_by_id;
 
     explicit StructuredVocabulary(const Tokenizer& tok)
-        : raw_tokens(tok.vocab_size()), string_body_mask(tok.vocab_size()) {
+        : raw_tokens(tok.vocab_size()), string_body_mask(tok.vocab_size()),
+          string_body_words((tok.vocab_size() + 31) / 32, 0) {
         non_string_body_ids.reserve(tok.vocab_size() / 4);
         for (int i = 0; i < (int)tok.vocab_size(); ++i) {
             if (tok.is_special_token(i)) {
@@ -529,6 +555,7 @@ public:
             const int end_of_string = string_token_end(bytes);
             if (end_of_string == 0) {
                 string_body_mask[i] = 1;
+                string_body_words[i >> 5] |= 1u << (i & 31);
             } else {
                 non_string_body_ids.push_back(i);
                 if (end_of_string > 0) closing_strings.emplace_back(i, bytes.substr(end_of_string));
@@ -701,15 +728,24 @@ std::shared_ptr<const JsonGrammar::CachedMask> JsonGrammar::candidates_locked(
         }
     }
     if (is_dense) {
-        if (vc.dense_mask_count >= kMaxDenseMasks) {
-            for (auto it = vc.mask_cache.begin(); it != vc.mask_cache.end();) {
-                if (it->second->kind == CachedMask::Kind::Dense) it = vc.mask_cache.erase(it);
-                else ++it;
+        size_t dense_total = 0;
+        for (const auto& cache : vocab_caches_) dense_total += cache.dense_mask_count;
+        if (dense_total >= kMaxDenseMasks) {
+            for (auto& cache : vocab_caches_) {
+                for (auto it = cache.mask_cache.begin(); it != cache.mask_cache.end();) {
+                    if (it->second->kind == CachedMask::Kind::Dense) it = cache.mask_cache.erase(it);
+                    else ++it;
+                }
+                cache.dense_mask_count = 0;
             }
-            vc.dense_mask_count = 0;
         }
         entry->kind = CachedMask::Kind::Dense;
         entry->dense = std::move(dense);
+        entry->packed.resize((entry->dense.size() + 31) / 32);
+        for (int id = 0; id < (int)entry->dense.size(); ++id) {
+            if (entry->dense[id] == 1) entry->packed[id >> 5] |= 1u << (id & 31);
+            if (entry->dense[id] == 2) entry->conditional.push_back(id);
+        }
         ++vc.dense_mask_count;
     } else {
         entry->kind = CachedMask::Kind::Sparse;
@@ -783,6 +819,523 @@ StructuredGrammarStats JsonGrammar::cache_stats() const {
     return {dfa_.size(), masks, mask_hits_, mask_misses_};
 }
 
+
+// ============================================================================
+// Live-repository constrained string integration
+// ============================================================================
+
+struct LiveFieldConstraint {
+    bool path = false;
+    bool substring = false;
+    bool require_unique_close = false;
+    m5::XeLineWindow window{};
+    bool annotated() const noexcept { return path || substring; }
+};
+
+struct LiveSchemaInfo {
+    bool uses = false;
+    LiveFieldConstraint root;
+    std::unordered_map<std::string, LiveFieldConstraint> fields;
+};
+
+inline bool live_annotation_bool(const JsonVal& schema, const char* key, bool& present) {
+    present = schema.has(key);
+    if (!present) return false;
+    const auto& v = schema.at(key);
+    if (v.type != JsonVal::Bool) bad_schema(std::string(key) + " must be boolean");
+    return v.b;
+}
+
+inline m5::XeLineWindow live_annotation_window(const JsonVal& schema) {
+    m5::XeLineWindow out;
+    if (!schema.has("x-xe-line-window")) return out;
+    const auto& v = schema.at("x-xe-line-window");
+    if (v.type != JsonVal::Array || v.arr.size() != 2 ||
+        !v.arr[0].is_integral_number() || !v.arr[1].is_integral_number()) {
+        bad_schema("x-xe-line-window must be [start_line,end_line]");
+    }
+    const int64_t a = v.arr[0].i64, b = v.arr[1].i64;
+    if (a < 1 || b < a || b > std::numeric_limits<uint32_t>::max()) {
+        bad_schema("x-xe-line-window must be a positive nondecreasing uint32 range");
+    }
+    out.start_line = static_cast<uint32_t>(a);
+    out.end_line = static_cast<uint32_t>(b);
+    return out;
+}
+
+inline bool schema_has_live_annotation_recursive(const JsonVal& v, size_t depth = 0) {
+    if (depth > 64) bad_schema("live-repository annotation search is too deep");
+    if (v.type == JsonVal::Object) {
+        for (const auto& [key, child] : v.obj) {
+            if (key == "x-xe-live-path" || key == "x-xe-live-substring" ||
+                key == "x-xe-require-unique-close" || key == "x-xe-line-window") return true;
+            if (schema_has_live_annotation_recursive(child, depth + 1)) return true;
+        }
+    } else if (v.type == JsonVal::Array) {
+        for (const auto& child : v.arr)
+            if (schema_has_live_annotation_recursive(child, depth + 1)) return true;
+    }
+    return false;
+}
+
+inline bool schema_type_is_string(const JsonVal& schema) {
+    return schema.has("type") && schema.at("type").type == JsonVal::String && schema.at("type").str == "string";
+}
+
+inline LiveSchemaInfo analyze_live_schema(const JsonVal& schema) {
+    LiveSchemaInfo info;
+    if (!schema_has_live_annotation_recursive(schema)) return info;
+    std::set<const JsonVal*> supported;
+    const auto read_field = [&](const JsonVal& node) {
+        LiveFieldConstraint f;
+        bool present = false;
+        f.path = live_annotation_bool(node, "x-xe-live-path", present);
+        f.substring = live_annotation_bool(node, "x-xe-live-substring", present);
+        f.require_unique_close = live_annotation_bool(node, "x-xe-require-unique-close", present);
+        f.window = live_annotation_window(node);
+        if (f.path && f.substring) bad_schema("x-xe-live-path and x-xe-live-substring are mutually exclusive");
+        if ((f.require_unique_close || f.window.active()) && !f.substring)
+            bad_schema("unique-close and line-window annotations require x-xe-live-substring");
+        if (f.annotated() && !schema_type_is_string(node))
+            bad_schema("live-repository annotations are supported only on type:string schemas");
+        return f;
+    };
+
+    if (schema_type_is_string(schema)) {
+        info.root = read_field(schema);
+        if (info.root.annotated()) supported.insert(&schema);
+    } else if (schema.has("type") && schema.at("type").type == JsonVal::String && schema.at("type").str == "object" &&
+               schema.has("properties")) {
+        for (const auto& [name, child] : schema.at("properties").obj) {
+            auto f = read_field(child);
+            if (!f.annotated()) continue;
+            supported.insert(&child);
+            info.fields.emplace(name, f);
+        }
+    }
+
+    std::function<void(const JsonVal&, size_t)> validate_placement = [&](const JsonVal& node, size_t depth) {
+        if (depth > 64) bad_schema("live-repository annotation placement is too deep");
+        if (node.type == JsonVal::Object) {
+            const auto true_flag = [&](const char* key) {
+                return node.has(key) && node.at(key).type == JsonVal::Bool && node.at(key).b;
+            };
+            const bool annotated = true_flag("x-xe-live-path") || true_flag("x-xe-live-substring") ||
+                                   true_flag("x-xe-require-unique-close") || node.has("x-xe-line-window");
+            if (annotated && !supported.contains(&node)) {
+                bad_schema("live-repository annotations must be on the root string or direct object string properties");
+            }
+            for (const auto& [_, child] : node.obj) validate_placement(child, depth + 1);
+        } else if (node.type == JsonVal::Array) {
+            for (const auto& child : node.arr) validate_placement(child, depth + 1);
+        }
+    };
+    validate_placement(schema, 0);
+
+    info.uses = info.root.annotated() || !info.fields.empty();
+    if (!info.uses) return info;
+    if (info.root.substring) bad_schema("x-xe-live-substring on a root string has no sibling live path field");
+
+    std::optional<std::string> path_key;
+    for (const auto& [name, f] : info.fields) {
+        if (f.path) {
+            if (path_key) bad_schema("exactly one x-xe-live-path string property is supported per schema");
+            path_key = name;
+        }
+    }
+    const bool path_required = schema.has("required") &&
+        std::ranges::any_of(schema.at("required").arr, [&](const JsonVal& v) {
+            return v.type == JsonVal::String && path_key && v.str == *path_key;
+        });
+    for (const auto& [name, f] : info.fields) {
+        if (!f.substring) continue;
+        if (!path_key) bad_schema("x-xe-live-substring requires a sibling x-xe-live-path string property");
+        if (!path_required) bad_schema("the x-xe-live-path property must be required when x-xe-live-substring is used");
+        // compile() emits object properties in lexicographic order. Requiring the path
+        // first makes target activation deterministic instead of silently unconstrained.
+        if (!(*path_key < name)) {
+            bad_schema("the x-xe-live-path property must sort before every x-xe-live-substring property");
+        }
+    }
+    return info;
+}
+
+inline std::string decode_json_key_bytes(std::string_view encoded) {
+    std::string out;
+    const auto hex = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < encoded.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(encoded[i]);
+        if (c != '\\') {
+            out.push_back(static_cast<char>(c));
+            continue;
+        }
+        if (++i >= encoded.size()) throw std::runtime_error("truncated JSON key escape");
+        const char e = encoded[i];
+        switch (e) {
+            case '"': out.push_back('"'); break;
+            case '\\': out.push_back('\\'); break;
+            case '/': out.push_back('/'); break;
+            case 'b': out.push_back('\b'); break;
+            case 'f': out.push_back('\f'); break;
+            case 'n': out.push_back('\n'); break;
+            case 'r': out.push_back('\r'); break;
+            case 't': out.push_back('\t'); break;
+            case 'u': {
+                if (i + 4 >= encoded.size()) throw std::runtime_error("truncated JSON key unicode escape");
+                uint32_t cp = 0;
+                for (int k = 0; k < 4; ++k) {
+                    const int h = hex(encoded[++i]);
+                    if (h < 0) throw std::runtime_error("invalid JSON key unicode escape");
+                    cp = (cp << 4) | static_cast<uint32_t>(h);
+                }
+                if (cp >= 0xD800 && cp <= 0xDBFF && i + 6 < encoded.size() && encoded[i + 1] == '\\' && encoded[i + 2] == 'u') {
+                    uint32_t lo = 0;
+                    bool ok = true;
+                    for (int k = 0; k < 4; ++k) {
+                        const int h = hex(encoded[i + 3 + k]);
+                        if (h < 0) { ok = false; break; }
+                        lo = (lo << 4) | static_cast<uint32_t>(h);
+                    }
+                    if (ok && lo >= 0xDC00 && lo <= 0xDFFF) {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        i += 6;
+                    }
+                }
+                json_append_utf8(out, cp);
+                break;
+            }
+            default: throw std::runtime_error("invalid JSON key escape");
+        }
+    }
+    return out;
+}
+
+inline std::vector<std::string> scan_live_repo_paths(const std::filesystem::path& root) {
+    struct Item { std::filesystem::path abs; std::string rel; unsigned depth; };
+    std::vector<Item> stack{{root, "", 0}};
+    std::vector<std::string> paths;
+    size_t visited = 0;
+    while (!stack.empty()) {
+        auto item = std::move(stack.back());
+        stack.pop_back();
+        if (++visited > 20000 || item.depth > 32) break;
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(item.abs, std::filesystem::directory_options::skip_permission_denied, ec), end;
+             !ec && it != end; it.increment(ec)) {
+            const auto& entry = *it;
+            std::error_code sec;
+            if (entry.is_symlink(sec) || sec) continue;
+            const std::string name = entry.path().filename().string();
+            const std::string rel = item.rel.empty() ? name : item.rel + "/" + name;
+            if (name == ".git") continue;
+            if (entry.is_directory(sec) && !sec) {
+                stack.push_back({entry.path(), rel, item.depth + 1});
+            } else if (entry.is_regular_file(sec) && !sec &&
+                       !m5::forbidden_repo_component_or_secret(std::filesystem::path(rel), false)) {
+                paths.push_back(rel);
+            }
+        }
+    }
+    std::sort(paths.begin(), paths.end());
+    paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
+    return paths;
+}
+
+class LiveRepoConstraintRuntimeImpl final : public LiveRepoConstraintRuntime {
+public:
+    LiveRepoConstraintRuntimeImpl(const Tokenizer& tokenizer, const std::string& root)
+        : gate(root),
+          vocab(m5::TargetVocabIndex::build(tokenizer)),
+          paths(m5::LiveRepoPathIndex::build(scan_live_repo_paths(gate.root()))),
+          cache(gate, vocab, {}, 256ull * 1024ull * 1024ull, 4ull * 1024ull * 1024ull, 1) {}
+
+    // Path inventory is refreshed once per structured request. Existing requests keep
+    // their immutable shared snapshot; a replacement or deletion can only fail closed
+    // later because every file read is independently descriptor-confined and fingerprinted.
+    void refresh_paths() {
+        auto fresh = m5::LiveRepoPathIndex::build(scan_live_repo_paths(gate.root()));
+        std::lock_guard<std::mutex> lock(paths_mu);
+        if (fresh->paths != paths->paths) paths = std::move(fresh);
+    }
+
+    std::shared_ptr<const m5::LiveRepoPathIndex> current_paths() const {
+        std::lock_guard<std::mutex> lock(paths_mu);
+        return paths;
+    }
+
+    m5::RepoGroundingRoot gate;
+    std::shared_ptr<m5::TargetVocabIndex> vocab;
+    mutable std::mutex paths_mu;
+    std::shared_ptr<m5::LiveRepoPathIndex> paths;
+    m5::RepoIndexCache cache;
+};
+
+struct LiveController {
+    struct Frame {
+        char kind = '{';
+        int phase = 0; // object: key,colon,value,comma; array: value,comma
+    };
+
+    enum class DelegateKind : uint8_t { None, Path, Substring };
+
+    LiveSchemaInfo info;
+    std::shared_ptr<LiveRepoConstraintRuntimeImpl> runtime;
+    const JsonGrammar* grammar = nullptr;
+    std::vector<Frame> frames;
+    bool in_string = false;
+    bool string_escape = false;
+    bool string_is_key = false;
+    bool root_value_started = false;
+    std::string encoded_key;
+    std::string current_key;
+    std::string active_key;
+    DelegateKind active = DelegateKind::None;
+    std::unique_ptr<m5::RepoPathMasker> path_masker;
+    std::unique_ptr<m5::TargetSubstringMasker> substring_masker;
+    std::string selected_path;
+    std::optional<m5::RepoIndexKey> selected_path_key;
+
+    LiveController() = default;
+    LiveController(LiveSchemaInfo schema_info, std::shared_ptr<LiveRepoConstraintRuntimeImpl> rt,
+                   const JsonGrammar* g)
+        : info(std::move(schema_info)), runtime(std::move(rt)), grammar(g) {}
+    LiveController(const LiveController& other)
+        : info(other.info), runtime(other.runtime), grammar(other.grammar), frames(other.frames),
+          in_string(other.in_string), string_escape(other.string_escape), string_is_key(other.string_is_key),
+          root_value_started(other.root_value_started),
+          encoded_key(other.encoded_key), current_key(other.current_key), active_key(other.active_key),
+          active(other.active), selected_path(other.selected_path), selected_path_key(other.selected_path_key) {
+        if (other.path_masker) path_masker = std::make_unique<m5::RepoPathMasker>(*other.path_masker);
+        if (other.substring_masker) substring_masker = std::make_unique<m5::TargetSubstringMasker>(*other.substring_masker);
+    }
+    LiveController& operator=(const LiveController& other) {
+        if (this == &other) return *this;
+        info = other.info;
+        runtime = other.runtime;
+        grammar = other.grammar;
+        frames = other.frames;
+        in_string = other.in_string;
+        string_escape = other.string_escape;
+        string_is_key = other.string_is_key;
+        root_value_started = other.root_value_started;
+        encoded_key = other.encoded_key;
+        current_key = other.current_key;
+        active_key = other.active_key;
+        active = other.active;
+        selected_path = other.selected_path;
+        selected_path_key = other.selected_path_key;
+        path_masker.reset();
+        substring_masker.reset();
+        if (other.path_masker) path_masker = std::make_unique<m5::RepoPathMasker>(*other.path_masker);
+        if (other.substring_masker) substring_masker = std::make_unique<m5::TargetSubstringMasker>(*other.substring_masker);
+        return *this;
+    }
+
+    const LiveFieldConstraint* constraint_for_key(const std::string& key) const {
+        const auto it = info.fields.find(key);
+        return it == info.fields.end() ? nullptr : &it->second;
+    }
+
+    void finish_value() {
+        if (frames.empty()) return;
+        if (frames.back().kind == '{') frames.back().phase = 3;
+        else frames.back().phase = 1;
+    }
+
+    bool at_constrained_value_start() const {
+        if (active != DelegateKind::None || in_string) return false;
+        if (frames.empty()) return info.root.annotated() && !root_value_started;
+        if (frames.size() != 1 || frames.back().kind != '{' || frames.back().phase != 2) return false;
+        const auto* f = constraint_for_key(current_key);
+        return f && f->annotated();
+    }
+
+    // Consumes plain outer JSON bytes until the end or until a constrained string opens.
+    // The returned count includes the opening quote when entry is true; content bytes are left to the delegate.
+    std::pair<size_t, bool> scan_until_entry(std::string_view bytes) {
+        for (size_t i = 0; i < bytes.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(bytes[i]);
+            if (in_string) {
+                if (string_escape) {
+                    if (string_is_key) encoded_key.push_back(static_cast<char>(c));
+                    string_escape = false;
+                } else if (c == '\\') {
+                    if (string_is_key) encoded_key.push_back(static_cast<char>(c));
+                    string_escape = true;
+                } else if (c == '"') {
+                    in_string = false;
+                    if (string_is_key) {
+                        current_key = decode_json_key_bytes(encoded_key);
+                        if (!frames.empty() && frames.back().kind == '{') frames.back().phase = 1;
+                    } else {
+                        finish_value();
+                    }
+                } else if (string_is_key) {
+                    encoded_key.push_back(static_cast<char>(c));
+                }
+                continue;
+            }
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+            if (c == '"') {
+                const bool object_key = !frames.empty() && frames.back().kind == '{' && frames.back().phase == 0;
+                string_is_key = object_key;
+                encoded_key.clear();
+                if (!object_key) {
+                    bool constrained = false;
+                    if (frames.empty()) constrained = info.root.annotated() && !root_value_started;
+                    else if (frames.size() == 1 && frames.back().kind == '{' && frames.back().phase == 2) {
+                        const auto* f = constraint_for_key(current_key);
+                        constrained = f && f->annotated();
+                    }
+                    if (constrained) {
+                        if (frames.empty()) root_value_started = true;
+                        active_key = frames.empty() ? std::string() : current_key;
+                        in_string = true;
+                        string_escape = false;
+                        return {i + 1, true};
+                    }
+                }
+                in_string = true;
+                string_escape = false;
+                continue;
+            }
+            if (c == '{' || c == '[') {
+                frames.push_back({static_cast<char>(c), 0});
+                continue;
+            }
+            if (c == '}' || c == ']') {
+                if (!frames.empty()) frames.pop_back();
+                finish_value();
+                continue;
+            }
+            if (c == ':' && !frames.empty() && frames.back().kind == '{') {
+                frames.back().phase = 2;
+                continue;
+            }
+            if (c == ',' && !frames.empty()) {
+                frames.back().phase = 0;
+                continue;
+            }
+        }
+        return {bytes.size(), false};
+    }
+
+    m5::OuterFollowMask outer_follow_for(int grammar_start, const std::string& outer_bytes,
+                                         const std::string& committed_text) const {
+        const int after_open = grammar->consume(grammar_start, outer_bytes);
+        if (after_open < 0) throw std::runtime_error("live-repository opening quote is not grammar-valid");
+        const std::string text_at_open = committed_text + outer_bytes;
+        const JsonGrammar* g = grammar;
+        return runtime->vocab->build_outer_follow_mask([g, after_open, text_at_open](std::string_view suffix) {
+            std::string close;
+            close.reserve(suffix.size() + 1);
+            close.push_back('"');
+            close.append(suffix);
+            const int next = g->consume(after_open, close);
+            if (next < 0) return false;
+            const auto flags = g->state_flags(next);
+            return !flags.accepting || g->documents_match(text_at_open + close);
+        });
+    }
+
+    void activate(const std::string& key, int grammar_start, const std::string& outer_bytes,
+                  const std::string& committed_text) {
+        const LiveFieldConstraint* f = nullptr;
+        if (frames.empty()) f = &info.root;
+        else {
+            const auto it = info.fields.find(key);
+            if (it != info.fields.end()) f = &it->second;
+        }
+        if (!f || !f->annotated()) throw std::runtime_error("live-repository activation without annotation");
+        auto outer = outer_follow_for(grammar_start, outer_bytes, committed_text);
+        if (f->path) {
+            path_masker = std::make_unique<m5::RepoPathMasker>(runtime->current_paths(), runtime->vocab, std::move(outer));
+            active = DelegateKind::Path;
+            return;
+        }
+        if (selected_path.empty()) throw std::runtime_error("live substring target has no captured repository path");
+        std::shared_ptr<const m5::LiveFileSamIndex> sam;
+        if (selected_path_key) sam = runtime->cache.wait_ready(*selected_path_key, std::chrono::milliseconds(2));
+        if (!sam) sam = runtime->cache.get_or_build(selected_path, f->window);
+        m5::TargetSubstringOptions opts;
+        opts.require_unique_close = f->require_unique_close;
+        opts.terminal_policy = m5::UniqueCloseTerminalPolicy::FailClosed;
+        substring_masker = std::make_unique<m5::TargetSubstringMasker>(sam, std::move(outer), 1, opts);
+        active = DelegateKind::Substring;
+    }
+
+    bool delegate_closed() const noexcept {
+        if (active == DelegateKind::Path) return path_masker && path_masker->closed();
+        if (active == DelegateKind::Substring) return substring_masker && substring_masker->closed();
+        return false;
+    }
+
+    std::string delegate_suffix() const {
+        if (active == DelegateKind::Path && path_masker) return path_masker->outer_suffix_emitted();
+        if (active == DelegateKind::Substring && substring_masker) return substring_masker->outer_suffix_emitted();
+        return {};
+    }
+
+    bool accept_delegate_bytes(std::string_view bytes) {
+        if (active == DelegateKind::Path) return path_masker && path_masker->accept_bytes(bytes);
+        if (active == DelegateKind::Substring) return substring_masker && substring_masker->accept_bytes(bytes);
+        return false;
+    }
+
+    // Transactionally consume one tokenizer fragment. Controlled string content is removed
+    // from outer_bytes; opening/closing quotes and ordinary JSON syntax remain in exact order.
+    bool process_token(std::string_view bytes, std::string& outer_bytes,
+                       int grammar_start, const std::string& committed_text) {
+        size_t pos = 0;
+        while (pos < bytes.size()) {
+            if (active != DelegateKind::None) {
+                const std::string_view rem = bytes.substr(pos);
+                if (!accept_delegate_bytes(rem)) return false;
+                if (!delegate_closed()) return true;
+                const std::string suffix = delegate_suffix();
+                const size_t through_quote = rem.size() - suffix.size();
+                if (through_quote == 0) return false;
+                pos += through_quote;
+                outer_bytes.push_back('"');
+                if (active == DelegateKind::Path && path_masker) {
+                    selected_path = path_masker->raw_path_emitted();
+                    try {
+                        selected_path_key = runtime->cache.prefetch_async(selected_path);
+                    } catch (...) {
+                        return false;
+                    }
+                }
+                active = DelegateKind::None;
+                path_masker.reset();
+                substring_masker.reset();
+                in_string = false;
+                finish_value();
+                continue;
+            }
+            const auto [n, entry] = scan_until_entry(bytes.substr(pos));
+            if (n == 0) return false;
+            const size_t scan_pos = pos;
+            outer_bytes.append(bytes.substr(pos, n));
+            pos += n;
+            if (entry) {
+                try {
+                    activate(active_key, grammar_start, outer_bytes, committed_text);
+                } catch (...) {
+                    return false;
+                }
+            }
+            if (pos == scan_pos) return false;
+        }
+        return true;
+    }
+};
+
+
 struct StructuredOutput::State {
     std::shared_ptr<const JsonGrammar> owner;
     const JsonGrammar& grammar;
@@ -795,13 +1348,56 @@ struct StructuredOutput::State {
     std::string text;
     mutable std::string status2_scratch_;
     int current;
+    std::shared_ptr<LiveRepoConstraintRuntimeImpl> live_runtime;
+    std::unique_ptr<LiveController> live;
+    std::vector<uint32_t> gpu_base, gpu_words;
+    // A resolved base belongs to one prefix on this request, not merely to its syntax DFA state:
+    // text-dependent schema validation and reasoning suffixes make the same DFA prefix-specific.
+    int gpu_base_vocab = -1;
+    bool gpu_done = false;
+    std::string gpu_joined;
 
     State(std::shared_ptr<const JsonGrammar> g, const Tokenizer& t, std::shared_ptr<const StructuredVocabulary> v,
-          bool think, std::string_view end, int start)
+          bool think, std::string_view end, int start, std::shared_ptr<LiveRepoConstraintRuntime> live_repo)
         : owner(std::move(g)), grammar(*owner), tok(t),
           vocabulary(v ? std::move(v) : build_structured_vocabulary(t)),
           thinking(think), thinking_start(start), delimiter(end),
-          current(grammar.initial_state()) {}
+          current(grammar.initial_state()),
+          gpu_base((vocabulary->raw_tokens.size() + 31) / 32),
+          gpu_words((vocabulary->raw_tokens.size() + 31) / 32) {
+        const LiveSchemaInfo live_info = analyze_live_schema(grammar.schema);
+        if (!live_info.uses) return;
+        live_runtime = std::dynamic_pointer_cast<LiveRepoConstraintRuntimeImpl>(live_repo);
+        if (!live_runtime) {
+            throw std::invalid_argument(
+                "response_format uses live-repository annotations but --repo-grounding-root is disabled");
+        }
+        live_runtime->refresh_paths();
+        live = std::make_unique<LiveController>(live_info, live_runtime, &grammar);
+    }
+
+    bool live_boundary_allows(int token) const {
+        if (!live || token < 0 || token >= static_cast<int>(vocabulary->raw_tokens.size())) return true;
+        try {
+            LiveController probe(*live);
+            std::string outer;
+            return probe.process_token(vocabulary->raw_tokens[token], outer, current, text);
+        } catch (...) {
+            return false;
+        }
+    }
+
+    void apply_live_boundary(float* logits, int size) {
+        if (!live || !live->at_constrained_value_start()) return;
+        constexpr float blocked = -std::numeric_limits<float>::infinity();
+        bool any = false;
+        for (int id = 0; id < size; ++id) {
+            if (!std::isfinite(logits[id])) continue;
+            if (!live_boundary_allows(id)) logits[id] = blocked;
+            else any = true;
+        }
+        if (!any) throw std::runtime_error("no valid token can enter the live-repository constrained string");
+    }
 
     bool status2_matches(int token, std::unordered_map<std::string_view, bool>& memo) const {
         const std::string_view trimmed = trim_json_ws_right(vocabulary->raw_tokens[token]);
@@ -821,6 +1417,9 @@ struct StructuredOutput::State {
     // The single token mask() leaves finite in this state when it is not EOS, else -1. Mirrors mask() line by
     // line for a logits row of at least vocabulary size.
     int forced_token(const std::set<int>& eos) {
+        // Dynamic file-content constraints are intentionally outside Agentic Turbo's
+        // static forced-summary proof. Disable jump-forward rather than approximate it.
+        if (live) return -1;
         if (thinking || thinking_start >= 0) return -1;
         const auto flags = grammar.state_flags(current);
         const bool done = flags.accepting && grammar.documents_match(text);
@@ -927,25 +1526,41 @@ std::shared_ptr<const StructuredVocabulary> build_structured_vocabulary(const To
     return std::make_shared<const StructuredVocabulary>(tokenizer);
 }
 
+std::shared_ptr<LiveRepoConstraintRuntime> create_live_repo_runtime(const Tokenizer& tokenizer,
+                                                                    const std::string& root) {
+    return std::make_shared<LiveRepoConstraintRuntimeImpl>(tokenizer, root);
+}
+
 StructuredOutput::StructuredOutput(const StructuredConstraintSpec& spec, const Tokenizer& tokenizer,
                                    std::shared_ptr<const StructuredVocabulary> vocab, bool thinking,
-                                   std::string_view thinking_end, int thinking_start)
-    : state_(std::make_unique<State>(spec.grammar, tokenizer, std::move(vocab), thinking, thinking_end, thinking_start)) {}
+                                   std::string_view thinking_end, int thinking_start,
+                                   std::shared_ptr<LiveRepoConstraintRuntime> live_repo)
+    : state_(std::make_unique<State>(spec.grammar, tokenizer, std::move(vocab), thinking, thinking_end, thinking_start,
+                                     std::move(live_repo))) {}
 StructuredOutput::~StructuredOutput() = default;
 
 // The DFA and mask caches only grow or are recomputed, so they stay valid across a restore.
 StructuredOutput::Checkpoint StructuredOutput::save_state() const {
     const auto& s = *state_;
-    return {s.thinking, s.thinking_start, s.current, s.pending, s.text};
+    Checkpoint out{s.thinking, s.thinking_start, s.current, s.pending, s.text, nullptr};
+    if (s.live) out.live_state = std::make_shared<LiveController>(*s.live);
+    return out;
 }
 
 void StructuredOutput::restore_state(const Checkpoint& checkpoint) {
     auto& s = *state_;
+    s.gpu_base_vocab = -1;
     s.thinking = checkpoint.thinking;
     s.thinking_start = checkpoint.thinking_start;
     s.current = checkpoint.current;
     s.pending = checkpoint.pending;
     s.text = checkpoint.text;
+    if (checkpoint.live_state && s.live) {
+        const auto* copy = static_cast<const LiveController*>(checkpoint.live_state.get());
+        *s.live = *copy;
+    } else if (s.live) {
+        s.live = std::make_unique<LiveController>(s.live->info, s.live_runtime, &s.grammar);
+    }
 }
 
 bool StructuredOutput::complete() const {
@@ -982,16 +1597,35 @@ bool StructuredOutput::thinking_topk_unblocked(const float* vals, const int* ids
 
 bool StructuredOutput::prefix_is_valid(std::string_view bytes) {
     auto& s = *state_;
-    const int next = s.grammar.consume(s.current, bytes);
+    std::string grammar_bytes(bytes);
+    std::string full_text = s.text + std::string(bytes);
+    if (s.live) {
+        LiveController probe(*s.live);
+        std::string outer;
+        if (!probe.process_token(bytes, outer, s.current, s.text)) return false;
+        grammar_bytes = std::move(outer);
+        full_text = s.text + std::string(bytes);
+    }
+    const int next = s.grammar.consume(s.current, grammar_bytes);
     if (next < 0) return false;
     const auto flags = s.grammar.state_flags(next);
-    return !flags.accepting || !flags.single_stack ||
-           s.grammar.documents_match(s.text + std::string(bytes));
+    return !flags.accepting || !flags.single_stack || s.grammar.documents_match(full_text);
 }
 
 void StructuredOutput::mask(float* logits, int size, const std::set<int>& eos) {
     auto& s = *state_;
     constexpr float blocked = -std::numeric_limits<float>::infinity();
+    if (s.live && s.live->active != LiveController::DelegateKind::None) {
+        const auto mv = prepare_gpu_bitmask(eos, -1, size);
+        if (mv.kind == GrammarGpuMaskView::Kind::Passthrough) return;
+        for (int id = 0; id < size; ++id) {
+            const bool allow = mv.kind == GrammarGpuMaskView::Kind::ForcedSingle
+                                   ? id == mv.forced_token_id
+                                   : (mv.bitmask_words && (mv.bitmask_words[id >> 5] & (1u << (id & 31))));
+            if (!allow) logits[id] = blocked;
+        }
+        return;
+    }
     if (s.thinking) {
         for (int id : eos) if (id >= 0 && id < size) logits[id] = blocked;
         // A token can finish the reasoning tag and start the answer at once.
@@ -1052,6 +1686,7 @@ void StructuredOutput::mask(float* logits, int size, const std::set<int>& eos) {
             }
         }
         if (!any_valid) throw std::runtime_error("no valid token can continue the structured response");
+        s.apply_live_boundary(logits, size);
         return;
     } else if (cm->kind == JsonGrammar::CachedMask::Kind::FreeString) {
         const float ts_logit = (s.thinking_start >= 0 && s.thinking_start < known)
@@ -1088,10 +1723,114 @@ void StructuredOutput::mask(float* logits, int size, const std::set<int>& eos) {
     if (!done) for (int i : eos) if (i >= 0 && i < size) logits[i] = blocked;
     if (std::none_of(logits, logits + size, [](float v) { return std::isfinite(v); }))
         throw std::runtime_error("no valid token can continue the structured response");
+    s.apply_live_boundary(logits, size);
+}
+
+GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(int suppressed) {
+    if (state_->thinking) return {GrammarGpuMaskView::Kind::Passthrough, -1, suppressed};
+    return prepare_gpu_bitmask(std::set<int>{}, suppressed);
+}
+
+GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(const std::set<int>& eos, int suppressed, int vocab_size) {
+    using Kind = GrammarGpuMaskView::Kind;
+    auto& s = *state_;
+    if (s.live && s.live->active != LiveController::DelegateKind::None) {
+        if (s.live->active == LiveController::DelegateKind::Path)
+            return s.live->path_masker->prepare_gpu_bitmask(eos, suppressed, vocab_size);
+        return s.live->substring_masker->prepare_gpu_bitmask(eos, suppressed, vocab_size);
+    }
+    const int V = vocab_size > 0 ? vocab_size : (int)s.vocabulary->raw_tokens.size();
+    const size_t words = (static_cast<size_t>(V) + 31) / 32;
+    const auto put = [V](auto& dst, int id, bool allow) {
+        if (id < 0 || id >= V) return;
+        const uint32_t bit = 1u << (id & 31);
+        if (allow) dst[id >> 5] |= bit;
+        else dst[id >> 5] &= ~bit;
+    };
+    if (s.gpu_base_vocab != V) {
+        s.gpu_base_vocab = -1;
+        s.gpu_base.assign(words, s.thinking ? ~0u : 0u);
+        s.gpu_done = false;
+        if (s.thinking) {
+            for (const auto& [id, bytes] : s.vocabulary->reasoning_tails) {
+                if (id >= V) continue;
+                std::string_view span = bytes;
+                if (!s.pending.empty()) {
+                    s.gpu_joined.assign(s.pending).append(bytes);
+                    span = s.gpu_joined;
+                }
+                const auto end = span.find(s.delimiter);
+                if (end != std::string_view::npos && !prefix_is_valid(span.substr(end + s.delimiter.size())))
+                    put(s.gpu_base, id, false);
+            }
+        } else {
+            const auto flags = s.grammar.state_flags(s.current);
+            s.gpu_done = flags.accepting && s.grammar.documents_match(s.text);
+            if (!s.gpu_done || !flags.single_stack) {
+                const auto cm = s.grammar.candidates(s.vocabulary, s.current);
+                const auto copy_base = [&](const auto& packed) {
+                    std::copy_n(packed.begin(), std::min(words, packed.size()), s.gpu_base.begin());
+                };
+                std::unordered_map<std::string_view, bool> doc_memo;
+                const auto allow = [&](int id, uint8_t status) {
+                    if (id < V && (status == 1 || id == s.thinking_start || s.status2_matches(id, doc_memo)))
+                        put(s.gpu_base, id, true);
+                };
+                if (cm->kind == JsonGrammar::CachedMask::Kind::Dense) {
+                    copy_base(cm->packed);
+                    for (int id : cm->conditional) allow(id, 2);
+                } else {
+                    if (cm->kind == JsonGrammar::CachedMask::Kind::FreeString)
+                        copy_base(s.vocabulary->string_body_words);
+                    for (const auto& [id, status] : cm->entries) allow(id, status);
+                }
+                if (s.thinking_start < (int)s.vocabulary->raw_tokens.size()) put(s.gpu_base, s.thinking_start, true);
+            }
+        }
+        if (V & 31) s.gpu_base.back() &= (1u << (V & 31)) - 1u;
+        s.gpu_base_vocab = V;
+    }
+    s.gpu_words = s.gpu_base;
+    for (int id : eos) put(s.gpu_words, id, s.gpu_done);
+    put(s.gpu_words, suppressed, false);
+    if (!s.thinking && s.live && s.live->at_constrained_value_start()) {
+        for (size_t w = 0; w < words; ++w) {
+            uint32_t bits = s.gpu_words[w];
+            while (bits) {
+                const unsigned bit = static_cast<unsigned>(std::countr_zero(bits));
+                const int id = static_cast<int>(w * 32 + bit);
+                if (!s.live_boundary_allows(id)) s.gpu_words[w] &= ~(1u << bit);
+                bits &= bits - 1u;
+            }
+        }
+    }
+    int n = 0, last = -1;
+    for (size_t i = 0; i < words; ++i) {
+        const uint32_t word = s.gpu_words[i];
+        if (!word) continue;
+        last = (int)(i * 32 + std::countr_zero(word));
+        n += std::popcount(word);
+        if (!s.thinking && n > 1) break;
+    }
+    if (!n) throw std::runtime_error("no valid token can continue the structured response");
+    if (s.thinking && n > 1 && n >= V - 1) {
+        int veto = -1;
+        if (n == V - 1) {
+            for (size_t i = 0; i < words; ++i) {
+                if (~s.gpu_words[i]) {
+                    veto = (int)(i * 32 + std::countr_zero(~s.gpu_words[i]));
+                    break;
+                }
+            }
+        }
+        return {Kind::Passthrough, -1, veto, nullptr, 0, V};
+    }
+    return {n == 1 ? Kind::ForcedSingle : Kind::Bitmask, n == 1 ? last : -1, suppressed,
+            s.gpu_words.data(), (int)words, V};
 }
 
 bool StructuredOutput::can_jump_forward(bool reports_logprobs) const {
-    return !reports_logprobs && !state_->thinking && state_->thinking_start < 0;
+    return !reports_logprobs && !state_->thinking && state_->thinking_start < 0 && !state_->live;
 }
 
 std::vector<int> StructuredOutput::probe_forced_run(int max_run, const std::set<int>& eos) {
@@ -1127,6 +1866,7 @@ void StructuredOutput::commit_forced_run(std::span<const int> tokens, const std:
 
 void StructuredOutput::accept(int token) {
     auto& s = *state_;
+    s.gpu_base_vocab = -1;
     const int thinking_start = std::exchange(s.thinking_start, -1);
     if (thinking_start >= 0 && token == thinking_start) {
         s.thinking = true;
@@ -1146,6 +1886,19 @@ void StructuredOutput::accept(int token) {
         s.thinking = false;
     }
     if (bytes.empty()) return;
+    if (s.live) {
+        LiveController probe(*s.live);
+        std::string outer_bytes;
+        if (!probe.process_token(bytes, outer_bytes, s.current, s.text)) {
+            throw std::runtime_error("token is not a valid live-repository constrained continuation");
+        }
+        const int next = s.grammar.consume(s.current, outer_bytes);
+        if (next < 0) throw std::runtime_error("token is not a valid structured response continuation");
+        *s.live = probe;
+        s.current = next;
+        s.text += bytes;
+        return;
+    }
     const int next = s.grammar.consume(s.current, bytes);
     if (next < 0) throw std::runtime_error("token is not a valid structured response continuation");
     s.current = next;

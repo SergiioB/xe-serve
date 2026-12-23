@@ -1,0 +1,72 @@
+{
+  "track": "Q38-W5-D",
+  "hardware": "2x Intel Arc Pro B70 (32 GB, 608 GB/s peak/card, direct P2P)",
+  "model": "Qwen3.8-Flash-Next-EXL3-2.50bpw",
+  "flags": "--tp 2 --kv-quant k8v4 --max-seq 65536 --no-vision --no-prefix-cache --ngram-residency nvme (XE_GDN_SSTATE=bf16)",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "seeds": [42, 43, 44],
+    "note": "All headline speeds use real model-card sampling; greedy runs are strictly for ndiff=0 parity."
+  },
+  "shipped_changes": [
+    "q4_exl3_mtp_auto_cols: TP>=2 returns 0 (full rank-0 124160-col draft shard instead of 32768)",
+    "enqueue_lm_head: skip redundant k_argmax_s1_/k_argmax_s2_ when compute_topk && tp_size_ > 1 && !use_shadow_draft",
+    "qwen4_router_gemv_topk10_e512_m8: fused E=512 top-10 router for M=5..8 verify (0 B spill bmg_g21/bmg_g31)",
+    "hc_m16_ar_ok: require (hidden_size == 2048 && hc_lowrank == 256) so 180B M=9..15 TP=2 (--dflash-k 7 --suffix-draft 7) does not abort"
+  ],
+  "reverted_experiments": [
+    {
+      "name": "XE_MTP_TREE v2 (5+2 / 4+3 / auto root-fork tree)",
+      "reason": "Slower than linear MTP-K3/K5/K7 with 124K draft vocab (4K: 107.74 vs 129.05 tok/s; code: 99.08 vs 165.21 tok/s) and failed greedy ndiff=0 parity."
+    }
+  ],
+  "final_cli_n3_matrix": [
+    {"name": "base_plain_4k", "prompt": "4K (4805 tok)", "median_tok_s": 78.43, "all_tok_s": [78.49, 75.68, 78.43]},
+    {"name": "base_mtp3_32k_4k", "prompt": "4K (4805 tok)", "median_tok_s": 103.31, "all_tok_s": [103.31, 115.76, 96.43], "avg_tok_per_step": [2.22, 2.50, 2.07], "draft_ms_s42": 2.54, "verify_ms_s42": 18.30},
+    {"name": "new_mtp3_full_4k", "prompt": "4K (4805 tok)", "median_tok_s": 109.98, "all_tok_s": [131.46, 91.01, 109.98], "avg_tok_per_step": [2.77, 2.83, 2.60], "draft_ms_s42": 3.37, "verify_ms_s42": 17.48, "note": "s43 contended (verify_ms=27.15)"},
+    {"name": "new_mtp5_full_4k", "prompt": "4K (4805 tok)", "median_tok_s": 126.50, "all_tok_s": [126.50, 121.67, 134.83], "avg_tok_per_step": [3.15, 3.07, 3.36], "draft_ms_s42": 5.28, "verify_ms_s42": 19.41},
+    {"name": "new_mtp7_full_4k", "prompt": "4K (4805 tok)", "median_tok_s": 129.05, "all_tok_s": [129.05, 142.60, 110.08], "avg_tok_per_step": [3.75, 4.11, 2.93], "draft_ms_s42": 7.21, "verify_ms_s42": 21.61},
+    {"name": "new_tree_auto_4k_reverted", "prompt": "4K (4805 tok)", "median_tok_s": 107.74, "all_tok_s": [107.74, 110.59, 106.24], "avg_tok_per_step": [3.15, 3.23, 3.07], "draft_ms_s42": 6.67, "verify_ms_s42": 22.27},
+    {"name": "new_mtp3_full_16k", "prompt": "16K (16384 tok)", "median_tok_s": 131.87, "all_tok_s": [131.87, 131.12, 138.02], "avg_tok_per_step": [2.71, 2.71, 2.87], "draft_ms_s42": 3.37, "verify_ms_s42": 16.86},
+    {"name": "new_mtp3_full_code", "prompt": "code (2397 tok)", "median_tok_s": 165.21, "all_tok_s": [165.21, 167.53, 159.43], "avg_tok_per_step": [3.36, 3.40, 3.23], "draft_ms_s42": 3.39, "verify_ms_s42": 16.73},
+    {"name": "new_mtp3_suf7_code", "prompt": "code (2397 tok)", "median_tok_s": 154.32, "all_tok_s": [157.35, 154.32, 141.11], "avg_tok_per_step": [3.36, 3.27, 3.04], "draft_ms_s42": 2.57, "verify_ms_s42": 18.36},
+    {"name": "new_mtp7_suf7_code", "prompt": "code (2397 tok)", "median_tok_s": 148.62, "all_tok_s": [148.39, 148.62, 153.61], "avg_tok_per_step": [3.98, 3.81, 4.11], "draft_ms_s42": 5.25, "verify_ms_s42": 21.36}
+  ],
+  "http_serve_n3_ablation": [
+    {"name": "base_mtp3_32k", "4k_median": 102.22, "4k_all": [31.2, 110.76, 102.22], "code_median": 141.53, "code_all": [141.53, 130.02, 148.09]},
+    {"name": "new_mtp3_32k", "4k_median": 111.43, "4k_all": [103.92, 111.43, 129.2], "code_median": 152.22, "code_all": [143.14, 183.38, 152.22]},
+    {"name": "new_mtp3_61952", "4k_median": 127.55, "4k_all": [116.39, 143.95, 127.55], "code_median": 138.53, "code_all": [138.53, 180.8, 137.59]},
+    {"name": "new_mtp3_full124k", "4k_median": 134.31, "4k_all": [134.31, 128.52, 140.79], "code_median": 151.1, "code_all": [151.1, 174.13, 147.54]},
+    {"name": "new_mtp5_61952", "4k_median": 111.54, "4k_all": [100.87, 130.65, 111.54], "code_median": 132.3, "code_all": [125.28, 207.47, 132.3]}
+  ],
+  "dflash2_single_seed_ablation": [
+    {"name": "df_4k_r0_k3", "tok_s": 96.22, "avg_tok_per_step": 1.88, "d0_pct": 47, "draft_ms": 2.26, "verify_ms": 17.07},
+    {"name": "df_4k_r0_k7", "tok_s": 92.65, "avg_tok_per_step": 2.11, "d0_pct": 53, "draft_ms": 2.32, "verify_ms": 20.32},
+    {"name": "df_4k_tp_k7", "tok_s": 94.32, "avg_tok_per_step": 2.04, "d0_pct": 53, "draft_ms": 2.01, "verify_ms": 19.50},
+    {"name": "df_4k_r0_k7_bf16", "tok_s": 79.34, "avg_tok_per_step": 2.02, "d0_pct": 46, "draft_ms": 4.99, "verify_ms": 20.31},
+    {"name": "df_code_r0_k3", "tok_s": 121.21, "avg_tok_per_step": 2.36, "d0_pct": 69, "draft_ms": 2.24, "verify_ms": 17.14},
+    {"name": "df_code_r0_k7_s7", "tok_s": 120.97, "avg_tok_per_step": 2.77, "d0_pct": 74, "draft_ms": 2.18, "verify_ms": 20.62},
+    {"name": "df_code_r0_k7_bf16", "tok_s": 106.23, "avg_tok_per_step": 2.74, "d0_pct": 69, "draft_ms": 5.02, "verify_ms": 20.62},
+    {"name": "df_code_r0_k7_tk64", "tok_s": 93.44, "avg_tok_per_step": 2.97, "d0_pct": 76, "draft_ms": 2.32, "verify_ms": 29.22}
+  ],
+  "ts_profile_tp2": {
+    "M=1": {"launches": 1576, "gpu_active_ms": 10.890, "gpu_span_ms": 12.409, "gaps_ms": 1.520},
+    "M=4": {"launches": 1624, "gpu_active_ms": 14.019, "gpu_span_ms": 16.161, "gaps_ms": 2.142},
+    "M=8": {"launches": 1624, "gpu_active_ms": 18.386, "gpu_span_ms": 20.633, "gaps_ms": 2.247},
+    "lm_head_exl3_M1": {"weight_B": 238640640, "us": 442.624, "gb_s": 539.15, "mbu_pct": 88.68}
+  },
+  "greedy_parity_only": {
+    "d_mtp3_vs_d_plain": "exact_match_531_chars",
+    "d_df2_r0_k7_vs_d_plain": "exact_match_531_chars",
+    "d_df2_r0_k7_s7_vs_d_plain": "exact_match_531_chars",
+    "4k_greedy_mtp3_full": "first_diff=-1",
+    "4k_greedy_mtp7_full": "first_diff=-1",
+    "4k_greedy_mtp3_suf7": "first_diff=-1"
+  },
+  "kernel_spill_gate": {
+    "qwen4_ops": {"kernels": 152, "bmg_g21_spill_B": 0, "bmg_g31_spill_B": 0},
+    "qwen4_ops_decode128": {"kernels": 133, "bmg_g21_spill_B": 0, "bmg_g31_spill_B": 0}
+  }
+}

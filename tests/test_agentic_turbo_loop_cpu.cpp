@@ -12,6 +12,7 @@
 #include "../src/tokenizer.hpp"
 #include "../tools/g1_grammar_census.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -77,7 +78,7 @@ RunResult run_loop(bool turbo, const SamplingParams& sp, const StructuredConstra
                    const Tokenizer& tok, const std::shared_ptr<const StructuredVocabulary>& vocab,
                    int eos_id, int prompt_len, int first_tok, int max_tokens, int max_seq,
                    bool stop_on_eos = true, bool starts_thinking = false, int think_start = -1,
-                   ThinkingBudget* budget = nullptr) {
+                   ThinkingBudget* budget = nullptr, int turbo_batch = kAgenticTurboMaxBatch) {
     const std::set<int> eos{eos_id};
     const int V = (int)tok.vocab_size();
     Sampler sampler(sp, {});
@@ -110,7 +111,7 @@ RunResult run_loop(bool turbo, const SamplingParams& sp, const StructuredConstra
         const int remaining = max_tokens - (int)res.emitted.size();
         if (turbo) {
             const auto step = step_forced_run(cur_tok, pos, remaining, max_seq, sampler, sp, &structured, eos,
-                                              budget, logits.data(), V, forward_fn);
+                                              budget, logits.data(), V, forward_fn, turbo_batch);
             if (step.active()) {
                 res.forced_steps += 1;
                 res.forced_tokens += step.forced_count;
@@ -204,7 +205,7 @@ void test_chunking_and_clamping() {
     setenv("XE_STRUCTURED_SPEC", "1", 1);
     unsetenv("XE_NO_STRUCTURED_SPEC");
 
-    // 1. Full 20-token forced run + EOS bonus: chunks must be M=8 (no logits), M=8 (no logits), M=5 (4 forced + EOS bonus).
+    // 1. Full 20-token forced run + EOS bonus: chunks must be M=16 (no logits) and M=5 (4 forced + EOS bonus).
     {
         SamplingParams sp;
         sp.temperature = 0.7f;
@@ -218,9 +219,9 @@ void test_chunking_and_clamping() {
         CHECK(serial.tail == turbo.tail);
         CHECK(serial.end_pos == turbo.end_pos);
         CHECK(turbo.forced_tokens == 20);
-        CHECK(turbo.forced_steps == 3);
-        CHECK((turbo.log.batch_sizes == std::vector<int>{8, 8, 5}));
-        CHECK((turbo.log.fetched_logits == std::vector<bool>{false, false, true}));
+        CHECK(turbo.forced_steps == 2);
+        CHECK((turbo.log.batch_sizes == std::vector<int>{16, 5}));
+        CHECK((turbo.log.fetched_logits == std::vector<bool>{false, true}));
     }
 
     // 2. max_tokens clamping inside forced run: remaining = 3 (max_tokens = 4), remaining = 1 (max_tokens = 2), remaining = 10 (max_tokens = 11).
@@ -235,7 +236,7 @@ void test_chunking_and_clamping() {
         CHECK(serial.log.fed == turbo.log.fed);
         CHECK(serial.tail == turbo.tail);
         CHECK(serial.end_pos == turbo.end_pos);
-        for (int b : turbo.log.batch_sizes) CHECK(b >= 1 && b <= 8);
+        for (int b : turbo.log.batch_sizes) CHECK(b >= 1 && b <= kAgenticTurboMaxBatch);
     }
 
     // 3. max_seq clamping mid-forced-run: prompt_len = 10, max_seq = 15 -> only 5 positions available!
@@ -269,7 +270,7 @@ void test_chunking_and_clamping() {
         out.accept(12);
         const auto jumped = step_forced_run(12, 11, 32, 128, s, sp, &out, {eos_id}, nullptr, lg.data(),
                                             (int)tiny.vocab_size(), count_fwd);
-        CHECK(jumped.active() && jumped.batch_size() == 8 && fwd_calls == 1);
+        CHECK(jumped.active() && jumped.batch_size() == 16 && fwd_calls == 1);
 
         // 4b. ThinkingBudget InThink blocks jump-forward even when StructuredOutput itself is not in thinking mode.
         StructuredOutput plain(spec, tiny, vocab, false);
@@ -281,10 +282,130 @@ void test_chunking_and_clamping() {
         budget.on_token(12);
         const auto b_jumped = step_forced_run(12, 11, 32, 128, s, sp, &plain, {eos_id}, &budget, lg.data(),
                                               (int)tiny.vocab_size(), count_fwd);
-        CHECK(b_jumped.active() && b_jumped.batch_size() == 8 && fwd_calls == 1);
+        CHECK(b_jumped.active() && b_jumped.batch_size() == 16 && fwd_calls == 1);
     }
 
-    // 5. Logprobs guard: sp.reports_logprobs() disables jump-forward completely (0 forward_fn calls, state untouched).
+    // 5. Exact M=1..16 row contract: the anchor row plus at most M - 1 fed forced rows stays inside one
+    //    single-pass verify batch, and a wider caller-supplied cap clamps to 16 rather than overflowing it.
+    {
+        constexpr int forced_tail[] = {2, 3, 4, 5, 6, 3, 4, 5, 7, 3, 4, 5, 8, 3, 4, 5, 9, 3, 4, 1};
+        auto first_step = [&](int max_batch) {
+            SamplingParams sp;
+            sp.temperature = 0.65f;
+            sp.seed = 314;
+            Sampler sampler(sp, {});
+            StructuredOutput out(spec, tiny, vocab, false);
+            out.accept(0);
+            std::vector<float> lg(tiny.vocab_size(), 0.0f);
+            int forward_calls = 0;
+            auto forward = [&](const int* toks, const int* positions, int M, float* out_logits) {
+                ++forward_calls;
+                CHECK(M == std::min(max_batch, kAgenticTurboMaxBatch));
+                CHECK(out_logits == nullptr);
+                CHECK(toks[0] == 0 && positions[0] == 10);
+                for (int i = 1; i < M; ++i) {
+                    CHECK(toks[i] == forced_tail[i - 1]);
+                    CHECK(positions[i] == 10 + i);
+                }
+            };
+            const auto step = step_forced_run(0, 10, 64, 128, sampler, sp, &out, {eos_id}, nullptr,
+                                              lg.data(), (int)tiny.vocab_size(), forward, max_batch);
+            CHECK(forward_calls == (max_batch <= 0 ? 0 : 1));
+            return step;
+        };
+        CHECK(!first_step(0).active());
+        for (int m = 1; m <= kAgenticTurboMaxBatch; ++m) {
+            const auto step = first_step(m);
+            CHECK(step.active() && step.batch_size() == m);
+            CHECK(step.forced_count == m && !step.has_bonus);
+            CHECK(step.emitted_tokens.size() == (size_t)m);
+            for (int i = 0; i < m; ++i) CHECK(step.emitted_tokens[(size_t)i] == forced_tail[i]);
+            const int fed_forced_rows = (int)step.input_tokens.size() - 1;
+            CHECK(fed_forced_rows == m - 1);
+            CHECK(fed_forced_rows <= kAgenticTurboMaxBatch - 1);
+        }
+        for (const int wide_cap : {17, 32, 128}) CHECK(first_step(wide_cap).batch_size() == kAgenticTurboMaxBatch);
+
+        {
+            SamplingParams bonus_sp;
+            Sampler bonus_sampler(bonus_sp, {});
+            StructuredOutput out(spec, tiny, vocab, false);
+            for (const int tok : {0, 2, 3, 4, 5, 6}) out.accept(tok);
+            const auto probe = out.probe_forced_run(kAgenticTurboMaxBatch, {eos_id});
+            CHECK(probe.size() == (size_t)kAgenticTurboMaxBatch - 1);
+            std::vector<float> lg(tiny.vocab_size(), 0.0f);
+            int forward_calls = 0;
+            auto forward = [&](const int* toks, const int* positions, int M, float* out_logits) {
+                ++forward_calls;
+                CHECK(M == kAgenticTurboMaxBatch);
+                CHECK(out_logits != nullptr);
+                CHECK(toks[0] == 6 && positions[0] == 20);
+                for (int i = 1; i < M; ++i) {
+                    CHECK(toks[i] == probe[(size_t)(i - 1)]);
+                    CHECK(positions[i] == 20 + i);
+                }
+                std::fill(out_logits, out_logits + tiny.vocab_size(), 0.0f);
+                out_logits[eos_id] = 100.0f;
+            };
+            const auto step = step_forced_run(6, 20, 64, 128, bonus_sampler, bonus_sp, &out, {eos_id}, nullptr,
+                                              lg.data(), (int)tiny.vocab_size(), forward, kAgenticTurboMaxBatch);
+            CHECK(forward_calls == 1);
+            CHECK(step.active() && step.batch_size() == kAgenticTurboMaxBatch);
+            CHECK(step.forced_count == kAgenticTurboMaxBatch - 1 && step.has_bonus);
+            CHECK(step.emitted_tokens.size() == (size_t)kAgenticTurboMaxBatch);
+            CHECK(step.emitted_tokens.back() == eos_id);
+        }
+
+        CHECK(agentic_turbo_row_cap(0) == 0);
+        CHECK(agentic_turbo_row_cap(1) == 1);
+        CHECK(agentic_turbo_row_cap(8) == 8);
+        CHECK(agentic_turbo_row_cap(15) == 15);
+        CHECK(agentic_turbo_row_cap(16) == 16);
+        CHECK(agentic_turbo_row_cap(32) == 16);
+
+        SamplingParams sp;
+        sp.temperature = 0.7f;
+        sp.seed = 42;
+        const auto serial = run_loop(false, sp, spec, tiny, vocab, eos_id, 10, 0, 64, 128);
+        const auto cap8 = run_loop(true, sp, spec, tiny, vocab, eos_id, 10, 0, 64, 128,
+                                   true, false, -1, nullptr, 8);
+        const auto cap16 = run_loop(true, sp, spec, tiny, vocab, eos_id, 10, 0, 64, 128,
+                                    true, false, -1, nullptr, 16);
+        CHECK((cap8.log.batch_sizes == std::vector<int>{8, 8, 5}));
+        CHECK((cap16.log.batch_sizes == std::vector<int>{16, 5}));
+        CHECK(serial.emitted == cap8.emitted && serial.emitted == cap16.emitted);
+        CHECK(serial.log.fed == cap8.log.fed && serial.log.fed == cap16.log.fed);
+        CHECK(serial.tail == cap8.tail && serial.tail == cap16.tail);
+        CHECK(serial.end_pos == cap8.end_pos && serial.end_pos == cap16.end_pos);
+    }
+
+    // 6. Rollback safety: probing a 16-token run is side-effect free, and a rejected commit leaves the exact
+    //    committed grammar checkpoint untouched.
+    {
+        StructuredOutput out(spec, tiny, vocab, false);
+        out.accept(0);
+        const auto before = out.save_state();
+        auto run = out.probe_forced_run(kAgenticTurboMaxBatch, {eos_id});
+        CHECK(run.size() == (size_t)kAgenticTurboMaxBatch);
+        const auto after_probe = out.save_state();
+        CHECK(after_probe.thinking == before.thinking && after_probe.thinking_start == before.thinking_start &&
+              after_probe.current == before.current && after_probe.pending == before.pending &&
+              after_probe.text == before.text);
+        run.back() = run.back() == 0 ? 1 : 0;
+        bool threw = false;
+        try {
+            out.commit_forced_run(run, {eos_id});
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        const auto after_reject = out.save_state();
+        CHECK(threw);
+        CHECK(after_reject.thinking == before.thinking && after_reject.thinking_start == before.thinking_start &&
+              after_reject.current == before.current && after_reject.pending == before.pending &&
+              after_reject.text == before.text);
+    }
+
+    // 7. Logprobs guard: sp.reports_logprobs() disables jump-forward completely (0 forward_fn calls, state untouched).
     {
         SamplingParams lp;
         lp.logprob_top = 0;
@@ -296,7 +417,7 @@ void test_chunking_and_clamping() {
         CHECK(serial.log.batch_sizes == turbo.log.batch_sizes);
     }
 
-    // 6. Default-off guard: when XE_STRUCTURED_SPEC is unset or "0", turbo path is completely inactive.
+    // 8. Default-off guard: when XE_STRUCTURED_SPEC is unset or "0", turbo path is completely inactive.
     {
         unsetenv("XE_STRUCTURED_SPEC");
         SamplingParams sp;

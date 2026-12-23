@@ -935,6 +935,232 @@ static void test_cache_branching() {
 }
 
 // ---------------------------------------------------------------------------
+// 9b. System-prompt base map: pinned snapshots, LRU protection, limit, key safety, clear/duplicate
+// ---------------------------------------------------------------------------
+static std::shared_ptr<Q4PrefixEntry> fake_sized_entry(const std::vector<int32_t>& tokens, int len, int split_len,
+                                                       size_t payload_bytes) {
+    auto e = fake_entry(tokens, len, false, false, split_len);
+    if (payload_bytes > 0) {
+        std::vector<uint8_t> raw(payload_bytes, static_cast<uint8_t>(tokens.empty() ? 1 : (tokens[0] & 0xFF)));
+        e->ranks[0].k_cache[0].assign_flat(raw.data(), raw.size(), 0);
+    }
+    return e;
+}
+
+static void test_system_map_core() {
+    const int S = 320;
+    // Map hit for an exact system base at req_split; non-base entries are not pinned or indexed.
+    {
+        Q4PrefixCache cache(true, 64, kHostRam);
+        CHECK(cache.system_map_limit() == 0);
+        cache.set_system_map_limit(8);
+        CHECK(cache.system_map_limit() == 8);
+        const auto sys = seq(1000, S);
+        std::vector<int32_t> prompt = sys;
+        const auto tail = seq(9000, 200);
+        prompt.insert(prompt.end(), tail.begin(), tail.end());
+        auto base = fake_entry(prompt, S, false, false, S);
+        CHECK(cache.put(base));
+        CHECK(cache.pinned_count() == 1);
+        CHECK(cache.system_map_size() == 1);
+        const uint64_t hits0 = cache.system_map_hits();
+        auto hit = cache.find_best(prompt, false, false, S);
+        CHECK(hit == base);
+        CHECK(cache.system_map_hits() == hits0 + 1);
+        // A non-base snapshot (tokens longer than split) is never pinned/indexed.
+        auto longer = fake_entry(prompt, S + 64, false, false, S);
+        CHECK(cache.put(longer));
+        CHECK(cache.pinned_count() == 1);
+        CHECK(cache.system_map_size() == 1);
+        // Existing longest-prefix choice still wins over the system base.
+        CHECK(cache.find_best(prompt, false, false, S) == longer);
+        // An unsplit request can only restore the plain-region base, not a split-S longer entry.
+        CHECK(cache.find_best(prompt, false, false, 0) == base);
+    }
+    // Pinned base survives LRU eviction even when it is the oldest entry; unpinned victim goes first.
+    {
+        Q4PrefixCache cache(true, 1, kHostRam); // 1 MiB budget
+        cache.set_system_map_limit(4);
+        const auto sys = seq(1000, S);
+        std::vector<int32_t> prompt_a = sys;
+        const auto ua = seq(9000, 20);
+        prompt_a.insert(prompt_a.end(), ua.begin(), ua.end());
+        auto base = fake_sized_entry(prompt_a, S, S, 400 * 1024);
+        CHECK(cache.put(base));
+        const auto other1 = seq(50000, 256);
+        const auto other2 = seq(70000, 256);
+        auto u1 = fake_sized_entry(other1, 256, 0, 400 * 1024);
+        auto u2 = fake_sized_entry(other2, 256, 0, 400 * 1024);
+        CHECK(cache.put(u1));
+        CHECK(cache.size() == 2 && cache.pinned_count() == 1);
+        // Adding u2 needs space: global LRU is base (older) but pinning protects it and evicts u1.
+        CHECK(cache.put(u2));
+        CHECK(cache.find_best(prompt_a, false, false, S) == base);
+        CHECK(!cache.contains(other1, 256, false, false));
+        CHECK(cache.contains(other2, 256, false, false));
+        CHECK(cache.pinned_count() == 1);
+    }
+    // If only pinned entries remain and space is needed, evict the oldest pinned entry.
+    {
+        Q4PrefixCache cache(true, 1, kHostRam);
+        cache.set_system_map_limit(8);
+        const auto sys_a = seq(1000, S), sys_b = seq(3000, S);
+        std::vector<int32_t> prompt_a = sys_a, prompt_b = sys_b;
+        const auto ua = seq(9000, 20);
+        prompt_a.insert(prompt_a.end(), ua.begin(), ua.end());
+        prompt_b.insert(prompt_b.end(), ua.begin(), ua.end());
+        auto base_a = fake_sized_entry(prompt_a, S, S, 400 * 1024);
+        auto base_b = fake_sized_entry(prompt_b, S, S, 400 * 1024);
+        CHECK(cache.put(base_a));
+        CHECK(cache.put(base_b));
+        CHECK(cache.pinned_count() == 2 && cache.system_map_size() == 2);
+        const auto other = seq(50000, 256);
+        auto u = fake_sized_entry(other, 256, 0, 400 * 1024);
+        CHECK(cache.put(u));
+        CHECK(cache.pinned_count() == 1 && cache.system_map_size() == 1);
+        CHECK(cache.find_best(prompt_a, false, false, S) == nullptr);
+        CHECK(cache.find_best(prompt_b, false, false, S) == base_b);
+        CHECK(cache.contains(other, 256, false, false));
+    }
+    // Distinct system prompts get separate entries; keeping N pins unpins the oldest one.
+    {
+        Q4PrefixCache cache(true, 1, kHostRam);
+        cache.set_system_map_limit(1);
+        const auto sys_a = seq(1000, S), sys_b = seq(3000, S);
+        std::vector<int32_t> prompt_a = sys_a, prompt_b = sys_b;
+        const auto ua = seq(9000, 20);
+        prompt_a.insert(prompt_a.end(), ua.begin(), ua.end());
+        prompt_b.insert(prompt_b.end(), ua.begin(), ua.end());
+        auto base_a = fake_sized_entry(prompt_a, S, S, 400 * 1024);
+        auto base_b = fake_sized_entry(prompt_b, S, S, 400 * 1024);
+        CHECK(cache.put(base_a));
+        CHECK(cache.pinned_count() == 1 && cache.system_map_size() == 1);
+        CHECK(cache.put(base_b));
+        CHECK(cache.pinned_count() == 1 && cache.system_map_size() == 2);
+        CHECK(base_a->pinned == false && base_b->pinned == true);
+        // Touch base_a via the map: it becomes newest LRU but is unpinned, so it is evicted first.
+        CHECK(cache.system_map_size() == 2);
+        CHECK(cache.find_best(prompt_a, false, false, S) == base_a);
+        const auto other = seq(50000, 256);
+        auto u = fake_sized_entry(other, 256, 0, 400 * 1024);
+        CHECK(cache.put(u));
+        CHECK(cache.find_best(prompt_a, false, false, S) == nullptr);
+        CHECK(cache.find_best(prompt_b, false, false, S) == base_b);
+        CHECK(cache.pinned_count() == 1 && cache.system_map_size() == 1);
+    }
+    // Flags / GDN dtype / MTP lookahead mismatch never false-hit the system map.
+    {
+        Q4PrefixCache cache(true, 64, kHostRam);
+        cache.set_system_map_limit(8);
+        const auto sys = seq(1000, S);
+        std::vector<int32_t> prompt = sys;
+        const auto ua = seq(9000, 20);
+        prompt.insert(prompt.end(), ua.begin(), ua.end());
+        auto plain = fake_entry(prompt, S, false, false, S);
+        CHECK(cache.put(plain));
+        const uint64_t hits0 = cache.system_map_hits();
+        CHECK(cache.find_best(prompt, true, false, S) == nullptr);
+        CHECK(cache.find_best(prompt, false, true, S) == nullptr);
+        CHECK(cache.find_best(prompt, false, false, S, {}, xe2::GdnStateDtype::BF16) == nullptr);
+        CHECK(cache.system_map_hits() == hits0);
+        auto mtp = fake_entry(prompt, S, true, false, S);
+        mtp->mtp_next_token = prompt[S];
+        CHECK(cache.put(mtp));
+        CHECK(cache.find_best(prompt, true, false, S) == mtp);
+        std::vector<int32_t> prompt_m = prompt;
+        prompt_m[S] = prompt[S] + 1; // same system tokens, different first user token
+        CHECK(cache.find_best(prompt_m, true, false, S) == nullptr);
+        CHECK(cache.find_best(prompt_m, false, false, S) == plain);
+        auto dflash = fake_entry(prompt, S, false, true, S);
+        CHECK(cache.put(dflash));
+        CHECK(cache.find_best(prompt, false, true, S) == dflash);
+        CHECK(cache.find_best(prompt, false, false, S) == plain);
+        CHECK(cache.find_best(prompt, true, false, S) == mtp);
+    }
+    // Same token IDs with different image layouts or flags stay distinct and collision-safe.
+    {
+        Q4PrefixCache cache(true, 64, kHostRam);
+        cache.set_system_map_limit(8);
+        const auto sys = seq(1000, S);
+        std::vector<int32_t> prompt = sys;
+        const auto ua = seq(9000, 20);
+        prompt.insert(prompt.end(), ua.begin(), ua.end());
+        auto make_img = [](uint8_t tag) {
+            Qwen4ImageKey k;
+            std::vector<uint8_t> raw(32, tag);
+            k.digest = xe2::sha256_bytes(raw);
+            k.prompt_pos = 8;
+            k.num_tokens = 16;
+            k.grid_h = 4;
+            k.grid_w = 4;
+            return k;
+        };
+        const auto img_a = make_img(0x11), img_b = make_img(0x22), img_c = make_img(0x33);
+        auto ea = fake_entry(prompt, S, false, false, S);
+        ea->images = {img_a};
+        auto eb = fake_entry(prompt, S, false, false, S);
+        eb->images = {img_b};
+        CHECK(cache.put(ea));
+        CHECK(cache.put(eb));
+        CHECK(cache.pinned_count() == 2 && cache.system_map_size() == 2);
+        const std::vector<Qwen4ImageKey> ra{img_a}, rb{img_b}, rc{img_c};
+        CHECK(cache.find_best(prompt, false, false, S, ra) == ea);
+        CHECK(cache.find_best(prompt, false, false, S, rb) == eb);
+        CHECK(cache.find_best(prompt, false, false, S, rc) == nullptr);
+        CHECK(cache.find_best(prompt, false, false, S, {}) == nullptr);
+        // Same tokens with dflash flag is another distinct key (and pinned entry).
+        auto ed = fake_entry(prompt, S, false, true, S);
+        ed->images = {img_a};
+        CHECK(cache.put(ed));
+        CHECK(cache.find_best(prompt, false, true, S, ra) == ed);
+        CHECK(cache.find_best(prompt, false, false, S, ra) == ea);
+        CHECK(cache.pinned_count() == 3 && cache.system_map_size() == 3);
+    }
+    // Duplicate replacement updates map/pin state; clear/clear_ram_only/setter reset it cleanly.
+    {
+        Q4PrefixCache cache(true, 64, kHostRam);
+        cache.set_system_map_limit(2);
+        const auto sys = seq(1000, S);
+        std::vector<int32_t> prompt = sys;
+        const auto ua = seq(9000, 20);
+        prompt.insert(prompt.end(), ua.begin(), ua.end());
+        auto base1 = fake_entry(prompt, S, false, false, S);
+        CHECK(cache.put(base1));
+        CHECK(cache.pinned_count() == 1 && cache.system_map_size() == 1);
+        auto base2 = fake_entry(prompt, S, false, false, S);
+        CHECK(cache.put(base2));
+        CHECK(cache.size() == 1);
+        CHECK(cache.pinned_count() == 1 && cache.system_map_size() == 1);
+        CHECK(base1->pinned == false && base2->pinned == true);
+        CHECK(cache.find_best(prompt, false, false, S) == base2);
+        cache.clear_ram_only();
+        CHECK(cache.size() == 0 && cache.pinned_count() == 0 && cache.system_map_size() == 0);
+        CHECK(cache.find_best(prompt, false, false, S) == nullptr);
+        auto base3 = fake_entry(prompt, S, false, false, S);
+        CHECK(cache.put(base3));
+        CHECK(cache.pinned_count() == 1 && cache.system_map_size() == 1);
+        cache.clear();
+        CHECK(cache.size() == 0 && cache.pinned_count() == 0 && cache.system_map_size() == 0);
+        auto base4 = fake_entry(prompt, S, false, false, S);
+        CHECK(cache.put(base4));
+        cache.set_system_map_limit(0);
+        CHECK(cache.pinned_count() == 0 && cache.system_map_size() == 0);
+        CHECK(cache.find_best(prompt, false, false, S) == base4); // scan still works, map off
+        cache.set_system_map_limit(2);
+        CHECK(cache.pinned_count() == 1 && cache.system_map_size() == 1);
+        CHECK(cache.find_best(prompt, false, false, S) == base4);
+        // Replacing a base with a non-base removes its map/pin state.
+        auto nonbase = fake_entry(prompt, S, false, false, 0);
+        CHECK(cache.put(nonbase));
+        CHECK(cache.pinned_count() == 0 && cache.system_map_size() == 0);
+        CHECK(base4->pinned == false);
+        bool threw = false;
+        try { cache.set_system_map_limit(257); } catch (const std::invalid_argument&) { threw = true; }
+        CHECK(threw);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 10. Split compatibility across different system boundaries
 // ---------------------------------------------------------------------------
 static void test_split_compat() {
@@ -1636,6 +1862,48 @@ static size_t self_rss_bytes() {
     return n == 2 ? (size_t)resident * (size_t)sysconf(_SC_PAGESIZE) : 0;
 }
 
+// share_prefix_blocks names before a capture the blocks put() would otherwise deduplicate after it.
+static void test_share_prefix_blocks() {
+    constexpr int kTok = xe2::Q4CowBuf::kBlockTokens;
+    constexpr size_t kBytes = 64;
+    auto make = [&](const std::vector<int32_t>& tokens) {
+        auto e = std::make_shared<xe2::Q4PrefixEntry>();
+        e->tokens = tokens;
+        e->ranks.resize(1);
+        auto& r = e->ranks[0];
+        r.len = (int)tokens.size();
+        for (auto* v : {&r.k_cache, &r.v_cache, &r.k_scale, &r.v_scale, &r.idx_k_pool}) v->resize(2); // layer 0 recurrent (empty), layer 1 QSA
+        const size_t n = tokens.size() * kBytes / kTok;
+        const std::vector<uint8_t> raw(n, 0x5A);
+        r.k_cache[1].assign_flat(raw.data(), n, kBytes);
+        r.v_cache[1].assign_flat(raw.data(), n, kBytes);
+        r.idx_k_pool[1].assign_flat(raw.data(), n, kBytes);
+        e->recompute_bytes();
+        return e;
+    };
+    auto toks = [&](int len, int differ_from) {
+        std::vector<int32_t> t((size_t)len);
+        for (int i = 0; i < len; ++i) t[(size_t)i] = i < differ_from ? i : -i - 1;
+        return t;
+    };
+    xe2::Q4PrefixCache cache(true, 64, kHostRam);
+    xe2::Q4RankSnapshot out;
+    CHECK(cache.share_prefix_blocks(toks(8 * kTok, 8 * kTok), 0, xe2::GdnStateDtype::F32, 2, out) == 0); // an empty cache shares nothing
+    const auto a = make(toks(4 * kTok + 256, 4 * kTok + 256)); // 4 full blocks and a part
+    CHECK(cache.put(a));
+    const auto longer = toks(8 * kTok, 8 * kTok);
+    CHECK(cache.share_prefix_blocks(longer, 0, xe2::GdnStateDtype::F32, 2, out) == 4); // full blocks only
+    CHECK(out.k_cache.size() == 2 && out.k_cache[0].empty() && out.k_cache[1].blocks.size() == 4);
+    for (size_t b = 0; b < 4; ++b) CHECK(out.k_cache[1].blocks[b] == a->ranks[0].k_cache[1].blocks[b]); // the same memory, not a copy
+    CHECK(out.k_cache[1].total_bytes == 4 * kBytes && out.v_cache[1].blocks.size() == 4 && out.idx_k_pool[1].blocks.size() == 4);
+    out = {};
+    CHECK(cache.share_prefix_blocks(toks(8 * kTok, 2 * kTok + 5), 0, xe2::GdnStateDtype::F32, 2, out) == 2); // stops at the block before the first difference
+    CHECK(out.v_cache[1].blocks.size() == 2);
+    CHECK(cache.share_prefix_blocks(longer, 7, xe2::GdnStateDtype::F32, 2, out) == 0);  // another split
+    CHECK(cache.share_prefix_blocks(longer, 0, xe2::GdnStateDtype::BF16, 2, out) == 0); // another recurrent-state format
+    CHECK(cache.share_prefix_blocks(longer, 0, xe2::GdnStateDtype::F32, 3, out) == 0);  // another layer count
+}
+
 static void test_page_backed_cow_blocks() {
     // 1. Q4PageAllocator: page-aligned, zero-filled storage; resize default-initialises on top of zero pages.
     {
@@ -1705,12 +1973,15 @@ int main() {
     SECTION("prefix cache: branching chat turns hit the system snapshot and restore it byte-exact", test_cache_branching);
     SECTION("MTP lookahead protects live slots, snapshot branches and COW boundaries", test_mtp_lookahead);
     SECTION("split compatibility across different system boundaries", test_split_compat);
+    SECTION("system-prompt base map: pinning, LRU protection, limit, key safety, clear/duplicate",
+            test_system_map_core);
     SECTION("budget: oversized snapshots refused per key, without poisoning other lengths", test_budget);
     SECTION("budget selection: auto 4096 MiB cap, explicit up to 25% MemAvailable, overflow-safe", test_budget_selection);
     SECTION("vision prefix cache keys: image identity, substitutions, and span boundaries", test_multimodal_cache);
     SECTION("vision prefix engagement: probe shapes miss, image-safe tail hits, distinct images miss", test_vision_cache_engagement);
     SECTION("DFlash-2 long (>2048) Tier-2 ingest: system, ladder, and tail rings stay bit-exact", test_dflash_long_tier2_ingest);
     SECTION("COW Tier-2 KV block deduplication & Cache-Miss Inspector (#50)", test_cow_dedup_and_miss_inspector);
+    SECTION("share_prefix_blocks: a capture takes a sibling's full blocks instead of copying them", test_share_prefix_blocks);
     SECTION("Cache-Miss Inspector names refused and evicted snapshots instead of the shared header (#55)",
             test_miss_inspector_names_dropped_snapshots);
     SECTION("page-backed COW blocks: zero-filled, and freed or evicted snapshots leave the resident set",

@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,8 @@ struct Glm5NextOptions {
     int expert_vram_slots = 0;         // 0 = auto-size fixed VRAM slab to fill free VRAM; >0 = explicit slot cap
     uint64_t expert_host_bytes = 16ULL << 30; // warm host tier; 0 disables it
     bool host_tier_disabled = false;
+    // Optional --moe-hot-profile XEH1 file: persistent hot-expert counts used to seed the LFU residency tiers.
+    std::string moe_hot_profile;
     int io_threads = 4;
     int layer_begin = 0;
     int layer_end = -1;                 // half-open stage range; -1 = num_hidden_layers
@@ -100,7 +103,15 @@ public:
                 bool all_logits = false, bool skip_logits = false);
     int forward_stage(const std::vector<int32_t>& tokens, int start_pos, Glm5StageState* io,
                       std::vector<float>* logits, bool all_logits = false, bool skip_logits = false,
-                      const std::function<bool()>* abort_fn = nullptr);
+                      const std::function<bool()>* abort_fn = nullptr, bool skip_readback = false);
+    void forward_argmax_rows(const std::vector<int32_t>& tokens, int start_pos, Glm5StageState* io,
+                             std::vector<int>& out_argmax);
+    // Certified 2-stage GPU top-64 + exp-mass readback (516 B/row D2H vs 606 KB full-vocab D2H).
+    // Operates on the logits written by the most recent forward/forward_stage call on this stage.
+    bool has_gpu_topk64() const;
+    void read_top64_and_mass(float temperature, GpuTop64Mass& out);
+    void read_top64_and_mass_batch(int rows, float temperature, GpuTop64Mass* out);
+    void read_last_logits_row(int row, std::vector<float>& out);
     // Compact host-RAM checkpoint of the stage's recurrent/ring state (KDA states + conv rings, sparse indexer
     // partial tails, and layer-45 MTP hidden ring). Large sparse MLA KV and compressed indexer key tables stay
     // in VRAM at 0..pos-1 and are reused in place along the same token lineage.
@@ -133,6 +144,8 @@ public:
     void restore_prefix_snapshot(const StagePrefixSnap& snap);
     void rollback(int keep_pos);
     void reset();
+    // Persist the XEH1 hot-expert profile when --moe-hot-profile is active (no-op otherwise).
+    void save_hot_profile();
     // Layer-45 drafter (last stage only; every call is a no-op / false elsewhere).
     bool has_mtp() const;
     // A new sequence of n_prompt tokens is about to prefill: start capturing the backbone hidden states.
@@ -145,6 +158,10 @@ public:
     int mtp_propose_sampled(const std::vector<int32_t>& hist, int pos, int k, const MtpSampleFn& sample_fn,
                             std::vector<int32_t>& out_drafts, std::vector<std::vector<int>>& out_q_ids,
                             std::vector<std::vector<float>>& out_q_probs);
+    int mtp_propose_sampled_topk(const std::vector<int32_t>& hist, int pos, int k, Sampler& sampler,
+                                 const SamplingParams& sp, std::vector<int32_t>& out_drafts,
+                                 std::vector<std::vector<int>>& out_q_ids,
+                                 std::vector<std::vector<float>>& out_q_probs);
     std::string mtp_stats() const;
     void prepare_prefill_rows(int rows);
     // Prefill scratch planning: whether `rows` fits in free VRAM plus a temporary loan of the
@@ -225,9 +242,23 @@ public:
     void restore_prefix_snapshot(const PrefixSnap& snap);
     // skip_logits: an intermediate prompt chunk (no LM head, returns -1); see Glm5NextModel::forward.
     int forward(const std::vector<int32_t>& tokens, int pos, std::vector<float>* logits = nullptr,
-                bool all_logits = false, bool skip_logits = false);
+                bool all_logits = false, bool skip_logits = false, bool skip_readback = false);
+    void forward_argmax_rows(const std::vector<int32_t>& tokens, int pos, std::vector<int>& out_argmax);
+    // Certified GPU top-64 + exp-mass readback & fast sampled decode/verify (516 B/row D2H, clean fallback).
+    bool has_gpu_topk64() const;
+    void read_top64_and_mass(float temperature, GpuTop64Mass& out);
+    void read_top64_and_mass_batch(int rows, float temperature, GpuTop64Mass* out);
+    void read_last_logits_row(int row, std::vector<float>& out);
+    int forward_sample_topk64(const std::vector<int32_t>& tokens, int pos, Sampler& sampler,
+                              const SamplingParams& sp, bool structured_active = false);
+    void forward_verify_dist_topk64(const std::vector<int32_t>& tokens, int pos, const int* drafts, int k,
+                                    const std::vector<std::vector<int>>& q_ids,
+                                    const std::vector<std::vector<float>>& q_probs,
+                                    Sampler& sampler, const SamplingParams& sp, const std::set<int>& eos_ids,
+                                    int& out_acc, int& out_bonus);
     void rollback(int keep_pos);
     void reset();
+    void save_hot_profile();
     const Glm5NextConfig& config() const;
     int max_seq_len() const;
     int num_stages() const { return (int)stages_.size(); }
@@ -238,6 +269,10 @@ public:
     int mtp_propose_sampled(const std::vector<int32_t>& hist, int pos, int k, const Glm5NextModel::MtpSampleFn& sample_fn,
                             std::vector<int32_t>& out_drafts, std::vector<std::vector<int>>& out_q_ids,
                             std::vector<std::vector<float>>& out_q_probs);
+    int mtp_propose_sampled_topk(const std::vector<int32_t>& hist, int pos, int k, Sampler& sampler,
+                                 const SamplingParams& sp, std::vector<int32_t>& out_drafts,
+                                 std::vector<std::vector<int>>& out_q_ids,
+                                 std::vector<std::vector<float>>& out_q_probs);
     std::string mtp_stats() const;
     std::string describe() const;
     std::string tier_stats() const;

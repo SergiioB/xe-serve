@@ -16,6 +16,9 @@ namespace xe2 {
 
 struct SemVer {
     int major = 0, minor = 0, patch = 0;
+    bool prerelease = false;
+    std::string pre_tag;
+    int pre_num = 0;
     bool valid = false;
 };
 
@@ -23,8 +26,20 @@ inline SemVer parse_semver(const std::string& raw) {
     SemVer v;
     const char* s = raw.c_str();
     while (*s == ' ' || *s == '\t' || *s == 'v' || *s == 'V') ++s;
-    if (std::sscanf(s, "%d.%d.%d", &v.major, &v.minor, &v.patch) == 3) {
+    int n_consumed = 0;
+    if (std::sscanf(s, "%d.%d.%d%n", &v.major, &v.minor, &v.patch, &n_consumed) == 3) {
         v.valid = true;
+        if (s[n_consumed] == '-') {
+            v.prerelease = true;
+            std::string tail(s + n_consumed + 1);
+            const size_t dot = tail.find('.');
+            if (dot != std::string::npos) {
+                v.pre_tag = tail.substr(0, dot);
+                v.pre_num = std::atoi(tail.c_str() + dot + 1);
+            } else {
+                v.pre_tag = tail;
+            }
+        }
     }
     return v;
 }
@@ -35,7 +50,14 @@ inline bool is_newer_version(const std::string& latest, const std::string& curre
     if (!a.valid || !b.valid) return false;
     if (a.major != b.major) return a.major > b.major;
     if (a.minor != b.minor) return a.minor > b.minor;
-    return a.patch > b.patch;
+    if (a.patch != b.patch) return a.patch > b.patch;
+    // Final release (no prerelease suffix) is newer than a prerelease of the same core version.
+    if (a.prerelease != b.prerelease) return !a.prerelease && b.prerelease;
+    if (a.prerelease && b.prerelease) {
+        if (a.pre_tag != b.pre_tag) return a.pre_tag > b.pre_tag;
+        return a.pre_num > b.pre_num;
+    }
+    return false;
 }
 
 inline void print_update_banner_if_newer(const std::string& current_ver, const std::string& latest_tag) {
@@ -44,7 +66,7 @@ inline void print_update_banner_if_newer(const std::string& current_ver, const s
     std::fprintf(stderr,
         "\n======================================================================\n"
         "  [xe-serve] Update available: v%s -> %s\n"
-        "  Upgrade:  git pull && ./install.sh\n"
+        "  Upgrade:  xe-serve update   (or: ./install.sh --update)\n"
         "  Release:  https://github.com/SergiioB/xe-serve/releases/tag/%s\n"
         "  (Disable with --no-update-check, XE_SERVE_NO_UPDATE_CHECK=1, or DO_NOT_TRACK=1)\n"
         "======================================================================\n\n",
@@ -106,10 +128,16 @@ inline void check_for_updates_async(const std::string& current_ver, bool enabled
     }
 
     std::thread([current_ver, cache_file, cached_tag, now]() {
-        FILE* fp = popen(
-            "curl -fsSL --max-time 2 -H \"Accept: application/vnd.github+json\" "
-            "\"https://api.github.com/repos/SergiioB/xe-serve/releases/latest\" 2>/dev/null",
-            "r");
+#if defined(_WIN32)
+        constexpr const char* kNullDev = "NUL";
+#else
+        constexpr const char* kNullDev = "/dev/null";
+#endif
+        const std::string cmd =
+            std::string("curl -fsSL --max-time 2 -H \"Accept: application/vnd.github+json\" "
+                        "\"https://api.github.com/repos/SergiioB/xe-serve/releases/latest\" 2>") +
+            kNullDev;
+        FILE* fp = popen(cmd.c_str(), "r");
         if (!fp) return;
         std::string body;
         std::array<char, 512> buf{};

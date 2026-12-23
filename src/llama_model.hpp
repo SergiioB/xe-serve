@@ -5,12 +5,14 @@
 #include "exl3_dense_dec_sk.hpp"
 #include "exl3_dense_prefill.hpp"
 #include "l0_runtime.hpp"
+#include "llama_prefix_cache.hpp"
 #include "qwen4_exl3.hpp"
 #include "safetensors.hpp"
 #include "sampler.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -76,6 +78,29 @@ struct LlamaLayerWeights {
     void* v_scale = nullptr; // [num_slots, max_seq, Hkv] FP32 when kv_int8_
 };
 
+struct LlamaKvSlots {
+    size_t data_bytes = 0, scale_bytes = 0;
+    struct View { void *k, *v, *ks, *vs; };
+    static LlamaKvSlots for_config(const LlamaConfig& cfg, int max_seq, bool int8) {
+        const size_t rows = static_cast<size_t>(max_seq) * cfg.num_kv_heads;
+        return {rows * cfg.head_dim * (int8 ? sizeof(int8_t) : sizeof(uint16_t)), int8 ? rows * sizeof(float) : 0};
+    }
+    View at(const LlamaLayerWeights& w, int slot) const noexcept {
+        const size_t data = static_cast<size_t>(slot) * data_bytes;
+        const size_t scale = static_cast<size_t>(slot) * scale_bytes;
+        return {static_cast<uint8_t*>(w.k_cache) + data, static_cast<uint8_t*>(w.v_cache) + data,
+                scale_bytes ? static_cast<uint8_t*>(w.k_scale) + scale : nullptr,
+                scale_bytes ? static_cast<uint8_t*>(w.v_scale) + scale : nullptr};
+    }
+};
+
+// Default prefill chunk for scratch sized to max_batch (XeBit4 uses the 256-row XMX tiles via
+// k_dpas_m256_; EXL3 already defaults to the full max_batch).
+inline int llama_default_prefill_chunk(bool is_exl3, int max_batch) noexcept {
+    if (max_batch <= 0) return 1;
+    return is_exl3 ? max_batch : std::min(2048, max_batch);
+}
+
 // Split-KV decode geometry shared by the launcher and the CPU tests (same bucket boundaries as the kernels).
 inline int llama_split_bucket_for_pos(int p) noexcept {
     return (p < 128) ? 0 : ((p < 1024) ? 1 : ((p < 4096) ? 2 : ((p < 16384) ? 3 : ((p < 65536) ? 4 : 5))));
@@ -83,6 +108,20 @@ inline int llama_split_bucket_for_pos(int p) noexcept {
 inline int llama_num_splits_for_bucket(int b) noexcept {
     static constexpr int ns[6] = {1, 16, 32, 64, 128, 128};
     return ns[std::max(0, std::min(5, b))];
+}
+// D=256 split-KV ladder matching attn_gqa_bf16_d256 & attn_gqa_slm_bf16_d256 (zero idle WGs).
+inline int llama_d256_split_bucket_for_pos(int p) noexcept {
+    return (p < 128) ? 0 : ((p < 2048) ? 1 : ((p < 8192) ? 2 : ((p < 32768) ? 3 : ((p < 65536) ? 4 : 5))));
+}
+inline int llama_d256_num_splits_for_bucket(int b) noexcept {
+    static constexpr int ns[6] = {1, 8, 16, 32, 64, 128};
+    return ns[std::max(0, std::min(5, b))];
+}
+inline int llama_split_bucket_for_pos_d(int p, int head_dim) noexcept {
+    return (head_dim == 256) ? llama_d256_split_bucket_for_pos(p) : llama_split_bucket_for_pos(p);
+}
+inline int llama_num_splits_for_bucket_d(int b, int head_dim) noexcept {
+    return (head_dim == 256) ? llama_d256_num_splits_for_bucket(b) : llama_num_splits_for_bucket(b);
 }
 // Split-K partial scratch only needs the split count of the deepest bucket reachable up to max_seq.
 inline int llama_decode_alloc_splits(int max_seq) {
@@ -104,10 +143,10 @@ public:
     bool kv_int8_ = false;
     bool use_graph_replay_ = true;
     bool imm_dirty_ = false;
-    size_t kv_data_per_slot_ = 0;
-    size_t kv_scale_per_slot_ = 0;
+    LlamaKvSlots kv_slots_;
 
     ze_module_handle_t mod_xe2_ = nullptr;
+    ze_module_handle_t mod_xe2_128_ = nullptr;
     ze_module_handle_t mod_dec_ = nullptr;
     ze_module_handle_t mod_xmx_ = nullptr;
     ze_module_handle_t mod_exl3_ = nullptr;
@@ -148,6 +187,12 @@ public:
     ze_kernel_handle_t k_dpas_m64_ = nullptr;
     ze_kernel_handle_t k_dpas_m128_wg8_ = nullptr;
     ze_kernel_handle_t k_dpas_m128_ = nullptr;
+    ze_kernel_handle_t k_dpas_m256_ = nullptr;
+    ze_kernel_handle_t k_qkv_rope_slots_bf16_ = nullptr;
+    ze_kernel_handle_t k_qkv_rope_slots_i8_ = nullptr;
+    ze_kernel_handle_t k_attn_dec_slots_bf16_ = nullptr;
+    ze_kernel_handle_t k_attn_dec_slots_i8_ = nullptr;
+    ze_kernel_handle_t k_attn_dec_slots_d256_ = nullptr;
 
     // Native EXL3 (mul1) kernels (reused from qwen4_exl3 & qwen4_exl3_decode128, 0 B spill)
     bool exl3_dp_enabled_ = false;
@@ -158,8 +203,10 @@ public:
     ze_kernel_handle_t k_exl3_in_i8_ = nullptr;
     ze_kernel_handle_t k_exl3_moe_in_gu_f16_ = nullptr;
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> k_exl3_dense_dec_{};
+    std::array<ze_kernel_handle_t, kExl3NumAllBitrates> k_exl3_dense_dec32_{};
     Exl3DecSk exl3_sk_;   // Split-K dense decode for narrow-N projections (src/exl3_dense_dec_sk.hpp)
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> k_exl3_lmhead_dec_{};
+    std::array<ze_kernel_handle_t, kExl3NumLmHeadBitrates> k_exl3_lmhead_dec32_{};
     std::array<ze_kernel_handle_t, kExl3NumMoeBitrates> k_exl3_moe_dec_{};
     std::array<ze_kernel_handle_t, kExl3NumI8Bitrates>  k_exl3_dense_pre_i8_{};
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> k_exl3_dense_pre_f16_{};
@@ -210,8 +257,28 @@ public:
     int host_ring_idx_ = 0;
 
     ze_command_list_handle_t graph_m1_[6]{};
+    ze_command_list_handle_t graph_m1_topk_[6]{};
+    ze_command_list_handle_t graph_m1_mass_[6]{};
+    float graph_m1_mass_temp_ = 0.0f;
+    int   m1_sample_hint_ = 0;       // 0 = argmax, 1 = topk64, 2 = topk64+mass
+    float m1_mass_hint_temp_ = 0.0f;
+    bool  m1_topk_ready_ = false;
+    bool  m1_mass_ready_ = false;
+    float m1_mass_ready_temp_ = 0.0f;
+    bool  m1_topk_consumed_ = false;
     ze_command_list_handle_t graph_verify_[17][6]{};
     std::unordered_map<int, ze_command_list_handle_t> graph_slots_;
+    std::unordered_map<int, ze_command_list_handle_t> graph_slots_topk_;
+    std::unordered_map<int, ze_command_list_handle_t> graph_slots_mass_;
+    float graph_slots_mass_temp_ = 0.0f;
+    int slots_out_rows_ = 0;
+    bool slots_topk_ready_ = false;
+    bool slots_mass_ready_ = false;
+    float slots_mass_temp_ = 0.0f;
+    int decode_rows_ = 0;
+    void* d_slot_ids_ = nullptr;
+    int* h_slot_ids_ = nullptr;
+    std::unique_ptr<LlamaPrefixCache> t2_cache_;
     bool verify_w4a8_ = false;
     void* d_topk_part_val_ = nullptr;
     void* d_topk_part_idx_ = nullptr;
@@ -233,12 +300,12 @@ public:
 
     void forward_batch(const int* tok_ids, const int* positions, int M,
                        int* out_next_tokens, bool compute_lm_head = true,
-                       float* dump_last_logits = nullptr);
+                       float* dump_last_logits = nullptr, bool compute_topk = false);
 
     // Multi-slot concurrent inference API (slots 0 .. num_slots-1, bit-exact ndiff=0 vs C=1).
     void prefill_slot(int slot, const int* tok_ids, const int* positions, int M,
                       int* out_next_tokens, bool compute_lm_head = true,
-                      float* dump_last_logits = nullptr);
+                      float* dump_last_logits = nullptr, bool compute_topk = false);
     void copy_kv_prefix(int src_slot, int dst_slot, int n_tokens);
     void decode_slots(int num_active, const int* slot_ids, const int* tok_ids,
                       const int* positions, int* out_next_tokens,
@@ -254,6 +321,22 @@ public:
     }
     // Scores rows [row0, row0 + rows) of the latest compute_lm_head=false prefill forward.
     void read_prefill_logits_rows(int row0, int rows, float* dst);
+    // Batched GPU top-64 + softmax mass of the last decode_slots call's rows; one sync when the
+    // graph already read them back, else one top-k pass plus per-row mass kernels.
+    void read_top64_and_mass_rows(int n, const float* temperatures, GpuTop64Mass* out);
+    void read_last_logits_row(int row, float* dst);
+    // Executes a multi-slot decode step with an explicit graph output mode (0 argmax, 1 top-64,
+    // 2 top-64 + mass at mass_temp). Uses pointer-table slot graphs for any slot assignment.
+    bool decode_slots_planned(int num_active, const int* slot_ids, const int* tok_ids,
+                              const int* positions, int* out_next_tokens, int out_mode, float mass_temp);
+
+    // Tier-2 copy-on-write host prefix cache (src/llama_prefix_cache.hpp), format llama_t2_v1.
+    void init_t2_prefix_cache(const std::string& model_dir, int64_t budget_mb = -1);
+    LlamaT2Hit restore_t2_prefix(const std::vector<int>& prompt, int min_len, int slot = 0);
+    bool capture_t2_prefix(const std::vector<int>& tokens, int slot = 0);
+    bool t2_prefix_cache_enabled() const noexcept { return t2_cache_ != nullptr; }
+    size_t t2_prefix_cache_bytes() const noexcept { return t2_cache_ ? t2_cache_->resident_bytes() : 0; }
+    const LlamaT2Stats* t2_prefix_cache_stats() const noexcept { return t2_cache_ ? &t2_cache_->stats() : nullptr; }
 
 private:
     int eval_prefill_rows_ = 0;
@@ -262,24 +345,28 @@ private:
     void load_config_and_weights(const std::string& model_dir, const std::string& kernel_dir);
     void alloc_scratch_and_kv();
     void record_m1_graphs();
+    ze_command_list_handle_t get_or_record_m1_topk_graph(int bucket);
+    ze_command_list_handle_t get_or_record_m1_mass_graph(int bucket, float temperature);
     ze_command_list_handle_t get_or_record_verify_graph(int M, int bucket);
-    ze_command_list_handle_t get_or_record_slots_graph(int C, int bucket);
+    ze_command_list_handle_t get_or_record_slots_graph(int C, int bucket, int out_mode = 0, float mass_temp = 0.0f);
     void launch_dense_linear(const LlamaPackedLinear& lin, void* x, void* out, int M, bool exact_dec = false);
     void launch_exl3_linear(const LlamaPackedLinear& lin, void* x, void* out, int M, bool exact_dec = false);
     void launch_lm_head(void* norm_in, void* logits_out, int lm_M);
-    void enqueue_step_body(int M, int num_splits, bool compute_lm_head, void* logits_ptr, int slot = 0);
-    void enqueue_slots_slice(int slice_off, int slice_cnt, const int* slot_ids, int num_splits);
-    void* k_cache_ptr(const LlamaLayerWeights& lw, int slot) const noexcept {
-        return static_cast<uint8_t*>(lw.k_cache) + static_cast<size_t>(slot) * kv_data_per_slot_;
+    void enqueue_step_body(int M, int num_splits, bool compute_lm_head, void* logits_ptr, int slot = 0,
+                           int out_mode = 0, float mass_temp = 0.0f);
+    void enqueue_slots(int C, int num_splits, int out_mode = 0, float mass_temp = 0.0f);
+    int split_bucket_for_pos(int p) const noexcept { return llama_split_bucket_for_pos_d(p, cfg_.head_dim); }
+    int num_splits_for_bucket(int b) const noexcept { return llama_num_splits_for_bucket_d(b, cfg_.head_dim); }
+    void invalidate_m1_sample_cache() noexcept {
+        if (m1_topk_ready_ && !m1_topk_consumed_) m1_sample_hint_ = 0;
+        m1_topk_ready_ = false;
+        m1_mass_ready_ = false;
+        m1_topk_consumed_ = false;
     }
-    void* v_cache_ptr(const LlamaLayerWeights& lw, int slot) const noexcept {
-        return static_cast<uint8_t*>(lw.v_cache) + static_cast<size_t>(slot) * kv_data_per_slot_;
-    }
-    void* k_scale_ptr(const LlamaLayerWeights& lw, int slot) const noexcept {
-        return kv_int8_ ? (static_cast<uint8_t*>(lw.k_scale) + static_cast<size_t>(slot) * kv_scale_per_slot_) : nullptr;
-    }
-    void* v_scale_ptr(const LlamaLayerWeights& lw, int slot) const noexcept {
-        return kv_int8_ ? (static_cast<uint8_t*>(lw.v_scale) + static_cast<size_t>(slot) * kv_scale_per_slot_) : nullptr;
+    void invalidate_slots_sample_cache() noexcept {
+        slots_topk_ready_ = false;
+        slots_mass_ready_ = false;
+        slots_out_rows_ = 0;
     }
 };
 

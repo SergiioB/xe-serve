@@ -11,9 +11,12 @@
 // is interpreted.
 
 #include "dsv41_ep.hpp"
+#include "sampler.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -367,10 +370,15 @@ inline Glm5ArenaPlan glm5_plan_arena(const Glm5ArenaGeo& g, size_t dev_budget) {
         const size_t a8d = mq * I;
         const size_t sxd = mq * (I / 128) * 4;
         const size_t xhd = mq * 4;
-        const size_t ag = md * (size_t)H * 2;
+        // pre_a_g is EXL3-only decode-row scratch; the FP8 grouped path reuses it as the
+        // [pair, I] BF16 SwiGLU activation slab.
+        const size_t ag = g.exl3 ? md * (size_t)H * 2 : mnp * I * 2;
         const size_t au = md * (size_t)H * 2;
         const size_t ad = md * I * 2;
-        const size_t wq = (size_t)g.strip_item_cap * (size_t)H * I;
+        // EXL3 uses pre_wq as the dequantized weight-strip cache; the FP8 grouped path reuses the
+        // same region as the [pair, H] BF16 down-projection slab, which is far smaller.
+        const size_t wq = g.exl3 ? (size_t)g.strip_item_cap * (size_t)H * I
+                                 : (size_t)g.moe_max_pairs * (size_t)H * 2;
         set(kGabPreQ8, "pre_q8", q8, kGalRouted, true);
         set(kGabPreSx, "pre_sx", sx, kGalRouted, true);
         set(kGabPreXh, "pre_xh", xh, kGalRouted, true);
@@ -581,5 +589,158 @@ void glm5_index_compress4_reference(const float* keys, const float* gates, const
 // Expand compressed-group selections into physical token ids and append the unfinished tail.
 // pos is the absolute query position; out has kg*group+group-1 entries.
 void glm5_index_expand_reference(const int* groups, int kg, int group, int pos, int* out);
+
+// Compact 516 B GPU top-64 + exp-mass transfer record written by glm5_topk64_mass_s2:
+// 64 descending (val, idx) pairs (val[0] = max finite logit, ties by smaller token id) + total exp-mass
+// (negative encodes row_has_nan = true so the full row is read cleanly on fallback).
+struct Glm5Top64Packed {
+    static constexpr int K = 64;
+    static constexpr int kChunks = 128; // matches GpuTop64Mass::kMassWorkGroups
+    static constexpr int kWords = 129;  // 64 val + 64 idx + 1 mass/nan
+    float val[K];
+    int32_t idx[K];
+    float mass;
+};
+static_assert(sizeof(Glm5Top64Packed) == 516, "Glm5Top64Packed must be exactly 516 bytes");
+
+inline void glm5_unpack_top64_mass(const Glm5Top64Packed& src, GpuTop64Mass& dst) noexcept {
+    static_assert(Glm5Top64Packed::K == GpuTop64Mass::K, "top-64 width mismatch");
+    std::memcpy(dst.val, src.val, sizeof(dst.val));
+    std::memcpy(dst.idx, src.idx, sizeof(dst.idx));
+    dst.row_has_nan = (src.mass < 0.0f) || std::isnan(src.mass);
+    dst.mass = dst.row_has_nan ? 0.0f : src.mass;
+}
+
+// Whether a SamplingParams configuration is eligible for the certified GPU top-64 + exp-mass path
+// (either exact top_k in 1..64 or certified nucleus top_p < 1.0 without penalties/logprobs/grammar/suppress).
+inline bool glm5_can_use_gpu_topk64(const SamplingParams& sp, bool structured_active = false) noexcept {
+    if (structured_active || sp.suppressed_token_id >= 0) return false;
+    return sp.uses_gpu_topk() || Sampler::nucleus_from_topk_ok(sp);
+}
+
+// Whether the 64 GPU top-k pairs hold the exact unfiltered/pre-top-p support needed by
+// Sampler::sample_topk_with_probs / Sampler::verify_draft_token_dist_topk.
+inline bool glm5_top64_exact_support(const GpuTop64Mass& g, int V, const SamplingParams& sp) noexcept {
+    if (g.row_has_nan || sp.temperature <= 0.0f || sp.has_penalties() || sp.reports_logprobs() ||
+        sp.suppressed_token_id >= 0) {
+        return false;
+    }
+    if (sp.top_k > 0 && sp.top_k <= GpuTop64Mass::K) {
+        const int need = (V < sp.top_k) ? V : sp.top_k;
+        for (int i = 0; i < need; ++i) {
+            if (!std::isfinite(g.val[i])) return false;
+        }
+        return true;
+    }
+    if (sp.top_k == 0 && sp.min_p > 0.0f && sp.min_p <= 1.0f && std::isfinite(g.val[0])) {
+        const float mx = g.val[0];
+        const float threshold = std::max(mx - 30.0f * sp.temperature, mx + sp.temperature * std::log(sp.min_p));
+        return V <= GpuTop64Mass::K || (std::isfinite(g.val[GpuTop64Mass::K - 1]) && g.val[GpuTop64Mass::K - 1] < threshold);
+    }
+    return false;
+}
+
+// Certified single-token sampling from a GpuTop64Mass record; returns false without touching Sampler RNG
+// when full-row fallback is required (NaN, overflow beyond top-64, penalties/grammar/logprobs).
+inline bool glm5_try_sample_top64(const GpuTop64Mass& g, int V, Sampler& sampler,
+                                  const SamplingParams& sp, int& out_token, bool structured_active = false) {
+    if (!glm5_can_use_gpu_topk64(sp, structured_active) || g.row_has_nan) return false;
+    if (sp.uses_gpu_topk()) {
+        if (!glm5_top64_exact_support(g, V, sp)) return false;
+        const int k = (V < GpuTop64Mass::K) ? V : GpuTop64Mass::K;
+        out_token = sampler.sample_from_topk(g.val, g.idx, k, sp);
+        return true;
+    }
+    if (Sampler::nucleus_from_topk_ok(sp)) {
+        return sampler.sample_nucleus_from_topk(g, V, sp, out_token);
+    }
+    return false;
+}
+
+// Default minimum row count for GLM-5.3 absorbed-MLA XMX (glm5_mla_{qback,vproj}_xmx_bf16).
+// M = 1..16 all slice into 8-row XMX launches so M = 1 serial and M = 2..16 verify execute
+// bit-identical DPAS accumulation per row (ndiff = 0, +9.6% decode).
+inline constexpr int kGlm5MlaXmxDefaultMinM = 1;
+inline constexpr int kGlm5MlaXmxSliceRows = 8;
+
+struct Glm5MlaSlice {
+    int m_off = 0;
+    int m_sub = 0;
+};
+
+struct Glm5MlaXmxDispatchPlan {
+    bool use_xmx = false;
+    bool sliced = false;
+    int n_slices = 0;
+    Glm5MlaSlice slices[2]{};
+};
+
+// Pure-CPU MLA XMX dispatch planner shared by Glm5NextModel and CPU unit tests.
+// When single_pass_m16 is true (VNNI-prepacked kv_b kernels), M = 9..16 execute in one launch
+// with two 8-row DPAS accumulators (reading kv_b once instead of twice, bit-identical to sliced M <= 8).
+inline constexpr Glm5MlaXmxDispatchPlan glm5_plan_mla_xmx(int M, int min_m, int max_verify,
+                                                          bool enabled, bool has_kernels,
+                                                          bool single_pass_m16 = false) noexcept {
+    Glm5MlaXmxDispatchPlan plan{};
+    if (!enabled || !has_kernels || M < 1 || M < min_m) return plan;
+    plan.use_xmx = true;
+    if (M <= max_verify) {
+        if (single_pass_m16 && M <= 16) {
+            plan.sliced = false;
+            plan.n_slices = 1;
+            plan.slices[0] = Glm5MlaSlice{0, M};
+            return plan;
+        }
+        plan.sliced = true;
+        int off = 0;
+        while (off < M && plan.n_slices < 2) {
+            const int sub = (M - off) < kGlm5MlaXmxSliceRows ? (M - off) : kGlm5MlaXmxSliceRows;
+            plan.slices[plan.n_slices++] = Glm5MlaSlice{off, sub};
+            off += sub;
+        }
+    }
+    return plan;
+}
+
+// Pack one layer's BF16 kv_b_proj [H*512, 512] into exact-same-size VNNI layout [H, 131072] uint32:
+//   wk_vnni[h][nb=0..31][kb=0..15][t=0..7][lane=0..15] from kv_b[h, k0+2t..k0+2t+1, n] (K=256, N=512).
+//   wv_vnni[h][nb=0..15][kb=0..31][t=0..7][lane=0..15] from kv_b[h, 256+n, k0+2t..k0+2t+1] (N=256, K=512).
+inline void glm5_pack_kv_b_vnni(const uint16_t* kv_b, int H, uint32_t* out) noexcept {
+    for (int h = 0; h < H; ++h) {
+        const uint16_t* src_h = kv_b + static_cast<size_t>(h) * 512u * 512u;
+        uint32_t* wk_out = out + static_cast<size_t>(h) * 131072u;
+        for (int nb = 0; nb < 32; ++nb) {
+            const int n0 = nb * 16;
+            for (int kb = 0; kb < 16; ++kb) {
+                const int k0 = kb * 16;
+                uint32_t* dst = wk_out + (static_cast<size_t>(nb) * 16u + static_cast<size_t>(kb)) * 128u;
+                for (int t = 0; t < 8; ++t) {
+                    const uint16_t* row_lo = src_h + static_cast<size_t>(k0 + 2 * t) * 512u + n0;
+                    const uint16_t* row_hi = row_lo + 512u;
+                    for (int lane = 0; lane < 16; ++lane) {
+                        dst[t * 16 + lane] = static_cast<uint32_t>(row_lo[lane]) |
+                                             (static_cast<uint32_t>(row_hi[lane]) << 16);
+                    }
+                }
+            }
+        }
+        uint32_t* wv_out = wk_out + 65536u;
+        const uint16_t* wv_src = src_h + 256u * 512u;
+        for (int nb = 0; nb < 16; ++nb) {
+            const int n0 = nb * 16;
+            for (int kb = 0; kb < 32; ++kb) {
+                const int k0 = kb * 16;
+                uint32_t* dst = wv_out + (static_cast<size_t>(nb) * 32u + static_cast<size_t>(kb)) * 128u;
+                for (int lane = 0; lane < 16; ++lane) {
+                    const uint16_t* row = wv_src + static_cast<size_t>(n0 + lane) * 512u + k0;
+                    for (int t = 0; t < 8; ++t) {
+                        dst[t * 16 + lane] = static_cast<uint32_t>(row[2 * t]) |
+                                             (static_cast<uint32_t>(row[2 * t + 1]) << 16);
+                    }
+                }
+            }
+        }
+    }
+}
 
 } // namespace xe2
