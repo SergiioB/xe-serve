@@ -59,6 +59,13 @@ struct Fake {
         ++restores;
         slot_positions.at((size_t)slot) = snap.cur_pos;
     }
+    // muse_batch's lineage path calls the #356 batch-naming pair (slot-portable snapshots
+    // for the orphan pool); the real model fills StagePrefixSnap::globals there. The Fake
+    // has no globals, so delegate to the slot-naming implementations above.
+    Model::StagePrefixSnap capture_prefix_snapshot(int slot) { return capture_slot_prefix_snapshot(slot); }
+    void restore_prefix_snapshot(const Model::StagePrefixSnap& snap, int slot) {
+        restore_slot_prefix_snapshot(slot, snap);
+    }
     Row row() const {
         Row r{};
         r.count = 1;

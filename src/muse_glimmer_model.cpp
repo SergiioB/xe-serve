@@ -4192,6 +4192,272 @@ void MuseGlimmerModel::restore_slot_prefix_snapshot(int slot, const StagePrefixS
     d.positions[(size_t)slot] = snap.cur_pos;
 }
 
+// ---- Batch (multi-slot) variants: per-sequence-slot snapshot / rollback / reset ----
+// Slot state: positions[slot] tracks each sequence; SWA rings live at slot-strided offsets
+// (slot * kv_cap * hkv_local * head_dim elements, run_layers span indexing); DFlash rings at
+// ring(buf, slot) = buf + slot * df.ring_cap * Hkv * HD elements. In batch mode the df context
+// position is derived from positions[slot] (df.ctx_pos stays single-slot only).
+
+MuseGlimmerModel::StagePrefixSnap MuseGlimmerModel::capture_prefix_snapshot(int slot) {
+    auto& d = *impl_;
+    if (d.slots < 2 || slot < 0 || slot >= d.slots)
+        throw std::logic_error("batched snapshot requires a batch model and a valid slot");
+    rt_->sync();
+    StagePrefixSnap snap;
+    snap.lb = lb_;
+    snap.le = le_;
+    snap.has_dflash = d.df.loaded;
+    const int cur = d.positions[slot];
+    snap.cur_pos = cur;
+    snap.df_ctx_pos = cur;
+
+    const size_t swa_row_b = (size_t)d.hkv_local * (size_t)cfg_.head_dim * sizeof(uint16_t);
+    const int swa_valid = std::min(cur, cfg_.sliding_window);
+    const int swa_start = cur - swa_valid;
+
+    for (const auto& lw : d.layers) {
+        if (lw.is_global) continue;
+        StagePrefixSnap::SwaRingSnap rs;
+        rs.layer_idx = lw.layer_idx;
+        rs.valid_rows = swa_valid;
+        if (swa_valid > 0) {
+            rs.k_ring.resize((size_t)swa_valid * swa_row_b);
+            rs.v_ring.resize((size_t)swa_valid * swa_row_b);
+        }
+        snap.swa_rings.push_back(std::move(rs));
+    }
+
+    const size_t df_row_b = d.df.loaded
+                                ? ((size_t)d.df.cfg.num_key_value_heads * (size_t)d.df.cfg.head_dim * sizeof(uint16_t))
+                                : 0;
+    const int df_valid = d.df.loaded ? std::min(cur, d.df.cfg.sliding_window) : 0;
+    const int df_start = cur - df_valid;
+    if (d.df.loaded) {
+        snap.df_rings.resize(d.df.layers.size());
+        for (size_t l = 0; l < d.df.layers.size(); ++l) {
+            auto& rs = snap.df_rings[l];
+            rs.layer_idx = (int)l;
+            rs.valid_rows = df_valid;
+            if (df_valid > 0) {
+                rs.k_ring.resize((size_t)df_valid * df_row_b);
+                rs.v_ring.resize((size_t)df_valid * df_row_b);
+            }
+        }
+    }
+
+    // Global KV rows [0..cur): the slot's linear global-KV region, captured raw (Q4 bytes
+    // + scales, or fp16) so the snapshot is slot-portable — the orphan pool parks lineages
+    // on slots whose VRAM a non-matching job has overwritten.
+    snap.global_rows = cur;
+    {
+        int gl_count = 0;
+        for (const auto& lw : d.layers)
+            if (lw.is_global) ++gl_count;
+        snap.globals.resize((size_t)gl_count);
+        size_t gi = 0;
+        for (const auto& lw : d.layers) {
+            if (!lw.is_global) continue;
+            auto& gs = snap.globals[gi++];
+            gs.layer_idx = lw.layer_idx;
+            gs.kv_q4 = lw.kv_q4;
+            const size_t row_k = lw.kv_q4 ? (size_t)d.hkv_local * (size_t)(cfg_.head_dim / 2)
+                                          : (size_t)d.hkv_local * (size_t)cfg_.head_dim * sizeof(uint16_t);
+            const size_t row_sc = lw.kv_q4 ? (size_t)d.hkv_local * (size_t)(cfg_.head_dim / 32) * sizeof(uint16_t)
+                                           : 0;
+            gs.k_rows.resize((size_t)cur * row_k);
+            gs.v_rows.resize((size_t)cur * row_k);
+            if (lw.kv_q4) {
+                gs.k_sc.resize((size_t)cur * row_sc);
+                gs.k_off.resize((size_t)cur * row_sc);
+                gs.v_sc.resize((size_t)cur * row_sc);
+                gs.v_off.resize((size_t)cur * row_sc);
+            }
+        }
+    }
+
+    // Batched D2H with a single final sync().
+    {
+        L0Runtime::DmaUnwindGuard guard(*rt_);
+        size_t si = 0;
+        for (const auto& lw : d.layers) {
+            if (lw.is_global) continue;
+            auto& rs = snap.swa_rings[si++];
+            const uint8_t* k_base = static_cast<const uint8_t*>(lw.k_cache) + (size_t)slot * lw.kv_cap * swa_row_b;
+            const uint8_t* v_base = static_cast<const uint8_t*>(lw.v_cache) + (size_t)slot * lw.kv_cap * swa_row_b;
+            int done = 0;
+            while (done < swa_valid) {
+                const int ring_idx = (swa_start + done) % lw.ring_cap;
+                const int seg = std::min(swa_valid - done, lw.ring_cap - ring_idx);
+                const size_t seg_b = (size_t)seg * swa_row_b;
+                rt_->d2h(rs.k_ring.data() + (size_t)done * swa_row_b, k_base + (size_t)ring_idx * swa_row_b, seg_b);
+                rt_->d2h(rs.v_ring.data() + (size_t)done * swa_row_b, v_base + (size_t)ring_idx * swa_row_b, seg_b);
+                done += seg;
+            }
+        }
+        if (d.df.loaded && df_valid > 0) {
+            for (size_t l = 0; l < d.df.layers.size(); ++l) {
+                const auto& dl = d.df.layers[l];
+                auto& rs = snap.df_rings[l];
+                const uint8_t* k_base = static_cast<const uint8_t*>(d.ring(dl.k_cache, slot));
+                const uint8_t* v_base = static_cast<const uint8_t*>(d.ring(dl.v_cache, slot));
+                int done = 0;
+                while (done < df_valid) {
+                    const int ring_idx = (df_start + done) % d.df.ring_cap;
+                    const int seg = std::min(df_valid - done, d.df.ring_cap - ring_idx);
+                    const size_t seg_b = (size_t)seg * df_row_b;
+                    rt_->d2h(rs.k_ring.data() + (size_t)done * df_row_b, k_base + (size_t)ring_idx * df_row_b, seg_b);
+                    rt_->d2h(rs.v_ring.data() + (size_t)done * df_row_b, v_base + (size_t)ring_idx * df_row_b, seg_b);
+                    done += seg;
+                }
+            }
+        }
+        // Global KV rows: raw D2H of the slot's linear region [0..cur).
+        {
+            size_t gi = 0;
+            for (const auto& lw : d.layers) {
+                if (!lw.is_global) continue;
+                auto& gs = snap.globals[gi++];
+                const size_t row_k = lw.kv_q4 ? (size_t)d.hkv_local * (size_t)(cfg_.head_dim / 2)
+                                              : (size_t)d.hkv_local * (size_t)cfg_.head_dim * sizeof(uint16_t);
+                const size_t row_sc = lw.kv_q4 ? (size_t)d.hkv_local * (size_t)(cfg_.head_dim / 32) * sizeof(uint16_t)
+                                               : 0;
+                const size_t slot_off = (size_t)slot * (size_t)lw.kv_cap;
+                const uint8_t* k_base = static_cast<const uint8_t*>(lw.k_cache) + slot_off * row_k;
+                const uint8_t* v_base = static_cast<const uint8_t*>(lw.v_cache) + slot_off * row_k;
+                rt_->d2h(gs.k_rows.data(), k_base, gs.k_rows.size());
+                rt_->d2h(gs.v_rows.data(), v_base, gs.v_rows.size());
+                if (lw.kv_q4) {
+                    const size_t sc_off = slot_off * row_sc;
+                    rt_->d2h(gs.k_sc.data(), static_cast<const uint8_t*>(lw.k_sc) + sc_off, gs.k_sc.size());
+                    rt_->d2h(gs.k_off.data(), static_cast<const uint8_t*>(lw.k_off) + sc_off, gs.k_off.size());
+                    rt_->d2h(gs.v_sc.data(), static_cast<const uint8_t*>(lw.v_sc) + sc_off, gs.v_sc.size());
+                    rt_->d2h(gs.v_off.data(), static_cast<const uint8_t*>(lw.v_off) + sc_off, gs.v_off.size());
+                }
+            }
+        }
+        rt_->sync();
+    }
+    return snap;
+}
+
+void MuseGlimmerModel::restore_prefix_snapshot(const StagePrefixSnap& snap, int slot) {
+    auto& d = *impl_;
+    if (d.slots < 2 || slot < 0 || slot >= d.slots)
+        throw std::logic_error("batched snapshot requires a batch model and a valid slot");
+    if (snap.lb != lb_ || snap.le != le_) {
+        throw std::runtime_error("MuseGlimmer: prefix snapshot stage layer range mismatch");
+    }
+    const size_t swa_row_b = (size_t)d.hkv_local * (size_t)cfg_.head_dim * sizeof(uint16_t);
+    const size_t df_row_b = d.df.loaded
+                                ? ((size_t)d.df.cfg.num_key_value_heads * (size_t)d.df.cfg.head_dim * sizeof(uint16_t))
+                                : 0;
+
+    {
+        L0Runtime::DmaUnwindGuard guard(*rt_);
+        size_t si = 0;
+        for (const auto& lw : d.layers) {
+            if (lw.is_global) continue;
+            const auto& rs = snap.swa_rings.at(si++);
+            const int valid = rs.valid_rows;
+            const int start = snap.cur_pos - valid;
+            uint8_t* k_base = static_cast<uint8_t*>(lw.k_cache) + (size_t)slot * lw.kv_cap * swa_row_b;
+            uint8_t* v_base = static_cast<uint8_t*>(lw.v_cache) + (size_t)slot * lw.kv_cap * swa_row_b;
+            const uint8_t* kp = rs.k_ring.data();
+            const uint8_t* vp = rs.v_ring.data();
+            int done = 0;
+            while (done < valid) {
+                const int ring_idx = (start + done) % lw.ring_cap;
+                const int seg = std::min(valid - done, lw.ring_cap - ring_idx);
+                const size_t seg_b = (size_t)seg * swa_row_b;
+                rt_->h2d(k_base + (size_t)ring_idx * swa_row_b, kp + (size_t)done * swa_row_b, seg_b); // h2d-batch-synced
+                rt_->h2d(v_base + (size_t)ring_idx * swa_row_b, vp + (size_t)done * swa_row_b, seg_b); // h2d-batch-synced
+                done += seg;
+            }
+        }
+        if (d.df.loaded && snap.has_dflash && snap.df_rings.size() == d.df.layers.size()) {
+            for (size_t l = 0; l < d.df.layers.size(); ++l) {
+                const auto& dl = d.df.layers[l];
+                const auto& rs = snap.df_rings[l];
+                const int valid = rs.valid_rows;
+                const int start = snap.df_ctx_pos - valid;
+                uint8_t* k_base = static_cast<uint8_t*>(d.ring(dl.k_cache, slot));
+                uint8_t* v_base = static_cast<uint8_t*>(d.ring(dl.v_cache, slot));
+                const uint8_t* kp = rs.k_ring.data();
+                const uint8_t* vp = rs.v_ring.data();
+                int done = 0;
+                while (done < valid) {
+                    const int ring_idx = (start + done) % d.df.ring_cap;
+                    const int seg = std::min(valid - done, d.df.ring_cap - ring_idx);
+                    const size_t seg_b = (size_t)seg * df_row_b;
+                    rt_->h2d(k_base + (size_t)ring_idx * df_row_b, kp + (size_t)done * df_row_b, seg_b); // h2d-batch-synced
+                    rt_->h2d(v_base + (size_t)ring_idx * df_row_b, vp + (size_t)done * df_row_b, seg_b); // h2d-batch-synced
+                    done += seg;
+                }
+            }
+        }
+        // Global KV rows: H2D back into the slot's linear region [0..global_rows). The batch
+        // capture always fills them; a snapshot with global_rows > 0 but no globals is a hard
+        // error, while global_rows == 0 (nothing captured) skips the transfer.
+        {
+            int gl_count = 0;
+            for (const auto& lw : d.layers)
+                if (lw.is_global) ++gl_count;
+            if (snap.global_rows > 0 && snap.globals.size() != (size_t)gl_count)
+                throw std::runtime_error("MuseGlimmer: prefix snapshot global-layer count mismatch");
+            if (!snap.globals.empty()) {
+                size_t gi = 0;
+                for (const auto& lw : d.layers) {
+                    if (!lw.is_global) continue;
+                    const auto& gs = snap.globals.at(gi++);
+                    if (gs.kv_q4 != lw.kv_q4)
+                        throw std::runtime_error("MuseGlimmer: prefix snapshot global-KV layout mismatch");
+                    const size_t row_k = lw.kv_q4 ? (size_t)d.hkv_local * (size_t)(cfg_.head_dim / 2)
+                                                  : (size_t)d.hkv_local * (size_t)cfg_.head_dim * sizeof(uint16_t);
+                    const size_t row_sc = lw.kv_q4 ? (size_t)d.hkv_local * (size_t)(cfg_.head_dim / 32) * sizeof(uint16_t)
+                                                   : 0;
+                    const size_t slot_off = (size_t)slot * (size_t)lw.kv_cap;
+                    if (gs.k_rows.size() != (size_t)snap.global_rows * row_k ||
+                        gs.v_rows.size() != (size_t)snap.global_rows * row_k)
+                        throw std::runtime_error("MuseGlimmer: prefix snapshot global-KV row size mismatch");
+                    uint8_t* k_base = static_cast<uint8_t*>(lw.k_cache) + slot_off * row_k;
+                    uint8_t* v_base = static_cast<uint8_t*>(lw.v_cache) + slot_off * row_k;
+                    rt_->h2d(k_base, gs.k_rows.data(), gs.k_rows.size()); // h2d-batch-synced
+                    rt_->h2d(v_base, gs.v_rows.data(), gs.v_rows.size()); // h2d-batch-synced
+                    if (lw.kv_q4) {
+                        const size_t sc_off = slot_off * row_sc;
+                        if (gs.k_sc.size() != (size_t)snap.global_rows * row_sc)
+                            throw std::runtime_error("MuseGlimmer: prefix snapshot global-scale size mismatch");
+                        rt_->h2d(static_cast<uint8_t*>(lw.k_sc) + sc_off, gs.k_sc.data(), gs.k_sc.size()); // h2d-batch-synced
+                        rt_->h2d(static_cast<uint8_t*>(lw.k_off) + sc_off, gs.k_off.data(), gs.k_off.size()); // h2d-batch-synced
+                        rt_->h2d(static_cast<uint8_t*>(lw.v_sc) + sc_off, gs.v_sc.data(), gs.v_sc.size()); // h2d-batch-synced
+                        rt_->h2d(static_cast<uint8_t*>(lw.v_off) + sc_off, gs.v_off.data(), gs.v_off.size()); // h2d-batch-synced
+                    }
+                }
+            }
+        }
+        rt_->sync();
+    }
+    d.positions[slot] = snap.cur_pos;
+}
+
+void MuseGlimmerModel::rollback_kv(int keep_pos, int slot) {
+    auto& d = *impl_;
+    if (d.slots < 2 || slot < 0 || slot >= d.slots)
+        throw std::logic_error("batched rollback requires a batch model and a valid slot");
+    // O(1) bit-exact rollback: global KV is linear at [0..keep_pos-1]; the SWA ring has
+    // ring_cap = sliding_window + prefill_chunk_cap, so a committed prefix never straddles
+    // a ring slot that a later verify row overwrote inside the kept window.
+    d.positions[slot] = std::max(0, keep_pos);
+}
+
+void MuseGlimmerModel::reset_kv(int slot) {
+    auto& d = *impl_;
+    if (d.slots < 2 || slot < 0 || slot >= d.slots)
+        throw std::logic_error("batched reset requires a batch model and a valid slot");
+    if (rt_) rt_->sync(); // drain prior transfers before resetting the slot position
+    d.positions[slot] = 0;
+}
+
 void MuseGlimmerModel::rollback_kv(int keep_pos) {
     if (impl_->slots > 1) throw std::logic_error("single-slot operation unavailable on batch model");
     auto& d = *impl_;

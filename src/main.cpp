@@ -13187,26 +13187,33 @@ static int run_main(int argc, char** original_argv) {
                 const uint64_t mg_pc_budget = (prefix_cache_mb >= 0) ? ((uint64_t)prefix_cache_mb << 20) : (1024ULL << 20);
                 const int mg_think_open = tok.reasoning_block(model_type).open_id;
                 hc.prefix_cache = prefix_cache_enabled;
+                // Lineage gauge: per-slot lineage checkpoints + the orphan pool live in host
+                // RAM behind muse_batch::run(); its sync_pc_bytes() feeds this atomic.
+                auto mg_pc_total = std::make_shared<std::atomic<uint64_t>>(0);
                 if (zc_on) {
                     hc.prefix_cache_bytes = [&pipe] { return pipe.batch_model().zc_cache_bytes(); };
+                } else if (hc.prefix_cache) {
+                    hc.prefix_cache_bytes = [mg_pc_total] { return mg_pc_total->load(); };
                 }
                 hc.thinking_budget_enforced = false;
                 const bool adaptive = eff_dflash_k > 0 && !set_dflash_k;
                 xe2::muse_batch::PrefixCacheOptions pc_opt;
                 pc_opt.enabled = prefix_cache_enabled;
-                pc_opt.total_budget_bytes = mg_pc_budget;
+                // --prefix-cache-mb is the PER-SLOT host checkpoint budget (prod semantics);
+                // PrefixCacheOptions carries the sum across slots and run() divides it back.
+                pc_opt.total_budget_bytes = mg_pc_budget * uint64_t(max_concurrent);
                 pc_opt.think_open_id = mg_think_open;
                 const std::string pc_desc = zc_on
                     ? (prefix_cache_enabled ? "zero-copy paged" : "off")
                     : (prefix_cache_enabled
-                           ? ("on" + (mg_pc_budget > 0 ? " (budget=" + std::to_string(mg_pc_budget >> 20) + " MiB)" : ""))
+                           ? ("on (per-slot lineage, budget=" + std::to_string(mg_pc_budget >> 20) + " MiB/slot)")
                            : "off");
                 std::printf("[Muse] %d slots (%s, kv=%s), shared DFlash K=%d%s, prefix cache %s\n",
                             max_concurrent, xe2::muse_quant_format_name(pipe.config().quant_format),
                             kv_quant_str.c_str(), eff_dflash_k, adaptive ? " adaptive" : "", pc_desc.c_str());
                 return xe2::muse_batch::run(pipe.batch_model(), hc, eos_ids, eff_dflash_k, adaptive,
                     [&](GenerateFn generate) { return serve_or_repl(hc, tok, std::move(generate)); },
-                    xe2::muse_batch::NoEvents{}, pc_opt);
+                    xe2::muse_batch::NoEvents{}, pc_opt, mg_pc_total.get());
             }
             const uint64_t mg_pc_budget = (prefix_cache_mb >= 0) ? ((uint64_t)prefix_cache_mb << 20) : (1024ULL << 20);
             MuseLineageCache mg_pc(prefix_cache_enabled, mg_pc_budget);

@@ -224,7 +224,7 @@ struct PrefixCacheOptions {
 template<class Device, class Serve, class Events = NoEvents>
 int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
         int K, bool adaptive, Serve&& serve, const Events& events = {},
-        const PrefixCacheOptions& pc_opt = {}) {
+        const PrefixCacheOptions& pc_opt = {}, std::atomic<uint64_t>* pc_bytes_out = nullptr) {
     if (cfg.max_concurrent < 2 || cfg.max_concurrent > 32 || K < 0 || K > 15 ||
         (adaptive && K == 0) || (!adaptive && K > 0 && (1 + K) * cfg.max_concurrent > 64))
         throw invalid_argument("invalid Muse slot or draft budget");
@@ -238,6 +238,45 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
     for (int s = 0; s < n_slots; ++s) {
         slot_pc.emplace_back(lineage_pc, per_slot_budget);
     }
+    // Orphan pool: lineages evacuated when a non-matching job steals their slot (more
+    // conversations than slots). The stealer's prefill overwrites the slot's VRAM global
+    // KV, so a parked lineage's host snapshots carry the global KV rows too
+    // (StagePrefixSnap::globals) and can be restored on ANY slot. Parked = host snapshots
+    // + checkpoints; live VRAM state dropped (clobbered). LRU by park time; total bytes
+    // capped at the full host budget across slots (host RAM is cheap; VRAM is not).
+    using PcT = LineagePrefixCache<Model::StagePrefixSnap>;
+    deque<PcT> orphans;
+    uint64_t orphan_bytes = 0;
+    const uint64_t orphan_budget = per_slot_budget * uint64_t(n_slots);
+    auto park_slot = [&](int l) {
+        if (slot_pc[(size_t)l].held_tokens() <= 0) return;
+        orphans.emplace_back(lineage_pc, per_slot_budget);
+        slot_pc[(size_t)l].park_into(orphans.back());
+        orphan_bytes += orphans.back().cur_bytes();
+        while (orphan_bytes > orphan_budget && orphans.size() > 1) {
+            orphan_bytes -= orphans.front().cur_bytes();
+            orphans.pop_front();
+        }
+    };
+    auto drop_orphan = [&](size_t o) {
+        orphan_bytes -= orphans[o].cur_bytes();
+        orphans.erase(orphans.begin() + (ptrdiff_t)o);
+    };
+    auto best_orphan = [&](const vector<int>& prompt) -> int {
+        int best = -1, best_reuse = 0;
+        for (size_t o = 0; o < orphans.size(); ++o) {
+            const int r = orphans[o].reusable_len(prompt);
+            if (r > best_reuse) { best_reuse = r; best = (int)o; }
+        }
+        return best;
+    };
+    auto sync_pc_bytes = [&] {
+        if (!pc_bytes_out) return;
+        uint64_t b = 0;
+        for (int i = 0; i < n_slots; ++i) b += slot_pc[(size_t)i].cur_bytes();
+        b += orphan_bytes;
+        pc_bytes_out->store(b, memory_order_relaxed);
+    };
     mutex mu;
     condition_variable wake;
     deque<shared_ptr<Job>> pending;
@@ -256,6 +295,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                 } else {
                     slot_pc[(size_t)i].invalidate_all();
                 }
+                sync_pc_bytes();
             }
             if (j->stats.completion_tokens > 0)
                 j->stats.decode_ms = since(j->decode);
@@ -306,29 +346,63 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     fail_all("scheduler stopped");
                     break;
                 }
-                while (!pending.empty()) {
-                    const auto& next_req = pending.front()->req;
-                    int best = -1;
-                    int best_hit = -1;
-                    int best_held = INT_MAX;
-                    const bool has_vis = !next_req.images.empty();
+                // Lineage-aware pickup: first pair each free slot with the pending job whose
+                // prompt continues its held lineage deepest (strict matches only, greedy
+                // best-pair-first; a job whose lineage is PARKED in the orphan pool matches
+                // ANY free slot); then FIFO for whatever is left. This is what keeps
+                // interleaved A B C D conversations on their own slots instead of thrashing.
+                vector<char> taken(pending.size(), 0);
+                // Orphan reuse per pending job (slot-independent), computed once per pickup.
+                // Vision prompts bypass the lineage (distinct images share patch token ids).
+                vector<int> orphan_reuse(pending.size(), 0);
+                for (size_t p = 0; p < pending.size(); p++) {
+                    if (!pending[p]->req.images.empty()) continue;
+                    const int o = best_orphan(pending[p]->req.prompt_ids);
+                    orphan_reuse[p] = o >= 0 ? orphans[o].reusable_len(pending[p]->req.prompt_ids) : 0;
+                }
+                bool progress = true;
+                while (progress) {
+                    progress = false;
+                    int best_l = -1, best_p = -1, best_reuse = 0;
                     for (int l = 0; l < cfg.max_concurrent; l++) {
                         if (slots[l]) continue;
-                        if (!lineage_pc) {
-                            best = l;
-                            break;
-                        }
-                        const int hit = has_vis ? 0 : slot_pc[(size_t)l].reusable_len(next_req.prompt_ids);
-                        const int held = slot_pc[(size_t)l].held_tokens();
-                        if (best < 0 || hit > best_hit || (hit == best_hit && held < best_held)) {
-                            best = l;
-                            best_hit = hit;
-                            best_held = held;
+                        for (size_t p = 0; p < pending.size(); p++) {
+                            if (taken[p]) continue;
+                            int reuse = orphan_reuse[p];
+                            if (pending[p]->req.images.empty()) {
+                                const int own = slot_pc[(size_t)l].reusable_len(pending[p]->req.prompt_ids);
+                                if (own > reuse) reuse = own;
+                            }
+                            if (reuse > best_reuse) { best_reuse = reuse; best_l = l; best_p = (int)p; }
                         }
                     }
-                    if (best < 0) break;
-                    slots[best] = pending.front();
-                    pending.pop_front();
+                    if (best_l >= 0) {
+                        slots[best_l] = pending[best_p];
+                        taken[best_p] = 1;
+                        progress = true;
+                    }
+                }
+                // FIFO for whatever is left: each job takes the free slot with the LEAST
+                // held lineage (upstream's held tie-break), so a fresh conversation never
+                // clobbers a held lineage while another slot sits free.
+                for (size_t p = 0; p < pending.size(); p++) {
+                    if (taken[p]) continue;
+                    int best_l = -1, best_held = INT_MAX;
+                    for (int l = 0; l < cfg.max_concurrent; l++) {
+                        if (slots[l]) continue;
+                        if (!lineage_pc) { best_l = l; break; }
+                        const int held = slot_pc[(size_t)l].held_tokens();
+                        if (held < best_held) { best_held = held; best_l = l; }
+                    }
+                    if (best_l < 0) break;
+                    slots[best_l] = pending[p];
+                    taken[p] = 1;
+                }
+                {
+                    deque<shared_ptr<Job>> kept;
+                    for (size_t p = 0; p < pending.size(); p++)
+                        if (!taken[p]) kept.push_back(pending[p]);
+                    pending.swap(kept);
                 }
             }
             try {
@@ -414,13 +488,43 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                 j.pc_active = false;
                             } else if (lineage_pc) {
                                 Model::StagePrefixSnap snap;
-                                auto m = slot_pc[(size_t)pre].match_and_prepare(r.prompt_ids, K > 0, &snap);
+                                const int own_reuse = slot_pc[(size_t)pre].reusable_len(r.prompt_ids);
+                                LineagePrefixCache<Model::StagePrefixSnap>::Match m{};
+                                if (own_reuse > 0) {
+                                    // The slot's own held lineage continues this prompt (Live/Snapshot;
+                                    // VRAM intact) — the fast path, no park/steal needed.
+                                    m = slot_pc[(size_t)pre].match_and_prepare(r.prompt_ids, K > 0, &snap);
+                                } else {
+                                    // The slot's held lineage (if any) does NOT continue this prompt:
+                                    // a non-matching job is stealing the slot. Park the held lineage
+                                    // in the orphan pool instead of letting match_and_prepare's Miss
+                                    // clear destroy it — the owning conversation may return to ANY
+                                    // slot. Then try the orphan pool: this job's own lineage may be
+                                    // parked there by an earlier steal (more conversations than slots).
+                                    park_slot(pre);
+                                    const int orphan = best_orphan(r.prompt_ids);
+                                    if (orphan >= 0) {
+                                        m = orphans[orphan].match_and_prepare(r.prompt_ids, K > 0, &snap);
+                                        if (m.kind == LineagePrefixCache<Model::StagePrefixSnap>::MatchKind::Miss)
+                                            drop_orphan((size_t)orphan);
+                                        else {
+                                            slot_pc[(size_t)pre].steal_from(orphans[orphan]);
+                                            drop_orphan((size_t)orphan);
+                                        }
+                                    }
+                                    if (m.kind == LineagePrefixCache<Model::StagePrefixSnap>::MatchKind::Miss) {
+                                        // Nothing matched (or the parked lineage wasn't this job's
+                                        // either): cold run on an emptied slot cache.
+                                        m.matched_len = 0;
+                                        m.miss_pos = (int)r.prompt_ids.size();
+                                    }
+                                }
                                 if (m.kind == LineagePrefixCache<Model::StagePrefixSnap>::MatchKind::Live &&
                                     m.matched_len == model.slot_pos(pre)) {
                                     j.pos = m.matched_len;
                                     j.stats.prefix_result = PrefixCacheResult::Live;
                                 } else if (m.kind == LineagePrefixCache<Model::StagePrefixSnap>::MatchKind::Snapshot) {
-                                    model.restore_slot_prefix_snapshot(pre, snap);
+                                    model.restore_prefix_snapshot(snap, pre);
                                     j.pos = m.matched_len;
                                     j.stats.prefix_result = PrefixCacheResult::Snapshot;
                                 } else {
@@ -432,10 +536,13 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                 }
                                 j.pc_active = true;
                                 j.stats.cached_tokens = j.pos;
+                                j.stats.cache_miss_pos = m.miss_pos;
+                                j.stats.cache_miss_reason = m.miss_reason;
                                 report_cache_read_tokens(r, j.pos);
                                 j.bp = plan_lineage_breakpoints(
                                     r.prompt_ids, j.pos, r.system_prefix_tokens, pc_opt.think_open_id,
                                     slot_pc[(size_t)pre].max_bytes() > 0);
+                                sync_pc_bytes();
                             }
                         }
                         const int limit = model.chunk_limit();
@@ -465,7 +572,9 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         j.pos += n;
                         j.stats.prefill_tokens += n;
                         if (next_bp > 0 && j.pc_active) {
-                            auto snap = model.capture_slot_prefix_snapshot(pre);
+                            // Batch capture fills StagePrefixSnap::globals so a checkpoint is
+                            // slot-portable (orphan-pool cross-slot restore).
+                            auto snap = model.capture_prefix_snapshot(pre);
                             const uint64_t sb = snap.bytes();
                             slot_pc[(size_t)pre].record_checkpoint(
                                 vector<int>(r.prompt_ids.begin(), r.prompt_ids.begin() + j.pos),
@@ -500,7 +609,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             j.committed_tokens = r.prompt_ids;
                             j.prefill_done = true;
                             if (j.bp.capture_prompt_end) {
-                                auto snap = model.capture_slot_prefix_snapshot(pre);
+                                auto snap = model.capture_prefix_snapshot(pre);
                                 const uint64_t sb = snap.bytes();
                                 slot_pc[(size_t)pre].record_checkpoint(j.committed_tokens, K > 0, sb, move(snap));
                             }

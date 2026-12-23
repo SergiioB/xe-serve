@@ -156,10 +156,25 @@ public:
         std::vector<SwaRingSnap> swa_rings;
         std::vector<SwaRingSnap> df_rings;
         int df_ctx_pos = 0;
+        // Global KV rows [0..global_rows): the slot's linear global-KV region, captured raw
+        // (Q4 bytes + scales, or fp16) so a snapshot is slot-portable. The rings alone resume
+        // correctly only where the global rows are still resident; the orphan pool parks
+        // lineages on slots whose VRAM a non-matching job has overwritten, so the global rows
+        // must travel with the snapshot.
+        struct GlobalLayerSnap {
+            int layer_idx = 0;
+            bool kv_q4 = false;
+            std::vector<uint8_t> k_rows, v_rows;           // [global_rows * row_k]
+            std::vector<uint8_t> k_sc, k_off, v_sc, v_off; // q4: [global_rows * row_sc]
+        };
+        std::vector<GlobalLayerSnap> globals;
+        int global_rows = 0;
         uint64_t bytes() const {
             uint64_t b = 0;
             for (const auto& s : swa_rings) b += s.k_ring.size() + s.v_ring.size();
             for (const auto& s : df_rings) b += s.k_ring.size() + s.v_ring.size();
+            for (const auto& g : globals) b += g.k_rows.size() + g.v_rows.size() + g.k_sc.size() +
+                                               g.k_off.size() + g.v_sc.size() + g.v_off.size();
             return b;
         }
     };
@@ -172,6 +187,13 @@ public:
     void rollback(int keep_pos) { rollback_kv(keep_pos); }
     void reset_kv();
     void reset() { reset_kv(); }
+
+    // Batch (multi-slot) variants: per-sequence-slot snapshot / rollback / reset.
+    // Each slot owns a KV region at slot-strided offsets; positions[slot] tracks each sequence.
+    StagePrefixSnap capture_prefix_snapshot(int slot);
+    void restore_prefix_snapshot(const StagePrefixSnap& snap, int slot);
+    void rollback_kv(int keep_pos, int slot);
+    void reset_kv(int slot);
 
     // Native DFlash-2 assistant API (attached on last stage / 1x GPU / TP2 ranks)
     bool has_dflash() const;

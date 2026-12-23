@@ -130,9 +130,46 @@ public:
 
     // Longest sequence held here: what a prompt that does not continue it would push out.
     int held_tokens() const {
-        size_t n = live_valid_ ? live_tokens_.size() : 0;
-        for (const auto& c : checkpoints_) n = std::max(n, c.tokens.size());
-        return (int)n;
+        int n = live_valid_ ? (int)live_tokens_.size() : 0;
+        for (const auto& c : checkpoints_) n = std::max(n, (int)c.tokens.size());
+        return n;
+    }
+
+    // Park this cache's checkpoints into `dst` (the batch scheduler's orphan pool) and
+    // drop live state: a non-matching job is about to overwrite the slot's VRAM, so the
+    // live rows would be stale; the host snapshots (which carry the global KV) survive
+    // and let the owning conversation resume on ANY slot. Counters + bytes move to dst.
+    void park_into(LineagePrefixCache& dst) {
+        for (auto& e : checkpoints_) dst.checkpoints_.push_back(std::move(e));
+        dst.cur_bytes_ += cur_bytes_;
+        dst.hits_live += hits_live;
+        dst.hits_snap += hits_snap;
+        dst.misses += misses;
+        dst.saved_tokens += saved_tokens;
+        cur_bytes_ = 0;
+        checkpoints_.clear();
+        live_tokens_.clear();
+        live_has_spec_ = false;
+        live_valid_ = false;
+        hits_live = hits_snap = misses = saved_tokens = 0;
+    }
+
+    // Take `src`'s full state (a matched orphan becomes this slot's lineage).
+    void steal_from(LineagePrefixCache& src) {
+        checkpoints_ = std::move(src.checkpoints_);
+        cur_bytes_ = src.cur_bytes_;
+        live_tokens_ = std::move(src.live_tokens_);
+        live_has_spec_ = src.live_has_spec_;
+        live_valid_ = src.live_valid_;
+        hits_live = src.hits_live;
+        hits_snap = src.hits_snap;
+        misses = src.misses;
+        saved_tokens = src.saved_tokens;
+        src.cur_bytes_ = 0;
+        src.checkpoints_.clear();
+        src.live_tokens_.clear();
+        src.live_has_spec_ = false;
+        src.live_valid_ = false;
     }
 
     // Find the longest reusable strict prefix (< prompt.size()) of `prompt`.
