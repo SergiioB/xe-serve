@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "nemochonk_model.hpp"
+#include "platform_compat.hpp"
 #include "nc_dflash.hpp"
 #include "env_flag.hpp"
 #include "host_profile.hpp"
@@ -511,7 +512,7 @@ struct ExpertTierPool {
                     }
                 }
             }
-            if (raw_bounce) std::free(raw_bounce);
+            if (raw_bounce) xe_aligned_free(raw_bounce);
         }
         size_t w1_b_, w1s_b_, w2_b_, w2s_b_, total_b_;
         std::mutex mu_;

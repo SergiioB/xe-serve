@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Native Windows 11 port (`CMakeLists.txt`, `src/platform_compat.hpp`, `src/win32_compat/`, `src/host_util.hpp`, `src/safetensors.cpp`, `src/qwen4_ngram.hpp`, `src/qwen4_ngram_exl3_lru.hpp`, `src/l0_runtime.cpp`, `src/main.cpp`):** full C++20 MSVC (`cl.exe` + Ninja) build of all 11 model engines and CLI/HTTP runtime directly against Windows `ze_loader.dll` and Winsock2 — zero WSL, zero Intel oneAPI, zero Linux regressions (`0` GCC `-Wall -Wextra -Wuninitialized` warnings). Includes Win32 unbuffered overlapped `O_DIRECT` reads, 64-bit `_fstat64` for `> 4 GiB` safetensors/PLE shards, `GlobalMemoryStatusEx` UMA/RAM accounting, paired `_aligned_malloc`/`_aligned_free` (`xe_aligned_free`), and MSVC `_umul128`/intrinsics compatibility. Verified natively on Windows 11 with Intel Arc Pro B70 (`bmg_g31`) and Intel Arc B390 (`ptl`).
+
 ### Fixed
 - **Panther Lake (`ptl`, Xe3-LPG) Qwen4 `M > 8` prefill & Gemma-4 D=512 0-spill (`kernels/qwen4_ops.cl`, `kernels/xe2_ops.cl`, `src/main.cpp`, `tests/audit_static.py`, `docs/LAPTOP-IGPU-GUIDE.md`):** added the missing `__attribute__((intel_reqd_sub_group_size(16)))` on `qwen4_gdn_conv_silu_prefill_bf16` (Xe3-LPG IGC had compiled it as SIMD32, breaking subgroup-uniform `cbase` addressing and corrupting Qwen4 prefill above `M = 8`), added a permanent static audit gate in `tests/audit_static.py` requiring `intel_reqd_sub_group_size` on every kernel using subgroup ops, lifted the temporary `ptl` `--prefill-chunk 8` cap in `src/main.cpp` (`6.48x` faster 910-token prefill on Arc B390 with exact greedy parity and `ndiff = 0` under `1207` MTP-K2), and eliminated the `64 B` (1-GRF) register spill in `gemma4_attn_prefill_xmx_su_bf16_d512` under Xe3-LPG IGC by computing the tile mask on-the-fly (`0 B` spill across `ptl`, `bmg_g21`, and `bmg_g31`).
 

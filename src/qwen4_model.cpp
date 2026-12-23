@@ -768,7 +768,9 @@ static void quantize_bf16_to_int8_g32_vnni_into(const uint16_t* src, int N, int 
     }
     const int nb_tot = N >> 4;
     const int k32 = K >> 5;
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER) && !defined(__clang__)
+    static const bool has_avx2 = true;
+#elif defined(__x86_64__) || defined(_M_X64)
     static const bool has_avx2 = __builtin_cpu_supports("avx2");
 #else
     static const bool has_avx2 = false;
@@ -1497,7 +1499,9 @@ static inline void exl3_stream64_avx2(uint32_t* dst, const uint32_t* src) {
 #endif
 
 static inline bool exl3_nt_available() {
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER) && !defined(__clang__)
+    return true;
+#elif defined(__x86_64__) || defined(_M_X64)
     static const bool ok = __builtin_cpu_supports("avx2");
     return ok;
 #else
