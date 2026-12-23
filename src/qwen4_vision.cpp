@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "qwen4_vision.hpp"
+#include "host_util.hpp"
 #include "platform_compat.hpp"
 #include <atomic>
 #include <exception>
@@ -1075,12 +1076,7 @@ void Qwen4VisionEncoder::destroy_bcs_events() noexcept {
 
 // MemAvailable in bytes from /proc/meminfo, 0 when the host does not report it.
 static uint64_t host_mem_available_bytes() {
-    std::ifstream f("/proc/meminfo");
-    std::string line;
-    while (std::getline(f, line)) {
-        if (line.rfind("MemAvailable:", 0) == 0) return std::strtoull(line.c_str() + 13, nullptr, 10) * 1024ULL;
-    }
-    return 0;
+    return xe2::mem_available_bytes();
 }
 
 void Qwen4VisionEncoder::load_host_weights(const SafetensorsStore& st) {

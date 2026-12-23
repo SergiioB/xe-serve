@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "deepseek_v41_model.hpp"
+#include "host_util.hpp"
 #include "dsv41_moe_prefill.hpp"
 #include "dsv41_repack.hpp"
 #include "dsv41_woa_group.hpp"
@@ -8074,13 +8075,9 @@ std::string DeepseekV41Model::tier_stats() const {
 // pipeline
 // ------------------------------------------------------------------------------------------------------------
 uint64_t ds_host_mem_available_bytes() {
-    std::ifstream f("/proc/meminfo");
-    std::string key;
-    uint64_t kb = 0;
-    std::string unit;
-    while (f >> key >> kb >> unit)
-        if (key == "MemAvailable:") return kb * 1024ull;
-    throw std::runtime_error("deepseek_v41: cannot read MemAvailable from /proc/meminfo");
+    const uint64_t avail = xe2::mem_available_bytes();
+    if (avail > 0) return avail;
+    throw std::runtime_error("deepseek_v41: cannot read host available memory");
 }
 
 void ds_yoco_check_stages(const DeepseekV41Config& c, const DsYocoOptions& o, const std::vector<int>& begin,

@@ -1673,13 +1673,7 @@ static inline void exl3_pack_supertile_slice_fast_1t(const uint16_t* raw_u16, in
 }
 
 static inline uint64_t host_mem_total_gib() {
-    std::ifstream f("/proc/meminfo");
-    std::string k, unit;
-    uint64_t kb = 0;
-    while (f >> k >> kb >> unit) {
-        if (k == "MemTotal:") return kb >> 20;
-    }
-    return 0;
+    return xe2::mem_total_bytes() >> 30;
 }
 
 static Q4MoE load_exl3_moe_proj_tp(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,

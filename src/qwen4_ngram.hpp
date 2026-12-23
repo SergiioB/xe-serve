@@ -268,6 +268,11 @@ public:
     }
 
     static size_t read_mem_available_bytes() {
+#if defined(_WIN32)
+        MEMORYSTATUSEX m{};
+        m.dwLength = sizeof(m);
+        return GlobalMemoryStatusEx(&m) ? static_cast<size_t>(m.ullAvailPhys) : 0;
+#else
         std::ifstream f("/proc/meminfo");
         std::string key;
         size_t val_kb = 0;
@@ -276,6 +281,7 @@ public:
             if (key == "MemAvailable:") return val_kb * 1024ULL;
         }
         return 0;
+#endif
     }
 
     static Qwen4NgramResidency parse_residency(const std::string& s) {

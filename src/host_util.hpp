@@ -35,4 +35,20 @@ inline uint64_t mem_available_bytes() {
 #endif
 }
 
+// MemTotal from /proc/meminfo (Linux) or GlobalMemoryStatusEx (Windows), in bytes. 0 when unavailable.
+inline uint64_t mem_total_bytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof(m);
+    return GlobalMemoryStatusEx(&m) ? static_cast<uint64_t>(m.ullTotalPhys) : 0;
+#else
+    std::ifstream f("/proc/meminfo");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("MemTotal:", 0) == 0) return std::strtoull(line.c_str() + 9, nullptr, 10) * 1024ULL;
+    }
+    return 0;
+#endif
+}
+
 } // namespace xe2

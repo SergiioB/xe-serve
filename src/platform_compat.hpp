@@ -18,7 +18,9 @@
 
 #if !defined(_WIN32)
 
+#include <unistd.h>
 inline void xe_aligned_free(void* p) noexcept { std::free(p); }
+inline int xe_close_socket(int fd) noexcept { return ::close(fd); }
 
 #else // _WIN32
 
@@ -147,6 +149,11 @@ using nfds_t = ULONG;
 #endif
 #ifndef SIGCHLD
 #define SIGCHLD 17
+#endif
+
+// Windows CRT defines off_t as 32-bit long; widen to 64-bit so (off_t) casts on >2 GiB shards never wrap negative.
+#ifndef off_t
+#define off_t int64_t
 #endif
 
 // Aligned allocation: Windows _aligned_malloc MUST be paired with _aligned_free.
@@ -417,6 +424,12 @@ inline int poll(struct pollfd* fds, nfds_t nfds, int timeout) {
     return WSAPoll(fds, nfds, timeout);
 }
 inline int setsockopt(SOCKET s, int level, int optname, const void* optval, int optlen) {
+    if (level == SOL_SOCKET && (optname == SO_RCVTIMEO || optname == SO_SNDTIMEO) &&
+        optval && optlen == static_cast<int>(sizeof(struct timeval))) {
+        const auto* tv = static_cast<const struct timeval*>(optval);
+        const DWORD ms = static_cast<DWORD>(tv->tv_sec * 1000L + tv->tv_usec / 1000L);
+        return ::setsockopt(s, level, optname, reinterpret_cast<const char*>(&ms), sizeof(ms));
+    }
     return ::setsockopt(s, level, optname, static_cast<const char*>(optval), optlen);
 }
 inline int getsockopt(SOCKET s, int level, int optname, void* optval, int* optlen) {
@@ -516,6 +529,7 @@ inline ssize_t sendmsg(SOCKET s, const struct msghdr* msg, int flags) {
 }
 #define send xe_win_send
 #define recv xe_win_recv
+inline int xe_close_socket(int fd) noexcept { return ::closesocket(static_cast<SOCKET>(fd)); }
 inline ssize_t readlink(const char*, char*, size_t) { errno = ENOSYS; return -1; }
 inline pid_t setsid() { return _getpid(); }
 inline int getgroups(int, gid_t*) { return 0; }

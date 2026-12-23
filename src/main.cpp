@@ -14502,6 +14502,9 @@ static int run_main(int argc, char** original_argv) {
 }
 
 int main(int argc, char** argv) {
+#if defined(_WIN32)
+    xe_winsock_ensure();
+#endif
     try {
         return run_main(argc, argv);
     } catch (const std::exception& e) {
