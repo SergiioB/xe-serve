@@ -879,6 +879,105 @@ int main(int argc, char** argv) {
         zeKernelDestroy(ku);
     }
 
+    // ---------------- Wide exact HC row-block kernels (M=32/33/64) ----------------
+    {
+        const int M_MAX_BLK = 4;
+        void* dPartW = D.alloc_dev((size_t)M_MAX_BLK * 4 * 16 * N_down * 4);
+        void* dCntW = D.alloc_dev((size_t)M_MAX_BLK * (H / 128) * 4);
+        void* dRotS = D.alloc_dev((size_t)H);
+        void* dRotW = D.alloc_dev((size_t)M_MAX * H * 2);
+        void* dRotS_out = D.alloc_dev((size_t)16 * H * 2);
+        void* dOutS = D.alloc_dev((size_t)16 * H * 2);
+        void* dInjS = D.alloc_dev((size_t)16 * 4 * 4);
+        std::vector<int8_t> rot_signs(H);
+        for (int i = 0; i < H; ++i) rot_signs[(size_t)i] = (rnd() & 1u) ? int8_t(1) : int8_t(-1);
+        D.copy(dRotS, rot_signs.data(), (size_t)H);
+        std::vector<uint32_t> zero_cnt((size_t)M_MAX_BLK * (H / 128), 0u);
+        for (int M : {32, 33, 64}) {
+            const int blocks = (M + 15) / 16;
+            const char* dn_wide = "qwen4_hc_down_w8g32_dec_sk4_m16_wide";
+            const char* up_wide = "qwen4_hc_up_w8g32_dec_fast_sk4_m16_wide";
+            ze_kernel_handle_t kd = create_kernel(dn_wide);
+            ze_kernel_handle_t ku = create_kernel(up_wide);
+            int m_run = M, n = N_down, kk = K_down, has_inj = 1;
+            void* p_epoch = nullptr;
+            set_args(kd, {{&dX, 8}, {&dWdown, 8}, {&dSdown, 8}, {&dPI, 8}, {&dPartW, 8}, {&dInj, 8},
+                          {&m_run, 4}, {&n, 4}, {&kk, 4}, {&has_inj, 4}, {&p_epoch, 8}});
+            check(zeKernelSetGroupSize(kd, 128, 1, 1), "grp wide down");
+            ze_group_count_t gc_d{(uint32_t)(4 * ((N_down + 15) / 16)), (uint32_t)blocks, 1};
+            check(zeCommandListAppendLaunchKernel(D.list, kd, &gc_d, nullptr, 0, nullptr), "launch wide down");
+            D.exec();
+
+            int h = H, klr = K_lr;
+            D.copy(dCntW, zero_cnt.data(), zero_cnt.size() * 4);
+            set_args(ku, {{&dPartW, 8}, {&dWup, 8}, {&dSup, 8}, {&dHn, 8}, {&dOut, 8},
+                          {&m_run, 4}, {&h, 4}, {&dRotS, 8}, {&dRotW, 8}, {&dCntW, 8}, {&klr, 4}});
+            check(zeKernelSetGroupSize(ku, 128, 1, 1), "grp wide up");
+            ze_group_count_t gc_u{(uint32_t)((H + 31) / 32), (uint32_t)blocks, 1};
+            check(zeCommandListAppendLaunchKernel(D.list, ku, &gc_u, nullptr, 0, nullptr), "launch wide up");
+            D.exec();
+
+            std::vector<uint16_t> out_wide((size_t)M * H), rot_wide((size_t)M * H);
+            std::vector<float> inj_wide((size_t)M * 4);
+            D.copy(out_wide.data(), dOut, out_wide.size() * 2);
+            D.copy(rot_wide.data(), dRotW, rot_wide.size() * 2);
+            D.copy(inj_wide.data(), dInj, inj_wide.size() * 4);
+            std::vector<uint16_t> ylr_ref, out_ref;
+            std::vector<float> inj_ref;
+            ref_down(X, M, N_down, K_down, q_down, s_down, partial_inj, 1, ylr_ref, inj_ref);
+            ref_up(ylr_ref, M, H, K_lr, q_up, s_up, hn, out_ref);
+            std::printf("[wide exact HC chain M=%d blocks=%d]\n", M, blocks);
+            failures += compare_bf16("mixed_out", out_wide, out_ref, 2e-2, 2e-2);
+            failures += compare_f32("inj_out", inj_wide, inj_ref, 1e-4);
+            int row0_bad = row_diff_bf16(dec_out_m1, out_wide, H);
+            std::printf("  wide row0 == M=1 row0: %s (%d/%d diff)\n",
+                        row0_bad ? "FAIL" : "PASS", row0_bad, H);
+            failures += row0_bad ? 1 : 0;
+
+            // Compare wide mixed_out/rot_out bit-for-bit with the existing m16 per-16-row slices
+            // (including partial last block) using the same rot signs.
+            int slice_bad = 0;
+            for (int b = 0; b < blocks; ++b) {
+                const int r0 = b * 16;
+                const int mr = std::min(16, M - r0);
+                void* xs = static_cast<uint8_t*>(dX) + (size_t)r0 * K_down * 2;
+                void* pis = static_cast<uint8_t*>(dPI) + (size_t)r0 * 16 * 4;
+                void* hs = static_cast<uint8_t*>(dHn) + (size_t)r0 * 4 * H * 2;
+                int mr_run = mr;
+                ze_kernel_handle_t kds = create_kernel("qwen4_hc_down_w8g32_dec_sk4_m16");
+                set_args(kds, {{&xs, 8}, {&dWdown, 8}, {&dSdown, 8}, {&pis, 8}, {&dPart4, 8}, {&dInjS, 8},
+                               {&mr_run, 4}, {&n, 4}, {&kk, 4}, {&has_inj, 4}, {&p_epoch, 8}});
+                check(zeKernelSetGroupSize(kds, 128, 1, 1), "grp slice down");
+                ze_group_count_t gsd{(uint32_t)(4 * ((N_down + 15) / 16)), 1, 1};
+                check(zeCommandListAppendLaunchKernel(D.list, kds, &gsd, nullptr, 0, nullptr), "launch slice down");
+                D.exec();
+                ze_kernel_handle_t kus = create_kernel("qwen4_hc_up_w8g32_dec_fast_sk4_m16");
+                set_args(kus, {{&dPart4, 8}, {&dWup, 8}, {&dSup, 8}, {&hs, 8}, {&dOutS, 8},
+                               {&mr_run, 4}, {&h, 4}, {&dRotS, 8}, {&dRotS_out, 8}, {&dCnt, 8}, {&klr, 4}});
+                check(zeKernelSetGroupSize(kus, 128, 1, 1), "grp slice up");
+                ze_group_count_t gsu{(uint32_t)((H + 31) / 32), 1, 1};
+                check(zeCommandListAppendLaunchKernel(D.list, kus, &gsu, nullptr, 0, nullptr), "launch slice up");
+                D.exec();
+                std::vector<uint16_t> out_s((size_t)mr * H), rot_s((size_t)mr * H);
+                D.copy(out_s.data(), dOutS, out_s.size() * 2);
+                D.copy(rot_s.data(), dRotS_out, rot_s.size() * 2);
+                for (size_t i = 0; i < out_s.size(); ++i)
+                    if (out_s[i] != out_wide[(size_t)r0 * H + i]) ++slice_bad;
+                for (size_t i = 0; i < rot_s.size(); ++i)
+                    if (rot_s[i] != rot_wide[(size_t)r0 * H + i]) ++slice_bad;
+                zeKernelDestroy(kds);
+                zeKernelDestroy(kus);
+            }
+            std::printf("  wide vs m16 slices (mixed+rot): bitdiff=%d\n", slice_bad);
+            failures += slice_bad ? 1 : 0;
+            zeKernelDestroy(kd);
+            zeKernelDestroy(ku);
+        }
+        zeMemFree(D.ctx, dPartW); zeMemFree(D.ctx, dCntW); zeMemFree(D.ctx, dRotS);
+        zeMemFree(D.ctx, dRotW); zeMemFree(D.ctx, dRotS_out); zeMemFree(D.ctx, dOutS);
+        zeMemFree(D.ctx, dInjS);
+    }
+
     std::printf("RESULT: %s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;
 }

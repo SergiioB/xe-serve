@@ -196,7 +196,8 @@ struct Dev {
         if (zeKernelGetProperties(k, &pr) == ZE_RESULT_SUCCESS &&
             (std::strstr(name, "w3a8_dpas_tile") || std::strstr(name, "w3a8_gu_silu") ||
              std::strstr(name, "x3_gu_silu_prerot_fast") || std::strstr(name, "x3_down_red_prerot_fast") ||
-             std::strstr(name, "x3_gu_silu_bf16_xmx_grp_routed") || std::strstr(name, "x3_down_bf16_xmx_grp_routed"))) {
+             std::strstr(name, "x3_gu_silu_bf16_xmx_grp_routed") || std::strstr(name, "x3_down_bf16_xmx_grp_routed") ||
+             std::strstr(name, "wide16") || std::strstr(name, "reduce_add_shared_exact"))) {
             std::printf("  [kernel %s] reqSubGroup=%u localMem=%u private=%u spill=%u\n",
                         name, pr.requiredSubgroupSize,
                         pr.localMemSize, pr.privateMemSize, pr.spillMemSize);
@@ -1278,6 +1279,339 @@ bool run_grp_down_case(Dev& D, int M, int N, int K, int E, bool verbose) {
     return ok;
 }
 
+// ---------------------------------------------------------------------------
+// 5. Wide-batch exact XeBit3 MoE oracle (XE_MOE_X3_WIDE_EXACT=1):
+//    plan_wide16 table + GU/down/reduce bit-exact vs M=1 fast per-pair kernels
+//    and vs M=8 grouped kernels on 8-token slices.
+// ---------------------------------------------------------------------------
+std::vector<int> make_plan_wide16_cpu(const std::vector<int>& Ids, int P, int E, int max_chunks) {
+    std::vector<int> plan((size_t)(2 * max_chunks + max_chunks * 16), 0);
+    for (int c = 0; c < max_chunks; ++c) {
+        plan[(size_t)c] = -1;
+        plan[(size_t)(max_chunks + c)] = 0;
+    }
+    std::vector<int> cnt((size_t)E, 0), off((size_t)E, 0), pos((size_t)E, 0);
+    for (int p = 0; p < P; ++p) {
+        const int e = Ids[(size_t)p];
+        if (e >= 0 && e < E) ++cnt[(size_t)e];
+    }
+    int total = 0;
+    for (int e = 0; e < E; ++e) {
+        off[(size_t)e] = total;
+        total += (cnt[(size_t)e] + 15) >> 4;
+    }
+    (void)total;
+    for (int p = 0; p < P; ++p) {
+        const int e = Ids[(size_t)p];
+        if (e < 0 || e >= E) continue;
+        const int j = pos[(size_t)e] & 15;
+        const int c = off[(size_t)e] + (pos[(size_t)e] >> 4);
+        if (j == 0) {
+            plan[(size_t)c] = e;
+            const int rem = cnt[(size_t)e] - pos[(size_t)e];
+            plan[(size_t)(max_chunks + c)] = (rem < 16) ? rem : 16;
+        }
+        plan[(size_t)(2 * max_chunks + c * 16 + j)] = p;
+        ++pos[(size_t)e];
+    }
+    return plan;
+}
+
+bool run_wide_case(Dev& D, int M, int I, int K, int N, int E, bool verbose) {
+    const int P = M * 8;
+    const int max_chunks = std::min(P, (P + 15 * E) / 16);
+    const int gu_w_rows = (K / 32) * 3;
+    const int gu_k64 = K / 64;
+    const int dn_w_rows = (I / 32) * 3;
+    const int dn_k64 = I / 64;
+    std::vector<uint16_t> X((size_t)M * K);
+    std::vector<uint32_t> Wgu((size_t)E * gu_w_rows * (2 * I));
+    std::vector<uint16_t> Ugu((size_t)E * gu_k64 * (2 * I));
+    std::vector<float> Dgu((size_t)E * 2 * I), Bgu((size_t)E * 2 * I);
+    std::vector<uint16_t> Act((size_t)P * I); // down input, already rotated (independent of GU output here)
+    std::vector<uint32_t> Wdn((size_t)E * dn_w_rows * N);
+    std::vector<uint16_t> Udn((size_t)E * dn_k64 * N);
+    std::vector<float> Ddn((size_t)E * N), Bdn((size_t)E * N);
+    std::vector<uint16_t> ShOut((size_t)M * N);
+    std::vector<float> ShGate((size_t)M);
+    for (auto& v : X) v = bf16_from_f32(0.5f * rnd_sym());
+    for (auto& v : Wgu) v = rnd();
+    for (auto& v : Ugu) v = (uint16_t)rnd();
+    for (auto& v : Dgu) v = 3e-4f * (0.5f + rnd_unit());
+    for (auto& v : Bgu) v = 0.05f * rnd_sym();
+    for (auto& v : Act) v = bf16_from_f32(0.5f * rnd_sym());
+    for (auto& v : Wdn) v = rnd();
+    for (auto& v : Udn) v = (uint16_t)rnd();
+    for (auto& v : Ddn) v = 3e-4f * (0.5f + rnd_unit());
+    for (auto& v : Bdn) v = 0.05f * rnd_sym();
+    for (auto& v : ShOut) v = bf16_from_f32(0.5f * rnd_sym());
+    for (auto& v : ShGate) v = 0.3f + 0.5f * rnd_unit();
+    std::vector<int> Ids = make_unique_ids(M, E, 8);
+    std::vector<float> Weights((size_t)P);
+    for (auto& v : Weights) v = 0.15f * rnd_unit();
+
+    std::vector<int> plan_cpu = make_plan_wide16_cpu(Ids, P, E, max_chunks);
+    int total_chunks = 0;
+    for (int c = 0; c < max_chunks; ++c) if (plan_cpu[(size_t)c] >= 0) ++total_chunks;
+
+    void* pX = D.alloc(X.size() * 2);
+    void* pWgu = D.alloc(Wgu.size() * 4);
+    void* pUgu = D.alloc(Ugu.size() * 2);
+    void* pDgu = D.alloc(Dgu.size() * 4);
+    void* pBgu = D.alloc(Bgu.size() * 4);
+    void* pIds = D.alloc(Ids.size() * 4);
+    void* pPlan = D.alloc(plan_cpu.size() * 4);
+    void* pPlanFast = D.alloc(plan_cpu.size() * 4);
+    void* pOutWide = D.alloc((size_t)P * I * 2);
+    void* pOutFast = D.alloc((size_t)P * I * 2);
+    void* pOutGrp = D.alloc((size_t)P * I * 2);
+    void* pAct = D.alloc(Act.size() * 2);
+    void* pWdn = D.alloc(Wdn.size() * 4);
+    void* pUdn = D.alloc(Udn.size() * 2);
+    void* pDdn = D.alloc(Ddn.size() * 4);
+    void* pBdn = D.alloc(Bdn.size() * 4);
+    void* pWt = D.alloc(Weights.size() * 4);
+    void* pSh = D.alloc(ShOut.size() * 2);
+    void* pSg = D.alloc(ShGate.size() * 4);
+    void* pPair = D.alloc((size_t)P * N * 2);
+    void* pOutDnWide = D.alloc((size_t)M * N * 2);
+    void* pOutDnFast = D.alloc((size_t)M * N * 2);
+    void* pOutDnGrp = D.alloc((size_t)M * N * 2);
+    std::memcpy(pX, X.data(), X.size() * 2);
+    std::memcpy(pWgu, Wgu.data(), Wgu.size() * 4);
+    std::memcpy(pUgu, Ugu.data(), Ugu.size() * 2);
+    std::memcpy(pDgu, Dgu.data(), Dgu.size() * 4);
+    std::memcpy(pBgu, Bgu.data(), Bgu.size() * 4);
+    std::memcpy(pIds, Ids.data(), Ids.size() * 4);
+    std::memcpy(pAct, Act.data(), Act.size() * 2);
+    std::memcpy(pWdn, Wdn.data(), Wdn.size() * 4);
+    std::memcpy(pUdn, Udn.data(), Udn.size() * 2);
+    std::memcpy(pDdn, Ddn.data(), Ddn.size() * 4);
+    std::memcpy(pBdn, Bdn.data(), Bdn.size() * 4);
+    std::memcpy(pWt, Weights.data(), Weights.size() * 4);
+    std::memcpy(pSh, ShOut.data(), ShOut.size() * 2);
+    std::memcpy(pSg, ShGate.data(), ShGate.size() * 4);
+
+    // Plan kernel table exact check (old + fast segmented-histogram variant) with optional timing.
+    {
+        ze_kernel_handle_t k = D.kernel("qwen4_moe_x3_plan_wide16");
+        const std::vector<const void*> ptrs = {pIds, pPlan};
+        const std::vector<int> ints = {P, E, max_chunks};
+        D.launch(k, 256, 1, 1, ptrs, ints);
+        if (verbose) {
+            double ms = 0.0;
+            D.launch_timed(k, 256, 1, 1, ptrs, ints, 10, &ms);
+            std::printf("    wide16 plan timing: %.3f ms/launch (M=%d P=%d)\n", ms, M, P);
+        }
+        zeKernelDestroy(k);
+    }
+    {
+        ze_kernel_handle_t k = D.kernel("qwen4_moe_x3_plan_wide16_fast");
+        const std::vector<const void*> ptrs = {pIds, pPlanFast};
+        const std::vector<int> ints = {P, E, max_chunks};
+        D.launch(k, 256, 1, 1, ptrs, ints);
+        if (verbose) {
+            double ms = 0.0;
+            D.launch_timed(k, 256, 1, 1, ptrs, ints, 10, &ms);
+            std::printf("    wide16 plan_fast timing: %.3f ms/launch (M=%d P=%d)\n", ms, M, P);
+        }
+        zeKernelDestroy(k);
+    }
+    auto compare_plan = [&](const void* dev_plan) {
+        std::vector<int> plan_gpu(plan_cpu.size(), 0);
+        std::memcpy(plan_gpu.data(), dev_plan, plan_gpu.size() * 4);
+        int bad = 0;
+        for (int c = 0; c < max_chunks; ++c) {
+            if (plan_gpu[(size_t)c] != plan_cpu[(size_t)c]) ++bad;
+            if (plan_gpu[(size_t)(max_chunks + c)] != plan_cpu[(size_t)(max_chunks + c)]) ++bad;
+            const int n = plan_cpu[(size_t)(max_chunks + c)];
+            if (plan_cpu[(size_t)c] >= 0)
+                for (int j = 0; j < n; ++j)
+                    if (plan_gpu[(size_t)(2 * max_chunks + c * 16 + j)] !=
+                        plan_cpu[(size_t)(2 * max_chunks + c * 16 + j)]) ++bad;
+        }
+        for (int c = total_chunks; c < max_chunks; ++c) {
+            if (plan_gpu[(size_t)c] != -1 || plan_gpu[(size_t)(max_chunks + c)] != 0) ++bad;
+        }
+        return bad;
+    };
+    const int plan_bad = compare_plan(pPlan);
+    const int plan_fast_bad = compare_plan(pPlanFast);
+
+    // Wide GU + M=1 fast GU.
+    {
+        ze_kernel_handle_t k = D.kernel("qwen4_moe_x3_gu_silu_bf16_xmx_grp_wide16");
+        const std::vector<const void*> ptrs = {pX, pWgu, pUgu, pDgu, pBgu, pPlan, pOutWide};
+        const std::vector<int> ints = {I, K, 8, max_chunks};
+        const uint32_t gx = (uint32_t)((I + 15) / 16);
+        D.launch(k, 128, gx, (uint32_t)max_chunks, ptrs, ints);
+        if (verbose) {
+            double ms = 0.0;
+            D.launch_timed(k, 128, gx, (uint32_t)max_chunks, ptrs, ints, 10, &ms);
+            std::printf("    wide16 GU timing: %.3f ms/launch (M=%d P=%d chunks=%d)\n", ms, M, P, total_chunks);
+        }
+        zeKernelDestroy(k);
+    }
+    {
+        ze_kernel_handle_t k = D.kernel("qwen4_moe_x3_gu_silu_prerot_fast");
+        const std::vector<const void*> ptrs = {pX, pWgu, pUgu, pDgu, pBgu, pIds, pOutFast};
+        const std::vector<int> ints = {I, K, E, 8};
+        D.launch(k, 128, (uint32_t)((I + 15) / 16), (uint32_t)P, ptrs, ints);
+        zeKernelDestroy(k);
+    }
+    const uint16_t* gu_wide = (const uint16_t*)pOutWide;
+    const uint16_t* gu_fast = (const uint16_t*)pOutFast;
+    const uint16_t* gu_grp = (const uint16_t*)pOutGrp;
+    int gu_bitdiff_m1 = 0;
+    for (size_t i = 0; i < (size_t)P * I; ++i) if (gu_wide[i] != gu_fast[i]) ++gu_bitdiff_m1;
+    // M=8 grouped GU bitdiff on 8-token slices.
+    for (int r0 = 0; r0 < M; r0 += 8) {
+        const int mr = std::min(8, M - r0);
+        const int P8 = mr * 8;
+        const int p0 = r0 * 8;
+        std::vector<int> ids8(Ids.begin() + p0, Ids.begin() + p0 + P8);
+        std::vector<int> grp8 = make_grp_cpu(ids8, mr, 8, E, 64);
+        void* pIds8 = D.alloc(ids8.size() * 4);
+        void* pGrp8 = D.alloc(grp8.size() * 4);
+        std::memcpy(pIds8, ids8.data(), ids8.size() * 4);
+        {
+            ze_kernel_handle_t k = D.kernel("qwen4_moe_group_m8");
+            const std::vector<const void*> ptrs = {pIds8, pGrp8};
+            const std::vector<int> ints = {P8, E, 8};
+            D.launch(k, 64, 1, 1, ptrs, ints);
+            zeKernelDestroy(k);
+        }
+        {
+            ze_kernel_handle_t k = D.kernel("qwen4_moe_x3_gu_silu_bf16_xmx_grp_routed");
+            const void* x8 = (const uint8_t*)pX + (size_t)r0 * K * 2;
+            void* out8 = (uint8_t*)pOutGrp + (size_t)p0 * I * 2;
+            const std::vector<const void*> ptrs = {x8, pWgu, pUgu, pDgu, pBgu, pGrp8, out8};
+            const std::vector<int> ints = {I, K, mr};
+            D.launch(k, 128, (uint32_t)((I + 15) / 16), (uint32_t)P8, ptrs, ints);
+            zeKernelDestroy(k);
+        }
+        zeMemFree(D.ctx, pIds8);
+        zeMemFree(D.ctx, pGrp8);
+    }
+    int gu_bitdiff_m8 = 0;
+    for (size_t i = 0; i < (size_t)P * I; ++i) if (gu_wide[i] != gu_grp[i]) ++gu_bitdiff_m8;
+
+    // Wide down + exact reduce; M=1 fast down; M=8 grouped down slices.
+    {
+        ze_kernel_handle_t k = D.kernel("qwen4_moe_x3_down_bf16_xmx_grp_wide16");
+        const std::vector<const void*> ptrs = {pAct, pWdn, pUdn, pDdn, pBdn, pPlan, pPair};
+        const std::vector<int> ints = {N, I, E, max_chunks};
+        const uint32_t gx = (uint32_t)((N + 15) / 16);
+        const uint32_t gy = (uint32_t)((max_chunks + 7) / 8);
+        D.launch(k, 128, gx, gy, ptrs, ints);
+        if (verbose) {
+            double ms = 0.0;
+            D.launch_timed(k, 128, gx, gy, ptrs, ints, 10, &ms);
+            std::printf("    wide16 down timing: %.3f ms/launch\n", ms);
+        }
+        zeKernelDestroy(k);
+    }
+    {
+        ze_kernel_handle_t k = D.kernel("qwen4_moe_x3_reduce_add_shared_exact_bf16");
+        const std::vector<const void*> ptrs = {pPair, pWt, pSh, pSg, pOutDnWide};
+        const std::vector<int> ints = {N, 8};
+        D.launch(k, 256, (uint32_t)((N + 255) / 256), (uint32_t)M, ptrs, ints);
+        zeKernelDestroy(k);
+    }
+    {
+        ze_kernel_handle_t k = D.kernel("qwen4_moe_x3_down_red_prerot_fast");
+        const std::vector<const void*> ptrs = {pAct, pWdn, pUdn, pDdn, pBdn, pIds, pWt, pSh, pSg, pOutDnFast};
+        const std::vector<int> ints = {N, I, E};
+        D.launch(k, 256, (uint32_t)((N + 15) / 16), (uint32_t)M, ptrs, ints);
+        zeKernelDestroy(k);
+    }
+    for (int r0 = 0; r0 < M; r0 += 8) {
+        const int mr = std::min(8, M - r0);
+        const int P8 = mr * 8;
+        const int p0 = r0 * 8;
+        std::vector<int> ids8(Ids.begin() + p0, Ids.begin() + p0 + P8);
+        std::vector<int> grp8 = make_grp_cpu(ids8, mr, 8, E, 64);
+        void* pGrp8 = D.alloc(grp8.size() * 4);
+        std::memcpy(pGrp8, grp8.data(), grp8.size() * 4);
+        ze_kernel_handle_t k = D.kernel("qwen4_moe_x3_down_bf16_xmx_grp_routed");
+        const void* act8 = (const uint8_t*)pAct + (size_t)p0 * I * 2;
+        const void* ids8p = (const uint8_t*)pIds + (size_t)p0 * 4;
+        const void* wt8 = (const uint8_t*)pWt + (size_t)p0 * 4;
+        const void* sh8 = (const uint8_t*)pSh + (size_t)r0 * N * 2;
+        const void* sg8 = (const uint8_t*)pSg + (size_t)r0 * 4;
+        void* out8 = (uint8_t*)pOutDnGrp + (size_t)r0 * N * 2;
+        const std::vector<const void*> ptrs = {act8, pWdn, pUdn, pDdn, pBdn, sh8, ids8p, pGrp8, wt8, sg8, out8};
+        const std::vector<int> ints = {N, I, E, mr};
+        D.launch(k, 256, (uint32_t)((N + 15) / 16), 1, ptrs, ints);
+        zeKernelDestroy(k);
+        zeMemFree(D.ctx, pGrp8);
+    }
+    const uint16_t* dn_wide = (const uint16_t*)pOutDnWide;
+    const uint16_t* dn_fast = (const uint16_t*)pOutDnFast;
+    const uint16_t* dn_grp = (const uint16_t*)pOutDnGrp;
+    int dn_bitdiff_m1 = 0, dn_bitdiff_m8 = 0;
+    for (size_t i = 0; i < (size_t)M * N; ++i) {
+        if (dn_wide[i] != dn_fast[i]) ++dn_bitdiff_m1;
+        if (dn_wide[i] != dn_grp[i]) ++dn_bitdiff_m8;
+    }
+
+    const bool ok = plan_bad == 0 && plan_fast_bad == 0 && gu_bitdiff_m1 == 0 && gu_bitdiff_m8 == 0 &&
+                    dn_bitdiff_m1 == 0 && dn_bitdiff_m8 == 0;
+    std::printf("  %-32s M=%2d I=%3d K=%4d N=%4d E=%2d chunks=%3d plan_bad=%d plan_fast_bad=%d gu_m1=%d gu_m8=%d dn_m1=%d dn_m8=%d %s\n",
+                "x3_wide16_exact_oracle", M, I, K, N, E, total_chunks, plan_bad, plan_fast_bad,
+                gu_bitdiff_m1, gu_bitdiff_m8, dn_bitdiff_m1, dn_bitdiff_m8, ok ? "PASS" : "FAIL");
+    zeMemFree(D.ctx, pX); zeMemFree(D.ctx, pWgu); zeMemFree(D.ctx, pUgu);
+    zeMemFree(D.ctx, pDgu); zeMemFree(D.ctx, pBgu); zeMemFree(D.ctx, pIds);
+    zeMemFree(D.ctx, pPlan); zeMemFree(D.ctx, pPlanFast); zeMemFree(D.ctx, pOutWide); zeMemFree(D.ctx, pOutFast);
+    zeMemFree(D.ctx, pOutGrp); zeMemFree(D.ctx, pAct); zeMemFree(D.ctx, pWdn);
+    zeMemFree(D.ctx, pUdn); zeMemFree(D.ctx, pDdn); zeMemFree(D.ctx, pBdn);
+    zeMemFree(D.ctx, pWt); zeMemFree(D.ctx, pSh); zeMemFree(D.ctx, pSg);
+    zeMemFree(D.ctx, pPair); zeMemFree(D.ctx, pOutDnWide); zeMemFree(D.ctx, pOutDnFast);
+    zeMemFree(D.ctx, pOutDnGrp);
+    return ok;
+}
+
+bool run_plan_fast_case(Dev& D, int M, int E) {
+    const int P = M * 8;
+    const int max_chunks = std::min(P, (P + 15 * E) / 16);
+    std::vector<int> ids = make_unique_ids(M, E, 8);
+    std::vector<int> plan_cpu = make_plan_wide16_cpu(ids, P, E, max_chunks);
+    void* pIds = D.alloc(ids.size() * 4);
+    void* pPlan = D.alloc(plan_cpu.size() * 4);
+    void* pPlanFast = D.alloc(plan_cpu.size() * 4);
+    std::memcpy(pIds, ids.data(), ids.size() * 4);
+    const std::vector<const void*> ptrs = {pIds, nullptr};
+    const std::vector<int> ints = {P, E, max_chunks};
+    double ms_old = 0.0, ms_fast = 0.0;
+    {
+        ze_kernel_handle_t k = D.kernel("qwen4_moe_x3_plan_wide16");
+        auto old_ptrs = ptrs; old_ptrs[1] = pPlan;
+        D.launch_timed(k, 256, 1, 1, old_ptrs, ints, 20, &ms_old);
+        zeKernelDestroy(k);
+    }
+    {
+        ze_kernel_handle_t k = D.kernel("qwen4_moe_x3_plan_wide16_fast");
+        auto fast_ptrs = ptrs; fast_ptrs[1] = pPlanFast;
+        D.launch_timed(k, 256, 1, 1, fast_ptrs, ints, 20, &ms_fast);
+        zeKernelDestroy(k);
+    }
+    auto bad_plan = [&](const void* dev_plan) {
+        std::vector<int> got(plan_cpu.size(), 0);
+        std::memcpy(got.data(), dev_plan, got.size() * 4);
+        int bad = 0;
+        for (size_t i = 0; i < plan_cpu.size(); ++i)
+            if (got[i] != plan_cpu[i]) ++bad;
+        return bad;
+    };
+    const int old_bad = bad_plan(pPlan), fast_bad = bad_plan(pPlanFast);
+    const bool ok = old_bad == 0 && fast_bad == 0;
+    std::printf("  %-32s M=%4d P=%5d E=%3d old_bad=%d fast_bad=%d old=%.3f ms fast=%.3f ms %s\n",
+                "x3_wide16_plan_fast_oracle", M, P, E, old_bad, fast_bad, ms_old, ms_fast,
+                ok ? "PASS" : "FAIL");
+    zeMemFree(D.ctx, pIds); zeMemFree(D.ctx, pPlan); zeMemFree(D.ctx, pPlanFast);
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1338,12 +1672,26 @@ int main(int argc, char** argv) {
         run(run_grp_down_case(D, 8, 2048, 512, 16, verbose));
         run(run_grp_down_case(D, 5, 784, 256, 16, false));
     };
+    auto run_wide_suite = [&](bool verbose) {
+        run(run_wide_case(D, 16, 128, 256, 64, 16, false));
+        run(run_wide_case(D, 32, 128, 256, 64, 16, false));
+        run(run_wide_case(D, 33, 128, 256, 64, 16, false));
+        run(run_wide_case(D, 64, 128, 256, 64, 16, verbose));
+    };
     std::printf("\n==== DG2 SG8 MoE grouped M=2..8 verify oracle (PR #145 layout, 256-GRF) ====\n");
     run_grouped_suite(true);
+    std::printf("\n==== DG2 SG8 MoE wide-batch exact XeBit3 oracle (256-GRF module) ====\n");
+    run_wide_suite(true);
+    run(run_plan_fast_case(D, 1024, 256));
+    run(run_plan_fast_case(D, 2048, 256));
     if (argc >= 3) {
         D.module(argv[2]);
         std::printf("\n==== DG2 SG8 MoE grouped M=2..8 verify oracle (decode128 module) ====\n");
         run_grouped_suite(false);
+        std::printf("\n==== DG2 SG8 MoE wide-batch exact XeBit3 oracle (decode128 module) ====\n");
+        run_wide_suite(false);
+        run(run_plan_fast_case(D, 1024, 256));
+        run(run_plan_fast_case(D, 2048, 256));
     }
 
     std::printf("\n==== SUMMARY ====\n%d/%d cases FAILED\n", fail, total);

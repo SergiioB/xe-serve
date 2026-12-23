@@ -21,6 +21,7 @@
 #include "env_num.hpp"
 #include "qwen4_slab_live_suffix.hpp"
 #include "qwen4_slab_snapshot.hpp"
+#include "qwen4_slab_snapshot_identity.hpp"
 #include "sha256.hpp"
 
 #include <algorithm>
@@ -633,7 +634,7 @@ inline bool parse_vision_delta_cache_filename(const std::string& name, std::stri
 struct DiskMeta {
     std::vector<int32_t> tokens;
     std::vector<Qwen4ImageKey> images;
-    uint64_t file_bytes = 0;
+    uint64_t file_bytes = 0; uint64_t payload_bytes = 0; uint32_t payload_crc = 0;
     Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched;
     int prefill_split = 0;
     bool pinned_base = false;
@@ -745,6 +746,7 @@ inline DiskMeta read_disk_meta(const std::string& path, const std::string& expec
     out.tokens.resize((size_t)token_count);
     slab_snapshot_detail::read_all_fd(g.fd, out.tokens.data(), (size_t)token_count * sizeof(int32_t), path.c_str());
     out.file_bytes = (uint64_t)st.st_size;
+    out.payload_bytes = payload_bytes; out.payload_crc = get_u32_local(hdr.data(), 72);
     out.origin = origin_u8 == 1u ? Q4SlabSnapshotOrigin::SlabSerial : Q4SlabSnapshotOrigin::PrefillBatched;
     out.prefill_split = static_cast<int>(split_u32);
     out.pinned_base = pinned_base;
@@ -794,6 +796,7 @@ inline DiskMeta read_disk_delta_meta(const std::string& path, const std::string&
     out.tokens.resize((size_t)hdr.token_count);
     slab_snapshot_detail::read_all_fd(g.fd, out.tokens.data(), (size_t)hdr.token_count * sizeof(int32_t), path.c_str());
     out.file_bytes = hdr.file_bytes;
+    out.payload_bytes = hdr.payload_bytes; out.payload_crc = hdr.payload_crc;
     out.origin = hdr.origin;
     out.prefill_split = hdr.prefill_split;
     out.pinned_base = false;
@@ -844,6 +847,7 @@ inline DiskMeta read_disk_vision_meta(const std::string& path, const std::string
     out.tokens = meta.tokens;
     out.images = meta.images;
     out.file_bytes = hdr.file_bytes;
+    out.payload_bytes = hdr.payload_bytes; out.payload_crc = hdr.payload_crc;
     out.origin = hdr.origin;
     out.prefill_split = hdr.prefill_split;
     out.pinned_base = false;
@@ -887,6 +891,7 @@ inline DiskMeta read_disk_vision_delta_meta(const std::string& path, const std::
     out.tokens = meta.tokens;
     out.images = meta.images;
     out.file_bytes = hdr.file_bytes;
+    out.payload_bytes = hdr.payload_bytes; out.payload_crc = hdr.payload_crc;
     out.origin = hdr.origin;
     out.prefill_split = hdr.prefill_split;
     out.pinned_base = false;
@@ -1385,7 +1390,9 @@ inline void load_disk_snapshot_for_ticket(DiskLoadTicketState& st) {
 }
 
 } // namespace slab_snapshot_cache_detail
-
+} // namespace xe2
+#include "qwen4_slab_snapshot_cache_identity.hpp"
+namespace xe2 {
 // ---------------------------------------------------------------------------
 // Manager branch planner (host-only, CPU-testable)
 // ---------------------------------------------------------------------------
@@ -1732,6 +1739,7 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return delta_fallbacks_;
     }
+    uint64_t unchanged_disk_skips() const { std::lock_guard<std::mutex> lk(mu_); return unchanged_disk_skips_; }
     // Total vision entries/bytes include both full .q4sv and delta .q4svd entries; the full/delta
     // breakdown getters isolate the two layouts.
     size_t disk_vision_entries() const {
@@ -2691,7 +2699,7 @@ private:
         std::string filename;
         std::vector<int32_t> tokens;
         std::vector<Qwen4ImageKey> images;
-        uint64_t file_bytes = 0;
+        uint64_t file_bytes = 0; uint64_t payload_bytes = 0; uint32_t payload_crc = 0;
         uint64_t last_used = 0;
         Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched;
         int prefill_split = 0;
@@ -2723,7 +2731,7 @@ private:
         std::vector<int32_t> parent_tokens;
         std::vector<Qwen4ImageKey> parent_images;
         bool protects_parent = false;
-        std::string fallback_reason;
+        std::string fallback_reason; Q4SlabPayloadIdentity payload_identity;
     };
 
     Q4SlabSnapshotCacheConfig cfg_;
@@ -2752,7 +2760,7 @@ private:
     uint64_t vision_disk_writes_ = 0;
     uint64_t vision_full_disk_writes_ = 0;
     uint64_t vision_delta_disk_writes_ = 0;
-    uint64_t vision_delta_fallbacks_ = 0;
+    uint64_t vision_delta_fallbacks_ = 0; uint64_t unchanged_disk_skips_ = 0;
 
     std::thread worker_;
     bool stop_ = false;
@@ -3272,7 +3280,8 @@ private:
             de.images = std::move(sc.meta.images);
             slab_snapshot_cache_detail::validate_layout_and_images(
                 sc.meta.layout, sc.meta.pinned_base, de.images, sc.key);
-            de.file_bytes = sc.meta.file_bytes;
+            de.file_bytes = sc.meta.file_bytes; de.payload_bytes = sc.meta.payload_bytes;
+            de.payload_crc = sc.meta.payload_crc;
             de.last_used = ++tick_;
             de.origin = sc.meta.origin;
             de.prefill_split = sc.meta.prefill_split;
@@ -3554,7 +3563,7 @@ private:
         de.tokens = snap.tokens;
         de.images = snap.images;
         de.file_bytes = (uint64_t)job.file_bytes;
-        de.last_used = ++tick_;
+        de.payload_bytes = job.payload_identity.bytes; de.payload_crc = job.payload_identity.crc; de.last_used = ++tick_;
         de.origin = snap.origin;
         de.prefill_split = snap.prefill_split;
         de.pinned_base = snap.pinned_base;
@@ -3959,19 +3968,26 @@ private:
                                   const std::string& key) {
         if (!snap) return false;
         DiskJob job = choose_disk_plan_locked(snap, key);
+        if (slab_snapshot_cache_detail::try_skip_unchanged(
+                disk_, job, tick_, unchanged_disk_skips_)) {
+            return true;
+        }
         if (!prepare_job_locked(job)) return false;
         const std::string path = slab_snapshot_cache_detail::disk_path(cfg_.dir, job.filename);
         try {
+            Q4SlabPayloadIdentity identity;
             if (job.layout == slab_snapshot_cache_detail::DiskLayout::Vision) {
-                save_q4_slab_snapshot_vision(path, *snap);
+                save_q4_slab_snapshot_vision(path, *snap, &identity);
             } else if (job.layout == slab_snapshot_cache_detail::DiskLayout::VisionDelta) {
                 save_q4_slab_snapshot_vision_delta(path, *snap, job.parent_info, job.parent_tokens,
-                                                   job.parent_images);
+                                                   job.parent_images, &identity);
             } else if (job.layout == slab_snapshot_cache_detail::DiskLayout::Delta) {
-                save_q4_slab_snapshot_delta(path, *snap, job.parent_info, job.parent_tokens);
+                save_q4_slab_snapshot_delta(path, *snap, job.parent_info, job.parent_tokens,
+                                            &identity);
             } else {
-                save_q4_slab_snapshot(path, *snap);
+                save_q4_slab_snapshot(path, *snap, &identity);
             }
+            job.payload_identity = identity;
             if (!finish_disk_write_locked(job, *snap)) {
                 ::unlink(path.c_str());
                 release_job_protection_locked(job);
@@ -4249,9 +4265,30 @@ private:
             release_job_protection_locked(job);
             return;
         }
+        const bool identity_candidate = [&] {
+            std::lock_guard<std::mutex> lk(mu_);
+            return slab_snapshot_cache_detail::disk_entry_matches_job(disk_, job);
+        }();
+        if (identity_candidate) {
+            // Compute the payload CRC outside the cache mutex; it scans the full snapshot payload.
+            try {
+                job.payload_identity = slab_snapshot_cache_detail::job_payload_identity(job);
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(mu_);
+                release_job_protection_locked(job);
+                throw;
+            }
+        }
         std::function<void()> hook;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            if (identity_candidate &&
+                slab_snapshot_cache_detail::unchanged_disk_entry_matches(disk_, job)) {
+                slab_snapshot_cache_detail::record_unchanged_skip(
+                    disk_, job, tick_, unchanged_disk_skips_);
+                release_job_protection_locked(job);
+                return;
+            }
             if (!prepare_job_locked(job)) {
                 release_job_protection_locked(job);
                 return;
@@ -4263,16 +4300,19 @@ private:
         std::exception_ptr err;
         try {
             if (hook) hook();
+            Q4SlabPayloadIdentity identity;
             if (job.layout == slab_snapshot_cache_detail::DiskLayout::Vision) {
-                save_q4_slab_snapshot_vision(path, *job.snap);
+                save_q4_slab_snapshot_vision(path, *job.snap, &identity);
             } else if (job.layout == slab_snapshot_cache_detail::DiskLayout::VisionDelta) {
                 save_q4_slab_snapshot_vision_delta(path, *job.snap, job.parent_info, job.parent_tokens,
-                                                   job.parent_images);
+                                                   job.parent_images, &identity);
             } else if (job.layout == slab_snapshot_cache_detail::DiskLayout::Delta) {
-                save_q4_slab_snapshot_delta(path, *job.snap, job.parent_info, job.parent_tokens);
+                save_q4_slab_snapshot_delta(path, *job.snap, job.parent_info, job.parent_tokens,
+                                            &identity);
             } else {
-                save_q4_slab_snapshot(path, *job.snap);
+                save_q4_slab_snapshot(path, *job.snap, &identity);
             }
+            job.payload_identity = identity;
         } catch (...) {
             err = std::current_exception();
         }

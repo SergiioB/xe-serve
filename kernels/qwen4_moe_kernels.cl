@@ -8987,4 +8987,456 @@ kernel void qwen4_moe_x3_down_bf16_xmx_grp_routed(
 }
 
 // -------------------------------------------------------------------------
+// Wide-batch M-invariant XeBit3 routed-MoE exact kernels (DG2 SG8 native,
+// 128-GRF, 0-spill). Opt-in XE_MOE_X3_WIDE_EXACT=1 (exact_m1 paths only).
+//
+// A single plan kernel groups ALL P = M * top_k routed pairs across the whole
+// batch (top_k = 8, E <= 256) into chunks of up to 16 pairs of one expert:
+//   Plan[0 .. max_chunks-1]              chunk expert id e, or -1 if empty
+//   Plan[max_chunks .. 2*max_chunks-1]   chunk count (1..16)
+//   Plan[2*max_chunks + c*16 + j]        pair row p (0..P-1), j < count
+// where p = token * top_k + slot (token-major, identical to topk_ids).
+//
+// Each chunk's per-pair dot product and epilogue use the exact reduction order
+// of qwen4_moe_x3_gu_silu_prerot_fast / qwen4_moe_x3_down_red_prerot_fast:
+// upstream 4-way K-split (gate_up) and 2-half K-split (down), two 8-row SG8
+// DPAS halves per chunk. The exact weighted reduce reproduces the M=1/grouped
+// reduce rounding (separate rounded products, sequential sum, shared add).
+// The weight-pass count per layer is sum_e ceil(count(e)/16) instead of
+// ~ceil(M/8) * unique experts, ~12x fewer weight passes at M=1024.
+// -------------------------------------------------------------------------
+kernel void qwen4_moe_x3_plan_wide16(
+    global const int* Ids,   // [P]
+    global int*       Plan,  // [2*max_chunks + max_chunks*16]
+    const int P, const int E, const int max_chunks
+) {
+    local int s_count[256];
+    const int lid = (int)get_local_id(0);
+    const int e = lid;
+    int cnt = 0;
+    if (e < E) {
+        for (int p = 0; p < P; ++p) {
+            if (Ids[p] == e) ++cnt;
+        }
+    }
+    s_count[lid] = cnt;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int off = 0;
+    int total = 0;
+    for (int j = 0; j < E; ++j) {
+        const int nch = (s_count[j] + 15) >> 4;
+        if (j < lid) off += nch;
+        total += nch;
+    }
+    if (e < E && cnt > 0) {
+        int pos = 0;
+        for (int p = 0; p < P; ++p) {
+            if (Ids[p] == e) {
+                const int c = off + (pos >> 4);
+                const int j = pos & 15;
+                if (j == 0) {
+                    Plan[c] = e;
+                    const int rem = cnt - pos;
+                    Plan[max_chunks + c] = (rem < 16) ? rem : 16;
+                }
+                Plan[2 * max_chunks + c * 16 + j] = p;
+                ++pos;
+            }
+        }
+    }
+    for (int q = lid; q < max_chunks; q += 256) {
+        if (q >= total) {
+            Plan[q] = -1;
+            Plan[max_chunks + q] = 0;
+        }
+    }
+}
+
+// Fast opt-in variant (XE_MOE_WIDE_PLAN_FAST=1): same compact deterministic plan output, but
+// builds per-segment expert histograms in local memory instead of having each expert thread scan
+// all P ids twice. P <= 64*256 = 16384 (M <= 2048 at top_k=8); host falls back to the old plan
+// kernel for larger P. Pair order within each expert remains strictly ascending p.
+kernel void qwen4_moe_x3_plan_wide16_fast(
+    global const int* Ids,   // [P]
+    global int*       Plan,  // [2*max_chunks + max_chunks*16]
+    const int P, const int E, const int max_chunks
+) {
+    local ushort s_pos[64][256];   // per-segment expert counts -> exclusive segment bases
+    local int    s_total[256];
+    local int    s_nch[256];
+    local int    s_off[256];
+    local int    s_total_chunks;
+    if (P < 0 || P > 16384 || E > 256) return;
+    const int lid = (int)get_local_id(0);
+    const int nseg = (P + 255) >> 8;
+    for (int i = lid; i < nseg * 256; i += 256) ((local ushort*)s_pos)[i] = 0;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lid < nseg) {
+        const int p0 = lid << 8;
+        const int p1 = min(P, p0 + 256);
+        for (int p = p0; p < p1; ++p) {
+            const int e = Ids[p];
+            if (e >= 0 && e < E) ++s_pos[lid][e];
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lid < E) {
+        int acc = 0;
+        for (int s = 0; s < nseg; ++s) {
+            const int c = (int)s_pos[s][lid];
+            s_pos[s][lid] = (ushort)acc;
+            acc += c;
+        }
+        s_total[lid] = acc;
+        s_nch[lid] = (acc + 15) >> 4;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lid == 0) {
+        int off = 0;
+        for (int e = 0; e < E; ++e) {
+            s_off[e] = off;
+            off += s_nch[e];
+        }
+        s_total_chunks = off;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lid < E) {
+        const int nch = s_nch[lid];
+        const int base = s_off[lid];
+        for (int c = 0; c < nch; ++c) {
+            const int chunk = base + c;
+            const int rem = s_total[lid] - c * 16;
+            Plan[chunk] = lid;
+            Plan[max_chunks + chunk] = (rem < 16) ? rem : 16;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lid < nseg) {
+        const int p0 = lid << 8;
+        const int p1 = min(P, p0 + 256);
+        for (int p = p0; p < p1; ++p) {
+            const int e = Ids[p];
+            if (e < 0 || e >= E) continue;
+            const int rank = (int)s_pos[lid][e];
+            s_pos[lid][e] = (ushort)(rank + 1);
+            const int chunk = s_off[e] + (rank >> 4);
+            const int j = rank & 15;
+            Plan[2 * max_chunks + chunk * 16 + j] = p;
+        }
+    }
+    const int total = s_total_chunks;
+    for (int q = lid; q < max_chunks; q += 256) {
+        if (q >= total) {
+            Plan[q] = -1;
+            Plan[max_chunks + q] = 0;
+        }
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(8)))
+kernel void qwen4_moe_x3_gu_silu_bf16_xmx_grp_wide16(
+    global const ushort* X_rot,   // [M, K] BF16, FWHT128-rotated
+    global const uint*   W,       // [E, 3*(K/32), 2*I] uint32
+    global const ushort* U,       // [E, K/64, 2*I] uint16
+    global const float*  D,       // [E, 2*I] fp32
+    global const float*  Bias,    // [E, 2*I] fp32 or 0
+    global const int*    Plan,
+    global ushort*       OutAct,  // [P, I] BF16, row p
+    const int I, const int K, const int top_k, const int max_chunks
+) {
+    local float slm_part[4][2][16][16]; // [ks][is_up][col_local][pair_in_chunk] = 8 KiB
+    local int   s_row[16];
+    const int n0 = (int)get_group_id(0) * 16;
+    const int c  = (int)get_group_id(1);
+    const int e  = Plan[c];
+    if (e < 0) return;
+    const int cnt = Plan[max_chunks + c];
+    const int lid = (int)get_local_id(0);
+    if (lid < 16) {
+        const int p = (lid < cnt) ? Plan[2 * max_chunks + c * 16 + lid] : 0;
+        s_row[lid] = p / top_k;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int sg        = (int)get_sub_group_id();
+    const int lane      = (int)get_sub_group_local_id();
+    const int ks        = sg & 3;
+    const int is_up     = (sg >> 2) & 1;
+    const int ch        = (sg >> 3) & 1;
+    const int col_local = ch * 8 + lane;
+    const int col_g     = n0 + col_local;
+    const int N2        = 2 * I;
+    const int cw        = (is_up ? I : 0) + col_g;
+    const int total_rows = (K >> 5) * 3;
+    const int k64        = K >> 6;
+    const int n_blk      = K >> 7;
+    global const uint*   We = W + (long)e * total_rows * N2;
+    global const ushort* Ue = U + (long)e * k64 * N2;
+    const int8 b_m12        = (int8)(0xC140C140);
+    const bool has_hi       = (cnt > 8);
+
+    float8 acc0 = (float8)(0.0f);
+    float8 acc1 = (float8)(0.0f);
+    __attribute__((opencl_unroll_hint(1)))
+    for (int blk = ks; blk < n_blk; blk += 4) {
+        const int wk0 = blk * 12;
+        const int uk0 = blk * 2;
+        const uint u0 = (uint)Ue[(long)uk0 * N2 + cw];
+        const uint u1 = (uint)Ue[(long)(uk0 + 1) * N2 + cw];
+        uint w[12];
+        #pragma unroll
+        for (int r = 0; r < 12; ++r) w[r] = We[(long)(wk0 + r) * N2 + cw];
+        #pragma unroll
+        for (int b32 = 0; b32 < 4; ++b32) {
+            const uint u4   = (b32 < 2) ? u0 : u1;
+            const int  sh0  = (b32 & 1) * 8;
+            const float sc0 = (float)(((u4 >>  sh0)      & 0xFu) + 1u);
+            const float sc1 = (float)(((u4 >> (sh0 + 4)) & 0xFu) + 1u);
+            const uint hi_b = w[b32 * 3 + 2];
+            const int g0    = b32 * 2;
+            const int kbase = (blk << 7) + g0 * 16 + 2 * lane;
+            const int8 b0   = q4m_unpack_x3_p8_bsel_lo(w[b32 * 3 + 0], hi_b);
+            const int8 b1   = q4m_unpack_x3_p8_bsel_hi(w[b32 * 3 + 1], hi_b);
+            {
+                int8 a0, a1;
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    const global uint* xp = (const global uint*)(X_rot + (long)s_row[t] * K + kbase);
+                    a0[t] = as_int(xp[0]);
+                    a1[t] = as_int(xp[8]);
+                }
+                float8 d0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b_m12, (float8)(0.0f));
+                d0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, d0);
+                acc0 = fma((float8)sc0, d0, acc0);
+                float8 d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b_m12, (float8)(0.0f));
+                d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, d1);
+                acc0 = fma((float8)sc1, d1, acc0);
+            }
+            if (has_hi) {
+                int8 a0, a1;
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    const global uint* xp = (const global uint*)(X_rot + (long)s_row[8 + t] * K + kbase);
+                    a0[t] = as_int(xp[0]);
+                    a1[t] = as_int(xp[8]);
+                }
+                float8 d0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b_m12, (float8)(0.0f));
+                d0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, d0);
+                acc1 = fma((float8)sc0, d0, acc1);
+                float8 d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b_m12, (float8)(0.0f));
+                d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, d1);
+                acc1 = fma((float8)sc1, d1, acc1);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) slm_part[ks][is_up][col_local][t] = acc0[t];
+    if (has_hi) {
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) slm_part[ks][is_up][col_local][8 + t] = acc1[t];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int j_base = sg >> 1; // 0..7
+    const int ch_e   = sg & 1;
+    const int cl     = ch_e * 8 + lane;
+    const int cg     = n0 + cl;
+    if (cg < I) {
+        global const float* De = D + (long)e * N2;
+        global const float* Be = (Bias != 0) ? (Bias + (long)e * N2) : Bias;
+        #pragma unroll
+        for (int ht = 0; ht < 2; ++ht) {
+            const int j = ht * 8 + j_base;
+            if (j < cnt) {
+                const float tg = slm_part[0][0][cl][j] + slm_part[1][0][cl][j]
+                               + slm_part[2][0][cl][j] + slm_part[3][0][cl][j];
+                const float tu = slm_part[0][1][cl][j] + slm_part[1][1][cl][j]
+                               + slm_part[2][1][cl][j] + slm_part[3][1][cl][j];
+                const float bg = (Be != 0) ? Be[cg] : 0.0f;
+                const float bu = (Be != 0) ? Be[I + cg] : 0.0f;
+                const float g_val = fma(tg, De[cg], bg);
+                const float u_val = fma(tu, De[I + cg], bu);
+                const float act   = (g_val / (1.0f + native_exp(-g_val))) * u_val;
+                const int   p     = Plan[2 * max_chunks + c * 16 + j];
+                OutAct[(long)p * I + cg] = intel_convert_bfloat16_as_ushort(act);
+            }
+        }
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(8)))
+kernel void qwen4_moe_x3_down_bf16_xmx_grp_wide16(
+    global const ushort* Act_rot, // [P, K] BF16 rotated
+    global const uint*   W,       // [E, 3*(K/32), N] uint32
+    global const ushort* U,       // [E, K/64, N] uint16
+    global const float*  D,       // [E, N] fp32
+    global const float*  Bias,    // [E, N] fp32 or 0
+    global const int*    Plan,
+    global ushort*       PairOut, // [P, N] BF16 bf16(fma(tot, D, Bias)) (unscaled)
+    const int N, const int K, const int E, const int max_chunks
+) {
+    local int   s_p[8][16];          // pair row p per chunk slot, pair index
+    local float s_ks[8][2][8][16];   // [slot][ch][lane][pair] ks=0 partials = 8 KiB
+    const int n0    = (int)get_group_id(0) * 16;
+    const int cbase = (int)get_group_id(1) * 8;
+    const int sg    = (int)get_sub_group_id();
+    const int lane  = (int)get_sub_group_local_id();
+    const int slot  = sg >> 1;
+    const int ch    = sg & 1;
+    const int lid   = (int)get_local_id(0);
+    {
+        const int sl = lid >> 4;
+        const int j  = lid & 15;
+        const int c  = cbase + sl;
+        int p = 0;
+        if (c < max_chunks && Plan[c] >= 0) {
+            const int cnt = Plan[max_chunks + c];
+            if (j < cnt) p = Plan[2 * max_chunks + c * 16 + j];
+        }
+        s_p[sl][j] = p;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const int c = cbase + slot;
+    if (c >= max_chunks) return;
+    const int e = Plan[c];
+    if (e < 0) return;
+    const int col_local = ch * 8 + lane;
+    const int col       = n0 + col_local;
+    if (col >= N) return;
+    const int cnt    = Plan[max_chunks + c];
+    const bool has_hi = (cnt > 8);
+    const int total_rows = (K >> 5) * 3;
+    const int k64        = K >> 6;
+    const int n_blk      = K >> 7;
+    const int n_half     = (n_blk + 1) >> 1;
+    global const uint*   We = W + (long)e * total_rows * N;
+    global const ushort* Ue = U + (long)e * k64 * N;
+    const int8 b_m12        = (int8)(0xC140C140);
+    const float dval        = D[(long)e * N + col];
+    const float bval        = (Bias != 0) ? Bias[(long)e * N + col] : 0.0f;
+
+    #pragma unroll 1
+    for (int ks = 0; ks < 2; ++ks) {
+        const int blk_start = ks * n_half;
+        const int blk_end   = (ks == 0) ? n_half : n_blk;
+        float8 acc0 = (float8)(0.0f);
+        float8 acc1 = (float8)(0.0f);
+        __attribute__((opencl_unroll_hint(1)))
+        for (int blk = blk_start; blk < blk_end; ++blk) {
+            const int wk0 = blk * 12;
+            const int uk0 = blk * 2;
+            uint w[12];
+            #pragma unroll
+            for (int r = 0; r < 12; ++r) w[r] = We[(long)(wk0 + r) * N + col];
+            const uint u0 = (uint)Ue[(long)uk0 * N + col];
+            const uint u1 = (uint)Ue[(long)(uk0 + 1) * N + col];
+            #pragma unroll
+            for (int b32 = 0; b32 < 4; ++b32) {
+                const uint u4   = (b32 < 2) ? u0 : u1;
+                const int  sh0  = (b32 & 1) * 8;
+                const float sc0 = (float)(((u4 >>  sh0)      & 0xFu) + 1u);
+                const float sc1 = (float)(((u4 >> (sh0 + 4)) & 0xFu) + 1u);
+                const uint hi_b = w[b32 * 3 + 2];
+                const int g0    = b32 * 2;
+                const int kbase = (blk << 7) + g0 * 16 + 2 * lane;
+                const int8 b0   = q4m_unpack_x3_p8_bsel_lo(w[b32 * 3 + 0], hi_b);
+                const int8 b1   = q4m_unpack_x3_p8_bsel_hi(w[b32 * 3 + 1], hi_b);
+                {
+                    int8 a0, a1;
+                    #pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        const global uint* xp = (const global uint*)(Act_rot + (long)s_p[slot][t] * K + kbase);
+                        a0[t] = as_int(xp[0]);
+                        a1[t] = as_int(xp[8]);
+                    }
+                    float8 d0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b_m12, (float8)(0.0f));
+                    d0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, d0);
+                    acc0 = fma((float8)sc0, d0, acc0);
+                    float8 d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b_m12, (float8)(0.0f));
+                    d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, d1);
+                    acc0 = fma((float8)sc1, d1, acc0);
+                }
+                if (has_hi) {
+                    int8 a0, a1;
+                    #pragma unroll
+                    for (int t = 0; t < 8; ++t) {
+                        const global uint* xp = (const global uint*)(Act_rot + (long)s_p[slot][8 + t] * K + kbase);
+                        a0[t] = as_int(xp[0]);
+                        a1[t] = as_int(xp[8]);
+                    }
+                    float8 d0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b_m12, (float8)(0.0f));
+                    d0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, d0);
+                    acc1 = fma((float8)sc0, d0, acc1);
+                    float8 d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b_m12, (float8)(0.0f));
+                    d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, d1);
+                    acc1 = fma((float8)sc1, d1, acc1);
+                }
+            }
+        }
+        if (ks == 0) {
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) s_ks[slot][ch][lane][t] = acc0[t];
+            if (has_hi) {
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) s_ks[slot][ch][lane][8 + t] = acc1[t];
+            }
+        } else {
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                if (t < cnt) {
+                    const float tot = s_ks[slot][ch][lane][t] + acc0[t];
+                    const ushort b  = intel_convert_bfloat16_as_ushort(fma(tot, dval, bval));
+                    PairOut[(long)s_p[slot][t] * N + col] = b;
+                }
+            }
+            if (has_hi) {
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    if (8 + t < cnt) {
+                        const float tot = s_ks[slot][ch][lane][8 + t] + acc1[t];
+                        const ushort b  = intel_convert_bfloat16_as_ushort(fma(tot, dval, bval));
+                        PairOut[(long)s_p[slot][8 + t] * N + col] = b;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Bit-exact weighted reduce + gated shared add for qwen4_moe_x3_down_bf16_xmx_grp_wide16.
+// Same per-slot product/sum/shared rounding order as qwen4_moe_x3_down_red_prerot_fast
+// and qwen4_moe_x3_down_bf16_xmx_grp_routed: each product is rounded separately, then
+// summed in slot order, then sum + bf16(shared_out) * sh_gate.
+kernel void qwen4_moe_x3_reduce_add_shared_exact_bf16(
+    global const ushort* restrict routed_out, // [M * top_k, H] BF16 unscaled
+    global const float*  restrict topk_w,     // [M, top_k] FP32
+    global const ushort* restrict shared_out, // [M, H] BF16
+    global const float*  restrict sh_gate,    // [M] FP32
+    global ushort*       restrict out,        // [M, H] BF16
+    const int H, const int top_k
+) {
+    const int col = (int)get_global_id(0);
+    const int m   = (int)get_group_id(1);
+    if (col >= H) return;
+    float sum = 0.0f;
+    const long pbase = (long)m * top_k;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float val = 0.0f;
+        if (k < top_k && col < H) {
+            const float out_e = intel_convert_as_bfloat16_float(routed_out[(pbase + k) * H + col]);
+            val = out_e * topk_w[pbase + k];
+        }
+        if (k == 0) sum = val;
+        else        sum += val;
+    }
+    const float sh = intel_convert_as_bfloat16_float(shared_out[(long)m * H + col]) * sh_gate[m];
+    out[(long)m * H + col] = intel_convert_bfloat16_as_ushort(sum + sh);
+}
 #endif // XE_TARGET_DG2

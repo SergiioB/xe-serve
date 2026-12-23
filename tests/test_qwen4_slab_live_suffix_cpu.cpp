@@ -8,11 +8,14 @@
 //      diverges in the generated part.
 //   3. None on empty suffix, no prefix, or mismatch.
 //   4. Strict XE_KV_SLAB_LIVE_SUFFIX env parsing.
+//   5. Opt-in batch-suffix env/planner, chunking, fallback guards and fail-closed
+//      selection-tile planning.
 
 #include "qwen4_slab_live_suffix.hpp"
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -110,11 +113,227 @@ void test_live_and_snapshot_plan() {
     CHECK(same(q4_slab_plan_live_suffix(prompt_live.data(), 0, true, false, 5, live.data(), 5, snap.data(), 3),
                Q4SlabSuffixKind::None, 0, 0));
 }
+
+void test_batch_suffix_env_and_plan() {
+    CHECK(!q4_slab_parse_batch_suffix_env(nullptr));
+    CHECK(!q4_slab_parse_batch_suffix_env(""));
+    CHECK(!q4_slab_parse_batch_suffix_env("0"));
+    CHECK(q4_slab_parse_batch_suffix_env("1"));
+    CHECK(throws_containing([] { q4_slab_parse_batch_suffix_env("true"); }, "must be 0 or 1"));
+
+    CHECK(q4_slab_parse_batch_suffix_chunk_env(nullptr) == 0);
+    CHECK(q4_slab_parse_batch_suffix_chunk_env("") == 0);
+    CHECK(q4_slab_parse_batch_suffix_chunk_env("0") == 0);
+    CHECK(q4_slab_parse_batch_suffix_chunk_env("2") == 2);
+    CHECK(q4_slab_parse_batch_suffix_chunk_env("2048") == 2048);
+    CHECK(throws_containing([] { q4_slab_parse_batch_suffix_chunk_env("1"); }, "out of range"));
+    CHECK(throws_containing([] { q4_slab_parse_batch_suffix_chunk_env("2049"); }, "out of range"));
+    CHECK(throws_containing([] { q4_slab_parse_batch_suffix_chunk_env("12x"); }, "non-negative"));
+
+    CHECK(q4_slab_resolve_batch_suffix_env(nullptr, nullptr) == (Q4SlabBatchSuffixEnv{}));
+    CHECK(q4_slab_resolve_batch_suffix_env("0", "") == (Q4SlabBatchSuffixEnv{}));
+    CHECK(throws_containing([] { (void)q4_slab_resolve_batch_suffix_env("0", "64"); },
+                            "requires XE_KV_SLAB_BATCH_SUFFIX=1"));
+    CHECK(throws_containing([] { (void)q4_slab_resolve_batch_suffix_env(nullptr, "0"); },
+                            "requires XE_KV_SLAB_BATCH_SUFFIX=1"));
+    const auto on_default = q4_slab_resolve_batch_suffix_env("1", nullptr);
+    CHECK(on_default.enabled && on_default.chunk_tokens == kQ4SlabBatchSuffixChunkDefault);
+    CHECK(!on_default.exact_rows);
+    const auto on_auto = q4_slab_resolve_batch_suffix_env("1", "0");
+    CHECK(on_auto.enabled && on_auto.chunk_tokens == kQ4SlabBatchSuffixChunkDefault);
+    const auto on_256 = q4_slab_resolve_batch_suffix_env("1", "256");
+    CHECK(on_256.enabled && on_256.chunk_tokens == 256 && !on_256.exact_rows);
+
+    // Exact-row mode: strict 0/1 env, cross-env guard, M<=8 chunk cap and default 8.
+    CHECK(!q4_slab_parse_batch_suffix_exact_env(nullptr));
+    CHECK(!q4_slab_parse_batch_suffix_exact_env(""));
+    CHECK(!q4_slab_parse_batch_suffix_exact_env("0"));
+    CHECK(q4_slab_parse_batch_suffix_exact_env("1"));
+    CHECK(throws_containing([] { q4_slab_parse_batch_suffix_exact_env("true"); }, "must be 0 or 1"));
+    CHECK(throws_containing([] { (void)q4_slab_resolve_batch_suffix_env("0", nullptr, "1"); },
+                            "requires XE_KV_SLAB_BATCH_SUFFIX=1"));
+    CHECK(throws_containing([] { (void)q4_slab_resolve_batch_suffix_env("0", nullptr, "0"); },
+                            "requires XE_KV_SLAB_BATCH_SUFFIX=1"));
+    const auto ex_auto = q4_slab_resolve_batch_suffix_env("1", nullptr, "1");
+    CHECK(ex_auto.enabled && ex_auto.exact_rows &&
+          ex_auto.chunk_tokens == kQ4SlabBatchSuffixExactRows);
+    const auto ex_zero_chunk = q4_slab_resolve_batch_suffix_env("1", "0", "1");
+    CHECK(ex_zero_chunk.enabled && ex_zero_chunk.exact_rows &&
+          ex_zero_chunk.chunk_tokens == kQ4SlabBatchSuffixExactRows);
+    for (int c = 2; c <= kQ4SlabBatchSuffixExactRows; ++c) {
+        const auto ex_c = q4_slab_resolve_batch_suffix_env("1", std::to_string(c).c_str(), "1");
+        CHECK(ex_c.enabled && ex_c.exact_rows && ex_c.chunk_tokens == c);
+    }
+    CHECK(throws_containing([] { (void)q4_slab_resolve_batch_suffix_env("1", "16", "1"); },
+                            "requires XE_KV_SLAB_BATCH_SUFFIX_CHUNK <= 8"));
+    CHECK(throws_containing([] { (void)q4_slab_resolve_batch_suffix_env("1", "32", "1"); },
+                            "requires XE_KV_SLAB_BATCH_SUFFIX_CHUNK <= 8"));
+    const auto fast_explicit_off = q4_slab_resolve_batch_suffix_env("1", nullptr, "0");
+    CHECK(fast_explicit_off.enabled && !fast_explicit_off.exact_rows &&
+          !fast_explicit_off.fast_exact_rows &&
+          fast_explicit_off.chunk_tokens == kQ4SlabBatchSuffixChunkDefault);
+
+    // Fast exact-row mode: strict 0/1 env, requires BATCH_SUFFIX=1, incompatible with EXACT=1,
+    // allows any chunk (2..2048) with the normal default chunk.
+    CHECK(!q4_slab_parse_batch_suffix_fast_exact_env(nullptr));
+    CHECK(!q4_slab_parse_batch_suffix_fast_exact_env(""));
+    CHECK(!q4_slab_parse_batch_suffix_fast_exact_env("0"));
+    CHECK(q4_slab_parse_batch_suffix_fast_exact_env("1"));
+    CHECK(throws_containing([] { q4_slab_parse_batch_suffix_fast_exact_env("true"); }, "must be 0 or 1"));
+    CHECK(throws_containing([] { (void)q4_slab_resolve_batch_suffix_env("0", nullptr, nullptr, "1"); },
+                            "requires XE_KV_SLAB_BATCH_SUFFIX=1"));
+    CHECK(throws_containing([] { (void)q4_slab_resolve_batch_suffix_env("1", nullptr, "1", "1"); },
+                            "incompatible with XE_KV_SLAB_BATCH_SUFFIX_EXACT=1"));
+    const auto fx_default = q4_slab_resolve_batch_suffix_env("1", nullptr, nullptr, "1");
+    CHECK(fx_default.enabled && fx_default.fast_exact_rows && !fx_default.exact_rows &&
+          fx_default.chunk_tokens == kQ4SlabBatchSuffixChunkDefault);
+    const auto fx_1024 = q4_slab_resolve_batch_suffix_env("1", "1024", nullptr, "1");
+    CHECK(fx_1024.enabled && fx_1024.fast_exact_rows && fx_1024.chunk_tokens == 1024);
+
+    // M-invariant row budget classification: 1..8 exact decode/verify family, >8 prefill families.
+    for (int rows = 1; rows <= 8; ++rows) CHECK(q4_slab_batch_rows_are_m_invariant(rows));
+    for (int rows : {0, 9, 16, 32, 64, 1024}) CHECK(!q4_slab_batch_rows_are_m_invariant(rows));
+
+    // Disabled => explicit rollback to M=1 fallback.
+    CHECK(q4_slab_plan_batch_suffix(false, 1030, 128, 2048, true, true, false, false,
+                                    false, false, false) == (Q4SlabBatchSuffixPlan{}));
+    // Enabled with all guards satisfied => chunked plan.
+    const auto p1030 = q4_slab_plan_batch_suffix(true, 1030, 128, 2048, true, true, false,
+                                                 false, false, false, false);
+    CHECK(p1030.use_batch && p1030.chunk_tokens == 128 && p1030.chunks == 9);
+    const auto p256 = q4_slab_plan_batch_suffix(true, 256, 128, 2048, true, true, false,
+                                                false, false, false, false);
+    CHECK(p256.use_batch && p256.chunk_tokens == 128 && p256.chunks == 2);
+    const auto p127 = q4_slab_plan_batch_suffix(true, 127, 128, 2048, true, true, false,
+                                                false, false, false, false);
+    CHECK(p127.use_batch && p127.chunks == 1);
+    // Any unsupported feature or degenerate suffix falls back to M=1.
+    CHECK(!q4_slab_plan_batch_suffix(true, 1, 128, 2048, true, true, false, false, false,
+                                     false, false).use_batch);
+    CHECK(!q4_slab_plan_batch_suffix(true, 1030, 128, 2048, false, true, false, false, false,
+                                     false, false).use_batch);
+    CHECK(!q4_slab_plan_batch_suffix(true, 1030, 128, 2048, true, false, false, false, false,
+                                     false, false).use_batch);
+    CHECK(!q4_slab_plan_batch_suffix(true, 1030, 128, 2048, true, true, true, false, false,
+                                     false, false).use_batch); // vision/mRoPE
+    CHECK(!q4_slab_plan_batch_suffix(true, 1030, 128, 2048, true, true, false, true, false,
+                                     false, false).use_batch); // MTP
+    CHECK(!q4_slab_plan_batch_suffix(true, 1030, 128, 2048, true, true, false, false, true,
+                                     false, false).use_batch); // structured
+    CHECK(!q4_slab_plan_batch_suffix(true, 1030, 128, 2048, true, true, false, false, false,
+                                     true, false).use_batch); // thinking budget
+    CHECK(!q4_slab_plan_batch_suffix(true, 1030, 128, 2048, true, true, false, false, false,
+                                     false, true).use_batch); // poisoned graph
+    // Exact-row planner plans chunks 2/4/8 and fails closed for 16/32 (non-M=1 prefill families).
+    for (int c : {2, 4, 8}) {
+        const auto pe = q4_slab_plan_batch_suffix(true, 1030, c, 2048, true, true, false, false,
+                                                  false, false, false, /*exact_rows=*/true);
+        CHECK(pe.use_batch && pe.exact_rows && pe.chunk_tokens == c &&
+              pe.chunks == (1030 + c - 1) / c);
+    }
+    for (int c : {16, 32}) {
+        CHECK(throws_containing([&] {
+            (void)q4_slab_plan_batch_suffix(true, 1030, c, 2048, true, true, false, false, false,
+                                            false, false, /*exact_rows=*/true);
+        }, "exceeds M-invariant row budget"));
+        // Tiny-chunk fast mode still plans explicitly (diagnostic / token-only path).
+        const auto pf = q4_slab_plan_batch_suffix(true, 1030, c, 2048, true, true, false, false,
+                                                  false, false, false, /*exact_rows=*/false);
+        CHECK(pf.use_batch && !pf.exact_rows && pf.chunk_tokens == c);
+    }
+    // Exact-row guard still falls back to M=1 for unsupported features.
+    CHECK(!q4_slab_plan_batch_suffix(true, 1030, 8, 2048, true, true, true, false, false, false,
+                                     false, /*exact_rows=*/true).use_batch);
+    // Malformed explicit chunk config fails closed, never silently clamps.
+    CHECK(throws_containing([] {
+        (void)q4_slab_plan_batch_suffix(true, 1030, 1, 2048, true, true, false, false, false,
+                                        false, false);
+    }, "Fail-closed"));
+    CHECK(throws_containing([] {
+        (void)q4_slab_plan_batch_suffix(true, 1030, 2048, 1024, true, true, false, false, false,
+                                        false, false);
+    }, "Fail-closed"));
+}
+
+void test_selection_tile_plan() {
+    auto make_sel = [](int rows, std::vector<int32_t> base) {
+        std::vector<int32_t> out((size_t)rows * kQ4SlabSelGroups, -1);
+        for (int r = 0; r < rows; ++r) {
+            for (size_t i = 0; i < base.size(); ++i) {
+                const int g = base[i] + r;
+                out[(size_t)r * kQ4SlabSelGroups + i] = (g >= 0) ? g : -1;
+            }
+        }
+        return out;
+    };
+    // pos0 must give complete_groups >= 513 for 512 selected groups.
+    const int pos0 = 2051;
+    auto sel = make_sel(1, {0, 1, 2});
+    auto tiles = q4_slab_plan_selection_tiles(sel.data(), 1, pos0, 4096, 8192, 8);
+    CHECK(tiles.size() == 1 && tiles[0].row0 == 0 && tiles[0].rows == 1 && tiles[0].distinct_groups == 3);
+
+    // Heavy overlap packs many rows into one tile.
+    auto same = std::vector<int32_t>((size_t)4 * kQ4SlabSelGroups, -1);
+    for (int r = 0; r < 4; ++r) {
+        same[(size_t)r * kQ4SlabSelGroups + 0] = 0;
+        same[(size_t)r * kQ4SlabSelGroups + 1] = 1;
+    }
+    tiles = q4_slab_plan_selection_tiles(same.data(), 4, pos0, 4096, 8192, 2);
+    CHECK(tiles.size() == 1 && tiles[0].rows == 4 && tiles[0].distinct_groups == 2);
+
+    // Distinct rows are split so each tile's union fits the free slot budget.
+    auto distinct = make_sel(3, {0, 1});
+    // row0 selects {0,1}, row1 {1,2}, row2 {2,3}; budget=3 => tile1 {0,1,2} fits two rows,
+    // tile2 {2,3} fits one row.
+    tiles = q4_slab_plan_selection_tiles(distinct.data(), 3, pos0, 4096, 3, 0);
+    CHECK(tiles.size() == 2);
+    CHECK(tiles[0].row0 == 0 && tiles[0].rows == 2 && tiles[0].distinct_groups == 3);
+    CHECK(tiles[1].row0 == 2 && tiles[1].rows == 1 && tiles[1].distinct_groups == 2);
+
+    // max_tile_rows caps the attention row tile independently of the union budget.
+    tiles = q4_slab_plan_selection_tiles(same.data(), 4, pos0, 4096, 8192, 0, /*max_tile_rows=*/2);
+    CHECK(tiles.size() == 2);
+    CHECK(tiles[0].row0 == 0 && tiles[0].rows == 2 && tiles[0].distinct_groups == 2);
+    CHECK(tiles[1].row0 == 2 && tiles[1].rows == 2 && tiles[1].distinct_groups == 2);
+
+    // A single row exceeding the slot budget fails closed.
+    std::vector<int32_t> wide((size_t)kQ4SlabSelGroups, -1);
+    for (int i = 0; i < 4; ++i) wide[(size_t)i] = i;
+    CHECK(throws_containing([&] {
+        (void)q4_slab_plan_selection_tiles(wide.data(), 1, pos0, 4096, 3, 0);
+    }, "Fail-closed"));
+
+    // Group selection beyond a row's complete groups fails closed.
+    std::vector<int32_t> bad((size_t)kQ4SlabSelGroups, -1);
+    bad[0] = 512; // pos 2051 => complete_groups 513; ok
+    CHECK(!q4_slab_plan_selection_tiles(bad.data(), 1, pos0, 4096, 8192, 0).empty());
+    bad[0] = 513; // beyond complete groups for pos 2051
+    CHECK(throws_containing([&] {
+        (void)q4_slab_plan_selection_tiles(bad.data(), 1, pos0, 4096, 8192, 0);
+    }, "out of range"));
+    // Row m=1 has pos 2052 => complete_groups 513 still; group 513 invalid there too.
+    bad[0] = 513;
+    CHECK(throws_containing([&] {
+        (void)q4_slab_plan_selection_tiles(bad.data(), 2, pos0, 4096, 8192, 0);
+    }, "out of range"));
+    // Null/invalid arguments fail closed.
+    CHECK(throws_containing([&] {
+        (void)q4_slab_plan_selection_tiles(nullptr, 1, pos0, 4096, 8192, 0);
+    }, "Fail-closed"));
+    CHECK(throws_containing([&] {
+        (void)q4_slab_plan_selection_tiles(sel.data(), 1, pos0, 4096, 0, 0);
+    }, "Fail-closed"));
+    CHECK(throws_containing([&] {
+        (void)q4_slab_plan_selection_tiles(sel.data(), 1, pos0, 4096, 8192, 8192);
+    }, "Fail-closed"));
+}
 } // namespace
 
 int main() {
     test_env_parse();
     test_live_and_snapshot_plan();
+    test_batch_suffix_env_and_plan();
+    test_selection_tile_plan();
     std::printf("test_qwen4_slab_live_suffix_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

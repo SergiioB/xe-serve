@@ -3344,6 +3344,282 @@ void test_delta_async_parent_protection_and_failures() {
     (void)k2;
 }
 
+void test_delta_unchanged_rewrite_preserves_descendants() {
+    const std::vector<int32_t> tp = delta_tokens(2050, 100);
+    const std::vector<int32_t> t1 = delta_tokens(3100, 100);
+    const std::vector<int32_t> t2 = delta_tokens(4150, 100);
+    const auto origin = Q4SlabSnapshotOrigin::SlabSerial;
+    auto parent = make_cow_snap(tp, 11, origin);
+    auto child = make_cow_snap(t1, 11, origin);
+    auto grand = make_cow_snap(t2, 11, origin);
+    const std::string kp = q4_slab_snapshot_cache_key_hex_for_origin(tp, origin);
+    const std::string k1 = q4_slab_snapshot_cache_key_hex_for_origin(t1, origin);
+    const std::string k2 = q4_slab_snapshot_cache_key_hex_for_origin(t2, origin);
+    const size_t ent = q4_slab_snapshot_cache_entry_bytes(*grand) * 8;
+
+    const auto inode_of = [](const std::string& path) {
+        struct stat st {};
+        if (::stat(path.c_str(), &st) != 0) return static_cast<uint64_t>(0);
+        return static_cast<uint64_t>(st.st_ino);
+    };
+    const auto flip_last_byte = [](const std::string& path) {
+        std::fstream fs(path, std::ios::in | std::ios::out | std::ios::binary);
+        fs.seekg(-1, std::ios::end);
+        char c = 0;
+        fs.read(&c, 1);
+        c ^= 0x5A;
+        fs.seekp(-1, std::ios::end);
+        fs.write(&c, 1);
+        fs.flush();
+    };
+
+    // Exact-hit post-decode identity: storing a fresh copy of an unchanged full parent or delta
+    // child must skip the disk rewrite and keep all descendants (including under tight byte budget).
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.store(parent, true));
+        CHECK(cache.store(child, true));
+        CHECK(cache.store(grand, true));
+        CHECK(cache.disk_entries() == 3 && cache.disk_full_entries() == 1 &&
+              cache.disk_delta_entries() == 2);
+        CHECK(cache.full_disk_writes() == 1 && cache.delta_disk_writes() == 2);
+        const uint64_t fallbacks_before = cache.delta_fallbacks();
+        const std::string ppath = td.path + "/" + kp + ".q4sl";
+        const std::string cpath = td.path + "/" + k1 + ".q4sld";
+        const std::string gpath = td.path + "/" + k2 + ".q4sld";
+        const uint64_t pino = inode_of(ppath);
+        const uint64_t cino = inode_of(cpath);
+        const uint64_t gino = inode_of(gpath);
+        CHECK(pino != 0 && cino != 0 && gino != 0);
+        const uint64_t bytes_before = cache.disk_bytes();
+
+        auto parent_same = make_cow_snap(tp, 11, origin);
+        CHECK(cache.store(parent_same, true));
+        CHECK(cache.unchanged_disk_skips() == 1);
+        CHECK(cache.disk_entries() == 3 && cache.disk_full_entries() == 1 &&
+              cache.disk_delta_entries() == 2);
+        CHECK(cache.full_disk_writes() == 1 && cache.delta_disk_writes() == 2);
+        CHECK(cache.delta_fallbacks() == fallbacks_before);
+        CHECK(cache.disk_bytes() == bytes_before);
+        CHECK(std::filesystem::exists(ppath) && std::filesystem::exists(cpath) &&
+              std::filesystem::exists(gpath));
+        CHECK(inode_of(ppath) == pino);
+        CHECK(inode_of(cpath) == cino);
+        CHECK(inode_of(gpath) == gino);
+
+        auto child_same = make_cow_snap(t1, 11, origin);
+        CHECK(cache.store(child_same, true));
+        CHECK(cache.unchanged_disk_skips() == 2);
+        CHECK(cache.disk_entries() == 3 && cache.disk_delta_entries() == 2);
+        CHECK(cache.delta_disk_writes() == 2);
+        CHECK(inode_of(cpath) == cino);
+        CHECK(std::filesystem::exists(gpath));
+
+        // RAM mirror parity: re-storing the parent into RAM must keep child/grandchild disk loads
+        // valid via the resident-parent fast path and COW-shared (no stale blocks or lost entries).
+        cache.clear_memory();
+        auto parent_re = make_cow_snap(tp, 11, origin);
+        CHECK(cache.store(parent_re, true));
+        CHECK(cache.unchanged_disk_skips() == 3);
+        CHECK(cache.memory_entries() == 1);
+        auto h2 = cache.find_exact(t2);
+        CHECK(h2 && h2->tokens == t2 && h2->prefill_logits == grand->prefill_logits);
+        auto h1 = cache.find_exact(t1);
+        CHECK(h1 && h1->tokens == t1 && h1->prefill_logits == child->prefill_logits);
+        CHECK(h2 && h2->snap.k_cache[0].blocks[0].get() ==
+                        parent_re->snap.k_cache[0].blocks[0].get());
+        CHECK(h1 && h1->snap.k_cache[0].blocks[0].get() ==
+                        parent_re->snap.k_cache[0].blocks[0].get());
+        CHECK(cache.find_exact(tp) != nullptr);
+    }
+    // Restart after unchanged rewrite: both delta descendants remain loadable byte-exact.
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        {
+            Q4SlabSnapshotCache seed(cfg);
+            CHECK(seed.store(parent, true));
+            CHECK(seed.store(child, true));
+            CHECK(seed.store(grand, true));
+            CHECK(seed.store(make_cow_snap(tp, 11, origin), true));
+            CHECK(seed.store(make_cow_snap(t1, 11, origin), true));
+            CHECK(seed.unchanged_disk_skips() == 2);
+        }
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.disk_entries() == 3 && cache.disk_full_entries() == 1 &&
+              cache.disk_delta_entries() == 2);
+        auto hg = cache.find_exact(t2);
+        CHECK(hg && hg->tokens == t2 && hg->prefill_logits == grand->prefill_logits);
+        CHECK(hg && hg->snap.k_cache[0].total_bytes == grand->snap.k_cache[0].total_bytes &&
+              hg->snap.idx_k_pool[0].total_bytes == grand->snap.idx_k_pool[0].total_bytes);
+        cache.clear_memory();
+        auto hc = cache.find_exact(t1);
+        CHECK(hc && hc->tokens == t1 && hc->prefill_logits == child->prefill_logits);
+        cache.clear_memory();
+        auto hp = cache.find_exact(tp);
+        CHECK(hp && hp->tokens == tp && hp->prefill_logits == parent->prefill_logits);
+    }
+    // Different content under the same key must still replace and cascade (no stale child).
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.store(parent, true));
+        CHECK(cache.store(child, true));
+        CHECK(cache.store(grand, true));
+        auto parent_diff = make_cow_snap(tp, 12, origin);
+        CHECK(cache.store(parent_diff, true));
+        CHECK(cache.unchanged_disk_skips() == 0);
+        CHECK(cache.disk_entries() == 1 && cache.disk_full_entries() == 1 &&
+              cache.disk_delta_entries() == 0);
+        CHECK(cache.full_disk_writes() == 2);
+        CHECK(std::filesystem::exists(td.path + "/" + kp + ".q4sl"));
+        CHECK(!std::filesystem::exists(td.path + "/" + k1 + ".q4sld"));
+        CHECK(!std::filesystem::exists(td.path + "/" + k2 + ".q4sld"));
+        Q4SlabSnapshotCache reopen(cfg);
+        CHECK(reopen.disk_entries() == 1 && reopen.disk_delta_entries() == 0);
+        auto hit = reopen.find_exact(tp);
+        CHECK(hit && hit->prefill_logits == parent_diff->prefill_logits);
+        CHECK(reopen.find_exact(t1) == nullptr);
+    }
+    // Corrupt child delta payload after a skip: fail closed on load, parent remains usable.
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        {
+            Q4SlabSnapshotCache seed(cfg);
+            CHECK(seed.store(parent, true));
+            CHECK(seed.store(child, true));
+            CHECK(seed.store(grand, true));
+            CHECK(seed.store(make_cow_snap(tp, 11, origin), true));
+            CHECK(seed.store(make_cow_snap(t1, 11, origin), true));
+            CHECK(seed.unchanged_disk_skips() == 2);
+        }
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.disk_entries() == 3 && cache.disk_delta_entries() == 2);
+        flip_last_byte(td.path + "/" + k1 + ".q4sld");
+        CHECK(throws_containing([&] { (void)cache.find_exact(t1); }, "CRC"));
+        CHECK(throws_containing([&] { (void)cache.find_exact(t2); }, "CRC"));
+        auto hp = cache.find_exact(tp);
+        CHECK(hp && hp->tokens == tp && hp->prefill_logits == parent->prefill_logits);
+    }
+    // Async path: identity scan runs outside the mutex, skip releases parent protection, and a
+    // later changed parent still commits (cascade works, no stuck protect_counts_).
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, false, 4);
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.store(parent, true));
+        cache.flush_disk();
+        CHECK(cache.store(child, true));
+        cache.flush_disk();
+        CHECK(cache.store(grand, true));
+        cache.flush_disk();
+        CHECK(cache.disk_entries() == 3 && cache.disk_delta_entries() == 2);
+        CHECK(cache.store(make_cow_snap(tp, 11, origin), true));
+        cache.flush_disk();
+        CHECK(cache.unchanged_disk_skips() == 1);
+        CHECK(cache.disk_entries() == 3 && cache.disk_delta_entries() == 2);
+        CHECK(cache.store(make_cow_snap(t1, 11, origin), true));
+        cache.flush_disk();
+        CHECK(cache.unchanged_disk_skips() == 2);
+        CHECK(cache.disk_entries() == 3 && cache.disk_delta_entries() == 2);
+        CHECK(std::filesystem::exists(td.path + "/" + k1 + ".q4sld"));
+        CHECK(std::filesystem::exists(td.path + "/" + k2 + ".q4sld"));
+        auto parent_diff = make_cow_snap(tp, 12, origin);
+        CHECK(cache.store(parent_diff, true));
+        cache.flush_disk();
+        CHECK(cache.disk_entries() == 1 && cache.disk_delta_entries() == 0);
+        CHECK(cache.full_disk_writes() == 2);
+        CHECK(std::filesystem::exists(td.path + "/" + kp + ".q4sl"));
+        CHECK(!std::filesystem::exists(td.path + "/" + k1 + ".q4sld"));
+        CHECK(!std::filesystem::exists(td.path + "/" + k2 + ".q4sld"));
+    }
+}
+
+void test_delta_unchanged_rewrite_system_base_and_eviction() {
+    const std::vector<int32_t> bt = delta_tokens(2112, 500);
+    const std::vector<int32_t> ft = delta_tokens(2400, 500);
+    auto base = make_cow_snap(bt, 7, Q4SlabSnapshotOrigin::PrefillBatched, 2112);
+    base->pinned_base = true;
+    auto final_snap = make_cow_snap(ft, 7, Q4SlabSnapshotOrigin::PrefillBatched, 2112);
+    const std::string kb = q4_slab_snapshot_cache_key_hex(bt);
+    const std::string kf = q4_slab_snapshot_cache_key_hex(ft);
+    const size_t ent = std::max(q4_slab_snapshot_cache_entry_bytes(*base),
+                                q4_slab_snapshot_cache_entry_bytes(*final_snap)) * 4;
+
+    // Pinned system base + delta child: unchanged base rewrite keeps pin, child and delta writes.
+    {
+        TempDir td;
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        cfg.system_map = 1;
+        cfg.max_m1_suffix = 1536;
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.store(base, true));
+        CHECK(cache.store(final_snap, true));
+        CHECK(cache.disk_entries() == 2 && cache.disk_full_entries() == 1 &&
+              cache.disk_delta_entries() == 1 && cache.disk_pinned_entries() == 1);
+        CHECK(cache.full_disk_writes() == 1 && cache.delta_disk_writes() == 1);
+        auto base_same = make_cow_snap(bt, 7, Q4SlabSnapshotOrigin::PrefillBatched, 2112);
+        base_same->pinned_base = true;
+        CHECK(cache.store(base_same, true));
+        CHECK(cache.unchanged_disk_skips() == 1);
+        CHECK(cache.disk_entries() == 2 && cache.disk_delta_entries() == 1 &&
+              cache.disk_pinned_entries() == 1);
+        CHECK(cache.full_disk_writes() == 1 && cache.delta_disk_writes() == 1);
+        CHECK(cache.pinned_entries() == 1);
+        CHECK(std::filesystem::exists(td.path + "/" + kb + ".q4sl"));
+        CHECK(std::filesystem::exists(td.path + "/" + kf + ".q4sld"));
+        Q4SlabSnapshotCache reopen(cfg);
+        CHECK(reopen.disk_entries() == 2 && reopen.disk_delta_entries() == 1 &&
+              reopen.disk_pinned_entries() == 1);
+        auto hf = reopen.find_exact(ft);
+        CHECK(hf && hf->tokens == ft && hf->prefill_logits == final_snap->prefill_logits);
+    }
+    // Tight physical byte budget equal to parent+child: unchanged skip must not evict the leaf.
+    {
+        TempDir td;
+        auto probe_cfg = delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        probe_cfg.system_map = 1;
+        probe_cfg.max_m1_suffix = 1536;
+        {
+            Q4SlabSnapshotCache probe(probe_cfg);
+            CHECK(probe.store(base, true));
+            CHECK(probe.store(final_snap, true));
+        }
+        const std::string bpath = td.path + "/" + kb + ".q4sl";
+        const std::string fpath = td.path + "/" + kf + ".q4sld";
+        const size_t pfile = std::filesystem::file_size(bpath);
+        const size_t cfile = std::filesystem::file_size(fpath);
+        auto cfg = delta_disk_cfg(td.path, 4, ent, 8, pfile + cfile, true, 4);
+        cfg.system_map = 1;
+        cfg.max_m1_suffix = 1536;
+        Q4SlabSnapshotCache cache(cfg);
+        CHECK(cache.disk_entries() == 2 && cache.disk_delta_entries() == 1);
+        CHECK(cache.disk_bytes() == pfile + cfile);
+        auto base_same = make_cow_snap(bt, 7, Q4SlabSnapshotOrigin::PrefillBatched, 2112);
+        base_same->pinned_base = true;
+        CHECK(cache.store(base_same, true));
+        CHECK(cache.unchanged_disk_skips() == 1);
+        CHECK(cache.disk_entries() == 2 && cache.disk_delta_entries() == 1);
+        CHECK(cache.disk_pinned_entries() == 1);
+        CHECK(cache.disk_bytes() == pfile + cfile);
+        CHECK(std::filesystem::exists(bpath) && std::filesystem::exists(fpath));
+        // A later unrelated store still evicts the unpinned leaf first; pinned base survives.
+        const std::vector<int32_t> ut = {901, 902, 903, 904, 905};
+        auto unrelated = make_snap(ut, 33);
+        CHECK(cache.store(unrelated, true));
+        CHECK(cache.disk_entries() == 2 && cache.disk_delta_entries() == 0);
+        CHECK(cache.disk_pinned_entries() == 1);
+        CHECK(std::filesystem::exists(bpath));
+        CHECK(!std::filesystem::exists(fpath));
+        CHECK(std::filesystem::exists(td.path + "/" +
+                                      q4_slab_snapshot_cache_key_hex(ut) + ".q4sl"));
+    }
+}
+
 void test_delta_preview_ticket_overlap() {
     const std::vector<int32_t> tp = delta_tokens(2050, 100);
     const std::vector<int32_t> t1 = delta_tokens(3100, 100);
@@ -5330,6 +5606,77 @@ void test_vision_delta_resident_preview_eviction_and_scan() {
     }
 }
 
+void test_vision_delta_unchanged_rewrite_preserves_descendants() {
+    const std::vector<int32_t> pt = delta_tokens(2050, 200);
+    const std::vector<int32_t> ct = delta_tokens(3100, 200);
+    const std::vector<int32_t> gt = delta_tokens(4150, 200);
+    const std::vector<Qwen4ImageKey> imgs = {make_vision_image(3, 100, 256)};
+    auto parent = make_vision_snap(pt, imgs, 51);
+    auto child = make_vision_snap(ct, imgs, 51);
+    auto grand = make_vision_snap(gt, imgs, 51);
+    const std::string kp = q4_slab_snapshot_cache_key_hex_vision(pt, imgs);
+    const std::string kc = q4_slab_snapshot_cache_key_hex_vision(ct, imgs);
+    const std::string kg = q4_slab_snapshot_cache_key_hex_vision(gt, imgs);
+    const size_t ent = q4_slab_snapshot_cache_entry_bytes(*grand) * 8;
+
+    // Unchanged vision full/vision-delta rewrite skips the disk write and preserves the chain.
+    {
+        TempDir td;
+        auto cfg = vision_delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        Q4SlabSnapshotCache c(cfg);
+        CHECK(c.store_vision(parent, true));
+        CHECK(c.store_vision(child, true));
+        CHECK(c.store_vision(grand, true));
+        CHECK(c.disk_vision_entries() == 3 && c.disk_vision_full_entries() == 1 &&
+              c.disk_vision_delta_entries() == 2);
+        CHECK(c.vision_full_disk_writes() == 1 && c.vision_delta_disk_writes() == 2);
+        const uint64_t bytes_before = c.disk_vision_bytes();
+        auto parent_same = make_vision_snap(pt, imgs, 51);
+        CHECK(c.store_vision(parent_same, true));
+        CHECK(c.unchanged_disk_skips() == 1);
+        CHECK(c.disk_vision_entries() == 3 && c.disk_vision_delta_entries() == 2);
+        CHECK(c.vision_full_disk_writes() == 1 && c.vision_delta_disk_writes() == 2);
+        CHECK(c.disk_vision_bytes() == bytes_before);
+        CHECK(std::filesystem::exists(td.path + "/" + kp + ".q4sv"));
+        CHECK(std::filesystem::exists(td.path + "/" + kc + ".q4svd"));
+        CHECK(std::filesystem::exists(td.path + "/" + kg + ".q4svd"));
+        auto child_same = make_vision_snap(ct, imgs, 51);
+        CHECK(c.store_vision(child_same, true));
+        CHECK(c.unchanged_disk_skips() == 2);
+        CHECK(c.disk_vision_entries() == 3 && c.disk_vision_delta_entries() == 2);
+        CHECK(std::filesystem::exists(td.path + "/" + kg + ".q4svd"));
+    }
+    // Restart loads the preserved vision delta chain; changed same-key parent still cascades.
+    {
+        TempDir td;
+        auto cfg = vision_delta_disk_cfg(td.path, 4, ent, 8, 64ULL << 20, true, 4);
+        {
+            Q4SlabSnapshotCache seed(cfg);
+            CHECK(seed.store_vision(parent, true));
+            CHECK(seed.store_vision(child, true));
+            CHECK(seed.store_vision(grand, true));
+            CHECK(seed.store_vision(make_vision_snap(pt, imgs, 51), true));
+            CHECK(seed.unchanged_disk_skips() == 1);
+        }
+        Q4SlabSnapshotCache reopen(cfg);
+        CHECK(reopen.disk_vision_entries() == 3 && reopen.disk_vision_delta_entries() == 2);
+        auto hg = reopen.find_exact_vision(gt, imgs);
+        CHECK(hg && snapshot_payload_equal(*hg, *grand));
+        auto parent_diff = make_vision_snap(pt, imgs, 52);
+        CHECK(reopen.store_vision(parent_diff, true));
+        CHECK(reopen.unchanged_disk_skips() == 0);
+        CHECK(reopen.disk_vision_entries() == 1 && reopen.disk_vision_delta_entries() == 0);
+        CHECK(reopen.vision_full_disk_writes() == 1);
+        CHECK(std::filesystem::exists(td.path + "/" + kp + ".q4sv"));
+        CHECK(!std::filesystem::exists(td.path + "/" + kc + ".q4svd"));
+        CHECK(!std::filesystem::exists(td.path + "/" + kg + ".q4svd"));
+        reopen.clear_memory();
+        auto hp = reopen.find_exact_vision(pt, imgs);
+        CHECK(hp && hp->prefill_logits == parent_diff->prefill_logits);
+        CHECK(reopen.find_exact_vision(ct, imgs) == nullptr);
+    }
+}
+
 void test_vision_delta_post_turn_roundtrip() {
     const std::vector<int32_t> pt = delta_tokens(2050, 300);
     const std::vector<int32_t> ct = delta_tokens(2200, 300);
@@ -5409,6 +5756,8 @@ int main() {
     test_delta_disabled_and_startup_fail_closed();
     test_delta_eviction_replacement_and_budget();
     test_delta_async_parent_protection_and_failures();
+    test_delta_unchanged_rewrite_preserves_descendants();
+    test_delta_unchanged_rewrite_system_base_and_eviction();
     test_delta_preview_ticket_overlap();
     test_env_vision_parse();
     test_vision_key_domains_and_format();
@@ -5419,6 +5768,7 @@ int main() {
     test_vision_delta_format_roundtrip_and_validation();
     test_vision_delta_disabled_chain_and_fallbacks();
     test_vision_delta_resident_preview_eviction_and_scan();
+    test_vision_delta_unchanged_rewrite_preserves_descendants();
     test_vision_delta_post_turn_roundtrip();
     std::printf("test_qwen4_slab_snapshot_cache_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

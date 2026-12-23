@@ -6,7 +6,8 @@
 // Checks W8A16 LM head (M=1/8 direct + M=29 packed ms), BF16 pack+GEMM (t32/t64,
 // including partial-subgroup N=257), BF16 lm_head + softcap, W8A8 legacy LM head,
 // XeBit4 dense prefill (pack+xq), and XeBit4 dense decode m1/m4/m8/m16 SG8
-// overrides plus the M=1 C2/C4 adjacent-column variants against CPU models.
+// overrides plus the M=1 C2/C4 adjacent-column variants against CPU models,
+// and the wide exact XeBit4 dense row-block kernels vs per-16 m16 slices/M=1.
 // M-invariance: compares row 0 across M=1/8/29
 // (tolerance) and reports bitwise.
 // Docker only, discrete Arc A770/A770M only.
@@ -14,6 +15,7 @@
 #include <level_zero/ze_api.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -806,6 +808,70 @@ int main(int argc, char** argv) {
         }
     }
 
+    // ---- 6d. Wide exact XeBit4 dense row-block kernel (16 rows/WG, grid y) vs m16 slices ----
+    {
+        struct Case { bool sk16; const char* wide_kn; const char* m16_kn; const char* m1_kn; int N; int K; };
+        const Case cases[] = {
+            {false, "qwen4_x4_bf16_dpas_m16_wide_sk4_n2", "qwen4_x4_bf16_dpas_m16_sk4_n2",
+             "qwen4_x4_bf16_dpas_m1_sk4_n2", 96, 512},
+            {true,  "qwen4_x4_bf16_dpas_m16_wide_sk16_n1", "qwen4_x4_bf16_dpas_m16_sk16_n1",
+             "qwen4_x4_bf16_dpas_m1_sk16_n1", 128, 2048},
+        };
+        for (const auto& tc : cases) {
+            const int M = 65, N = tc.N, K = tc.K;
+            std::vector<uint32_t> q((size_t)(K / 8) * N);
+            std::vector<uint16_t> u((size_t)(K / 64) * N);
+            for (auto& v : q) v = rnd();
+            for (auto& v : u) v = (uint16_t)rnd();
+            std::vector<float> dr((size_t)N), bias((size_t)N);
+            for (auto& v : dr) v = 0.01f + 0.05f * (rnd() & 0xFF) / 255.0f;
+            for (auto& v : bias) v = rnd_sym() * 0.1f;
+            std::vector<uint16_t> X((size_t)M * K);
+            for (auto& v : X) v = f32_to_bf16(rnd_sym());
+            void* dQ = D.alloc(q.size() * 4); void* dU = D.alloc(u.size() * 2);
+            void* dDr = D.alloc(dr.size() * 4); void* dB = D.alloc(bias.size() * 4);
+            void* dX = D.alloc(X.size() * 2); void* dY = D.alloc((size_t)M * N * 2);
+            D.copy(dQ, q.data(), q.size() * 4); D.copy(dU, u.data(), u.size() * 2);
+            D.copy(dDr, dr.data(), dr.size() * 4); D.copy(dB, bias.data(), bias.size() * 4);
+            D.copy(dX, X.data(), X.size() * 2);
+            const uint32_t gx = tc.sk16 ? (uint32_t)((N + 7) / 8) : (uint32_t)((N + 31) / 32);
+            auto run_x4 = [&](const char* kn, int mrun, void* xp, void* yp,
+                              uint32_t gy) -> std::vector<uint16_t> {
+                int m = mrun, n = N, kk = K;
+                void *p0=xp,*p1=dQ,*p2=dU,*p3=dDr,*p4=dB,*p5=yp;
+                auto k = get_kernel(m_ops, kn,
+                    {{&p0,8},{&p1,8},{&p2,8},{&p3,8},{&p4,8},{&p5,8},
+                     {&m,4},{&n,4},{&kk,4}}, 128,1,1);
+                ze_group_count_t gc{gx, gy, 1};
+                check(zeCommandListAppendLaunchKernel(D.list, k, &gc, nullptr, 0, nullptr), kn);
+                D.exec();
+                zeKernelDestroy(k);
+                return {};
+            };
+            std::vector<uint16_t> Ywide((size_t)M * N), Yslices((size_t)M * N), Ym1((size_t)N);
+            run_x4(tc.wide_kn, M, dX, dY, (uint32_t)((M + 15) / 16));
+            D.copy(Ywide.data(), dY, Ywide.size() * 2);
+            for (int r0 = 0; r0 < M; r0 += 16) {
+                const int mr = std::min(16, M - r0);
+                void* xp = static_cast<uint8_t*>(dX) + (size_t)r0 * K * 2;
+                void* yp = static_cast<uint8_t*>(dY) + (size_t)r0 * N * 2;
+                run_x4(tc.m16_kn, mr, xp, yp, 1);
+            }
+            D.copy(Yslices.data(), dY, Yslices.size() * 2);
+            run_x4(tc.m1_kn, 1, dX, dY, 1);
+            D.copy(Ym1.data(), dY, Ym1.size() * 2);
+            int diff16 = 0, diffm1 = 0;
+            for (size_t i = 0; i < Ywide.size(); ++i) if (Ywide[i] != Yslices[i]) ++diff16;
+            for (int n = 0; n < N; ++n) if (Ywide[n] != Ym1[n]) ++diffm1;
+            std::printf("[wide exact XeBit4 dense %s M=%d N=%d K=%d] wide_vs_m16_slices=%d/%zu row0_vs_m1=%d/%d\n",
+                        tc.wide_kn, M, N, K, diff16, Ywide.size(), diffm1, N);
+            failures += (diff16 || diffm1) ? 1 : 0;
+            zeMemFree(D.ctx, dQ); zeMemFree(D.ctx, dU);
+            zeMemFree(D.ctx, dDr); zeMemFree(D.ctx, dB);
+            zeMemFree(D.ctx, dX); zeMemFree(D.ctx, dY);
+        }
+    }
+
     // ---- 7. BF16 partial last subgroup (router N=257) t32/t64 ----
     for (int tc = 0; tc < 2; ++tc) {
         const int M = tc == 0 ? 29 : 65, N = 257, K = 256;
@@ -925,6 +991,90 @@ int main(int argc, char** argv) {
         std::printf("[BF16 lm_head partial M=%d V=%d H=%d]\n", M, V, H);
         failures += compare_f32("logits", Cgot, CrefF, 2e-5);
         zeKernelDestroy(k);
+    }
+
+    // ---- 9. DG2 wide exact BF16 GEMV (qwen4_bf16_gemv_s8_wide) vs exact s8 slices ----
+    {
+        auto make_kernel = [&](const char* name, uint32_t lx) {
+            ze_kernel_desc_t kd{};
+            kd.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC;
+            kd.pKernelName = name;
+            ze_kernel_handle_t k = nullptr;
+            check(zeKernelCreate(m_ops, &kd, &k), name);
+            check(zeKernelSetGroupSize(k, lx, 1, 1), name);
+            return k;
+        };
+        auto test_wide = [&](int M, int N, int K) {
+            std::vector<uint16_t> X((size_t)M * K), W((size_t)N * K);
+            std::vector<uint16_t> Yw((size_t)M * N), Yr((size_t)M * N);
+            for (auto& v : X) v = f32_to_bf16(rnd_sym());
+            for (auto& v : W) v = f32_to_bf16(rnd_sym());
+            void* dX = D.alloc(X.size() * 2);
+            void* dW = D.alloc(W.size() * 2);
+            void* dYw = D.alloc(Yw.size() * 2);
+            void* dYr = D.alloc(Yr.size() * 2);
+            D.copy(dX, X.data(), X.size() * 2);
+            D.copy(dW, W.data(), W.size() * 2);
+            int m = M, n = N, k = K;
+            auto kw = get_kernel(m_ops, "qwen4_bf16_gemv_s8_wide",
+                                 {{&dX, 8}, {&dW, 8}, {&dYw, 8}, {&m, 4}, {&n, 4}, {&k, 4}}, 128, 1, 1);
+            ze_group_count_t gw{(uint32_t)((N + 3) / 4), (uint32_t)((M + 3) / 4), 1};
+            auto t0 = std::chrono::steady_clock::now();
+            for (int rep = 0; rep < 10; ++rep)
+                check(zeCommandListAppendLaunchKernel(D.list, kw, &gw, nullptr, 0, nullptr), "wide gemv");
+            D.exec();
+            auto t1 = std::chrono::steady_clock::now();
+            const double wide_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / 10.0;
+            D.copy(Yw.data(), dYw, Yw.size() * 2);
+
+            ze_kernel_handle_t km8 = make_kernel("qwen4_bf16_gemv_s8_m8", 128);
+            ze_kernel_handle_t km1 = make_kernel("qwen4_bf16_gemv_s8_m1", 128);
+            int rn = N, rk = K;
+            check(zeKernelSetArgumentValue(km8, 3, sizeof(int), &rn), "m8 N");
+            check(zeKernelSetArgumentValue(km8, 4, sizeof(int), &rk), "m8 K");
+            check(zeKernelSetArgumentValue(km1, 3, sizeof(int), &rn), "m1 N");
+            check(zeKernelSetArgumentValue(km1, 4, sizeof(int), &rk), "m1 K");
+            auto append_ref = [&](int r0, int mr) {
+                void* dWarg = dW;
+                if (mr == 8) {
+                    void* xa = static_cast<uint8_t*>(dX) + (size_t)r0 * K * 2;
+                    void* ya = static_cast<uint8_t*>(dYr) + (size_t)r0 * N * 2;
+                    check(zeKernelSetArgumentValue(km8, 0, sizeof(void*), &xa), "m8 X");
+                    check(zeKernelSetArgumentValue(km8, 1, sizeof(void*), &dWarg), "m8 W");
+                    check(zeKernelSetArgumentValue(km8, 2, sizeof(void*), &ya), "m8 Y");
+                    ze_group_count_t g{(uint32_t)N, 1, 1};
+                    check(zeCommandListAppendLaunchKernel(D.list, km8, &g, nullptr, 0, nullptr), "m8 gemv");
+                } else {
+                    for (int t = 0; t < mr; ++t) {
+                        void* xa = static_cast<uint8_t*>(dX) + (size_t)(r0 + t) * K * 2;
+                        void* ya = static_cast<uint8_t*>(dYr) + (size_t)(r0 + t) * N * 2;
+                        check(zeKernelSetArgumentValue(km1, 0, sizeof(void*), &xa), "m1 X");
+                        check(zeKernelSetArgumentValue(km1, 1, sizeof(void*), &dWarg), "m1 W");
+                        check(zeKernelSetArgumentValue(km1, 2, sizeof(void*), &ya), "m1 Y");
+                        ze_group_count_t g{(uint32_t)N, 1, 1};
+                        check(zeCommandListAppendLaunchKernel(D.list, km1, &g, nullptr, 0, nullptr), "m1 gemv");
+                    }
+                }
+            };
+            auto t2 = std::chrono::steady_clock::now();
+            for (int r0 = 0; r0 < M; r0 += 8) append_ref(r0, std::min(8, M - r0));
+            D.exec();
+            auto t3 = std::chrono::steady_clock::now();
+            const double ref_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+            D.copy(Yr.data(), dYr, Yr.size() * 2);
+            int bitdiff = 0;
+            for (size_t i = 0; i < Yw.size(); ++i) if (Yw[i] != Yr[i]) ++bitdiff;
+            std::printf("  [BF16 wide gemv M=%d N=%d K=%d] bitdiff=%d/%zu wide=%.3f ms ref=%.3f ms %s\n",
+                        M, N, K, bitdiff, Yw.size(), wide_ms, ref_ms, bitdiff ? "FAIL" : "PASS");
+            failures += bitdiff ? 1 : 0;
+            zeKernelDestroy(kw); zeKernelDestroy(km8); zeKernelDestroy(km1);
+            zeMemFree(D.ctx, dX); zeMemFree(D.ctx, dW);
+            zeMemFree(D.ctx, dYw); zeMemFree(D.ctx, dYr);
+        };
+        test_wide(9, 13, 1024);
+        test_wide(17, 37, 2048);
+        test_wide(1024, 640, 2048);
+        test_wide(1030, 2048, 2048);
     }
 
     std::printf("RESULT: %s (%d failures)\n", failures ? "FAIL" : "PASS", failures);

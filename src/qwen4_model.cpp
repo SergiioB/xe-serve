@@ -4,6 +4,7 @@
 #include "qwen4_model.hpp"
 #include "qwen4_slab_capture.hpp"
 #include "qwen4_slab_vision.hpp"
+#include "qwen4_slab_live_suffix.hpp"
 #include "qwen4_kv_block_table.hpp"
 #include "host_util.hpp"
 #include "host_pin_budget.hpp"
@@ -3227,6 +3228,11 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
     }
     q4_kv_layout_check(kv_layout_);
     slab_tokens_ = q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS"));
+    { const auto sb_env = q4_slab_batch_suffix_env_from_env();
+      slab_batch_enabled_ = sb_env.enabled;
+      slab_batch_exact_ = sb_env.exact_rows;
+      slab_batch_fast_exact_ = sb_env.fast_exact_rows; }
+    slab_batch_prefetch_ = env_switch("XE_SLAB_BATCH_PREFETCH", false);
     // VER-014 opt-in: XE_GDN_SSTATE=fp32 (default, untouched) or bf16 (2.0x smaller S_state storage/traffic,
     // FP32 internal recurrence accumulators, strict dtype-tagged snapshots & graph keys).
     gdn_state_dtype_ = parse_gdn_sstate_dtype(std::getenv("XE_GDN_SSTATE"));
@@ -3584,6 +3590,26 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_moe_x3_dn_bf16_xmx_grp_routed_ = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_x3_down_bf16_xmx_grp_routed");
     k_moe_x4_gu_bf16_xmx_grp_routed_m16_ = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_x4_gu_silu_bf16_xmx_grp_routed_m16");
     k_moe_x4_dn_bf16_xmx_grp_routed_m16_ = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_x4_down_bf16_xmx_grp_routed_m16");
+    k_moe_x3_plan_wide16_ = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_x3_plan_wide16");
+    k_moe_x3_plan_wide16_fast_ = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_x3_plan_wide16_fast");
+    k_moe_x3_gu_wide16_   = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_x3_gu_silu_bf16_xmx_grp_wide16");
+    k_moe_x3_dn_wide16_   = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_x3_down_bf16_xmx_grp_wide16");
+    k_moe_x3_red_exact_   = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_x3_reduce_add_shared_exact_bf16");
+    moe_wide_plan_fast_ = env_switch("XE_MOE_WIDE_PLAN_FAST", false);
+    if (moe_wide_plan_fast_ && k_moe_x3_plan_wide16_fast_ == nullptr) {
+        throw std::runtime_error(
+            "XE_MOE_WIDE_PLAN_FAST=1 needs the DG2 wide-batch exact XeBit3 MoE fast plan kernel "
+            "(qwen4_moe_x3_plan_wide16_fast); rebuild the kernel pack with kernels/build_all.sh or unset the flag");
+    }
+    moe_x3_wide_exact_ = env_switch("XE_MOE_X3_WIDE_EXACT", false);
+    if (moe_x3_wide_exact_ &&
+        (k_moe_x3_plan_wide16_ == nullptr || k_moe_x3_gu_wide16_ == nullptr ||
+         k_moe_x3_dn_wide16_ == nullptr || k_moe_x3_red_exact_ == nullptr)) {
+        throw std::runtime_error(
+            "XE_MOE_X3_WIDE_EXACT=1 needs the DG2 wide-batch exact XeBit3 MoE kernels "
+            "(qwen4_moe_x3_{plan_wide16,gu_silu_bf16_xmx_grp_wide16,down_bf16_xmx_grp_wide16,reduce_add_shared_exact_bf16}); "
+            "rebuild the kernel pack with kernels/build_all.sh or unset the flag");
+    }
     k_moe_x4_gu_had128_fast_         = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_x4_gu_silu_had128_prerot_fast");
     k_moe_x4_gu_had128_bf16_xmx_grp_routed_ = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_x4_gu_silu_had128_bf16_xmx_grp_routed");
     k_moe_x4_gu_had128_sh_           = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_x4_gu_silu_had128_prerot_sh");
@@ -3622,6 +3648,16 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_x4_bf16_dpas_m8_sk4_   = l0_.get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m8_sk4_n2");
     k_x4_bf16_dpas_m16_sk16_ = l0_.get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m16_sk16_n1");
     k_x4_bf16_dpas_m16_sk4_  = l0_.get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m16_sk4_n2");
+    k_x4_bf16_dpas_m16_wide_sk16_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m16_wide_sk16_n1");
+    k_x4_bf16_dpas_m16_wide_sk4_  = l0_.try_get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m16_wide_sk4_n2");
+    dense_wide_exact_ = env_switch("XE_DENSE_WIDE_EXACT", false);
+    if (dense_wide_exact_ &&
+        (k_x4_bf16_dpas_m16_wide_sk16_ == nullptr || k_x4_bf16_dpas_m16_wide_sk4_ == nullptr)) {
+        throw std::runtime_error(
+            "XE_DENSE_WIDE_EXACT=1 needs the DG2 wide exact XeBit4 dense kernels "
+            "(qwen4_x4_bf16_dpas_m16_wide_sk16_n1, qwen4_x4_bf16_dpas_m16_wide_sk4_n2); "
+            "rebuild the kernel pack with kernels/build_all.sh or unset the flag");
+    }
     if (const char* bx = std::getenv("XE_MOE_BF16_XMX")) {
         const std::string v(bx);
         if (v != "0" && v != "1" && v != "2")
@@ -3634,6 +3670,13 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
         k_x4_dec_prerot_s8_[m]  = l0_.get_kernel(mod_q4m128_, "qwen4_x4_dec_prerot_s8_m" + std::to_string(m));
         k_bf16_gemv_s8_[m]      = l0_.get_kernel(mod_q4_128_, "qwen4_bf16_gemv_s8_m" + std::to_string(m));
         k_bf16_gemv_s16_[m]     = l0_.get_kernel(mod_q4_128_, "qwen4_bf16_gemv_s16_m" + std::to_string(m));
+    }
+    k_bf16_gemv_s8_wide_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_bf16_gemv_s8_wide");
+    bf16_gemv_wide_exact_ = env_switch("XE_BF16_GEMV_WIDE_EXACT", false);
+    if (bf16_gemv_wide_exact_ && k_bf16_gemv_s8_wide_ == nullptr) {
+        throw std::runtime_error(
+            "XE_BF16_GEMV_WIDE_EXACT=1 needs the DG2 wide exact BF16 GEMV kernel "
+            "(qwen4_bf16_gemv_s8_wide); rebuild the kernel pack with kernels/build_all.sh or unset the flag");
     }
     k_moe_w4a8_tile64_     = l0_.get_kernel(mod_q4m_,    "qwen4_moe_w4a8_dpas_tile64_bf16");
     // tile128 uses Xe2 flat LSC block reads, so the DG2/Xe1 pack omits it; every use_t128 decision already
@@ -3700,6 +3743,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_router_group_m8_= l0_.get_kernel(mod_q4_128_, "qwen4_router_topk8_group_m8");
     k_router_group_m16_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_topk8_group_m16");
     k_router_gemv_m1_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_gemv_topk8_m1");
+    k_router_gemv_m1_rows_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_gemv_topk8_m1_rows");
     if (env_switch("XE_MOE_ROUTER_M4", false)) {
         k_router_gemv_grp_m4_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_gemv_topk8_group_m4");
         if (!k_router_gemv_grp_m4_)
@@ -3728,6 +3772,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_gdn_step_m8_  = l0_.get_kernel(mod_q4_128_, "qwen4_gdn_step_m8_f32");
     k_gdn_conv_m8_  = l0_.get_kernel(mod_q4_128_, "qwen4_gdn_conv_silu_m8_bf16");
     k_gdn_core_m1_  = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_decode_core_m1");
+    k_gdn_core_m1_rows_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_decode_core_m1_rows");
     k_gdn_core_m4_  = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_core_m4");
     k_gdn_core_m8_  = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_core_m8");
     use_gdn_fast_m8_ = env_switch("XE_GDN_FAST_M8", true);
@@ -4104,6 +4149,16 @@ void Qwen4Engine::load_i8_tier_kernels() {
     k_hc_up_w8g32_dec_fast_sk4_m1_  = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8g32_dec_fast_sk4_m1");
     k_hc_up_w8g32_dec_fast_sk4_m8_  = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8g32_dec_fast_sk4_m8");
     k_hc_up_w8g32_dec_fast_sk4_m16_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8g32_dec_fast_sk4_m16");
+    k_hc_down_w8g32_dec_sk4_m16_wide_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_w8g32_dec_sk4_m16_wide");
+    k_hc_up_w8g32_dec_fast_sk4_m16_wide_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8g32_dec_fast_sk4_m16_wide");
+    hc_wide_exact_ = env_switch("XE_HC_WIDE_EXACT", false);
+    if (hc_wide_exact_ &&
+        (k_hc_down_w8g32_dec_sk4_m16_wide_ == nullptr || k_hc_up_w8g32_dec_fast_sk4_m16_wide_ == nullptr)) {
+        throw std::runtime_error(
+            "XE_HC_WIDE_EXACT=1 needs the DG2 wide exact W8G32 HC kernels "
+            "(qwen4_hc_down_w8g32_dec_sk4_m16_wide, qwen4_hc_up_w8g32_dec_fast_sk4_m16_wide); "
+            "rebuild the kernel pack with kernels/build_all.sh or unset the flag");
+    }
     k_hc_up_w8g32_dec_fast_sk8_m1_  = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8g32_dec_fast_sk8_m1");
     k_hc_up_w8g32_dec_fast_sk8_m8_  = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8g32_dec_fast_sk8_m8");
     k_hc_down_w8g32_pre_s16_      = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_w8g32_pre_s16");
@@ -5431,6 +5486,8 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     }
     d_router_cnt_ = l0_.alloc_device(64, 64);
     l0_.memset_zero(d_router_cnt_, 64);
+    d_router_cnt_rows_ = l0_.alloc_device((size_t)max_batch_ * 16u * sizeof(uint32_t), 64);
+    l0_.memset_zero(d_router_cnt_rows_, (size_t)max_batch_ * 16u * sizeof(uint32_t));
     if (cfg_.num_experts > 0 && I_moe >= 128) {
         const size_t n_rows = (size_t)std::max(8, max_decode_batch_) * (size_t)std::max(1, cfg_.top_k) +
                               (size_t)std::max(8, max_decode_batch_) + 1u;
@@ -5600,6 +5657,16 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     moe_grp_stride16_ = (kMaxSingleVerifyM * cfg_.top_k <= 128) ? 128 : 256;
     const size_t grp_ints = std::max((size_t)4 * (size_t)moe_grp_stride16_, (size_t)6 * 256u);
     d_moe_grp_        = l0_.alloc_device(grp_ints * sizeof(int), 64);
+    if (moe_x3_wide_exact_) {
+        // Wide exact XeBit3 chunk plan: sum_e ceil(count(e)/16) <= P/16 + E, plus 2 guard entries.
+        // Reuse d_moe_xi8_ (P_max*H bytes, unused by the wide exact path) instead of extra VRAM.
+        const size_t wide_max_chunks = (size_t)P_max / 16u + (size_t)E + 2u;
+        const size_t wide_plan_bytes = wide_max_chunks * (2u + 16u) * sizeof(int);
+        if (wide_plan_bytes > (size_t)P_max * (size_t)H) {
+            throw std::runtime_error("Fail-closed: wide exact XeBit3 plan does not fit d_moe_xi8_");
+        }
+        moe_wide_max_chunks_ = (int)wide_max_chunks;
+    }
     ph_moe.add(&d_moe_ntiles_, 64 * sizeof(int)); // [64] I32: one tile count per prefill wave
     ph_moe.add(&d_moe_xi8_,  (size_t)P_max * H);
     ph_moe.add(&d_moe_sx_,   (size_t)P_max * sizeof(float));
@@ -5643,6 +5710,8 @@ void Qwen4Engine::alloc_scratch_and_kv() {
                 off += ScratchPhase::align(bytes);
             }
         }
+        // Wide exact XeBit3 MoE reuses d_moe_xi8_ for the chunk plan (no extra allocation).
+        if (moe_x3_wide_exact_) d_moe_wide_plan_ = d_moe_xi8_;
         std::fprintf(stderr, "[Qwen4] Shared phase scratch arena: %.1f MiB (saved %.1f MiB vs unaliased; PLE %.1f / HC %.1f / GDN %.1f / QSA %.1f / MoE %.1f MiB)\n",
                      (double)phase_scratch_bytes_ / 1048576.0, (double)(unaliased - phase_scratch_bytes_) / 1048576.0,
                      (double)ph_ple.bytes / 1048576.0, (double)ph_hc.bytes / 1048576.0, (double)ph_gdn.bytes / 1048576.0,
@@ -6022,6 +6091,7 @@ void Qwen4Engine::reset_state() {
         l0_.memset_zero(mtp_layer_.idx_raw_k_ring, 64ULL * cfg_.indexer_head_dim * 2);
     }
     if (d_router_cnt_) l0_.memset_zero(d_router_cnt_, 64);
+    if (d_router_cnt_rows_) l0_.memset_zero(d_router_cnt_rows_, (size_t)max_batch_ * 16u * sizeof(uint32_t));
     if (d_moe_gu_cnt_) l0_.memset_zero(d_moe_gu_cnt_, d_moe_gu_cnt_bytes_);
     if (d_ue_bitmap_) l0_.memset_zero(d_ue_bitmap_, (size_t)cfg_.num_layers * (size_t)kUeBitmapWordsPerLayer * sizeof(uint32_t));
     if (d_ue_out_) l0_.memset_zero(d_ue_out_, 4u * sizeof(uint32_t));
@@ -7670,6 +7740,12 @@ void Qwen4Engine::stage_commit_positions(const int* tok_ids, int pos0, int n_com
 }
 
 void Qwen4Engine::launch_bf16_linear(void* x, void* w, void* out, int M, int N, int K, bool exact_m1) {
+    if (exact_m1 && bf16_gemv_wide_exact_ && M > 8 && (K & 127) == 0 && K >= 1024 &&
+        N > 0 && N <= 1024 && !(N <= 128 && K >= 2048) && k_bf16_gemv_s8_wide_ != nullptr) {
+        l0_.launch(k_bf16_gemv_s8_wide_, (uint32_t)((N + 3) / 4), (uint32_t)((M + 3) / 4), 1u, 128u, 1u, 1u,
+                   x, w, out, M, N, K);
+        return;
+    }
     if (exact_m1 && M > kQ4ExactVerifyRows) {
         // A row equals M = 1 on the <= 16-row paths below; wider batches run as <= 16-row slices.
         for (int g = 0; g < q4_exact_row_slices(M); ++g) {
@@ -7776,6 +7852,12 @@ void Qwen4Engine::launch_bf16_linear(void* x, void* w, void* out, int M, int N, 
 // of 8 subgroups per output row, any N, K % 128 == 0. Its per-row K order is the same for every M, so verify rows still
 // equal serial rows; it is not gemv_m's order, so PLE output bits differ from XE_PLE_FAST_GEMV=0.
 void Qwen4Engine::launch_ple_linear(void* x, void* w, void* out, int M, int N, int K, bool exact_m1) {
+    if (exact_m1 && bf16_gemv_wide_exact_ && ple_fast_gemv_ && M > 8 && (K & 127) == 0 && K >= 1024 &&
+        N > 0 && k_bf16_gemv_s8_wide_ != nullptr) {
+        l0_.launch(k_bf16_gemv_s8_wide_, (uint32_t)((N + 3) / 4), (uint32_t)((M + 3) / 4), 1u, 128u, 1u, 1u,
+                   x, w, out, M, N, K);
+        return;
+    }
     if (exact_m1 && M > kMaxSingleVerifyM) {
         for (int g = 0; g < q4_exact_row_slices(M); ++g) {
             const Q4RowSlice sl = q4_exact_row_slice(M, g);
@@ -7875,6 +7957,42 @@ void Qwen4Engine::launch_linear(const Q4Linear& lin, void* x, void* out, int M, 
                                + (had && !x_prerot ? lin.K : 0);
             l0_.ts_mbu_.push_back({begin, l0_.ts_cursor_, q4_ts_projection(layers_, lin) +
                                    (had ? ".int8_had128" : ".int8_g128"), bytes});
+        }
+        return;
+    }
+    if (dense_wide_exact_ && exact_m1 && M > kMaxSingleVerifyM && lin.bits == 4 && !lin.is_exl3 &&
+        use_xmx_dense_ && t6_dg2_ && (lin.N & 3) == 0 && (lin.K & 127) == 0 && lin.K <= 8192) {
+        // Opt-in wide exact XeBit4 dense: same per-row 16-row arithmetic as the existing exact m16
+        // kernels, with grid y covering all row tiles in one launch (no per-slice launch drain).
+        // Rotation runs per capacity-sized chunk into the existing SG8 pack scratch (one chunk for
+        // M<=1024 at K<=4096), so every row's FWHT output is bit-identical to the per-slice rotation
+        // and no extra VRAM is allocated.
+        const bool use_sk16 = (lin.N <= 4096 && lin.K >= 2048);
+        ze_kernel_handle_t wk = use_sk16 ? k_x4_bf16_dpas_m16_wide_sk16_ : k_x4_bf16_dpas_m16_wide_sk4_;
+        const uint32_t gx = use_sk16 ? (uint32_t)((lin.N + 7) / 8) : (uint32_t)((lin.N + 31) / 32);
+        void* wsigns = lin.signs ? lin.signs : signs_by_k_.at(lin.K);
+        const size_t row_bytes = (size_t)lin.K * 2u;
+        int chunk_rows = M;
+        if (x_prerot == nullptr) {
+            if (d_sg8_pack_ == nullptr || d_sg8_pack_bytes_ < row_bytes) {
+                throw std::runtime_error("Fail-closed: wide exact XeBit4 dense rotation scratch too small (row_bytes=" +
+                                         std::to_string(row_bytes) + ", scratch=" + std::to_string(d_sg8_pack_bytes_) + ")");
+            }
+            chunk_rows = std::max(1, (int)(d_sg8_pack_bytes_ / row_bytes));
+        }
+        for (int r0 = 0; r0 < M; r0 += chunk_rows) {
+            const int mr = std::min(chunk_rows, M - r0);
+            void* xr;
+            if (x_prerot != nullptr) {
+                xr = static_cast<uint16_t*>(x_prerot) + (size_t)r0 * (size_t)lin.K;
+            } else {
+                xr = d_sg8_pack_;
+                l0_.launch(k_fwht128_bf16_, (uint32_t)(lin.K / 128), (uint32_t)mr, 1u, 16u, 1u, 1u,
+                           static_cast<uint16_t*>(x) + (size_t)r0 * (size_t)lin.K, wsigns, xr, lin.K);
+            }
+            void* yr = static_cast<uint16_t*>(out) + (size_t)r0 * (size_t)lin.N;
+            l0_.launch(wk, gx, (uint32_t)((mr + 15) / 16), 1u, 128u, 1u, 1u,
+                       xr, lin.q_pack, lin.u_pack, lin.d_row, lin.bias_corr, yr, mr, lin.N, lin.K);
         }
         return;
     }
@@ -9030,6 +9148,30 @@ void Qwen4Engine::launch_exl3_lm_head_logits(void* h_rows, void* out_f32, int M,
 void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_blk, void* prev_inj,
                              bool has_prev, void* mixed_out, void* inj_out, int M, bool ar_in,
                              void* rot_out, void* rot_signs, bool exact_m1, bool moe_red_in) {
+    const bool hc_wide = hc_wide_exact_ok(hc, M, exact_m1, ar_in, moe_red_in);
+    if (hc_wide) {
+        const int H = cfg_.hidden_size;
+        const int N = hc.down_proj.N;
+        const int blocks = (M + 15) / 16;
+        const int hp = has_prev ? 1 : 0;
+        const int hi = (hc.inject_w != nullptr && inj_out != nullptr) ? 1 : 0;
+        const bool rot = (rot_out != nullptr && rot_signs != nullptr && (H & 127) == 0);
+        void* dn_part = d_hc_up_;
+        const size_t part_bytes = (size_t)blocks * 4u * 16u * (size_t)N * sizeof(float);
+        l0_.launch(k_hc_comb_norm_inj_, 4u, (uint32_t)M, 1, (uint32_t)(H / 8), 1, 1,
+                   hc_state, prev_blk ? prev_blk : d_dummy_, prev_inj ? prev_inj : d_dummy_,
+                   hc.hc_norm, hi ? hc.inject_w : d_dummy_, d_hc_norm_, d_hc_partial_inj_,
+                   H, hp, hi, cfg_.rms_norm_eps, M);
+        l0_.launch(k_hc_down_w8g32_dec_sk4_m16_wide_, (uint32_t)(4 * (N / 16)), (uint32_t)blocks, 1, 128, 1, 1,
+                   d_hc_norm_, hc.down_proj.q_pack, hc.down_proj.s_g32, d_hc_partial_inj_, dn_part,
+                   hi ? inj_out : d_dummy_, M, N, hc.down_proj.K, hi, nullptr);
+        uint32_t* up_cnt = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(d_hc_up_) + part_bytes);
+        if (rot) l0_.memset_zero(up_cnt, (size_t)blocks * ((size_t)H >> 7) * sizeof(uint32_t));
+        l0_.launch(k_hc_up_w8g32_dec_fast_sk4_m16_wide_, (uint32_t)(H / 32), (uint32_t)blocks, 1, 128, 1, 1,
+                   dn_part, hc.up_proj.q_pack, hc.up_proj.s_g32, d_hc_norm_, mixed_out, M, H,
+                   rot ? rot_signs : nullptr, rot ? rot_out : nullptr, up_cnt, cfg_.hc_lowrank);
+        return rot ? rot_out : nullptr;
+    }
     if (exact_m1 && M > kMaxSingleVerifyM) {
         // Wider than one exact pass: <= 16-row slices, each on the exact path of its width.
         if (ar_in) throw std::runtime_error("Fail-closed: fused TP all-reduce HC cannot be sliced (M=" + std::to_string(M) + ")");
@@ -9836,6 +9978,12 @@ void Qwen4Engine::slab_validate_config() {
     }
     slab_long_context_ = max_seq_ > 8192;
     slab_enabled_ = true;
+    if (slab_batch_enabled_) {
+        if (!slab_long_context_)
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_BATCH_SUFFIX requires long-context slab mode (max_seq > 8192)");
+        if (use_crht2b_idx_)
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_BATCH_SUFFIX does not support XE_QSA_INDEX=crht2b");
+    }
     if (slab_long_context_) {
         std::fprintf(stderr,
                      "[kv-slab] enabled XE_KV_SLAB_TOKENS=%d: long-context snapshot-handoff prototype (max_seq=%d), packed block=%d B (Hkv=%d), "
@@ -9874,14 +10022,21 @@ void Qwen4Engine::slab_alloc() {
     if (slab_qsa_layers_.empty()) throw std::runtime_error("Fail-closed: KV slab found no QSA layers");
     const size_t Q = slab_qsa_layers_.size();
     const size_t block = (size_t)slab_block_bytes_;
-    const size_t dev_bytes = Q * (size_t)slab_slots_ * block;
+    const bool batch_staging = slab_batch_enabled_;
+    const size_t batch_tail_bytes = batch_staging ? (size_t)max_batch_ * sizeof(int) : 0;
+    const size_t batch_sel_groups_bytes = batch_staging
+        ? (size_t)max_batch_ * (size_t)kQ4SlabSelGroups * sizeof(int) : 0;
+    const size_t batch_sel_slots_bytes = batch_staging
+        ? (size_t)max_batch_ * (size_t)kQ4SlabSelSlots * sizeof(int) : 0;
+    const size_t dev_bytes = Q * (size_t)slab_slots_ * block + batch_tail_bytes + batch_sel_slots_bytes;
     const size_t cold_bytes = Q * (size_t)slab_num_groups_ * block;
     const size_t k_lin_bytes = slab_long_context_ ? 0 : (size_t)max_seq_ * (size_t)hkv * (size_t)k_row().data;
     const size_t v_lin_bytes = slab_long_context_ ? 0 : (size_t)max_seq_ * (size_t)hkv * (size_t)v_row().data;
     const size_t ks_bytes = slab_long_context_ ? 0 : (size_t)max_seq_ * (size_t)hkv * (size_t)kv_scale_row();
     const size_t vs_bytes = ks_bytes;
     const size_t small_host = 64 + (size_t)Q * sizeof(int) +
-                              (size_t)kQ4SlabSelSlots * sizeof(int) + (size_t)kQ4SlabSelGroups * sizeof(int);
+                              (size_t)kQ4SlabSelSlots * sizeof(int) + (size_t)kQ4SlabSelGroups * sizeof(int) +
+                              batch_tail_bytes + batch_sel_groups_bytes + batch_sel_slots_bytes;
     const size_t pinned_need = cold_bytes + k_lin_bytes + v_lin_bytes + ks_bytes + vs_bytes + block + small_host + 4096;
     struct rlimit rl{};
     if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
@@ -9896,6 +10051,7 @@ void Qwen4Engine::slab_alloc() {
     slab_cold_.assign((size_t)cfg_.num_layers, nullptr);
     slab_pinned_bytes_ = 0;
     slab_device_bytes_ = 0;
+    if (batch_staging) slab_device_bytes_ += batch_tail_bytes + batch_sel_slots_bytes;
     for (int l : slab_qsa_layers_) {
         void* dev = l0_.alloc_device((size_t)slab_slots_ * block, 64);
         if (dev == nullptr || (reinterpret_cast<uintptr_t>(dev) & 63u) != 0)
@@ -9930,9 +10086,20 @@ void Qwen4Engine::slab_alloc() {
         h_slab_lin_vs_ = nullptr;
     }
     h_slab_verify_ = static_cast<uint8_t*>(l0_.alloc_host_cached(block, 64));
+    if (batch_staging) {
+        d_slab_batch_tail_slots_ = l0_.alloc_device(batch_tail_bytes, 64);
+        d_slab_batch_sel_slots_ = l0_.alloc_device(batch_sel_slots_bytes, 64);
+        h_slab_batch_tail_slots_ = static_cast<int*>(l0_.alloc_host_cached(batch_tail_bytes, 64));
+        h_slab_batch_sel_groups_ = static_cast<int*>(l0_.alloc_host_cached(batch_sel_groups_bytes, 64));
+        h_slab_batch_sel_slots_ = static_cast<int*>(l0_.alloc_host_cached(batch_sel_slots_bytes, 64));
+        std::memset(h_slab_batch_tail_slots_, 0, batch_tail_bytes);
+        std::memset(h_slab_batch_sel_groups_, 0, batch_sel_groups_bytes);
+        std::memset(h_slab_batch_sel_slots_, 0, batch_sel_slots_bytes);
+    }
     slab_pinned_bytes_ += 64 + (size_t)Q * sizeof(int) +
                           (size_t)kQ4SlabSelSlots * sizeof(int) + (size_t)kQ4SlabSelGroups * sizeof(int) +
-                          k_lin_bytes + v_lin_bytes + ks_bytes + vs_bytes + block;
+                          k_lin_bytes + v_lin_bytes + ks_bytes + vs_bytes + block +
+                          batch_tail_bytes + batch_sel_groups_bytes + batch_sel_slots_bytes;
     std::memset(h_slab_tail_slot_, 0, 64);
     std::memset(h_slab_tail_slots_, 0, Q * sizeof(int));
     std::memset(h_slab_sel_slots_, 0, (size_t)kQ4SlabSelSlots * sizeof(int));
@@ -9942,6 +10109,12 @@ void Qwen4Engine::slab_alloc() {
         static_cast<void*>(h_slab_tail_slot_), static_cast<void*>(h_slab_tail_slots_),
         static_cast<void*>(h_slab_sel_slots_), static_cast<void*>(h_slab_sel_groups_),
         static_cast<void*>(h_slab_verify_)};
+    if (batch_staging) {
+        pinned_ptrs.insert(pinned_ptrs.end(), {
+            static_cast<void*>(h_slab_batch_tail_slots_),
+            static_cast<void*>(h_slab_batch_sel_groups_),
+            static_cast<void*>(h_slab_batch_sel_slots_)});
+    }
     if (!slab_long_context_) {
         pinned_ptrs.insert(pinned_ptrs.end(), {
             static_cast<void*>(h_slab_lin_k_), static_cast<void*>(h_slab_lin_v_),
@@ -10002,6 +10175,10 @@ void Qwen4Engine::slab_reset_working_state() {
     slab_valid_tokens_ = 0;
     slab_decode_step_ = false;
     slab_step_pos_ = -1;
+    slab_batch_step_ = false;
+    slab_batch_pos0_ = 0;
+    slab_batch_M_ = 0;
+    slab_batch_row_tail_slots_.clear();
     slab_cache_.reset_all();
 }
 
@@ -10085,6 +10262,229 @@ std::vector<int> Qwen4Engine::slab_map_selected_and_copy(int layer_id, const int
         l0_.event_host_reset(slab_ev_tail_ready_);
     }
     return sel_slots;
+}
+
+void Qwen4Engine::slab_prepare_batch_tail(int layer_id) {
+    if (!slab_active_ || !slab_long_context_ || !slab_batch_enabled_ || !slab_batch_step_ ||
+        !slab_decode_step_ || slab_recording_) {
+        throw std::runtime_error("Fail-closed: KV slab batch tail preparation in invalid state");
+    }
+    if (layer_id < 0 || layer_id >= cfg_.num_layers || slab_dev_[(size_t)layer_id] == nullptr) {
+        throw std::runtime_error("Fail-closed: KV slab batch tail preparation on non-QSA layer " +
+                                 std::to_string(layer_id));
+    }
+    const int M = slab_batch_M_;
+    if (M < 2 || M > max_batch_ || slab_batch_pos0_ < 0 || slab_batch_pos0_ + M > max_seq_) {
+        throw std::runtime_error("Fail-closed: KV slab batch tail preparation row range out of bounds");
+    }
+    if (d_slab_batch_tail_slots_ == nullptr || h_slab_batch_tail_slots_ == nullptr) {
+        throw std::runtime_error("Fail-closed: KV slab batch tail staging is not allocated");
+    }
+    if (slab_bcs_cl_ == nullptr) {
+        throw std::runtime_error("Fail-closed: KV slab batch tail preparation has no slab BCS list");
+    }
+    // Wait for the previous layer (or previous tile) before mutating slab cache metadata / main list staging.
+    l0_.drain_deferred();
+    l0_.sync();
+    std::vector<Q4SlabCopyOp> ops;
+    slab_batch_row_tail_slots_.clear();
+    slab_cache_.prepare_batch_tail(layer_id, slab_batch_pos0_, M, slab_batch_row_tail_slots_, ops, slab_stats_);
+    if (slab_batch_row_tail_slots_.size() != (size_t)M) {
+        throw std::logic_error("KV slab batch tail preparation row-slot count mismatch");
+    }
+    if (!ops.empty()) {
+        l0_.event_host_reset(slab_ev_tail_ready_);
+        slab_enqueue_copy_ops(layer_id, ops, slab_ev_tail_ready_);
+        if (!l0_.event_host_wait(slab_ev_tail_ready_, 10ULL * 1000ULL * 1000ULL * 1000ULL)) {
+            throw std::runtime_error("Fail-closed: KV slab batch tail-prep BCS timeout");
+        }
+        l0_.event_host_reset(slab_ev_tail_ready_);
+    }
+    for (int m = 0; m < M; ++m) h_slab_batch_tail_slots_[m] = slab_batch_row_tail_slots_[(size_t)m];
+    slab_host_dma_fence();
+    l0_.h2d(d_slab_batch_tail_slots_, h_slab_batch_tail_slots_, (size_t)M * sizeof(int));
+}
+
+int Qwen4Engine::slab_batch_attention_splits(int M, int Hq) const {
+    if (M <= 0 || Hq <= 0) return 0;
+    const int splits = q4_bucket_splits(2);
+    return mid_slots_ >= (size_t)Hq * (size_t)splits ? splits : 0;
+}
+
+void Qwen4Engine::slab_run_batch_attention(int layer_id, int M, int Hq, int sp_splits) {
+    if (!slab_active_ || !slab_long_context_ || !slab_batch_enabled_ || !slab_batch_step_ ||
+        !slab_decode_step_ || slab_recording_) {
+        throw std::runtime_error("Fail-closed: KV slab batch attention in invalid state");
+    }
+    if (layer_id < 0 || layer_id >= cfg_.num_layers || slab_dev_[(size_t)layer_id] == nullptr) {
+        throw std::runtime_error("Fail-closed: KV slab batch attention on non-QSA layer");
+    }
+    if (M != slab_batch_M_ || M < 2 || M > max_batch_ || Hq <= 0 || sp_splits <= 0) {
+        throw std::runtime_error("Fail-closed: KV slab batch attention invalid geometry");
+    }
+    if (d_slab_batch_sel_slots_ == nullptr || h_slab_batch_sel_groups_ == nullptr ||
+        h_slab_batch_sel_slots_ == nullptr) {
+        throw std::runtime_error("Fail-closed: KV slab batch selection staging is not allocated");
+    }
+    if (slab_bcs_cl_ == nullptr || slab_ev_tail_ready_ == nullptr) {
+        throw std::runtime_error("Fail-closed: KV slab batch attention has no slab BCS list/event");
+    }
+    if (slab_batch_row_tail_slots_.size() != (size_t)M) {
+        throw std::runtime_error("Fail-closed: KV slab batch attention row tail slots are missing");
+    }
+    const size_t mid_rows_cap = mid_slots_ / ((size_t)Hq * (size_t)sp_splits);
+    if (mid_rows_cap < 1) {
+        throw std::runtime_error("Fail-closed: KV slab batch attention exceeds mid attention slot capacity");
+    }
+    const int max_tile_rows = (int)std::min<size_t>(mid_rows_cap, (size_t)M);
+    // Prefetch overlap benefits from smaller tiles: 48-row tiles keep the pin/protect set small enough
+    // that the next tile's selections usually fit in the remaining slab slots and its BCS fetch can
+    // run concurrently with the current tile's attention kernel.
+    const int tile_row_cap = (slab_batch_prefetch_ && max_tile_rows > 48) ? 48 : max_tile_rows;
+    const size_t sel_groups_bytes = (size_t)M * (size_t)kQ4SlabSelGroups * sizeof(int);
+    l0_.drain_deferred();
+    l0_.d2h(h_slab_batch_sel_groups_, d_idx_sel_, sel_groups_bytes);
+    l0_.sync();
+    const int pinned = slab_cache_.pinned_count(layer_id);
+    const std::vector<Q4SlabSelTile> tiles = q4_slab_plan_selection_tiles(
+        reinterpret_cast<const int32_t*>(h_slab_batch_sel_groups_), M, slab_batch_pos0_,
+        slab_num_groups_, slab_slots_, pinned, tile_row_cap);
+    const int Hkv = qsa_hkv_local_;
+    const int D = cfg_.head_dim;
+    if (Hq % Hkv != 0) {
+        throw std::runtime_error("Fail-closed: KV slab batch attention Hq/Hkv mismatch");
+    }
+    const int gqa = Hq / Hkv;
+    const float scale = 1.0f / std::sqrt((float)D);
+    for (const Q4SlabSelTile& tile : tiles) {
+        if (tile.row0 < 0 || tile.rows <= 0 || tile.row0 + tile.rows > M ||
+            tile.rows > tile_row_cap) {
+            throw std::logic_error("KV slab batch attention tile plan out of range");
+        }
+    }
+    auto map_tile = [&](const Q4SlabSelTile& tile, int* out_slots) {
+        std::vector<Q4SlabCopyOp> ops;
+        std::fill(out_slots, out_slots + (size_t)tile.rows * kQ4SlabSelSlots, -1);
+        for (int local = 0; local < tile.rows; ++local) {
+            const int row = tile.row0 + local;
+            const int tail_slot = slab_batch_row_tail_slots_[(size_t)row];
+            const int pos = slab_batch_pos0_ + row;
+            const int tail_group = pos / kQ4SlabBlockTokens;
+            if (tail_slot < 0 || slab_cache_.group_for_slot(layer_id, tail_slot) != tail_group) {
+                throw std::runtime_error("Fail-closed: KV slab batch row tail slot/group mismatch at row " +
+                                         std::to_string(row));
+            }
+            const int* sel_g = h_slab_batch_sel_groups_ + (size_t)row * kQ4SlabSelGroups;
+            int* sel_s = out_slots + (size_t)local * kQ4SlabSelSlots;
+            slab_cache_.map_selected(layer_id, sel_g, kQ4SlabSelGroups, tail_slot, ops, sel_s,
+                                     slab_stats_);
+        }
+        return ops;
+    };
+    auto wait_copy_ops = [&](const std::vector<Q4SlabCopyOp>& ops) {
+        if (ops.empty()) return;
+        l0_.event_host_reset(slab_ev_tail_ready_);
+        slab_enqueue_copy_ops(layer_id, ops, slab_ev_tail_ready_);
+        if (!l0_.event_host_wait(slab_ev_tail_ready_, 10ULL * 1000ULL * 1000ULL * 1000ULL)) {
+            throw std::runtime_error("Fail-closed: KV slab batch fetch BCS timeout");
+        }
+        l0_.event_host_reset(slab_ev_tail_ready_);
+    };
+    auto launch_tile = [&](const Q4SlabSelTile& tile) {
+        slab_host_dma_fence();
+        l0_.h2d(d_slab_batch_sel_slots_, h_slab_batch_sel_slots_,
+                (size_t)tile.rows * kQ4SlabSelSlots * sizeof(int));
+        void* qptr = static_cast<uint16_t*>(d_q_) + (size_t)tile.row0 * (size_t)Hq * (size_t)D;
+        int* posptr = static_cast<int*>(d_positions_) + tile.row0;
+        void* outptr = static_cast<uint16_t*>(d_attn_out_) + (size_t)tile.row0 * (size_t)Hq * (size_t)D;
+        for (int hb = 0; hb < gqa; hb += 8) {
+            l0_.launch(k_qsa_sparse_s1_i8_slab_, (uint32_t)Hkv, (uint32_t)sp_splits,
+                       (uint32_t)tile.rows, 128u, 1u, 1u,
+                       qptr, slab_dev_[(size_t)layer_id], d_slab_batch_sel_slots_, posptr,
+                       d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+        }
+        l0_.launch(k_attn_dec_s2_, (uint32_t)Hq, (uint32_t)tile.rows, 1u, 256u, 1u, 1u,
+                   d_mid_o_, d_mid_ml_, outptr, Hq, D, sp_splits);
+    };
+    if (tiles.empty()) return;
+
+    // First tile: GPU is idle, prepare and launch normally.
+    {
+        auto ops = map_tile(tiles[0], h_slab_batch_sel_slots_);
+        wait_copy_ops(ops);
+        launch_tile(tiles[0]);
+    }
+
+    std::vector<int> prefetch_slots;
+    std::vector<uint8_t> current_used;
+    std::vector<int> seen;
+    if (slab_batch_prefetch_) {
+        prefetch_slots.resize((size_t)tile_row_cap * kQ4SlabSelSlots, -1);
+        current_used.resize((size_t)slab_slots_, 0);
+        seen.assign((size_t)slab_num_groups_, -1);
+    }
+    int prefetch_stamp = 0;
+    for (size_t ti = 1; ti < tiles.size(); ++ti) {
+        const Q4SlabSelTile& prev = tiles[ti - 1];
+        const Q4SlabSelTile& tile = tiles[ti];
+        bool prefetched = false;
+        if (slab_batch_prefetch_) {
+            const int prev_slot_count = prev.rows * kQ4SlabSelSlots;
+            const int extra = slab_cache_.pin_temp_slots(layer_id, h_slab_batch_sel_slots_, prev_slot_count);
+            const int total_pinned = slab_cache_.pinned_count(layer_id) + extra;
+            bool can_prefetch = false;
+            if (total_pinned <= slab_slots_) {
+                std::fill(current_used.begin(), current_used.end(), 0);
+                for (int i = 0; i < prev_slot_count; ++i) {
+                    const int s = h_slab_batch_sel_slots_[i];
+                    if (s >= 0) current_used[(size_t)s] = 1;
+                }
+                const int stamp = ++prefetch_stamp;
+                int shared = 0;
+                for (int local = 0; local < tile.rows; ++local) {
+                    const int row = tile.row0 + local;
+                    const int* sel_g = h_slab_batch_sel_groups_ + (size_t)row * kQ4SlabSelGroups;
+                    for (int i = 0; i < kQ4SlabSelGroups; ++i) {
+                        const int g = sel_g[i];
+                        if (g < 0 || seen[(size_t)g] == stamp) continue;
+                        seen[(size_t)g] = stamp;
+                        const int s = slab_cache_.slot_for_group(layer_id, g);
+                        if (s >= 0 && current_used[(size_t)s]) ++shared;
+                    }
+                }
+                can_prefetch = (tile.distinct_groups - shared <= slab_slots_ - total_pinned);
+            }
+            if (can_prefetch) {
+                // Map and BCS-fetch the next tile into slots disjoint from the pinned in-flight tile.
+                // The BCS wait overlaps the current tile's asynchronous attention compute.
+                auto ops = map_tile(tile, prefetch_slots.data());
+                wait_copy_ops(ops);
+                prefetched = true;
+            } else {
+                slab_cache_.unpin_temp_slots(layer_id, h_slab_batch_sel_slots_, prev_slot_count);
+            }
+            l0_.sync();
+            if (prefetched) {
+                slab_cache_.unpin_temp_slots(layer_id, h_slab_batch_sel_slots_, prev_slot_count);
+                std::memcpy(h_slab_batch_sel_slots_, prefetch_slots.data(),
+                            (size_t)tile.rows * kQ4SlabSelSlots * sizeof(int));
+                launch_tile(tile);
+            } else {
+                auto ops = map_tile(tile, h_slab_batch_sel_slots_);
+                wait_copy_ops(ops);
+                launch_tile(tile);
+            }
+        } else {
+            // The previous tile's slab attention reads the device slab/selection blocks; wait for it
+            // before BCS fetches or the HSelSlots upload can overwrite those blocks.
+            l0_.sync();
+            auto ops = map_tile(tile, h_slab_batch_sel_slots_);
+            wait_copy_ops(ops);
+            launch_tile(tile);
+        }
+    }
+    // The last tile stays in the in-order compute list: launch_qsa_output/MLP/MoE append behind
+    // it, and the next layer's slab_prepare_batch_tail() syncs before mutating slab cache metadata.
 }
 
 ze_command_list_handle_t Qwen4Engine::get_or_record_slab_m1_graph(int bucket, bool compute_topk, bool mrope) {
@@ -10546,6 +10946,10 @@ void Qwen4Engine::slab_export_to_linear() {
     slab_valid_tokens_ = 0;
     slab_decode_step_ = false;
     slab_step_pos_ = -1;
+    slab_batch_step_ = false;
+    slab_batch_pos0_ = 0;
+    slab_batch_M_ = 0;
+    slab_batch_row_tail_slots_.clear();
     slab_cache_.reset_all();
 }
 
@@ -10585,14 +10989,20 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
     if (gqa < 1 || gqa > 16 || Hq != gqa * Hkv) {
         throw std::runtime_error("Fail-closed: QSA needs Hq = gqa * Hkv with 1 <= gqa <= 16 (Hq " + std::to_string(Hq) + ", Hkv " + std::to_string(Hkv) + ")");
     }
-    const bool slab_call = slab_decode_step_ && layer_id >= 0 && !lw.is_linear && M == 1 && row0 == 0 &&
-                           !cache_only && kv_sym(Q4KvQuant::Int8) && use_sparse;
-    if (slab_decode_step_ && !slab_call) {
-        throw std::runtime_error("Fail-closed: XE_KV_SLAB_TOKENS decode expects plain M=1 sparse INT8 QSA (layer_id " +
-                                 std::to_string(layer_id) + ", M=" + std::to_string(M) + ", bucket=" + std::to_string(bucket) + ")");
+    const bool slab_batch_call = slab_decode_step_ && slab_batch_step_ && layer_id >= 0 && !lw.is_linear &&
+                                 M >= 2 && M == slab_batch_M_ && row0 == 0 && !cache_only &&
+                                 kv_sym(Q4KvQuant::Int8) && use_sparse;
+    const bool slab_call = slab_decode_step_ && !slab_batch_step_ && layer_id >= 0 && !lw.is_linear &&
+                           M == 1 && row0 == 0 && !cache_only && kv_sym(Q4KvQuant::Int8) && use_sparse;
+    if (slab_decode_step_ && !slab_call && !slab_batch_call) {
+        throw std::runtime_error("Fail-closed: XE_KV_SLAB_TOKENS decode expects plain M=1 sparse INT8 QSA "
+                                 "(or opt-in batch suffix) (layer_id " +
+                                 std::to_string(layer_id) + ", M=" + std::to_string(M) + ", bucket=" +
+                                 std::to_string(bucket) + ")");
     }
     int slab_tail_slot = -1;
     if (slab_call && !slab_recording_) slab_tail_slot = slab_prepare_tail(layer_id);
+    if (slab_batch_call) slab_prepare_batch_tail(layer_id);
     const float scale = 1.0f / std::sqrt((float)D);
     const bool qsa_qhoist = env_flag_default_on("XE_QSA_QHOIST") && l0_.arch_tag_ == "acm_g10" &&
                             k_qsa_xmx_pre_v2_i8_qh_ != nullptr;
@@ -10884,6 +11294,9 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
     }
     launch_linear(lw.qkv_gate_proj, x, d_qkv_gate_, M, x_prerot, exact_m1);
     launch_lora_qkv(lw, x, M);
+    if (slab_batch_call && mrope_step_active_) {
+        throw std::runtime_error("Fail-closed: KV slab batch suffix does not support vision/mRoPE");
+    }
     if (mrope_step_active_) {
         if (kv_asym()) {
             throw std::runtime_error("Fail-closed: KV layout " + q4_kv_layout_name(kv_layout_) +
@@ -10945,7 +11358,13 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                        d_q_, d_gate_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, Hq, Hkv, cfg_.rms_norm_eps);
         } else if (kv_sym(Q4KvQuant::Int8)) {
             static const bool no_qkv_i8_v2 = env_flag_on("XE_NO_QKV_I8_V2");
-            if (slab_call) {
+            if (slab_batch_call) {
+                l0_.launch(k_qkv_gate_rope_i8_v2_slab_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 16, 1, 1,
+                           d_qkv_gate_, positions, d_inv_freq_, lw.q_norm, lw.k_norm,
+                           d_q_, d_gate_, slab_dev_[(size_t)layer_id], d_slab_batch_tail_slots_,
+                           Hq, Hkv, cfg_.rms_norm_eps);
+                slab_cache_.mark_batch_written(layer_id, slab_batch_row_tail_slots_, slab_stats_);
+            } else if (slab_call) {
                 if (slab_recording_) {
                     const int qidx = slab_layer_index_[(size_t)layer_id];
                     if (qidx < 0 || qidx >= (int)slab_qsa_layers_.size())
@@ -10984,7 +11403,7 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
     // 2. Always maintain QSA Indexer compressed keys (even when pos < 2051!)
     // Pool first: k_idx_pool_ reads prior-chunk boundary keys from idx_raw_k_ring before k_idx_qk_prep_ overwrites it.
     const size_t idx_begin = l0_.ts_cursor_;
-    launch_bf16_linear(x, lw.idx_qk_w, d_idx_qk_, M, cfg_.idx_qk_dim(), H);
+    launch_bf16_linear(x, lw.idx_qk_w, d_idx_qk_, M, cfg_.idx_qk_dim(), H, exact_m1);
     if (M == 1 && l0_.ts_mbu_active()) {
         l0_.ts_mbu_.push_back({idx_begin, l0_.ts_cursor_, q4_ts_layer(layers_, lw) + ".qsa.index_qk.bf16",
                                sizeof(uint16_t) * cfg_.idx_qk_dim() * H});
@@ -11219,7 +11638,16 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             }
             launch_qsa_topk512(d_idx_scores_, pos_tile, sel_tile, qm, score_stride);
         }
-        if (kv_asym() && !asym_xmx_pre) {
+        if (slab_batch_call) {
+            if (m_dense != 0 || sparse_q_off != 0 || sparse_m != M) {
+                throw std::runtime_error("Fail-closed: KV slab batch suffix requires a fully sparse chunk");
+            }
+            const int sp_splits = slab_batch_attention_splits(M, Hq);
+            if (sp_splits <= 0) {
+                throw std::runtime_error("Fail-closed: KV slab batch suffix has no mid attention capacity");
+            }
+            slab_run_batch_attention(layer_id, M, Hq, sp_splits);
+        } else if (kv_asym() && !asym_xmx_pre) {
             launch_qsa_asym_sparse(sparse_q_off, sparse_m, std::min(num_splits, 64));
         } else if (M > step_decode_rows_) {
             uint32_t n_tiles = (uint32_t)((sparse_m + 7) / 8);
@@ -11361,6 +11789,10 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
     }
 
     launch_qsa_output(lw, out, M, Hq * D, true, exact_m1);
+    if (slab_batch_call) {
+        // All batch attention tiles synced inside slab_run_batch_attention; tail pins can be released.
+        slab_cache_.release_batch_pins(layer_id, slab_batch_row_tail_slots_);
+    }
 }
 
 void Qwen4Engine::launch_qsa_output(const Q4LayerWeights& lw, void* out, int M, int width, bool fuse_had, bool exact_m1) {
@@ -11580,6 +12012,52 @@ void Qwen4Engine::launch_moe_rowset_resident(const Q4LayerWeights& lw, void* x, 
 static ze_event_handle_t moe_ev_load(const L0Runtime& l0, int w);
 static ze_event_handle_t moe_ev_route(const L0Runtime& l0);
 
+// Opt-in wide exact XeBit3 routed MoE path: applicable only in exact_m1 steps with the DG2 wide
+// chunk kernels loaded, top-8 / E=256 geometry, resident experts, no EP/LoRA/cold-MoE/offload.
+bool Qwen4Engine::moe_x3_wide_exact_ok(const Q4LayerWeights& lw, int M, bool exact_m1, int offload_phase) const {
+    if (!moe_x3_wide_exact_ || !exact_m1 || offload_phase != 0) return false;
+    if (cfg_.num_experts != 256 || cfg_.top_k != 8 || tp_size_ != 1) return false;
+    if (ep_active() || lw.moe_cache_idx >= 0 || moe_cpu_cold_on_ || lw.lora_scale != 0.0f) return false;
+    if (M < 9 || M > max_batch_) return false;
+    if (!moe_grp_verify_ || !moe_dec_fast_) return false;
+    if (k_moe_x3_plan_wide16_ == nullptr || k_moe_x3_gu_wide16_ == nullptr ||
+        k_moe_x3_dn_wide16_ == nullptr || k_moe_x3_red_exact_ == nullptr ||
+        d_moe_wide_plan_ == nullptr || moe_wide_max_chunks_ <= 0) return false;
+    const auto& eg = lw.exp_gate_up;
+    const auto& ed = lw.exp_down;
+    if (eg.is_exl3 || ed.is_exl3 || eg.bits != 3 || ed.bits != 3) return false;
+    if (q4_is_i8_tier(eg) || q4_is_i8_tier(ed)) return false;
+    const int H = cfg_.hidden_size;
+    const int I = ed.K;
+    if (I <= 0 || eg.E != cfg_.num_experts || eg.K != H || eg.N != 2 * I ||
+        ed.N != H || ed.E != cfg_.num_experts) return false;
+    if ((I & 15) != 0 || (H & 15) != 0 || (eg.K & 127) != 0 || (ed.K & 127) != 0) return false;
+    const bool rows_router_ok = k_router_gemv_m1_rows_ != nullptr && d_router_cnt_rows_ != nullptr;
+    const bool single_router_ok = k_router_gemv_m1_ != nullptr && d_router_cnt_ != nullptr;
+    if (!(rows_router_ok || single_router_ok) || d_router_cnt_ == nullptr ||
+        (H & 127) != 0 || H < 1024 || H > 8192) return false;
+    return true;
+}
+
+bool Qwen4Engine::hc_wide_exact_ok(const Q4HyperConn& hc, int M, bool exact_m1, bool ar_in, bool moe_red_in) const {
+    if (!hc_wide_exact_ || !exact_m1 || M <= kMaxSingleVerifyM || ar_in || moe_red_in) return false;
+    if (tp_size_ != 1 || ep_active()) return false;
+    if (k_hc_down_w8g32_dec_sk4_m16_wide_ == nullptr || k_hc_up_w8g32_dec_fast_sk4_m16_wide_ == nullptr) return false;
+    if (env_flag_on("XE_HC_TRAFFIC")) return false;
+    if (!use_w8a16_hc_ || !hc_m16_single_pass_ok(hc)) return false;
+    if (!(q4_is_vnni_g32_i8(hc.down_proj) && q4_is_vnni_g32_i8(hc.up_proj))) return false;
+    const int H = cfg_.hidden_size;
+    const int N = hc.down_proj.N;
+    if (H != 2048 || cfg_.hc_lowrank != 256 || N != cfg_.hc_lowrank || (N & 15) != 0 ||
+        (hc.down_proj.K & 127) != 0 || (H & 127) != 0) return false;
+    if (d_hc_up_ == nullptr) return false;
+    const size_t blocks = ((size_t)M + 15u) / 16u;
+    const size_t part_bytes = blocks * 4u * 16u * (size_t)N * sizeof(float);
+    const size_t cnt_bytes = blocks * ((size_t)H >> 7) * sizeof(uint32_t);
+    const size_t cap = (size_t)std::max(8, max_batch_) * (size_t)4 * (size_t)H * 2u;
+    return part_bytes + cnt_bytes <= cap;
+}
+
 void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool x_rot_ready,
                              bool exact_m1, int expert_row_base, const Q4RsFuse* rs, int offload_phase,
                              bool* skip_moe_red_out) {
@@ -11590,7 +12068,8 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     static const bool disable_exl3_m32_grp = env_flag_on("XE_NO_EXL3_M32_GRP");
     const bool exl3_global_m32 = (!disable_exl3_m32_grp && lw.exp_gate_up.is_exl3 && lw.moe_cache_idx < 0 &&
                                   M > kMaxSingleVerifyM && M <= 32 && cfg_.top_k <= 8 && k_moe_group_m32_ != nullptr);
-    if (exact_m1 && M > kMaxSingleVerifyM && !exl3_global_m32) {
+    const bool wide_exact = !x_rot_ready && moe_x3_wide_exact_ok(lw, M, exact_m1, offload_phase);
+    if (exact_m1 && M > kMaxSingleVerifyM && !exl3_global_m32 && !wide_exact) {
         // Wider than one exact pass: <= 16-row slices, each on the exact path of its width. A rotation the HC
         // fused for all M rows is not reused: every slice rotates its own rows (same FWHT, same bits).
         const int H = cfg_.hidden_size;
@@ -11602,7 +12081,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         return;
     }
     const bool m16_sp = exact_m1 && M > 8 && M <= kMaxSingleVerifyM && moe_m16_single_pass_ok(lw);
-    if (exact_m1 && M > 8 && M <= kMaxSingleVerifyM && !m16_sp && (!lw.exp_gate_up.is_exl3 || lw.moe_cache_idx >= 0)) {
+    if (exact_m1 && M > 8 && M <= kMaxSingleVerifyM && !m16_sp && !wide_exact && (!lw.exp_gate_up.is_exl3 || lw.moe_cache_idx >= 0)) {
         // Fallback when M=9..16 single-pass MoE is disabled (XE_NO_M16_SINGLE_PASS=1) or ineligible:
         // two <=8-row slices keep M=9..16 single-slot verify 0-ULP bit-exact with M=1 serial greedy.
         const int H = cfg_.hidden_size;
@@ -11618,6 +12097,8 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     const int I = lw.exp_down.K;
     const int P = M * cfg_.top_k;
     const int moe_dec_max = m16_sp ? kMaxSingleVerifyM : 8;
+    // Wide exact reuses d_exp_out_ for the full-M x rotation (overwritten by down PairOut later).
+    void* const wide_x_rot = d_exp_out_;
     struct LoraMoeOutGuard {
         Qwen4Engine& self;
         const Q4LayerWeights& lw;
@@ -11692,6 +12173,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                           (moe_grp_verify_ && M >= 2 && M <= 8))) ||
         routed_grp_x4 || routed_grp_x3 || exl3_grp_m8 || exl3_grp_m16 || exl3_grp_m32;
     const size_t router_begin = l0_.ts_cursor_;
+    const bool fast_m1_router = slab_batch_fast_exact_ && slab_batch_step_;
     if (offload_phase != 2) {
     if (M == 1 && !will_group && !disable_router_fuse && !disable_bf16_fast_r &&
         top8 && k_router_gemv_m1_ != nullptr && d_router_cnt_ != nullptr &&
@@ -11734,8 +12216,33 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                                  lw.exp_gate_up.K == H);
         void* rsigns = fuse_x_rot ? (lw.exp_gate_up.signs ? lw.exp_gate_up.signs : signs_by_k_.at(H)) : nullptr;
         void* rx_dst = fuse_x_rot ? d_moe_x_rot_ : nullptr;
-        // Keep both handles visible to the static kernel ABI check.
-        if (M == 4 && k_router_gemv_grp_m4_) {
+        if (slab_batch_exact_ || fast_m1_router) {
+            // Strict exact-row suffix: the grouped router's vector-M GEMV can differ from the M=1
+            // router by 1 FP32 ULP on rare inputs, flipping a BF16 logit and the top-k softmax
+            // weights. Reuse the exact M=1 router per row (batched rows kernel when the pack has it,
+            // else serial per-row launches), then rebuild the group table from the resulting top-k ids
+            // (integer-only, bit-identical to the grouped router table).
+            if (k_moe_group_m8_ == nullptr) throw std::runtime_error("Fail-closed: exact-row router needs qwen4_moe_group_m8");
+            if (k_router_gemv_m1_rows_ != nullptr && d_router_cnt_rows_ != nullptr) {
+                l0_.launch(k_router_gemv_m1_rows_, 64u, (uint32_t)M, 1u, 256u, 1u, 1u,
+                           x, lw.router_w, d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_,
+                           d_router_cnt_rows_, rsigns, rx_dst, H);
+            } else {
+                for (int r = 0; r < M; ++r) {
+                    void* xr = static_cast<uint16_t*>(x) + (size_t)r * H;
+                    void* lgr = static_cast<uint16_t*>(d_router_logits_) + (size_t)r * 257;
+                    void* idsr = static_cast<int*>(d_topk_ids_) + (size_t)r * 8;
+                    void* wr = static_cast<float*>(d_topk_w_) + (size_t)r * 8;
+                    void* shr = static_cast<float*>(d_sh_gate_) + (size_t)r;
+                    void* rotr = rx_dst ? static_cast<void*>(static_cast<uint16_t*>(rx_dst) + (size_t)r * H) : nullptr;
+                    l0_.launch(k_router_gemv_m1_, 64u, 1u, 1u, 256u, 1u, 1u,
+                               xr, lw.router_w, lgr, idsr, wr, shr,
+                               d_router_cnt_, rsigns, rotr, H);
+                }
+            }
+            l0_.launch(k_moe_group_m8_, 1u, 1u, 1u, 64u, 1u, 1u,
+                       d_topk_ids_, d_moe_grp_, (uint32_t)(M * cfg_.top_k), cfg_.num_experts, cfg_.top_k);
+        } else if (M == 4 && k_router_gemv_grp_m4_) {
             l0_.launch(k_router_gemv_grp_m4_, 65u, 1u, 1u, 256u, 1u, 1u,
                        x, lw.router_w, d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_, d_moe_grp_,
                        d_router_cnt_, rsigns, rx_dst, M, H);
@@ -11751,6 +12258,27 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
             if (cnt_val != 0u) throw std::runtime_error("Fail-closed: fused grouped router (M=1..8) left router counter non-zero (" + std::to_string(cnt_val) + ")");
         }
         if (fuse_x_rot) x_rot_ready = true;
+    } else if ((fast_m1_router || wide_exact) && M > 8 && !will_group &&
+               (wide_exact || (!disable_router_fuse && !disable_bf16_fast_r)) &&
+               top8 && (k_router_gemv_m1_rows_ != nullptr || k_router_gemv_m1_ != nullptr) &&
+               d_router_cnt_ != nullptr && (H & 127) == 0 && H >= 1024 && H <= 8192) {
+        // Fast exact-row suffix / wide exact MoE: M=1 router order for M>8 (batched rows kernel when available).
+        if (k_router_gemv_m1_rows_ != nullptr && d_router_cnt_rows_ != nullptr) {
+            l0_.launch(k_router_gemv_m1_rows_, 64u, (uint32_t)M, 1u, 256u, 1u, 1u,
+                       x, lw.router_w, d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_,
+                       d_router_cnt_rows_, nullptr, nullptr, H);
+        } else {
+            for (int r = 0; r < M; ++r) {
+                void* xr = static_cast<uint16_t*>(x) + (size_t)r * H;
+                void* lgr = static_cast<uint16_t*>(d_router_logits_) + (size_t)r * 257;
+                void* idsr = static_cast<int*>(d_topk_ids_) + (size_t)r * 8;
+                void* wr = static_cast<float*>(d_topk_w_) + (size_t)r * 8;
+                void* shr = static_cast<float*>(d_sh_gate_) + (size_t)r;
+                l0_.launch(k_router_gemv_m1_, 64u, 1u, 1u, 256u, 1u, 1u,
+                           xr, lw.router_w, lgr, idsr, wr, shr,
+                           d_router_cnt_, nullptr, nullptr, H);
+            }
+        }
     } else if (!top8 && cfg_.num_experts == 512 && cfg_.top_k == 10 &&
                !disable_router_fuse && !disable_bf16_fast_r &&
                !env_flag_on("XE_NO_ROUTER_E512_FUSE") &&
@@ -12032,10 +12560,16 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         }
     } else {
     void* shared_x_rot = nullptr;
-    if (M <= moe_dec_max && (eg.bits == 4 || eg.bits == 3)) {
-        if (!x_rot_ready) l0_.launch(k_fwht128_bf16_, (uint32_t)(eg.K / 128), (uint32_t)M, 1, 16, 1, 1,
-                                     x, eg_signs, d_moe_x_rot_, eg.K);
-        if (sh_signs == eg_signs && lw.sh_gate_up.K == eg.K) shared_x_rot = d_moe_x_rot_;
+    // Wide exact reuses d_exp_out_ for the full-M x rotation (freed before down writes PairOut);
+    // default paths keep d_moe_x_rot_. No extra VRAM is allocated for the opt-in wide path.
+    void* xrot_dst = wide_exact ? wide_x_rot : d_moe_x_rot_;
+    if ((M <= moe_dec_max || wide_exact) && (eg.bits == 4 || eg.bits == 3)) {
+        if (!x_rot_ready) {
+            l0_.launch(k_fwht128_bf16_, (uint32_t)(eg.K / 128), (uint32_t)M, 1, 16, 1, 1,
+                       x, eg_signs, xrot_dst, eg.K);
+            x_rot_ready = true;
+        }
+        if (sh_signs == eg_signs && lw.sh_gate_up.K == eg.K) shared_x_rot = xrot_dst;
     } else if (eg.is_exl3 && x_rot_ready && linear_takes_prerot(lw.sh_gate_up, M)) {
         shared_x_rot = d_moe_x_rot_;
     }
@@ -12133,6 +12667,38 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
             return;
         }
         moe_cache_wait_loads(); // the routed kernels below read the slots the copy engine just filled
+    }
+
+    if (wide_exact) {
+        // Wide exact XeBit3 routed MoE: one chunk plan + two SG8 kernels for all M rows. The shared expert
+        // already produced d_sh_out_ above; wide_x_rot (d_exp_out_) holds x rotated by FWHT128 for the
+        // whole batch. d_exp_gu_ is the P-row down activation rotation scratch (unused otherwise here),
+        // and d_moe_wide_plan_ aliases d_moe_xi8_ (phase scratch, unused by this path).
+        if (!x_rot_ready) {
+            l0_.launch(k_fwht128_bf16_, (uint32_t)(eg.K / 128), (uint32_t)M, 1, 16, 1, 1,
+                       x, eg_signs, wide_x_rot, eg.K);
+        }
+        const int wide_chunks = std::min(P, (P + 15 * eg.E) / 16);
+        if (wide_chunks <= 0 || wide_chunks > moe_wide_max_chunks_) {
+            throw std::runtime_error("Fail-closed: wide exact XeBit3 MoE chunk bound exceeded");
+        }
+        const bool fast_plan = moe_wide_plan_fast_ && P > 0 && P <= 16384 && eg.E <= 256;
+        ze_kernel_handle_t plan_k = fast_plan ? k_moe_x3_plan_wide16_fast_ : k_moe_x3_plan_wide16_;
+        if (plan_k == nullptr) throw std::runtime_error("Fail-closed: wide exact XeBit3 MoE plan kernel missing");
+        l0_.launch(plan_k, 1u, 1u, 1u, 256u, 1u, 1u,
+                   ids_p, d_moe_wide_plan_, P, eg.E, wide_chunks);
+        l0_.launch(k_moe_x3_gu_wide16_, (uint32_t)((I + 15) / 16), (uint32_t)wide_chunks, 1u, 128u, 1u, 1u,
+                   wide_x_rot, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
+                   d_moe_wide_plan_, d_exp_act_, I, eg.K, cfg_.top_k, wide_chunks);
+        l0_.launch(k_fwht128_bf16_, (uint32_t)(ed.K / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
+                   d_exp_act_, ed_signs, d_exp_gu_, ed.K);
+        const uint32_t dn_gy = (uint32_t)((wide_chunks + 7) / 8);
+        l0_.launch(k_moe_x3_dn_wide16_, (uint32_t)((ed.N + 15) / 16), dn_gy, 1u, 128u, 1u, 1u,
+                   d_exp_gu_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
+                   d_moe_wide_plan_, d_exp_out_, ed.N, ed.K, eg.E, wide_chunks);
+        l0_.launch(k_moe_x3_red_exact_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+                   d_exp_out_, d_topk_w_, d_sh_out_, d_sh_gate_, out, H, cfg_.top_k);
+        return;
     }
 
     if (eg.is_exl3) {
@@ -18161,7 +18727,8 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
 
     int commit_flag = is_verify ? 0 : 1;
     int save_flag   = is_verify ? 1 : 0;
-    const bool exact_m1 = q4_verify_exact_m1(is_verify, M);
+    const bool exact_m1 = q4_verify_exact_m1(is_verify, M) ||
+                          (slab_batch_fast_exact_ && slab_batch_step_);
 
     // Wave 4 D2 (fused decode TP AR) & T1 (prefill sequence-parallel HC) — default ON for TP > 1!
     static const bool no_fused_ar = env_flag_on("XE_NO_TP_FUSED_AR");
@@ -18288,6 +18855,41 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
                     if (g_use_had) launch_linear(lw.gdn_out_proj, d_gdn_y_, out, 1, d_dense_x_rot_);
                     else           launch_linear(lw.gdn_out_proj, d_gdn_y_, out, 1);
                 }
+            } else if (((slab_batch_exact_ && M <= 8) || (slab_batch_fast_exact_ && slab_batch_step_)) &&
+                       M >= 2 &&
+                       !save_flag && !has_gdn_out_lora && !has_gdn_ab_lora &&
+                       !disable_gdn_fused_m1 && !disable_bf16_fast_gdn && k_gdn_core_m1_ != nullptr &&
+                       (H & 127) == 0 && H >= 2048 && ab_stride <= 128) {
+                // Strict exact-row suffix: M sequential M=1 GDN core calls keep the per-head
+                // FP32 ab/state recurrence bit-identical to serial decode; the M=8 fused core can
+                // flip a BF16 ab value on rare inputs. For M>8 the downstream dense prefill kernel
+                // ignores a pre-rotated x_prerot, so leave the (unrotated) core output in d_gdn_y_
+                // and let launch_linear do the activation rotation + W4A8 prefill quantization.
+                const bool g_is_i8_had = q4_is_i8_tier(lw.gdn_out_proj) && lw.gdn_out_proj.had_block == 128;
+                const bool g_use_had = M <= 8 && !lw.gdn_out_proj.is_exl3 &&
+                                       (g_is_i8_had || ((!use_dpas_m1_ || use_xmx_dense_) && lw.gdn_out_proj.bits == 4)) &&
+                                       (Hv * 128) == lw.gdn_out_proj.K && !env_flag_on("XE_NO_D1B");
+                void* gsigns = g_use_had ? (lw.gdn_out_proj.signs ? lw.gdn_out_proj.signs : signs_by_k_.at(lw.gdn_out_proj.K)) : nullptr;
+                void* gy_dst = g_use_had ? d_dense_x_rot_ : d_gdn_y_;
+                if (k_gdn_core_m1_rows_ != nullptr) {
+                    l0_.launch(k_gdn_core_m1_rows_, (uint32_t)Hv, 1u, 1u, 512u, 1u, 1u,
+                               mixed, lw.in_proj_ab_w, d_qkvz_, lw.conv1d_w, lw.conv_ring,
+                               lw.A_log, lw.dt_bias, lw.S_state, lw.gdn_norm_w, gsigns, gy_dst,
+                               positions, H, Hk, Hv, in_stride, M, commit_flag, cfg_.rms_norm_eps);
+                } else {
+                    for (int t = 0; t < M; ++t) {
+                        l0_.launch(k_gdn_core_m1_, (uint32_t)Hv, 1u, 1u, 512u, 1u, 1u,
+                                   static_cast<uint8_t*>(mixed) + (size_t)t * H * 2,
+                                   lw.in_proj_ab_w,
+                                   static_cast<uint8_t*>(d_qkvz_) + (size_t)t * in_stride * 2,
+                                   lw.conv1d_w, lw.conv_ring,
+                                   lw.A_log, lw.dt_bias, lw.S_state, lw.gdn_norm_w, gsigns,
+                                   static_cast<uint16_t*>(gy_dst) + (size_t)t * Hv * 128,
+                                   positions + t, H, Hk, Hv, commit_flag, cfg_.rms_norm_eps);
+                    }
+                }
+                if (g_use_had) launch_linear(lw.gdn_out_proj, d_gdn_y_, out, M, d_dense_x_rot_, exact_m1);
+                else           launch_linear(lw.gdn_out_proj, d_gdn_y_, out, M, nullptr, exact_m1);
             } else if (use_gdn_fast_m8_ && M >= 1 && M <= 4 && !has_gdn_out_lora && !has_gdn_ab_lora &&
                        !disable_gdn_fused_m1 && !disable_bf16_fast_gdn && !env_flag_on("XE_NO_GDN_CORE_M4") &&
                        k_gdn_core_m4_ != nullptr && (H & 127) == 0 && H >= 2048 && ab_stride <= 128 &&
@@ -19063,25 +19665,47 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
     if (kv_zc_enabled_) zc_prepare_slot_write(active_slot_, pos0, pos_max + 1);
     ensure_slot_kv_capacity(active_slot_, pos_max + 1);
 
+    slab_batch_step_ = false;
+    slab_batch_M_ = 0;
+    slab_batch_pos0_ = 0;
     if (slab_enabled_) {
         const bool slab_decode_wanted = M == 1 && !is_verify &&
                                         layer_begin_ == 0 && layer_end_ == cfg_.num_layers &&
                                         pos0 >= cfg_.qsa_index().first_sparse_pos();
+        bool slab_positions_contiguous = (positions != nullptr);
+        for (int m = 0; slab_positions_contiguous && m < M; ++m) {
+            if (positions[m] != pos0 + m) slab_positions_contiguous = false;
+        }
+        const bool slab_batch_wanted = slab_long_context_ && M >= 2 && !is_verify &&
+                                       slab_batch_enabled_ && slab_active_ && !slab_graph_poisoned_ &&
+                                       layer_begin_ == 0 && layer_end_ == cfg_.num_layers &&
+                                       pos0 >= cfg_.qsa_index().first_sparse_pos() &&
+                                       slab_positions_contiguous && !vision_ctx_.active() &&
+                                       !tree_verify_active_ && !kv_zc_enabled_ &&
+                                       cfg_.qsa_index().kernels_support();
         if (slab_long_context_) {
-            if (!slab_decode_wanted) {
+            if (slab_batch_wanted) {
+                slab_decode_step_ = true;
+                slab_step_pos_ = pos0;
+                slab_batch_step_ = true;
+                slab_batch_pos0_ = pos0;
+                slab_batch_M_ = M;
+            } else if (slab_decode_wanted) {
+                if (!slab_active_) {
+                    throw std::runtime_error(
+                        "Fail-closed: XE_KV_SLAB_TOKENS long-context snapshot-handoff prototype has no linear device KV; "
+                        "restore a Q4SL131K prefill snapshot before decode");
+                }
+                slab_decode_step_ = true;
+                slab_step_pos_ = pos0;
+            } else {
                 throw std::runtime_error(
                     "Fail-closed: XE_KV_SLAB_TOKENS long-context snapshot-handoff prototype is decode-only (M=1 sparse plain INT8 "
-                    "decode with pos >= " + std::to_string(cfg_.qsa_index().first_sparse_pos()) + "); got M=" +
+                    "decode with pos >= " + std::to_string(cfg_.qsa_index().first_sparse_pos()) +
+                    ", or opt-in XE_KV_SLAB_BATCH_SUFFIX=1 batched sparse suffix with contiguous text-only positions); got M=" +
                     std::to_string(M) + " pos0=" + std::to_string(pos0) + " verify=" + std::to_string(is_verify ? 1 : 0) +
                     ". Run prefill in the baseline engine and restore its snapshot here");
             }
-            if (!slab_active_) {
-                throw std::runtime_error(
-                    "Fail-closed: XE_KV_SLAB_TOKENS long-context snapshot-handoff prototype has no linear device KV; "
-                    "restore a Q4SL131K prefill snapshot before decode");
-            }
-            slab_decode_step_ = true;
-            slab_step_pos_ = pos0;
         } else {
             if (slab_active_ && !slab_decode_wanted) slab_export_to_linear();
             if (slab_decode_wanted) {
@@ -19208,13 +19832,26 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
             std::memcpy(dump_last_logits, logits_d2h_stage_.get(), (size_t)cfg_.vocab_size * sizeof(float));
         }
     } catch (...) {
+        if (slab_batch_step_) slab_graph_poisoned_ = true;
+        slab_batch_step_ = false;
+        slab_batch_M_ = 0;
+        slab_batch_pos0_ = 0;
         recover_step_on_error(false);
         throw;
     }
     if (slab_decode_step_) {
         slab_valid_tokens_ = std::max(slab_valid_tokens_, pos_max + 1);
-        ++slab_stats_.decode_tokens;
-        std::fprintf(stderr, "[kv-slab] tok pos=%d %s\n", pos0, slab_stats_.summary().c_str());
+        const bool was_batch = slab_batch_step_;
+        slab_stats_.decode_tokens += was_batch ? (uint64_t)M : 1ULL;
+        if (was_batch) {
+            std::fprintf(stderr, "[kv-slab] batch pos0=%d M=%d %s\n",
+                         pos0, M, slab_stats_.summary().c_str());
+        } else {
+            std::fprintf(stderr, "[kv-slab] tok pos=%d %s\n", pos0, slab_stats_.summary().c_str());
+        }
+        slab_batch_step_ = false;
+        slab_batch_pos0_ = 0;
+        slab_batch_M_ = 0;
     }
     ue_finish_forward(M, is_verify);
     if (l0_.ts_enabled_) {

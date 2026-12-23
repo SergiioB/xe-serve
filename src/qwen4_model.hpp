@@ -443,6 +443,9 @@ public:
     int  slab_valid_tokens_ = 0;
     bool slab_decode_step_ = false;    // current enqueued step is a slab decode step
     int  slab_step_pos_ = -1;          // host position of the current slab decode step (M=1)
+    bool slab_batch_enabled_ = false, slab_batch_step_ = false; // opt-in XE_KV_SLAB_BATCH_SUFFIX chunked suffix
+    bool slab_batch_exact_ = false, slab_batch_fast_exact_ = false; // strict exact rows: M<=8 / any-chunk FAST_EXACT
+    bool slab_batch_prefetch_ = false; int slab_batch_pos0_ = 0, slab_batch_M_ = 0; // prefetch: overlap next tile BCS with current attention; first position / rows of a batched slab step
     void* d_slab_tail_slot_ = nullptr; // [1] I32 device staging for the eager store kernel
     void* d_slab_sel_slots_ = nullptr; // [1, 513] I32 device args for the slab attention kernel
     void* d_slab_tail_slots_ = nullptr; // [Q] I32 per-QSA-layer tail slots for the recorded graph store kernels
@@ -450,6 +453,9 @@ public:
     int* h_slab_tail_slots_ = nullptr; // pinned [Q]
     int* h_slab_sel_slots_ = nullptr;
     int* h_slab_sel_groups_ = nullptr; // pinned readback of d_idx_sel_ (512 I32)
+    void* d_slab_batch_tail_slots_ = nullptr; void* d_slab_batch_sel_slots_ = nullptr; // batch device staging
+    int* h_slab_batch_tail_slots_ = nullptr; int* h_slab_batch_sel_groups_ = nullptr; int* h_slab_batch_sel_slots_ = nullptr;
+    std::vector<int> slab_batch_row_tail_slots_; // host [slab_batch_M_] per-layer tail slots
     ze_event_pool_handle_t slab_event_pool_ = nullptr;
     std::vector<ze_event_handle_t> slab_ev_req_;   // [Q] selector D2H request events
     std::vector<ze_event_handle_t> slab_ev_ready_; // [Q] BCS ready events waited by recorded slab attention
@@ -477,6 +483,9 @@ public:
     void slab_activate_from_snapshot(const Q4RankSnapshot& snap);
     void slab_export_to_linear();
     int slab_prepare_tail(int layer_id);
+    void slab_prepare_batch_tail(int layer_id);
+    void slab_run_batch_attention(int layer_id, int M, int Hq, int sp_splits);
+    int slab_batch_attention_splits(int M, int Hq) const;
     void slab_enqueue_copy_ops(int layer_id, const std::vector<Q4SlabCopyOp>& ops, ze_event_handle_t final_signal = nullptr);
     std::vector<int> slab_map_selected_and_copy(int layer_id, const int* sel_groups, int tail_slot);
     ze_command_list_handle_t get_or_record_slab_m1_graph(int bucket, bool compute_topk, bool mrope);
@@ -484,6 +493,7 @@ public:
     // Read-only slab state accessors for host-side live/suffix planning and validation.
     bool slab_enabled() const { return slab_enabled_; }
     bool slab_long_context() const { return slab_long_context_; }
+    bool slab_batch_suffix_enabled() const { return slab_batch_enabled_; }
     bool slab_active() const { return slab_active_; }
     int slab_valid_tokens() const { return slab_valid_tokens_; }
     bool slab_graph_poisoned() const { return slab_graph_poisoned_; }
@@ -830,6 +840,7 @@ public:
     ze_kernel_handle_t k_moe_x3_dn_bf16_xmx_grp_routed_ = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_bf16_xmx_grp_routed_m16_ = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_bf16_xmx_grp_routed_m16_ = nullptr;
+    ze_kernel_handle_t k_moe_x3_plan_wide16_ = nullptr, k_moe_x3_plan_wide16_fast_ = nullptr, k_moe_x3_gu_wide16_ = nullptr, k_moe_x3_dn_wide16_ = nullptr, k_moe_x3_red_exact_ = nullptr; bool moe_x3_wide_exact_ = false; bool moe_wide_plan_fast_ = false; void* d_moe_wide_plan_ = nullptr; int moe_wide_max_chunks_ = 0; bool moe_x3_wide_exact_ok(const Q4LayerWeights& lw, int M, bool exact_m1, int offload_phase) const; ze_kernel_handle_t k_hc_down_w8g32_dec_sk4_m16_wide_ = nullptr, k_hc_up_w8g32_dec_fast_sk4_m16_wide_ = nullptr; bool hc_wide_exact_ = false; bool hc_wide_exact_ok(const Q4HyperConn& hc, int M, bool exact_m1, bool ar_in, bool moe_red_in) const; ze_kernel_handle_t k_x4_bf16_dpas_m16_wide_sk16_ = nullptr, k_x4_bf16_dpas_m16_wide_sk4_ = nullptr; bool dense_wide_exact_ = false; // XE_MOE_X3_WIDE_EXACT=1 wide exact XeBit3 MoE + XE_HC_WIDE_EXACT=1 wide exact HC + XE_DENSE_WIDE_EXACT=1 wide exact XeBit4 dense
     ze_kernel_handle_t k_moe_x4_gu_had128_fast_         = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_had128_bf16_xmx_grp_routed_ = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_had128_sh_           = nullptr;
@@ -838,7 +849,7 @@ public:
     ze_kernel_handle_t k_x4_dec_prerot_[9]    = {};
     ze_kernel_handle_t k_x4_dec_prerot_s16_[9] = {};
     ze_kernel_handle_t k_x4_dec_prerot_s8_[9]  = {};
-    ze_kernel_handle_t k_bf16_gemv_s8_[9]      = {};
+    ze_kernel_handle_t k_bf16_gemv_s8_[9]      = {}; ze_kernel_handle_t k_bf16_gemv_s8_wide_ = nullptr; bool bf16_gemv_wide_exact_ = false;
     ze_kernel_handle_t k_bf16_gemv_s16_[9]     = {};
     // Largest M routed through the per-row M-invariant decode kernels above (and the serial GDN step).
     // 8 (default): M=1..8 verify rows are bit-identical to M=1 serial steps. XE_VERIFY_MINV=0 -> 4 (v0.3.1 routing).
@@ -910,7 +921,7 @@ public:
     ze_kernel_handle_t k_router_from_lg_ = nullptr;
     ze_kernel_handle_t k_router_group_m8_ = nullptr;
     ze_kernel_handle_t k_router_group_m16_ = nullptr;
-    ze_kernel_handle_t k_router_gemv_m1_  = nullptr;
+    ze_kernel_handle_t k_router_gemv_m1_ = nullptr, k_router_gemv_m1_rows_ = nullptr;
     ze_kernel_handle_t k_router_gemv_grp_m4_ = nullptr;
     ze_kernel_handle_t k_router_gemv_grp_m8_ = nullptr;
     ze_kernel_handle_t k_router_gemv_grp_m16_ = nullptr;
@@ -934,8 +945,8 @@ public:
     ze_kernel_handle_t k_gdn_step_pipe_= nullptr;
     ze_kernel_handle_t k_gdn_step_m8_  = nullptr;
     ze_kernel_handle_t k_gdn_conv_m8_  = nullptr;
-    ze_kernel_handle_t k_gdn_core_m1_  = nullptr;
-    ze_kernel_handle_t k_gdn_core_m1_exl3_ = nullptr;
+    ze_kernel_handle_t k_gdn_core_m1_ = nullptr;
+    ze_kernel_handle_t k_gdn_core_m1_rows_ = nullptr, k_gdn_core_m1_exl3_ = nullptr;
     ze_kernel_handle_t k_gdn_core_m4_  = nullptr;
     ze_kernel_handle_t k_gdn_core_m8_  = nullptr;
     bool use_gdn_fast_m8_ = true; // XE_GDN_FAST_M8 (default 1; =0 disables): 128-GRF bit-exact SLM GDN recurrence + 2D conv for M=2..16
@@ -1130,7 +1141,7 @@ public:
     void* d_hc_lr_sx_   = nullptr; // [M] FP32
     void* d_hc_dn_part_ = nullptr; // XE_HC_FAST: [hc_lowrank/16, 16, 8, 16] FP32 split-K partials
     void* d_hc_cnt_     = nullptr; // XE_HC_FAST: [hc_lowrank/16 + H/128] arrival counters (zeroed once)
-    void* d_router_cnt_ = nullptr; // T1b: [1] arrival counter for 65-WG fused M=1/M<=8 router + rot
+    void* d_router_cnt_ = nullptr; void* d_router_cnt_rows_ = nullptr; // [1] + [max_batch, 16] router arrival counters
     void* d_moe_gu_cnt_ = nullptr; // [rows * (I/128)] arrival counters for fused MoE gu_silu + FWHT128
     size_t d_moe_gu_cnt_bytes_ = 0;
     void* d_lm_xi8_     = nullptr; // [max_decode_batch_, H] INT8

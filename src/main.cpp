@@ -5995,7 +5995,8 @@ static int run_qwen4_session(EngineT& engine,
                              int solospec_k = 0,
                              xe2::pd::PdPrefillClient* pd_client = nullptr,
                              uint32_t pd_model_hash32 = 0,
-                             xe2::Eats64Dump* eats64 = nullptr) {
+                             xe2::Eats64Dump* eats64 = nullptr,
+                             int slab_live_batch_chunk = 0) {
     SessionIO io = with_session_guard(io_in, sp, std::chrono::steady_clock::now());
     if (!xe2::structured_spec_allowed(io.structured) || sp.reports_logprobs()) mtp_k = 0;
     const bool use_mtp_early = (mtp_k > 0 && engine.cfg_.has_mtp);
@@ -6079,6 +6080,22 @@ static int run_qwen4_session(EngineT& engine,
             for (int i = 0; i < live_prefix_tokens; ++i) {
                 if (hist[(size_t)i] != prompt[(size_t)i]) {
                     throw std::runtime_error("Fail-closed: live suffix token_history prefix mismatch at position " + std::to_string(i));
+                }
+            }
+            if (slab_live_batch_chunk > 0) {
+                if (slab_live_batch_chunk < 2 || slab_live_batch_chunk > engine.max_batch_) {
+                    throw std::runtime_error("Fail-closed: live suffix batch chunk " +
+                                             std::to_string(slab_live_batch_chunk) + " out of range 2.." +
+                                             std::to_string(engine.max_batch_));
+                }
+                if (!engine.slab_batch_suffix_enabled()) {
+                    throw std::runtime_error(
+                        "Fail-closed: live suffix batch ingestion requested without engine batch support");
+                }
+                if (vision_active || (vision && (!vision->keys.empty() || vision->context.active() ||
+                                                 vision->context.mrope_delta != 0))) {
+                    throw std::runtime_error(
+                        "Fail-closed: live suffix batch ingestion does not support vision/mRoPE");
                 }
             }
         }
@@ -6178,42 +6195,73 @@ static int run_qwen4_session(EngineT& engine,
     if (slab_live_prefix) {
         if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
             const int suffix_len = n_prompt - live_prefix_tokens;
-            for (int p = live_prefix_tokens; p < n_prompt; ++p) {
-                if (io.should_abort()) {
-                    throw std::runtime_error("Fail-closed: live suffix ingestion aborted at position " + std::to_string(p));
+            auto sample_live_suffix_last = [&](int out_tok) {
+                if (!dump_logits_path.empty()) {
+                    std::ofstream ofs(dump_logits_path, std::ios::binary);
+                    ofs.write(reinterpret_cast<const char*>(logits_host.data()), (size_t)vocab_size * sizeof(float));
                 }
-                const int tok = prompt[(size_t)p];
-                if (p + 1 < n_prompt) {
-                    // Intermediate suffix tokens stay on the recorded topk=0 slab M=1 graph:
-                    // ingest KV/GDN/PLE/indexer state and advance token_history/valid tokens.
-                    engine.forward_batch(&tok, &p, 1, nullptr,
-                                         /*compute_lm_head=*/true, nullptr,
-                                         /*is_verify=*/false, /*compute_topk=*/false);
+                if (io.thinking_budget && io.thinking_budget->must_force_close()) {
+                    first_tok = io.thinking_budget->apply_step(out_tok);
+                    if (io.structured) io.structured->accept(first_tok);
                 } else {
-                    int out_tok = 0;
-                    const bool need_full_logits = !dump_logits_path.empty() || (do_sample && !use_gpu_topk);
-                    engine.forward_batch(&tok, &p, 1, &out_tok,
-                                         /*compute_lm_head=*/true,
-                                         need_full_logits ? logits_host.data() : nullptr,
-                                         /*is_verify=*/false, /*compute_topk=*/use_gpu_topk);
-                    if (!dump_logits_path.empty()) {
-                        std::ofstream ofs(dump_logits_path, std::ios::binary);
-                        ofs.write(reinterpret_cast<const char*>(logits_host.data()), (size_t)vocab_size * sizeof(float));
-                    }
-                    if (io.thinking_budget && io.thinking_budget->must_force_close()) {
-                        first_tok = io.thinking_budget->apply_step(out_tok);
-                        if (io.structured) io.structured->accept(first_tok);
+                    if (!do_sample) {
+                        first_tok = out_tok;
+                    } else if (use_gpu_topk) {
+                        engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
+                        first_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
                     } else {
-                        if (!do_sample) {
-                            first_tok = out_tok;
-                        } else if (use_gpu_topk) {
-                            engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
-                            first_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
-                        } else {
-                            first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp,
-                                                                      io.structured, eos_ids);
-                        }
-                        if (io.thinking_budget) io.thinking_budget->on_token(first_tok);
+                        first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp,
+                                                                  io.structured, eos_ids);
+                    }
+                    if (io.thinking_budget) io.thinking_budget->on_token(first_tok);
+                }
+            };
+            if (slab_live_batch_chunk > 0) {
+                if (vision_active) {
+                    throw std::runtime_error("Fail-closed: live suffix batch ingestion does not support vision/mRoPE");
+                }
+                std::vector<int> batch_positions((size_t)slab_live_batch_chunk);
+                int p = live_prefix_tokens;
+                while (p < n_prompt) {
+                    if (io.should_abort()) {
+                        throw std::runtime_error("Fail-closed: live suffix batch ingestion aborted at position " +
+                                                 std::to_string(p));
+                    }
+                    const int chunk_n = std::min(slab_live_batch_chunk, n_prompt - p);
+                    const bool is_last_chunk = (p + chunk_n == n_prompt);
+                    for (int i = 0; i < chunk_n; ++i) batch_positions[(size_t)i] = p + i;
+                    int out_tok = 0;
+                    const bool need_full_logits = is_last_chunk &&
+                        (!dump_logits_path.empty() || (do_sample && !use_gpu_topk));
+                    engine.forward_batch(&prompt[(size_t)p], batch_positions.data(), chunk_n,
+                                         is_last_chunk ? &out_tok : nullptr,
+                                         /*compute_lm_head=*/is_last_chunk,
+                                         (is_last_chunk && need_full_logits) ? logits_host.data() : nullptr,
+                                         /*is_verify=*/false,
+                                         /*compute_topk=*/is_last_chunk && use_gpu_topk);
+                    if (is_last_chunk) sample_live_suffix_last(out_tok);
+                    p += chunk_n;
+                }
+            } else {
+                for (int p = live_prefix_tokens; p < n_prompt; ++p) {
+                    if (io.should_abort()) {
+                        throw std::runtime_error("Fail-closed: live suffix ingestion aborted at position " + std::to_string(p));
+                    }
+                    const int tok = prompt[(size_t)p];
+                    if (p + 1 < n_prompt) {
+                        // Intermediate suffix tokens stay on the recorded topk=0 slab M=1 graph:
+                        // ingest KV/GDN/PLE/indexer state and advance token_history/valid tokens.
+                        engine.forward_batch(&tok, &p, 1, nullptr,
+                                             /*compute_lm_head=*/true, nullptr,
+                                             /*is_verify=*/false, /*compute_topk=*/false);
+                    } else {
+                        int out_tok = 0;
+                        const bool need_full_logits = !dump_logits_path.empty() || (do_sample && !use_gpu_topk);
+                        engine.forward_batch(&tok, &p, 1, &out_tok,
+                                             /*compute_lm_head=*/true,
+                                             need_full_logits ? logits_host.data() : nullptr,
+                                             /*is_verify=*/false, /*compute_topk=*/use_gpu_topk);
+                        sample_live_suffix_last(out_tok);
                     }
                 }
             }
@@ -6232,8 +6280,9 @@ static int run_qwen4_session(EngineT& engine,
             pos = n_prompt;
             cached_tokens = live_prefix_tokens;
             std::fprintf(stderr,
-                         "[kv-slab] live suffix ingested: prefix=%d suffix=%d total=%d graph_records=%d\n",
-                         live_prefix_tokens, suffix_len, n_prompt, engine.slab_graph_records());
+                         "[kv-slab] live suffix ingested: prefix=%d suffix=%d total=%d batch_chunk=%d graph_records=%d\n",
+                         live_prefix_tokens, suffix_len, n_prompt, slab_live_batch_chunk,
+                         engine.slab_graph_records());
         }
     }
     if (slab_snap_load || slab_inprocess_load) {
@@ -8628,6 +8677,10 @@ public:
         size_t kv_pool_bytes = 0;
         bool no_graph = false;
         bool live_suffix_enabled = false;
+        bool batch_suffix_enabled = false;
+        bool batch_suffix_exact = false;
+        bool batch_suffix_fast_exact = false;
+        int batch_suffix_chunk = 0;
         int slab_tokens = 32768;
         xe2::Q4SlabSnapshotCacheConfig snapshot_cache;
         bool snapshot_cache_capture_post = false;
@@ -8655,6 +8708,26 @@ public:
         if (cfg_.snapshot_cache.vision_cache && !cfg_.vision_enabled) {
             throw std::runtime_error(
                 "Fail-closed: XE_KV_SLAB_INPROCESS vision snapshot cache requires the Qwen4 vision stack");
+        }
+        if (cfg_.batch_suffix_enabled &&
+            (cfg_.batch_suffix_chunk < xe2::kQ4SlabBatchSuffixChunkMin ||
+             cfg_.batch_suffix_chunk > xe2::kQ4SlabBatchSuffixChunkMax ||
+             cfg_.batch_suffix_chunk > cfg_.chunk)) {
+            throw std::runtime_error(
+                "Fail-closed: XE_KV_SLAB_BATCH_SUFFIX_CHUNK=" + std::to_string(cfg_.batch_suffix_chunk) +
+                " must be in [" + std::to_string(xe2::kQ4SlabBatchSuffixChunkMin) + ", " +
+                std::to_string(std::min(xe2::kQ4SlabBatchSuffixChunkMax, cfg_.chunk)) + "]");
+        }
+        if (cfg_.batch_suffix_enabled && cfg_.batch_suffix_exact &&
+            cfg_.batch_suffix_chunk > xe2::kQ4SlabBatchSuffixExactRows) {
+            throw std::runtime_error(
+                "Fail-closed: batch suffix exact-row mode requires chunk <= " +
+                std::to_string(xe2::kQ4SlabBatchSuffixExactRows) + " (got " +
+                std::to_string(cfg_.batch_suffix_chunk) + ")");
+        }
+        if (cfg_.batch_suffix_enabled && cfg_.batch_suffix_exact && cfg_.batch_suffix_fast_exact) {
+            throw std::runtime_error(
+                "Fail-closed: batch suffix FAST_EXACT is incompatible with batch suffix EXACT");
         }
         if (cfg_.snapshot_cache.enabled) {
             snapshot_cache_ = std::make_unique<xe2::Q4SlabSnapshotCache>(cfg_.snapshot_cache);
@@ -9143,14 +9216,16 @@ private:
             if (snapshot_cache_->delta_enabled()) {
                 std::snprintf(delta_log, sizeof(delta_log),
                               " disk_full_entries=%zu disk_delta_entries=%zu disk_full_bytes=%zu "
-                              "disk_delta_bytes=%zu delta_writes=%llu full_writes=%llu delta_fallbacks=%llu",
+                              "disk_delta_bytes=%zu delta_writes=%llu full_writes=%llu delta_fallbacks=%llu "
+                              "unchanged_skips=%llu",
                               snapshot_cache_->disk_full_entries(),
                               snapshot_cache_->disk_delta_entries(),
                               snapshot_cache_->disk_full_bytes(),
                               snapshot_cache_->disk_delta_bytes(),
                               (unsigned long long)snapshot_cache_->delta_disk_writes(),
                               (unsigned long long)snapshot_cache_->full_disk_writes(),
-                              (unsigned long long)snapshot_cache_->delta_fallbacks());
+                              (unsigned long long)snapshot_cache_->delta_fallbacks(),
+                              (unsigned long long)snapshot_cache_->unchanged_disk_skips());
             }
             char vision_log[512] = "";
             if (vision_snapshot) {
@@ -9870,10 +9945,41 @@ private:
                 session_vision = derived_vision.get();
             }
             const bool capture_post = snapshot_cache_ && cfg_.snapshot_cache_capture_post && !vision_cache_bypass;
+            int batch_suffix_chunk = 0;
+            if (cfg_.batch_suffix_enabled && (branch == xe2::Q4SlabCacheBranch::LiveSuffix ||
+                                              branch == xe2::Q4SlabCacheBranch::RestoreSnapshot)) {
+                const bool engine_slab = engine_ && slab_engine_;
+                const auto bp = xe2::q4_slab_plan_batch_suffix(
+                    true, n_prompt - live_prefix, cfg_.batch_suffix_chunk, cfg_.chunk,
+                    /*engine_batch_ready=*/engine_slab && engine_->slab_batch_suffix_enabled(),
+                    /*long_context=*/engine_slab && engine_->slab_long_context(),
+                    /*vision_active=*/vision_state_request,
+                    /*has_mtp=*/engine_slab && engine_->cfg_.has_mtp,
+                    /*structured=*/req.structured != nullptr || io.structured != nullptr,
+                    /*thinking_budget=*/io.thinking_budget || req.thinking_budget.enabled(),
+                    /*graph_poisoned=*/engine_slab && engine_->slab_graph_poisoned(),
+                    /*exact_rows=*/cfg_.batch_suffix_exact);
+                if (bp.use_batch) batch_suffix_chunk = bp.chunk_tokens;
+                std::fprintf(stderr,
+                             "[kv-slab] batch suffix plan: branch=%s suffix=%d mode=%s chunk=%d chunks=%d\n",
+                             branch == xe2::Q4SlabCacheBranch::LiveSuffix ? "live_suffix" : "restore_snapshot_suffix",
+                             n_prompt - live_prefix, bp.use_batch ? "batch" : "fallback_m1",
+                             bp.chunk_tokens, bp.chunks);
+                if (bp.use_batch && bp.exact_rows) {
+                    std::fprintf(stderr,
+                                 "[kv-slab] batch suffix exact-row mode: chunk=%d (M<=%d M-invariant decode kernels; strict logprob parity candidate)\n",
+                                 bp.chunk_tokens, xe2::kQ4SlabBatchSuffixExactRows);
+                } else if (bp.use_batch && cfg_.batch_suffix_fast_exact) {
+                    std::fprintf(stderr,
+                                 "[kv-slab] batch suffix fast exact-row mode: chunk=%d (M=1-order exact slices + batched exact router/GDN rows; strict logprob parity)\n",
+                                 bp.chunk_tokens);
+                }
+            }
             std::shared_ptr<xe2::Q4SlabSnapshot> post_snapshot;
             run_qwen4_session(*engine_, prompt, cfg_.chunk, req.max_tokens, 0, req.stop_on_eos, cfg_.eos_ids,
                               req.sampling, "", io_local, nullptr, nullptr, session_vision, 0, 0, snap_arg, live_arg,
-                              &post_snapshot, /*allow_post_snapshot=*/true, capture_post);
+                              &post_snapshot, /*allow_post_snapshot=*/true, capture_post, 0, 0, nullptr, 0, nullptr,
+                              batch_suffix_chunk);
             const auto t_sess1 = std::chrono::steady_clock::now();
             const double session_wall_ms = std::chrono::duration<double, std::milli>(t_sess1 - t_sess0).count();
             if (engine_ && engine_->slab_graph_poisoned()) {
@@ -15699,6 +15805,7 @@ static int run_main(int argc, char** original_argv) {
     // weights on anything outside the short-context plain Qwen4 single-slot INT8 path.
     const bool slab_inprocess_handoff = xe2::env_flag_on("XE_KV_SLAB_INPROCESS");
     const bool slab_live_suffix = xe2::q4_slab_parse_live_suffix_env(std::getenv("XE_KV_SLAB_LIVE_SUFFIX"));
+    const xe2::Q4SlabBatchSuffixEnv slab_batch_suffix_env = xe2::q4_slab_batch_suffix_env_from_env();
     const char* slab_post_export_env = std::getenv("XE_KV_SLAB_POST_SNAPSHOT_EXPORT");
     const std::string slab_post_export_path = slab_post_export_env ? slab_post_export_env : "";
     const bool slab_post_export = !slab_post_export_path.empty();
@@ -15767,6 +15874,32 @@ static int run_main(int argc, char** original_argv) {
         const char* load_env = std::getenv("XE_KV_SLAB_SNAPSHOT_LOAD");
         if ((exp_env && *exp_env) || (load_env && *load_env))
             live_fail("cannot combine with XE_KV_SLAB_SNAPSHOT_EXPORT/LOAD");
+    }
+    if (slab_batch_suffix_env.enabled) {
+        auto batch_fail = [&](const std::string& why) {
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_BATCH_SUFFIX: " + why);
+        };
+        if (!slab_inprocess_handoff) batch_fail("requires XE_KV_SLAB_INPROCESS=1");
+        const int slab_tok = xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS"));
+        if (slab_tok != 32768) batch_fail("requires XE_KV_SLAB_TOKENS=32768 (got " + std::to_string(slab_tok) + ")");
+        if (max_seq != 131072 && max_seq != 262144)
+            batch_fail("requires --max-seq 131072 or 262144 (got " + std::to_string(max_seq) + ")");
+        if (prefix_cache_enabled) batch_fail("requires --no-prefix-cache");
+        if (no_graph || xe2::env_flag_on("XE_SERVE_PROFILE"))
+            batch_fail("requires graph replay ON (do not pass --no-graph or XE_SERVE_PROFILE=1)");
+        if (slab_batch_suffix_env.exact_rows) {
+            std::fprintf(stderr,
+                         "[kv-slab] batch suffix exact-row mode: chunk=%d (M<=%d M-invariant decode kernels; strict logprob parity candidate, GPU validation required)\n",
+                         slab_batch_suffix_env.chunk_tokens, xe2::kQ4SlabBatchSuffixExactRows);
+        } else if (slab_batch_suffix_env.fast_exact_rows) {
+            std::fprintf(stderr,
+                         "[kv-slab] batch suffix fast exact-row mode: chunk=%d (M=1-order exact slices + batched exact router/GDN rows; strict logprob parity)\n",
+                         slab_batch_suffix_env.chunk_tokens);
+        } else {
+            std::fprintf(stderr,
+                         "[kv-slab] WARNING: XE_KV_SLAB_BATCH_SUFFIX fast mode is token/text-exact but not strict logprob-exact vs M=1; use XE_KV_SLAB_BATCH_SUFFIX_EXACT=1 for the M<=%d exact-row path or XE_KV_SLAB_BATCH_SUFFIX_FAST_EXACT=1 for any-chunk strict exact rows (GPU validation required)\n",
+                         xe2::kQ4SlabBatchSuffixExactRows);
+        }
     }
     if (slab_post_export) {
         auto post_fail = [&](const std::string& why) {
@@ -16423,6 +16556,10 @@ static int run_main(int argc, char** original_argv) {
             hc.kv_pool_bytes = kv_pool_bytes;
             hc.no_graph = no_graph;
             hc.live_suffix_enabled = slab_live_suffix;
+            hc.batch_suffix_enabled = slab_batch_suffix_env.enabled;
+            hc.batch_suffix_exact = slab_batch_suffix_env.exact_rows;
+            hc.batch_suffix_fast_exact = slab_batch_suffix_env.fast_exact_rows;
+            hc.batch_suffix_chunk = slab_batch_suffix_env.chunk_tokens;
             hc.slab_tokens = 32768;
             hc.snapshot_cache = slab_snapshot_cache_env.cache;
             hc.snapshot_cache_capture_post = slab_snapshot_cache_env.capture_post;

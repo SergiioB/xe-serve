@@ -81,6 +81,15 @@ struct Q4SlabSnapshot {
     std::vector<Qwen4ImageKey> images;
 };
 
+// Content identity of a serialized snapshot payload (excludes the file header and, for deltas, the
+// shared parent prefix blocks). Used to recognize an unchanged same-key disk entry without parsing
+// the payload back from disk; matches the Q4SL131K/Q4SLD1/Q4SV1/Q4SVD1 payload CRC fields.
+struct Q4SlabPayloadIdentity {
+    uint64_t bytes = 0;
+    uint32_t crc = 0;
+    bool operator==(const Q4SlabPayloadIdentity&) const = default;
+};
+
 namespace slab_snapshot_detail {
 
 inline void validate_snapshot_metadata(uint8_t origin, uint32_t split, bool pinned, uint32_t token_count,
@@ -380,7 +389,8 @@ inline std::vector<Q4CowBuf> read_vcow(CrcReader& r, const char* what) {
 
 } // namespace slab_snapshot_detail
 
-inline void save_q4_slab_snapshot(const std::string& path, const Q4SlabSnapshot& s) {
+inline void save_q4_slab_snapshot(const std::string& path, const Q4SlabSnapshot& s,
+                                  Q4SlabPayloadIdentity* identity_out = nullptr) {
     using namespace slab_snapshot_detail;
     if (path.empty()) throw std::runtime_error("Fail-closed: Q4SL131K empty snapshot path");
     if (s.tokens.empty() || s.token_count != static_cast<int>(s.tokens.size()))
@@ -439,6 +449,7 @@ inline void save_q4_slab_snapshot(const std::string& path, const Q4SlabSnapshot&
         w.write(s.prefill_logits.data(), s.prefill_logits.size() * sizeof(float));
         visit_rank_snapshot_payload(s.snap, [&](const void* p, size_t n) { w.write(p, n); });
         if (w.bytes > (1ULL << 40)) throw std::runtime_error("Fail-closed: Q4SL131K snapshot too large");
+        if (identity_out) *identity_out = Q4SlabPayloadIdentity{w.bytes, w.crc};
         put_u64(hdr, 64, w.bytes);
         put_u32(hdr, 72, w.crc);
         put_u32(hdr, 76, 0u);
@@ -870,7 +881,8 @@ inline size_t q4_slab_snapshot_delta_file_bytes(const Q4SlabSnapshot& s, uint32_
 
 inline void save_q4_slab_snapshot_delta(const std::string& path, const Q4SlabSnapshot& s,
                                         const Q4SlabDeltaParentInfo& parent_info,
-                                        const std::vector<int32_t>& parent_tokens) {
+                                        const std::vector<int32_t>& parent_tokens,
+                                        Q4SlabPayloadIdentity* identity_out = nullptr) {
     using namespace slab_snapshot_detail;
     if (path.empty()) throw std::runtime_error("Fail-closed: Q4SLD1 empty delta snapshot path");
     validate_delta_snapshot_layout(s, parent_info.shared_full_blocks, "Q4SLD1 save");
@@ -973,6 +985,7 @@ inline void save_q4_slab_snapshot_delta(const std::string& path, const Q4SlabSna
         if (w.bytes != calc_payload) {
             throw std::runtime_error("Fail-closed: Q4SLD1 delta payload size mismatch during serialization");
         }
+        if (identity_out) *identity_out = Q4SlabPayloadIdentity{w.bytes, w.crc};
         put_u64(hdr, 64, w.bytes);
         put_u32(hdr, 72, w.crc);
         put_u32(hdr, 76, 0u);
@@ -1626,7 +1639,8 @@ inline size_t q4_slab_snapshot_vision_file_bytes(const Q4SlabSnapshot& s) {
     return payload;
 }
 
-inline void save_q4_slab_snapshot_vision(const std::string& path, const Q4SlabSnapshot& s) {
+inline void save_q4_slab_snapshot_vision(const std::string& path, const Q4SlabSnapshot& s,
+                                         Q4SlabPayloadIdentity* identity_out = nullptr) {
     using namespace slab_snapshot_detail;
     if (path.empty()) throw std::runtime_error("Fail-closed: Q4SV1 empty snapshot path");
     if (s.tokens.empty() || s.token_count != static_cast<int>(s.tokens.size()) ||
@@ -1708,6 +1722,7 @@ inline void save_q4_slab_snapshot_vision(const std::string& path, const Q4SlabSn
         w.write(s.prefill_logits.data(), s.prefill_logits.size() * sizeof(float));
         visit_rank_snapshot_payload(s.snap, [&](const void* p, size_t n) { w.write(p, n); });
         if (w.bytes > (1ULL << 40)) throw std::runtime_error("Fail-closed: Q4SV1 snapshot too large");
+        if (identity_out) *identity_out = Q4SlabPayloadIdentity{w.bytes, w.crc};
         put_u64(hdr, 64, w.bytes);
         put_u32(hdr, 72, w.crc);
         put_u32(hdr, 76, 0u);
@@ -1962,7 +1977,8 @@ inline size_t q4_slab_snapshot_vision_delta_file_bytes(const Q4SlabSnapshot& s,
 inline void save_q4_slab_snapshot_vision_delta(
         const std::string& path, const Q4SlabSnapshot& s,
         const Q4SlabDeltaParentInfo& parent_info, const std::vector<int32_t>& parent_tokens,
-        const std::vector<Qwen4ImageKey>& parent_images) {
+        const std::vector<Qwen4ImageKey>& parent_images,
+        Q4SlabPayloadIdentity* identity_out = nullptr) {
     using namespace slab_snapshot_detail;
     if (path.empty()) throw std::runtime_error("Fail-closed: Q4SVD1 empty vision delta snapshot path");
     validate_vision_delta_snapshot_layout(s, parent_info.shared_full_blocks, "Q4SVD1 save");
@@ -2094,6 +2110,7 @@ inline void save_q4_slab_snapshot_vision_delta(
         if (w.bytes != calc_payload) {
             throw std::runtime_error("Fail-closed: Q4SVD1 delta payload size mismatch during serialization");
         }
+        if (identity_out) *identity_out = Q4SlabPayloadIdentity{w.bytes, w.crc};
         put_u64(hdr, 64, w.bytes);
         put_u32(hdr, 72, w.crc);
         put_u32(hdr, 76, 0u);

@@ -5,7 +5,8 @@
 // (src/qwen4_slab_engine.hpp + src/qwen4_slab_layout.hpp):
 //   1. XE_KV_SLAB_TOKENS strict parsing and temporary short-context guards.
 //   2. Per-layer group->slot map, LRU eviction (pinned tail slot), dirty flush /
-//      miss fetch op ordering, tail-slot creation/reuse, load_hot and flush_all_dirty.
+//      miss fetch op ordering, tail-slot creation/reuse, load_hot and flush_all_dirty,
+//      plus opt-in temp-slot pinning for batch prefetch.
 //   3. Packed cold-store pack -> slab fetch -> unpack byte-exact round trip,
 //      including a partially filled tail block and an in-slab tail-row write.
 //
@@ -204,6 +205,146 @@ void test_cache_lru_and_tail() {
     CHECK(two.slot_for_group(0, 1) == -1 && two.slot_for_group(1, 2) == -1);
 }
 
+void test_batch_tail_prepare_pin_and_release() {
+    Q4SlabBlockCache cache;
+    // 12 slots, 8 groups: enough for pinned batch groups + one selected group.
+    cache.init(1, 12, 8);
+    Q4SlabStats st;
+
+    // Batch starting mid-group 1 at pos0=6 (group 1, local row 2), 7 tokens -> groups 1,2,3.
+    // Group 1 is not resident yet -> tail miss fetch; groups 2 and 3 are fresh.
+    std::vector<int> rows;
+    std::vector<Q4SlabCopyOp> ops;
+    cache.prepare_batch_tail(0, 6, 7, rows, ops, st);
+    CHECK(rows.size() == 7);
+    CHECK(rows[0] == rows[1]);
+    CHECK(rows[2] == rows[3] && rows[3] == rows[4] && rows[4] == rows[5]);
+    CHECK(rows[0] != rows[2] && rows[2] != rows[6]);
+    CHECK(cache.slot_for_group(0, 1) == rows[0]);
+    CHECK(cache.slot_for_group(0, 2) == rows[2]);
+    CHECK(cache.slot_for_group(0, 3) == rows[6]);
+    CHECK(cache.pinned_count(0) == 3);
+    CHECK(cache.tail_group(0) == 3 && cache.tail_slot(0) == rows[6]);
+    CHECK(st.tail_misses == 1 && st.fetches == 1 && st.tail_hits == 0);
+    CHECK(ops.size() == 1 && !ops[0].flush && ops[0].group == 1 && ops[0].slot == rows[0]);
+
+    // Store kernel writes all rows -> dirty the three group slots; tail_writes counts token rows.
+    cache.mark_batch_written(0, rows, st);
+    CHECK(cache.is_dirty(0, rows[0]));
+    CHECK(cache.is_dirty(0, rows[2]));
+    CHECK(cache.is_dirty(0, rows[6]));
+    CHECK(st.tail_writes == 7);
+
+    // Selected mapping of another row may not evict the pinned batch tail slots.
+    std::vector<int> groups((size_t)kQ4SlabSelGroups, -1);
+    groups[0] = 4;
+    groups[1] = 5;
+    std::vector<int> sel((size_t)kQ4SlabSelSlots, -1);
+    ops.clear();
+    cache.map_selected(0, groups.data(), kQ4SlabSelGroups, rows[0], ops, sel.data(), st);
+    CHECK(cache.slot_for_group(0, 4) >= 0 && cache.slot_for_group(0, 5) >= 0);
+    CHECK(cache.slot_for_group(0, 1) == rows[0]);
+    CHECK(cache.slot_for_group(0, 2) == rows[2]);
+    CHECK(cache.slot_for_group(0, 3) == rows[6]);
+    // Pinning all 12 slots makes the next allocation fail closed instead of evicting a tail slot.
+    groups.assign((size_t)kQ4SlabSelGroups, -1);
+    for (int g = 6; g < 8; ++g) {
+        groups[g - 6] = g;
+    }
+    std::vector<int> rows2;
+    std::vector<Q4SlabCopyOp> ops2;
+    // Use a tiny cache to exercise the all-pinned no-evictable-slot guard.
+    Q4SlabBlockCache tiny;
+    tiny.init(1, 4, 8);
+    Q4SlabStats tst;
+    tiny.prepare_batch_tail(0, 0, 8, rows2, ops2, tst); // groups 0,1 pinned in 2 slots
+    CHECK(tiny.pinned_count(0) == 2 && ops2.empty());
+    // Occupy the two remaining slots with unpinned groups 2,3, then mark them pinned-ish by
+    // pinning batch groups 4,5 after release of the old batch.
+    tiny.release_batch_pins(0, rows2);
+    CHECK(tiny.pinned_count(0) == 0);
+    tiny.prepare_batch_tail(0, 16, 8, rows2, ops2, tst); // groups 4,5 fresh -> 2 slots pinned
+    // Map group 0 and 1 into remaining slots and pin them via a batch of old groups? Use map_selected
+    // to fill remaining slots and then a fresh batch with no free slots fails closed.
+    std::vector<int> gsel((size_t)kQ4SlabSelGroups, -1);
+    gsel[0] = 0;
+    gsel[1] = 1;
+    std::vector<int> ssel((size_t)kQ4SlabSelSlots, -1);
+    ops2.clear();
+    tiny.map_selected(0, gsel.data(), kQ4SlabSelGroups, rows2[0], ops2, ssel.data(), tst);
+    CHECK(tiny.slot_for_group(0, 0) >= 0 && tiny.slot_for_group(0, 1) >= 0);
+    CHECK(tiny.slot_for_group(0, 4) == rows2[0]);
+    CHECK(tiny.slot_for_group(0, 5) == rows2[4]);
+    CHECK(tiny.pinned_count(0) == 2);
+
+    // All-pinned cache fails closed rather than evicting a batch tail slot.
+    Q4SlabBlockCache all_pinned;
+    all_pinned.init(1, 2, 8);
+    Q4SlabStats apst;
+    std::vector<int> apro;
+    std::vector<Q4SlabCopyOp> apo;
+    all_pinned.prepare_batch_tail(0, 0, 8, apro, apo, apst); // pins both slots (groups 0,1)
+    CHECK(all_pinned.pinned_count(0) == 2 && apo.empty());
+    std::vector<int> apg((size_t)kQ4SlabSelGroups, -1);
+    apg[0] = 2;
+    std::vector<int> aps((size_t)kQ4SlabSelSlots, -1);
+    CHECK(throws_containing([&] {
+        all_pinned.map_selected(0, apg.data(), kQ4SlabSelGroups, apro[0], apo, aps.data(), apst);
+    }, "no evictable slot"));
+
+    // Release the batch pins: re-preparing a batch that spans an already-mapped fresh group fails closed.
+    cache.release_batch_pins(0, rows);
+    CHECK(cache.pinned_count(0) == 0);
+    std::vector<int> rows_fail;
+    std::vector<Q4SlabCopyOp> ops_fail;
+    // pos0=6 -> group 1 already mapped (allowed for first partial), group 2 already mapped as fresh -> fail.
+    CHECK(throws_containing([&] {
+        cache.prepare_batch_tail(0, 6, 7, rows_fail, ops_fail, st);
+    }, "fresh group"));
+    CHECK(rows_fail.empty());
+
+    // A batch whose first partial group is already resident (tail hit) reuses it with no fetch.
+    Q4SlabBlockCache c2;
+    c2.init(1, 8, 8);
+    Q4SlabStats st2;
+    std::vector<Q4SlabCopyOp> o2;
+    const int tail = c2.prepare_tail(0, 1, /*fresh_group=*/false, o2, st2);
+    o2.clear();
+    std::vector<int> r2;
+    c2.prepare_batch_tail(0, 5, 4, r2, o2, st2); // pos 5: group 1 partial existing (rows 0..2), group 2 fresh
+    CHECK(r2.size() == 4);
+    CHECK(r2[0] == tail && r2[1] == tail && r2[2] == tail);
+    CHECK(r2[3] != tail && c2.slot_for_group(0, 2) == r2[3]);
+    CHECK(o2.empty());
+    CHECK(c2.pinned_count(0) == 2);
+    CHECK(st2.tail_hits >= 1);
+
+    // Full cache with dirty unpinned victims: fresh batch groups evict them and emit flushes first.
+    Q4SlabBlockCache full;
+    full.init(1, 2, 8);
+    Q4SlabStats fst;
+    std::vector<int> frows;
+    std::vector<Q4SlabCopyOp> fops;
+    full.prepare_batch_tail(0, 0, 8, frows, fops, fst); // pins both slots (groups 0,1)
+    full.mark_batch_written(0, frows, fst);
+    full.release_batch_pins(0, frows);
+    fops.clear();
+    // New batch starts at group 4 (fresh): evicts both dirty groups -> flush ops before any store.
+    full.prepare_batch_tail(0, 16, 8, frows, fops, fst);
+    CHECK(fops.size() == 2 && fops[0].flush && fops[1].flush);
+    CHECK(full.pinned_count(0) == 2);
+    CHECK(full.slot_for_group(0, 4) == frows[0]);
+    CHECK(full.slot_for_group(0, 0) == -1 && full.slot_for_group(0, 1) == -1);
+    CHECK(full.is_dirty(0, frows[0]) == false);
+
+    // Invalid ranges fail closed.
+    CHECK(throws_containing([&] {
+        std::vector<int> rr; std::vector<Q4SlabCopyOp> oo; Q4SlabStats ss;
+        c2.release_batch_pins(0, r2);
+        c2.prepare_batch_tail(0, 0, 40, rr, oo, ss); // out of bounds (> 8 groups * 4)
+    }, "out of bounds"));
+}
+
 struct LinearKv {
     int max_seq = 0, hkv = 0;
     std::vector<int8_t> k, v;
@@ -338,11 +479,56 @@ void test_pack_fetch_unpack_roundtrip() {
     CHECK(std::memcmp(out2.vs.data(), linear.vs.data(), sc2 * sizeof(float)) == 0);
 }
 
+void test_cache_temp_pin_prefetch() {
+    Q4SlabBlockCache cache;
+    cache.init(/*num_layers=*/1, /*slots=*/4, /*groups=*/12);
+    Q4SlabStats st;
+    std::vector<Q4SlabCopyOp> ops;
+    const int tail = cache.prepare_tail(0, 0, /*fresh_group=*/true, ops, st);
+    CHECK(tail == 0 && ops.empty());
+
+    std::vector<int> groups((size_t)kQ4SlabSelGroups, -1);
+    groups[0] = 0;
+    groups[1] = 1;
+    groups[2] = 2;
+    groups[3] = 3;
+    std::vector<int> sel((size_t)kQ4SlabSelSlots, -1);
+    ops.clear();
+    cache.map_selected(0, groups.data(), kQ4SlabSelGroups, tail, ops, sel.data(), st);
+    CHECK(cache.slot_for_group(0, 1) >= 0 && cache.slot_for_group(0, 2) >= 0 &&
+          cache.slot_for_group(0, 3) >= 0);
+    const int s1 = cache.slot_for_group(0, 1);
+    const int s2 = cache.slot_for_group(0, 2);
+    const int s3 = cache.slot_for_group(0, 3);
+    const int pins[2] = {s1, s2};
+    CHECK(cache.pin_temp_slots(0, pins, 2) == 2);
+    // group 3 is the LRU evictable slot; group 4 must not evict the temp-pinned 1/2 or the tail.
+    groups.assign((size_t)kQ4SlabSelGroups, -1);
+    groups[0] = 4;
+    ops.clear();
+    cache.map_selected(0, groups.data(), kQ4SlabSelGroups, tail, ops, sel.data(), st);
+    CHECK(cache.slot_for_group(0, 1) == s1);
+    CHECK(cache.slot_for_group(0, 2) == s2);
+    CHECK(cache.slot_for_group(0, 3) == -1);
+    CHECK(cache.slot_for_group(0, 4) == s3);
+    cache.unpin_temp_slots(0, pins, 2);
+    // After unpinning, the LRU non-tail slot (group 1, s1) is the victim for group 5; group 4 stays.
+    groups.assign((size_t)kQ4SlabSelGroups, -1);
+    groups[0] = 5;
+    ops.clear();
+    cache.map_selected(0, groups.data(), kQ4SlabSelGroups, tail, ops, sel.data(), st);
+    CHECK(cache.slot_for_group(0, 1) == -1);
+    CHECK(cache.slot_for_group(0, 4) == s3);
+    CHECK(cache.slot_for_group(0, 5) == s1);
+}
+
 }  // namespace
 
 int main() {
     test_parse_and_guards();
     test_cache_lru_and_tail();
+    test_batch_tail_prepare_pin_and_release();
+    test_cache_temp_pin_prefetch();
     test_pack_fetch_unpack_roundtrip();
     std::printf("%s (%d checks, %d failed)\n", g_fail == 0 ? "ALL PASS" : "FAIL", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

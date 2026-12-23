@@ -143,7 +143,8 @@ TARGETS = [
     #       qwen4_qsa_sparse_attn_stage1_i8_slab,
     #       qwen4_qkv_gate_norm_rope_store_i8_v2_slab,
     #       qwen4_qkv_gate_norm_mrope_store_i8_v2_slab.
-    # DG2 (acm_g10) additionally compiles the T6/T14 SG8 kernels; DEV_EXPECTED_COUNTS is 174.
+    # DG2 (acm_g10) additionally compiles the T6/T14 SG8 kernels; DEV_EXPECTED_COUNTS is 176
+    # (+ batched exact-row GDN/router kernels).
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      156, True, None),
@@ -370,17 +371,21 @@ DEV_EXPECTED_COUNTS = {
     # acm_g10 builds qwen4_ops_decode128 without the upstream DECODE128_ONLY guard
     # at 128 GRF: the guarded module miscompiles natively on IGC 2.28 while the
     # unguarded build is bit-exact and keeps the DG2 SG8 dense/pack kernels at
-    # their designed 128-GRF occupancy (256 GRF slows them ~1.7x). Same 174-kernel
-    # set as qwen4_ops on acm_g10.
-    ("qwen4_ops", "acm_g10"): 174,
-    ("qwen4_ops_decode128", "acm_g10"): 174,
+    # their designed 128-GRF occupancy (256 GRF slows them ~1.7x). Same 179-kernel
+    # set as qwen4_ops on acm_g10 (174 + batched exact-row GDN/router kernels)
+    # + 2 DG2 SG8 wide exact XeBit4 dense kernels (XE_DENSE_WIDE_EXACT=1)
+    # + 1 DG2 wide exact BF16 GEMV kernel (qwen4_bf16_gemv_s8_wide, XE_BF16_GEMV_WIDE_EXACT=1).
+    ("qwen4_ops", "acm_g10"): 179,
+    ("qwen4_ops_decode128", "acm_g10"): 179,
     # T13/T15 DG2 W3A8 tile/pack variants (both GRF builds) + upstream v0.18 verify kernels
+    # + 5 DG2 SG8 wide-batch exact XeBit3 MoE kernels (qwen4_moe_x3_{plan,plan_wide16_fast,gu,dn,reduce}*)
     # + upstream NemotronH nh_moe_relu2_had128_actq8 (both GRF builds).
-    ("qwen4_moe_kernels", "acm_g10"): 92,
-    ("qwen4_moe_kernels_decode128", "acm_g10"): 81,
-    # T13/T14 DG2 HC traffic kernels + upstream m16/m32_n160 kernels.
-    ("qwen4_i8_tiers", "acm_g10"): 57,
-    ("qwen4_i8_tiers_decode128", "acm_g10"): 44,
+    ("qwen4_moe_kernels", "acm_g10"): 97,
+    ("qwen4_moe_kernels_decode128", "acm_g10"): 86,
+    # T13/T14 DG2 HC traffic kernels + upstream m16/m32_n160 kernels
+    # + 2 DG2 SG8 wide exact W8G32 HC kernels (down/up m16_wide, XE_HC_WIDE_EXACT=1).
+    ("qwen4_i8_tiers", "acm_g10"): 59,
+    ("qwen4_i8_tiers_decode128", "acm_g10"): 46,
 }
 
 import concurrent.futures

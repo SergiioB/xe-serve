@@ -134,6 +134,8 @@ struct Q4SlabLayerState {
     std::vector<int32_t> lru_prev;    // [num_slots] toward MRU (more recent), -1 = head
     std::vector<int32_t> lru_next;    // [num_slots] toward LRU (older), -1 = tail
     std::vector<uint8_t> in_lru;
+    std::vector<uint8_t> pinned;      // 1 = batch tail slot protected from eviction until layer end
+    std::vector<uint8_t> temp_pinned; // opt-in batch prefetch: slots read by the in-flight attention tile
     int lru_head = -1;
     int lru_tail = -1;
     std::vector<int32_t> free_slots;
@@ -158,6 +160,8 @@ public:
             st.lru_prev.assign((size_t)num_slots, -1);
             st.lru_next.assign((size_t)num_slots, -1);
             st.in_lru.assign((size_t)num_slots, 0);
+            st.pinned.assign((size_t)num_slots, 0);
+            st.temp_pinned.assign((size_t)num_slots, 0);
             st.lru_head = -1;
             st.lru_tail = -1;
             st.free_slots.clear();
@@ -177,6 +181,9 @@ public:
         std::fill(st.lru_prev.begin(), st.lru_prev.end(), -1);
         std::fill(st.lru_next.begin(), st.lru_next.end(), -1);
         std::fill(st.in_lru.begin(), st.in_lru.end(), 0);
+        std::fill(st.pinned.begin(), st.pinned.end(), 0);
+        if (st.temp_pinned.size() != (size_t)num_slots_) st.temp_pinned.assign((size_t)num_slots_, 0);
+        else std::fill(st.temp_pinned.begin(), st.temp_pinned.end(), 0);
         st.lru_head = -1;
         st.lru_tail = -1;
         st.free_slots.clear();
@@ -220,6 +227,140 @@ public:
     int tail_group(int layer) const {
         check_layer(layer);
         return layers_[(size_t)layer].tail_group;
+    }
+
+    int pinned_count(int layer) const {
+        check_layer(layer);
+        int n = 0;
+        for (uint8_t p : layers_[(size_t)layer].pinned) n += (p != 0);
+        return n;
+    }
+
+    // Prepare every slab block touched by a contiguous batch [pos0, pos0+n_tokens) for one layer.
+    // The first block may contain already-written tokens before pos0: reuse it if resident,
+    // otherwise fetch it from the cold store. Every subsequent group starts at a 4-token boundary
+    // inside the batch and must be fresh (fail closed if already mapped). All touched slots are
+    // pinned until release_batch_pins() so per-row selected-group fetches cannot evict them.
+    void prepare_batch_tail(int layer, int pos0, int n_tokens, std::vector<int>& row_slots,
+                            std::vector<Q4SlabCopyOp>& ops, Q4SlabStats& stats) {
+        check_layer(layer);
+        if (pos0 < 0 || n_tokens <= 0) {
+            throw std::invalid_argument("Q4SlabBlockCache::prepare_batch_tail: invalid token range");
+        }
+        const int g0 = pos0 / kQ4SlabBlockTokens;
+        const int g1 = (pos0 + n_tokens - 1) / kQ4SlabBlockTokens;
+        if (g0 < 0 || g1 >= num_groups_) {
+            throw std::out_of_range("Q4SlabBlockCache::prepare_batch_tail: group out of bounds");
+        }
+        auto& st = layers_[(size_t)layer];
+        if (pinned_count(layer) != 0) {
+            throw std::logic_error("Q4SlabBlockCache::prepare_batch_tail: batch tail already pinned");
+        }
+        std::fill(st.temp_pinned.begin(), st.temp_pinned.end(), 0);
+        const int ng = g1 - g0 + 1;
+        std::vector<int> group_slot_range((size_t)ng, -1);
+        for (int g = g0; g <= g1; ++g) {
+            const bool partial_existing = (g == g0) && ((pos0 & (kQ4SlabBlockTokens - 1)) != 0);
+            int slot = st.group_slot[(size_t)g];
+            if (partial_existing) {
+                if (slot >= 0) {
+                    ++stats.tail_hits;
+                } else {
+                    ++stats.tail_misses;
+                    slot = alloc_slot(layer, -1, ops, stats);
+                    st.group_slot[(size_t)g] = slot;
+                    st.slot_group[(size_t)slot] = g;
+                    st.dirty[(size_t)slot] = 0;
+                    ops.push_back({slot, g, false});
+                    ++stats.fetches;
+                }
+            } else {
+                if (slot >= 0) {
+                    throw std::runtime_error("Fail-closed: KV slab batch fresh group " + std::to_string(g) +
+                                             " is already mapped at slot " + std::to_string(slot));
+                }
+                slot = alloc_slot(layer, -1, ops, stats);
+                st.group_slot[(size_t)g] = slot;
+                st.slot_group[(size_t)slot] = g;
+                st.dirty[(size_t)slot] = 0;
+            }
+            if (slot < 0 || st.pinned[(size_t)slot]) {
+                throw std::logic_error("Q4SlabBlockCache::prepare_batch_tail: pin state mismatch");
+            }
+            st.pinned[(size_t)slot] = 1;
+            group_slot_range[(size_t)(g - g0)] = slot;
+            touch(layer, slot);
+        }
+        st.tail_slot = group_slot_range.back();
+        st.tail_group = g1;
+        row_slots.resize((size_t)n_tokens);
+        for (int m = 0; m < n_tokens; ++m) {
+            const int g = (pos0 + m) / kQ4SlabBlockTokens;
+            row_slots[(size_t)m] = group_slot_range[(size_t)(g - g0)];
+        }
+    }
+
+    // Mark every token row written by the batch store kernel dirty on its group slot.
+    void mark_batch_written(int layer, const std::vector<int>& row_slots, Q4SlabStats& stats) {
+        check_layer(layer);
+        if (row_slots.empty()) {
+            throw std::invalid_argument("Q4SlabBlockCache::mark_batch_written: empty row slots");
+        }
+        auto& st = layers_[(size_t)layer];
+        for (int slot : row_slots) {
+            check_slot(slot);
+            if (st.slot_group[(size_t)slot] < 0) {
+                throw std::logic_error("Q4SlabBlockCache::mark_batch_written: slot is free");
+            }
+            st.dirty[(size_t)slot] = 1;
+            ++stats.tail_writes;
+        }
+        const int last = row_slots.back();
+        st.tail_slot = last;
+        st.tail_group = st.slot_group[(size_t)last];
+    }
+
+    // Release the batch tail pins after the layer's slab attention has read them.
+    void release_batch_pins(int layer, const std::vector<int>& row_slots) {
+        check_layer(layer);
+        auto& st = layers_[(size_t)layer];
+        for (int slot : row_slots) {
+            check_slot(slot);
+            st.pinned[(size_t)slot] = 0;
+        }
+    }
+
+    // Opt-in batch suffix prefetch: temporarily mark the slots referenced by the in-flight attention
+    // tile so the host can map/BCS-prefetch the next tile into other slots while that tile runs.
+    // Returns the number of newly protected slots (slots already tail-pinned are not counted).
+    int pin_temp_slots(int layer, const int* slots, int count) {
+        check_layer(layer);
+        if (!slots || count < 0) throw std::invalid_argument("Q4SlabBlockCache::pin_temp_slots: bad arguments");
+        auto& st = layers_[(size_t)layer];
+        int extra = 0;
+        for (int i = 0; i < count; ++i) {
+            const int s = slots[i];
+            if (s < 0) continue;
+            check_slot(s);
+            if (st.slot_group[(size_t)s] < 0 || st.pinned[(size_t)s]) continue;
+            if (!st.temp_pinned[(size_t)s]) {
+                st.temp_pinned[(size_t)s] = 1;
+                ++extra;
+            }
+        }
+        return extra;
+    }
+
+    void unpin_temp_slots(int layer, const int* slots, int count) {
+        check_layer(layer);
+        if (!slots || count < 0) throw std::invalid_argument("Q4SlabBlockCache::unpin_temp_slots: bad arguments");
+        auto& st = layers_[(size_t)layer];
+        for (int i = 0; i < count; ++i) {
+            const int s = slots[i];
+            if (s < 0) continue;
+            check_slot(s);
+            st.temp_pinned[(size_t)s] = 0;
+        }
     }
 
     // Prepare the slab slot that will receive the current decode position.
@@ -392,7 +533,9 @@ private:
         }
         // Evict the least recently used slot that is not pinned.
         int victim = st.lru_tail;
-        while (victim >= 0 && victim == pinned_slot) victim = st.lru_prev[(size_t)victim];
+        while (victim >= 0 && (victim == pinned_slot || st.pinned[(size_t)victim] ||
+                               st.temp_pinned[(size_t)victim]))
+            victim = st.lru_prev[(size_t)victim];
         if (victim < 0) {
             throw std::runtime_error("Fail-closed: KV slab cache has no evictable slot (capacity " +
                                      std::to_string(num_slots_) + " blocks); sparse decode needs >= 513 slots");
