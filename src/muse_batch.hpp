@@ -9,10 +9,12 @@
 #include "lineage_prefix_cache.hpp"
 #include "muse_batch_vision.hpp"
 #include "muse_glimmer_model.hpp"
+#include "muse_ram_cache.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <climits>
+#include <concepts>
 #include <condition_variable>
 #include <deque>
 #include <cstdio>
@@ -143,12 +145,20 @@ struct Job {
     bool prefill_done = false;
     LineageBreakpoints bp{};
     vector<int> committed_tokens;
+    vector<MuseImageTag> image_tags;
+    shared_ptr<const MuseSlotSnapshot> cache_donor;
+    int cache_donor_len = 0;
+    shared_ptr<MuseSlotSnapshot> parked_snap;
+    int slice_tokens = 0;
+    Clock::time_point slice_start{};
     bool encoding() const { return req.muse_vision && req.muse_vision->pending(); }
     // Hint for scheduling only. The prefix cache still validates the actual restore.
     int admission_reuse = 0;
     int next = 0, pos = 0;
     Clock::time_point start, decode;
-    Job(const GenerateRequest &r, int k) : req(r), sampler(r.sampling, r.prompt_ids), backoff(config(k)) {}
+    Job(const GenerateRequest &r, int k) : req(r), sampler(r.sampling, r.prompt_ids), backoff(config(k)) {
+        if (r.muse_vision) image_tags = r.muse_vision->image_tags;
+    }
     int depth(int active, int K, bool adaptive) const {
         if (K <= 0) return 0;
         int cap = K;
@@ -222,30 +232,87 @@ struct PrefixCacheOptions {
     uint64_t total_budget_bytes = 0; // total host-RAM checkpoint budget across all slots
     int think_open_id = -1;
 };
+struct RamBatchConfig {
+    MuseRamPrefixCache* ram_cache = nullptr;
+    bool enable_parking = false;
+    int think_open_id = -1;
+    int park_slice_tokens = 128;
+    double park_slice_ms = 3000.0;
+    size_t max_queue = 64;
+    uint64_t (*avail_mem_fn)() = &mem_available_bytes;
+};
+template <class Device>
+concept HasMuseRamOps = requires(Device& m, int slot, int pos,
+                                 std::vector<int32_t> toks,
+                                 std::vector<MuseImageTag> tags,
+                                 const MuseSlotSnapshot& snap,
+                                 uint64_t* bytes, std::string* why) {
+    m.set_slot_position(slot, pos);
+    { m.estimate_slot_snapshot_bytes(pos) } -> std::convertible_to<size_t>;
+    { m.capture_slot_snapshot(slot, pos, std::move(toks), std::move(tags), &snap, pos, bytes) }
+        -> std::same_as<std::shared_ptr<MuseSlotSnapshot>>;
+    { m.restore_slot_snapshot(slot, snap, pos, pos, bytes, why) } -> std::convertible_to<bool>;
+};
+template <class Device>
+concept HasDFlashTargetPrefill = requires(Device& m, Model::Span sp, const std::vector<int32_t>& ids,
+                                          int total, std::vector<MuseGlimmerTopKRow>& rows,
+                                          const MuseGlimmerVisionContext* vis, bool cap_full, int df_target) {
+    m.prefill_batch(sp, ids, total, rows, vis, cap_full, df_target);
+};
+inline bool muse_pos_cuts_image(const std::vector<MuseImageTag>& tags, int pos) {
+    for (const auto& t : tags) {
+        if (t.prompt_pos < pos && pos < t.prompt_pos + t.num_tokens) return true;
+    }
+    return false;
+}
+inline int muse_next_breakpoint(const LineageBreakpoints& bp, int pos, int prompt_len) {
+    int best = 0;
+    auto consider = [&](int p) {
+        if (p > pos && p < prompt_len && (best == 0 || p < best)) best = p;
+    };
+    consider(bp.system_pos);
+    consider(bp.history_think_pos);
+    consider(bp.pre_think_pos);
+    return best;
+}
 // The caller owns the server lifetime. All HTTP workers finish before serve returns.
 template<class Device, class Serve, class Events = NoEvents>
 int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
         int K, bool adaptive, Serve&& serve, const Events& events = {},
-        const PrefixCacheOptions& pc_opt = {}) {
+        const PrefixCacheOptions& pc_opt = {},
+        const RamBatchConfig& ram_cfg = {}) {
     if (cfg.max_concurrent < 2 || cfg.max_concurrent > 32 || K < 0 || K > 15 ||
         (adaptive && K == 0) || (!adaptive && K > 0 && (1 + K) * cfg.max_concurrent > 64))
         throw invalid_argument("invalid Muse slot or draft budget");
     const int n_slots = cfg.max_concurrent;
-    const bool zc_pc = pc_opt.enabled && model.kv_zc_enabled();
-    const bool lineage_pc = pc_opt.enabled && !model.kv_zc_enabled();
-    const size_t max_pending = size_t(max(16, n_slots * 2));
+    const bool zc_pc = (pc_opt.enabled || (ram_cfg.ram_cache && ram_cfg.ram_cache->enabled())) && model.kv_zc_enabled();
+    const bool ram_cache_on = HasMuseRamOps<Device> && !zc_pc && ram_cfg.ram_cache != nullptr && ram_cfg.ram_cache->enabled();
+    const bool parking_on = HasMuseRamOps<Device> && !zc_pc && ram_cfg.enable_parking;
+    const bool lineage_pc = !zc_pc && !ram_cache_on && !parking_on && pc_opt.enabled;
+    const bool track_ram_tokens = ram_cache_on || parking_on;
+    const size_t max_pending = parking_on ? max<size_t>(16, ram_cfg.max_queue) : size_t(max(16, n_slots * 2));
     const uint64_t per_slot_budget = lineage_pc ? (pc_opt.total_budget_bytes / uint64_t(n_slots)) : 0;
     vector<LineagePrefixCache<Model::StagePrefixSnap>> slot_pc;
     slot_pc.reserve((size_t)n_slots);
     for (int s = 0; s < n_slots; ++s) {
         slot_pc.emplace_back(lineage_pc, per_slot_budget);
     }
+    struct SlotMeta {
+        bool valid = false;
+        uint64_t lru_tick = 0;
+        vector<int32_t> tokens;
+        vector<MuseImageTag> image_tags;
+    };
     mutex mu;
     condition_variable wake;
     deque<shared_ptr<Job>> pending;
     bool done = false;
     thread gpu([&] {
         vector<shared_ptr<Job>> slots(n_slots);
+        vector<SlotMeta> meta((size_t)n_slots);
+        deque<shared_ptr<Job>> parked;
+        uint64_t slot_tick = 0;
+        bool prefer_parked = true;
 
         auto complete = [&](int i, const char* err = nullptr) {
             auto j = slots[i];
@@ -269,10 +336,213 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
             done = true;
             for (auto& job : slots)
                 if (job) job->finish(message);
+            for (auto& pj : parked) {
+                pj->parked_snap.reset();
+                pj->cache_donor.reset();
+                pj->finish(message);
+            }
+            parked.clear();
             for (auto& j : pending) j->finish(message);
             pending.clear();
         };
-        auto send = [&](int i, int token) {
+        auto capture_to_cache = [&](int slot_idx, Job& j, int len) {
+            if constexpr (HasMuseRamOps<Device>) {
+                if (!ram_cache_on || len <= 0) return;
+                if ((int)j.committed_tokens.size() < len) return;
+                const size_t est = model.estimate_slot_snapshot_bytes(len);
+                if (est > ram_cfg.ram_cache->budget_bytes()) return;
+                vector<int32_t> toks(j.committed_tokens.begin(), j.committed_tokens.begin() + len);
+                auto tags = muse_slice_image_tags(j.image_tags, len);
+                if (ram_cfg.ram_cache->contains_exact(toks, tags)) return;
+                const MuseSlotSnapshot* donor = j.cache_donor.get();
+                int donor_common = j.cache_donor_len;
+                shared_ptr<const MuseSlotSnapshot> cache_donor_hold;
+                auto [cd, cc] = ram_cfg.ram_cache->find_donor(toks, tags);
+                if (cd && cc > donor_common) {
+                    cache_donor_hold = std::move(cd);
+                    donor = cache_donor_hold.get();
+                    donor_common = cc;
+                }
+                uint64_t d2h_b = 0;
+                auto snap = model.capture_slot_snapshot(slot_idx, len, std::move(toks), std::move(tags),
+                                                        donor, donor_common, &d2h_b);
+                ram_cfg.ram_cache->stats().d2h_bytes += d2h_b;
+                if (ram_cfg.ram_cache->insert(snap)) {
+                    j.cache_donor = snap;
+                    j.cache_donor_len = len;
+                }
+            }
+        };
+        auto park_slot = [&](int slot_idx) -> bool {
+            if constexpr (HasMuseRamOps<Device>) {
+                if (!parking_on || !slots[slot_idx]) return false;
+                auto& j = *slots[slot_idx];
+                if (!j.prefill_done || j.pos <= 0 || (int)j.committed_tokens.size() < j.pos) return false;
+                const size_t est = model.estimate_slot_snapshot_bytes(j.pos);
+                if (ram_cache_on) ram_cfg.ram_cache->evict_for_headroom(est, ram_cfg.avail_mem_fn);
+                const uint64_t avail = ram_cfg.avail_mem_fn ? ram_cfg.avail_mem_fn() : 0;
+                const uint64_t floor_b = ram_cfg.ram_cache ? ram_cfg.ram_cache->safety_floor_bytes() : kMuseRamSafetyFloorBytes;
+                if (avail > 0 && (avail < est || avail - est < floor_b)) return false;
+
+                vector<int32_t> toks(j.committed_tokens.begin(), j.committed_tokens.begin() + j.pos);
+                auto tags = muse_slice_image_tags(j.image_tags, j.pos);
+                const MuseSlotSnapshot* donor = j.cache_donor.get();
+                int donor_common = j.cache_donor_len;
+                shared_ptr<const MuseSlotSnapshot> cache_donor_hold;
+                if (ram_cache_on) {
+                    auto [cd, cc] = ram_cfg.ram_cache->find_donor(toks, tags);
+                    if (cd && cc > donor_common) {
+                        cache_donor_hold = std::move(cd);
+                        donor = cache_donor_hold.get();
+                        donor_common = cc;
+                    }
+                }
+                uint64_t d2h_b = 0;
+                j.parked_snap = model.capture_slot_snapshot(slot_idx, j.pos, std::move(toks), std::move(tags),
+                                                            donor, donor_common, &d2h_b);
+                j.cache_donor = j.parked_snap;
+                j.cache_donor_len = j.pos;
+                if (ram_cfg.ram_cache) {
+                    ram_cfg.ram_cache->stats().parks += 1;
+                    ram_cfg.ram_cache->stats().d2h_bytes += d2h_b;
+                }
+                meta[(size_t)slot_idx].valid = false;
+                parked.push_back(exchange(slots[slot_idx], nullptr));
+                return true;
+            }
+            return false;
+        };
+        auto unpark_into = [&](int slot_idx, shared_ptr<Job> j) {
+            if constexpr (HasMuseRamOps<Device>) {
+                uint64_t h2d_b = 0;
+                string why;
+                if (!j->parked_snap || !model.restore_slot_snapshot(slot_idx, *j->parked_snap, j->pos, 0, &h2d_b, &why)) {
+                    j->parked_snap.reset();
+                    j->cache_donor.reset();
+                    j->finish(why.empty() ? "parked session restore failed" : why.c_str());
+                    return;
+                }
+                if (ram_cfg.ram_cache) {
+                    ram_cfg.ram_cache->stats().unparks += 1;
+                    ram_cfg.ram_cache->stats().h2d_bytes += h2d_b;
+                }
+                if (parked.empty() && pending.empty()) {
+                    j->cache_donor.reset();
+                    j->cache_donor_len = 0;
+                }
+                j->parked_snap.reset();
+                j->slice_tokens = 0;
+                j->slice_start = events.window_now();
+                meta[(size_t)slot_idx].valid = false;
+                slots[slot_idx] = std::move(j);
+            }
+        };
+        auto pick_lru_free_slot = [&]() -> int {
+            int best = -1;
+            for (int s = 0; s < n_slots; ++s) {
+                if (slots[s]) continue;
+                if (!meta[(size_t)s].valid) return s;
+                if (best < 0 || meta[(size_t)s].lru_tick < meta[(size_t)best].lru_tick) best = s;
+            }
+            return best;
+        };
+        auto admit_ram_job = [&](shared_ptr<Job> j) {
+            if constexpr (!HasMuseRamOps<Device>) {
+                int s = pick_lru_free_slot();
+                slots[s] = std::move(j);
+                return;
+            } else {
+                if (!ram_cache_on) {
+                    int s = pick_lru_free_slot();
+                    if (parking_on) model.set_slot_position(s, 0);
+                    meta[(size_t)s].valid = false;
+                    j->slice_tokens = 0;
+                    j->slice_start = events.window_now();
+                    slots[s] = std::move(j);
+                    return;
+                }
+                const auto& p = j->req.prompt_ids;
+                vector<int32_t> p32(p.begin(), p.end());
+                int best_live_slot = -1;
+                int best_live_len = 0;
+                for (int s = 0; s < n_slots; ++s) {
+                    if (slots[s] || !meta[(size_t)s].valid || meta[(size_t)s].tokens.empty()) continue;
+                    if ((int)meta[(size_t)s].tokens.size() >= (int)p32.size()) continue;
+                    const int c = muse_prefix_lcp(meta[(size_t)s].tokens, meta[(size_t)s].image_tags, p32, j->image_tags,
+                                                  (int)meta[(size_t)s].tokens.size());
+                    if (c == (int)meta[(size_t)s].tokens.size() && c > best_live_len) {
+                        best_live_len = c;
+                        best_live_slot = s;
+                    }
+                }
+                auto [ram_snap, ram_len] = ram_cfg.ram_cache->find_best(p32, j->image_tags, K > 0);
+                int chosen = -1;
+                if (best_live_len >= ram_len && best_live_len > 0) {
+                    chosen = best_live_slot;
+                    model.set_slot_position(chosen, best_live_len);
+                    j->pos = best_live_len;
+                    j->stats.cached_tokens = best_live_len;
+                    j->stats.prefix_result = PrefixCacheResult::Live;
+                    j->committed_tokens.assign(p32.begin(), p32.begin() + best_live_len);
+                    auto [cd, cc] = ram_cfg.ram_cache->find_donor(j->committed_tokens,
+                                                                  muse_slice_image_tags(j->image_tags, best_live_len));
+                    if (cd) {
+                        j->cache_donor = std::move(cd);
+                        j->cache_donor_len = cc;
+                    }
+                    ram_cfg.ram_cache->stats().hits_live += 1;
+                    ram_cfg.ram_cache->stats().saved_tokens += (uint64_t)best_live_len;
+                } else if (ram_snap && ram_len > 0) {
+                    int skip_global = 0;
+                    for (int s = 0; s < n_slots; ++s) {
+                        if (slots[s] || !meta[(size_t)s].valid) continue;
+                        const int sg = muse_prefix_lcp(meta[(size_t)s].tokens, meta[(size_t)s].image_tags,
+                                                       ram_snap->tokens, ram_snap->image_tags, ram_len);
+                        if (sg > skip_global) {
+                            skip_global = sg;
+                            chosen = s;
+                        }
+                    }
+                    if (chosen < 0) chosen = pick_lru_free_slot();
+                    uint64_t h2d_b = 0;
+                    string why;
+                    if (model.restore_slot_snapshot(chosen, *ram_snap, ram_len, skip_global, &h2d_b, &why)) {
+                        j->pos = ram_len;
+                        j->stats.cached_tokens = ram_len;
+                        j->stats.prefix_result = PrefixCacheResult::Snapshot;
+                        j->committed_tokens.assign(p32.begin(), p32.begin() + ram_len);
+                        j->cache_donor = ram_snap;
+                        j->cache_donor_len = ram_len;
+                        ram_cfg.ram_cache->stats().hits_ram += 1;
+                        ram_cfg.ram_cache->stats().saved_tokens += (uint64_t)ram_len;
+                        ram_cfg.ram_cache->stats().h2d_bytes += h2d_b;
+                    } else {
+                        model.set_slot_position(chosen, 0);
+                        j->pos = 0;
+                        j->stats.prefix_result = PrefixCacheResult::Miss;
+                        ram_cfg.ram_cache->stats().misses += 1;
+                    }
+                } else {
+                    chosen = pick_lru_free_slot();
+                    model.set_slot_position(chosen, 0);
+                    j->pos = 0;
+                    j->stats.prefix_result = PrefixCacheResult::Miss;
+                    ram_cfg.ram_cache->stats().misses += 1;
+                }
+                if (j->pos > 0 && j->req.muse_vision) {
+                    j->req.muse_vision->skip_before(j->pos);
+                }
+                j->bp = plan_lineage_breakpoints(p, j->pos, j->req.system_prefix_tokens, ram_cfg.think_open_id, true);
+                if (muse_pos_cuts_image(j->image_tags, j->bp.system_pos)) j->bp.system_pos = 0;
+                if (muse_pos_cuts_image(j->image_tags, j->bp.history_think_pos)) j->bp.history_think_pos = 0;
+                if (muse_pos_cuts_image(j->image_tags, j->bp.pre_think_pos)) j->bp.pre_think_pos = 0;
+                j->slice_tokens = 0;
+                j->slice_start = events.window_now();
+                meta[(size_t)chosen].valid = false;
+                slots[chosen] = std::move(j);
+            }
+        };
+        auto send = [&](int i, int token, shared_ptr<Job>* completed_clean = nullptr) {
             Job &j = *slots[i];
             auto &r = j.req;
             if (!j.stats.completion_tokens) {
@@ -288,11 +558,13 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
             }
             j.output_ready.notify_one();
             if (stop || j.cancelled) {
+                if (stop && !j.cancelled && completed_clean) *completed_clean = slots[i];
                 complete(i);
                 return;
             }
             if (j.stats.completion_tokens >= r.max_tokens || j.pos >= cfg.max_seq) {
                 j.stats.finish_reason = "length";
+                if (completed_clean) *completed_clean = slots[i];
                 complete(i);
             }
         };
@@ -300,41 +572,143 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
         bool gave_priority = false;
         DecodeWindow window;
         for (;;) {
+            if (parking_on) {
+                for (auto it = parked.begin(); it != parked.end();) {
+                    if ((*it)->cancelled) {
+                        auto pj = std::move(*it);
+                        it = parked.erase(it);
+                        pj->parked_snap.reset();
+                        pj->cache_donor.reset();
+                        pj->finish();
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            auto next_writable_parked = [&]() -> deque<shared_ptr<Job>>::iterator {
+                for (auto it = parked.begin(); it != parked.end(); ++it) {
+                    if ((*it)->writable()) return it;
+                }
+                return parked.end();
+            };
+            vector<shared_ptr<Job>> ram_to_admit;
             {
                 unique_lock lock(mu);
-                if (none_of(begin(slots), end(slots), [](const auto &j) { return bool(j); }))
-                    wake.wait(lock, [&] { return done || !pending.empty(); });
+                if (none_of(begin(slots), end(slots), [](const auto &j) { return bool(j); }) &&
+                    (!parking_on || next_writable_parked() == parked.end())) {
+                    wake.wait(lock, [&] {
+                        if (done || !pending.empty()) return true;
+                        for (const auto& pj : parked) {
+                            if (pj->cancelled || pj->writable()) return true;
+                        }
+                        return false;
+                    });
+                }
                 if (done) {
                     fail_all("scheduler stopped");
                     break;
                 }
-                while (!pending.empty()) {
-                    const auto& next_req = pending.front()->req;
-                    int best = -1;
-                    int best_hit = -1;
-                    int best_held = INT_MAX;
-                    const bool has_vis = !next_req.images.empty();
-                    for (int l = 0; l < cfg.max_concurrent; l++) {
-                        if (slots[l]) continue;
-                        if (!lineage_pc) {
-                            best = l;
-                            break;
-                        }
-                        const int hit = has_vis ? 0 : slot_pc[(size_t)l].reusable_len(next_req.prompt_ids);
-                        const int held = slot_pc[(size_t)l].held_tokens();
-                        if (best < 0 || hit > best_hit || (hit == best_hit && held < best_held)) {
-                            best = l;
-                            best_hit = hit;
-                            best_held = held;
+                if (ram_cache_on || parking_on) {
+                    int free_cnt = 0;
+                    for (int l = 0; l < n_slots; ++l) if (!slots[l]) ++free_cnt;
+                    int want_pending = 0;
+                    int wp_cnt = 0;
+                    for (const auto& pj : parked) if (!pj->cancelled && pj->writable()) ++wp_cnt;
+                    if (wp_cnt == 0) {
+                        want_pending = min(free_cnt, (int)pending.size());
+                    } else if (!pending.empty() && free_cnt > 0) {
+                        int rem = free_cnt, p_avail = (int)pending.size(), w_avail = wp_cnt;
+                        bool turn_parked = prefer_parked;
+                        while (rem > 0 && (p_avail > 0 || w_avail > 0)) {
+                            if (turn_parked && w_avail > 0) { --w_avail; --rem; }
+                            else if (p_avail > 0) { ++want_pending; --p_avail; --rem; }
+                            else { --w_avail; --rem; }
+                            turn_parked = !turn_parked;
                         }
                     }
-                    if (best < 0) break;
-                    slots[best] = pending.front();
-                    slots[best]->admission_reuse = max(0, best_hit);
-                    pending.pop_front();
+                    for (int k = 0; k < want_pending; ++k) {
+                        ram_to_admit.push_back(std::move(pending.front()));
+                        pending.pop_front();
+                    }
+                } else {
+                    while (!pending.empty()) {
+                        const auto& next_req = pending.front()->req;
+                        int best = -1;
+                        int best_hit = -1;
+                        int best_held = INT_MAX;
+                        const bool has_vis = !next_req.images.empty();
+                        for (int l = 0; l < n_slots; l++) {
+                            if (slots[l]) continue;
+                            if (!lineage_pc) {
+                                best = l;
+                                break;
+                            }
+                            const int hit = has_vis ? 0 : slot_pc[(size_t)l].reusable_len(next_req.prompt_ids);
+                            const int held = slot_pc[(size_t)l].held_tokens();
+                            if (best < 0 || hit > best_hit || (hit == best_hit && held < best_held)) {
+                                best = l;
+                                best_hit = hit;
+                                best_held = held;
+                            }
+                        }
+                        if (best < 0) break;
+                        slots[best] = pending.front();
+                        slots[best]->admission_reuse = max(0, best_hit);
+                        pending.pop_front();
+                    }
                 }
             }
             try {
+                if (ram_cache_on || parking_on) {
+                    size_t admit_idx = 0;
+                    while (true) {
+                        int free_s = pick_lru_free_slot();
+                        if (free_s < 0) break;
+                        auto pit = next_writable_parked();
+                        const bool has_p = (pit != parked.end());
+                        const bool has_n = (admit_idx < ram_to_admit.size());
+                        if (!has_p && !has_n) break;
+                        if (has_p && (!has_n || prefer_parked)) {
+                            auto pj = std::move(*pit);
+                            parked.erase(pit);
+                            unpark_into(free_s, std::move(pj));
+                            prefer_parked = false;
+                        } else {
+                            admit_ram_job(std::move(ram_to_admit[admit_idx++]));
+                            prefer_parked = true;
+                        }
+                    }
+                    if (admit_idx < ram_to_admit.size()) {
+                        lock_guard lock(mu);
+                        for (size_t k = ram_to_admit.size(); k-- > admit_idx;) pending.push_front(std::move(ram_to_admit[k]));
+                    }
+                    if (parking_on) {
+                        bool has_waiter = (next_writable_parked() != parked.end());
+                        if (!has_waiter) {
+                            lock_guard lock(mu);
+                            has_waiter = !pending.empty();
+                        }
+                        if (has_waiter && pick_lru_free_slot() < 0) {
+                            int stalled_victim = -1, slice_victim = -1;
+                            double best_age_ms = -1.0;
+                            const auto now = events.window_now();
+                            for (int s = 0; s < n_slots; ++s) {
+                                if (!slots[s] || !slots[s]->prefill_done) continue;
+                                auto& j = *slots[s];
+                                if (!j.writable()) { stalled_victim = s; break; }
+                                const double age_ms = chrono::duration<double, milli>(now - j.slice_start).count();
+                                const bool slice_due = (j.slice_tokens >= ram_cfg.park_slice_tokens) ||
+                                                       (j.slice_tokens > 0 && age_ms >= ram_cfg.park_slice_ms);
+                                if (slice_due && age_ms > best_age_ms) {
+                                    best_age_ms = age_ms;
+                                    slice_victim = s;
+                                }
+                            }
+                            const int victim = (stalled_victim >= 0) ? stalled_victim : slice_victim;
+                            if (victim >= 0 && park_slot(victim)) continue;
+                        }
+                    }
+                }
                 vector<Model::Span> spans;
                 vector<int> input;
                 vector<MuseGlimmerTopKRow> rows;
@@ -350,12 +724,13 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         continue;
                     auto &j = *slots[i];
                     if (j.cancelled) {
+                        meta[(size_t)i].valid = false;
                         complete(i);
                         continue;
                     }
                     if (j.pos < (int)j.req.prompt_ids.size()) {
                         const int size = int(j.req.prompt_ids.size());
-                        const int reused = j.pc_checked ? 0 : j.admission_reuse;
+                        const int reused = j.pc_checked ? 0 : max(j.admission_reuse, j.stats.cached_tokens);
                         backlog += size - max(j.pos, reused);
                         if (pre < 0)
                             pre = i;
@@ -454,13 +829,20 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             else if (j.bp.pre_think_pos > j.pos && j.bp.pre_think_pos <= j.pos + n)
                                 next_bp = j.bp.pre_think_pos;
                             if (next_bp > 0) n = next_bp - j.pos;
+                        } else if (ram_cache_on) {
+                            next_bp = muse_next_breakpoint(j.bp, j.pos, (int)r.prompt_ids.size());
+                            if (next_bp > 0 && j.pos + n > next_bp) n = next_bp - j.pos;
                         }
                         const int upcoming_bp = (j.bp.system_pos > j.pos) ? j.bp.system_pos
                                               : (j.bp.history_think_pos > j.pos) ? j.bp.history_think_pos
                                               : (j.bp.pre_think_pos > j.pos) ? j.bp.pre_think_pos : 0;
                         const bool need_df_full = (upcoming_bp > 0) && (j.pos + n > upcoming_bp - 4096);
                         vector<int> ids(r.prompt_ids.begin() + j.pos, r.prompt_ids.begin() + j.pos + n);
-                        if (need_df_full) {
+                        if constexpr (HasDFlashTargetPrefill<Device>) {
+                            model.prefill_batch({pre, j.pos, n}, ids, r.prompt_ids.size(), rows,
+                                                r.muse_vision ? &r.muse_vision->context : nullptr,
+                                                need_df_full && j.pc_active, ram_cache_on ? upcoming_bp : -1);
+                        } else if (need_df_full) {
                             model.prefill_batch({pre, j.pos, n}, ids, r.prompt_ids.size(), rows,
                                                 r.muse_vision ? &r.muse_vision->context : nullptr, true);
                         } else {
@@ -469,12 +851,17 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         }
                         j.pos += n;
                         j.stats.prefill_tokens += n;
+                        if (track_ram_tokens) {
+                            j.committed_tokens.insert(j.committed_tokens.end(), ids.begin(), ids.end());
+                        }
                         if (next_bp > 0 && j.pc_active) {
                             auto snap = model.capture_slot_prefix_snapshot(pre);
                             const uint64_t sb = snap.bytes();
                             slot_pc[(size_t)pre].record_checkpoint(
                                 vector<int>(r.prompt_ids.begin(), r.prompt_ids.begin() + j.pos),
                                 K > 0, sb, move(snap));
+                        } else if (next_bp > 0 && ram_cache_on) {
+                            capture_to_cache(pre, j, j.pos);
                         }
                     }
                     bool last = j.pos == (int)r.prompt_ids.size();
@@ -501,18 +888,30 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     if (!gave_priority)
                         cursor = last || (!pressure && !decoding.empty()) ? (pre + 1) % n_slots : pre;
                     if (last) {
+                        j.prefill_done = true;
+                        j.slice_tokens = 0;
+                        j.slice_start = now;
                         if (j.pc_active) {
                             j.committed_tokens = r.prompt_ids;
-                            j.prefill_done = true;
                             if (j.bp.capture_prompt_end) {
                                 auto snap = model.capture_slot_prefix_snapshot(pre);
                                 const uint64_t sb = snap.bytes();
                                 slot_pc[(size_t)pre].record_checkpoint(j.committed_tokens, K > 0, sb, move(snap));
                             }
+                        } else if (ram_cache_on && j.bp.capture_prompt_end) {
+                            capture_to_cache(pre, j, j.pos);
                         }
                         if (r.muse_vision) r.muse_vision->release();
                         const auto &row = rows.at(0);
-                        send(pre, j.sampler.sample_from_topk(row.val, row.idx, row.count, r.sampling));
+                        shared_ptr<Job> done_job;
+                        send(pre, j.sampler.sample_from_topk(row.val, row.idx, row.count, r.sampling), &done_job);
+                        if (ram_cache_on && done_job) {
+                            meta[(size_t)pre].tokens = done_job->committed_tokens;
+                            meta[(size_t)pre].image_tags = muse_slice_image_tags(done_job->image_tags, done_job->pos);
+                            meta[(size_t)pre].valid = true;
+                            meta[(size_t)pre].lru_tick = ++slot_tick;
+                            capture_to_cache(pre, *done_job, done_job->pos);
+                        }
                         // send may have completed the job and released the borrowed request.
                         if (pre == short_job && slots[pre])
                             window.short_ready(backlog - n, slots[pre]->req.max_tokens - 1, now);
@@ -523,6 +922,9 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     unique_lock lock(mu);
                     wake.wait(lock, [&] {
                         if (done) return true;
+                        for (const auto& pj : parked) {
+                            if (pj->cancelled || pj->writable()) return true;
+                        }
                         for (int l = 0; l < cfg.max_concurrent; ++l) {
                             if (!slots[l]) {
                                 if (!pending.empty()) return true;
@@ -569,12 +971,14 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     model.layout(spans);
                     model.forward_topk(input, 0, nullptr, true, rows);
                     vector<int> counts;
+                    vector<pair<int, shared_ptr<Job>>> clean_finished;
                     int off = 0;
                     for (auto span : spans) {
                         const int i = span.slot;
                         auto &j = *slots[i];
                         const auto &r = j.req;
                         const auto &sp = r.sampling;
+                        const int anchor_tok = j.next;
                         int k = span.rows - 1, accepted = 0, bonus = -1;
                         for (; accepted < k; accepted++) {
                             const auto &row = rows.at(off + accepted);
@@ -600,20 +1004,40 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         if (count < 1 || count > span.rows)
                             throw runtime_error("invalid commit");
                         counts.push_back(count);
+                        if (track_ram_tokens) {
+                            j.committed_tokens.push_back(anchor_tok);
+                            for (int t = 1; t < count; ++t) j.committed_tokens.push_back(j.drafts[(size_t)(t - 1)]);
+                        }
                         j.stats.spec_drafted += k;
                         j.stats.spec_accepted += accepted;
                         j.stats.spec_rounds += k > 0;
                         j.stats.spec_batched_steps += k > 0 && proposals.size() > 1;
                         j.pos += count;
+                        j.slice_tokens += count;
                         off += span.rows;
+                        shared_ptr<Job> done_job;
                         for (int t = 0; t < count && slots[i]; t++) {
                             int token = t < accepted ? j.drafts[t] : bonus;
-                            send(i, token);
+                            send(i, token, &done_job);
                         }
-                        // Never retain an ended or disconnected request's assistant history.
-                        if (!slots[i]) counts.back() = 0;
+                        // Never retain an ended or disconnected request's assistant history unless RAM cache is enabled.
+                        if (!slots[i]) {
+                            if (ram_cache_on && done_job) {
+                                clean_finished.emplace_back(i, std::move(done_job));
+                            } else {
+                                counts.back() = 0;
+                                meta[(size_t)i].valid = false;
+                            }
+                        }
                     }
                     model.commit_batch(counts);
+                    for (auto& [slot_idx, fj] : clean_finished) {
+                        meta[(size_t)slot_idx].tokens = fj->committed_tokens;
+                        meta[(size_t)slot_idx].image_tags = muse_slice_image_tags(fj->image_tags, fj->pos);
+                        meta[(size_t)slot_idx].valid = true;
+                        meta[(size_t)slot_idx].lru_tick = ++slot_tick;
+                        capture_to_cache(slot_idx, *fj, fj->pos);
+                    }
                     size_t start = 0;
                     for (size_t n = 0; n < spans.size(); ++n) {
                         auto& job = slots[spans[n].slot];

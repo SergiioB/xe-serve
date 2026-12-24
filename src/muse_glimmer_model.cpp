@@ -4040,8 +4040,8 @@ MuseGlimmerModel::MuseGlimmerModel(const std::string& model_dir, const MuseGlimm
     d.model_dir = model_dir;
     d.slots = opt_.batch_slots;
     if (d.slots < 1 || d.slots > Impl::kMaxBatchSlots ||
-        (d.slots > 1 && (opt_.tp_size != 1 || opt_.layer_begin != 0 || le_ != cfg_.num_hidden_layers)))
-        throw std::invalid_argument("batching requires a single full GPU model and 2..32 slots");
+        (d.slots > 1 && ((opt_.tp_size != 1 && opt_.tp_size != 2) || opt_.layer_begin != 0 || le_ != cfg_.num_hidden_layers)))
+        throw std::invalid_argument("batching requires a full GPU model (1x GPU or TP=2) and 2..32 slots");
     d.positions.assign((size_t)d.slots, 0);
     d.df_positions.assign((size_t)d.slots, 0);
     d.lb = lb_;
@@ -4112,8 +4112,8 @@ MuseGlimmerModel::MuseGlimmerModel(L0Runtime& rt, const std::string& model_dir, 
     d.model_dir = model_dir;
     d.slots = opt_.batch_slots;
     if (d.slots < 1 || d.slots > Impl::kMaxBatchSlots ||
-        (d.slots > 1 && (opt_.tp_size != 1 || opt_.layer_begin != 0 || le_ != cfg_.num_hidden_layers)))
-        throw std::invalid_argument("batching requires a single full GPU model and 2..32 slots");
+        (d.slots > 1 && ((opt_.tp_size != 1 && opt_.tp_size != 2) || opt_.layer_begin != 0 || le_ != cfg_.num_hidden_layers)))
+        throw std::invalid_argument("batching requires a full GPU model (1x GPU or TP=2) and 2..32 slots");
     d.positions.assign((size_t)d.slots, 0);
     d.df_positions.assign((size_t)d.slots, 0);
     d.lb = lb_;
@@ -4345,15 +4345,407 @@ void MuseGlimmerModel::reset_slot_kv(int slot) {
     d.df_positions[(size_t)slot] = 0;
 }
 
-void MuseGlimmerModel::prefill_batch(Span part, const std::vector<int32_t>& ids, int total,
-                                      std::vector<MuseGlimmerTopKRow>& rows,
-                                      const MuseGlimmerVisionContext* vision,
-                                      bool capture_dflash_full) {
-    auto& d = *impl_;
+void MuseGlimmerModel::validate_prefill_batch(Span part, const std::vector<int32_t>& ids, int total) const {
+    const auto& d = *impl_;
     if (part.slot < 0 || part.slot >= d.slots || part.rows <= 0 || part.rows > chunk_limit() ||
         ids.size() != size_t(part.rows) || total > opt_.max_seq_len || part.position < 0 ||
         part.position > total - part.rows || (part.position && part.position != d.positions[part.slot]))
         throw std::invalid_argument("invalid batched prefill");
+}
+
+void MuseGlimmerModel::finish_prefill_batch(Span part, int total, bool capture_dflash_full, int dflash_target_pos) {
+    auto& d = *impl_;
+    const int end = part.position + part.rows;
+    d.last.clear();
+    if (d.df.loaded) {
+        int from = capture_dflash_full ? part.position : std::max(part.position, total - d.df.cfg.sliding_window);
+        if (dflash_target_pos > 0 && dflash_target_pos < total && end <= dflash_target_pos) {
+            from = std::min(from, std::max(part.position, dflash_target_pos - d.df.cfg.sliding_window));
+        }
+        if (from < end) d.dflash_ingest_last(from, end - from, from - part.position, part.slot);
+        if (capture_dflash_full || end == total || (dflash_target_pos > 0 && end == dflash_target_pos)) {
+            d.df_positions[(size_t)part.slot] = end;
+        }
+    }
+    d.positions[part.slot] = end;
+}
+
+void MuseGlimmerModel::sync_device() {
+    if (rt_) rt_->sync();
+}
+
+void MuseGlimmerModel::set_slot_position(int slot, int pos) {
+    auto& d = *impl_;
+    if (slot < 0 || slot >= d.slots || pos < 0 || pos > opt_.max_seq_len)
+        throw std::invalid_argument("MuseGlimmer: invalid set_slot_position");
+    d.positions[(size_t)slot] = pos;
+}
+
+int MuseGlimmerModel::dflash_sliding_window() const {
+    const auto& d = *impl_;
+    return d.df.loaded ? d.df.cfg.sliding_window : 0;
+}
+
+size_t MuseGlimmerModel::estimate_slot_rank_bytes(int len) const {
+    const auto& d = *impl_;
+    if (len <= 0) return 0;
+    const size_t kv_dim = (size_t)d.hkv_local * (size_t)cfg_.head_dim;
+    size_t global_pos_b = 0;
+    size_t swa_layers = 0;
+    for (const auto& lw : d.layers) {
+        if (lw.is_global) {
+            global_pos_b += lw.kv_q4
+                ? (2 * (kv_dim / 2) + 4 * (kv_dim / 32) * sizeof(uint16_t))
+                : (2 * kv_dim * sizeof(uint16_t));
+        } else {
+            ++swa_layers;
+        }
+    }
+    const size_t swa_valid = (size_t)std::min(len, cfg_.sliding_window);
+    const size_t swa_b = swa_layers * 2 * swa_valid * kv_dim * sizeof(uint16_t);
+    size_t df_b = 0;
+    if (d.df.loaded) {
+        const size_t df_valid = (size_t)std::min(len, d.df.cfg.sliding_window);
+        const size_t df_row_b = (size_t)d.df.hkv_local * (size_t)d.df.cfg.head_dim * sizeof(uint16_t);
+        df_b = d.df.layers.size() * 2 * df_valid * df_row_b;
+    }
+    return (size_t)len * global_pos_b + swa_b + df_b;
+}
+
+MuseRankSlotSnap MuseGlimmerModel::capture_slot_rank(int slot, int len,
+                                                     const MuseRankSlotSnap* donor,
+                                                     int donor_common,
+                                                     uint64_t* out_d2h_bytes) {
+    auto& d = *impl_;
+    if (slot < 0 || slot >= d.slots || len <= 0 || len > opt_.max_seq_len)
+        throw std::invalid_argument("MuseGlimmer: invalid capture_slot_rank arguments");
+    if (d.zc) throw std::logic_error("MuseGlimmer: RAM slot snapshot unavailable with ZC paged KV");
+    rt_->sync();
+
+    MuseRankSlotSnap out;
+    out.lb = lb_;
+    out.le = le_;
+    out.tp_rank = opt_.tp_rank;
+    out.tp_size = opt_.tp_size;
+    out.has_dflash = d.df.loaded;
+
+    const size_t kv_dim = (size_t)d.hkv_local * (size_t)cfg_.head_dim;
+    size_t global_pos_b = 0;
+    size_t swa_layers = 0;
+    for (const auto& lw : d.layers) {
+        if (lw.is_global) {
+            global_pos_b += lw.kv_q4
+                ? (2 * (kv_dim / 2) + 4 * (kv_dim / 32) * sizeof(uint16_t))
+                : (2 * kv_dim * sizeof(uint16_t));
+        } else {
+            ++swa_layers;
+        }
+    }
+
+    const bool donor_ok = donor && donor->lb == lb_ && donor->le == le_ &&
+                          donor->tp_rank == opt_.tp_rank && donor->tp_size == opt_.tp_size;
+
+    std::vector<std::shared_ptr<MuseGlobalBlock>> fresh_blocks;
+    const int n_blocks = (len + kMuseRamBlockTokens - 1) / kMuseRamBlockTokens;
+    out.blocks.reserve((size_t)n_blocks);
+    for (int bi = 0; bi < n_blocks; ++bi) {
+        const int r0 = bi * kMuseRamBlockTokens;
+        const int r1 = std::min(r0 + kMuseRamBlockTokens, len);
+        const int rows = r1 - r0;
+        if (donor_ok && rows == kMuseRamBlockTokens && r1 <= donor_common &&
+            (size_t)bi < donor->blocks.size() && donor->blocks[(size_t)bi] &&
+            donor->blocks[(size_t)bi]->row0 == r0 &&
+            donor->blocks[(size_t)bi]->rows == kMuseRamBlockTokens) {
+            out.blocks.push_back(donor->blocks[(size_t)bi]);
+            continue;
+        }
+        auto blk = std::make_shared<MuseGlobalBlock>();
+        blk->row0 = r0;
+        blk->rows = rows;
+        blk->data.resize((size_t)rows * global_pos_b);
+        fresh_blocks.push_back(blk);
+        out.blocks.push_back(blk);
+    }
+
+    const int swa_valid = std::min(len, cfg_.sliding_window);
+    const int swa_lo = len - swa_valid;
+    const size_t swa_row_b = kv_dim * sizeof(uint16_t);
+    const int df_valid = d.df.loaded ? std::min(len, d.df.cfg.sliding_window) : 0;
+    const int df_lo = len - df_valid;
+    const size_t df_row_b = d.df.loaded
+                                ? ((size_t)d.df.hkv_local * (size_t)d.df.cfg.head_dim * sizeof(uint16_t))
+                                : 0;
+
+    out.rings.cur_pos = len;
+    out.rings.swa_lo = swa_lo;
+    out.rings.swa_valid = swa_valid;
+    out.rings.df_lo = df_lo;
+    out.rings.df_valid = df_valid;
+    const size_t ring_bytes = swa_layers * 2 * (size_t)swa_valid * swa_row_b +
+                              (d.df.loaded ? d.df.layers.size() * 2 * (size_t)df_valid * df_row_b : 0);
+    out.rings.data.resize(ring_bytes);
+
+    uint64_t d2h_total = 0;
+    {
+        L0Runtime::DmaUnwindGuard guard(*rt_);
+        for (auto& blk : fresh_blocks) {
+            const int r0 = blk->row0;
+            const int rows = blk->rows;
+            uint8_t* dst = blk->data.data();
+            size_t off = 0;
+            for (const auto& lw : d.layers) {
+                if (!lw.is_global) continue;
+                const size_t slot_elems = (size_t)slot * (size_t)lw.kv_cap * kv_dim;
+                if (!lw.kv_q4) {
+                    const size_t row_b = kv_dim * sizeof(uint16_t);
+                    const size_t seg_b = (size_t)rows * row_b;
+                    const uint8_t* kb = static_cast<const uint8_t*>(lw.k_cache) + slot_elems * sizeof(uint16_t);
+                    const uint8_t* vb = static_cast<const uint8_t*>(lw.v_cache) + slot_elems * sizeof(uint16_t);
+                    rt_->d2h(dst + off, kb + (size_t)r0 * row_b, seg_b); off += seg_b;
+                    rt_->d2h(dst + off, vb + (size_t)r0 * row_b, seg_b); off += seg_b;
+                } else {
+                    const size_t q4_row_b = kv_dim / 2;
+                    const size_t sc_row_b = (kv_dim / 32) * sizeof(uint16_t);
+                    const size_t q4_seg_b = (size_t)rows * q4_row_b;
+                    const size_t sc_seg_b = (size_t)rows * sc_row_b;
+                    const uint8_t* kb  = static_cast<const uint8_t*>(lw.k_cache) + slot_elems / 2;
+                    const uint8_t* vb  = static_cast<const uint8_t*>(lw.v_cache) + slot_elems / 2;
+                    const uint8_t* ksb = static_cast<const uint8_t*>(lw.k_sc)    + (slot_elems / 32) * sizeof(uint16_t);
+                    const uint8_t* kob = static_cast<const uint8_t*>(lw.k_off)   + (slot_elems / 32) * sizeof(uint16_t);
+                    const uint8_t* vsb = static_cast<const uint8_t*>(lw.v_sc)    + (slot_elems / 32) * sizeof(uint16_t);
+                    const uint8_t* vob = static_cast<const uint8_t*>(lw.v_off)   + (slot_elems / 32) * sizeof(uint16_t);
+                    rt_->d2h(dst + off, kb  + (size_t)r0 * q4_row_b, q4_seg_b); off += q4_seg_b;
+                    rt_->d2h(dst + off, vb  + (size_t)r0 * q4_row_b, q4_seg_b); off += q4_seg_b;
+                    rt_->d2h(dst + off, ksb + (size_t)r0 * sc_row_b, sc_seg_b); off += sc_seg_b;
+                    rt_->d2h(dst + off, kob + (size_t)r0 * sc_row_b, sc_seg_b); off += sc_seg_b;
+                    rt_->d2h(dst + off, vsb + (size_t)r0 * sc_row_b, sc_seg_b); off += sc_seg_b;
+                    rt_->d2h(dst + off, vob + (size_t)r0 * sc_row_b, sc_seg_b); off += sc_seg_b;
+                }
+            }
+            d2h_total += off;
+        }
+        uint8_t* rdst = out.rings.data.data();
+        size_t roff = 0;
+        for (const auto& lw : d.layers) {
+            if (lw.is_global) continue;
+            const size_t slot_off_b = (size_t)slot * (size_t)lw.kv_cap * swa_row_b;
+            const uint8_t* kb = static_cast<const uint8_t*>(lw.k_cache) + slot_off_b;
+            const uint8_t* vb = static_cast<const uint8_t*>(lw.v_cache) + slot_off_b;
+            uint8_t* kdst = rdst + roff;
+            uint8_t* vdst = kdst + (size_t)swa_valid * swa_row_b;
+            int done = 0;
+            while (done < swa_valid) {
+                const int rpos = (swa_lo + done) % lw.ring_cap;
+                const int seg = std::min(swa_valid - done, lw.ring_cap - rpos);
+                const size_t seg_b = (size_t)seg * swa_row_b;
+                rt_->d2h(kdst + (size_t)done * swa_row_b, kb + (size_t)rpos * swa_row_b, seg_b);
+                rt_->d2h(vdst + (size_t)done * swa_row_b, vb + (size_t)rpos * swa_row_b, seg_b);
+                done += seg;
+            }
+            roff += 2 * (size_t)swa_valid * swa_row_b;
+        }
+        if (d.df.loaded && df_valid > 0) {
+            for (size_t l = 0; l < d.df.layers.size(); ++l) {
+                const auto& dl = d.df.layers[l];
+                const uint8_t* kb = static_cast<const uint8_t*>(d.ring(dl.k_cache, slot));
+                const uint8_t* vb = static_cast<const uint8_t*>(d.ring(dl.v_cache, slot));
+                uint8_t* kdst = rdst + roff;
+                uint8_t* vdst = kdst + (size_t)df_valid * df_row_b;
+                int done = 0;
+                while (done < df_valid) {
+                    const int rpos = (df_lo + done) % d.df.ring_cap;
+                    const int seg = std::min(df_valid - done, d.df.ring_cap - rpos);
+                    const size_t seg_b = (size_t)seg * df_row_b;
+                    rt_->d2h(kdst + (size_t)done * df_row_b, kb + (size_t)rpos * df_row_b, seg_b);
+                    rt_->d2h(vdst + (size_t)done * df_row_b, vb + (size_t)rpos * df_row_b, seg_b);
+                    done += seg;
+                }
+                roff += 2 * (size_t)df_valid * df_row_b;
+            }
+        }
+        d2h_total += roff;
+        rt_->sync();
+    }
+
+    for (auto& blk : fresh_blocks) {
+        blk->checksum = muse_ram_checksum(blk->data.data(), blk->data.size());
+    }
+    out.rings.checksum = muse_ram_checksum(out.rings.data.data(), out.rings.data.size());
+    if (out_d2h_bytes) *out_d2h_bytes = d2h_total;
+    return out;
+}
+
+bool MuseGlimmerModel::restore_slot_rank(int slot, const MuseRankSlotSnap& snap, int restore_len,
+                                         int skip_global_prefix,
+                                         uint64_t* out_h2d_bytes,
+                                         std::string* out_why) {
+    auto fail = [&](const char* why) {
+        if (out_why) *out_why = why;
+        return false;
+    };
+    auto& d = *impl_;
+    if (d.zc) return fail("zc_unsupported");
+    if (slot < 0 || slot >= d.slots || restore_len <= 0 || restore_len > opt_.max_seq_len)
+        return fail("invalid_range");
+    if (snap.lb != lb_ || snap.le != le_ || snap.tp_rank != opt_.tp_rank || snap.tp_size != opt_.tp_size)
+        return fail("rank_mismatch");
+    if (d.df.loaded && !snap.has_dflash) return fail("missing_dflash");
+    if (snap.rings.cur_pos < restore_len) return fail("ring_short");
+
+    const int need_swa_lo = std::max(0, restore_len - cfg_.sliding_window);
+    if (snap.rings.swa_lo > need_swa_lo) return fail("swa_window");
+    const int need_df_lo = d.df.loaded ? std::max(0, restore_len - d.df.cfg.sliding_window) : 0;
+    if (d.df.loaded && snap.rings.df_lo > need_df_lo) return fail("df_window");
+
+    const size_t kv_dim = (size_t)d.hkv_local * (size_t)cfg_.head_dim;
+    size_t global_pos_b = 0;
+    size_t swa_layers = 0;
+    for (const auto& lw : d.layers) {
+        if (lw.is_global) {
+            global_pos_b += lw.kv_q4
+                ? (2 * (kv_dim / 2) + 4 * (kv_dim / 32) * sizeof(uint16_t))
+                : (2 * kv_dim * sizeof(uint16_t));
+        } else {
+            ++swa_layers;
+        }
+    }
+    const size_t swa_row_b = kv_dim * sizeof(uint16_t);
+    const size_t df_row_b = d.df.loaded
+                                ? ((size_t)d.df.hkv_local * (size_t)d.df.cfg.head_dim * sizeof(uint16_t))
+                                : 0;
+    const size_t exp_ring_b = swa_layers * 2 * (size_t)snap.rings.swa_valid * swa_row_b +
+                              (snap.has_dflash && d.df.loaded
+                                   ? d.df.layers.size() * 2 * (size_t)snap.rings.df_valid * df_row_b
+                                   : 0);
+    if (snap.rings.data.size() != exp_ring_b) return fail("ring_size");
+    if (muse_ram_checksum(snap.rings.data.data(), snap.rings.data.size()) != snap.rings.checksum)
+        return fail("ring_checksum");
+
+    int next_row = 0;
+    const int skip_g = std::clamp(skip_global_prefix, 0, restore_len);
+    for (const auto& blk : snap.blocks) {
+        if (!blk || blk->row0 != next_row || blk->rows <= 0) return fail("block_layout");
+        if (blk->data.size() != (size_t)blk->rows * global_pos_b) return fail("block_size");
+        if (blk->row0 < restore_len && blk->row0 + blk->rows > skip_g) {
+            if (muse_ram_checksum(blk->data.data(), blk->data.size()) != blk->checksum)
+                return fail("block_checksum");
+        }
+        next_row += blk->rows;
+    }
+    if (next_row < restore_len) return fail("block_coverage");
+
+    uint64_t h2d_total = 0;
+    {
+        L0Runtime::DmaUnwindGuard guard(*rt_);
+        for (const auto& blk : snap.blocks) {
+            if (blk->row0 >= restore_len) break;
+            const int sub_lo = std::max(blk->row0, skip_g);
+            const int sub_hi = std::min(blk->row0 + blk->rows, restore_len);
+            if (sub_lo >= sub_hi) continue;
+            const int sub_off = sub_lo - blk->row0;
+            const int sub_rows = sub_hi - sub_lo;
+            const uint8_t* src = blk->data.data();
+            size_t plane_off = 0;
+            for (const auto& lw : d.layers) {
+                if (!lw.is_global) continue;
+                const size_t slot_elems = (size_t)slot * (size_t)lw.kv_cap * kv_dim;
+                if (!lw.kv_q4) {
+                    const size_t row_b = kv_dim * sizeof(uint16_t);
+                    const size_t seg_b = (size_t)sub_rows * row_b;
+                    const size_t blk_plane_b = (size_t)blk->rows * row_b;
+                    uint8_t* kb = static_cast<uint8_t*>(lw.k_cache) + slot_elems * sizeof(uint16_t);
+                    uint8_t* vb = static_cast<uint8_t*>(lw.v_cache) + slot_elems * sizeof(uint16_t);
+                    rt_->h2d(kb + (size_t)sub_lo * row_b, src + plane_off + (size_t)sub_off * row_b, seg_b); // h2d-batch-synced
+                    plane_off += blk_plane_b;
+                    rt_->h2d(vb + (size_t)sub_lo * row_b, src + plane_off + (size_t)sub_off * row_b, seg_b); // h2d-batch-synced
+                    plane_off += blk_plane_b;
+                    h2d_total += 2 * seg_b;
+                } else {
+                    const size_t q4_row_b = kv_dim / 2;
+                    const size_t sc_row_b = (kv_dim / 32) * sizeof(uint16_t);
+                    const size_t q4_seg_b = (size_t)sub_rows * q4_row_b;
+                    const size_t sc_seg_b = (size_t)sub_rows * sc_row_b;
+                    const size_t q4_blk_b = (size_t)blk->rows * q4_row_b;
+                    const size_t sc_blk_b = (size_t)blk->rows * sc_row_b;
+                    uint8_t* kb  = static_cast<uint8_t*>(lw.k_cache) + slot_elems / 2;
+                    uint8_t* vb  = static_cast<uint8_t*>(lw.v_cache) + slot_elems / 2;
+                    uint8_t* ksb = static_cast<uint8_t*>(lw.k_sc)    + (slot_elems / 32) * sizeof(uint16_t);
+                    uint8_t* kob = static_cast<uint8_t*>(lw.k_off)   + (slot_elems / 32) * sizeof(uint16_t);
+                    uint8_t* vsb = static_cast<uint8_t*>(lw.v_sc)    + (slot_elems / 32) * sizeof(uint16_t);
+                    uint8_t* vob = static_cast<uint8_t*>(lw.v_off)   + (slot_elems / 32) * sizeof(uint16_t);
+                    rt_->h2d(kb  + (size_t)sub_lo * q4_row_b, src + plane_off + (size_t)sub_off * q4_row_b, q4_seg_b); plane_off += q4_blk_b; // h2d-batch-synced
+                    rt_->h2d(vb  + (size_t)sub_lo * q4_row_b, src + plane_off + (size_t)sub_off * q4_row_b, q4_seg_b); plane_off += q4_blk_b; // h2d-batch-synced
+                    rt_->h2d(ksb + (size_t)sub_lo * sc_row_b, src + plane_off + (size_t)sub_off * sc_row_b, sc_seg_b); plane_off += sc_blk_b; // h2d-batch-synced
+                    rt_->h2d(kob + (size_t)sub_lo * sc_row_b, src + plane_off + (size_t)sub_off * sc_row_b, sc_seg_b); plane_off += sc_blk_b; // h2d-batch-synced
+                    rt_->h2d(vsb + (size_t)sub_lo * sc_row_b, src + plane_off + (size_t)sub_off * sc_row_b, sc_seg_b); plane_off += sc_blk_b; // h2d-batch-synced
+                    rt_->h2d(vob + (size_t)sub_lo * sc_row_b, src + plane_off + (size_t)sub_off * sc_row_b, sc_seg_b); plane_off += sc_blk_b; // h2d-batch-synced
+                    h2d_total += 2 * q4_seg_b + 4 * sc_seg_b;
+                }
+            }
+        }
+        const uint8_t* rsrc = snap.rings.data.data();
+        size_t roff = 0;
+        const int r_swa_lo = std::max(snap.rings.swa_lo, need_swa_lo);
+        const int r_swa_rows = restore_len - r_swa_lo;
+        const int r_swa_src_off = r_swa_lo - snap.rings.swa_lo;
+        for (const auto& lw : d.layers) {
+            if (lw.is_global) continue;
+            const size_t slot_off_b = (size_t)slot * (size_t)lw.kv_cap * swa_row_b;
+            uint8_t* kb = static_cast<uint8_t*>(lw.k_cache) + slot_off_b;
+            uint8_t* vb = static_cast<uint8_t*>(lw.v_cache) + slot_off_b;
+            const uint8_t* ksrc = rsrc + roff + (size_t)r_swa_src_off * swa_row_b;
+            const uint8_t* vsrc = rsrc + roff + (size_t)(snap.rings.swa_valid + r_swa_src_off) * swa_row_b;
+            int done = 0;
+            while (done < r_swa_rows) {
+                const int rpos = (r_swa_lo + done) % lw.ring_cap;
+                const int seg = std::min(r_swa_rows - done, lw.ring_cap - rpos);
+                const size_t seg_b = (size_t)seg * swa_row_b;
+                rt_->h2d(kb + (size_t)rpos * swa_row_b, ksrc + (size_t)done * swa_row_b, seg_b); // h2d-batch-synced
+                rt_->h2d(vb + (size_t)rpos * swa_row_b, vsrc + (size_t)done * swa_row_b, seg_b); // h2d-batch-synced
+                done += seg;
+            }
+            h2d_total += 2 * (size_t)r_swa_rows * swa_row_b;
+            roff += 2 * (size_t)snap.rings.swa_valid * swa_row_b;
+        }
+        if (d.df.loaded && snap.has_dflash) {
+            const int r_df_lo = std::max(snap.rings.df_lo, need_df_lo);
+            const int r_df_rows = restore_len - r_df_lo;
+            const int r_df_src_off = r_df_lo - snap.rings.df_lo;
+            for (size_t l = 0; l < d.df.layers.size(); ++l) {
+                const auto& dl = d.df.layers[l];
+                uint8_t* kb = static_cast<uint8_t*>(d.ring(dl.k_cache, slot));
+                uint8_t* vb = static_cast<uint8_t*>(d.ring(dl.v_cache, slot));
+                const uint8_t* ksrc = rsrc + roff + (size_t)r_df_src_off * df_row_b;
+                const uint8_t* vsrc = rsrc + roff + (size_t)(snap.rings.df_valid + r_df_src_off) * df_row_b;
+                int done = 0;
+                while (done < r_df_rows) {
+                    const int rpos = (r_df_lo + done) % d.df.ring_cap;
+                    const int seg = std::min(r_df_rows - done, d.df.ring_cap - rpos);
+                    const size_t seg_b = (size_t)seg * df_row_b;
+                    rt_->h2d(kb + (size_t)rpos * df_row_b, ksrc + (size_t)done * df_row_b, seg_b); // h2d-batch-synced
+                    rt_->h2d(vb + (size_t)rpos * df_row_b, vsrc + (size_t)done * df_row_b, seg_b); // h2d-batch-synced
+                    done += seg;
+                }
+                h2d_total += 2 * (size_t)r_df_rows * df_row_b;
+                roff += 2 * (size_t)snap.rings.df_valid * df_row_b;
+            }
+            d.df_positions[(size_t)slot] = restore_len;
+        }
+        rt_->sync();
+    }
+
+    d.positions[(size_t)slot] = restore_len;
+    if (out_h2d_bytes) *out_h2d_bytes = h2d_total;
+    return true;
+}
+
+void MuseGlimmerModel::prefill_batch(Span part, const std::vector<int32_t>& ids, int total,
+                                      std::vector<MuseGlimmerTopKRow>& rows,
+                                      const MuseGlimmerVisionContext* vision,
+                                      bool capture_dflash_full,
+                                      int dflash_target_pos) {
+    validate_prefill_batch(part, ids, total);
+    auto& d = *impl_;
     const int end = part.position + part.rows;
     if (d.zc) d.zc->prepare_slot_write(part.slot, part.position, end);
     layout({part});
@@ -4367,18 +4759,11 @@ void MuseGlimmerModel::prefill_batch(Span part, const std::vector<int32_t>& ids,
         // Guard only if h_tok_ring wasn't initialized for any reason.
         if (d.h_tok_ring == nullptr || part.rows > d.h_tok_ring_stride) rt_->sync();
     }
-    d.last.clear();
-    if (d.df.loaded) {
-        const int from = capture_dflash_full ? part.position : std::max(part.position, total - d.df.cfg.sliding_window);
-        if (from < end) d.dflash_ingest_last(from, end - from, from - part.position, part.slot);
-        if (capture_dflash_full || end == total) d.df_positions[(size_t)part.slot] = end;
-    }
-    d.positions[part.slot] = end;
+    finish_prefill_batch(part, total, capture_dflash_full, dflash_target_pos);
 }
 
-void MuseGlimmerModel::propose_batch(const std::vector<Proposal>& jobs) {
-    if (jobs.empty()) return;
-    auto& d = *impl_;
+int MuseGlimmerModel::validate_propose_batch(const std::vector<Proposal>& jobs) const {
+    const auto& d = *impl_;
     int total = 0;
     uint64_t seen = 0;
     const int blk = d.df.loaded ? d.df.cfg.block_size : 16;
@@ -4392,7 +4777,36 @@ void MuseGlimmerModel::propose_batch(const std::vector<Proposal>& jobs) {
         seen |= 1ULL << slot;
         total += n;
     }
+    return total;
+}
+
+void MuseGlimmerModel::propose_batch_shard(const std::vector<Proposal>& jobs, int total_rows,
+                                           std::vector<MuseGlimmerTopKRow>& out_unary,
+                                           std::vector<uint16_t>& out_sel_h) {
+    impl_->dflash_propose_shard(0, 0, total_rows - int(jobs.size()), out_unary, out_sel_h, jobs);
+}
+
+void MuseGlimmerModel::finish_batch_selector(const std::vector<Proposal>& jobs,
+                                             const std::vector<MuseGlimmerTopKRow>& merged_unary,
+                                             const std::vector<uint16_t>& sel_h) {
+    auto& d = *impl_;
     const int rank = d.df.cfg.selector_rank;
+    int off = 0;
+    for (const auto& job : jobs) {
+        const int k = job.span.rows - 1;
+        int got = d.dflash_finish_selector(job.anchor, k,
+            std::span(merged_unary).subspan(off, k),
+            std::span(sel_h).subspan(size_t(off) * rank, size_t(k) * rank),
+            *job.drafts, job.sampling, job.sampler, job.ids, job.probs);
+        if (got != k) throw std::logic_error("unexpected proposal length");
+        off += k;
+    }
+}
+
+void MuseGlimmerModel::propose_batch(const std::vector<Proposal>& jobs) {
+    if (jobs.empty()) return;
+    (void)validate_propose_batch(jobs);
+    const int blk = impl_->df.loaded ? impl_->df.cfg.block_size : 16;
     std::vector<MuseGlimmerTopKRow> unary;
     std::vector<uint16_t> hidden;
     size_t i = 0;
@@ -4404,17 +4818,8 @@ void MuseGlimmerModel::propose_batch(const std::vector<Proposal>& jobs) {
             ++j;
         }
         auto chunk = std::span<const Proposal>(jobs).subspan(i, j - i);
-        d.dflash_propose_shard(0, 0, chunk_rows - (int)chunk.size(), unary, hidden, chunk);
-        int off = 0;
-        for (const auto& job : chunk) {
-            const int k = job.span.rows - 1;
-            int got = d.dflash_finish_selector(job.anchor, k,
-                std::span(unary).subspan(off, k),
-                std::span(hidden).subspan(size_t(off) * rank, size_t(k) * rank),
-                *job.drafts, job.sampling, job.sampler, job.ids, job.probs);
-            if (got != k) throw std::logic_error("unexpected proposal length");
-            off += k;
-        }
+        impl_->dflash_propose_shard(0, 0, chunk_rows - (int)chunk.size(), unary, hidden, chunk);
+        finish_batch_selector(std::vector<Proposal>(chunk.begin(), chunk.end()), unary, hidden);
         i = j;
     }
 }
@@ -5340,18 +5745,19 @@ void MuseGlimmerPipeline::forward_argmax_rows(const std::vector<int32_t>& tokens
 }
 
 void MuseGlimmerPipeline::forward_topk(const std::vector<int32_t>& tokens, int pos, bool all_rows,
-                                       std::vector<MuseGlimmerTopKRow>& out_rows) {
+                                       std::vector<MuseGlimmerTopKRow>& out_rows,
+                                       const MuseGlimmerVisionContext* vision) {
     if (tp_mode_) {
         std::vector<MuseGlimmerTopKRow> r0, r1;
         tp_parallel(
-            [&] { stages_[0]->forward_topk(tokens, pos, nullptr, all_rows, r0); },
-            [&] { stages_[1]->forward_topk(tokens, pos, nullptr, all_rows, r1); });
+            [&] { stages_[0]->forward_topk(tokens, pos, nullptr, all_rows, r0, vision); },
+            [&] { stages_[1]->forward_topk(tokens, pos, nullptr, all_rows, r1, vision); });
         out_rows.resize(r0.size());
         for (size_t i = 0; i < r0.size(); ++i) out_rows[i] = merge_tp2_topk_row(r0[i], r1[i]);
         return;
     }
     if (stages_.size() == 1) {
-        stages_[0]->forward_topk(tokens, pos, nullptr, all_rows, out_rows);
+        stages_[0]->forward_topk(tokens, pos, nullptr, all_rows, out_rows, vision);
         return;
     }
     const size_t elems = tokens.size() * (size_t)config().hidden_size;
@@ -5361,10 +5767,219 @@ void MuseGlimmerPipeline::forward_topk(const std::vector<int32_t>& tokens, int p
     io.hidden_pinned = static_cast<uint16_t*>(decode_pinned_[0]);
     io.hidden_pinned_elems = decode_pinned_elems_;
     for (size_t s = 0; s + 1 < stages_.size(); ++s) {
-        (void)stages_[s]->forward_stage(tokens, pos, &io, nullptr, false, true, nullptr);
+        (void)stages_[s]->forward_stage(tokens, pos, &io, nullptr, false, true, nullptr, (s == 0) ? vision : nullptr);
     }
-    stages_.back()->forward_topk(tokens, pos, &io, all_rows, out_rows);
+    stages_.back()->forward_topk(tokens, pos, &io, all_rows, out_rows, nullptr);
     last_pp_taps_ = std::move(io.taps_host);
+}
+
+int MuseGlimmerPipeline::chunk_limit() const { return stages_.at(0)->chunk_limit(); }
+int MuseGlimmerPipeline::slot_pos(int slot) const { return stages_.at(0)->slot_pos(slot); }
+void MuseGlimmerPipeline::reset_slot_kv(int slot) {
+    for (auto& st : stages_) st->reset_slot_kv(slot);
+}
+bool MuseGlimmerPipeline::kv_zc_enabled() const { return stages_.at(0)->kv_zc_enabled(); }
+size_t MuseGlimmerPipeline::zc_try_attach_prefix(int slot, const std::vector<int32_t>& prompt_tokens, int sys_prefix_tokens) {
+    if (!tp_mode_) return stages_.at(0)->zc_try_attach_prefix(slot, prompt_tokens, sys_prefix_tokens);
+    size_t h0 = 0, h1 = 0;
+    tp_parallel(
+        [&] { h0 = stages_[0]->zc_try_attach_prefix(slot, prompt_tokens, sys_prefix_tokens); },
+        [&] { h1 = stages_[1]->zc_try_attach_prefix(slot, prompt_tokens, sys_prefix_tokens); });
+    return std::min(h0, h1);
+}
+void MuseGlimmerPipeline::zc_publish_prefix(int slot, const std::vector<int32_t>& prompt_tokens, int full_end_tokens) {
+    if (!tp_mode_) { stages_.at(0)->zc_publish_prefix(slot, prompt_tokens, full_end_tokens); return; }
+    tp_parallel(
+        [&] { stages_[0]->zc_publish_prefix(slot, prompt_tokens, full_end_tokens); },
+        [&] { stages_[1]->zc_publish_prefix(slot, prompt_tokens, full_end_tokens); });
+}
+void MuseGlimmerPipeline::zc_prepare_slot_write(int slot, int start_pos, int end_pos) {
+    if (!tp_mode_) { stages_.at(0)->zc_prepare_slot_write(slot, start_pos, end_pos); return; }
+    tp_parallel(
+        [&] { stages_[0]->zc_prepare_slot_write(slot, start_pos, end_pos); },
+        [&] { stages_[1]->zc_prepare_slot_write(slot, start_pos, end_pos); });
+}
+void MuseGlimmerPipeline::zc_release_slot(int slot) {
+    if (!tp_mode_) { stages_.at(0)->zc_release_slot(slot); return; }
+    tp_parallel(
+        [&] { stages_[0]->zc_release_slot(slot); },
+        [&] { stages_[1]->zc_release_slot(slot); });
+}
+uint64_t MuseGlimmerPipeline::zc_cache_bytes() const {
+    uint64_t b = 0;
+    for (const auto& st : stages_) b += st->zc_cache_bytes();
+    return b;
+}
+void MuseGlimmerPipeline::zc_log_stats(const char* tag) const {
+    stages_.at(0)->zc_log_stats(tag);
+}
+MuseGlimmerModel::StagePrefixSnap MuseGlimmerPipeline::capture_slot_prefix_snapshot(int slot) {
+    return stages_.at(0)->capture_slot_prefix_snapshot(slot);
+}
+void MuseGlimmerPipeline::restore_slot_prefix_snapshot(int slot, const MuseGlimmerModel::StagePrefixSnap& snap) {
+    stages_.at(0)->restore_slot_prefix_snapshot(slot, snap);
+}
+void MuseGlimmerPipeline::layout(std::vector<Span> spans) {
+    if (tp_mode_) {
+        auto spans1 = spans;
+        stages_[0]->layout(std::move(spans));
+        stages_[1]->layout(std::move(spans1));
+        return;
+    }
+    stages_.at(0)->layout(std::move(spans));
+}
+void MuseGlimmerPipeline::prefill_batch(Span part, const std::vector<int32_t>& ids, int total,
+                                        std::vector<MuseGlimmerTopKRow>& rows,
+                                        const MuseGlimmerVisionContext* vision,
+                                        bool capture_dflash_full,
+                                        int dflash_target_pos) {
+    if (!tp_mode_) {
+        stages_.at(0)->prefill_batch(part, ids, total, rows, vision, capture_dflash_full, dflash_target_pos);
+        return;
+    }
+    stages_[0]->validate_prefill_batch(part, ids, total);
+    const int end = part.position + part.rows;
+    layout({part});
+    if (end == total) {
+        forward_topk(ids, part.position, false, rows, vision);
+    } else {
+        rows.clear();
+        tp_parallel(
+            [&] {
+                L0Runtime::DmaUnwindGuard guard(*runtimes_[0]);
+                stages_[0]->forward(ids, part.position, nullptr, false, true, vision);
+                stages_[0]->sync_device();
+            },
+            [&] {
+                L0Runtime::DmaUnwindGuard guard(*runtimes_[1]);
+                stages_[1]->forward(ids, part.position, nullptr, false, true, vision);
+                stages_[1]->sync_device();
+            });
+    }
+    tp_parallel(
+        [&] { stages_[0]->finish_prefill_batch(part, total, capture_dflash_full, dflash_target_pos); },
+        [&] { stages_[1]->finish_prefill_batch(part, total, capture_dflash_full, dflash_target_pos); });
+}
+void MuseGlimmerPipeline::propose_batch(const std::vector<Proposal>& jobs) {
+    if (jobs.empty()) return;
+    if (!tp_mode_) {
+        stages_.at(0)->propose_batch(jobs);
+        return;
+    }
+    (void)stages_[0]->validate_propose_batch(jobs);
+    const int blk = has_dflash() ? 16 : 16;
+    std::vector<MuseGlimmerTopKRow> u0, u1;
+    std::vector<uint16_t> h0, h1;
+    size_t i = 0;
+    while (i < jobs.size()) {
+        size_t j = i;
+        int chunk_rows = 0;
+        while (j < jobs.size() && chunk_rows + jobs[j].span.rows <= blk) {
+            chunk_rows += jobs[j].span.rows;
+            ++j;
+        }
+        std::vector<Proposal> chunk(jobs.begin() + (ptrdiff_t)i, jobs.begin() + (ptrdiff_t)j);
+        tp_parallel(
+            [&] { stages_[0]->propose_batch_shard(chunk, chunk_rows, u0, h0); },
+            [&] { stages_[1]->propose_batch_shard(chunk, chunk_rows, u1, h1); });
+        std::vector<MuseGlimmerTopKRow> merged(u0.size());
+        for (size_t k = 0; k < u0.size(); ++k) merged[k] = merge_tp2_topk_row(u0[k], u1[k]);
+        stages_[0]->finish_batch_selector(chunk, merged, h0);
+        i = j;
+    }
+}
+void MuseGlimmerPipeline::commit_batch(const std::vector<int>& counts) {
+    if (!tp_mode_) { stages_.at(0)->commit_batch(counts); return; }
+    tp_parallel(
+        [&] { stages_[0]->commit_batch(counts); },
+        [&] { stages_[1]->commit_batch(counts); });
+}
+void MuseGlimmerPipeline::set_slot_position(int slot, int pos) {
+    if (tp_mode_) {
+        stages_[0]->set_slot_position(slot, pos);
+        stages_[1]->set_slot_position(slot, pos);
+    } else {
+        stages_.at(0)->set_slot_position(slot, pos);
+    }
+}
+int MuseGlimmerPipeline::dflash_sliding_window() const {
+    return tp_mode_ ? stages_[0]->dflash_sliding_window() : stages_.back()->dflash_sliding_window();
+}
+size_t MuseGlimmerPipeline::estimate_slot_snapshot_bytes(int len) const {
+    size_t tot = 0;
+    for (const auto& st : stages_) tot += st->estimate_slot_rank_bytes(len);
+    return tot;
+}
+std::shared_ptr<MuseSlotSnapshot> MuseGlimmerPipeline::capture_slot_snapshot(
+    int slot, int len,
+    std::vector<int32_t> tokens,
+    std::vector<MuseImageTag> image_tags,
+    const MuseSlotSnapshot* donor,
+    int donor_common,
+    uint64_t* out_d2h_bytes) {
+    auto snap = std::make_shared<MuseSlotSnapshot>();
+    snap->tokens = std::move(tokens);
+    snap->image_tags = std::move(image_tags);
+    snap->has_dflash = has_dflash();
+    snap->swa_window = config().sliding_window;
+    snap->df_window = dflash_sliding_window();
+    snap->ranks.resize(stages_.size());
+    const bool donor_ok = donor && donor->ranks.size() == stages_.size();
+    uint64_t d2h_total = 0;
+    if (tp_mode_) {
+        uint64_t b0 = 0, b1 = 0;
+        tp_parallel(
+            [&] {
+                snap->ranks[0] = stages_[0]->capture_slot_rank(
+                    slot, len, donor_ok ? &donor->ranks[0] : nullptr, donor_common, &b0);
+            },
+            [&] {
+                snap->ranks[1] = stages_[1]->capture_slot_rank(
+                    slot, len, donor_ok ? &donor->ranks[1] : nullptr, donor_common, &b1);
+            });
+        d2h_total = b0 + b1;
+    } else {
+        for (size_t s = 0; s < stages_.size(); ++s) {
+            uint64_t bs = 0;
+            snap->ranks[s] = stages_[s]->capture_slot_rank(
+                slot, len, donor_ok ? &donor->ranks[s] : nullptr, donor_common, &bs);
+            d2h_total += bs;
+        }
+    }
+    if (out_d2h_bytes) *out_d2h_bytes = d2h_total;
+    return snap;
+}
+bool MuseGlimmerPipeline::restore_slot_snapshot(int slot, const MuseSlotSnapshot& snap,
+                                                int restore_len, int skip_global_prefix,
+                                                uint64_t* out_h2d_bytes, std::string* out_why) {
+    const int target_len = (restore_len < 0) ? snap.len() : restore_len;
+    if (snap.ranks.size() != stages_.size()) {
+        if (out_why) *out_why = "stage_count_mismatch";
+        return false;
+    }
+    uint64_t h2d_total = 0;
+    if (tp_mode_) {
+        bool ok0 = false, ok1 = false;
+        uint64_t b0 = 0, b1 = 0;
+        std::string w0, w1;
+        tp_parallel(
+            [&] { ok0 = stages_[0]->restore_slot_rank(slot, snap.ranks[0], target_len, skip_global_prefix, &b0, &w0); },
+            [&] { ok1 = stages_[1]->restore_slot_rank(slot, snap.ranks[1], target_len, skip_global_prefix, &b1, &w1); });
+        h2d_total = b0 + b1;
+        if (!ok0 || !ok1) {
+            if (out_why) *out_why = !ok0 ? w0 : w1;
+            return false;
+        }
+    } else {
+        for (size_t s = 0; s < stages_.size(); ++s) {
+            uint64_t bs = 0;
+            if (!stages_[s]->restore_slot_rank(slot, snap.ranks[s], target_len, skip_global_prefix, &bs, out_why))
+                return false;
+            h2d_total += bs;
+        }
+    }
+    if (out_h2d_bytes) *out_h2d_bytes = h2d_total;
+    return true;
 }
 
 void MuseGlimmerPipeline::read_last_logits_row(int row, std::vector<float>& out_row) {
