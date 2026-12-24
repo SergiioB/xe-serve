@@ -1200,6 +1200,110 @@ static void test_hc_comb_norm_inj_ar_host_4wg(std::mt19937& rng) {
     }
 }
 
+// 7. qwen4_bf16_gemv_s8_wide (4x4 tile) vs the per-cell qwen4_bf16_gemv_s8_m1 order:
+// same SG K-block sequence (sg*128, stride 1024), same 8 sequential fma per lane/block,
+// same per-lane sum and same s=0..7 SLM sum. Exercises M/N tails (not divisible by 4).
+static uint16_t bf16_gemv_s8_ref_cell(const std::vector<uint16_t>& X, const std::vector<uint16_t>& W,
+                                      int row, int col, int K) {
+    float sg_sum[8];
+    for (int sg = 0; sg < 8; ++sg) {
+        float lane_acc[16] = {};
+        for (int k = sg * 128; k < K; k += 1024) {
+            for (int lane = 0; lane < 16; ++lane) {
+                float a = lane_acc[lane];
+                for (int j = 0; j < 8; ++j) {
+                    const int idx = (size_t)k + (size_t)lane * 8 + (size_t)j;
+                    a = std::fmaf(bf16_to_f32(X[(size_t)row * K + idx]),
+                                  bf16_to_f32(W[(size_t)col * K + idx]), a);
+                }
+                lane_acc[lane] = a;
+            }
+        }
+        float r = 0.0f;
+        for (int lane = 0; lane < 16; ++lane) r += lane_acc[lane];
+        sg_sum[sg] = r;
+    }
+    float sum = 0.0f;
+    for (int sg = 0; sg < 8; ++sg) sum += sg_sum[sg];
+    return f32_to_bf16(sum);
+}
+
+static void test_bf16_gemv_s8_wide_tile(std::mt19937& rng) {
+    bool ok = true;
+    for (auto shape : std::vector<std::pair<int, int>>{{9, 7}, {13, 17}}) {
+        const int M = shape.first, N = shape.second, K = 1024;
+        auto X = make_bf16((size_t)M * K, rng, 0.5f);
+        auto W = make_bf16((size_t)N * K, rng, 0.5f);
+        std::vector<uint16_t> ref((size_t)M * N), wide((size_t)M * N, 0);
+        for (int m = 0; m < M; ++m)
+            for (int n = 0; n < N; ++n)
+                ref[(size_t)m * N + n] = bf16_gemv_s8_ref_cell(X, W, m, n, K);
+        // Tile R=4 rows x C=4 cols; same arithmetic per valid (row,col) pair.
+        for (int r0 = 0; r0 < M; r0 += 4) {
+            for (int c0 = 0; c0 < N; c0 += 4) {
+                float sg_sum[4][4][8] = {};
+                for (int sg = 0; sg < 8; ++sg) {
+                    float lane_out[4][4][16] = {};
+                    for (int lane = 0; lane < 16; ++lane) {
+                        float acc[4][4] = {};
+                        for (int k = sg * 128; k < K; k += 1024) {
+                            float wf[4][8] = {};
+                            for (int c = 0; c < 4; ++c) {
+                                const int col = c0 + c;
+                                if (col >= N) continue;
+                                for (int j = 0; j < 8; ++j) {
+                                    const int idx = (size_t)k + (size_t)lane * 8 + (size_t)j;
+                                    wf[c][j] = bf16_to_f32(W[(size_t)col * K + idx]);
+                                }
+                            }
+                            for (int r = 0; r < 4; ++r) {
+                                const int row = r0 + r;
+                                if (row >= M) continue;
+                                float xv[8];
+                                for (int j = 0; j < 8; ++j) {
+                                    const int idx = (size_t)k + (size_t)lane * 8 + (size_t)j;
+                                    xv[j] = bf16_to_f32(X[(size_t)row * K + idx]);
+                                }
+                                for (int c = 0; c < 4; ++c) {
+                                    if (c0 + c >= N) continue;
+                                    float a = acc[r][c];
+                                    for (int j = 0; j < 8; ++j) a = std::fmaf(xv[j], wf[c][j], a);
+                                    acc[r][c] = a;
+                                }
+                            }
+                        }
+                        for (int r = 0; r < 4; ++r)
+                            for (int c = 0; c < 4; ++c)
+                                lane_out[r][c][lane] = acc[r][c];
+                    }
+                    for (int r = 0; r < 4; ++r) {
+                        if (r0 + r >= M) continue;
+                        for (int c = 0; c < 4; ++c) {
+                            if (c0 + c >= N) continue;
+                            float rsum = 0.0f;
+                            for (int lane = 0; lane < 16; ++lane) rsum += lane_out[r][c][lane];
+                            sg_sum[r][c][sg] = rsum;
+                        }
+                    }
+                }
+                for (int r = 0; r < 4; ++r) {
+                    const int row = r0 + r;
+                    if (row >= M) continue;
+                    for (int c = 0; c < 4; ++c) {
+                        const int col = c0 + c;
+                        if (col >= N) continue;
+                        float sum = 0.0f;
+                        for (int sg = 0; sg < 8; ++sg) sum += sg_sum[r][c][sg];
+                        wide[(size_t)row * N + col] = f32_to_bf16(sum);
+                    }
+                }
+            }
+        }
+        if (ref != wide) ok = false;
+    }
+    check(ok, "qwen4_bf16_gemv_s8_wide 4x4 tile ndiff=0 vs s8_m1 cell order (M/N tails)");
+}
+
 } // namespace
 
 int main() {
@@ -1210,6 +1314,7 @@ int main() {
     test_qsa_indexer_qk_pool(rng);
     test_router_gemv_topk8_group_m8(rng);
     test_hc_comb_norm_inj_ar_host_4wg(rng);
+    test_bf16_gemv_s8_wide_tile(rng);
     std::printf("\nSummary: %s (%d failures)\n", g_fail == 0 ? "ALL PASSED" : "FAILED", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -988,7 +988,7 @@ Qwen4VisionEncoder::Qwen4VisionEncoder(L0Runtime& l0,
         k_pv_      = l0_.get_kernel(mod_vis_, "vis_pv_xmx_bf16_single");
         const char* leg_env = std::getenv("XE_VISION_LEGACY_ATTN");
         const bool force_legacy = (leg_env != nullptr && std::strcmp(leg_env, "1") == 0);
-        if (!force_legacy) {
+        if (!force_legacy && l0_.arch_tag_ != "acm_g10") {
             k_sdpa_ = l0_.try_get_kernel(mod_vis_, "vis_sdpa_xmx_bf16");
         }
     }

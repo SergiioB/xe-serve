@@ -179,6 +179,10 @@ struct Q4PrefixEntry {
     bool pinned = false;
     uint64_t pinned_tick = 0;
     size_t total_bytes = 0;
+    // Weak self-reference for engine-local caches keyed by cached entry identity (pinned restore
+    // mirror). Set when the entry is stored in Q4PrefixCache; expires with the last owner and is
+    // never serialized, so XEP3 bytes and COW/dedup accounting are unchanged.
+    std::weak_ptr<const Q4PrefixEntry> self_ref;
 
     int32_t mtp_lookahead(size_t n) const {
         return n < tokens.size() ? tokens[n] : mtp_next_token;
@@ -1367,6 +1371,7 @@ private:
             }
             if (cur_bytes_ + entry_new_bytes_locked(*entry) <= max_bytes_) {
                 entry->lru_tick = ++tick_;
+                entry->self_ref = entry;
                 account_add_locked(*entry);
                 forget_dropped_locked(drop_key(*entry, ""));
                 std::shared_ptr<Q4PrefixEntry> stored_ptr = entry;

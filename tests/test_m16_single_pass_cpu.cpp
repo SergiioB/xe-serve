@@ -1000,6 +1000,73 @@ static void test_hc_w8a16_m16_parity() {
     }
 }
 
+static void test_hc_wide_rowblocks_parity() {
+    std::mt19937 rng(9091);
+    const int H = 256; // 4*H = 1024, divisible by 128 and 32*4
+    const int K_lr = 256;
+    std::vector<int8_t> w_dn((size_t)K_lr * 4 * H), w_up((size_t)4 * H * K_lr);
+    for (auto& v : w_dn) v = (int8_t)((int)(rng() % 255) - 127);
+    for (auto& v : w_up) v = (int8_t)((int)(rng() % 255) - 127);
+    auto sc_dn = make_f32(K_lr, rng, 0.001f, 0.02f);
+    auto sc_up = make_f32(4 * H, rng, 0.001f, 0.02f);
+    auto rot_signs = make_signs(H, rng);
+    bool ok = true;
+    int saved_blocks = 0;
+    for (int M : {17, 32, 33, 64}) {
+        auto hn = make_bf16((size_t)M * 4 * H, rng, 0.5f);
+        auto part_inj = make_f32((size_t)M * 16, rng, -1.0f, 1.0f);
+        std::vector<float> inj_blk((size_t)M * 4);
+        std::vector<uint16_t> mix_blk((size_t)M * H), rot_blk((size_t)M * H);
+        const int blocks = (M + 15) / 16;
+        int dn_reads_blk = 0, up_reads_blk = 0;
+        for (int b = 0; b < blocks; ++b) {
+            const int r0 = b * 16;
+            const int mr = std::min(16, M - r0);
+            std::vector<uint16_t> hnb(hn.begin() + (size_t)r0 * 4 * H,
+                                      hn.begin() + (size_t)(r0 + mr) * 4 * H);
+            std::vector<float> pinjb(part_inj.begin() + (size_t)r0 * 16,
+                                     part_inj.begin() + (size_t)(r0 + mr) * 16);
+            std::vector<float> injb;
+            std::vector<uint16_t> mixb, rotb;
+            int dnr = 0, upr = 0;
+            sim_hc_sk4(hnb, w_dn, sc_dn, pinjb, w_up, sc_up, rot_signs,
+                       mr, H, K_lr, 16, injb, mixb, rotb, dnr, upr);
+            dn_reads_blk += dnr;
+            up_reads_blk += upr;
+            for (int r = 0; r < mr; ++r) {
+                for (int s = 0; s < 4; ++s)
+                    inj_blk[(size_t)(r0 + r) * 4 + s] = injb[(size_t)r * 4 + s];
+                for (int d = 0; d < H; ++d) {
+                    mix_blk[(size_t)(r0 + r) * H + d] = mixb[(size_t)r * H + d];
+                    rot_blk[(size_t)(r0 + r) * H + d] = rotb[(size_t)r * H + d];
+                }
+            }
+        }
+        saved_blocks += blocks;
+        (void)dn_reads_blk; (void)up_reads_blk;
+        for (int r = 0; r < M; ++r) {
+            std::vector<uint16_t> hn1(hn.begin() + (size_t)r * 4 * H,
+                                      hn.begin() + (size_t)(r + 1) * 4 * H);
+            std::vector<float> pinj1(part_inj.begin() + (size_t)r * 16,
+                                     part_inj.begin() + (size_t)(r + 1) * 16);
+            std::vector<float> inj1;
+            std::vector<uint16_t> mix1, rot1;
+            int dnr = 0, upr = 0;
+            sim_hc_sk4(hn1, w_dn, sc_dn, pinj1, w_up, sc_up, rot_signs,
+                       1, H, K_lr, 8, inj1, mix1, rot1, dnr, upr);
+            for (int s = 0; s < 4; ++s)
+                if (f32_bits(inj_blk[(size_t)r * 4 + s]) != f32_bits(inj1[s])) ok = false;
+            for (int d = 0; d < H; ++d) {
+                if (mix_blk[(size_t)r * H + d] != mix1[d]) ok = false;
+                if (rot_blk[(size_t)r * H + d] != rot1[d]) ok = false;
+            }
+        }
+    }
+    check(ok && saved_blocks > 0,
+          "hc_wide_exact W8G32 row-block (16-row slices, partial tail) 0-ULP bit-exact with M=1 serial "
+          "(M={17,32,33,64})");
+}
+
 } // namespace
 
 int main() {
@@ -1007,6 +1074,7 @@ int main() {
     test_router_gemv_m16_parity();
     test_moe_m16_bit_exact_parity();
     test_hc_w8a16_m16_parity();
+    test_hc_wide_rowblocks_parity();
     if (g_fail > 0) {
         std::printf("\nFAILED %d checks!\n", g_fail);
         return 1;
