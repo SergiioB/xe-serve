@@ -2846,7 +2846,11 @@ kernel void mg_tp2_ar_p2p_bf16(
     global uint*        restrict sync,
     const int rank, const int M, const int H, const int slot_stride
 ) {
-    const int m    = (int)get_group_id(0);
+    const int n_wg = (int)get_num_groups(0);
+    const int wgs_per_row = (M > 0 && n_wg > M) ? (n_wg / M) : 1;
+    const int gid  = (int)get_group_id(0);
+    const int m    = gid / wgs_per_row;
+    const int rsub = gid - m * wgs_per_row;
     const int lid  = (int)get_local_id(0);
     const int peer = 1 - rank;
     local uint ep_slm;
@@ -2856,17 +2860,19 @@ kernel void mg_tp2_ar_p2p_bf16(
     const uint ep   = ep_slm;
     const uint slot = ep & 1u;
     const int n_vec = H >> 3;
+    const int v_step = wgs_per_row * 256;
+    const int v_base = rsub * 256 + lid;
     const long row_off  = (long)m * (long)H;
     const long slot_off = (long)slot * (long)slot_stride;
     global const uint4* src_v = (global const uint4*)(buf + row_off);
     global uint4* pdst = (global uint4*)(((global ushort*)(uintptr_t)peer_bufs[peer]) + slot_off + row_off);
-    for (int v = lid; v < n_vec; v += 256) pdst[v] = src_v[v];
+    for (int v = v_base; v < n_vec; v += v_step) pdst[v] = src_v[v];
 
     work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_all_svm_devices);
     if (lid == 0) {
         volatile global atomic_uint* cnt = (volatile global atomic_uint*)(sync + 8);
         const uint old = atomic_fetch_add_explicit(cnt, 1u, memory_order_acq_rel, memory_scope_device);
-        if ((int)old == (int)get_num_groups(0) - 1) {
+        if ((int)old == n_wg - 1) {
             atomic_store_explicit(cnt, 0u, memory_order_relaxed, memory_scope_device);
             sync[0] = ep;
             atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acq_rel, memory_scope_all_svm_devices);
@@ -2887,7 +2893,7 @@ kernel void mg_tp2_ar_p2p_bf16(
 
     global const uint4* recv_v = (global const uint4*)(((global ushort*)(uintptr_t)peer_bufs[rank]) + slot_off + row_off);
     global uint4* out_v = (global uint4*)(buf + row_off);
-    for (int v = lid; v < n_vec; v += 256) {
+    for (int v = v_base; v < n_vec; v += v_step) {
         const ushort8 a = as_ushort8(src_v[v]);
         const ushort8 b = as_ushort8(recv_v[v]);
         ushort8 s;
@@ -3020,6 +3026,72 @@ kernel void mg_tp2_ar_unpack_add_i8(
             a1.s6 + (float)q.se * sc, a1.s7 + (float)q.sf * sc);
         ap[0] = mg_pack_bf16_8(o0);
         ap[1] = mg_pack_bf16_8(o1);
+    }
+}
+
+// 21i. Zero-Barrier Single-Pass Per-128-Group INT8 TP2 Pack (H % 128 == 0; 1 SG = 16 lanes x 8 elems = 128-elem group).
+//      Layout: [total_M, H] int8 followed immediately by [total_M, H/128] half scales at offset (total_M * H).
+// Grid: (total_M, 1, 1), Local: (256, 1, 1)
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_tp2_ar_pack_i8_g128_p2p(
+    global const ushort* restrict src,
+    global uchar*        restrict dst,
+    const int total_M, const int H
+) {
+    const int m = (int)get_group_id(0);
+    if (m >= total_M) return;
+    const int sg    = (int)get_sub_group_id();
+    const int lane  = (int)get_sub_group_local_id();
+    const int n_grp = H >> 7;
+    const long sc_off = (long)total_M * (long)H;
+    global const uint4* srow_v = (global const uint4*)(src + (long)m * (long)H);
+    global uint2*       qrow_v = (global uint2*)(dst + (long)m * (long)H);
+    global half*        sc_row = ((global half*)(dst + sc_off)) + (long)m * (long)n_grp;
+
+    for (int g = sg; g < n_grp; g += 16) {
+        const int idx = (g << 4) + lane;
+        const float8 a = mg_unpack_bf16_8(srow_v[idx]);
+        const float lm = fmax(fmax(fmax(fabs(a.s0), fabs(a.s1)), fmax(fabs(a.s2), fabs(a.s3))),
+                              fmax(fmax(fabs(a.s4), fabs(a.s5)), fmax(fabs(a.s6), fabs(a.s7))));
+        const float gmax = sub_group_reduce_max(lm);
+        const half  sc_h = (half)((gmax > 0.0f) ? (gmax * (1.0f / 127.0f)) : 0.0f);
+        const float sc_f = (float)sc_h;
+        const float inv_sc = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+        int dummy = 0;
+        const uint p0 = mg_quant4_pack(a.s0, a.s1, a.s2, a.s3, inv_sc, &dummy);
+        const uint p1 = mg_quant4_pack(a.s4, a.s5, a.s6, a.s7, inv_sc, &dummy);
+        qrow_v[idx] = (uint2)(p0, p1);
+        if (lane == 0) sc_row[g] = sc_h;
+    }
+}
+
+// 21j. Zero-Barrier Per-128-Group INT8 Dequant + In-Place BF16 Add (H % 128 == 0, 100% coalesced).
+// Grid: (total_M, 1, 1), Local: (256, 1, 1)
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_tp2_ar_unpack_add_i8_g128(
+    global ushort*      restrict buf,
+    global const uchar* restrict my_slot,
+    const int total_M, const int H
+) {
+    const int m = (int)get_group_id(0);
+    if (m >= total_M) return;
+    const int sg    = (int)get_sub_group_id();
+    const int lane  = (int)get_sub_group_local_id();
+    const int n_grp = H >> 7;
+    const long sc_off = (long)total_M * (long)H;
+    global const half*  sc_row = ((global const half*)(my_slot + sc_off)) + (long)m * (long)n_grp;
+    global uint4*       arow_v = (global uint4*)(buf + (long)m * (long)H);
+    global const uint2* qrow_v = (global const uint2*)(my_slot + (long)m * (long)H);
+
+    for (int g = sg; g < n_grp; g += 16) {
+        const int idx = (g << 4) + lane;
+        const float sc = (float)sc_row[g];
+        const char8 q  = as_char8(qrow_v[idx]);
+        const float8 a = mg_unpack_bf16_8(arow_v[idx]);
+        const float8 o = fma(convert_float8(q), (float8)(sc), a);
+        arow_v[idx] = mg_pack_bf16_8(o);
     }
 }
 

@@ -30,6 +30,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -117,6 +118,38 @@ inline size_t ceil_div(size_t a, size_t b) noexcept {
 
 inline uint32_t ceil_div_u32(int a, int b) noexcept {
     return (uint32_t)((a + b - 1) / b);
+}
+
+// Parse XE_MG_KV_BF16_LAYERS when --kv-quant int4 is active.
+// Unset defaults to {7} on 52-layer Muse-Glimmer (L07 is the dominant Global NoPE retrieval hub);
+// "none"/"off"/"" disables protection; otherwise comma-separated layer indices (e.g. "7,35,39,51").
+std::set<int> parse_kv_bf16_layers(const MuseGlimmerConfig& cfg) {
+    std::set<int> out;
+    const char* raw = std::getenv("XE_MG_KV_BF16_LAYERS");
+    if (raw == nullptr) {
+        if (cfg.num_hidden_layers == 52 && cfg.is_global_layer(7)) {
+            out.insert(7);
+        }
+        return out;
+    }
+    std::string s(raw);
+    if (s.empty() || s == "none" || s == "NONE" || s == "off" || s == "OFF") {
+        return out;
+    }
+    size_t pos = 0;
+    while (pos < s.size()) {
+        const size_t comma = s.find(',', pos);
+        const std::string tok = s.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        if (!tok.empty()) {
+            const int li = std::atoi(tok.c_str());
+            if (li >= 0 && li < cfg.num_hidden_layers && cfg.is_global_layer(li)) {
+                out.insert(li);
+            }
+        }
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return out;
 }
 
 struct MuseLinear {
@@ -1095,6 +1128,10 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_tp2_barrier_peer = nullptr;
     ze_kernel_handle_t k_tp2_ar_pack_i8_p2p = nullptr;
     ze_kernel_handle_t k_tp2_ar_unpack_add_i8 = nullptr;
+    ze_kernel_handle_t k_tp2_ar_pack_i8_g128_p2p = nullptr;
+    ze_kernel_handle_t k_tp2_ar_unpack_add_i8_g128 = nullptr;
+    bool tp_ar_g128 = true;
+    bool tp_ar_wg2  = false;
     ze_kernel_handle_t k_argmax_top64 = nullptr;
     ze_kernel_handle_t k_top64_s1 = nullptr;
     ze_kernel_handle_t k_top64_s2 = nullptr;
@@ -1176,6 +1213,7 @@ struct MuseGlimmerModel::Impl {
     float last_argmax_v = -1e38f;
     size_t weight_vram_bytes = 0;
     size_t kv_vram_bytes = 0;
+    int kv_q4_bf16_guarded_layers = 0;
 
     // Reusable activation scratch (pre-allocated once; zero per-token heap allocations!)
     int scratch_rows = 0;
@@ -1325,6 +1363,10 @@ struct MuseGlimmerModel::Impl {
         k_tp2_barrier_peer          = rt->get_kernel(mod128, "mg_tp2_barrier_peer");
         k_tp2_ar_pack_i8_p2p        = rt->get_kernel(mod128, "mg_tp2_ar_pack_i8_p2p");
         k_tp2_ar_unpack_add_i8      = rt->get_kernel(mod128, "mg_tp2_ar_unpack_add_i8");
+        k_tp2_ar_pack_i8_g128_p2p   = rt->try_get_kernel(mod128, "mg_tp2_ar_pack_i8_g128_p2p");
+        k_tp2_ar_unpack_add_i8_g128 = rt->try_get_kernel(mod128, "mg_tp2_ar_unpack_add_i8_g128");
+        tp_ar_g128 = !env_flag_on("XE_MG_TP_AR_ROW_I8");
+        tp_ar_wg2  = !env_flag_on("XE_MG_AR_WG1");
         k_argmax_top64              = rt->get_kernel(mod128, "mg_argmax_top64_f32");
         k_top64_s1                  = rt->get_kernel(mod128, "mg_top64_s1_f32");
         k_top64_s2                  = rt->get_kernel(mod128, "mg_top64_s2_f32");
@@ -1709,15 +1751,18 @@ struct MuseGlimmerModel::Impl {
     void init_tp2_buffers() {
         if (opt.tp_size <= 1 || opt.tp_peer == nullptr) return;
         if (opt.tp_peer->p2p && !rt->has_copy_engine()) rt->init_copy_engine(8);
-        tp_max_rows = std::max(kMaxVerify, prefill_chunk_cap);
+        tp_max_rows = std::max(kMaxBatchRows, prefill_chunk_cap);
         tp_slot_bytes = (size_t)tp_max_rows * (size_t)cfg.hidden_size * sizeof(uint16_t);
         void* recv_slab = rt->alloc_device_peer(2 * tp_slot_bytes, 4096);
         tp_recv_dev[0] = recv_slab;
         tp_recv_dev[1] = static_cast<uint8_t*>(recv_slab) + tp_slot_bytes;
         void* host_slab = nullptr;
         if (opt.tp_peer->p2p) {
-            const size_t pack_b = ((((size_t)tp_max_rows * (size_t)cfg.hidden_size) + 15ULL) & ~15ULL) +
-                                  (size_t)tp_max_rows * sizeof(float);
+            const size_t pack_b_row  = ((((size_t)tp_max_rows * (size_t)cfg.hidden_size) + 15ULL) & ~15ULL) +
+                                       (size_t)tp_max_rows * sizeof(float);
+            const size_t pack_b_g128 = (size_t)tp_max_rows * (size_t)cfg.hidden_size +
+                                       (size_t)tp_max_rows * (size_t)((cfg.hidden_size + 127) / 128) * sizeof(uint16_t);
+            const size_t pack_b = std::max(pack_b_row, pack_b_g128);
             tp_pack_local_dev = rt->alloc_device_peer(pack_b, 4096);
             tp_flags_dev      = rt->alloc_device_peer(64, 64);
             tp_sync_dev       = rt->alloc_device_peer(256, 64);
@@ -1775,16 +1820,19 @@ struct MuseGlimmerModel::Impl {
     void tp2_allreduce_inplace(void* local_dev, int M, int D) {
         if (opt.tp_size <= 1 || opt.tp_peer == nullptr) return;
         if (opt.tp_peer->p2p) {
-            // Fast path M <= 16: single-kernel zero-host-sync GPU P2P BF16 AllReduce (0 rt->sync(), 0 host_barrier!).
+            // Fast path M <= kMaxVerify: single-kernel zero-host-sync GPU P2P BF16 AllReduce.
             if (M <= kMaxVerify && (D % 8) == 0) {
                 ++tp_ar_seq;
                 const int slot_bf16_stride = (int)(tp_slot_bytes / sizeof(uint16_t));
-                rt->launch(k_tp2_ar_p2p_bf16, (uint32_t)M, 1, 1, 256, 1, 1,
+                const uint32_t ar_wgs = (tp_ar_wg2 && M >= 4) ? (uint32_t)(M * 2) : (uint32_t)M;
+                rt->launch(k_tp2_ar_p2p_bf16, ar_wgs, 1, 1, 256, 1, 1,
                            local_dev, tp_peer_bufs_dev, tp_peer_flags_dev, tp_sync_dev,
                            opt.tp_rank, M, D, slot_bf16_stride);
                 return;
             }
             const bool use_i8 = !tp_bf16_prefill && ((D % 16) == 0);
+            const bool use_g128 = use_i8 && tp_ar_g128 && ((D % 128) == 0) &&
+                                  k_tp2_ar_pack_i8_g128_p2p != nullptr && k_tp2_ar_unpack_add_i8_g128 != nullptr;
             for (int r0 = 0; r0 < M; r0 += tp_max_rows) {
                 const int nr = std::min(tp_max_rows, M - r0);
                 const int elems = nr * D;
@@ -1793,27 +1841,15 @@ struct MuseGlimmerModel::Impl {
                 const uint64_t ep = ++tp_ar_seq;
                 const int slot = (int)(ep & 1ULL);
                 if (use_i8) {
-                    const size_t packed_bytes = ((((size_t)nr * (size_t)D) + 15ULL) & ~15ULL) +
-                                                (size_t)nr * sizeof(float);
-                    if (tp_pack_local_dev != nullptr && rt->has_copy_engine()) {
-                        ze_event_handle_t ev4 = rt->copy_event(4);
-                        ze_event_handle_t ev5 = rt->copy_event(5);
-                        rt->launch(k_tp2_ar_pack_i8_p2p, (uint32_t)nr, 1, 1, 256, 1, 1,
-                                   src, tp_pack_local_dev, nr, D);
-                        rt->ccs_barrier_signal(ev4);
-                        rt->bcs_wait(ev4);
-                        ze_check(zeCommandListAppendEventReset(rt->copy_cl_, ev4), "EventReset(mg_bcs,ev4)");
-                        rt->copy_bcs(tp_peer_recv[slot], tp_pack_local_dev, packed_bytes, ev5, 0, nullptr);
-                        rt->ccs_wait(ev5);
-                        ze_check(zeCommandListAppendEventReset(rt->active_cl_, ev5), "EventReset(mg_ccs,ev5)");
-                    } else {
-                        rt->launch(k_tp2_ar_pack_i8_p2p, (uint32_t)nr, 1, 1, 256, 1, 1,
-                                   src, tp_peer_recv[slot], nr, D);
-                    }
+                    // Direct EU P2P write (no BCS copy engine -- avoids Threadripper 1950X cross-die wedge).
+                    ze_kernel_handle_t k_pack = use_g128 ? k_tp2_ar_pack_i8_g128_p2p : k_tp2_ar_pack_i8_p2p;
+                    ze_kernel_handle_t k_unpk = use_g128 ? k_tp2_ar_unpack_add_i8_g128 : k_tp2_ar_unpack_add_i8;
+                    rt->launch(k_pack, (uint32_t)nr, 1, 1, 256, 1, 1,
+                               src, tp_peer_recv[slot], nr, D);
                     rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1,
                                tp_peer_flags_dev, tp_sync_dev, opt.tp_rank);
                     rt->barrier(); // L1/L2 invalidate after peer P2P write to tp_recv_dev[slot]!
-                    rt->launch(k_tp2_ar_unpack_add_i8, (uint32_t)nr, 1, 1, 256, 1, 1,
+                    rt->launch(k_unpk, (uint32_t)nr, 1, 1, 256, 1, 1,
                                src, tp_recv_dev[slot], nr, D);
                 } else {
                     rt->d2d(tp_peer_recv[slot], src, bytes);
@@ -2420,6 +2456,8 @@ struct MuseGlimmerModel::Impl {
         const int q_row_off = opt.tp_rank * hq_local * HD;
         const int kv_row_off = opt.tp_rank * hkv_local * HD;
         const int inter_off = opt.tp_rank * inter_local;
+        const std::set<int> kv_bf16_guard = (opt.kv_quant == MuseKvQuant::Q4) ? parse_kv_bf16_layers(cfg) : std::set<int>{};
+        kv_q4_bf16_guarded_layers = 0;
 
         for (int li = lb; li < le; ++li) {
             auto& lw = layers[(size_t)(li - lb)];
@@ -2489,7 +2527,7 @@ struct MuseGlimmerModel::Impl {
                 lw.k_cache = rt->alloc_device(kv_b);
                 lw.v_cache = rt->alloc_device(kv_b);
                 kv_vram_bytes += 2 * kv_b;
-            } else if (opt.kv_quant == MuseKvQuant::Q4) {
+            } else if (opt.kv_quant == MuseKvQuant::Q4 && kv_bf16_guard.count(li) == 0) {
                 lw.kv_cap = opt.max_seq_len;
                 lw.ring_cap = 0;
                 lw.kv_q4 = true;
@@ -2511,6 +2549,7 @@ struct MuseGlimmerModel::Impl {
                 lw.kv_slot_elems = 0;
                 lw.sc_slot_elems = 0;
             } else {
+                if (opt.kv_quant == MuseKvQuant::Q4) ++kv_q4_bf16_guarded_layers;
                 lw.kv_cap = opt.max_seq_len;
                 lw.ring_cap = 0;
                 lw.kv_q4 = false;
@@ -4806,13 +4845,19 @@ int MuseGlimmerModel::vocab_shard_offset() const { return impl_->v_off; }
 int MuseGlimmerModel::vocab_shard_size() const { return impl_->v_local; }
 
 std::string MuseGlimmerModel::describe() const {
-    char buf[256];
+    char buf[288];
+    const std::string kv_str = impl_->zc ? std::string("bf16_zc_paged")
+        : (opt_.kv_quant == MuseKvQuant::Q4
+               ? (impl_->kv_q4_bf16_guarded_layers > 0
+                      ? ("q4_global+bf16x" + std::to_string(impl_->kv_q4_bf16_guarded_layers))
+                      : std::string("q4_global"))
+               : std::string("bf16"));
     const double kv_gib = (impl_->kv_vram_bytes + (impl_->zc && impl_->zc->table ? impl_->zc->table->stats().pool_vram_bytes : 0ULL)) / 1073741824.0;
     std::snprintf(buf, sizeof(buf),
                   "gpu%d[%s] layers=%d..%d fmt=%s kv=%s tp=%d/%d weights=%.2fGiB kv=%.2fGiB %s",
                   opt_.device, rt_->device_name_.c_str(), lb_, le_,
                   muse_quant_format_name(cfg_.quant_format),
-                  impl_->zc ? "bf16_zc_paged" : (opt_.kv_quant == MuseKvQuant::Q4 ? "q4_global" : "bf16"),
+                  kv_str.c_str(),
                   opt_.tp_rank, opt_.tp_size,
                   impl_->weight_vram_bytes / 1073741824.0,
                   kv_gib,
