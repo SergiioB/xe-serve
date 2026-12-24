@@ -11497,11 +11497,11 @@ static int run_main(int argc, char** original_argv) {
     const bool muse_batch_mode = muse_glimmer_type && max_concurrent > 1;
     if (muse_batch_mode && (cli_sampling.repetition_guard || cli_sampling.max_generation_seconds > 0))
         throw std::runtime_error("Muse batching does not support --repetition-guard or --max-generation-seconds");
-    if (muse_batch_mode && (!serve_mode || repl_mode || max_concurrent > 32 || tp_size != 1 ||
+    if (muse_batch_mode && (!serve_mode || repl_mode || max_concurrent > 32 || tp_size > 2 ||
                             pp_auto || (pp_set && pp_size != 1) ||
                             (kv_quant_str != "int4" && kv_quant_str != "bf16") ||
                             thinking_token_budget > 0 || prefill_chunk > 0)) {
-        throw std::runtime_error("Muse batching requires serve, 1 GPU, --max-concurrent 2..32, "
+        throw std::runtime_error("Muse batching requires serve, 1 or 2 GPUs (--tp 2), --max-concurrent 2..32, "
                                  "--kv-quant int4|bf16, automatic prefill and no thinking budget");
     }
     if (muse_glimmer_type && (tp_size > 2 || (tp_size > 1 && (pp_set && pp_size > 1)) || ep_size > 1 || moe_cache.enabled || suffix_k > 0 || want_loop || mtp_k > 0 || !pp_split_arg.empty())) {
@@ -11930,7 +11930,15 @@ static int run_main(int argc, char** original_argv) {
                 }
             }
             if (!set_dflash_k) dflash_k = muse_batch_mode ? 7 : 15;
-            if (muse_batch_mode && set_dflash_k && (dflash_k > 15 || (dflash_k + 1) * max_concurrent > 64))
+            // XE_MUSE_ADAPTIVE_K=1: adaptive-K policy adapts depth within [1, K], so the
+            // (K+1)*C <= 64 constraint (which assumes every slot drafts K every step) is
+            // relaxed — the policy keeps M bounded by admitting only ratio-optimal depths.
+            const bool adaptive_k_relaxed = muse_batch_mode && set_dflash_k &&
+                (std::getenv("XE_MUSE_ADAPTIVE_K") != nullptr &&
+                 std::getenv("XE_MUSE_ADAPTIVE_K")[0] == '1' &&
+                 std::getenv("XE_MUSE_ADAPTIVE_K")[1] == '\0');
+            if (muse_batch_mode && set_dflash_k && !adaptive_k_relaxed &&
+                (dflash_k > 15 || (dflash_k + 1) * max_concurrent > 64))
                 throw std::runtime_error("Muse batching requires K <= 15 and (K+1) * max-concurrent <= 64");
             if (dflash_k < 1 || dflash_k > 15) {
                 std::fprintf(stderr, "Error: --dflash-k on Muse Glimmer must be in 1..15 (got %d)\n", dflash_k);
@@ -13191,7 +13199,10 @@ static int run_main(int argc, char** original_argv) {
                 };
             }
             if (muse_batch_mode) {
-                const bool zc_on = pipe.batch_model().kv_zc_enabled();
+                // MUSE_TP2_BATCH: query zc through the pipeline facade (TP2-safe; the
+                // model-level batch_model() gate no longer throws, but the facade is
+                // the correct device-agnostic entry point under both topologies).
+                const bool zc_on = pipe.kv_zc_enabled();
                 hc.max_concurrent = max_concurrent;
                 const uint64_t mg_pc_budget = (prefix_cache_mb >= 0) ? ((uint64_t)prefix_cache_mb << 20) : (1024ULL << 20);
                 const int mg_think_open = tok.reasoning_block(model_type).open_id;
@@ -13200,7 +13211,14 @@ static int run_main(int argc, char** original_argv) {
                     hc.prefix_cache_bytes = [&pipe] { return pipe.batch_model().zc_cache_bytes(); };
                 }
                 hc.thinking_budget_enforced = false;
-                const bool adaptive = eff_dflash_k > 0 && !set_dflash_k;
+                // XE_MUSE_ADAPTIVE_K=1: the adaptive-K stopping rule (Qwen4AdaptiveK) picks the
+                // effective draft depth per step from the drafter's confidence + a learned verify-cost
+                // model, WITHIN the --dflash-k ceiling. Decoupled from set_dflash_k so an explicit
+                // K works as a hard cap that the policy adapts under (the coherent "cap at 15, adapt
+                // within that" design). Without the flag, the legacy behavior is unchanged: adaptive
+                // only when K was not set explicitly.
+                const bool adaptive = eff_dflash_k > 0 &&
+                                      (set_dflash_k ? xe2::muse_batch::muse_adaptive_k_enabled() : true);
                 xe2::muse_batch::PrefixCacheOptions pc_opt;
                 pc_opt.enabled = prefix_cache_enabled;
                 pc_opt.total_budget_bytes = mg_pc_budget;
@@ -13210,9 +13228,18 @@ static int run_main(int argc, char** original_argv) {
                     : (prefix_cache_enabled
                            ? ("on" + (mg_pc_budget > 0 ? " (budget=" + std::to_string(mg_pc_budget >> 20) + " MiB)" : ""))
                            : "off");
-                std::printf("[Muse] %d slots (%s, kv=%s), shared DFlash K=%d%s, prefix cache %s\n",
+                std::printf("[Muse] %d slots (%s, kv=%s), shared DFlash K=%d%s, prefix cache %s%s\n",
                             max_concurrent, xe2::muse_quant_format_name(pipe.config().quant_format),
-                            kv_quant_str.c_str(), eff_dflash_k, adaptive ? " adaptive" : "", pc_desc.c_str());
+                            kv_quant_str.c_str(), eff_dflash_k, adaptive ? " adaptive" : "", pc_desc.c_str(),
+                            pipe.tp2() ? ", TP2 batch facade" : "");
+                // MUSE_TP2_BATCH: under --tp 2 the pipeline itself is the batch Device
+                // (facade fans out to both ranks and merges top-k shards); single-GPU
+                // keeps driving the model directly.
+                if (pipe.tp2()) {
+                    return xe2::muse_batch::run(pipe, hc, eos_ids, eff_dflash_k, adaptive,
+                        [&](GenerateFn generate) { return serve_or_repl(hc, tok, std::move(generate)); },
+                        xe2::muse_batch::NoEvents{}, pc_opt);
+                }
                 return xe2::muse_batch::run(pipe.batch_model(), hc, eos_ids, eff_dflash_k, adaptive,
                     [&](GenerateFn generate) { return serve_or_repl(hc, tok, std::move(generate)); },
                     xe2::muse_batch::NoEvents{}, pc_opt);

@@ -4,6 +4,8 @@
 
 // One GPU worker owns the model. HTTP threads own their callbacks and drain bounded queues.
 #include "spec_adaptive_backoff.hpp"
+#include "qwen4_adaptive_k.hpp" // Qwen4AdaptiveK + Qwen4VerifyCost (XE_MUSE_ADAPTIVE_K)
+#include "muse_verify_cost.hpp" // MuseVerifyCost: runtime-sized cost model (XE_MUSE_JOINT_ADMIT)
 #include "exl3_dense_prefill_plan.hpp"
 #include "http_server.hpp"
 #include "lineage_prefix_cache.hpp"
@@ -141,6 +143,14 @@ struct Job {
     bool pc_checked = false;
     bool pc_active = false;
     bool prefill_done = false;
+    // MUSE_TP2_BATCH: set by run() when the device is the TP2 pipeline facade —
+    // drafts from all slots ride one batched propose/verify, so per-slot verify
+    // row budgets do not apply and depth() restores the full configured K.
+    bool tp_batch = false;
+    // XE_MUSE_ADAPTIVE_K: per-step drafter confidence (top_prob_t1 of each scored
+    // row), written by the selector walk via Proposal::conf and consumed by the
+    // adaptive-K stopping rule on the NEXT step (history-only, exact stopping rule).
+    vector<float> conf;
     LineageBreakpoints bp{};
     vector<int> committed_tokens;
     bool encoding() const { return req.muse_vision && req.muse_vision->pending(); }
@@ -161,6 +171,13 @@ struct Job {
         } else if (active * (cap + 1) > 64) {
             cap = max(0, (64 / active) - 1);
         }
+        // MUSE_TP2_BATCH: the TP2 batch facade packs all slots' drafts into one
+        // propose_batch chunk (chunk_rows <= block_size = 16), so the per-slot
+        // verify-row budget that motivates the caps above does not apply — the
+        // drafter runs replicated and the verify is a single batched forward.
+        // Restore the full configured K so concurrency does not silently throttle
+        // draft depth (measured: C=4 acceptance 13-18% vs 21.5% at C=1 with K=15).
+        if (tp_batch && !reduced) cap = K;
         return backoff.choose_k(min(cap, req.max_tokens - stats.completion_tokens - 1));
     }
     void observe(int k, int accepted) {
@@ -222,6 +239,45 @@ struct PrefixCacheOptions {
     uint64_t total_budget_bytes = 0; // total host-RAM checkpoint budget across all slots
     int think_open_id = -1;
 };
+// XE_MUSE_ADAPTIVE_K=1: the adaptive-K stopping rule (Qwen4AdaptiveK) chooses how many
+// of the k_cap drafts each step verifies, from the drafter's own per-step confidence
+// (top_prob_t1) and a machine-level verify-cost model (Qwen4VerifyCost). Off by default;
+// the static depth() caps apply unchanged when off.
+inline bool muse_adaptive_k_enabled() {
+    const char* v = std::getenv("XE_MUSE_ADAPTIVE_K");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+// XE_MUSE_JOINT_ADMIT=1: joint admission (Option C). Requires XE_MUSE_ADAPTIVE_K=1.
+// Instead of each slot choosing its depth independently (which bypasses the policy at
+// C>1 — choose() returns k_cap whenever drafting_slots() > 1), one batched decision
+// (Qwen4AdaptiveK::choose_joint) prices every slot's marginal depth against the shared
+// batched-verify cost and admits the ratio-optimal allocation. Off by default so the
+// per-slot policy stays the A/B reference.
+inline bool muse_joint_admit_enabled() {
+    const char* v = std::getenv("XE_MUSE_JOINT_ADMIT");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+// XE_MUSE_ADAPTIVE_K_TELEMETRY: per-step adaptive-K diagnostic. Off by default while
+// adaptive-K is being validated; once it is a proven win this becomes on-by-default for
+// any Muse run with XE_MUSE_ADAPTIVE_K=1 (see the follow-up gate). The worker appends one
+// CSV line per (step, slot): step,slot,k,accepted,m_ver,then per-position "conf:accepted"
+// pairs. Used to measure the conf->acceptance correlation directly and to validate the
+// joint-admission policy against the per-slot one.
+//
+// Two env vars, kept separate so "is it on" is never confused with "where does it go":
+//   XE_MUSE_ADAPTIVE_K_TELEMETRY=1   enable (any value other than unset/empty/"0")
+//   XE_MUSE_ADAPTIVE_K_TELEMETRY_FILE=<path>   override the output path
+// Default path is /srv/xe-serve/muse_adaptive_k_telemetry.csv, which is the sshfs mount
+// root on vllm01 — so the file is visible from the local ~/work/sshfs/xe-serve workspace
+// without an ssh round-trip. Returns nullptr when telemetry is off.
+inline const char* muse_adaptive_k_telemetry_path() {
+    const char* v = std::getenv("XE_MUSE_ADAPTIVE_K_TELEMETRY");
+    if (v == nullptr || v[0] == '\0') return nullptr;            // unset or empty: off
+    if (v[0] == '0' && v[1] == '\0') return nullptr;            // explicit off
+    const char* f = std::getenv("XE_MUSE_ADAPTIVE_K_TELEMETRY_FILE");
+    if (f != nullptr && f[0] != '\0') return f;                 // explicit path
+    return "/srv/xe-serve/muse_adaptive_k_telemetry.csv";       // default: sshfs-visible
+}
 // The caller owns the server lifetime. All HTTP workers finish before serve returns.
 template<class Device, class Serve, class Events = NoEvents>
 int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
@@ -244,6 +300,40 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
     condition_variable wake;
     deque<shared_ptr<Job>> pending;
     bool done = false;
+    // XE_MUSE_ADAPTIVE_K: machine-level verify-cost model + per-step adaptive-K policy.
+    // Owned by the single GPU worker thread; read by depth() on that same thread.
+    const bool adaptive_k = muse_adaptive_k_enabled();
+    // XE_MUSE_JOINT_ADMIT=1 (requires adaptive_k): one batched ratio-optimal depth decision
+    // across all slots per step (choose_joint) instead of the per-slot choose() (which is
+    // bypassed at C>1). The cost model is runtime-sized to the deployment's max M so its
+    // observe() keeps the C=4 samples (m_ver up to n_slots*(K+1)) the shared model drops.
+    const bool joint_admit = adaptive_k && muse_joint_admit_enabled();
+    const int cost_max_m = max(16, n_slots * (K + 1));
+    MuseVerifyCost verify_cost(2, cost_max_m); // TP2 prior; sized to the deployment's max M
+    Qwen4AdaptiveK adaptive_policy;
+    // Confidence-handling levers (Muse-only; both default to the validated behaviour):
+    //   XE_MUSE_ADAPTIVE_K_CONF_W=<0..1>  down-weight self-confidence in the blend (default 0.45)
+    //   XE_MUSE_ADAPTIVE_K_CALIB=1        conservative logistic recalibration of conf (default off)
+    // Applied once at construction; the policy is owned by this worker thread.
+    if (const char* w = getenv("XE_MUSE_ADAPTIVE_K_CONF_W")) {
+        try { adaptive_policy.set_conf_weight(std::stod(w)); } catch (...) {}
+    }
+    if (const char* c = getenv("XE_MUSE_ADAPTIVE_K_CALIB")) {
+        adaptive_policy.set_calibrate(c[0] == '1');
+    }
+    // XE_MUSE_ADAPTIVE_K_TELEMETRY: opt-in per-step diagnostic. Owned by the GPU worker
+    // thread (the only writer). nullptr when telemetry is off, so the hot path pays one
+    // null check per step and nothing else.
+    const char* const telemetry_path = muse_adaptive_k_telemetry_path();
+    FILE* telemetry = nullptr;
+    uint64_t telemetry_step = 0;
+    if (telemetry_path != nullptr) {
+        telemetry = fopen(telemetry_path, "a");
+        if (telemetry != nullptr) {
+            fprintf(telemetry, "# step,slot,k,accepted,m_ver,conf_accepted_pairs\n");
+            fflush(telemetry); // line-buffered visibility: analysis reads this live
+        }
+    }
     thread gpu([&] {
         vector<shared_ptr<Job>> slots(n_slots);
 
@@ -536,10 +626,37 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     continue;
                 }
                 vector<Model::Proposal> proposals;
-                for (int i : decoding) {
+                // XE_MUSE_JOINT_ADMIT: one batched depth decision across all decoding slots.
+                // Collected before the per-slot loop; each slot's k then comes from the joint
+                // allocation instead of the per-slot choose() (bypassed at C>1). Empty when
+                // joint admission is off, so the per-slot path below is unchanged.
+                vector<int> joint_k;
+                if (joint_admit && !decoding.empty()) {
+                    vector<const float*> confs;
+                    confs.reserve(decoding.size());
+                    for (int i : decoding) confs.push_back(slots[size_t(i)]->conf.data());
+                    verify_cost.note_submit(); // one round = the whole batched step
+                    joint_k = adaptive_policy.choose_joint(confs, K, verify_cost);
+                }
+                for (size_t di = 0; di < decoding.size(); ++di) {
+                    const int i = decoding[di];
                     auto &j = *slots[i];
                     auto &r = j.req;
                     int k = j.depth(decoding.size(), K, adaptive);
+                    // XE_MUSE_ADAPTIVE_K: override the static cap with the exact stopping
+                    // rule. conf[] is the PREVIOUS step's per-step confidence (history-only,
+                    // so the stopping rule stays exact); the selector walk refills j.conf
+                    // with this step's confidence via Proposal::conf for the next step.
+                    // k_cap = the configured K (the --dflash-k ceiling): the policy adapts
+                    // the effective depth WITHIN [1, K], it never exceeds the ceiling.
+                    if (adaptive_k && k > 0) {
+                        if (!joint_k.empty()) {
+                            k = joint_k[di]; // batched ratio-optimal allocation (Option C)
+                        } else {
+                            verify_cost.note_submit();
+                            k = adaptive_policy.choose(j.conf.data(), K, verify_cost);
+                        }
+                    }
                     j.drafts.clear();
                     j.ids.clear();
                     j.probs.clear();
@@ -548,7 +665,8 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         bool sample = r.sampling.temperature > 0;
                         proposals.push_back({spans.back(), j.next, sample ? &r.sampling : nullptr,
                                              sample ? &j.sampler : nullptr, &j.drafts,
-                                             sample ? &j.ids : nullptr, sample ? &j.probs : nullptr});
+                                             sample ? &j.ids : nullptr, sample ? &j.probs : nullptr,
+                                             adaptive_k ? &j.conf : nullptr});
                     } else if (j.backoff.blocked())
                         j.backoff.tick();
                 }
@@ -567,7 +685,19 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         }
                     }
                     model.layout(spans);
+                    // XE_MUSE_ADAPTIVE_K: time the verify forward so the cost model can
+                    // learn the real verify-vs-rows curve on this machine (the TP4 "lower
+                    // n is faster" effect is exactly what this measures).
+                    const bool cost_step = adaptive_k && !input.empty();
+                    const auto cost_t0 = cost_step ? Clock::now() : Clock::time_point{};
                     model.forward_topk(input, 0, nullptr, true, rows);
+                    if (cost_step) {
+                        const double step_ms = since(cost_t0);
+                        const int m_ver = (int)input.size();
+                        // The fixed part (draft + commit + ingest) is the step minus verify;
+                        // the cost model separates them so the policy prices marginal rows.
+                        verify_cost.observe(m_ver, step_ms * 0.8, step_ms * 0.2);
+                    }
                     vector<int> counts;
                     int off = 0;
                     for (auto span : spans) {
@@ -594,6 +724,33 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             bonus = j.sampler.sample_from_topk(row.val, row.idx, row.count, sp);
                         }
                         j.observe(k, accepted);
+                        // XE_MUSE_ADAPTIVE_K: recalibrate the policy's per-position acceptance
+                        // EMA from the ACTUAL verify result (vLLM's online acceptance estimator).
+                        // Without this, ema_acc_ stays pinned at its prior and the policy runs on
+                        // uncalibrated self-confidence — which does not predict acceptance on the
+                        // Muse lattice selector. This is the feedback loop that makes it faithful.
+                        // XE_MUSE_JOINT_ADMIT: observe_full — every VERIFIED depth takes a sample
+                        // (outcome d < n_acc), so rejections at deep positions collapse their EMA
+                        // instead of leaving it frozen at the 0.78 prior (which made the joint
+                        // policy draft everyone to k_cap). Gated: base observe() unchanged elsewhere.
+                        if (adaptive_k) {
+                            if (joint_admit) adaptive_policy.observe_full(k, accepted);
+                            else adaptive_policy.observe(k, accepted);
+                        }
+                        // XE_MUSE_ADAPTIVE_K_TELEMETRY: one CSV line per (step, slot). conf[]
+                        // holds this step's per-position selector confidence (refilled by the
+                        // selector walk during propose_batch); accepted is the verify result.
+                        // Positions 0..accepted-1 were accepted, accepted..k-1 rejected.
+                        if (telemetry != nullptr && k > 0) {
+                            fprintf(telemetry, "%llu,%d,%d,%d,%d,",
+                                    (unsigned long long)telemetry_step, i, k, accepted,
+                                    (int)input.size());
+                            for (int d = 0; d < k; ++d)
+                                fprintf(telemetry, "%s%.4f:%d", d ? ";" : "",
+                                        (double)j.conf.at(d), d < accepted ? 1 : 0);
+                            fputc('\n', telemetry);
+                            fflush(telemetry); // line-buffered visibility: analysis reads this live
+                        }
                         int count = clamp_spec_accepted_tokens(j.drafts.data(), accepted, bonus,
                                                                j.stats.completion_tokens, r.max_tokens,
                                                                r.stop_on_eos, eos);
@@ -623,6 +780,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                                          input.begin() + start + counts[n]);
                         start += spans[n].rows;
                     }
+                    if (telemetry != nullptr) ++telemetry_step;
                 }
             } catch (...) {
                 // A failed shared GPU operation invalidates the device state. Fail closed.
@@ -656,6 +814,11 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
             r.prompt_ids.size() + r.max_tokens > size_t(cfg.max_seq))
             throw runtime_error("Muse batching: greedy or top_k 1..64 required");
         auto j = make_shared<Job>(r, K);
+        // MUSE_TP2_BATCH: the TP2 pipeline facade packs all slots' drafts into one
+        // batched propose/verify (chunk_rows <= block_size), so per-slot verify row
+        // budgets do not apply — restore the full configured K in depth().
+        if constexpr (requires { &Device::tp2; })
+            j->tp_batch = model.tp2();
         auto queue_event = [&](bool cancel) {
             lock_guard lock(mu);
             if (cancel) {
