@@ -2866,7 +2866,21 @@ kernel void mg_tp2_ar_p2p_bf16(
     const long slot_off = (long)slot * (long)slot_stride;
     global const uint4* src_v = (global const uint4*)(buf + row_off);
     global uint4* pdst = (global uint4*)(((global ushort*)(uintptr_t)peer_bufs[peer]) + slot_off + row_off);
-    for (int v = v_base; v < n_vec; v += v_step) pdst[v] = src_v[v];
+    const bool reg_cache = (n_vec <= 4 * v_step);
+    uint4 loc[4];
+    if (reg_cache) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int v = v_base + k * v_step;
+            if (v < n_vec) {
+                const uint4 x = src_v[v];
+                loc[k] = x;
+                pdst[v] = x;
+            }
+        }
+    } else {
+        for (int v = v_base; v < n_vec; v += v_step) pdst[v] = src_v[v];
+    }
 
     work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_all_svm_devices);
     if (lid == 0) {
@@ -2893,22 +2907,208 @@ kernel void mg_tp2_ar_p2p_bf16(
 
     global const uint4* recv_v = (global const uint4*)(((global ushort*)(uintptr_t)peer_bufs[rank]) + slot_off + row_off);
     global uint4* out_v = (global uint4*)(buf + row_off);
-    for (int v = v_base; v < n_vec; v += v_step) {
-        const ushort8 a = as_ushort8(src_v[v]);
-        const ushort8 b = as_ushort8(recv_v[v]);
-        ushort8 s;
-        if (rank == 0) {
-            s = (ushort8)(mg_f2bf(mg_bf2f(a.s0) + mg_bf2f(b.s0)), mg_f2bf(mg_bf2f(a.s1) + mg_bf2f(b.s1)),
-                          mg_f2bf(mg_bf2f(a.s2) + mg_bf2f(b.s2)), mg_f2bf(mg_bf2f(a.s3) + mg_bf2f(b.s3)),
-                          mg_f2bf(mg_bf2f(a.s4) + mg_bf2f(b.s4)), mg_f2bf(mg_bf2f(a.s5) + mg_bf2f(b.s5)),
-                          mg_f2bf(mg_bf2f(a.s6) + mg_bf2f(b.s6)), mg_f2bf(mg_bf2f(a.s7) + mg_bf2f(b.s7)));
-        } else {
-            s = (ushort8)(mg_f2bf(mg_bf2f(b.s0) + mg_bf2f(a.s0)), mg_f2bf(mg_bf2f(b.s1) + mg_bf2f(a.s1)),
-                          mg_f2bf(mg_bf2f(b.s2) + mg_bf2f(a.s2)), mg_f2bf(mg_bf2f(b.s3) + mg_bf2f(a.s3)),
-                          mg_f2bf(mg_bf2f(b.s4) + mg_bf2f(a.s4)), mg_f2bf(mg_bf2f(b.s5) + mg_bf2f(a.s5)),
-                          mg_f2bf(mg_bf2f(b.s6) + mg_bf2f(a.s6)), mg_f2bf(mg_bf2f(b.s7) + mg_bf2f(a.s7)));
+    if (reg_cache) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int v = v_base + k * v_step;
+            if (v < n_vec) {
+                const ushort8 a = as_ushort8(loc[k]);
+                const ushort8 b = as_ushort8(recv_v[v]);
+                ushort8 s;
+                if (rank == 0) {
+                    s = (ushort8)(mg_f2bf(mg_bf2f(a.s0) + mg_bf2f(b.s0)), mg_f2bf(mg_bf2f(a.s1) + mg_bf2f(b.s1)),
+                                  mg_f2bf(mg_bf2f(a.s2) + mg_bf2f(b.s2)), mg_f2bf(mg_bf2f(a.s3) + mg_bf2f(b.s3)),
+                                  mg_f2bf(mg_bf2f(a.s4) + mg_bf2f(b.s4)), mg_f2bf(mg_bf2f(a.s5) + mg_bf2f(b.s5)),
+                                  mg_f2bf(mg_bf2f(a.s6) + mg_bf2f(b.s6)), mg_f2bf(mg_bf2f(a.s7) + mg_bf2f(b.s7)));
+                } else {
+                    s = (ushort8)(mg_f2bf(mg_bf2f(b.s0) + mg_bf2f(a.s0)), mg_f2bf(mg_bf2f(b.s1) + mg_bf2f(a.s1)),
+                                  mg_f2bf(mg_bf2f(b.s2) + mg_bf2f(a.s2)), mg_f2bf(mg_bf2f(b.s3) + mg_bf2f(a.s3)),
+                                  mg_f2bf(mg_bf2f(b.s4) + mg_bf2f(a.s4)), mg_f2bf(mg_bf2f(b.s5) + mg_bf2f(a.s5)),
+                                  mg_f2bf(mg_bf2f(b.s6) + mg_bf2f(a.s6)), mg_f2bf(mg_bf2f(b.s7) + mg_bf2f(a.s7)));
+                }
+                out_v[v] = as_uint4(s);
+            }
         }
-        out_v[v] = as_uint4(s);
+    } else {
+        for (int v = v_base; v < n_vec; v += v_step) {
+            const ushort8 a = as_ushort8(src_v[v]);
+            const ushort8 b = as_ushort8(recv_v[v]);
+            ushort8 s;
+            if (rank == 0) {
+                s = (ushort8)(mg_f2bf(mg_bf2f(a.s0) + mg_bf2f(b.s0)), mg_f2bf(mg_bf2f(a.s1) + mg_bf2f(b.s1)),
+                              mg_f2bf(mg_bf2f(a.s2) + mg_bf2f(b.s2)), mg_f2bf(mg_bf2f(a.s3) + mg_bf2f(b.s3)),
+                              mg_f2bf(mg_bf2f(a.s4) + mg_bf2f(b.s4)), mg_f2bf(mg_bf2f(a.s5) + mg_bf2f(b.s5)),
+                              mg_f2bf(mg_bf2f(a.s6) + mg_bf2f(b.s6)), mg_f2bf(mg_bf2f(a.s7) + mg_bf2f(b.s7)));
+            } else {
+                s = (ushort8)(mg_f2bf(mg_bf2f(b.s0) + mg_bf2f(a.s0)), mg_f2bf(mg_bf2f(b.s1) + mg_bf2f(a.s1)),
+                              mg_f2bf(mg_bf2f(b.s2) + mg_bf2f(a.s2)), mg_f2bf(mg_bf2f(b.s3) + mg_bf2f(a.s3)),
+                              mg_f2bf(mg_bf2f(b.s4) + mg_bf2f(a.s4)), mg_f2bf(mg_bf2f(b.s5) + mg_bf2f(a.s5)),
+                              mg_f2bf(mg_bf2f(b.s6) + mg_bf2f(a.s6)), mg_f2bf(mg_bf2f(b.s7) + mg_bf2f(a.s7)));
+            }
+            out_v[v] = as_uint4(s);
+        }
+    }
+}
+
+// 21e2. Single-Global-Barrier Fused TP2 P2P BF16 AllReduce + Sandwich RMSNorm (128-GRF, 0 B spill, 0-ULP bit-exact).
+//       Keeps sub_out and updated residual in registers (uint4 loc[4]) across AR -> post-norm -> residual add -> pre-norm,
+//       eliminating 103 kernel launches + 5 global passes over D per layer (H must be multiple of 8 and <= 8192).
+// Grid: (M, 1, 1), Local: (256, 1, 1)
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_tp2_ar_p2p_post_pre_norm_bf16(
+    global const ushort* restrict sub_out,
+    global ushort*       restrict residual,
+    global const ushort* restrict post_w,
+    global const ushort* restrict pre_w,
+    global ushort*       restrict norm_out,
+    global const ulong*  restrict peer_bufs,
+    global const ulong*  restrict peer_flags,
+    global uint*         restrict sync,
+    const int rank, const int M, const int H, const int slot_stride,
+    const float post_eps, const float pre_eps
+) {
+    const int m    = (int)get_group_id(0);
+    const int n_wg = (int)get_num_groups(0);
+    const int lid  = (int)get_local_id(0);
+    const int peer = 1 - rank;
+    local uint  ep_slm;
+    local int   bail_slm;
+    local float sg_red[16];
+    if (lid == 0) ep_slm = sync[0] + 1u;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const uint ep   = ep_slm;
+    const uint slot = ep & 1u;
+    const int n_vec = H >> 3;
+    const long row_off  = (long)m * (long)H;
+    const long slot_off = (long)slot * (long)slot_stride;
+
+    global const uint4* src_v = (global const uint4*)(sub_out + row_off);
+    global uint4* pdst = (global uint4*)(((global ushort*)(uintptr_t)peer_bufs[peer]) + slot_off + row_off);
+
+    uint4 loc[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int v = lid + k * 256;
+        if (v < n_vec) {
+            const uint4 x = src_v[v];
+            loc[k] = x;
+            pdst[v] = x;
+        }
+    }
+
+    work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_all_svm_devices);
+    if (lid == 0) {
+        volatile global atomic_uint* cnt = (volatile global atomic_uint*)(sync + 8);
+        const uint old = atomic_fetch_add_explicit(cnt, 1u, memory_order_acq_rel, memory_scope_device);
+        if ((int)old == n_wg - 1) {
+            atomic_store_explicit(cnt, 0u, memory_order_relaxed, memory_scope_device);
+            sync[0] = ep;
+            atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acq_rel, memory_scope_all_svm_devices);
+            volatile global atomic_uint* pf = (volatile global atomic_uint*)(uintptr_t)peer_flags[peer];
+            atomic_store_explicit(&pf[rank], ep, memory_order_release, memory_scope_all_svm_devices);
+        }
+        volatile global atomic_uint* mf = (volatile global atomic_uint*)(uintptr_t)peer_flags[rank];
+        int bail = 0;
+        uint spins = 0u;
+        while ((int)(atomic_load_explicit(&mf[peer], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0) {
+            if (++spins > 0x3FFFFFFFu) { sync[16] = 1u; bail = 1; break; }
+        }
+        bail_slm = bail;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (bail_slm) return;
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
+
+    // Pass 1: receive peer shard, exact ordered BF16 sum in registers + accumulate post-norm RMS
+    global const uint4* recv_v = (global const uint4*)(((global ushort*)(uintptr_t)peer_bufs[rank]) + slot_off + row_off);
+    float sum2_s = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int v = lid + k * 256;
+        if (v < n_vec) {
+            const ushort8 a = as_ushort8(loc[k]);
+            const ushort8 b = as_ushort8(recv_v[v]);
+            ushort8 s;
+            if (rank == 0) {
+                s = (ushort8)(mg_f2bf(mg_bf2f(a.s0) + mg_bf2f(b.s0)), mg_f2bf(mg_bf2f(a.s1) + mg_bf2f(b.s1)),
+                              mg_f2bf(mg_bf2f(a.s2) + mg_bf2f(b.s2)), mg_f2bf(mg_bf2f(a.s3) + mg_bf2f(b.s3)),
+                              mg_f2bf(mg_bf2f(a.s4) + mg_bf2f(b.s4)), mg_f2bf(mg_bf2f(a.s5) + mg_bf2f(b.s5)),
+                              mg_f2bf(mg_bf2f(a.s6) + mg_bf2f(b.s6)), mg_f2bf(mg_bf2f(a.s7) + mg_bf2f(b.s7)));
+            } else {
+                s = (ushort8)(mg_f2bf(mg_bf2f(b.s0) + mg_bf2f(a.s0)), mg_f2bf(mg_bf2f(b.s1) + mg_bf2f(a.s1)),
+                              mg_f2bf(mg_bf2f(b.s2) + mg_bf2f(a.s2)), mg_f2bf(mg_bf2f(b.s3) + mg_bf2f(a.s3)),
+                              mg_f2bf(mg_bf2f(b.s4) + mg_bf2f(a.s4)), mg_f2bf(mg_bf2f(b.s5) + mg_bf2f(a.s5)),
+                              mg_f2bf(mg_bf2f(b.s6) + mg_bf2f(a.s6)), mg_f2bf(mg_bf2f(b.s7) + mg_bf2f(a.s7)));
+            }
+            const uint4 sp = as_uint4(s);
+            loc[k] = sp;
+            const float8 fv = mg_unpack_bf16_8(sp);
+            sum2_s = fma(fv.s0, fv.s0, fma(fv.s1, fv.s1, fma(fv.s2, fv.s2, fma(fv.s3, fv.s3, sum2_s))));
+            sum2_s = fma(fv.s4, fv.s4, fma(fv.s5, fv.s5, fma(fv.s6, fv.s6, fma(fv.s7, fv.s7, sum2_s))));
+        }
+    }
+
+    float sgs = sub_group_reduce_add(sum2_s);
+    if (get_sub_group_local_id() == 0) sg_red[get_sub_group_id()] = sgs;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 16) {
+        const float tot = sub_group_reduce_add(sg_red[lid]);
+        if (lid == 0) sg_red[0] = rsqrt(tot / (float)H + post_eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float inv_post = sg_red[0];
+
+    // Pass 2: r = residual + centered_rmsnorm(s), write residual ONCE, keep r in registers + accumulate pre-norm RMS
+    global uint4*       rv  = (global uint4*)(residual + row_off);
+    global const uint4* pwv = (global const uint4*)post_w;
+    float sum2_r = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int v = lid + k * 256;
+        if (v < n_vec) {
+            const float8 u   = mg_unpack_bf16_8(loc[k]);
+            const float8 pw  = mg_unpack_bf16_8(pwv[v]);
+            const float8 rv0 = mg_unpack_bf16_8(rv[v]);
+            const float8 r = (float8)(
+                mg_bfr(rv0.s0 + mg_bfr(u.s0 * inv_post * (1.0f + pw.s0))),
+                mg_bfr(rv0.s1 + mg_bfr(u.s1 * inv_post * (1.0f + pw.s1))),
+                mg_bfr(rv0.s2 + mg_bfr(u.s2 * inv_post * (1.0f + pw.s2))),
+                mg_bfr(rv0.s3 + mg_bfr(u.s3 * inv_post * (1.0f + pw.s3))),
+                mg_bfr(rv0.s4 + mg_bfr(u.s4 * inv_post * (1.0f + pw.s4))),
+                mg_bfr(rv0.s5 + mg_bfr(u.s5 * inv_post * (1.0f + pw.s5))),
+                mg_bfr(rv0.s6 + mg_bfr(u.s6 * inv_post * (1.0f + pw.s6))),
+                mg_bfr(rv0.s7 + mg_bfr(u.s7 * inv_post * (1.0f + pw.s7)))
+            );
+            const uint4 rp = mg_pack_bf16_8(r);
+            rv[v]  = rp;
+            loc[k] = rp;
+            sum2_r = fma(r.s0, r.s0, fma(r.s1, r.s1, fma(r.s2, r.s2, fma(r.s3, r.s3, sum2_r))));
+            sum2_r = fma(r.s4, r.s4, fma(r.s5, r.s5, fma(r.s6, r.s6, fma(r.s7, r.s7, sum2_r))));
+        }
+    }
+
+    sgs = sub_group_reduce_add(sum2_r);
+    if (get_sub_group_local_id() == 0) sg_red[get_sub_group_id()] = sgs;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 16) {
+        const float tot = sub_group_reduce_add(sg_red[lid]);
+        if (lid == 0) sg_red[0] = rsqrt(tot / (float)H + pre_eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float inv_pre = sg_red[0];
+
+    // Pass 3: norm_out = centered_rmsnorm(r, pre_w) directly from registers (0 re-read of residual!)
+    global const uint4* prw = (global const uint4*)pre_w;
+    global uint4*       nv  = (global uint4*)(norm_out + row_off);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int v = lid + k * 256;
+        if (v < n_vec) {
+            const float8 r  = mg_unpack_bf16_8(loc[k]);
+            const float8 pw = mg_unpack_bf16_8(prw[v]);
+            nv[v] = mg_pack_bf16_8(r * inv_pre * ((float8)(1.0f) + pw));
+        }
     }
 }
 
