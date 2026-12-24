@@ -845,9 +845,33 @@ MuseGlimmerTopKRow merge_tp2_topk_row(const MuseGlimmerTopKRow& r0, const MuseGl
     MuseGlimmerTopKRow m;
     const int n0 = std::min(r0.count, MuseGlimmerTopKRow::kShardK);
     const int n1 = std::min(r1.count, MuseGlimmerTopKRow::kShardK);
-    for (int i = 0; i < n0; ++i) { m.val[i] = r0.val[i]; m.idx[i] = r0.idx[i]; }
-    for (int i = 0; i < n1; ++i) { m.val[n0 + i] = r1.val[i]; m.idx[n0 + i] = r1.idx[i]; }
-    m.count = n0 + n1;
+    // Descending 2-way merge (val desc, idx asc tie-break).
+    // Both shards are sorted descending by mg_top64_s2_f32; keep all up to kMaxCand sorted
+    // so m.idx[0] is the true global argmax and top-k/top-p consumers see ordered candidates.
+    int i = 0, j = 0, out = 0;
+    while ((i < n0 || j < n1) && out < MuseGlimmerTopKRow::kMaxCand) {
+        bool pick0 = false;
+        if (i >= n0) {
+            pick0 = false;
+        } else if (j >= n1) {
+            pick0 = true;
+        } else {
+            const float v0 = r0.val[i];
+            const float v1 = r1.val[j];
+            pick0 = (v0 > v1) || (v0 == v1 && r0.idx[i] < r1.idx[j]);
+        }
+        if (pick0) {
+            m.val[out] = r0.val[i];
+            m.idx[out] = r0.idx[i];
+            ++i;
+        } else {
+            m.val[out] = r1.val[j];
+            m.idx[out] = r1.idx[j];
+            ++j;
+        }
+        ++out;
+    }
+    m.count = out;
     m.tail_bound = std::max(r0.tail_bound, r1.tail_bound);
     return m;
 }
