@@ -89,6 +89,11 @@ struct GenerateStats {
     int spec_accepted = 0;
     int spec_batched_steps = 0; // verify passes with drafts from two independent requests
     int spec_rounds = 0; // speculative decoding rounds: verify passes that drafted (k > 0)
+    int spec_ngram_drafted = 0;
+    int spec_ngram_accepted = 0;
+    int spec_ngram_rounds = 0;
+    int spec_ngram_pool_hits = 0;
+    int spec_ngram_chain_toks = 0;
     PrefixCacheResult prefix_result = PrefixCacheResult::Disabled;
     int cache_miss_pos = -1;            // Cache-Miss Inspector: first diverging token index (-1 when hit/disabled)
     std::string cache_miss_reason;      // Cache-Miss Inspector: empty/token_mismatch/mode_mismatch_*/split_mismatch/image_mismatch/budget_zero/evicted_by_budget/capture_refused

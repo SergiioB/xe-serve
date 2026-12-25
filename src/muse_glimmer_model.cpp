@@ -6963,13 +6963,15 @@ MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anc
     const bool sample_drafts = sp.temperature > 0.0f;
     const bool penalized_topk = PenalizedTopK::eligible(sp);
 
-    // 0. A context copy needs no drafter pass, so it also runs while DFlash-2 cools down.
+    // 0. Hybrid n-gram override (Tier-1 local context + Tier-2 shared RAM pool) runs before DFlash-2 cooldown.
     std::vector<int32_t> drafts;
-    if (policy && has_dflash()) {
-        const int cap = std::min({MuseGlimmerModel::kMaxVerify - 1, max_tokens - emitted_so_far - 1,
-                                  max_seq_len() - anchor_pos - 2});
-        policy->propose_copy(cap, drafts);
+    int copy_src = 0;
+    const int cap = std::min({MuseGlimmerModel::kMaxVerify - 1, max_tokens - emitted_so_far - 1,
+                              max_seq_len() - anchor_pos - 2});
+    if (policy && (has_dflash() || policy->has_ram_pool()) && cap > 0) {
+        policy->propose_hybrid_override(cap, drafts, &copy_src);
         res.copied = !drafts.empty();
+        res.copy_source = copy_src;
     }
     const int k_eff = res.copied ? (int)drafts.size()
                     : has_dflash() ? backoff.choose_k(std::min(k_cap, dflash_max_k())) : 0;
@@ -7017,6 +7019,7 @@ MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anc
     std::vector<std::vector<float>> q_probs;
     std::vector<float> conf;
     int k = k_eff;
+    int k_df_verified = 0;
     if (res.copied) {
         if (sample_drafts) { // a draft that is a function of history is a point mass
             for (int32_t t : drafts) {
@@ -7030,6 +7033,23 @@ MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anc
                            sample_drafts ? &q_ids : nullptr, sample_drafts ? &q_probs : nullptr,
                            policy ? &conf : nullptr);
         if (policy && k > 0) k = policy->verify_len(conf.data(), k);
+        k_df_verified = k;
+        if (policy && k > 0 && policy->chain_enabled() && cap > k) {
+            std::vector<int32_t> ext;
+            int chain_src = 0;
+            policy->propose_hybrid_chain(drafts.data(), k, cap, ext, &chain_src);
+            if (!ext.empty()) {
+                drafts.insert(drafts.end(), ext.begin(), ext.end());
+                if (sample_drafts) {
+                    for (int32_t t : ext) {
+                        q_ids.push_back({(int)t});
+                        q_probs.push_back({1.0f});
+                    }
+                }
+                k += (int)ext.size();
+                res.chain_toks = (int)ext.size();
+            }
+        }
     }
     if (!sample_drafts) { // verify_*() ignores q at temperature 0
         q_ids.resize((size_t)std::max(k, 0));
@@ -7140,13 +7160,17 @@ MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anc
     // 3. History-only backoff update + #189 post-EOS / max_tokens over-commit clamping BEFORE KV/DFlash commit!
     if (!res.copied) backoff.on_round(k, n_acc);
     if (policy) {
-        if (res.copied) policy->on_copy_round(k, n_acc);
-        else policy->on_draft_round(conf.data(), k, n_acc);
+        if (res.copied) {
+            if (res.copy_source == 2) policy->on_pool_round(k, n_acc);
+            else policy->on_copy_round(k, n_acc);
+        } else if (k_df_verified > 0) {
+            policy->on_draft_round(conf.data(), k_df_verified, std::min(n_acc, k_df_verified));
+        }
     }
     const int n_commit = clamp_spec_accepted_tokens(drafts.data(), n_acc, bonus,
                                                     emitted_so_far, max_tokens, stop_on_eos, eos_ids);
     rollback_kv(anchor_pos + n_commit);
-    if (n_commit > 0) {
+    if (n_commit > 0 && has_dflash()) {
         dflash_ingest_committed(anchor_pos, n_commit, 0);
         if (!tp_mode_ || stages_[0]->dflash_l2_head_ready()) {
             auto& obs = tp_mode_ ? stages_[0] : stages_.back();

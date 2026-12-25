@@ -265,6 +265,7 @@ SUITES = [
     cpp("test_lineage_prefix_cache_cpu", flags=PTHREAD),
     cpp("test_lineage_parking_cpu", flags=PTHREAD),
     cpp("test_muse_q4_strip_cpu"),
+    cpp("test_muse_ram_ngram_cpu"),
     cpp("test_xe_core_cpu"),
     cpp("test_xe_core_phase1_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_xe_core_concepts_cpu"),

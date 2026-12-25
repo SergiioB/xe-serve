@@ -78,6 +78,8 @@ struct MuseSpecStepResult {
     int n_commit = 0;
     bool used_draft = false;
     bool copied = false;      // the drafts are a context copy, no DFlash-2 pass ran
+    int copy_source = 0;      // 0=none, 1=local_ctx, 2=ram_pool
+    int chain_toks = 0;       // tokens appended after DFlash-2 via n-gram tail extension
     std::vector<int> emitted; // accepted draft tokens + bonus (clamped at EOS/max_tokens)
 };
 

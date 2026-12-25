@@ -137,6 +137,10 @@ struct Job {
     MuseSpecPolicy spec_policy;
     bool spec_policy_on = false;
     bool spec_copy_active = false;
+    int spec_copy_source = 0;
+    int spec_chain_count = 0;
+    bool ngram_prompt_ingested = false;
+    vector<int32_t> ngram_gen_tokens;
     int pressure = 0;
     bool reduced = false;
     bool started = false;
@@ -254,6 +258,7 @@ struct PrefixCacheOptions {
 };
 struct RamBatchConfig {
     MuseRamPrefixCache* ram_cache = nullptr;
+    MuseRamNgramPool* ram_ngram = nullptr;
     bool enable_parking = false;
     int think_open_id = -1;
     int park_slice_tokens = 128;
@@ -316,6 +321,8 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
     const bool ram_cache_on = HasMuseRamOps<Device> && !zc_pc && ram_cfg.ram_cache != nullptr && ram_cfg.ram_cache->enabled();
     const bool parking_on = HasMuseRamOps<Device> && !zc_pc && ram_cfg.enable_parking;
     const bool lineage_pc = !zc_pc && !ram_cache_on && !parking_on && pc_opt.enabled;
+    const bool ram_ngram_on = ram_cfg.ram_ngram != nullptr && ram_cfg.ram_ngram->enabled() &&
+                              MuseSpecPolicy::env_enabled();
     const bool track_ram_tokens = ram_cache_on || parking_on;
     const size_t max_pending = parking_on ? max<size_t>(16, ram_cfg.max_queue) : size_t(max(16, n_slots * 2));
     const uint64_t per_slot_budget = lineage_pc ? (pc_opt.total_budget_bytes / uint64_t(n_slots)) : 0;
@@ -1029,8 +1036,23 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         }
                         if (r.muse_vision) r.muse_vision->release();
                         const auto &row = rows.at(0);
+                        const int first_tok = j.sampler.sample_from_topk(row.val, row.idx, row.count, r.sampling);
+                        if (j.spec_policy_on) {
+                            j.spec_policy.observe(first_tok);
+                        }
+                        if (ram_ngram_on && !j.ngram_prompt_ingested) {
+                            ram_cfg.ram_ngram->observe_tokens(r.prompt_ids.data(), r.prompt_ids.size());
+                            ram_cfg.ram_ngram->end_segment();
+                            j.ngram_prompt_ingested = true;
+                            j.ngram_gen_tokens.push_back(first_tok);
+                        }
                         shared_ptr<Job> done_job;
-                        send(pre, j.sampler.sample_from_topk(row.val, row.idx, row.count, r.sampling), &done_job);
+                        send(pre, first_tok, &done_job);
+                        if (ram_ngram_on && done_job && !done_job->ngram_gen_tokens.empty()) {
+                            ram_cfg.ram_ngram->observe_tokens(done_job->ngram_gen_tokens.data(),
+                                                              done_job->ngram_gen_tokens.size());
+                            ram_cfg.ram_ngram->end_segment();
+                        }
                         if (ram_cache_on && done_job) {
                             meta[(size_t)pre].tokens = done_job->committed_tokens;
                             meta[(size_t)pre].image_tags = muse_slice_image_tags(done_job->image_tags, done_job->pos);
@@ -1064,19 +1086,48 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     continue;
                 }
                 vector<Model::Proposal> proposals;
+                vector<size_t> prop_span_idx;
+                int budget_left = std::max(0, 64 - (int)decoding.size());
+                int ng_rows_used = 0;
                 for (int i : decoding) {
                     auto &j = *slots[i];
                     auto &r = j.req;
-                    int k = j.depth(decoding.size(), K, adaptive);
+                    if (ram_ngram_on) {
+                        if (!j.spec_policy_on) {
+                            j.spec_policy_on = true;
+                            if (!r.prompt_ids.empty()) j.spec_policy.observe(r.prompt_ids.data(), r.prompt_ids.size());
+                        }
+                        j.spec_policy.set_ram_pool(ram_cfg.ram_ngram);
+                    }
                     j.drafts.clear();
                     j.ids.clear();
                     j.probs.clear();
                     j.spec_copy_active = false;
-                    if (k > 0 && j.spec_policy_on) {
-                        j.spec_policy.propose_copy(k, j.drafts);
+                    j.spec_copy_source = 0;
+                    j.spec_chain_count = 0;
+                    int k = 0;
+                    const bool multi = decoding.size() > 1;
+                    const int df_k_hint = j.depth(decoding.size(), K, adaptive);
+                    // Keep multi-slot batches inside existing wave boundaries:
+                    // C=2/4: copy uses <= df_k_hint (skip DFlash-2 with zero M bloat).
+                    // C=8 (df_k_hint == 0): cap total batch rows M <= 16.
+                    const int batch_copy_max = multi ? ((df_k_hint > 0) ? df_k_hint : 4) : 15;
+                    const int ng_budget = (multi && df_k_hint == 0)
+                        ? std::max(0, 16 - (int)decoding.size() - ng_rows_used)
+                        : budget_left;
+                    const int slot_cap = std::min({batch_copy_max, ng_budget,
+                                                   r.max_tokens - j.stats.completion_tokens - 1,
+                                                   cfg.max_seq - j.pos - 1});
+                    const int min_local = multi ? 8 : 3;
+                    const int min_pool  = multi ? 8 : 4;
+                    if (slot_cap > 0 && j.spec_policy_on) {
+                        int src = 0;
+                        j.spec_policy.propose_hybrid_override(slot_cap, j.drafts, &src, min_local, min_pool);
                         if (!j.drafts.empty()) {
                             j.spec_copy_active = true;
+                            j.spec_copy_source = src;
                             k = (int)j.drafts.size();
+                            ng_rows_used += k;
                             if (r.sampling.temperature > 0) {
                                 j.ids.reserve((size_t)k);
                                 j.probs.reserve((size_t)k);
@@ -1087,17 +1138,52 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             }
                         }
                     }
+                    if (!j.spec_copy_active) {
+                        k = std::min(budget_left, df_k_hint);
+                    }
+                    budget_left = std::max(0, budget_left - k);
+                    const size_t sp_idx = spans.size();
                     spans.push_back({i, j.pos, k + 1});
                     if (k && !j.spec_copy_active) {
                         bool sample = r.sampling.temperature > 0;
                         proposals.push_back({spans.back(), j.next, sample ? &r.sampling : nullptr,
                                              sample ? &j.sampler : nullptr, &j.drafts,
                                              sample ? &j.ids : nullptr, sample ? &j.probs : nullptr});
+                        prop_span_idx.push_back(sp_idx);
                     } else if (!j.spec_copy_active && j.backoff.blocked())
                         j.backoff.tick();
                 }
 
                 model.propose_batch(proposals);
+                if (budget_left > 0 && decoding.size() == 1) {
+                    for (size_t pi = 0; pi < proposals.size() && budget_left > 0; ++pi) {
+                        const size_t sp_idx = prop_span_idx[pi];
+                        const int i = spans[sp_idx].slot;
+                        auto &j = *slots[i];
+                        auto &r = j.req;
+                        if (!j.spec_policy_on || !j.spec_policy.chain_enabled() || j.drafts.empty()) continue;
+                        const int k_df = (int)j.drafts.size();
+                        const int ext_cap = std::min({15 - k_df, budget_left,
+                                                      r.max_tokens - j.stats.completion_tokens - 1 - k_df,
+                                                      cfg.max_seq - j.pos - 1 - k_df});
+                        if (ext_cap <= 0) continue;
+                        vector<int32_t> ext;
+                        int csrc = 0;
+                        j.spec_policy.propose_hybrid_chain(j.drafts.data(), k_df, k_df + ext_cap, ext, &csrc);
+                        if (!ext.empty()) {
+                            j.drafts.insert(j.drafts.end(), ext.begin(), ext.end());
+                            if (r.sampling.temperature > 0) {
+                                for (int32_t t : ext) {
+                                    j.ids.push_back({(int)t});
+                                    j.probs.push_back({1.0f});
+                                }
+                            }
+                            spans[sp_idx].rows += (int)ext.size();
+                            j.spec_chain_count = (int)ext.size();
+                            budget_left -= (int)ext.size();
+                        }
+                    }
+                }
                 for (int i : decoding) {
                     auto &j = *slots[i];
                     input.push_back(j.next);
@@ -1140,10 +1226,20 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             bonus = j.sampler.sample_from_topk(row.val, row.idx, row.count, sp);
                         }
                         if (j.spec_copy_active) {
-                            j.spec_policy.on_copy_round(k, accepted);
+                            if (j.spec_copy_source == 2) j.spec_policy.on_pool_round(k, accepted);
+                            else j.spec_policy.on_copy_round(k, accepted);
+                            j.stats.spec_ngram_rounds += 1;
+                            j.stats.spec_ngram_drafted += k;
+                            j.stats.spec_ngram_accepted += accepted;
+                            if (j.spec_copy_source == 2) j.stats.spec_ngram_pool_hits += 1;
                             j.spec_copy_active = false;
+                            j.spec_copy_source = 0;
                         } else {
                             j.observe(k, accepted);
+                        }
+                        if (j.spec_chain_count > 0) {
+                            j.stats.spec_ngram_chain_toks += j.spec_chain_count;
+                            j.spec_chain_count = 0;
                         }
                         int count = clamp_spec_accepted_tokens(j.drafts.data(), accepted, bonus,
                                                                j.stats.completion_tokens, r.max_tokens,
@@ -1152,8 +1248,9 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             throw runtime_error("invalid commit");
                         counts.push_back(count);
                         if (j.spec_policy_on) {
-                            j.spec_policy.observe(anchor_tok);
-                            for (int t = 1; t < count; ++t) j.spec_policy.observe(j.drafts[(size_t)(t - 1)]);
+                            for (int t = 0; t < count; ++t) {
+                                j.spec_policy.observe(t < accepted ? j.drafts[(size_t)t] : bonus);
+                            }
                         }
                         if constexpr (requires { model.dflash_observe_tokens((const int32_t*)nullptr, 0); }) {
                             const int32_t a32 = (int32_t)anchor_tok;
@@ -1171,6 +1268,11 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         j.pos += count;
                         j.slice_tokens += count;
                         off += span.rows;
+                        if (ram_ngram_on) {
+                            for (int t = 0; t < count; ++t) {
+                                j.ngram_gen_tokens.push_back(t < accepted ? j.drafts[(size_t)t] : bonus);
+                            }
+                        }
                         shared_ptr<Job> done_job;
                         for (int t = 0; t < count && slots[i]; t++) {
                             int token = t < accepted ? j.drafts[t] : bonus;
@@ -1178,6 +1280,11 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         }
                         // Never retain an ended or disconnected request's assistant history unless RAM cache is enabled.
                         if (!slots[i]) {
+                            if (ram_ngram_on && done_job && !done_job->ngram_gen_tokens.empty()) {
+                                ram_cfg.ram_ngram->observe_tokens(done_job->ngram_gen_tokens.data(),
+                                                                  done_job->ngram_gen_tokens.size());
+                                ram_cfg.ram_ngram->end_segment();
+                            }
                             if (ram_cache_on && done_job) {
                                 clean_finished.emplace_back(i, std::move(done_job));
                             } else {

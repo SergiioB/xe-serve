@@ -2018,6 +2018,13 @@ std::string build_timings_json(const GenerateStats& st) {
             json += ",\"spec_batched_steps\":" + std::to_string(st.spec_batched_steps);
         if (st.spec_rounds > 0)
             json += ",\"draft_rounds\":" + std::to_string(st.spec_rounds);
+        if (st.spec_ngram_rounds > 0 || st.spec_ngram_chain_toks > 0) {
+            json += ",\"spec_ngram_drafted\":" + std::to_string(st.spec_ngram_drafted);
+            json += ",\"spec_ngram_accepted\":" + std::to_string(st.spec_ngram_accepted);
+            json += ",\"spec_ngram_rounds\":" + std::to_string(st.spec_ngram_rounds);
+            json += ",\"spec_ngram_pool_hits\":" + std::to_string(st.spec_ngram_pool_hits);
+            json += ",\"spec_ngram_chain_toks\":" + std::to_string(st.spec_ngram_chain_toks);
+        }
     } else {
         std::snprintf(buf, sizeof(buf),
             "{\"prompt_n\":%d,\"cache_n\":%d,\"prompt_ms\":%.2f,\"prompt_per_token_ms\":%.2f,\"prompt_per_second\":%.2f,"

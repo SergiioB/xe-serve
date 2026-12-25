@@ -9228,7 +9228,8 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
                                     int think_open_id = -1,
                                     const xe2::MuseGlimmerVisionContext* vision = nullptr,
                                     const std::vector<int>* vision_cache_key = nullptr,
-                                    MuseParkingLot* parking = nullptr) {
+                                    MuseParkingLot* parking = nullptr,
+                                    xe2::MuseRamNgramPool* ram_ngram = nullptr) {
     SessionIO io = with_session_guard(io_in, sp, std::chrono::steady_clock::now());
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab = pipe.config().vocab_size;
@@ -9255,7 +9256,8 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
     }
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
     const bool want_logits = do_sample || !dump_logits_path.empty();
-    const bool spec_on = (dflash_k > 0) && pipe.has_dflash() &&
+    const bool ngram_only_ok = (ram_ngram != nullptr && ram_ngram->enabled() && xe2::MuseSpecPolicy::env_enabled());
+    const bool spec_on = ((dflash_k > 0 && pipe.has_dflash()) || ngram_only_ok) &&
                          !io.structured && !io.thinking_budget &&
                          !sp.reports_logprobs() && sp.suppressed_token_id < 0;
 
@@ -9395,8 +9397,10 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         xe2::SpecAdaptiveBackoff backoff(dflash_k >= 4 ? xe2::break_even_backoff_config(dflash_k, 0.35)
                                                        : xe2::SpecAdaptiveBackoff::default_config());
         std::optional<xe2::MuseSpecPolicy> policy;
+        int ng_drafted = 0, ng_accepted = 0, ng_rounds = 0, ng_pool_hits = 0, ng_chain_toks = 0;
         if (xe2::MuseSpecPolicy::env_enabled()) {
-            policy.emplace(dflash_k);
+            policy.emplace(pipe.has_dflash() ? dflash_k : 0);
+            policy->set_ram_pool(ram_ngram);
             policy->observe(prompt.data(), prompt.size());
             policy->observe(tok);
         }
@@ -9404,7 +9408,7 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
             if (io.should_abort()) { hit_eos = true; break; }
             reserve_rows(pos + xe2::MuseGlimmerModel::kMaxVerify + 1);
             const int prev_tok = tok;
-            const int k_cap = std::min({dflash_k, max_tokens - (int)gen.size() - 1, max_seq - pos - 1});
+            const int k_cap = std::min({pipe.has_dflash() ? dflash_k : 0, max_tokens - (int)gen.size() - 1, max_seq - pos - 1});
             xe2::MuseSpecStepResult step = pipe.dflash_spec_step(
                 prev_tok, pos, std::max(0, k_cap), (int)gen.size(), max_tokens,
                 stop_on_eos, eos_ids, sp, sampler, backoff, policy ? &*policy : nullptr);
@@ -9414,6 +9418,13 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
                 ++spec_rounds;
                 spec_drafted += step.drafted;
                 spec_accepted += step.accepted;
+                if (step.copied) {
+                    ++ng_rounds;
+                    ng_drafted += step.drafted;
+                    ng_accepted += step.accepted;
+                    if (step.copy_source == 2) ++ng_pool_hits;
+                }
+                ng_chain_toks += step.chain_toks;
             }
             if (step.emitted.empty()) break;
             kv_tokens.push_back(prev_tok);
@@ -9429,6 +9440,21 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
             }
             pos = (int)kv_tokens.size();
             tok = gen.back();
+        }
+        if (ram_ngram && ram_ngram->enabled() && !io.should_abort()) {
+            ram_ngram->observe_tokens(prompt.data(), prompt.size());
+            ram_ngram->end_segment();
+            if (!gen.empty()) {
+                ram_ngram->observe_tokens(gen.data(), gen.size());
+                ram_ngram->end_segment();
+            }
+        }
+        if (io.stats) {
+            io.stats->spec_ngram_drafted = ng_drafted;
+            io.stats->spec_ngram_accepted = ng_accepted;
+            io.stats->spec_ngram_rounds = ng_rounds;
+            io.stats->spec_ngram_pool_hits = ng_pool_hits;
+            io.stats->spec_ngram_chain_toks = ng_chain_toks;
         }
     } else {
         std::vector<xe2::MuseGlimmerTopKRow> tk_rows;
@@ -10894,6 +10920,7 @@ static int run_main(int argc, char** original_argv) {
     bool prefix_cache_asked = false;  // --prefix-cache given (and not undone by a later --no-prefix-cache)
     bool check_updates = true;
     int64_t prefix_cache_mb = -1; // -1 => auto (min(4096 MiB, 25% MemAvailable) when >= 8 GiB free, else 0); N => min(N MiB, 25% MemAvailable)
+    int64_t ngram_ram_mb = -1;    // -1 => XE_MUSE_RAM_NGRAM_MB or auto 256 MiB capped at MemAvailable/32; 0 => off
     bool prefix_cache_nvme_dir_set = false;
     std::string prefix_cache_nvme_dir_arg;
     bool prefix_cache_nvme_gb_set = false;
@@ -11171,6 +11198,11 @@ static int run_main(int argc, char** original_argv) {
             const long long mb = parse_i64(a, next_val(a, i));
             if (mb < 0 || mb > 262144) throw std::runtime_error("--prefix-cache-mb must be 0..262144");
             prefix_cache_mb = (int64_t)mb;
+        }
+        else if (a == "--ngram-ram-mb") {
+            const long long mb = parse_i64(a, next_val(a, i));
+            if (mb < 0 || mb > 16384) throw std::runtime_error("--ngram-ram-mb must be 0..16384");
+            ngram_ram_mb = (int64_t)mb;
         }
         else if (a == "--prefix-cache-nvme-dir") {
             prefix_cache_nvme_dir_set = true;
@@ -13396,6 +13428,20 @@ static int run_main(int argc, char** original_argv) {
                     return vp->probe_image(b, n, gh, gw, nt, e);
                 };
             }
+            const uint64_t ng_mb = xe2::MuseRamNgramPool::resolve_budget_mb(ngram_ram_mb);
+            xe2::MuseRamNgramPool mg_ram_ngram((size_t)ng_mb << 20);
+            const char* ng_persist_env = std::getenv("XE_MUSE_NGRAM_PERSIST");
+            const std::string ng_persist_path = (ng_persist_env && ng_persist_env[0] != '\0') ? ng_persist_env : "";
+            if (mg_ram_ngram.enabled() && !ng_persist_path.empty()) {
+                if (mg_ram_ngram.load_snapshot(ng_persist_path)) {
+                    std::printf("[MuseNgram] loaded snapshot %s\n", ng_persist_path.c_str());
+                }
+            }
+            struct NgPersistGuard {
+                xe2::MuseRamNgramPool* p;
+                std::string path;
+                ~NgPersistGuard() { if (p && p->enabled() && !path.empty()) p->save_snapshot(path); }
+            } ng_persist_guard{&mg_ram_ngram, ng_persist_path};
             if (muse_batch_mode) {
                 const bool zc_on = pipe.kv_zc_enabled();
                 hc.max_concurrent = max_concurrent;
@@ -13422,6 +13468,7 @@ static int run_main(int argc, char** original_argv) {
                 const bool park_en = pipe.tp2() && !zc_on &&
                     !(std::getenv("XE_MG_NO_RAM_PARK") && std::strcmp(std::getenv("XE_MG_NO_RAM_PARK"), "1") == 0);
                 xe2::muse_batch::RamBatchConfig ram_cfg;
+                ram_cfg.ram_ngram = mg_ram_ngram.enabled() ? &mg_ram_ngram : nullptr;
                 if (pipe.tp2() && !zc_on) {
                     ram_cfg.ram_cache = &ram_cache;
                     ram_cfg.enable_parking = park_en;
@@ -13440,11 +13487,12 @@ static int run_main(int argc, char** original_argv) {
                            : (prefix_cache_enabled
                                   ? ("on" + (mg_pc_budget > 0 ? " (budget=" + std::to_string(mg_pc_budget >> 20) + " MiB)" : ""))
                                   : "off"));
-                std::printf("[Muse] %d slots (%s, %s, kv=%s), shared DFlash K=%d%s, prefix cache %s, overflow park %s\n",
+                std::printf("[Muse] %d slots (%s, %s, kv=%s), shared DFlash K=%d%s, prefix cache %s, overflow park %s, ram ngram %zu MiB\n",
                             max_concurrent, pipe.tp2() ? "TP=2" : "1x GPU",
                             xe2::muse_quant_format_name(pipe.config().quant_format),
                             kv_quant_str.c_str(), eff_dflash_k, adaptive ? " adaptive" : "",
-                            pc_desc.c_str(), park_en ? "ON" : "OFF");
+                            pc_desc.c_str(), park_en ? "ON" : "OFF",
+                            mg_ram_ngram.enabled() ? (mg_ram_ngram.budget_bytes() >> 20) : 0u);
                 return xe2::muse_batch::run(pipe, hc, eos_ids, eff_dflash_k, adaptive,
                     [&](GenerateFn generate) { return serve_or_repl(hc, tok, std::move(generate)); },
                     xe2::muse_batch::NoEvents{}, pc_opt, ram_cfg);
@@ -13512,7 +13560,8 @@ static int run_main(int argc, char** original_argv) {
                                          ((!has_vis || keyed) && mg_pc.enabled()) ? &mg_pc : nullptr,
                                          req.system_prefix_tokens, mg_think_open,
                                          has_vis ? &req_vctx : nullptr,
-                                         keyed ? &req_cache_key : nullptr, mg_lot.enabled() ? &mg_lot : nullptr);
+                                         keyed ? &req_cache_key : nullptr, mg_lot.enabled() ? &mg_lot : nullptr,
+                                         mg_ram_ngram.enabled() ? &mg_ram_ngram : nullptr);
                 return st;
             });
         }
