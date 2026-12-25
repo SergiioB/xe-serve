@@ -1202,7 +1202,11 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_tp2_ar_unpack_add_i8_g128_post_pre_norm = nullptr;
     ze_kernel_handle_t k_tp2_ar_pack_i4_g64_p2p = nullptr;
     ze_kernel_handle_t k_tp2_ar_unpack_add_i4_g64_post_pre_norm = nullptr;
-    int tp_ar_i4_mode = 0; // XE_MG_TP_AR_I4: 0=off, 1=b6 layers, 2=all layers
+    ze_kernel_handle_t k_tp2_ar_pack_i4_g64_o1_p2p = nullptr;
+    ze_kernel_handle_t k_tp2_ar_unpack_add_i4_g64_o1_post_pre_norm = nullptr;
+    ze_kernel_handle_t k_tp2_ar_pack_i6_g64_p2p = nullptr;
+    ze_kernel_handle_t k_tp2_ar_unpack_add_i6_g64_post_pre_norm = nullptr;
+    int tp_ar_i4_mode = 0; // XE_MG_TP_AR_I4: 0=i8, 1=i4_b6, 2=i4_all, 3=i4_o1_all, 4=i6_all, 5=i4_o1_b6+i6_other
     bool tp_ar_g128 = true;
     bool tp_ar_wg2  = false;
     bool tp_ar_fuse_norm = true;
@@ -1454,8 +1458,12 @@ struct MuseGlimmerModel::Impl {
         k_tp2_ar_unpack_add_i8_g128_post_pre_norm = rt->try_get_kernel(mod128, "mg_tp2_ar_unpack_add_i8_g128_post_pre_norm_bf16");
         k_tp2_ar_pack_i4_g64_p2p    = rt->try_get_kernel(mod128, "mg_tp2_ar_pack_i4_g64_p2p");
         k_tp2_ar_unpack_add_i4_g64_post_pre_norm = rt->try_get_kernel(mod128, "mg_tp2_ar_unpack_add_i4_g64_post_pre_norm_bf16");
+        k_tp2_ar_pack_i4_g64_o1_p2p = rt->try_get_kernel(mod128, "mg_tp2_ar_pack_i4_g64_o1_p2p");
+        k_tp2_ar_unpack_add_i4_g64_o1_post_pre_norm = rt->try_get_kernel(mod128, "mg_tp2_ar_unpack_add_i4_g64_o1_post_pre_norm_bf16");
+        k_tp2_ar_pack_i6_g64_p2p    = rt->try_get_kernel(mod128, "mg_tp2_ar_pack_i6_g64_p2p");
+        k_tp2_ar_unpack_add_i6_g64_post_pre_norm = rt->try_get_kernel(mod128, "mg_tp2_ar_unpack_add_i6_g64_post_pre_norm_bf16");
         if (const char* raw = std::getenv("XE_MG_TP_AR_I4")) {
-            tp_ar_i4_mode = std::clamp(std::atoi(raw), 0, 2);
+            tp_ar_i4_mode = std::clamp(std::atoi(raw), 0, 5);
         }
         tp_ar_g128 = !env_flag_on("XE_MG_TP_AR_ROW_I8");
         tp_ar_wg2  = !env_flag_on("XE_MG_AR_WG1");
@@ -1982,16 +1990,28 @@ struct MuseGlimmerModel::Impl {
                                           int M, int D, bool allow_i4) {
         if (M <= kMaxBatchRows || opt.tp_size <= 1 || opt.tp_peer == nullptr || !opt.tp_peer->p2p) return false;
         if (!tp_ar_fuse_norm || tp_bf16_prefill || !tp_ar_g128 || (D % 128) != 0 || D > 8192) return false;
-        const bool use_i4 = (tp_ar_i4_mode == 2 || (tp_ar_i4_mode == 1 && allow_i4)) &&
-                            k_tp2_ar_pack_i4_g64_p2p != nullptr &&
-                            k_tp2_ar_unpack_add_i4_g64_post_pre_norm != nullptr;
-        if (!use_i4 && (k_tp2_ar_pack_i8_g128_p2p == nullptr ||
-                        k_tp2_ar_unpack_add_i8_g128_post_pre_norm == nullptr)) {
-            return false;
+        ze_kernel_handle_t k_pack = k_tp2_ar_pack_i8_g128_p2p;
+        ze_kernel_handle_t k_unpk = k_tp2_ar_unpack_add_i8_g128_post_pre_norm;
+        if (tp_ar_i4_mode == 3 && k_tp2_ar_pack_i4_g64_o1_p2p && k_tp2_ar_unpack_add_i4_g64_o1_post_pre_norm) {
+            k_pack = k_tp2_ar_pack_i4_g64_o1_p2p;
+            k_unpk = k_tp2_ar_unpack_add_i4_g64_o1_post_pre_norm;
+        } else if (tp_ar_i4_mode == 4 && k_tp2_ar_pack_i6_g64_p2p && k_tp2_ar_unpack_add_i6_g64_post_pre_norm) {
+            k_pack = k_tp2_ar_pack_i6_g64_p2p;
+            k_unpk = k_tp2_ar_unpack_add_i6_g64_post_pre_norm;
+        } else if (tp_ar_i4_mode == 5) {
+            if (allow_i4 && k_tp2_ar_pack_i4_g64_o1_p2p && k_tp2_ar_unpack_add_i4_g64_o1_post_pre_norm) {
+                k_pack = k_tp2_ar_pack_i4_g64_o1_p2p;
+                k_unpk = k_tp2_ar_unpack_add_i4_g64_o1_post_pre_norm;
+            } else if (!allow_i4 && k_tp2_ar_pack_i6_g64_p2p && k_tp2_ar_unpack_add_i6_g64_post_pre_norm) {
+                k_pack = k_tp2_ar_pack_i6_g64_p2p;
+                k_unpk = k_tp2_ar_unpack_add_i6_g64_post_pre_norm;
+            }
+        } else if ((tp_ar_i4_mode == 2 || (tp_ar_i4_mode == 1 && allow_i4)) &&
+                   k_tp2_ar_pack_i4_g64_p2p && k_tp2_ar_unpack_add_i4_g64_post_pre_norm) {
+            k_pack = k_tp2_ar_pack_i4_g64_p2p;
+            k_unpk = k_tp2_ar_unpack_add_i4_g64_post_pre_norm;
         }
-        ze_kernel_handle_t k_pack = use_i4 ? k_tp2_ar_pack_i4_g64_p2p : k_tp2_ar_pack_i8_g128_p2p;
-        ze_kernel_handle_t k_unpk = use_i4 ? k_tp2_ar_unpack_add_i4_g64_post_pre_norm
-                                           : k_tp2_ar_unpack_add_i8_g128_post_pre_norm;
+        if (k_pack == nullptr || k_unpk == nullptr) return false;
         for (int r0 = 0; r0 < M; r0 += tp_max_rows) {
             const int nr = std::min(tp_max_rows, M - r0);
             const size_t row_b = (size_t)r0 * (size_t)D * sizeof(uint16_t);
