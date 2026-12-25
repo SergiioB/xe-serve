@@ -38,6 +38,7 @@
 #include "qwen4_pp_split.hpp"
 #include "qwen4_prefix_cache.hpp"
 #include "qwen4_prefix_upload_runs.hpp"
+#include "qwen4_snapshot_restore.hpp"
 #include "qwen4_tp_int8.hpp"
 #include "qwen4_step_graph.hpp"
 #include "qwen4_tp_pipeline.hpp"
@@ -47,6 +48,7 @@
 #include "qwen4_qsa_score_stride.hpp"
 #include "qwen4_verify_rows.hpp"
 #include "qwen4_qsa_topk.hpp"
+#include "qwen4_slab_engine.hpp"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -381,6 +383,12 @@ public:
     int step_decode_rows_ = 8;
     int max_splits_ = 128;
     bool use_graph_replay_ = true;
+    // Partial MoE-cache (moe_slots_ > 0) disables target step replay (host-dependent routing), but commit lists
+    // contain no MoE routing: commit_verify / commit_verify_batch may still replay/defer their recorded lists.
+    // Set only in init_moe_cache when XE_PARTIAL_COMMIT_GRAPH is on (default 1; 0 opts out) and no other
+    // feature disabled graph replay.
+    bool partial_commit_graph_ = false;
+    bool commit_graph_replay_ok() const { return use_graph_replay_ || partial_commit_graph_; }
     bool use_dpas_m1_ = false;
     bool has_shadow_lm_head_ = false;
     int tp_rank_ = 0;
@@ -412,6 +420,75 @@ public:
     size_t kv_sink_bytes(bool side_has_sink, int kv_heads) const {
         return side_has_sink ? 4ULL * (size_t)kv_heads * (size_t)cfg_.head_dim * sizeof(uint16_t) : 0;
     }
+    // Decode-only cold-KV slab prototype (XE_KV_SLAB_TOKENS, default off). Temporary short-context guards
+    // keep the full linear KV allocated alongside the packed slab. Per-layer slab device storage uses the
+    // packed [layer][slot][2080*Hkv B] layout in qwen4_slab_layout.hpp; the pinned host cold store uses
+    // [layer][group][2080*Hkv B]. Decode M=1 uses event-gated recorded graphs: each QSA layer's selector
+    // D2H copy signals a host-visible request event, a recorded wait on the ready event gates the slab
+    // attention, and the host services LRU/BCS fetches between events; eager host readback remains the
+    // fallback when graph replay is disabled (--no-graph / XE_SERVE_PROFILE=1).
+    bool slab_enabled_ = false;
+    bool slab_long_context_ = false;   // max_seq > 8192: 131K snapshot-handoff mode, no linear device KV allocation
+    int  slab_tokens_ = 0;             // parsed XE_KV_SLAB_TOKENS (0 = off)
+    int  slab_slots_ = 0;              // slab blocks per QSA layer = slab_tokens_ / 4
+    int  slab_num_groups_ = 0;         // cold-store blocks per layer = ceil(max_seq / 4)
+    int  slab_block_bytes_ = 0;        // q4_slab_block_bytes(Hkv) = 4160 for Hkv=2
+    std::vector<int> slab_qsa_layers_;
+    std::vector<int> slab_layer_index_; // [cfg_.num_layers] -> 0..Q-1 QSA order (graph event/tail-slot index), -1 otherwise
+    std::vector<void*> slab_dev_;      // [cfg_.num_layers] per-QSA-layer device slab, nullptr otherwise
+    std::vector<uint8_t*> slab_cold_;  // [cfg_.num_layers] per-QSA-layer pinned host cold store
+    Q4SlabBlockCache slab_cache_;
+    Q4SlabStats slab_stats_;
+    bool slab_active_ = false;         // slab owns decode KV for [0, slab_valid_tokens_)
+    int  slab_valid_tokens_ = 0;
+    bool slab_decode_step_ = false;    // current enqueued step is a slab decode step
+    int  slab_step_pos_ = -1;          // host position of the current slab decode step (M=1)
+    void* d_slab_tail_slot_ = nullptr; // [1] I32 device staging for the eager store kernel
+    void* d_slab_sel_slots_ = nullptr; // [1, 513] I32 device args for the slab attention kernel
+    void* d_slab_tail_slots_ = nullptr; // [Q] I32 per-QSA-layer tail slots for the recorded graph store kernels
+    int* h_slab_tail_slot_ = nullptr;
+    int* h_slab_tail_slots_ = nullptr; // pinned [Q]
+    int* h_slab_sel_slots_ = nullptr;
+    int* h_slab_sel_groups_ = nullptr; // pinned readback of d_idx_sel_ (512 I32)
+    ze_event_pool_handle_t slab_event_pool_ = nullptr;
+    std::vector<ze_event_handle_t> slab_ev_req_;   // [Q] selector D2H request events
+    std::vector<ze_event_handle_t> slab_ev_ready_; // [Q] BCS ready events waited by recorded slab attention
+    ze_event_handle_t slab_ev_tail_ready_ = nullptr;
+    ze_command_list_handle_t slab_bcs_cl_ = nullptr; // engine-owned BCS immediate list refreshed at activation
+    bool slab_recording_ = false;      // enqueue_step_body is recording a slab M=1 graph (no cache/BCS side effects)
+    bool slab_graph_poisoned_ = false; // event-gated replay failed/timed out; fail closed until process restart
+    int  slab_graph_records_ = 0;      // event-gated M=1 graph lists recorded (should stay 1-2 per engine)
+    uint8_t* h_slab_lin_k_ = nullptr;  // pinned linear-KV staging for spill/export
+    uint8_t* h_slab_lin_v_ = nullptr;
+    float* h_slab_lin_ks_ = nullptr;
+    float* h_slab_lin_vs_ = nullptr;
+    uint8_t* h_slab_verify_ = nullptr; // pinned byte-exact fetch verification block
+    size_t slab_pinned_bytes_ = 0;
+    size_t slab_device_bytes_ = 0;
+    ze_kernel_handle_t k_qkv_gate_rope_i8_v2_slab_ = nullptr;
+    ze_kernel_handle_t k_qkv_gate_mrope_i8_v2_slab_ = nullptr;
+    ze_kernel_handle_t k_qsa_sparse_s1_i8_slab_ = nullptr;
+    void slab_validate_config();
+    void slab_alloc();
+    void slab_reset_working_state();
+    void slab_ensure_copy_engine();
+    void slab_refresh_bcs_list();
+    void slab_activate_from_full_kv(int valid_tokens);
+    void slab_activate_from_snapshot(const Q4RankSnapshot& snap);
+    void slab_export_to_linear();
+    int slab_prepare_tail(int layer_id);
+    void slab_enqueue_copy_ops(int layer_id, const std::vector<Q4SlabCopyOp>& ops, ze_event_handle_t final_signal = nullptr);
+    std::vector<int> slab_map_selected_and_copy(int layer_id, const int* sel_groups, int tail_slot);
+    ze_command_list_handle_t get_or_record_slab_m1_graph(int bucket, bool compute_topk, bool mrope);
+    void slab_run_recorded_m1_graph(ze_command_list_handle_t cl, int pos, bool topk);
+    // Read-only slab state accessors for host-side live/suffix planning and validation.
+    bool slab_enabled() const { return slab_enabled_; }
+    bool slab_long_context() const { return slab_long_context_; }
+    bool slab_active() const { return slab_active_; }
+    int slab_valid_tokens() const { return slab_valid_tokens_; }
+    bool slab_graph_poisoned() const { return slab_graph_poisoned_; }
+    const std::vector<int32_t>& token_history() const { return token_history_; }
+    int slab_graph_records() const { return slab_graph_records_; }
     size_t mid_slots_ = 0;             // capacity of d_mid_o_ / d_mid_ml_ in (row, head, split) slots
     bool kv_unified_ = false;          // Hardware-MMU unified paged KV pool (--kv-unified, RFC #25)
     bool kv_zc_enabled_ = false;       // Zero-copy shared-prefix paged KV block table (XE_KV_ZEROCOPY_PREFIX=1)
@@ -446,6 +523,7 @@ public:
     ze_module_handle_t mod_gdn_ = nullptr;
     ze_module_handle_t mod_q4_  = nullptr;
     ze_module_handle_t mod_q4_128_  = nullptr;
+    ze_module_handle_t mod_dg2_sg8_ = nullptr;
     ze_module_handle_t mod_q4m_ = nullptr;
     ze_module_handle_t mod_q4m128_ = nullptr;
     ze_module_handle_t mod_dpas_ = nullptr;
@@ -545,14 +623,21 @@ public:
     ze_kernel_handle_t k_hc_up_w8g32_dec_fast_sk8_m1_  = nullptr; // qwen4_hc_up_w8g32_dec_fast_sk8_m1 (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_up_w8g32_dec_fast_sk8_m8_  = nullptr; // qwen4_hc_up_w8g32_dec_fast_sk8_m8 (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_down_w8g32_pre_s16_      = nullptr; // qwen4_hc_down_w8g32_pre_s16 (128-GRF, 0-spill)
+    ze_kernel_handle_t k_hc_down_w8g32_pre_m32n32_   = nullptr; // T14 DG2 HC down 32x32 M/N-reuse (256-GRF)
+    ze_kernel_handle_t k_hc_down_w8g32_pre_m32n32_v2_ = nullptr; // T15 DG2 HC down 32x32 Local=256 128-GRF
+    ze_kernel_handle_t k_hc_comb_norm_inj_inv_       = nullptr; // T13 DG2 SG8 HC combine with inv_o output (XE_HC_TRAFFIC)
+    ze_kernel_handle_t k_hc_down_w8g32_pre_s16_xn_   = nullptr; // T13 DG2 SG8 HC down recomputing Xn (XE_HC_TRAFFIC)
+    ze_kernel_handle_t k_hc_up_w8g32_pre_v3_xn_      = nullptr; // T13 DG2 SG8 HC up recomputing Xn (XE_HC_TRAFFIC)
     ze_kernel_handle_t k_hc_down_w8g32_pre_n64_      = nullptr; // qwen4_hc_down_w8g32_pre_n64 (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_up_w8g32_pre_v3_         = nullptr; // qwen4_hc_up_w8g32_pre_v3 (128-GRF, 0-spill)
+    ze_kernel_handle_t k_hc_up_w8g32_pre_v3_m16_     = nullptr; // T15 DG2 HC up 16-row tile (128-GRF)
     ze_kernel_handle_t k_hc_down_w8g32_pre_m64_n64_  = nullptr; // qwen4_hc_down_w8g32_pre_m64_n64 (256-GRF, 0-spill, bit-exact 64M)
     ze_kernel_handle_t k_hc_down_w8g32_pre_m32_n256_ = nullptr; // qwen4_hc_down_w8g32_pre_m32_n256 (256-GRF, 0-spill, SK=2 32Mx256N)
     ze_kernel_handle_t k_hc_down_w8g32_pre_m32_n320_ = nullptr; // qwen4_hc_down_w8g32_pre_m32_n320 (256-GRF, 0-spill, 0-SLM 32Mx320N)
     ze_kernel_handle_t k_hc_down_w8g32_pre_m16_n160_sk2_ = nullptr; // qwen4_hc_down_w8g32_pre_m16_n160_sk2 (256-GRF, 0-spill, SK=2 16Mx160N)
     ze_kernel_handle_t k_hc_down_w8g32_pre_m32_n160_sk2_ = nullptr; // qwen4_hc_down_w8g32_pre_m32_n160_sk2 (256-GRF, 0-spill, SK=2 32Mx160N)
     ze_kernel_handle_t k_hc_up_w8g32_pre_m64_        = nullptr; // qwen4_hc_up_w8g32_pre_m64 (256-GRF, 0-spill, bit-exact 64M x 64H)
+    ze_kernel_handle_t k_hc_up_w8g32_pre_v3_m64_     = nullptr; // T14 DG2 HC up 64-row M-reuse (256-GRF)
     bool has_hc_g32_kernels() const {
         return k_hc_down_w8g32_dec_sk4_ != nullptr && k_hc_down_w8g32_dec_sk4_m16_ != nullptr &&
                k_hc_up_w8g32_dec_fast_sk4_m1_ != nullptr && k_hc_up_w8g32_dec_fast_sk4_m8_ != nullptr &&
@@ -653,6 +738,9 @@ public:
     ze_kernel_handle_t k_i8_gemm_fast_        = nullptr;
     ze_kernel_handle_t k_idx_score_xmx_       = nullptr;
     ze_kernel_handle_t k_idx_score_xmx_nb4_   = nullptr; // prefill variant, 32 groups per subgroup; nullptr with XE_QSA_IDX_SCORE_NB4=0
+    ze_kernel_handle_t k_idx_kpool_pack_      = nullptr; // T13 DG2 indexer K_pool 8x8 transpose (XE_IDX_KPACK=1)
+    ze_kernel_handle_t k_idx_score_xmx_nb4_pk_= nullptr; // T13 DG2 indexer score from packed K_pool
+    ze_kernel_handle_t k_idx_score_exact_     = nullptr; // DG2 SG8 SIMT bit-exact decode indexer score
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ar_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_inj_moered10_ar_ = nullptr;
@@ -686,9 +774,27 @@ public:
     ze_kernel_handle_t k_topk64_s2_fast_      = nullptr;
     ze_kernel_handle_t k_lm_head_actq8_       = nullptr;
     ze_kernel_handle_t k_lm_head_i8_vnni_     = nullptr;
+    // DG2 T6 SG8 native kernels (loaded only on acm_g10; Xe2 uses the SG16 kernels above).
+    ze_kernel_handle_t k_lm_head_i8_vnni_sg8_ = nullptr; // qwen4_lm_head_i8_vnni_dpas_sg8
+    ze_kernel_handle_t k_bf16_pack_sg8_       = nullptr; // qwen4_bf16_pack_sg8
+    ze_kernel_handle_t k_bf16_gemm_sg8_t32_   = nullptr; // qwen4_bf16_gemm_sg8_t32
+    ze_kernel_handle_t k_bf16_gemm_sg8_t64_   = nullptr; // qwen4_bf16_gemm_sg8_t64
+    ze_kernel_handle_t k_bf16_gemm_sg8_t8_    = nullptr; // T14 narrow-N 8-row tile
+    ze_kernel_handle_t k_bf16_gemm_sg8_m64n64_ = nullptr; // T14 BF16 M/N-reuse 64x64 tile
+    ze_kernel_handle_t k_lm_head_bf16_xmx_sg8_= nullptr; // lm_head_bf16_xmx_f32_sg8
+    ze_kernel_handle_t k_actq_i8_pack_sg8_    = nullptr; // qwen4_actq_i8_pack_sg8
+    ze_kernel_handle_t k_dense_x4_i8_sg8_t8_  = nullptr; // qwen4_dense_x4_i8_sg8_t8
+    ze_kernel_handle_t k_dense_x4_i8_sg8_t16_ = nullptr; // qwen4_dense_x4_i8_sg8_t16
+    ze_kernel_handle_t k_dense_x4_i8_sg8_t32_ = nullptr; // qwen4_dense_x4_i8_sg8_t32
+    ze_kernel_handle_t k_dense_x4_i8_sg8_m32n128_ = nullptr; // T14 DG2 M/N-reuse 32x128 tile
+    ze_kernel_handle_t k_dense_x4_i8_sg8_m32n256_ = nullptr; // T14 DG2 M/N-reuse 32x256 tile
+    ze_kernel_handle_t k_dense_x4_i8_sg8_m64n128_ = nullptr; // T14 DG2 64x128 M-reuse tile
+    ze_kernel_handle_t k_dense_x4_i8_sg8_m64n128_v2_ = nullptr; // T15 DG2 64x128 16-SG8 128-GRF tile
+    bool t6_dg2_ = false;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_      = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_g12_  = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_i8_   = nullptr;
+    ze_kernel_handle_t k_qsa_xmx_pre_v2_i8_qh_ = nullptr; // T13 DG2 hoisted-Q variant (default ON; XE_QSA_QHOIST=0 disables)
     ze_kernel_handle_t k_qsa_xmx_pre_v2_i8_g12_ = nullptr;
     ze_kernel_handle_t k_gdn_wy_prep_         = nullptr;
     ze_kernel_handle_t k_gdn_conv_wy_prep_    = nullptr;
@@ -741,6 +847,9 @@ public:
     bool use_xmx_dense_ = true; // XE_QWEN4_XMX_DENSE (default 1; =0 disables): native BF16 XMX DPAS on pre-rotated XeBit4 dense projections (M=1..16)
     ze_kernel_handle_t k_x4_bf16_dpas_m1_sk16_  = nullptr;
     ze_kernel_handle_t k_x4_bf16_dpas_m1_sk4_   = nullptr;
+    ze_kernel_handle_t k_x4_bf16_dpas_m1c2_sk16_ = nullptr;
+    ze_kernel_handle_t k_x4_bf16_dpas_m1c2_sk4_  = nullptr;
+    ze_kernel_handle_t k_x4_bf16_dpas_m1c4_sk16_ = nullptr;
     ze_kernel_handle_t k_x4_bf16_dpas_m4_sk16_  = nullptr;
     ze_kernel_handle_t k_x4_bf16_dpas_m4_sk4_   = nullptr;
     ze_kernel_handle_t k_x4_bf16_dpas_m8_sk16_  = nullptr;
@@ -750,12 +859,25 @@ public:
     ze_kernel_handle_t k_moe_w4a8_tile64_     = nullptr;
     ze_kernel_handle_t k_moe_w3a8_tile64_     = nullptr;
     ze_kernel_handle_t k_moe_w3a8_tile128_    = nullptr;
+    // T13 DG2 SG8 W3A8 tile kernels with 32-row weight-unpack reuse.
+    // Default ON on DG2; XE_MOE_TILE_R32=0 selects the legacy 8-row kernel.
+    ze_kernel_handle_t k_moe_w3a8_tile64_r32_  = nullptr;
+    ze_kernel_handle_t k_moe_w3a8_tile128_r32_ = nullptr;
+    ze_kernel_handle_t k_moe_w3a8_tile128_r32_pk_ = nullptr; // T15 packed-A down r32
+    ze_kernel_handle_t k_moe_pack_a8_pk_          = nullptr; // T15 MoE A tile packer
     // Track 2: qwen4_moe_w4a8_gu_silu_had128_actq8[_i128|_i256|_i384] in slot I / 128 - 1 (I = 128..512).
     ze_kernel_handle_t k_moe_w4a8_gu_silu_[4]    = {nullptr, nullptr, nullptr, nullptr};
     ze_kernel_handle_t k_moe_w4a8_gu_silu_v3_[4] = {nullptr, nullptr, nullptr, nullptr};
     // Wave 5B: fused XeBit3 gate_up + SiLU*up + FWHT-128 + INT8 actq8 for I in {512, 640}.
     ze_kernel_handle_t k_moe_w3a8_gu_silu_i512_  = nullptr;
+    ze_kernel_handle_t k_moe_w3a8_gu_silu_i512_pk_ = nullptr; // T15 packed-A fused GU i512
     ze_kernel_handle_t k_moe_w3a8_gu_silu_i640_  = nullptr;
+    // T7 DG2 SG8 XeBit3 long-M row-set MoE kernels (module qwen4_dg2_sg8, acm_g10 only).
+    ze_kernel_handle_t k_moe_rs_route_          = nullptr;
+    ze_kernel_handle_t k_moe_rs_quant_          = nullptr;
+    ze_kernel_handle_t k_moe_rs_silu_quant_     = nullptr;
+    ze_kernel_handle_t k_moe_rs_pack_           = nullptr;
+    ze_kernel_handle_t k_moe_rs_gemm_           = nullptr;
     ze_kernel_handle_t k_moe_w4a8_tile256_    = nullptr;
     ze_kernel_handle_t k_moe_gather_i8_       = nullptr;
     ze_kernel_handle_t k_moe_gather_i8_tok_   = nullptr;   // qwen4_moe_gather_i8_tok (token-major, via InvPerm)
@@ -822,6 +944,7 @@ public:
     ze_kernel_handle_t k_idx_qk_pool_ = nullptr;
     ze_kernel_handle_t k_idx_qk_mrope_ = nullptr;
     ze_kernel_handle_t k_idx_pool_mrope_ = nullptr;
+    ze_kernel_handle_t k_idx_pool_mrope_ptr_ = nullptr;
     ze_kernel_handle_t k_idx_score_ = nullptr;
     // Optional C-RHT-2b 34 B/group QSA indexer (XE_QSA_INDEX=crht2b, 7.53x vs BF16 idx_pool).
     bool use_crht2b_idx_ = false;
@@ -995,10 +1118,12 @@ public:
     // Reusable Device Scratch Arena
     void* d_positions_ = nullptr;
     void* d_mrope_pos_ = nullptr;   // [max_batch_, 3] I32 (T, H, W) M-RoPE positions
+    void* d_mrope_prev_ = nullptr;  // [3] I32 previous-group M-RoPE coords (device pointer for indexer pool)
     void* d_emb_in_ = nullptr;      // [M, 2048] BF16 (H2D from host embed lookup)
     void* d_ple_in_ = nullptr;      // [M, 2048] BF16 (H2D from host N-gram gather)
     void* d_hc_state_ = nullptr;    // [M, 8192] BF16
     void* d_hc_norm_ = nullptr;
+    void* d_hc_inv_ = nullptr;      // T13 XE_HC_TRAFFIC: [M,4] FP32 rsqrt(mean-square+eps)
     void* d_hc_norm_i8_ = nullptr;
     void* d_hc_norm_sx_ = nullptr;
     void* d_hc_lr_i8_   = nullptr; // [M, 256] INT8
@@ -1184,7 +1309,8 @@ public:
     void* d_ple_key_ = nullptr;     // [M, 8192] BF16
     void* d_ple_val_ = nullptr;     // [M, 2048] BF16
     void* d_ple_gv_ = nullptr;      // [M, 8192] BF16
-    void* d_ple_gvn_ = nullptr;     // [M, 8192] BF16
+    void* d_ple_gvn_ = nullptr;     // [<=max_decode_batch, 8192] BF16 persistent verify rows
+    void* d_ple_gvn_big_ = nullptr; // [M, 8192] BF16 PLE phase buffer for prefill chunks
 
     // GDN scratch
     void* d_qkvz_ = nullptr;        // [M, 12288] BF16
@@ -1222,6 +1348,7 @@ public:
     void* d_idx_qk_ = nullptr;      // [M, 640] BF16
     void* d_idx_q_ = nullptr;       // [M, 512] BF16
     void* d_idx_scores_ = nullptr;  // [rows, max_seq_/4] FP32, qwen4_idx_scores_floats(max_batch_, max_groups) floats
+    void* d_idx_k_pack_ = nullptr; // T13: packed indexer K_pool [8][round_up(max_groups,32)][8] uint
     void* d_idx_sel_ = nullptr;     // [max_batch_, 512] I32
     void* d_idx_topk_hist_ = nullptr; // [min(M, kQsaTopkHistRows), 2048] U32, zero between top-512 launches
     void* d_idx_topk_cand_ = nullptr; // [kQsaTopkCandRegions, 2048] I32 per-slice candidates
@@ -1252,10 +1379,22 @@ public:
     void* d_moe_ntiles_ = nullptr;  // [16] I32
     void* d_moe_xi8_ = nullptr;     // [M*8, 2048] I8
     void* d_moe_sx_ = nullptr;      // [M*8] FP32
+    // T7 DG2 row-set scratch: quantized activation layout xq/xd (gate_up token columns
+    // and down pair columns stay separate: multi-wave prefill reuses the token columns)
+    // and route-packed oq/od/oo.
+    void* d_moe_rs_xq_ = nullptr;      // [H/32][tpc_tok][32B] I8 (gate_up input)
+    void* d_moe_rs_xd_ = nullptr;      // [H/256][tpc_tok] FP32
+    void* d_moe_rs_xq_dn_ = nullptr;   // [I/32][tpc_pair][32B] I8 (down input)
+    void* d_moe_rs_xd_dn_ = nullptr;   // [I/256][tpc_pair] FP32
+    void* d_moe_rs_oq_ = nullptr;   // [max_tiles][K/32][TMM=32][32B] I8
+    void* d_moe_rs_od_ = nullptr;   // [max_tiles][K/256][TMM=32] FP32
+    void* d_moe_rs_oo_ = nullptr;   // [max_tiles][TMM=32] U64
 
     // Dense DPAS scratch
     void* d_xi8_ = nullptr;         // [max(M, 16), 8192] I8 (2*M row digit-split only runs for M <= 8)
     void* d_sx_ = nullptr;          // [sx_rows_] FP32
+    void* d_sg8_pack_ = nullptr;    // DG2 T6 BF16/packed-I8 staging (<= (min(M,512)+32)*maxK*2 B)
+    size_t d_sg8_pack_bytes_ = 0;
     int sx_rows_ = 0;               // max(M or hc_count * M with MTP, 16) rows
     void* d_ci32_dummy_ = nullptr;
     // int8_had128 prefill (M > 16) rotations: [max_batch_, 8192] BF16 (4 * max_batch_ rows of K = 2048 for
@@ -1303,6 +1442,7 @@ public:
     } next_prefill_hint_{};
     int*      h_commit_pos_stage_ = nullptr; // [max_decode_batch_] I32 (dedicated to commit_verify so defer never stalls h_pos_stage_)
     int*      h_mrope_stage_ = nullptr; // [max_batch_ * 3] I32
+    int*      h_mrope_prev_stage_ = nullptr; // [3] I32 previous-group M-RoPE coords
     Qwen4VisionContext vision_ctx_;
     bool      mrope_step_active_ = false;
     std::array<int, 3> mrope_pool_prev_{};
@@ -1316,6 +1456,10 @@ public:
     // [slot][M][bucket][compute_topk]: greedy steps replay a graph without the top-64 pass.
     static constexpr int kMaxSingleVerifyM = kQ4ExactVerifyRows;
     ze_command_list_handle_t graph_m1_[kGraphSlots][6][2]{};
+    // Event-gated slab M=1 decode graphs: [slot][bucket][topk][mrope]. mRoPE (vision)
+    // and plain-RoPE graphs bind different QKV/indexer kernels and device pointer
+    // buffers, so they must never share a recorded command list.
+    ze_command_list_handle_t graph_slab_m1_[kGraphSlots][6][2][2]{};
     ze_command_list_handle_t graph_verify_[kGraphSlots][kMaxSingleVerifyM + 1][6][2]{};
     ze_command_list_handle_t graph_verify_tree_[kGraphSlots][kMaxSingleVerifyM + 1][6][2]{};
     ze_command_list_handle_t graph_commit_[kGraphSlots][32][kMaxSingleVerifyM + 1]{}; // slot, first verify row (0..31), committed rows (1..16)
@@ -1518,19 +1662,53 @@ public:
         bool has_mtp = false;
         int32_t mtp_next_token = -1;
         size_t total_bytes = 0;
+        size_t extra_bytes = 0;
         Q4PrefixCache* cache = nullptr;
         std::vector<int32_t> tokens;
         int split_len = 0;
         std::vector<Qwen4ImageKey> images;
+        bool extra_has_dflash = false;
+        std::function<void(const uint8_t*, Q4PrefixEntry&)> finish_extra;
         int shared_blocks = 0;   // full K/V blocks taken from a stored sibling (shared), left out of the copy
         Q4RankSnapshot shared;
+    };
+    struct BackgroundSnap {
+        std::thread thread;
+        std::mutex mu;
+        bool done = false;
+        bool failed = false;
+        std::shared_ptr<Q4PrefixEntry> entry;
+        Q4PrefixCache* cache = nullptr;
+        int len = 0;
+        bool has_mtp = false;
+        bool has_dflash = false;
+        int split_len = 0;
+        int32_t mtp_next_token = -1;
+        std::vector<int32_t> tokens;
+        std::vector<Qwen4ImageKey> images;
+        GdnStateDtype gdn_dtype = GdnStateDtype::F32;
     };
     void* d_snap_mutable_ = nullptr;
     size_t d_snap_mutable_cap_ = 0;
     uint8_t* h_snap_pinned_ = nullptr;
     size_t h_snap_pinned_cap_ = 0;
     bool snap_async_disabled_ = false;
+    // Opt-in (XE_PREFIX_PINNED_RESTORE_MB) bounded chain of pinned chunks holding packed
+    // restore-order snapshot bytes per cached prefix entry; see qwen4_snapshot_restore.hpp.
+    Q4RestoreMirrorCache restore_mirror_;
+    std::vector<uint8_t*> restore_mirror_chunks_;
+    std::mutex restore_mirror_mu_;
+    void init_pinned_restore_mirror();
+    std::vector<Q4RestoreSegment> build_rank_restore_segments(const Q4RankSnapshot& snap,
+                                                              bool& zero_mtp_idx_ring) const;
+    bool try_restore_rank_snapshot_mirror(const Q4RankSnapshot& snap, const std::vector<Q4RestoreSegment>& segs,
+                                          const Q4PrefixEntry* owner);
+    void prebuild_restore_rank_mirror(const Q4RankSnapshot& snap, const Q4PrefixEntry* owner);
     PendingAsyncSnap pending_snap_;
+    BackgroundSnap bg_snap_;
+    Q4RankSnapshot build_rank_snapshot_from_pinned(int len, bool has_mtp, int shared_blocks = 0, const Q4RankSnapshot* shared_sib = nullptr) const;
+    void join_background_snapshot(bool publish);
+    void publish_completed_snapshot();
     // The worker that ends a capture: waits for the copy engine, builds the entry and stores it while the GPU steps. One capture at a
     // time; while snap_busy_ the worker owns pending_snap_, h_snap_pinned_ and the copy list, so every other use joins it first.
     std::thread snap_thread_;
@@ -1576,6 +1754,7 @@ public:
     Qwen4Engine& operator=(const Qwen4Engine&) = delete;
 
     int moe_slots_ = 0;                   // total slots over all classes (0: every expert resident)
+    bool moe_stock_resident_ = false;      // all experts loaded in the stock monolithic layout (moe_slots_ == 0)
     bool moe_global_ = true;
     bool moe_rrip_ = false;
     // XE_QWEN4_PREFILL_STREAM (default 1, fail-closed 0 rollback): zero-Belady prefill tail-streaming through a carved
@@ -1631,7 +1810,13 @@ public:
     size_t rank_snapshot_bytes(int len, bool include_mtp) const;
     size_t prefix_snapshot_bytes(int len, bool include_mtp) const;
     Q4RankSnapshot capture_rank_snapshot(int len, bool include_mtp);
-    void restore_rank_snapshot(const Q4RankSnapshot& snap, const std::vector<int32_t>& tokens);
+    // Post-decode long-context slab capture: requires len == slab_valid_tokens() ==
+    // token_history_.size(); flushes dirty slab blocks, verifies the tail block, then
+    // unpacks packed cold blocks into token-major COW KV while capturing GDN/PLE/indexer
+    // device state. Non-destructive to the live slab cache (dirty flags cleared only).
+    Q4RankSnapshot slab_capture_snapshot(int len);
+    void restore_rank_snapshot(const Q4RankSnapshot& snap, const std::vector<int32_t>& tokens,
+                               const Q4PrefixEntry* owner = nullptr);
     std::shared_ptr<Q4PrefixEntry> capture_prefix_entry(const std::vector<int32_t>& tokens, bool include_mtp);
     void restore_prefix_entry(const Q4PrefixEntry& entry);
     // restore_prefix_entry on a worker thread: starts writing entry into the selected slot and returns at once. Null when this engine or entry needs
@@ -1642,12 +1827,22 @@ public:
     // from `len` continues the same chunk sequence a cold prefill that splits at `len` runs, so the result
     // is bit-identical to that cold run.
     std::shared_ptr<Q4PrefixEntry> capture_prefix_prefix(const std::vector<int32_t>& prompt, int len, bool include_mtp);
-    bool begin_async_rank_snapshot(int len, bool include_mtp);
+    bool begin_async_rank_snapshot(int len, bool include_mtp, size_t extra_bytes = 0);
     Q4RankSnapshot finish_async_rank_snapshot();
     void cancel_async_rank_snapshot() noexcept;
     void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
                                     int split_len = 0, std::vector<Qwen4ImageKey> images = {}, int mtp_next_token = -1);
-    void flush_async_prefix_entry();
+    uint8_t* enqueue_async_prefix_entry_with_tail(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
+                                                  int split_len, std::vector<Qwen4ImageKey> images, int mtp_next_token,
+                                                  size_t extra_bytes,
+                                                  std::function<void(const uint8_t*, Q4PrefixEntry&)> finish_extra = {});
+    void set_async_prefix_finish_extra(std::function<void(const uint8_t*, Q4PrefixEntry&)> finish_extra,
+                                       bool has_dflash = false);
+    void cancel_async_prefix_entry() noexcept;
+    void flush_async_prefix_entry(bool wait = true);
+    void sync_prefix_cache_for_lookup(Q4PrefixCache& cache, const std::vector<int>& prompt, bool need_mtp,
+                                      bool need_dflash, int req_split,
+                                      std::span<const Qwen4ImageKey> images, GdnStateDtype dtype);
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
     void reset_slot(int slot_id);
@@ -1736,7 +1931,9 @@ public:
 
     // Commit n_commit accepted tokens (1 <= n_commit <= M_verify) onto GDN S_state, GDN conv_ring, PLE ring, and token_history_!
     // defer (XE_ASYNC_COMMIT): a commit that replays its graph is left in flight; the next sync of the replay
-    // queue completes it, and the next write to the host stage waits for it. Without graph replay it runs eagerly.
+    // queue completes it, and the next write to the host stage waits for it. Partial MoE-cache engines replay
+    // commit lists by default (XE_PARTIAL_COMMIT_GRAPH=0 opts out, commit_graph_replay_ok()); without graph replay
+    // it runs eagerly.
     struct CommitSlot {
         int slot_id = 0;
         const int* tok_ids = nullptr;
@@ -1828,13 +2025,17 @@ public:
     // target_layer_ids[j] (feat_tap=1). Must run before the first forward so every recorded graph copies taps.
     // d_mixed_ is identical on every TP rank, so each drafter GPU taps its own (no cross-GPU copy).
     void enable_dflash_taps(const std::vector<int>& target_layer_ids);
+    int dflash_tap_stride() const { return dflash_tap_stride_ > 0 ? dflash_tap_stride_ : max_batch_; }
+    bool dflash_layer_major_prefill() const;
     int dflash_num_taps() const;
     // Copy one input row of every enabled tap into tap-major host storage [n_taps][hidden] (BF16), one queue sync.
     void read_dflash_tap_row(int row, uint16_t* dst);
     void* dflash_taps_ = nullptr;
     std::vector<int> dflash_tap_slot_; // [num_layers]: slot copied after layer l's attention HC, -1 = none
+    int dflash_tap_stride_ = 0;       // rows per tap slot (max_batch_; enlarged for DFlash layer-major groups)
 
 private:
+    Q4RankSnapshot capture_rank_snapshot_impl(int len, bool include_mtp, bool from_slab);
     void load_kernels(const std::string& kernel_dir);
     void load_i8_tier_kernels();
     void load_exl3_kernels();
@@ -1952,8 +2153,23 @@ private:
     // tile size for both projections, so a tile is only used when each projection has a kernel
     // for it.
     ze_kernel_handle_t moe_tile_kernel(const Q4MoE& m, bool use_t128) const {
-        if (m.bits == 3) return use_t128 ? k_moe_w3a8_tile128_ : k_moe_w3a8_tile64_;
+        if (m.bits == 3) {
+            static const bool tile_r32 = env_flag_default_on("XE_MOE_TILE_R32");
+            if (tile_r32 && l0_.arch_tag_ == "acm_g10") {
+                ze_kernel_handle_t kr = use_t128 ? k_moe_w3a8_tile128_r32_ : k_moe_w3a8_tile64_r32_;
+                if (kr != nullptr) return kr;
+            }
+            return use_t128 ? k_moe_w3a8_tile128_ : k_moe_w3a8_tile64_;
+        }
         return use_t128 ? k_moe_w4a8_tile128_ : k_moe_w4a8_tile64_;
+    }
+    // Work-group column coverage of the routed tile prefill kernel. DG2 SG8 W3A8
+    // uses 16 subgroups x 16 columns = 256 columns per work-group; Xe2 and the
+    // W4A8 kernels keep 128.
+    uint32_t moe_tile_grid_x(const Q4MoE& m, uint32_t tiles) const {
+        if (m.bits == 3 && l0_.arch_tag_ == "acm_g10")
+            return tiles * (uint32_t)((m.N + 255) / 256);
+        return tiles * (uint32_t)((m.N + 127) / 128);
     }
     // Tile-128 kernel of one routed projection of any tier, or nullptr when it has none.
     ze_kernel_handle_t moe_tile128_kernel(const Q4MoE& m) const {
@@ -1972,6 +2188,26 @@ private:
     void launch_moe_w3a8_fused_gu(int I_exp, uint32_t max_tiles,
                                   void* xi8, void* sx, const Q4MoE& eg, void* ed_signs,
                                   void* tiles, void* ntiles, void* out_xi8, void* out_sx, int P);
+    // T7 DG2 SG8 XeBit3 row-set long-M path (kept as fallback-capable helpers for resident,
+    // cached-wave and layer-major prefill). Shape/gating is DG2-only and opt-in:
+    // XE_MOE_ROWSET=1 enables it at M>=64, XE_MOE_ROWSET_MIN_M selects a positive threshold,
+    // and XE_NO_MOE_ROWSET=1 forces it off (default after the A770M A/B: no win/regression).
+    bool moe_rowset_layer_ok(const Q4MoE& eg, const Q4MoE& ed, int I) const;
+    bool moe_rowset_active(const Q4MoE& eg, const Q4MoE& ed, int M, int I) const;
+    void launch_moe_rowset_route(const void* ids, int M, int top_k, int E);
+    void launch_moe_rowset_quant(const void* x, const void* signs, int K, int tpc, int tok0,
+                                 uint32_t n_tok, void* xq, void* xd);
+    void launch_moe_rowset_silu_quant(const void* gu, const void* signs, int I, int tpc,
+                                      uint32_t n_rows, const void* pair_map, void* xq, void* xd);
+    void launch_moe_rowset_pack(const void* xq, const void* xd, int tpc, int n_used, int ne11,
+                                int n_cols, int K, uint32_t tile_bound, int out_row_stride,
+                                const void* pairs, const void* tiles, const void* ntiles,
+                                void* oq, void* od, void* oo);
+    void launch_moe_rowset_gemm(const Q4MoE& m, uint32_t tile_bound, const void* oq, const void* od,
+                                const void* oo, const void* tiles, const void* ntiles,
+                                void* dst, int K);
+    void launch_moe_rowset_resident(const Q4LayerWeights& lw, void* x, int M, int I,
+                                    const Q4MoE& eg, const Q4MoE& ed);
     // launch_linear's XeBit4 decode path, which reads x FWHT-128-rotated (from x_prerot or its own rotation).
     bool linear_takes_prerot(const Q4Linear& lin, int M) const {
         if (q4_is_i8_tier(lin) && lin.had_block == 128) {
@@ -2104,7 +2340,7 @@ private:
     void launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk, int Hv, int c_qkv, int in_stride, int z_off, int ab_stride, int commit_flag, void* out_buf, int row0 = 0);
     void launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot = nullptr,
                     const Q4QsaChunkShape& chunk = {}, bool exact_m1 = false, int row0 = 0,
-                    bool cache_only = false);
+                    bool cache_only = false, int layer_id = -1);
     // Runtime PEFT LoRA (--lora): y += scale * B @ (A @ x), FP32 exact. x is always the un-rotated
     // BF16 activation of the projection; helpers no-op when their projection rank is 0.
     void launch_lora_apply(const Q4LoraDevProj& proj, const void* x, void* dst, int M,
@@ -2263,7 +2499,9 @@ public:
     std::shared_ptr<Q4PrefixEntry> capture_prefix_prefix(const std::vector<int32_t>& prompt, int len, bool include_mtp);
     void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
                                     int split_len = 0, std::vector<Qwen4ImageKey> images = {}, int mtp_next_token = -1);
-    void flush_async_prefix_entry();
+    void flush_async_prefix_entry(bool wait = true);
+    void sync_prefix_cache_for_lookup(Q4PrefixCache&, const std::vector<int>&, bool, bool, int,
+                                      std::span<const Qwen4ImageKey>, GdnStateDtype) {}
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
     void reset_slot(int slot_id);

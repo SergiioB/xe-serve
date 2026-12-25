@@ -1459,12 +1459,14 @@ kernel void qwen4_i8_moe_prefill_tile128(
 
 // -------------------------------------------------------------------------
 // 6. W8A16 Per-Row VNNI LM-Head + Fused Argmax, M = 1..8 (128-GRF, 0-spill)
+// DG2 replaces this kernel with the native SG8 body in dg2_lmh_sg8.h.
 //    Activations stay lossless BF16 (eliminates W8A8 actq8 outlier crushing -> -84% RMSE,
 //    +2.4% WT2 Top-1, -19% KL) while weights stay standard per-row INT8 VNNI [V/16, H/32, 128]
 //    + [V] FP32 scales: 0 extra VRAM, 0 extra scale DRAM reads, 100% DFlash-2 compatible!
 //    Grid: (ceil(V / 128), 1, 1), Local: (128, 1, 1): 8 sub-groups x 16 vocab cols each.
 //    M-invariant for M = 1..8: each row r is an independent DPAS chain over kb = 0..H/32-1.
 // -------------------------------------------------------------------------
+#if !defined(XE_TARGET_DG2)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_i8_lm_head_row_w8a16(
     global const ushort* restrict X_bf16,     // [M, H] BF16 (lossless!)
@@ -1544,6 +1546,8 @@ kernel void qwen4_i8_lm_head_row_w8a16(
         wg_max_idx[(long)r * num_wg + wgid] = bidx;
     }
 }
+
+#endif // !XE_TARGET_DG2
 
 // 8. W8A16 VNNI Hyper-Connection (HC) Kernels — lossless BF16 activations x per-row INT8 weights!
 //    Eliminates the W8A8 actq8 quantization error (~80% of runtime-vs-sim KL gap) at 0 extra VRAM
@@ -4130,6 +4134,7 @@ kernel void qwen4_i8_silu_had128_row_decode(
 
 // 9a. W8G32 Split-K4 HC Down Proj for M = 1..8 (128-GRF, 0-spill, M-invariant M=1..16)
 //     Grid: (4 * ceil(N/16), 1, 1), Local: (128, 1, 1)
+#if !defined(XE_TARGET_DG2)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_down_w8g32_dec_sk4(
     global const ushort* restrict X_bf16,      // [M, K] BF16 (d_hc_norm_)
@@ -4232,9 +4237,11 @@ kernel void qwen4_hc_down_w8g32_dec_sk4(
         part_buf[((long)s * 8 + sg) * N + col] = sum;
     }
 }
+#endif // !XE_TARGET_DG2
 
 // 9b. W8G32 Split-K4 HC Down Proj for M = 9..16 (128-GRF, 0-spill, 0-ULP M=1 parity)
 //     Grid: (4 * ceil(N/16), 1, 1), Local: (128, 1, 1)
+#if !defined(XE_TARGET_DG2)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_down_w8g32_dec_sk4_m16(
     global const ushort* restrict X_bf16,      // [M, K] BF16
@@ -4327,9 +4334,11 @@ kernel void qwen4_hc_down_w8g32_dec_sk4_m16(
         part_buf[((long)s * 16 + 8 + sg) * N + col] = sum;
     }
 }
+#endif // !XE_TARGET_DG2
 
 // 9c. W8G32 Fused Split-K4 Reduce + Fast HC Up + 4-Stream Mix + Optional FWHT128 for M = 1 (128-GRF, 0-spill)
 //     Grid: (H/32, 1, 1), Local: (128, 1, 1)
+#if !defined(XE_TARGET_DG2)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_up_w8g32_dec_fast_sk4_m1(
     global const float*  restrict dn_part,   // [4, 8, K_lr] FP32 from hc_down_w8g32_dec_sk4
@@ -4428,6 +4437,7 @@ kernel void qwen4_hc_up_w8g32_dec_fast_sk4_m1(
         for (int j = 0; j < 8; ++j) rot_out[base + j * 16 + lane] = q4t_f32_to_bf16(v[j]);
     }
 }
+#endif // !XE_TARGET_DG2
 
 // 9c-bis. W8G32 Split-K8 HC Down Proj for M = 1..8 (160 WGs = exact 5.0 WGs/core on 32 Xe-cores, 5 exact kb/SG at K=10240)
 //         Grid: (8 * ceil(N/16), 1, 1), Local: (128, 1, 1)
@@ -4793,6 +4803,7 @@ kernel void qwen4_hc_up_w8g32_dec_fast_sk8_m8(
 // 9d. W8G32 Fused Split-K4 Reduce + Fast HC Up + 4-Stream Mix + Optional FWHT128 for M = 2..8 (128-GRF, 0-spill)
 //     0-ULP bit-identical with qwen4_hc_up_w8g32_dec_fast_sk4_m1.
 //     Grid: (H/32, 1, 1), Local: (128, 1, 1)
+#if !defined(XE_TARGET_DG2)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_up_w8g32_dec_fast_sk4_m8(
     global const float*  restrict dn_part,   // [4, 8, K_lr] FP32 from hc_down_w8g32_dec_sk4
@@ -5139,10 +5150,12 @@ kernel void qwen4_hc_up_w8g32_dec_fast_sk4_m8(
         for (int j = 0; j < 8; ++j) rot_out[(long)sg * H + base + j * 16 + lane] = q4t_f32_to_bf16(v[j]);
     }
 }
+#endif // !XE_TARGET_DG2
 
 // 9e. W8G32 Fused Split-K4 Reduce + Fast HC Up + 4-Stream Mix + Optional FWHT128 for M = 9..16 (128-GRF, 0-spill)
 //     0-ULP bit-identical with qwen4_hc_up_w8g32_dec_fast_sk4_m1 / _m8.
 //     Grid: (H/32, 1, 1), Local: (128, 1, 1)
+#if !defined(XE_TARGET_DG2)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_up_w8g32_dec_fast_sk4_m16(
     global const float*  restrict dn_part,   // [4, 16, K_lr] FP32 from hc_down_w8g32_dec_sk4_m16
@@ -5306,9 +5319,11 @@ kernel void qwen4_hc_up_w8g32_dec_fast_sk4_m16(
         for (int j = 0; j < 8; ++j) rot_out[(long)r * H + base + j * 16 + lane] = q4t_f32_to_bf16(v[j]);
     }
 }
+#endif // !XE_TARGET_DG2
 
 // 9f. W8G32 Prefill HC Down Proj + SiLU (Small-M 8M x 16N, SLM Split-K=4, 256-GRF, 0-spill)
 //     Grid: (ceil(N/16), ceil(M/8), 1), Local: (64, 1, 1)
+#if !defined(XE_TARGET_DG2)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_down_w8g32_pre_s16(
     global const ushort* restrict X_bf16,      // [M, 4*H] BF16
@@ -5386,6 +5401,7 @@ kernel void qwen4_hc_down_w8g32_pre_s16(
         }
     }
 }
+#endif // !XE_TARGET_DG2
 
 // 9g. W8G32 Prefill HC Down Proj + SiLU N64 (32M x 64N, SLM Split-K=4, 256-GRF, 0-spill)
 //     Grid: (ceil(N/64), ceil(M/32), 1), Local: (256, 1, 1)
@@ -5510,6 +5526,7 @@ kernel void qwen4_hc_down_w8g32_pre_n64(
 
 // 9h. W8G32 Prefill HC Up Proj + Sigmoid 4-Stream Mix (32M x 64H, 256-GRF, 0-spill; K_lr 256 or 320)
 //     Grid: (ceil(H/64), ceil(M/32), 1), Local: (256, 1, 1)
+#if !defined(XE_TARGET_DG2)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_up_w8g32_pre_v3(
     global const ushort* restrict Y_lr,      // [M, K_lr] BF16
@@ -5637,6 +5654,7 @@ kernel void qwen4_hc_up_w8g32_pre_v3(
         }
     }
 }
+#endif // !XE_TARGET_DG2
 
 // 9i. Exact-BF16 W8G32 Prefill HC Down 64M x 64N (SK=4, Local=256, 256-GRF, 0 B spill, 2x less unpack ALU!)
 //     Grid: (ceil(N/64), ceil(M/64), 1), Local: (256, 1, 1) (N % 16 == 0, K % 128 == 0)
@@ -6434,3 +6452,9 @@ kernel void qwen4_hc_down_w8g32_pre_m32_n320(
     #undef Q4T_DN320_STORE8
 }
 #endif // QWEN4_I8_TIERS_DECODE128_ONLY
+
+#if defined(XE_TARGET_DG2)
+#include "dg2_hc_sg8.h"
+#define DG2_LMH_SG8_I8
+#include "dg2_lmh_sg8.h"
+#endif

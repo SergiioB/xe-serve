@@ -1607,6 +1607,7 @@ inline int8 ms_i8x16_to_bf16(const uint4 w) {
     );
 }
 
+#if !defined(XE_TARGET_DG2)
 #define MS_LM_HEAD_DRAIN_ROW(VAL, ROW_IDX, LOC_R, CNT) do {                                      \
     if ((LOC_R) < (CNT)) {                                                                       \
         const float _lg = (v < V) ? ((VAL) * sc) : -1e30f;                                       \
@@ -1749,6 +1750,7 @@ kernel void qwen4_ms_lm_head_row_w8a16(
 #undef MS_LM_HEAD_DRAIN_BLK8
 #undef MS_LM_HEAD_DRAIN_ROW
 
+#endif // !XE_TARGET_DG2
 // -------------------------------------------------------------------------
 // 13. Span-Aware Batched GDN Verify Core (FP32 S_state): replaces C * 2 per-slot
 //     GDN verify launches per linear layer with ONE launch across all concurrent
@@ -2472,3 +2474,8 @@ kernel void qwen4_ms_gdn_commit_spans_bf16s(
     intel_sub_group_block_write_us8(sp2, intel_convert_bfloat168_as_ushort8(s2));
     intel_sub_group_block_write_us8(sp3, intel_convert_bfloat168_as_ushort8(s3));
 }
+
+#if defined(XE_TARGET_DG2)
+#define DG2_LMH_SG8_MS
+#include "dg2_lmh_sg8.h"
+#endif

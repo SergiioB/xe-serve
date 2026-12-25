@@ -49,6 +49,10 @@
 #include "qwen3_hybrid_model.hpp"
 #include "qwen3_dflash2.hpp"
 #include "qwen4_model.hpp"
+#include "qwen4_slab_live_suffix.hpp"
+#include "qwen4_slab_vision.hpp"
+#include "qwen4_slab_snapshot_cache.hpp"
+#include "qwen4_slab_snapshot.hpp"
 #include "qwen4_vision.hpp"
 #include "webp_dynload.hpp"
 #include "../third_party/stb_image.h"
@@ -3165,6 +3169,10 @@ public:
         context.mrope_delta = plan.mrope_delta;
     }
 
+    bool images_covered_by(int cached_tokens) const {
+        return xe2::q4_slab_vision_images_covered(keys, cached_tokens);
+    }
+
     void encode_suffix(int cached_tokens) {
         embeds_.resize(keys.size());
         for (size_t i = 0; i < keys.size(); ++i) {
@@ -3739,7 +3747,7 @@ private:
             engine_.abort_prefill_layer_slice();
         }
         engine_.drain_deferred();
-        engine_.flush_async_prefix_entry();
+        engine_.flush_async_prefix_entry(/*wait=*/false);
         if (error) {
             log_job_end(*j, "error", "none");
             slot_live_[(size_t)j->slot_id].invalidate();
@@ -4912,11 +4920,13 @@ private:
                     std::shared_ptr<const xe2::Q4PrefixEntry> snap;
                     int snap_len = 0;
                     if (pc_on) {
+                        const int req_split = xe2::q4_request_split(job->req.prompt_ids, job->req.system_prefix_tokens);
                         const bool paged_kv = xe2::q4_engine_paged_kv(engine_);
                         if (!xe2::q4_paged_skip_snapshot_lookup(paged_kv, want_mtp)) {
+                            engine_.sync_prefix_cache_for_lookup(*prefix_cache_, job->req.prompt_ids, want_mtp, want_dflash,
+                                                                 req_split, job->vision.keys, engine_.gdn_state_dtype());
                             snap = prefix_cache_->find_best(job->req.prompt_ids, want_mtp, want_dflash,
-                                                            xe2::q4_request_split(job->req.prompt_ids, job->req.system_prefix_tokens),
-                                                            job->vision.keys, engine_.gdn_state_dtype());
+                                                            req_split, job->vision.keys, engine_.gdn_state_dtype());
                             if (snap && !xe2::q4_paged_snapshot_hit_allowed(paged_kv, *snap)) snap.reset();
                         }
                         if (snap) snap_len = (int)snap->tokens.size();
@@ -5267,10 +5277,30 @@ private:
                     }
                     is_last = (j->prefill_pos + ch == n_prompt);
                     for (int k = 0; k < ch; ++k) pos_buf[k] = j->prefill_pos + k;
+                    int lm_done = 0;
                     if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+                        // Single-job full-res plain prefill: group multiple --prefill-chunk chunks in the
+                        // layer-major path so resident MoE expert weights are read once per group instead
+                        // of once per 512-row chunk. Falls back to the normal chunk path when ineligible.
+                        if (active.size() == 1 && j->cached_tokens == 0 && !j->mtp_ready &&
+                            (!j->dflash || engine_.dflash_layer_major_prefill()) &&
+                            j->tier2.system_len == 0 && j->vision.keys.empty() && !j->vision.context.active() &&
+                            engine_.can_layer_major_prefill() && !engine_.has_loop_adapter()) {
+                            const int lm_rem = n_prompt - j->prefill_pos;
+                            int lm_tok = 0;
+                            lm_done = engine_.forward_prefill_layer_major(
+                                &j->req.prompt_ids[j->prefill_pos], j->prefill_pos, lm_rem, prefill_chunk_,
+                                &lm_tok, /*compute_lm_head=*/true, nullptr, /*compute_topk=*/true,
+                                [&]() { return j->cancelled.load(std::memory_order_relaxed); }, /*feed_mtp=*/false);
+                            if (lm_done > 0) {
+                                ch = lm_done;
+                                is_last = (j->prefill_pos + ch == n_prompt);
+                                if (is_last) out_tok = lm_tok;
+                            }
+                        }
                         // Only issue a hint when this text prompt is the sole active job.
                         // The normal chunk plan remains authoritative on the next iteration.
-                        if (engine_.scheduler_ple_hint_ && active.size() == 1 && !is_last &&
+                        if (lm_done <= 0 && engine_.scheduler_ple_hint_ && active.size() == 1 && !is_last &&
                             ch > engine_.max_decode_batch_ && !j->dflash && !j->vision.context.active() &&
                             j->vision.keys.empty() && engine_.moe_slots_ == 0 && !engine_.has_loop_adapter()) {
                             const int next_pos = j->prefill_pos + ch;
@@ -5311,7 +5341,7 @@ private:
                             }
                         }
                     }
-                    if (!pp_pipelined) {
+                    if (!pp_pipelined && lm_done <= 0) {
                         engine_.forward_batch(&j->req.prompt_ids[j->prefill_pos], pos_buf.data(), ch,
                                               is_last ? &out_tok : nullptr, is_last, nullptr, false);
                     }
@@ -5945,6 +5975,15 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// Post-decode slab snapshot capture: after a session, feed the last generated token through
+// the recorded M=1 slab graph and capture the resulting state (including that token) and logits.
+// The in-process snapshot cache can keep it in host RAM (and persist Q4SL131K v1 asynchronously);
+// the export helper below additionally writes a Q4SL131K v1 file. Defined after run_qwen4_session.
+static std::shared_ptr<xe2::Q4SlabSnapshot> qwen4_post_decode_slab_capture(
+    xe2::Qwen4Engine& engine, const std::vector<int>& prompt, const std::vector<int>& gen,
+    const SessionIO& io, double* feed_ms_out = nullptr, double* capture_ms_out = nullptr);
+
+// ---------------------------------------------------------------------------
 // Tier-2 mid-prompt checkpoints (qwen4_prefix_cache.hpp). The plan fixes the one chunk split they
 // depend on and names the non-last chunk ends worth a snapshot; a capture is skipped when the budget
 // can never hold it. A failed capture never fails the request: the end-of-prompt snapshot still applies.
@@ -5964,6 +6003,11 @@ static int run_qwen4_session(EngineT& engine,
                              Qwen4PromptVision* vision = nullptr,
                              int system_prefix_tokens = 0,
                              int prefill_layer_slice = 0,
+                             xe2::Q4SlabSnapshot* inprocess_snapshot = nullptr,
+                             int live_prefix_tokens = -1,
+                             std::shared_ptr<xe2::Q4SlabSnapshot>* post_snapshot_out = nullptr,
+                             bool allow_post_snapshot = true,
+                             bool capture_post_snapshot = false,
                              int suffix_k = 0,
                              int solospec_k = 0,
                              xe2::pd::PdPrefillClient* pd_client = nullptr,
@@ -5977,18 +6021,102 @@ static int run_qwen4_session(EngineT& engine,
     const int n_prompt = (int)prompt.size();
     int cached_tokens = 0;
     const bool pc_on = (prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
-    if (pc_on) {
+    const char* slab_snap_export_env = std::getenv("XE_KV_SLAB_SNAPSHOT_EXPORT");
+    const char* slab_snap_load_env = std::getenv("XE_KV_SLAB_SNAPSHOT_LOAD");
+    const std::string slab_snap_export_path = slab_snap_export_env ? slab_snap_export_env : "";
+    const std::string slab_snap_load_path = slab_snap_load_env ? slab_snap_load_env : "";
+    const bool slab_snap_export = !slab_snap_export_path.empty();
+    const bool slab_snap_load = !slab_snap_load_path.empty();
+    const bool slab_inprocess_load = (inprocess_snapshot != nullptr);
+    const bool slab_live_prefix = (live_prefix_tokens >= 0);
+    const bool vision_active = vision && (!vision->keys.empty() || vision->context.active() ||
+                                          vision->context.mrope_delta != 0);
+    const char* slab_post_export_env = std::getenv("XE_KV_SLAB_POST_SNAPSHOT_EXPORT");
+    const bool slab_post_export = slab_post_export_env != nullptr && slab_post_export_env[0] != '\0';
+    if (slab_post_export && vision_active) {
+        throw std::runtime_error("Fail-closed: explicit post-decode slab snapshot export does not support vision/mRoPE");
+    }
+    if ((int)slab_snap_export + (int)slab_snap_load + (int)slab_inprocess_load > 1) {
+        throw std::runtime_error("Fail-closed: snapshot export/load/in-process sources are mutually exclusive");
+    }
+    if (slab_live_prefix && (slab_snap_export || slab_snap_load || slab_inprocess_load)) {
+        throw std::runtime_error("Fail-closed: live suffix continuation cannot combine with snapshot export/load sources");
+    }
+    if (slab_snap_export || slab_snap_load || slab_inprocess_load || slab_live_prefix) {
+        if constexpr (!std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+            throw std::runtime_error("Fail-closed: Q4SL131K snapshot/live handoff supports single-GPU Qwen4Engine only");
+        } else if (slab_live_prefix) {
+            if (pc_on) throw std::runtime_error("Fail-closed: live suffix continuation requires --no-prefix-cache");
+            if (use_mtp_early || mtp_k > 0) throw std::runtime_error("Fail-closed: live suffix continuation does not support MTP");
+            if (io.structured != nullptr) throw std::runtime_error("Fail-closed: live suffix continuation does not support structured output");
+            if (io.thinking_budget) throw std::runtime_error("Fail-closed: live suffix continuation does not support thinking budget");
+            // vision/mRoPE is allowed on in-process live suffix continuation: the handoff manager
+            // validates image-key/coverage compatibility before selecting this branch, and the
+            // encoder skips already-covered images (no re-encode).
+            if (prefill_layer_slice != 0) throw std::runtime_error("Fail-closed: live suffix continuation does not support --prefill-layer-slice");
+        }
+        if ((slab_snap_export || slab_snap_load || slab_inprocess_load) && !slab_live_prefix) {
+            if (pc_on) throw std::runtime_error("Fail-closed: Q4SL131K snapshot handoff requires --no-prefix-cache (snapshot state is the prefix state)");
+            if (use_mtp_early || mtp_k > 0) throw std::runtime_error("Fail-closed: Q4SL131K snapshot handoff does not support MTP (pass --no-mtp)");
+            if (io.structured != nullptr) throw std::runtime_error("Fail-closed: Q4SL131K snapshot handoff does not support structured output");
+            if (io.thinking_budget) throw std::runtime_error("Fail-closed: Q4SL131K snapshot handoff does not support thinking budget");
+            if ((slab_snap_export || slab_snap_load) && vision_active) {
+                throw std::runtime_error("Fail-closed: explicit Q4SL131K file snapshot export/load does not support vision/mRoPE");
+            }
+            // slab_inprocess_load (internal in-process handoff) allows vision/mRoPE: the slab
+            // engine gets the same reconstructed vision context for mRoPE decode.
+            if (prefill_layer_slice != 0) throw std::runtime_error("Fail-closed: Q4SL131K snapshot handoff does not support --prefill-layer-slice");
+        }
+    }
+    if (slab_live_prefix) {
+        if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+            if (live_prefix_tokens <= 0 || live_prefix_tokens >= n_prompt) {
+                throw std::runtime_error("Fail-closed: live suffix requires 0 < live_prefix_tokens < prompt length (got " +
+                                         std::to_string(live_prefix_tokens) + "/" + std::to_string(n_prompt) + ")");
+            }
+            if (n_prompt > engine.max_seq_) throw std::runtime_error("Fail-closed: live suffix prompt exceeds max_seq");
+            if (!engine.slab_enabled() || !engine.slab_long_context() || !engine.slab_active()) {
+                throw std::runtime_error("Fail-closed: live suffix requires an active long-context slab engine");
+            }
+            if (engine.slab_graph_poisoned()) {
+                throw std::runtime_error("Fail-closed: live suffix slab graph replay is poisoned");
+            }
+            if (engine.slab_valid_tokens() != live_prefix_tokens) {
+                throw std::runtime_error("Fail-closed: live suffix prefix " + std::to_string(live_prefix_tokens) +
+                                         " != slab_valid_tokens " + std::to_string(engine.slab_valid_tokens()));
+            }
+            if (live_prefix_tokens < engine.cfg_.qsa_index().first_sparse_pos()) {
+                throw std::runtime_error("Fail-closed: live suffix prefix is too short for sparse slab decode");
+            }
+            const auto& hist = engine.token_history();
+            if ((int)hist.size() != live_prefix_tokens) {
+                throw std::runtime_error("Fail-closed: live suffix token_history size " + std::to_string(hist.size()) +
+                                         " != slab_valid_tokens " + std::to_string(live_prefix_tokens));
+            }
+            for (int i = 0; i < live_prefix_tokens; ++i) {
+                if (hist[(size_t)i] != prompt[(size_t)i]) {
+                    throw std::runtime_error("Fail-closed: live suffix token_history prefix mismatch at position " + std::to_string(i));
+                }
+            }
+        }
+    }
+    const int req_split = xe2::q4_request_split(prompt, system_prefix_tokens);
+    if (slab_live_prefix) {
+        // Keep the live slab/recurrent state intact; only the suffix is ingested below.
+        cached_tokens = live_prefix_tokens;
+    } else if (pc_on) {
         int live_len = live_state ? live_state->match_strict_prefix(prompt, use_mtp_early, false, image_keys, engine.gdn_state_dtype()) : 0;
         const bool paged_kv = xe2::q4_engine_paged_kv(engine);
         std::shared_ptr<const xe2::Q4PrefixEntry> snap;
         if (!xe2::q4_paged_skip_snapshot_lookup(paged_kv, use_mtp_early)) {
+            engine.sync_prefix_cache_for_lookup(*prefix_cache, prompt, use_mtp_early, false, req_split, image_keys, engine.gdn_state_dtype());
             snap = prefix_cache->find_best(prompt, use_mtp_early, false,
-                                           xe2::q4_request_split(prompt, system_prefix_tokens), image_keys, engine.gdn_state_dtype());
+                                           req_split, image_keys, engine.gdn_state_dtype());
             if (snap && !xe2::q4_paged_snapshot_hit_allowed(paged_kv, *snap)) snap.reset();
         }
         if (!live_len && !snap && io.stats) {
             prefix_cache->diagnose_miss(prompt, use_mtp_early, false,
-                                        xe2::q4_request_split(prompt, system_prefix_tokens),
+                                        req_split,
                                         image_keys, io.stats->cache_miss_pos, io.stats->cache_miss_reason, engine.gdn_state_dtype());
             if (live_state && use_mtp_early)
                 live_state->diagnose_mtp_miss(prompt, image_keys, engine.gdn_state_dtype(),
@@ -6017,7 +6145,10 @@ static int run_qwen4_session(EngineT& engine,
     }
     if (io.cache_read_tokens) io.cache_read_tokens->store(cached_tokens, std::memory_order_release);
     if (vision && vision->context.active()) {
-        vision->encode_suffix(cached_tokens);
+        // In-process snapshot restore already prefilled the prompt: no image token will be
+        // processed on the slab engine, so skip all image embeddings (only coordinates/tail are needed).
+        const int vision_cached_tokens = slab_inprocess_load ? n_prompt : cached_tokens;
+        vision->encode_suffix(vision_cached_tokens);
         engine.set_vision_context(vision->context);
     } else {
         engine.clear_vision_context();
@@ -6050,7 +6181,7 @@ static int run_qwen4_session(EngineT& engine,
     auto t_pre0 = std::chrono::steady_clock::now();
     const int max_spec_k = std::min(15, std::max({mtp_k + (suffix_k > 0 ? suffix_k : 0), solospec_k, suffix_k, 1}));
     std::vector<float> logits_host;
-    if ((do_sample && !use_gpu_topk) || !dump_logits_path.empty()) {
+    if ((do_sample && !use_gpu_topk) || !dump_logits_path.empty() || slab_snap_export) {
         logits_host.resize((size_t)(1 + max_spec_k) * vocab_size);
     }
     std::vector<float> topk_vals((size_t)(1 + max_spec_k) * 64);
@@ -6058,6 +6189,180 @@ static int run_qwen4_session(EngineT& engine,
 
     int pos = cached_tokens;
     int first_tok = 0;
+    bool slab_snapshot_loaded = false;
+    bool slab_live_suffix_loaded = false;
+    int slab_live_suffix_len = 0;
+    if (slab_live_prefix) {
+        if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+            const int suffix_len = n_prompt - live_prefix_tokens;
+            for (int p = live_prefix_tokens; p < n_prompt; ++p) {
+                if (io.should_abort()) {
+                    throw std::runtime_error("Fail-closed: live suffix ingestion aborted at position " + std::to_string(p));
+                }
+                const int tok = prompt[(size_t)p];
+                if (p + 1 < n_prompt) {
+                    // Intermediate suffix tokens stay on the recorded topk=0 slab M=1 graph:
+                    // ingest KV/GDN/PLE/indexer state and advance token_history/valid tokens.
+                    engine.forward_batch(&tok, &p, 1, nullptr,
+                                         /*compute_lm_head=*/true, nullptr,
+                                         /*is_verify=*/false, /*compute_topk=*/false);
+                } else {
+                    int out_tok = 0;
+                    const bool need_full_logits = !dump_logits_path.empty() || (do_sample && !use_gpu_topk);
+                    engine.forward_batch(&tok, &p, 1, &out_tok,
+                                         /*compute_lm_head=*/true,
+                                         need_full_logits ? logits_host.data() : nullptr,
+                                         /*is_verify=*/false, /*compute_topk=*/use_gpu_topk);
+                    if (!dump_logits_path.empty()) {
+                        std::ofstream ofs(dump_logits_path, std::ios::binary);
+                        ofs.write(reinterpret_cast<const char*>(logits_host.data()), (size_t)vocab_size * sizeof(float));
+                    }
+                    if (io.thinking_budget && io.thinking_budget->must_force_close()) {
+                        first_tok = io.thinking_budget->apply_step(out_tok);
+                        if (io.structured) io.structured->accept(first_tok);
+                    } else {
+                        if (!do_sample) {
+                            first_tok = out_tok;
+                        } else if (use_gpu_topk) {
+                            engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
+                            first_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+                        } else {
+                            first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp,
+                                                                      io.structured, eos_ids);
+                        }
+                        if (io.thinking_budget) io.thinking_budget->on_token(first_tok);
+                    }
+                }
+            }
+            if (engine.slab_graph_poisoned()) {
+                throw std::runtime_error("Fail-closed: KV slab graph replay poisoned during live suffix ingestion");
+            }
+            if (engine.slab_valid_tokens() != n_prompt || (int)engine.token_history().size() != n_prompt) {
+                throw std::runtime_error("Fail-closed: KV slab live suffix state mismatch after ingestion (valid=" +
+                                         std::to_string(engine.slab_valid_tokens()) + ", history=" +
+                                         std::to_string(engine.token_history().size()) + ", expected=" +
+                                         std::to_string(n_prompt) + ")");
+            }
+            if (io.stats) io.stats->prefix_result = PrefixCacheResult::Live;
+            slab_live_suffix_len = suffix_len;
+            slab_live_suffix_loaded = true;
+            pos = n_prompt;
+            cached_tokens = live_prefix_tokens;
+            std::fprintf(stderr,
+                         "[kv-slab] live suffix ingested: prefix=%d suffix=%d total=%d graph_records=%d\n",
+                         live_prefix_tokens, suffix_len, n_prompt, engine.slab_graph_records());
+        }
+    }
+    if (slab_snap_load || slab_inprocess_load) {
+        if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+            if (!engine.slab_enabled_ || !engine.slab_long_context_) {
+                throw std::runtime_error("Fail-closed: Q4SL131K snapshot decode requires XE_KV_SLAB_TOKENS=32768 at --max-seq 131072 or 262144");
+            }
+            const auto t_load0 = std::chrono::steady_clock::now();
+            std::optional<xe2::Q4SlabSnapshot> file_snapshot;
+            const xe2::Q4SlabSnapshot* snap_ptr = inprocess_snapshot;
+            if (slab_snap_load) {
+                file_snapshot = xe2::load_q4_slab_snapshot(slab_snap_load_path);
+                snap_ptr = &*file_snapshot;
+            }
+            if (snap_ptr == nullptr) throw std::runtime_error("Fail-closed: Q4SL131K snapshot source is missing");
+            const auto t_load1 = std::chrono::steady_clock::now();
+            const xe2::Q4SlabSnapshot& snap = *snap_ptr;
+            if (snap.max_seq != engine.max_seq_ ||
+                snap.num_layers != engine.cfg_.num_layers ||
+                snap.state_layers != engine.total_state_layers() ||
+                snap.hidden_size != engine.cfg_.hidden_size ||
+                snap.head_dim != engine.cfg_.head_dim ||
+                snap.num_kv_heads != engine.cfg_.num_kv_heads ||
+                snap.vocab_size != engine.cfg_.vocab_size ||
+                snap.gdn_state_dtype != engine.gdn_state_dtype_ ||
+                snap.kv_k_quant_wire != xe2::q4_kv_quant_wire(engine.kv_layout_.k_quant) ||
+                snap.kv_v_quant_wire != xe2::q4_kv_quant_wire(engine.kv_layout_.v_quant)) {
+                throw std::runtime_error("Fail-closed: Q4SL131K snapshot geometry/KV/GDN configuration does not match this engine");
+            }
+            if (snap.has_mtp || snap.snap.has_mtp) {
+                throw std::runtime_error("Fail-closed: Q4SL131K snapshot contains MTP state");
+            }
+            if (n_prompt != (int)snap.tokens.size() || n_prompt != snap.snap.len) {
+                throw std::runtime_error("Fail-closed: Q4SL131K snapshot token count " + std::to_string(snap.tokens.size()) +
+                                         " does not match request prompt " + std::to_string(n_prompt));
+            }
+            for (int i = 0; i < n_prompt; ++i) {
+                if (snap.tokens[(size_t)i] != prompt[(size_t)i]) {
+                    throw std::runtime_error("Fail-closed: Q4SL131K snapshot prompt token mismatch at position " + std::to_string(i));
+                }
+            }
+            if (snap.prefill_logits.size() != (size_t)vocab_size) {
+                throw std::runtime_error("Fail-closed: Q4SL131K snapshot prefill logits count mismatch");
+            }
+            engine.restore_rank_snapshot(snap.snap, snap.tokens);
+            if (slab_inprocess_load && vision && vision->context.active()) {
+                engine.set_vision_context(vision->context);
+            }
+            const auto t_restore1 = std::chrono::steady_clock::now();
+            const float* lrow = snap.prefill_logits.data();
+            if (!do_sample) {
+                int best = 0;
+                float best_v = -std::numeric_limits<float>::infinity();
+                for (int i = 0; i < vocab_size; ++i) {
+                    const float v = lrow[i];
+                    if (std::isfinite(v) && v > best_v) {
+                        best_v = v;
+                        best = i;
+                    }
+                }
+                first_tok = best;
+            } else if (use_gpu_topk) {
+                std::vector<std::pair<float, int>> cand;
+                cand.reserve((size_t)vocab_size);
+                for (int i = 0; i < vocab_size; ++i) {
+                    const float v = lrow[i];
+                    if (std::isfinite(v)) cand.emplace_back(v, i);
+                }
+                if (cand.size() < 64) throw std::runtime_error("Fail-closed: Q4SL131K snapshot has fewer than 64 finite logits");
+                std::partial_sort(cand.begin(), cand.begin() + 64, cand.end(),
+                                  [](const auto& a, const auto& b) {
+                                      if (a.first != b.first) return a.first > b.first;
+                                      return a.second < b.second;
+                                  });
+                float vals[64];
+                int idxs[64];
+                for (int i = 0; i < 64; ++i) {
+                    vals[i] = cand[(size_t)i].first;
+                    idxs[i] = cand[(size_t)i].second;
+                }
+                first_tok = sampler.sample_from_topk(vals, idxs, 64, sp);
+            } else {
+                first_tok = sampler.sample_one(snap.prefill_logits.data(), vocab_size, sp);
+            }
+            const auto t_sample1 = std::chrono::steady_clock::now();
+            if (!slab_inprocess_load && file_snapshot) {
+                // Release the multi-GiB file-loaded snapshot before decode; the in-process manager
+                // keeps its cached snapshot in host RAM for repeated requests.
+                file_snapshot->snap = xe2::Q4RankSnapshot{};
+                file_snapshot->prefill_logits.clear();
+                file_snapshot->prefill_logits.shrink_to_fit();
+                file_snapshot->tokens.clear();
+                file_snapshot->tokens.shrink_to_fit();
+            }
+            const double ms_read = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
+            const double ms_restore = std::chrono::duration<double, std::milli>(t_restore1 - t_load1).count();
+            const double ms_sample = std::chrono::duration<double, std::milli>(t_sample1 - t_restore1).count();
+            const double ms_total = std::chrono::duration<double, std::milli>(t_sample1 - t_load0).count();
+            if (slab_inprocess_load) {
+                std::fprintf(stderr,
+                             "[kv-slab] in-process snapshot restored: tokens=%d restore+pack/hotload=%.1f first-token-sample=%.1f total=%.1f ms\n",
+                             n_prompt, ms_restore, ms_sample, ms_total);
+            } else {
+                std::fprintf(stderr,
+                             "[kv-slab] snapshot loaded '%s': tokens=%d read=%.1f restore+pack/hotload=%.1f first-token-sample=%.1f total=%.1f ms\n",
+                             slab_snap_load_path.c_str(), n_prompt, ms_read, ms_restore, ms_sample, ms_total);
+            }
+            slab_snapshot_loaded = true;
+            pos = n_prompt;
+            cached_tokens = n_prompt;
+        }
+    }
     if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
         if (pd_client && pos == 0 && n_prompt >= 2 && !use_mtp && !(vision && vision->context.active()) &&
             pd_client->should_delegate(static_cast<uint32_t>(n_prompt))) {
@@ -6083,13 +6388,17 @@ static int run_qwen4_session(EngineT& engine,
     std::vector<int> positions_buf(std::max(prefill_chunk, 16));
     std::vector<int> mtp_tok_buf(std::max(prefill_chunk, 16));
     const xe2::Q4PrefillCheckpoint checkpoint((pc_on && plan.system_len == 0) ? prefix_cache : nullptr, prompt, cached_tokens, image_keys);
-    const bool pc_snapshots_active = pc_on && (prefix_cache->max_bytes() > 0);
+    // Layer-major grouping is bit-exact with chunk-major and skips mid-prompt snapshot points;
+    // allow it with the prefix cache only when this request has none (system split, ladder, tail)
+    // or when the cache budget is zero, so no snapshots can be stored (upstream #332 behavior).
+    const bool lm_no_mid_snap = !pc_on || (prefix_cache->max_bytes() == 0) ||
+        (plan.system_len == 0 && plan.split_at == 0 && !plan.tail_on && plan.next_ladder >= n_prompt);
     while (pos < n_prompt) {
         if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
-        if (eats64 == nullptr && prefill_layer_slice == 0 && engine.can_layer_major_prefill() && !(vision && vision->context.active()) && !pc_snapshots_active) {
-            const int lm_n = use_mtp ? (n_prompt - pos - 1) : (n_prompt - pos);
-            const bool lm_want_lm = !use_mtp;
-            const bool want_full_logits = lm_want_lm && (!dump_logits_path.empty() || (do_sample && !use_gpu_topk));
+        if (eats64 == nullptr && prefill_layer_slice == 0 && engine.can_layer_major_prefill() && !(vision && vision->context.active()) && lm_no_mid_snap) {
+            const int lm_n = n_prompt - pos;
+            const bool lm_want_lm = true;
+            const bool want_full_logits = (!dump_logits_path.empty() || (do_sample && !use_gpu_topk) || slab_snap_export);
             int lm_out_tok = 0;
             const int lm_done = (lm_n > 0)
                 ? engine.forward_prefill_layer_major(&prompt[pos], pos, lm_n, prefill_chunk,
@@ -6121,6 +6430,12 @@ static int run_qwen4_session(EngineT& engine,
                     }
                     if (io.thinking_budget) io.thinking_budget->on_token(first_tok);
                 }
+                if (use_mtp) {
+                    const int mtp_last_pos = n_prompt - 1;
+                    engine.mtp_forward(&first_tok, &mtp_last_pos, 1, /*from_target_h=*/true, nullptr,
+                                       /*compute_lm_head=*/false, /*compute_topk=*/false);
+                }
+                if (pc_on) checkpoint.save(pos, engine, use_mtp, first_tok);
                 break;
             }
         }
@@ -6139,7 +6454,7 @@ static int run_qwen4_session(EngineT& engine,
             if (next_chunk > 16) engine.set_next_prefill_hint(prompt.data(), n_prompt, next_pos, next_chunk);
         }
         int out_tok = 0;
-        bool need_full_logits = is_last && (!dump_logits_path.empty() || (do_sample && !use_gpu_topk));
+        bool need_full_logits = is_last && (!dump_logits_path.empty() || (do_sample && !use_gpu_topk) || slab_snap_export);
         bool pp_pipelined = false;
         if constexpr (std::is_same_v<EngineT, xe2::Qwen4PPGroup>) {
             if (prefill_layer_slice == 0 && !(vision && vision->context.active()) && !pc_on &&
@@ -6284,9 +6599,58 @@ static int run_qwen4_session(EngineT& engine,
     int suffix_drafted = 0;
     int suffix_accepted = 0;
 
+    if (slab_snap_export) {
+        if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+            if (engine.slab_enabled_) {
+                throw std::runtime_error("Fail-closed: XE_KV_SLAB_SNAPSHOT_EXPORT expects the baseline prefill process (XE_KV_SLAB_TOKENS unset)");
+            }
+            if (logits_host.size() < (size_t)vocab_size) {
+                throw std::runtime_error("Fail-closed: Q4SL131K export requires full prefill logits");
+            }
+            const auto t_cap0 = std::chrono::steady_clock::now();
+            xe2::Q4SlabSnapshot out;
+            out.max_seq = engine.max_seq_;
+            out.num_layers = engine.cfg_.num_layers;
+            out.state_layers = engine.total_state_layers();
+            out.hidden_size = engine.cfg_.hidden_size;
+            out.head_dim = engine.cfg_.head_dim;
+            out.num_kv_heads = engine.cfg_.num_kv_heads;
+            out.vocab_size = engine.cfg_.vocab_size;
+            out.gdn_state_dtype = engine.gdn_state_dtype_;
+            out.kv_k_quant_wire = xe2::q4_kv_quant_wire(engine.kv_layout_.k_quant);
+            out.kv_v_quant_wire = xe2::q4_kv_quant_wire(engine.kv_layout_.v_quant);
+            out.has_mtp = false;
+            out.token_count = n_prompt;
+            out.tokens.assign(prompt.begin(), prompt.end());
+            out.prefill_logits.assign(logits_host.begin(), logits_host.begin() + vocab_size);
+            out.snap = engine.capture_rank_snapshot(n_prompt, /*include_mtp=*/false);
+            if (out.snap.len != n_prompt || out.snap.has_mtp) {
+                throw std::runtime_error("Fail-closed: Q4SL131K captured snapshot length/MTP mismatch");
+            }
+            const auto t_cap1 = std::chrono::steady_clock::now();
+            xe2::save_q4_slab_snapshot(slab_snap_export_path, out);
+            const auto t_save1 = std::chrono::steady_clock::now();
+            const double cap_ms = std::chrono::duration<double, std::milli>(t_cap1 - t_cap0).count();
+            const double save_ms = std::chrono::duration<double, std::milli>(t_save1 - t_cap1).count();
+            std::fprintf(stderr,
+                         "[kv-slab] exported prefill snapshot '%s': tokens=%d snap_bytes=%zu logits=%d capture=%.1f save=%.1f total=%.1f ms\n",
+                         slab_snap_export_path.c_str(), n_prompt, out.snap.bytes(), vocab_size,
+                         cap_ms, save_ms, cap_ms + save_ms);
+        }
+    }
+
     if (!io.quiet) {
         xe2::core::xe_print_sampling_banner({sp.temperature, sp.top_p, sp.min_p, false, sp.top_k, sp.seed});
-        xe2::core::xe_print_prefill_summary({n_prompt, cached_tokens, 1, prefill_ms, 0.0, false}, first_tok);
+        if (slab_snapshot_loaded) {
+            std::printf("[prefill] %d tokens restored from snapshot in %.2f ms (first_tok=%d)\n",
+                        n_prompt, prefill_ms, first_tok);
+        } else if (slab_live_suffix_loaded) {
+            const double suffix_tps = (prefill_ms > 0.0) ? (slab_live_suffix_len * 1000.0 / prefill_ms) : 0.0;
+            std::printf("[prefill] live suffix %d tokens (prefix %d) in %.2f ms (%.1f tok/s), first_tok=%d\n",
+                        slab_live_suffix_len, n_prompt - slab_live_suffix_len, prefill_ms, suffix_tps, first_tok);
+        } else {
+            xe2::core::xe_print_prefill_summary({n_prompt, cached_tokens, 1, prefill_ms, 0.0, false}, first_tok);
+        }
     }
 
     int cur_tok = first_tok;
@@ -6876,12 +7240,15 @@ static int run_qwen4_session(EngineT& engine,
             emit_token_if_cb(io, next_tok, hit_eos, is_eos(next_tok), stop_on_eos, sampler.logprobs(sp));
         }
     }
+    if (hit_eos && vision && vision->context.active() && io.should_abort()) {
+        throw std::runtime_error("Fail-closed: vision request aborted by client during decode");
+    }
     xe2::host_profile_report("decode");
     double dec_ms = xe2::core::xe_ms_since(t_dec0);
     const xe2::core::XeSessionTiming timing{n_prompt, cached_tokens, (int)gen.size(), prefill_ms, dec_ms, false};
     const int gen_after_first = timing.gen_after_first();
 
-    engine.flush_async_prefix_entry();
+    engine.flush_async_prefix_entry(/*wait=*/false);
     if (use_mtp && live_state && live_state->valid && !last_accepted_toks.empty()) {
         try {
             engine.mtp_forward(last_accepted_toks.data(), last_accepted_pos.data(),
@@ -6926,7 +7293,137 @@ static int run_qwen4_session(EngineT& engine,
         std::printf("\n");
         if (io.print_tokens) xe2::core::xe_print_token_ids(gen.data(), gen.size());
     }
+    if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+        const char* post_env = std::getenv("XE_KV_SLAB_POST_SNAPSHOT_EXPORT");
+        const std::string post_path = post_env ? post_env : "";
+        if ((!post_path.empty() || capture_post_snapshot) && allow_post_snapshot) {
+            double feed_ms = 0.0, cap_ms = 0.0;
+            auto captured = qwen4_post_decode_slab_capture(engine, prompt, gen, io, &feed_ms, &cap_ms);
+            if (vision && !vision->keys.empty()) {
+                captured->images = vision->keys;
+                xe2::slab_snapshot_detail::validate_snapshot_images(
+                    captured->images, static_cast<uint32_t>(captured->token_count), "post-decode capture");
+            }
+            if (!post_path.empty()) {
+                const auto t_save0 = std::chrono::steady_clock::now();
+                xe2::save_q4_slab_snapshot(post_path, *captured);
+                const auto t_save1 = std::chrono::steady_clock::now();
+                const double save_ms = std::chrono::duration<double, std::milli>(t_save1 - t_save0).count();
+                const double total_ms = feed_ms + cap_ms + save_ms;
+                std::fprintf(stderr,
+                             "[kv-slab] exported post-decode snapshot '%s': tokens=%d (prompt=%d completion=%d) "
+                             "feed_last_ms=%.1f capture_ms=%.1f save_ms=%.1f total=%.1f ms snap_bytes=%zu logits=%d\n",
+                             post_path.c_str(), (int)captured->tokens.size(), (int)prompt.size(), (int)gen.size(),
+                             feed_ms, cap_ms, save_ms, total_ms, captured->snap.bytes(), captured->vocab_size);
+            } else {
+                std::fprintf(stderr,
+                             "[kv-slab] captured post-decode snapshot in memory: tokens=%d (prompt=%d completion=%d) "
+                             "feed_last_ms=%.1f capture_ms=%.1f total=%.1f ms snap_bytes=%zu logits=%d\n",
+                             (int)captured->tokens.size(), (int)prompt.size(), (int)gen.size(),
+                             feed_ms, cap_ms, feed_ms + cap_ms, captured->snap.bytes(), captured->vocab_size);
+            }
+            if (post_snapshot_out != nullptr) *post_snapshot_out = std::move(captured);
+        }
+    }
     return 0;
+}
+
+static std::shared_ptr<xe2::Q4SlabSnapshot> qwen4_post_decode_slab_capture(
+        xe2::Qwen4Engine& engine, const std::vector<int>& prompt, const std::vector<int>& gen,
+        const SessionIO& io, double* feed_ms_out, double* capture_ms_out) {
+    if (!engine.slab_enabled() || !engine.slab_long_context() || !engine.slab_active()) {
+        throw std::runtime_error("Fail-closed: post-decode snapshot export requires an active long-context slab engine");
+    }
+    if (engine.cfg_.has_mtp)
+        throw std::runtime_error("Fail-closed: post-decode snapshot export does not support MTP");
+    if (!(engine.kv_layout_ == xe2::Q4KvLayout::symmetric(xe2::Q4KvQuant::Int8)) ||
+        engine.kv_layout_.has_k_sink() || engine.kv_layout_.has_v_sink()) {
+        throw std::runtime_error("Fail-closed: post-decode snapshot export requires plain INT8 KV without sinks");
+    }
+    if (io.should_abort())
+        throw std::runtime_error("Fail-closed: post-decode snapshot export aborted by client before capture");
+    const int n_prompt = (int)prompt.size();
+    if (n_prompt <= 0 || gen.empty())
+        throw std::runtime_error("Fail-closed: post-decode snapshot export requires prompt and generated tokens");
+    const int vocab_size = engine.cfg_.vocab_size;
+    const int state_len = n_prompt + (int)gen.size() - 1;
+    if (engine.slab_valid_tokens() != state_len)
+        throw std::runtime_error("Fail-closed: post-decode snapshot live state mismatch (slab_valid_tokens=" +
+                                 std::to_string(engine.slab_valid_tokens()) + ", expected=" +
+                                 std::to_string(state_len) + ")");
+    const std::vector<int32_t>& hist = engine.token_history();
+    if ((int)hist.size() != state_len)
+        throw std::runtime_error("Fail-closed: post-decode snapshot token_history size " +
+                                 std::to_string(hist.size()) + " != live state " + std::to_string(state_len));
+    for (int i = 0; i < n_prompt; ++i) {
+        if (hist[(size_t)i] != prompt[(size_t)i])
+            throw std::runtime_error("Fail-closed: post-decode snapshot token_history prompt mismatch at position " +
+                                     std::to_string(i));
+    }
+    for (int j = 0; j + 1 < (int)gen.size(); ++j) {
+        if (hist[(size_t)(n_prompt + j)] != gen[(size_t)j])
+            throw std::runtime_error("Fail-closed: post-decode snapshot token_history generated mismatch at position " +
+                                     std::to_string(n_prompt + j));
+    }
+    if (state_len >= engine.max_seq_)
+        throw std::runtime_error("Fail-closed: post-decode snapshot export cannot feed last generated token at max_seq");
+    const int last_tok = gen.back();
+    std::vector<float> snap_logits((size_t)vocab_size);
+    const auto t_feed0 = std::chrono::steady_clock::now();
+    // Feed the last sampled token (not yet ingested by the request) on the same recorded M=1
+    // slab graph and capture the resulting full-vocab logits. State now covers all snapshot tokens.
+    engine.forward_batch(&last_tok, &state_len, 1, nullptr, /*compute_lm_head=*/true,
+                         snap_logits.data(), /*is_verify=*/false, /*compute_topk=*/false);
+    const auto t_feed1 = std::chrono::steady_clock::now();
+    const int snap_len = state_len + 1;
+    if (engine.slab_graph_poisoned())
+        throw std::runtime_error("Fail-closed: KV slab graph replay poisoned during post-decode snapshot capture");
+    if (engine.slab_valid_tokens() != snap_len)
+        throw std::runtime_error("Fail-closed: post-decode snapshot state length mismatch after last-token feed");
+    const std::vector<int32_t>& hist2 = engine.token_history();
+    if ((int)hist2.size() != snap_len)
+        throw std::runtime_error("Fail-closed: post-decode snapshot token_history size mismatch after last-token feed");
+    for (int i = 0; i < n_prompt; ++i) {
+        if (hist2[(size_t)i] != prompt[(size_t)i])
+            throw std::runtime_error("Fail-closed: post-decode snapshot post-feed prompt mismatch at position " +
+                                     std::to_string(i));
+    }
+    for (int j = 0; j < (int)gen.size(); ++j) {
+        if (hist2[(size_t)(n_prompt + j)] != gen[(size_t)j])
+            throw std::runtime_error("Fail-closed: post-decode snapshot post-feed generated mismatch at position " +
+                                     std::to_string(n_prompt + j));
+    }
+    const auto t_cap0 = std::chrono::steady_clock::now();
+    xe2::Q4RankSnapshot rk = engine.slab_capture_snapshot(snap_len);
+    const auto t_cap1 = std::chrono::steady_clock::now();
+    if (rk.len != snap_len || rk.has_mtp)
+        throw std::runtime_error("Fail-closed: post-decode slab capture length/MTP mismatch");
+    auto out = std::make_shared<xe2::Q4SlabSnapshot>();
+    out->max_seq = engine.max_seq_;
+    out->num_layers = engine.cfg_.num_layers;
+    out->state_layers = engine.total_state_layers();
+    out->hidden_size = engine.cfg_.hidden_size;
+    out->head_dim = engine.cfg_.head_dim;
+    out->num_kv_heads = engine.cfg_.num_kv_heads;
+    out->vocab_size = vocab_size;
+    out->gdn_state_dtype = engine.gdn_state_dtype_;
+    out->kv_k_quant_wire = xe2::q4_kv_quant_wire(engine.kv_layout_.k_quant);
+    out->kv_v_quant_wire = xe2::q4_kv_quant_wire(engine.kv_layout_.v_quant);
+    out->has_mtp = false;
+    out->origin = xe2::Q4SlabSnapshotOrigin::SlabSerial;
+    out->prefill_split = 0;
+    out->pinned_base = false;
+    out->token_count = snap_len;
+    out->tokens.reserve((size_t)snap_len);
+    for (int t : prompt) out->tokens.push_back((int32_t)t);
+    for (int t : gen) out->tokens.push_back((int32_t)t);
+    out->prefill_logits = std::move(snap_logits);
+    out->snap = std::move(rk);
+    if (out->token_count != (int)out->tokens.size() || out->snap.len != snap_len)
+        throw std::runtime_error("Fail-closed: post-decode snapshot token/snapshot length mismatch");
+    if (feed_ms_out) *feed_ms_out = std::chrono::duration<double, std::milli>(t_feed1 - t_feed0).count();
+    if (capture_ms_out) *capture_ms_out = std::chrono::duration<double, std::milli>(t_cap1 - t_cap0).count();
+    return out;
 }
 
 // Command lists recorded so far on every device the engine drives (the drafter shares rank 0's runtime).
@@ -6982,10 +7479,12 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     const int n_prompt = (int)prompt.size();
     int cached_tokens = 0;
     const bool pc_on = (prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
+    const int req_split = xe2::q4_request_split(prompt, system_prefix_tokens);
     if (pc_on) {
         int live_len = live_state ? live_state->match_strict_prefix(prompt, false, true, image_keys, engine.gdn_state_dtype()) : 0;
+        engine.sync_prefix_cache_for_lookup(*prefix_cache, prompt, false, true, req_split, image_keys, engine.gdn_state_dtype());
         auto snap = prefix_cache->find_best(prompt, false, true,
-                                            xe2::q4_request_split(prompt, system_prefix_tokens), image_keys, engine.gdn_state_dtype());
+                                            req_split, image_keys, engine.gdn_state_dtype());
         if (snap && !xe2::q4_paged_snapshot_hit_allowed(xe2::q4_engine_paged_kv(engine), *snap)) snap.reset();
         if (live_state) live_state->invalidate();
         int snap_len = snap ? (int)snap->tokens.size() : 0;
@@ -7094,15 +7593,37 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         pending_df_ctx.armed = false;
         df.ingest_context(p.pos0, p.n, p.r0, async_ok && defer);
     };
+    // Layer-major DFlash prefill only when no mid-prompt snapshot is due (same contract as plain).
+    const bool lm_no_mid_snap = !pc_on ||
+        (plan.system_len == 0 && plan.split_at == 0 && !plan.tail_on && plan.next_ladder >= n_prompt);
     while (pos < n_prompt) {
         if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
         int chunk = (plan.system_len > 0)
             ? plan.clamp_chunk_end(pos, std::min(prefill_chunk, n_prompt - pos))
             : checkpoint.chunk_size(pos, prefill_chunk);
         if (pc_on) chunk = xe2::q4_vision_chunk_tokens(pos, chunk, prefill_chunk, image_keys, false, plan, snapshot_fits);
-        const bool is_last = (pos + chunk == n_prompt);
-        for (int i = 0; i < chunk; ++i) positions_buf[i] = pos + i;
-        if (!is_last && prefill_layer_slice == 0) {
+        bool is_last = (pos + chunk == n_prompt);
+        bool lm_done_used = false;
+        int out_tok = 0;
+        if (prefill_layer_slice == 0 && engine.can_layer_major_prefill() &&
+            !(vision && vision->context.active()) && lm_no_mid_snap &&
+            (n_prompt - pos) > 2 * prefill_chunk) {
+            const int lm_n = n_prompt - pos;
+            const bool lm_want_logits = !dump_logits_path.empty() || (do_sample && !use_gpu_topk);
+            int lm_tok = 0;
+            const int lm_done = engine.forward_prefill_layer_major(
+                &prompt[(size_t)pos], pos, lm_n, prefill_chunk, &lm_tok,
+                /*compute_lm_head=*/true, lm_want_logits ? logits_host.data() : nullptr,
+                /*compute_topk=*/use_gpu_topk, io.abort_probe, /*feed_mtp=*/false);
+            if (lm_done > 0) {
+                chunk = lm_done;
+                is_last = (pos + chunk == n_prompt);
+                out_tok = lm_tok;
+                lm_done_used = true;
+            }
+        }
+        if (!lm_done_used) for (int i = 0; i < chunk; ++i) positions_buf[i] = pos + i;
+        if (!is_last && prefill_layer_slice == 0 && !lm_done_used) {
             const int next_pos = pos + chunk;
             int next_chunk = (plan.system_len > 0)
                 ? plan.clamp_chunk_end(next_pos, std::min(prefill_chunk, n_prompt - next_pos))
@@ -7110,7 +7631,6 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             if (pc_on) next_chunk = xe2::q4_vision_chunk_tokens(next_pos, next_chunk, prefill_chunk, image_keys, false, plan, snapshot_fits);
             if (next_chunk > 16) engine.set_next_prefill_hint(prompt.data(), n_prompt, next_pos, next_chunk);
         }
-        int out_tok = 0;
         float* df_dump_logits = (is_last && ((do_sample && !use_gpu_topk) || !dump_logits_path.empty()))
                                 ? logits_host.data() : nullptr;
         if (prefill_layer_slice > 0) {
@@ -7127,7 +7647,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                                                  /*compute_topk=*/use_gpu_topk);
                 sl.complete_slice(sp_slice);
             }
-        } else {
+        } else if (!lm_done_used) {
             engine.forward_batch(&prompt[pos], positions_buf.data(), chunk,
                                  is_last ? &out_tok : nullptr,
                                  /*compute_lm_head=*/is_last,
@@ -7692,6 +8212,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     const xe2::core::XeSessionTiming timing{n_prompt, cached_tokens, (int)gen.size(), prefill_ms, dec_ms, false};
     const int gen_after_first = timing.gen_after_first();
 
+    engine.flush_async_prefix_entry(/*wait=*/false);
     fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens, spec_rounds);
     if (!io.quiet) {
         xe2::core::xe_print_decode_header(timing, decode_steps);
@@ -7784,8 +8305,1755 @@ static int run_qwen4_any(EngineT& engine, xe2::Qwen4DFlash2Drafter* dflash, int 
     }
     return run_qwen4_session(engine, prompt, prefill_chunk, max_tokens, mtp_k, stop_on_eos, eos_ids, sp,
                              dump_logits_path, io, prefix_cache, live_state, vision, system_prefix_tokens,
-                             prefill_layer_slice, suffix_k, solospec_k, pd_client, pd_model_hash32, eats64);
+                             prefill_layer_slice, nullptr, -1, nullptr, true, false,
+                             suffix_k, solospec_k, pd_client, pd_model_hash32, eats64);
 }
+
+// ---------------------------------------------------------------------------
+// Prototype in-process 131K prefill -> slab decode handoff (XE_KV_SLAB_INPROCESS=1).
+// Baseline prefill engine (partial MoE + full linear KV) prefills and captures a
+// Q4RankSnapshot directly into host memory; that engine and its L0Runtime are then
+// destroyed (releasing all device/host allocations), and a fresh slab engine
+// (all256 resident + slab32K, no linear KV) is constructed, restores the in-memory
+// snapshot, and decodes with the event-gated recorded graph. No disk snapshot file
+// or pre-exported snapshot is required.
+// ---------------------------------------------------------------------------
+namespace {
+
+struct Qwen4HandoffEnvGuard {
+    std::string name;
+    bool had = false;
+    std::string old_value;
+    Qwen4HandoffEnvGuard(const char* n, const char* value) : name(n) {
+        const char* cur = std::getenv(n);
+        had = cur != nullptr;
+        if (had) old_value = cur;
+        if (value == nullptr) ::unsetenv(n);
+        else ::setenv(n, value, 1);
+    }
+    ~Qwen4HandoffEnvGuard() {
+        if (had) ::setenv(name.c_str(), old_value.c_str(), 1);
+        else ::unsetenv(name.c_str());
+    }
+    Qwen4HandoffEnvGuard(const Qwen4HandoffEnvGuard&) = delete;
+    Qwen4HandoffEnvGuard& operator=(const Qwen4HandoffEnvGuard&) = delete;
+};
+
+struct Qwen4InprocessPrefillOptions {
+    int system_base_split = 0;   // eligible 64-aligned split (>0): two-phase cold system-split prefill
+    int final_prefill_split = 0; // metadata split recorded on the final full-prompt snapshot
+    std::function<void(const std::shared_ptr<xe2::Q4SlabSnapshot>&)> base_ready;
+};
+
+static void qwen4_fill_snapshot_geometry(xe2::Q4SlabSnapshot& out, const xe2::Qwen4Engine& engine) {
+    out.max_seq = engine.max_seq_;
+    out.num_layers = engine.cfg_.num_layers;
+    out.state_layers = engine.total_state_layers();
+    out.hidden_size = engine.cfg_.hidden_size;
+    out.head_dim = engine.cfg_.head_dim;
+    out.num_kv_heads = engine.cfg_.num_kv_heads;
+    out.vocab_size = engine.cfg_.vocab_size;
+    out.gdn_state_dtype = engine.gdn_state_dtype_;
+    out.kv_k_quant_wire = xe2::q4_kv_quant_wire(engine.kv_layout_.k_quant);
+    out.kv_v_quant_wire = xe2::q4_kv_quant_wire(engine.kv_layout_.v_quant);
+    out.has_mtp = false;
+}
+
+static std::shared_ptr<xe2::Q4SlabSnapshot> qwen4_inprocess_prefill_capture(
+        xe2::Qwen4Engine& engine, const std::vector<int>& prompt, int prefill_chunk,
+        const SessionIO& io, double& prefill_ms_out, double& capture_ms_out,
+        const Qwen4InprocessPrefillOptions* opts = nullptr,
+        Qwen4PromptVision* vision = nullptr) {
+    if (!xe2::structured_spec_allowed(io.structured)) {
+        throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS does not support structured output");
+    }
+    if (engine.slab_enabled_) {
+        throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS prefill capture requires the baseline prefill engine");
+    }
+    if (engine.cfg_.has_mtp) {
+        throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS requires --no-mtp (no MTP weights/state)");
+    }
+    const int n_prompt = (int)prompt.size();
+    const int first_sparse_pos = engine.cfg_.qsa_index().first_sparse_pos();
+    if (n_prompt <= 0 || n_prompt >= engine.max_seq_) {
+        throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS prompt length out of range (got " +
+                                 std::to_string(n_prompt) + ", max_seq " + std::to_string(engine.max_seq_) + ")");
+    }
+    if (n_prompt < first_sparse_pos) {
+        throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS prompt is too short for sparse slab decode (" +
+                                 std::to_string(n_prompt) + " < first sparse pos " + std::to_string(first_sparse_pos) + ")");
+    }
+    const int vocab_size = engine.cfg_.vocab_size;
+    if (prefill_chunk <= 0) throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS requires prefill_chunk > 0");
+    const bool vision_active = vision && (!vision->keys.empty() || vision->context.active() ||
+                                          vision->context.mrope_delta != 0);
+    // Vision/mRoPE prompts disable the pinned system-base two-phase split and fall back to full prefill.
+    int system_split = opts ? opts->system_base_split : 0;
+    if (vision_active) system_split = 0;
+    if (system_split > 0 &&
+        (system_split < first_sparse_pos || system_split >= n_prompt || (system_split & 63) != 0)) {
+        throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS invalid system-base split " +
+                                 std::to_string(system_split));
+    }
+
+    engine.reset_state();
+    if (vision_active) {
+        vision->encode_suffix(0);
+        engine.set_vision_context(vision->context);
+    } else {
+        engine.clear_vision_context();
+    }
+    std::vector<float> logits_host((size_t)vocab_size, 0.0f);
+    std::vector<int> positions_buf(std::max(prefill_chunk, 16));
+    int pos = 0;
+    xe2::host_profile_reset();
+    const auto t_pre0 = std::chrono::steady_clock::now();
+
+    if (system_split > 0) {
+        // Cold system-split chunking: [0, split) ends exactly at the 64-aligned split boundary using
+        // chunk-major forward_batch (layer-major is disabled by legacy Tier-2 system splits so the
+        // checkpoint can be captured there); [split, n_prompt) then runs the same chunk sizes.
+        std::vector<float> base_logits((size_t)vocab_size, 0.0f);
+        while (pos < system_split) {
+            if (io.should_abort()) {
+                throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS prefill aborted by client");
+            }
+            const int limit = std::min(prefill_chunk, n_prompt - pos);
+            const int chunk = xe2::q4_slab_system_split_chunk_len(pos, limit, system_split);
+            if (chunk <= 0) throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS invalid prefill chunk");
+            const bool base_end = (pos + chunk == system_split);
+            for (int i = 0; i < chunk; ++i) positions_buf[(size_t)i] = pos + i;
+            if (pos + chunk < n_prompt) {
+                const int next_pos = pos + chunk;
+                const int next_limit = std::min(prefill_chunk, n_prompt - next_pos);
+                const int next_chunk = xe2::q4_slab_system_split_chunk_len(next_pos, next_limit, system_split);
+                if (next_chunk > 16) engine.set_next_prefill_hint(prompt.data(), n_prompt, next_pos, next_chunk);
+            }
+            int out_tok = 0;
+            engine.forward_batch(&prompt[(size_t)pos], positions_buf.data(), chunk,
+                                 base_end ? &out_tok : nullptr, /*compute_lm_head=*/base_end,
+                                 base_end ? base_logits.data() : nullptr,
+                                 /*is_verify=*/false, /*compute_topk=*/false);
+            pos += chunk;
+        }
+        // Capture the pinned system-base checkpoint at `split` (best-effort; never fails the request).
+        try {
+            const auto t_base0 = std::chrono::steady_clock::now();
+            auto base = std::make_shared<xe2::Q4SlabSnapshot>();
+            qwen4_fill_snapshot_geometry(*base, engine);
+            base->origin = xe2::Q4SlabSnapshotOrigin::PrefillBatched;
+            base->prefill_split = system_split;
+            base->pinned_base = true;
+            base->token_count = system_split;
+            base->tokens.assign(prompt.begin(), prompt.begin() + system_split);
+            base->prefill_logits = base_logits;
+            base->snap = engine.capture_rank_snapshot(system_split, /*include_mtp=*/false);
+            if (base->snap.len != system_split || base->snap.has_mtp) {
+                throw std::runtime_error("system-base captured snapshot length/MTP mismatch");
+            }
+            const auto t_base1 = std::chrono::steady_clock::now();
+            std::fprintf(stderr,
+                         "[kv-slab] system-base snapshot captured in host memory: split=%d tokens=%d capture=%.1f ms snap_bytes=%zu logits=%d\n",
+                         system_split, system_split,
+                         std::chrono::duration<double, std::milli>(t_base1 - t_base0).count(),
+                         base->snap.bytes(), vocab_size);
+            if (opts && opts->base_ready) opts->base_ready(base);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr,
+                         "[kv-slab] system-base snapshot capture failed (best-effort; continuing full prefill): %s\n",
+                         e.what());
+        }
+        // Suffix phase [split, n_prompt): same chunk sizes as the cold system-split prefill continuation.
+        while (pos < n_prompt) {
+            if (io.should_abort()) {
+                throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS prefill aborted by client");
+            }
+            const int chunk = std::min(prefill_chunk, n_prompt - pos);
+            if (chunk <= 0) throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS invalid prefill chunk");
+            const bool is_last = (pos + chunk == n_prompt);
+            for (int i = 0; i < chunk; ++i) positions_buf[(size_t)i] = pos + i;
+            if (!is_last) {
+                const int next_pos = pos + chunk;
+                const int next_chunk = std::min(prefill_chunk, n_prompt - next_pos);
+                if (next_chunk > 16) engine.set_next_prefill_hint(prompt.data(), n_prompt, next_pos, next_chunk);
+            }
+            int out_tok = 0;
+            engine.forward_batch(&prompt[(size_t)pos], positions_buf.data(), chunk,
+                                 is_last ? &out_tok : nullptr, /*compute_lm_head=*/is_last,
+                                 is_last ? logits_host.data() : nullptr,
+                                 /*is_verify=*/false, /*compute_topk=*/false);
+            pos += chunk;
+        }
+    } else {
+        // Same prefill order as the baseline session: chunk-major with vision/mRoPE active
+        // (layer-major is disabled for vision by the baseline session too), layer-major otherwise.
+        while (pos < n_prompt) {
+            if (io.should_abort()) throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS prefill aborted by client");
+            if (engine.can_layer_major_prefill() && !vision_active) {
+                const int lm_n = n_prompt - pos;
+                int lm_out_tok = 0;
+                const int lm_done = engine.forward_prefill_layer_major(
+                    &prompt[(size_t)pos], pos, lm_n, prefill_chunk, &lm_out_tok,
+                    /*compute_lm_head=*/true, logits_host.data(), /*compute_topk=*/false,
+                    io.abort_probe, /*feed_mtp=*/false);
+                if (lm_done > 0) {
+                    pos += lm_done;
+                    if (pos < n_prompt) continue;
+                    break;
+                }
+            }
+            const int chunk = std::min(prefill_chunk, n_prompt - pos);
+            if (chunk <= 0) throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS invalid prefill chunk");
+            const bool is_last = (pos + chunk == n_prompt);
+            for (int i = 0; i < chunk; ++i) positions_buf[(size_t)i] = pos + i;
+            if (!is_last) {
+                const int next_pos = pos + chunk;
+                const int next_chunk = std::min(prefill_chunk, n_prompt - next_pos);
+                if (next_chunk > 16) engine.set_next_prefill_hint(prompt.data(), n_prompt, next_pos, next_chunk);
+            }
+            int out_tok = 0;
+            engine.forward_batch(&prompt[(size_t)pos], positions_buf.data(), chunk,
+                                 is_last ? &out_tok : nullptr, /*compute_lm_head=*/is_last,
+                                 is_last ? logits_host.data() : nullptr,
+                                 /*is_verify=*/false, /*compute_topk=*/false);
+            pos += chunk;
+        }
+    }
+    const auto t_pre1 = std::chrono::steady_clock::now();
+    xe2::host_profile_report("prefill");
+    prefill_ms_out = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
+
+    const auto t_cap0 = std::chrono::steady_clock::now();
+    auto out = std::make_shared<xe2::Q4SlabSnapshot>();
+    qwen4_fill_snapshot_geometry(*out, engine);
+    out->origin = xe2::Q4SlabSnapshotOrigin::PrefillBatched;
+    out->prefill_split = (opts && opts->final_prefill_split > 0) ? opts->final_prefill_split : 0;
+    out->pinned_base = false;
+    out->token_count = n_prompt;
+    out->tokens.assign(prompt.begin(), prompt.end());
+    out->prefill_logits = std::move(logits_host);
+    out->snap = engine.capture_rank_snapshot(n_prompt, /*include_mtp=*/false);
+    if (out->snap.len != n_prompt || out->snap.has_mtp) {
+        throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS captured snapshot length/MTP mismatch");
+    }
+    if (vision_active) {
+        if (!vision || vision->keys.empty()) {
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS vision prefill capture requires image keys");
+        }
+        out->images = vision->keys;
+        xe2::slab_snapshot_detail::validate_snapshot_images(
+            out->images, static_cast<uint32_t>(out->token_count), "in-process prefill capture");
+    }
+    const auto t_cap1 = std::chrono::steady_clock::now();
+    capture_ms_out = std::chrono::duration<double, std::milli>(t_cap1 - t_cap0).count();
+    std::fprintf(stderr,
+                 "[kv-slab] in-process prefill captured snapshot in host memory: tokens=%d prefill_ms=%.1f capture_ms=%.1f snap_bytes=%zu logits=%d split=%d\n",
+                 n_prompt, prefill_ms_out, capture_ms_out, out->snap.bytes(), vocab_size, out->prefill_split);
+    return out;
+}
+
+struct Qwen4BaselineFromSnapshotResult {
+    std::shared_ptr<xe2::Q4SlabSnapshot> snapshot;
+    double prefill_ms = 0.0;
+    double capture_ms = 0.0;
+};
+
+// Restore a pinned system-base snapshot at `base_len` into the baseline engine and prefill only the
+// suffix batched with the same chunk-major sequence as a cold system-split prefill, then capture the
+// final full-prompt snapshot (prefill_logits from the last token).
+static Qwen4BaselineFromSnapshotResult qwen4_baseline_prefill_from_snapshot(
+        xe2::Qwen4Engine& engine, const std::vector<int>& prompt, const xe2::Q4SlabSnapshot& base,
+        int prefill_chunk, const SessionIO& io, int final_prefill_split) {
+    if (engine.slab_enabled_) {
+        throw std::runtime_error("Fail-closed: baseline snapshot prefill requires the baseline prefill engine");
+    }
+    if (engine.cfg_.has_mtp) {
+        throw std::runtime_error("Fail-closed: baseline snapshot prefill requires --no-mtp");
+    }
+    const int n_prompt = (int)prompt.size();
+    const int base_len = (int)base.tokens.size();
+    if (base_len <= 0 || base_len >= n_prompt || base.prefill_split != base_len ||
+        base.prefill_split != final_prefill_split || !base.pinned_base ||
+        base.origin != xe2::Q4SlabSnapshotOrigin::PrefillBatched || base.snap.len != base_len) {
+        throw std::runtime_error("Fail-closed: baseline snapshot prefill invalid system-base snapshot metadata");
+    }
+    if (prefill_chunk <= 0) {
+        throw std::runtime_error("Fail-closed: baseline snapshot prefill requires prefill_chunk > 0");
+    }
+    const int vocab_size = engine.cfg_.vocab_size;
+    std::vector<float> logits_host((size_t)vocab_size, 0.0f);
+    std::vector<int> positions_buf(std::max(prefill_chunk, 16));
+    xe2::host_profile_reset();
+    const auto t_pre0 = std::chrono::steady_clock::now();
+    int pos = base_len;
+    while (pos < n_prompt) {
+        if (io.should_abort()) {
+            throw std::runtime_error("Fail-closed: baseline snapshot prefill aborted by client");
+        }
+        const int chunk = std::min(prefill_chunk, n_prompt - pos);
+        if (chunk <= 0) throw std::runtime_error("Fail-closed: baseline snapshot prefill invalid chunk");
+        const bool is_last = (pos + chunk == n_prompt);
+        for (int i = 0; i < chunk; ++i) positions_buf[(size_t)i] = pos + i;
+        if (!is_last) {
+            const int next_pos = pos + chunk;
+            const int next_chunk = std::min(prefill_chunk, n_prompt - next_pos);
+            if (next_chunk > 16) engine.set_next_prefill_hint(prompt.data(), n_prompt, next_pos, next_chunk);
+        }
+        int out_tok = 0;
+        engine.forward_batch(&prompt[(size_t)pos], positions_buf.data(), chunk,
+                             is_last ? &out_tok : nullptr, /*compute_lm_head=*/is_last,
+                             is_last ? logits_host.data() : nullptr,
+                             /*is_verify=*/false, /*compute_topk=*/false);
+        pos += chunk;
+    }
+    const auto t_pre1 = std::chrono::steady_clock::now();
+    xe2::host_profile_report("prefill");
+
+    const auto t_cap0 = std::chrono::steady_clock::now();
+    auto out = std::make_shared<xe2::Q4SlabSnapshot>();
+    qwen4_fill_snapshot_geometry(*out, engine);
+    out->origin = xe2::Q4SlabSnapshotOrigin::PrefillBatched;
+    out->prefill_split = final_prefill_split;
+    out->pinned_base = false;
+    out->token_count = n_prompt;
+    out->tokens.assign(prompt.begin(), prompt.end());
+    out->prefill_logits = std::move(logits_host);
+    out->snap = engine.capture_rank_snapshot(n_prompt, /*include_mtp=*/false);
+    if (out->snap.len != n_prompt || out->snap.has_mtp) {
+        throw std::runtime_error("Fail-closed: baseline snapshot prefill captured length/MTP mismatch");
+    }
+    const auto t_cap1 = std::chrono::steady_clock::now();
+    Qwen4BaselineFromSnapshotResult res;
+    res.prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
+    res.capture_ms = std::chrono::duration<double, std::milli>(t_cap1 - t_cap0).count();
+    res.snapshot = std::move(out);
+    return res;
+}
+
+class Qwen4InprocessHandoff {
+public:
+    struct Config {
+        int device_idx = 0;
+        bool force_spirv = false;
+        std::string kernel_dir;
+        std::string model_dir;
+        std::string ngram_table_path;
+        int max_seq = 131072;
+        int chunk = 2048;
+        int req_decode_batch = 8;
+        bool kv_unified = false;
+        size_t kv_pool_bytes = 0;
+        bool no_graph = false;
+        bool live_suffix_enabled = false;
+        int slab_tokens = 32768;
+        xe2::Q4SlabSnapshotCacheConfig snapshot_cache;
+        bool snapshot_cache_capture_post = false;
+        xe2::MoeCacheOptions moe_cache; // base reserve without the vision transient; baseline re-adds it
+        xe2::Q4KvLayout kv_layout;
+        std::set<int> eos_ids;
+        bool vision_enabled = false;
+        std::string vision_weights_path;
+        xe2::VisionWeightResidency vision_residency = xe2::VisionWeightResidency::Device;
+        uint64_t vision_reserve_bytes = 0;
+        size_t vision_image_cache_bytes = xe2::Qwen4ImageCache::default_capacity_bytes;
+    };
+
+    explicit Qwen4InprocessHandoff(Config cfg) : cfg_(std::move(cfg)) {
+        if (cfg_.vision_enabled) {
+            const std::string why = xe2::q4_slab_vision_residency_error(true, cfg_.vision_residency);
+            if (!why.empty()) {
+                throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS " + why);
+            }
+            if (cfg_.vision_weights_path.empty()) {
+                throw std::runtime_error(
+                    "Fail-closed: XE_KV_SLAB_INPROCESS vision is enabled without discovered vision weights");
+            }
+        }
+        if (cfg_.snapshot_cache.vision_cache && !cfg_.vision_enabled) {
+            throw std::runtime_error(
+                "Fail-closed: XE_KV_SLAB_INPROCESS vision snapshot cache requires the Qwen4 vision stack");
+        }
+        if (cfg_.snapshot_cache.enabled) {
+            snapshot_cache_ = std::make_unique<xe2::Q4SlabSnapshotCache>(cfg_.snapshot_cache);
+            char delta_log[224] = "";
+            if (cfg_.snapshot_cache.delta_enabled) {
+                std::snprintf(delta_log, sizeof(delta_log),
+                              " delta=%d delta_max_depth=%d disk_full_entries=%zu disk_delta_entries=%zu "
+                              "disk_full_bytes=%zu disk_delta_bytes=%zu delta_writes=%llu full_writes=%llu",
+                              cfg_.snapshot_cache.delta_enabled ? 1 : 0,
+                              cfg_.snapshot_cache.delta_max_depth,
+                              snapshot_cache_->disk_full_entries(),
+                              snapshot_cache_->disk_delta_entries(),
+                              snapshot_cache_->disk_full_bytes(),
+                              snapshot_cache_->disk_delta_bytes(),
+                              (unsigned long long)snapshot_cache_->delta_disk_writes(),
+                              (unsigned long long)snapshot_cache_->full_disk_writes());
+            }
+            char vision_log[512] = "";
+            if (cfg_.snapshot_cache.vision_cache) {
+                if (cfg_.snapshot_cache.delta_enabled) {
+                    std::snprintf(
+                        vision_log, sizeof(vision_log),
+                        " vision_cache=1 disk_vision_entries=%zu disk_vision_bytes=%zu vision_writes=%llu "
+                        "vision_full_entries=%zu vision_delta_entries=%zu vision_full_bytes=%zu "
+                        "vision_delta_bytes=%zu vision_full_writes=%llu vision_delta_writes=%llu "
+                        "vision_delta_fallbacks=%llu",
+                        snapshot_cache_->disk_vision_entries(),
+                        snapshot_cache_->disk_vision_bytes(),
+                        (unsigned long long)snapshot_cache_->vision_disk_writes(),
+                        snapshot_cache_->disk_vision_full_entries(),
+                        snapshot_cache_->disk_vision_delta_entries(),
+                        snapshot_cache_->disk_vision_full_bytes(),
+                        snapshot_cache_->disk_vision_delta_bytes(),
+                        (unsigned long long)snapshot_cache_->vision_full_disk_writes(),
+                        (unsigned long long)snapshot_cache_->vision_delta_disk_writes(),
+                        (unsigned long long)snapshot_cache_->vision_delta_fallbacks());
+                } else {
+                    std::snprintf(vision_log, sizeof(vision_log),
+                                  " vision_cache=1 disk_vision_entries=%zu disk_vision_bytes=%zu vision_writes=%llu",
+                                  snapshot_cache_->disk_vision_entries(),
+                                  snapshot_cache_->disk_vision_bytes(),
+                                  (unsigned long long)snapshot_cache_->vision_disk_writes());
+                }
+            }
+            std::fprintf(stderr,
+                         "[kv-slab] snapshot cache enabled: max_entries=%d max_bytes=%zu dir='%s' "
+                         "disk_entries=%zu disk_max_entries=%d disk_max_bytes=%zu capture_post=%d async_disk=%d "
+                         "system_map=%d max_m1_suffix=%d pinned_entries=%zu disk_pinned_entries=%zu overlap=%d%s%s\n",
+                         cfg_.snapshot_cache.max_entries, cfg_.snapshot_cache.max_bytes,
+                         cfg_.snapshot_cache.dir.c_str(), snapshot_cache_->disk_entries(),
+                         cfg_.snapshot_cache.disk_max_entries, cfg_.snapshot_cache.disk_max_bytes,
+                         cfg_.snapshot_cache_capture_post ? 1 : 0,
+                         cfg_.snapshot_cache.async_disk_write ? 1 : 0,
+                         cfg_.snapshot_cache.system_map, cfg_.snapshot_cache.max_m1_suffix,
+                         snapshot_cache_->pinned_entries(), snapshot_cache_->disk_pinned_entries(),
+                         cfg_.snapshot_cache.overlap_load ? 1 : 0, delta_log, vision_log);
+        }
+    }
+    ~Qwen4InprocessHandoff() {
+        destroy_engine();
+        destroy_vision();
+    }
+
+    void init() {
+        ensure_baseline();
+        ensure_vision();
+    }
+    uint64_t vram_bytes() const {
+        uint64_t total = vram_bytes_.load(std::memory_order_relaxed);
+        if (vision_l0_) total += vision_l0_->alloc_device_bytes_.load(std::memory_order_relaxed);
+        return total;
+    }
+    double vram_gib() const { return (double)vram_bytes() / 1073741824.0; }
+    const std::string& device_name() const { return device_name_; }
+    bool vision_ready() const { return vision_enc_ != nullptr; }
+    int vision_vram_mib() const { return vision_vram_mib_; }
+    bool probe_image_tokens(const uint8_t* bytes, size_t len, int& grid_h, int& grid_w, int& num_tokens,
+                            std::string& err) const {
+        if (!vision_enc_) {
+            err = "vision encoder is not loaded";
+            return false;
+        }
+        return vision_enc_->probe_image_tokens(bytes, len, grid_h, grid_w, num_tokens, err);
+    }
+    xe2::Qwen4ImageCache::Stats vision_image_cache_stats() const {
+        return vision_enc_ ? vision_enc_->image_cache_stats() : xe2::Qwen4ImageCache::Stats{};
+    }
+
+    void generate(const GenerateRequest& req, const SessionIO& io, GenerateStats* st_out) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const std::vector<int> prompt(req.prompt_ids.begin(), req.prompt_ids.end());
+        const int n_prompt = (int)prompt.size();
+        if (n_prompt <= 0 || n_prompt >= cfg_.max_seq) {
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS prompt length out of range");
+        }
+        std::unique_ptr<Qwen4PromptVision> request_vision;
+        if (!req.images.empty()) {
+            if (!cfg_.vision_enabled) {
+                throw std::runtime_error(
+                    "Fail-closed: XE_KV_SLAB_INPROCESS multimodal request requires Qwen4 vision weights "
+                    "(--vision <path> or qwen4_vision.safetensors in --model)");
+            }
+            ensure_vision();
+            request_vision = std::make_unique<Qwen4PromptVision>(vision_enc_.get(), prompt, req.images);
+        }
+        Qwen4PromptVision* vision = request_vision.get();
+        const bool request_has_vision = vision && (!vision->keys.empty() || vision->context.active() ||
+                                                   vision->context.mrope_delta != 0);
+        const int first_sparse_pos = (xe2::kQ4SlabSelGroups + 1) * 4 - 1; // 2051 for ratio=4/budget=2048
+        const bool feature_fallback = req.structured != nullptr || io.structured != nullptr ||
+                                      io.thinking_budget || req.thinking_budget.enabled();
+        // Normal short chat requests (and structured/thinking-budget requests) run on the baseline
+        // engine instead of failing closed: the slab sparse kernel requires >= first_sparse_pos tokens.
+        if (n_prompt < first_sparse_pos || feature_fallback) {
+            generate_baseline(prompt, req, io, st_out, n_prompt < first_sparse_pos ? "short_prompt"
+                                                                                   : "structured_or_thinking_budget",
+                              vision);
+            return;
+        }
+
+        const bool vision_cache_enabled = snapshot_cache_ && cfg_.snapshot_cache.vision_cache;
+        const bool active_vision_routing = has_active_vision_state();
+        if (cfg_.live_suffix_enabled ||
+            (snapshot_cache_ && cfg_.snapshot_cache.system_map > 0) ||
+            (vision_cache_enabled && (request_has_vision || active_vision_routing))) {
+            generate_live_suffix(prompt, req, io, st_out, vision);
+            return;
+        }
+
+        const bool active_vision = has_active_vision_state();
+        const bool vision_cache_bypass = request_has_vision || active_vision;
+        bool cache_match = false;
+        std::shared_ptr<xe2::Q4SlabSnapshot> exact_snapshot;
+        const bool cache_overlap = snapshot_cache_ && cfg_.snapshot_cache.overlap_load;
+        xe2::Q4SlabSnapshotCache::DiskLoadTicket exact_ticket;
+        xe2::Q4SlabSnapshotCache::Preview exact_preview;
+        CacheLoadTiming exact_timing;
+        if (!vision_cache_bypass) {
+            if (snapshot_cache_) {
+                if (cache_overlap) {
+                    exact_preview = snapshot_cache_->preview_exact(req.prompt_ids);
+                    if (exact_preview.matched()) {
+                        cache_match = true;
+                        if (exact_preview.has_disk_match()) {
+                            exact_ticket = snapshot_cache_->start_load(exact_preview);
+                        } else {
+                            exact_snapshot = exact_preview.snapshot;
+                            exact_timing.memory = true;
+                        }
+                    }
+                } else {
+                    exact_snapshot = snapshot_cache_->find_exact(req.prompt_ids);
+                    cache_match = exact_snapshot != nullptr;
+                    if (cache_match) {
+                        std::fprintf(stderr, "[kv-slab] snapshot cache exact hit: tokens=%d\n", n_prompt);
+                    }
+                }
+            } else if (cached_snapshot_ && cached_snapshot_->tokens.size() == req.prompt_ids.size() &&
+                       std::equal(cached_snapshot_->tokens.begin(), cached_snapshot_->tokens.end(),
+                                  req.prompt_ids.begin())) {
+                cache_match = true;
+            }
+        }
+
+        double prefill_ms = 0.0, capture_ms = 0.0, swap_ms = 0.0;
+        std::shared_ptr<xe2::Q4SlabSnapshot> session_snapshot;
+        if (!cache_match) {
+            if (!snapshot_cache_ && !vision_cache_bypass) { // keep text-only snapshots usable across vision bypass
+                cached_snapshot_.reset();
+            }
+            auto ts0 = std::chrono::steady_clock::now();
+            ensure_baseline();
+            auto ts1 = std::chrono::steady_clock::now();
+            if (snapshot_cache_ && !vision_cache_bypass) make_cache_room_for_snapshot(prompt.size());
+            const int system_split = system_split_for_request(prompt, req, first_sparse_pos, vision_cache_bypass);
+            auto prefill_opts = make_prefill_options(system_split);
+            auto snap = qwen4_inprocess_prefill_capture(*engine_, prompt, cfg_.chunk, io, prefill_ms, capture_ms,
+                                                        &prefill_opts, vision);
+            auto ts2 = std::chrono::steady_clock::now();
+            destroy_engine();
+            ensure_slab();
+            auto ts3 = std::chrono::steady_clock::now();
+            swap_ms = std::chrono::duration<double, std::milli>(ts1 - ts0).count() +
+                      std::chrono::duration<double, std::milli>(ts3 - ts2).count();
+            if (snap && !vision_cache_bypass) store_snapshot(snap, "prefill");
+            session_snapshot = snap;
+            if (!snapshot_cache_ && !vision_cache_bypass) cached_snapshot_ = snap;
+            std::fprintf(stderr,
+                         "[kv-slab] in-process handoff: fresh snapshot %d tokens (prefill=%.1f capture=%.1f engine_swap=%.1f ms)%s\n",
+                         n_prompt, prefill_ms, capture_ms, swap_ms, request_has_vision ? " vision=1" : "");
+        } else {
+            const auto tc0 = std::chrono::steady_clock::now();
+            ensure_slab();
+            const double construct_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tc0).count();
+            if (cache_overlap) {
+                exact_timing.active = true;
+                exact_timing.engine_construct_ms = construct_ms;
+                if (exact_preview.has_disk_match()) {
+                    const auto tw0 = std::chrono::steady_clock::now();
+                    exact_snapshot = exact_ticket.wait();
+                    exact_timing.load_wait_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - tw0).count();
+                    exact_timing.disk_load_ms = exact_ticket.disk_load_ms();
+                    exact_timing.overlap = 1;
+                    exact_timing.memory = false;
+                } else {
+                    exact_timing.memory = true;
+                }
+                exact_timing.origin = exact_snapshot ? (int)exact_snapshot->origin : 0;
+                exact_timing.split = exact_snapshot ? exact_snapshot->prefill_split : 0;
+                exact_timing.pinned = exact_snapshot && exact_snapshot->pinned_base;
+                std::fprintf(stderr,
+                             "[kv-slab] snapshot cache exact hit: tokens=%d origin=%u split=%d pinned=%d "
+                             "system_base=0 memory=%d disk_load_ms=%.1f engine_construct_ms=%.1f "
+                             "load_wait_ms=%.1f overlap=%d\n",
+                             n_prompt, (unsigned)exact_timing.origin, exact_timing.split,
+                             exact_timing.pinned ? 1 : 0, exact_timing.memory ? 1 : 0,
+                             exact_timing.disk_load_ms, exact_timing.engine_construct_ms,
+                             exact_timing.load_wait_ms, exact_timing.overlap);
+            }
+            session_snapshot = snapshot_cache_ ? exact_snapshot : cached_snapshot_;
+        }
+
+        GenerateStats st;
+        SessionIO io_local = io;
+        io_local.stats = &st;
+        const auto t_sess0 = std::chrono::steady_clock::now();
+        std::shared_ptr<xe2::Q4SlabSnapshot> post_snapshot;
+        const bool capture_post = snapshot_cache_ && cfg_.snapshot_cache_capture_post && !vision_cache_bypass;
+        try {
+            run_qwen4_session(*engine_, prompt, cfg_.chunk, req.max_tokens, 0, req.stop_on_eos, cfg_.eos_ids,
+                              req.sampling, "", io_local, nullptr, nullptr, vision, 0, 0, session_snapshot.get(),
+                              -1, &post_snapshot, /*allow_post_snapshot=*/true, capture_post);
+            if (vision_cache_bypass && engine_ && engine_->slab_graph_poisoned()) {
+                throw std::runtime_error("Fail-closed: KV slab graph replay poisoned after vision request");
+            }
+        } catch (...) {
+            if (vision_cache_bypass) {
+                destroy_engine();
+                std::fprintf(stderr,
+                             "[kv-slab] in-process handoff: vision fail-safe reset destroyed engine after exception/abort\n");
+            }
+            throw;
+        }
+        const double session_wall_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_sess0).count();
+        if (request_has_vision) {
+            set_active_vision(*vision, n_prompt);
+        } else {
+            clear_active_vision();
+        }
+        if (post_snapshot && !vision_cache_bypass) {
+            if (snapshot_cache_) {
+                if (store_snapshot(post_snapshot, "post-decode")) {
+                    std::fprintf(stderr, "[kv-slab] in-process cached snapshot updated to post-decode snapshot tokens=%zu\n",
+                                 post_snapshot->tokens.size());
+                }
+            } else {
+                cached_snapshot_ = std::move(post_snapshot);
+                std::fprintf(stderr, "[kv-slab] in-process cached snapshot updated to post-decode snapshot tokens=%zu\n",
+                             cached_snapshot_->tokens.size());
+            }
+        }
+        const double restore_ms = st.prefill_ms;
+        st.prompt_tokens = n_prompt;
+        st.cached_tokens = 0;
+        st.prefill_tokens = n_prompt;
+        st.prefix_result = PrefixCacheResult::Disabled;
+        st.prefill_ms = cache_match ? restore_ms : (prefill_ms + capture_ms + swap_ms + restore_ms);
+        const std::string exact_timing_suffix =
+            cache_timing_suffix(exact_timing, /*include_hit_fields=*/true, /*include_system_base=*/true);
+        std::fprintf(stderr,
+                     "[kv-slab] in-process handoff complete: prompt_tokens=%d cached_snapshot=%d prefill=%.1f capture=%.1f engine_swap=%.1f restore+hotload=%.1f total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d%s%s\n",
+                     n_prompt, cache_match ? 1 : 0, prefill_ms, capture_ms, swap_ms, restore_ms,
+                     st.prefill_ms, st.decode_ms, session_wall_ms, st.completion_tokens,
+                     exact_timing_suffix.c_str(), request_has_vision ? " vision=1" : "");
+        if (st_out) *st_out = st;
+    }
+
+private:
+    struct CacheLoadTiming {
+        bool active = false; // cache enabled + overlap path + cache snapshot used
+        bool memory = false;
+        bool system_base = false;
+        int origin = 0;
+        int split = 0;
+        bool pinned = false;
+        double disk_load_ms = 0.0;
+        double engine_construct_ms = 0.0;
+        double slab_construct_ms = 0.0;
+        double load_wait_ms = 0.0;
+        int overlap = 0;
+    };
+
+    static std::string cache_timing_suffix(const CacheLoadTiming& t, bool include_hit_fields,
+                                           bool include_system_base = false) {
+        if (!t.active) return {};
+        char buf[320];
+        std::string out;
+        if (include_hit_fields) {
+            std::snprintf(buf, sizeof(buf),
+                          " origin=%d split=%d pinned=%d memory=%d disk_load_ms=%.1f engine_construct_ms=%.1f",
+                          t.origin, t.split, t.pinned ? 1 : 0, t.memory ? 1 : 0, t.disk_load_ms,
+                          t.engine_construct_ms);
+            out += buf;
+        } else {
+            std::snprintf(buf, sizeof(buf), " memory=%d disk_load_ms=%.1f engine_construct_ms=%.1f",
+                          t.memory ? 1 : 0, t.disk_load_ms, t.engine_construct_ms);
+            out += buf;
+        }
+        if (t.slab_construct_ms > 0.0) {
+            std::snprintf(buf, sizeof(buf), " slab_construct_ms=%.1f", t.slab_construct_ms);
+            out += buf;
+        }
+        std::snprintf(buf, sizeof(buf), " load_wait_ms=%.1f overlap=%d", t.load_wait_ms, t.overlap);
+        out += buf;
+        if (include_system_base) {
+            std::snprintf(buf, sizeof(buf), " system_base=%d", t.system_base ? 1 : 0);
+            out += buf;
+        }
+        return out;
+    }
+
+    Config cfg_;
+    std::unique_ptr<xe2::L0Runtime> l0_;
+    std::unique_ptr<xe2::Qwen4Engine> engine_;
+    bool slab_engine_ = false;
+    std::unique_ptr<xe2::L0Runtime> vision_l0_;
+    std::unique_ptr<xe2::Qwen4VisionEncoder> vision_enc_;
+    int vision_vram_mib_ = 0;
+    std::string device_name_;
+    std::shared_ptr<xe2::Q4SlabSnapshot> cached_snapshot_;
+    std::unique_ptr<xe2::Q4SlabSnapshotCache> snapshot_cache_;
+    std::mutex mu_;
+    std::atomic<uint64_t> vram_bytes_{0};
+
+    struct ActiveVisionState {
+        bool valid = false;
+        std::vector<xe2::Qwen4ImageKey> keys;
+        xe2::Qwen4VisionContext context;
+        int prompt_tokens = 0;
+    };
+    ActiveVisionState active_vision_;
+
+    bool has_active_vision_state() const {
+        return active_vision_.valid && engine_ && slab_engine_ && engine_->slab_active();
+    }
+    void clear_active_vision() { active_vision_ = ActiveVisionState{}; }
+    void set_active_vision(const Qwen4PromptVision& vision, int prompt_tokens) {
+        active_vision_.valid = true;
+        active_vision_.keys = vision.keys;
+        active_vision_.context = vision.context;
+        // Keep the decode tail that engine.set_vision_context derives from this context so a
+        // later text-only suffix can extend the rotary coordinates without vision context loss.
+        active_vision_.context.rotary_tail = vision.context.decode_tail();
+        for (auto& span : active_vision_.context.spans) span.embeds_bf16 = nullptr;
+        active_vision_.prompt_tokens = prompt_tokens;
+    }
+
+    void ensure_vision() {
+        if (!cfg_.vision_enabled) return;
+        if (vision_enc_) return;
+        const std::string why = xe2::q4_slab_vision_residency_error(true, cfg_.vision_residency);
+        if (!why.empty()) throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS " + why);
+        if (cfg_.vision_weights_path.empty()) {
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS vision is enabled without vision weights");
+        }
+        auto l0 = std::make_unique<xe2::L0Runtime>(cfg_.device_idx);
+        if (l0->arch_tag_.empty() && !cfg_.force_spirv) {
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS vision device is not a supported discrete Intel Arc target");
+        }
+        l0->force_spirv_ = cfg_.force_spirv;
+        const uint64_t vram_before = l0->alloc_device_bytes_.load(std::memory_order_relaxed);
+        auto enc = std::make_unique<xe2::Qwen4VisionEncoder>(
+            *l0, cfg_.kernel_dir, cfg_.vision_weights_path, cfg_.model_dir,
+            xe2::VisionWeightResidency::HostRam, cfg_.vision_image_cache_bytes);
+        if (engine_ && enc->cfg_.out_hidden_size != engine_->cfg_.hidden_size) {
+            throw std::runtime_error("Fail-closed: vision out_hidden_size (" +
+                                     std::to_string(enc->cfg_.out_hidden_size) +
+                                     ") does not match decoder hidden_size (" +
+                                     std::to_string(engine_->cfg_.hidden_size) + ")");
+        }
+        const uint64_t vram_after = l0->alloc_device_bytes_.load(std::memory_order_relaxed);
+        const uint64_t vision_vram_delta = (vram_after >= vram_before) ? (vram_after - vram_before) : 0ULL;
+        const double wt_mib = (double)vision_vram_delta / (1024.0 * 1024.0);
+        vision_vram_mib_ = (int)std::lround(wt_mib);
+        print_vision_enabled(*enc, wt_mib, cfg_.vision_reserve_bytes);
+        std::fprintf(stderr,
+                     "[kv-slab] in-process handoff: persistent vision encoder ready "
+                     "(residency=ram, host_weights=%.1f MiB, weight_vram=%.1f MiB, transient_reserve=%.1f MiB, "
+                     "image_cache=%.1f MiB)\n",
+                     (double)enc->host_weight_bytes() / 1048576.0, wt_mib,
+                     (double)cfg_.vision_reserve_bytes / 1048576.0,
+                     (double)cfg_.vision_image_cache_bytes / 1048576.0);
+        vision_l0_ = std::move(l0);
+        vision_enc_ = std::move(enc);
+    }
+
+    void destroy_vision() {
+        vision_enc_.reset();
+        vision_l0_.reset();
+        vision_vram_mib_ = 0;
+    }
+
+    void generate_baseline(const std::vector<int>& prompt, const GenerateRequest& req,
+                           const SessionIO& io, GenerateStats* st_out, const char* reason,
+                           Qwen4PromptVision* vision = nullptr) {
+        ensure_baseline();
+        GenerateStats st;
+        SessionIO io_local = io;
+        io_local.stats = &st;
+        const auto t0 = std::chrono::steady_clock::now();
+        run_qwen4_session(*engine_, prompt, cfg_.chunk, req.max_tokens, 0, req.stop_on_eos, cfg_.eos_ids,
+                          req.sampling, "", io_local, nullptr, nullptr, vision, 0, 0, nullptr, -1, nullptr,
+                          /*allow_post_snapshot=*/false);
+        const double wall_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        st.prefix_result = PrefixCacheResult::Disabled;
+        std::fprintf(stderr,
+                     "[kv-slab] baseline fallback path (%s): prompt_tokens=%d prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d\n",
+                     reason, (int)prompt.size(), st.prefill_ms, st.decode_ms, wall_ms, st.completion_tokens);
+        if (st_out) *st_out = st;
+    }
+
+    void make_cache_room_for_snapshot(size_t n_prompt) {
+        if (!snapshot_cache_ || !engine_) return;
+        const size_t vocab = (size_t)engine_->cfg_.vocab_size;
+        size_t est = 0;
+        try {
+            est = engine_->prefix_snapshot_bytes((int)n_prompt, /*include_mtp=*/false) +
+                  vocab * sizeof(float) + xe2::kQ4SlabSnapshotCacheEntryOverheadBytes;
+        } catch (const std::exception&) {
+            return;
+        }
+        if (!snapshot_cache_->make_room_for(est)) {
+            std::fprintf(stderr,
+                         "[kv-slab] snapshot cache memory budget cannot hold a %zu-token snapshot (%zu bytes); "
+                         "keeping existing entries\n",
+                         n_prompt, est);
+        }
+    }
+
+    int system_split_for_request(const std::vector<int>& prompt, const GenerateRequest& req,
+                                 int first_sparse_pos, bool vision_bypass) const {
+        if (vision_bypass) return 0; // vision requests / active-vision switches use full baseline prefill
+        if (!snapshot_cache_ || cfg_.snapshot_cache.system_map <= 0) return 0;
+        const int req_split = xe2::q4_request_split(prompt, req.system_prefix_tokens);
+        if (!xe2::q4_slab_system_base_request_eligible(true, req_split, (int)prompt.size(), first_sparse_pos)) {
+            return 0;
+        }
+        return req_split;
+    }
+
+    Qwen4InprocessPrefillOptions make_prefill_options(int system_split) {
+        Qwen4InprocessPrefillOptions opts;
+        opts.system_base_split = system_split;
+        opts.final_prefill_split = system_split;
+        if (system_split > 0) {
+            opts.base_ready = [this](const std::shared_ptr<xe2::Q4SlabSnapshot>& base) {
+                if (!base || !snapshot_cache_) return;
+                const bool ok = store_snapshot(base, "system-base");
+                std::fprintf(stderr,
+                             "[kv-slab] system-base snapshot store: split=%d tokens=%zu pinned=1 stored=%d "
+                             "pinned_entries=%zu disk_pinned_entries=%zu system_map_hits=%llu system_map_stores=%llu\n",
+                             base->prefill_split, base->tokens.size(), ok ? 1 : 0,
+                             snapshot_cache_->pinned_entries(), snapshot_cache_->disk_pinned_entries(),
+                             (unsigned long long)snapshot_cache_->system_map_hits(),
+                             (unsigned long long)snapshot_cache_->system_map_stores());
+            };
+        }
+        return opts;
+    }
+
+    bool store_snapshot(const std::shared_ptr<xe2::Q4SlabSnapshot>& snap, const char* source) {
+        if (!snap) return false;
+        if (!snapshot_cache_) {
+            cached_snapshot_ = snap;
+            return true;
+        }
+        try {
+            const bool vision_snapshot = !snap->images.empty();
+            const size_t bytes = xe2::q4_slab_snapshot_cache_entry_bytes(*snap);
+            const bool ok = vision_snapshot ? snapshot_cache_->store_vision(snap) : snapshot_cache_->store(snap);
+            char delta_log[224] = "";
+            if (snapshot_cache_->delta_enabled()) {
+                std::snprintf(delta_log, sizeof(delta_log),
+                              " disk_full_entries=%zu disk_delta_entries=%zu disk_full_bytes=%zu "
+                              "disk_delta_bytes=%zu delta_writes=%llu full_writes=%llu delta_fallbacks=%llu",
+                              snapshot_cache_->disk_full_entries(),
+                              snapshot_cache_->disk_delta_entries(),
+                              snapshot_cache_->disk_full_bytes(),
+                              snapshot_cache_->disk_delta_bytes(),
+                              (unsigned long long)snapshot_cache_->delta_disk_writes(),
+                              (unsigned long long)snapshot_cache_->full_disk_writes(),
+                              (unsigned long long)snapshot_cache_->delta_fallbacks());
+            }
+            char vision_log[512] = "";
+            if (vision_snapshot) {
+                if (snapshot_cache_->delta_enabled()) {
+                    std::snprintf(
+                        vision_log, sizeof(vision_log),
+                        " vision=1 images=%zu disk_vision_entries=%zu disk_vision_bytes=%zu "
+                        "vision_writes=%llu vision_full_entries=%zu vision_delta_entries=%zu "
+                        "vision_full_bytes=%zu vision_delta_bytes=%zu vision_full_writes=%llu "
+                        "vision_delta_writes=%llu vision_delta_fallbacks=%llu",
+                        snap->images.size(), snapshot_cache_->disk_vision_entries(),
+                        snapshot_cache_->disk_vision_bytes(),
+                        (unsigned long long)snapshot_cache_->vision_disk_writes(),
+                        snapshot_cache_->disk_vision_full_entries(),
+                        snapshot_cache_->disk_vision_delta_entries(),
+                        snapshot_cache_->disk_vision_full_bytes(),
+                        snapshot_cache_->disk_vision_delta_bytes(),
+                        (unsigned long long)snapshot_cache_->vision_full_disk_writes(),
+                        (unsigned long long)snapshot_cache_->vision_delta_disk_writes(),
+                        (unsigned long long)snapshot_cache_->vision_delta_fallbacks());
+                } else {
+                    std::snprintf(vision_log, sizeof(vision_log),
+                                  " vision=1 images=%zu disk_vision_entries=%zu disk_vision_bytes=%zu "
+                                  "vision_writes=%llu",
+                                  snap->images.size(), snapshot_cache_->disk_vision_entries(),
+                                  snapshot_cache_->disk_vision_bytes(),
+                                  (unsigned long long)snapshot_cache_->vision_disk_writes());
+                }
+            }
+            std::fprintf(stderr,
+                         "[kv-slab] snapshot cache store (%s): tokens=%zu origin=%u split=%d pinned=%d "
+                         "snap_bytes=%zu stored=%d mem_entries=%zu mem_bytes=%zu disk_entries=%zu disk_bytes=%zu "
+                         "pinned_entries=%zu disk_pinned_entries=%zu system_map_hits=%llu system_map_stores=%llu%s%s\n",
+                         source, snap->tokens.size(), (unsigned)snap->origin, snap->prefill_split,
+                         snap->pinned_base ? 1 : 0, bytes, ok ? 1 : 0,
+                         snapshot_cache_->memory_entries(), snapshot_cache_->memory_bytes(),
+                         snapshot_cache_->disk_entries(), snapshot_cache_->disk_bytes(),
+                         snapshot_cache_->pinned_entries(), snapshot_cache_->disk_pinned_entries(),
+                         (unsigned long long)snapshot_cache_->system_map_hits(),
+                         (unsigned long long)snapshot_cache_->system_map_stores(), delta_log, vision_log);
+            return ok;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[kv-slab] snapshot cache store (%s) failed (best-effort): %s\n",
+                         source, e.what());
+            return false;
+        }
+    }
+
+    void validate_cached_snapshot_common(const xe2::Q4SlabSnapshot& snap, int expected_len,
+                                         const int32_t* prefix_tokens, bool require_slab) const {
+        if (!engine_ || slab_engine_ != require_slab) {
+            throw std::runtime_error(require_slab
+                                         ? "Fail-closed: cached slab snapshot validation requires slab engine"
+                                         : "Fail-closed: cached baseline snapshot validation requires baseline engine");
+        }
+        if (snap.max_seq != engine_->max_seq_ ||
+            snap.num_layers != engine_->cfg_.num_layers ||
+            snap.state_layers != engine_->total_state_layers() ||
+            snap.hidden_size != engine_->cfg_.hidden_size ||
+            snap.head_dim != engine_->cfg_.head_dim ||
+            snap.num_kv_heads != engine_->cfg_.num_kv_heads ||
+            snap.vocab_size != engine_->cfg_.vocab_size ||
+            snap.gdn_state_dtype != engine_->gdn_state_dtype_ ||
+            snap.kv_k_quant_wire != xe2::q4_kv_quant_wire(engine_->kv_layout_.k_quant) ||
+            snap.kv_v_quant_wire != xe2::q4_kv_quant_wire(engine_->kv_layout_.v_quant)) {
+            throw std::runtime_error(require_slab
+                                         ? "Fail-closed: cached slab snapshot geometry/KV/GDN configuration mismatch"
+                                         : "Fail-closed: cached baseline snapshot geometry/KV/GDN configuration mismatch");
+        }
+        if (snap.has_mtp || snap.snap.has_mtp) {
+            throw std::runtime_error("Fail-closed: cached slab snapshot contains MTP state");
+        }
+        if (expected_len <= 0 || (int)snap.tokens.size() != expected_len ||
+            snap.token_count != expected_len || snap.snap.len != expected_len) {
+            throw std::runtime_error("Fail-closed: cached slab snapshot length mismatch");
+        }
+        if (snap.vocab_size <= 0 || (int)snap.prefill_logits.size() != snap.vocab_size) {
+            throw std::runtime_error("Fail-closed: cached slab snapshot prefill logits count mismatch");
+        }
+        if (prefix_tokens == nullptr) {
+            throw std::runtime_error("Fail-closed: cached slab snapshot prefix pointer is null");
+        }
+        for (int i = 0; i < expected_len; ++i) {
+            if (snap.tokens[(size_t)i] != prefix_tokens[i]) {
+                throw std::runtime_error("Fail-closed: cached slab snapshot prefix token mismatch at position " +
+                                         std::to_string(i));
+            }
+        }
+    }
+
+    void validate_cached_snapshot_for_engine(const xe2::Q4SlabSnapshot& snap, int expected_len,
+                                             const int32_t* prefix_tokens) const {
+        validate_cached_snapshot_common(snap, expected_len, prefix_tokens, /*require_slab=*/true);
+    }
+
+    void validate_cached_vision_snapshot(const xe2::Q4SlabSnapshot& snap, int expected_len,
+                                         const int32_t* prefix_tokens,
+                                         const std::vector<xe2::Qwen4ImageKey>& expected_images,
+                                         int covered_prefix) const {
+        validate_cached_snapshot_common(snap, expected_len, prefix_tokens, /*require_slab=*/true);
+        if (expected_images.empty() || snap.images.empty()) {
+            throw std::runtime_error("Fail-closed: cached vision snapshot is missing image metadata");
+        }
+        if (!xe2::q4_slab_vision_keys_equal(snap.images, expected_images)) {
+            throw std::runtime_error("Fail-closed: cached vision snapshot image keys mismatch");
+        }
+        if (!xe2::q4_slab_vision_images_covered(expected_images, covered_prefix)) {
+            throw std::runtime_error("Fail-closed: cached vision snapshot image spans exceed restore prefix");
+        }
+        if (snap.pinned_base || snap.prefill_split != 0) {
+            throw std::runtime_error("Fail-closed: cached vision snapshot cannot be pinned or system-split");
+        }
+    }
+
+    void validate_cached_system_base_for_baseline_engine(const xe2::Q4SlabSnapshot& snap, int expected_len,
+                                                         const int32_t* prefix_tokens, int expected_split) const {
+        validate_cached_snapshot_common(snap, expected_len, prefix_tokens, /*require_slab=*/false);
+        if (expected_split <= 0 || expected_len != expected_split ||
+            snap.origin != xe2::Q4SlabSnapshotOrigin::PrefillBatched || !snap.pinned_base ||
+            snap.prefill_split != expected_split) {
+            throw std::runtime_error("Fail-closed: cached baseline system-base snapshot metadata mismatch");
+        }
+    }
+
+    void generate_live_suffix(const std::vector<int>& prompt, const GenerateRequest& req,
+                              const SessionIO& io, GenerateStats* st_out, Qwen4PromptVision* vision = nullptr) {
+        const int n_prompt = (int)prompt.size();
+        const int first_sparse_pos = (xe2::kQ4SlabSelGroups + 1) * 4 - 1;
+        const bool request_has_vision = vision && (!vision->keys.empty() || vision->context.active() ||
+                                                   vision->context.mrope_delta != 0);
+        try {
+            if (engine_ && slab_engine_ && engine_->slab_graph_poisoned()) {
+                std::fprintf(stderr,
+                             "[kv-slab] live suffix fail-safe: slab graph replay poisoned; resetting cached snapshot and destroying engine\n");
+                cached_snapshot_.reset();
+                // Multi-entry cache snapshots are immutable host copies independent of the poisoned
+                // live slab graph; keep them so a fresh slab engine can restore them.
+                destroy_engine();
+            }
+
+            const bool vision_cache_enabled = snapshot_cache_ && cfg_.snapshot_cache.vision_cache;
+            const bool active_vision = has_active_vision_state();
+            const bool vision_state_request = request_has_vision || active_vision;
+            const bool vision_cache_path = vision_cache_enabled && vision_state_request;
+            const bool vision_cache_bypass = !vision_cache_enabled && vision_state_request;
+            // Capture active vision metadata before any ensure_*/restore path can destroy the engine
+            // and clear the member state.
+            std::vector<xe2::Qwen4ImageKey> active_vision_keys;
+            xe2::Qwen4VisionContext active_vision_context;
+            if (active_vision) {
+                active_vision_keys = active_vision_.keys;
+                active_vision_context = active_vision_.context;
+            }
+            const int sys_split = system_split_for_request(prompt, req, first_sparse_pos, vision_state_request);
+
+            // Image identity used for vision cache lookup/validation. For a text-only continuation
+            // of an active vision state, the active image keys are used only if they are fully
+            // covered by this prompt and the stored context can be extended to n_prompt.
+            std::vector<xe2::Qwen4ImageKey> vision_lookup_keys;
+            bool vision_lookup_ok = false;
+            if (vision_cache_path) {
+                if (request_has_vision && vision) {
+                    if (vision->keys.empty()) {
+                        throw std::runtime_error("Fail-closed: vision request is missing image identity keys");
+                    }
+                    if (!vision->images_covered_by(n_prompt)) {
+                        throw std::runtime_error("Fail-closed: vision request image spans exceed prompt length");
+                    }
+                    vision_lookup_keys = vision->keys;
+                    vision_lookup_ok = true;
+                } else if (active_vision) {
+                    vision_lookup_keys = active_vision_keys;
+                    vision_lookup_ok = !vision_lookup_keys.empty() &&
+                                       xe2::q4_slab_vision_images_covered(vision_lookup_keys, n_prompt) &&
+                                       static_cast<int>(active_vision_context.pos_t.size()) <= n_prompt;
+                }
+            }
+
+            const bool cache_overlap = snapshot_cache_ && cfg_.snapshot_cache.overlap_load;
+            std::shared_ptr<xe2::Q4SlabSnapshot> exact_snapshot;
+            xe2::Q4SlabSnapshotCache::Preview exact_preview;
+            xe2::Q4SlabSnapshotCache::DiskLoadTicket exact_ticket;
+            bool exact_memory = false;
+            if (vision_cache_path) {
+                if (vision_lookup_ok) {
+                    if (cache_overlap) {
+                        exact_preview = snapshot_cache_->preview_exact_vision(req.prompt_ids, vision_lookup_keys);
+                        if (exact_preview.matched()) {
+                            if (exact_preview.has_disk_match()) {
+                                exact_ticket = snapshot_cache_->start_load(exact_preview);
+                            } else {
+                                exact_snapshot = exact_preview.snapshot;
+                                exact_memory = true;
+                            }
+                        }
+                    } else {
+                        exact_snapshot =
+                            snapshot_cache_->find_exact_vision(req.prompt_ids, vision_lookup_keys, &exact_memory);
+                        if (exact_snapshot) {
+                            std::fprintf(stderr,
+                                         "[kv-slab] snapshot cache exact hit: tokens=%d vision=1 cache=%s\n",
+                                         n_prompt, exact_memory ? "memory" : "disk");
+                        }
+                    }
+                }
+            } else if (!vision_cache_bypass) {
+                if (snapshot_cache_) {
+                    if (cache_overlap) {
+                        exact_preview = snapshot_cache_->preview_exact(req.prompt_ids);
+                        if (exact_preview.matched()) {
+                            if (exact_preview.has_disk_match()) {
+                                exact_ticket = snapshot_cache_->start_load(exact_preview);
+                            } else {
+                                exact_snapshot = exact_preview.snapshot;
+                                exact_memory = true;
+                            }
+                        }
+                    } else {
+                        exact_snapshot = snapshot_cache_->find_exact(req.prompt_ids);
+                        if (exact_snapshot) {
+                            std::fprintf(stderr, "[kv-slab] snapshot cache exact hit: tokens=%d\n", n_prompt);
+                        }
+                    }
+                } else if (cached_snapshot_ && cached_snapshot_->tokens.size() == req.prompt_ids.size() &&
+                           std::equal(cached_snapshot_->tokens.begin(), cached_snapshot_->tokens.end(),
+                                      req.prompt_ids.begin())) {
+                    exact_snapshot = cached_snapshot_;
+                }
+            }
+            const bool exact_hit =
+                exact_snapshot != nullptr || (cache_overlap && exact_preview.matched());
+
+            const bool engine_slab = engine_ && slab_engine_;
+            const bool live_active = engine_slab && engine_->slab_active();
+            const bool poisoned = engine_slab && engine_->slab_graph_poisoned();
+            const int live_valid = live_active ? engine_->slab_valid_tokens() : 0;
+            const int32_t* hist = live_active ? engine_->token_history().data() : nullptr;
+            const int hist_len = live_active ? (int)engine_->token_history().size() : 0;
+            const bool live_tokens_prefix =
+                live_active && !poisoned && live_valid > 0 && hist != nullptr && hist_len == live_valid &&
+                live_valid < n_prompt &&
+                xe2::q4_slab_strict_prefix_match(req.prompt_ids.data(), n_prompt, hist, live_valid);
+            const std::span<const xe2::Qwen4ImageKey> active_keys =
+                active_vision ? std::span<const xe2::Qwen4ImageKey>(active_vision_keys)
+                              : std::span<const xe2::Qwen4ImageKey>{};
+            const std::span<const xe2::Qwen4ImageKey> request_keys =
+                vision ? std::span<const xe2::Qwen4ImageKey>(vision->keys)
+                       : std::span<const xe2::Qwen4ImageKey>{};
+            const bool vision_live_ok = xe2::q4_slab_vision_live_suffix_eligible(
+                live_tokens_prefix, active_vision, active_keys, request_has_vision, request_keys, live_valid);
+
+            xe2::Q4SlabCacheBranchInput bin;
+            bin.prompt = req.prompt_ids.data();
+            bin.n_prompt = n_prompt;
+            bin.exact_snapshot = exact_hit;
+            // Vision/active-vision requests may use only the vision-compatible live suffix;
+            // never fall through to a cached token-only snapshot with incompatible image state.
+            bin.slab_active = live_active && vision_live_ok;
+            bin.graph_poisoned = poisoned;
+            bin.valid_tokens = live_valid;
+            bin.token_history = hist;
+            bin.token_history_len = hist_len;
+            bin.min_prefix_tokens = first_sparse_pos;
+            bin.system_map_enabled = snapshot_cache_ && cfg_.snapshot_cache.system_map > 0 &&
+                                     !vision_state_request && !vision_cache_bypass;
+            bin.system_split = sys_split;
+            bin.max_m1_suffix = snapshot_cache_ ? cfg_.snapshot_cache.max_m1_suffix : 0;
+            if (!vision_cache_bypass && !vision_state_request && !snapshot_cache_ && cached_snapshot_) {
+                const int slen = (int)cached_snapshot_->tokens.size();
+                if (slen > 0 && slen < n_prompt &&
+                    xe2::q4_slab_strict_prefix_match(req.prompt_ids.data(), n_prompt,
+                                                     cached_snapshot_->tokens.data(), slen)) {
+                    bin.cached_prefix_len = slen;
+                    bin.cached_prefix_tokens = cached_snapshot_->tokens.data();
+                }
+            }
+            xe2::Q4SlabCacheBranchPlan plan = xe2::q4_slab_select_cache_branch(bin);
+            std::shared_ptr<xe2::Q4SlabSnapshot> restore_snapshot;
+            xe2::Q4SlabSnapshotCache::Preview restore_preview;
+            xe2::Q4SlabSnapshotCache::DiskLoadTicket restore_ticket;
+            bool restore_memory = false;
+            bool system_base_match = false;
+            if (!vision_cache_bypass && plan.branch == xe2::Q4SlabCacheBranch::RestoreSnapshot && !snapshot_cache_) {
+                restore_snapshot = cached_snapshot_;
+            }
+            if (!vision_cache_bypass && plan.branch == xe2::Q4SlabCacheBranch::BaselinePrefill && snapshot_cache_) {
+                if (vision_cache_path) {
+                    if (vision_lookup_ok) {
+                        if (cache_overlap) {
+                            restore_preview = snapshot_cache_->preview_longest_prefix_vision(
+                                req.prompt_ids, vision_lookup_keys, first_sparse_pos);
+                            if (restore_preview.matched()) {
+                                bin.cached_prefix_len = restore_preview.prefix_len;
+                                const std::vector<int32_t>& ptoks =
+                                    restore_preview.memory_hit() ? restore_preview.snapshot->tokens
+                                                                 : restore_preview.tokens;
+                                bin.cached_prefix_tokens = ptoks.data();
+                                bin.cached_prefix_split = 0;
+                                bin.cached_prefix_is_system_base = false;
+                                plan = xe2::q4_slab_select_cache_branch(bin);
+                                if (plan.branch == xe2::Q4SlabCacheBranch::RestoreSnapshot) {
+                                    restore_snapshot = restore_preview.snapshot;
+                                    restore_memory = restore_preview.memory_hit();
+                                    if (restore_preview.has_disk_match()) {
+                                        restore_ticket = snapshot_cache_->start_load(restore_preview);
+                                    }
+                                } else {
+                                    plan = {xe2::Q4SlabCacheBranch::BaselinePrefill, 0, n_prompt};
+                                    restore_snapshot.reset();
+                                    restore_preview = xe2::Q4SlabSnapshotCache::Preview();
+                                }
+                            }
+                        } else {
+                            auto match = snapshot_cache_->find_longest_prefix_vision(
+                                req.prompt_ids, vision_lookup_keys, first_sparse_pos);
+                            if (match.snapshot) {
+                                bin.cached_prefix_len = match.prefix_len;
+                                bin.cached_prefix_tokens = match.snapshot->tokens.data();
+                                bin.cached_prefix_split = 0;
+                                bin.cached_prefix_is_system_base = false;
+                                plan = xe2::q4_slab_select_cache_branch(bin);
+                                if (plan.branch == xe2::Q4SlabCacheBranch::RestoreSnapshot) {
+                                    restore_snapshot = match.snapshot;
+                                    restore_memory = match.memory;
+                                    std::fprintf(stderr,
+                                                 "[kv-slab] snapshot cache prefix hit: prefix=%d suffix=%d "
+                                                 "origin=%u split=%d pinned=%d system_base=0 "
+                                                 "system_map_hits=%llu system_map_stores=%llu vision=1 cache=%s\n",
+                                                 plan.prefix_tokens, plan.suffix_tokens,
+                                                 (unsigned)match.snapshot->origin, match.snapshot->prefill_split,
+                                                 match.snapshot->pinned_base ? 1 : 0,
+                                                 (unsigned long long)snapshot_cache_->system_map_hits(),
+                                                 (unsigned long long)snapshot_cache_->system_map_stores(),
+                                                 match.memory ? "memory" : "disk");
+                                } else {
+                                    plan = {xe2::Q4SlabCacheBranch::BaselinePrefill, 0, n_prompt};
+                                    restore_snapshot.reset();
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if (cache_overlap) {
+                        restore_preview = snapshot_cache_->preview_longest_prefix(
+                            req.prompt_ids.data(), n_prompt, first_sparse_pos);
+                        if (restore_preview.matched()) {
+                            bin.cached_prefix_len = restore_preview.prefix_len;
+                            const std::vector<int32_t>& ptoks =
+                                restore_preview.memory_hit() ? restore_preview.snapshot->tokens
+                                                             : restore_preview.tokens;
+                            bin.cached_prefix_tokens = ptoks.data();
+                            bin.cached_prefix_split = restore_preview.prefill_split;
+                            const bool is_base =
+                                cfg_.snapshot_cache.system_map > 0 && restore_preview.pinned_base &&
+                                restore_preview.origin == xe2::Q4SlabSnapshotOrigin::PrefillBatched &&
+                                restore_preview.prefill_split > 0 &&
+                                restore_preview.prefill_split == restore_preview.prefix_len &&
+                                restore_preview.prefill_split == sys_split;
+                            bin.cached_prefix_is_system_base = is_base;
+                            plan = xe2::q4_slab_select_cache_branch(bin);
+                            if (plan.branch == xe2::Q4SlabCacheBranch::RestoreSnapshot ||
+                                plan.branch == xe2::Q4SlabCacheBranch::BaselinePrefillFromSnapshot) {
+                                restore_snapshot = restore_preview.snapshot;
+                                restore_memory = restore_preview.memory_hit();
+                                system_base_match = is_base;
+                                if (restore_preview.has_disk_match()) {
+                                    restore_ticket = snapshot_cache_->start_load(restore_preview);
+                                }
+                            } else {
+                                plan = {xe2::Q4SlabCacheBranch::BaselinePrefill, 0, n_prompt};
+                                restore_snapshot.reset();
+                                restore_preview = xe2::Q4SlabSnapshotCache::Preview();
+                            }
+                        }
+                    } else {
+                        auto match = snapshot_cache_->find_longest_prefix(req.prompt_ids.data(), n_prompt, first_sparse_pos);
+                        if (match.snapshot) {
+                            bin.cached_prefix_len = match.prefix_len;
+                            bin.cached_prefix_tokens = match.snapshot->tokens.data();
+                            bin.cached_prefix_split = match.snapshot->prefill_split;
+                            const bool is_base =
+                                cfg_.snapshot_cache.system_map > 0 && match.snapshot->pinned_base &&
+                                match.snapshot->origin == xe2::Q4SlabSnapshotOrigin::PrefillBatched &&
+                                match.snapshot->prefill_split > 0 &&
+                                match.snapshot->prefill_split == match.prefix_len &&
+                                match.snapshot->prefill_split == sys_split;
+                            bin.cached_prefix_is_system_base = is_base;
+                            plan = xe2::q4_slab_select_cache_branch(bin);
+                            if (plan.branch == xe2::Q4SlabCacheBranch::RestoreSnapshot ||
+                                plan.branch == xe2::Q4SlabCacheBranch::BaselinePrefillFromSnapshot) {
+                                restore_snapshot = match.snapshot;
+                                restore_memory = true;
+                                system_base_match = is_base;
+                                if (plan.branch == xe2::Q4SlabCacheBranch::BaselinePrefillFromSnapshot) {
+                                    std::fprintf(stderr,
+                                                 "[kv-slab] snapshot cache system-base hit: prefix=%d suffix=%d split=%d "
+                                                 "max_m1_suffix=%d branch=baseline_prefill_from_snapshot "
+                                                 "system_map_hits=%llu system_map_stores=%llu\n",
+                                                 plan.prefix_tokens, plan.suffix_tokens, sys_split,
+                                                 bin.max_m1_suffix,
+                                                 (unsigned long long)snapshot_cache_->system_map_hits(),
+                                                 (unsigned long long)snapshot_cache_->system_map_stores());
+                                } else {
+                                    std::fprintf(stderr,
+                                                 "[kv-slab] snapshot cache prefix hit: prefix=%d suffix=%d "
+                                                 "origin=%u split=%d pinned=%d system_base=%d "
+                                                 "system_map_hits=%llu system_map_stores=%llu\n",
+                                                 plan.prefix_tokens, plan.suffix_tokens,
+                                                 (unsigned)match.snapshot->origin, match.snapshot->prefill_split,
+                                                 match.snapshot->pinned_base ? 1 : 0, is_base ? 1 : 0,
+                                                 (unsigned long long)snapshot_cache_->system_map_hits(),
+                                                 (unsigned long long)snapshot_cache_->system_map_stores());
+                                }
+                            } else {
+                                plan = {xe2::Q4SlabCacheBranch::BaselinePrefill, 0, n_prompt};
+                                restore_snapshot.reset();
+                            }
+                        }
+                    }
+                }
+            }
+
+            const xe2::Q4SlabCacheBranch branch = plan.branch;
+            if (vision_cache_path) clear_active_vision();
+            double prefill_ms = 0.0, capture_ms = 0.0, swap_ms = 0.0;
+            double ensure_slab_ms = 0.0, restore_snapshot_ms = 0.0, base_restore_ms = 0.0;
+            int live_prefix = 0;
+            std::shared_ptr<xe2::Q4SlabSnapshot> session_snapshot;
+            CacheLoadTiming cache_log;
+
+            if (branch == xe2::Q4SlabCacheBranch::ExactSnapshot) {
+                const auto tc0 = std::chrono::steady_clock::now();
+                ensure_slab();
+                const double construct_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tc0).count();
+                if (cache_overlap) {
+                    cache_log.active = snapshot_cache_ != nullptr;
+                    cache_log.engine_construct_ms = construct_ms;
+                    if (exact_ticket.valid()) {
+                        const auto tw0 = std::chrono::steady_clock::now();
+                        exact_snapshot = exact_ticket.wait();
+                        cache_log.load_wait_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - tw0).count();
+                        cache_log.disk_load_ms = exact_ticket.disk_load_ms();
+                        cache_log.overlap = 1;
+                        cache_log.memory = false;
+                    } else {
+                        cache_log.memory = exact_memory;
+                    }
+                    if (!exact_snapshot && cached_snapshot_) exact_snapshot = cached_snapshot_;
+                    if (exact_snapshot) {
+                        cache_log.origin = (int)exact_snapshot->origin;
+                        cache_log.split = exact_snapshot->prefill_split;
+                        cache_log.pinned = exact_snapshot->pinned_base;
+                        cache_log.system_base = false;
+                    }
+                    std::fprintf(stderr,
+                                 "[kv-slab] snapshot cache exact hit: tokens=%d origin=%u split=%d pinned=%d "
+                                 "system_base=0 memory=%d disk_load_ms=%.1f engine_construct_ms=%.1f "
+                                 "load_wait_ms=%.1f overlap=%d%s\n",
+                                 n_prompt, (unsigned)cache_log.origin, cache_log.split,
+                                 cache_log.pinned ? 1 : 0, cache_log.memory ? 1 : 0,
+                                 cache_log.disk_load_ms, cache_log.engine_construct_ms,
+                                 cache_log.load_wait_ms, cache_log.overlap,
+                                 vision_cache_path
+                                     ? (cache_log.memory ? " vision=1 cache=memory" : " vision=1 cache=disk")
+                                     : "");
+                }
+                if (vision_cache_path) {
+                    if (!exact_snapshot) {
+                        throw std::runtime_error("Fail-closed: vision exact snapshot is missing");
+                    }
+                    validate_cached_vision_snapshot(*exact_snapshot, n_prompt, req.prompt_ids.data(),
+                                                    vision_lookup_keys, n_prompt);
+                }
+                session_snapshot = exact_snapshot ? exact_snapshot : cached_snapshot_;
+            } else if (branch == xe2::Q4SlabCacheBranch::LiveSuffix) {
+                live_prefix = plan.prefix_tokens;
+                if (vision_state_request) {
+                    if (!vision_live_ok || (request_has_vision && vision && !vision->images_covered_by(live_prefix))) {
+                        throw std::runtime_error(
+                            "Fail-closed: vision live suffix selected with incompatible image keys/prefix coverage");
+                    }
+                }
+                const auto t0 = std::chrono::steady_clock::now();
+                ensure_slab();
+                ensure_slab_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+            } else if (branch == xe2::Q4SlabCacheBranch::RestoreSnapshot) {
+                live_prefix = plan.prefix_tokens;
+                const auto te0 = std::chrono::steady_clock::now();
+                ensure_slab();
+                ensure_slab_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - te0).count();
+                if (cache_overlap) {
+                    cache_log.active = snapshot_cache_ != nullptr;
+                    cache_log.engine_construct_ms = ensure_slab_ms;
+                    cache_log.system_base = system_base_match;
+                    if (restore_ticket.valid()) {
+                        const auto tw0 = std::chrono::steady_clock::now();
+                        restore_snapshot = restore_ticket.wait();
+                        cache_log.load_wait_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - tw0).count();
+                        cache_log.disk_load_ms = restore_ticket.disk_load_ms();
+                        cache_log.overlap = 1;
+                        cache_log.memory = false;
+                    } else {
+                        cache_log.memory = restore_memory;
+                    }
+                    if (restore_snapshot) {
+                        cache_log.origin = (int)restore_snapshot->origin;
+                        cache_log.split = restore_snapshot->prefill_split;
+                        cache_log.pinned = restore_snapshot->pinned_base;
+                    }
+                    const std::string cextra = cache_timing_suffix(cache_log, /*include_hit_fields=*/false);
+                    std::fprintf(stderr,
+                                 "[kv-slab] snapshot cache prefix hit: prefix=%d suffix=%d "
+                                 "origin=%u split=%d pinned=%d system_base=%d "
+                                 "system_map_hits=%llu system_map_stores=%llu%s%s\n",
+                                 plan.prefix_tokens, plan.suffix_tokens,
+                                 (unsigned)cache_log.origin, cache_log.split, cache_log.pinned ? 1 : 0,
+                                 system_base_match ? 1 : 0,
+                                 (unsigned long long)snapshot_cache_->system_map_hits(),
+                                 (unsigned long long)snapshot_cache_->system_map_stores(),
+                                 cextra.c_str(),
+                                 vision_cache_path
+                                     ? (cache_log.memory ? " vision=1 cache=memory" : " vision=1 cache=disk")
+                                     : "");
+                }
+                if (!restore_snapshot) {
+                    throw std::runtime_error("Fail-closed: cached slab snapshot is missing for prefix restore");
+                }
+                validate_cached_snapshot_for_engine(*restore_snapshot, live_prefix, req.prompt_ids.data());
+                if (vision_cache_path) {
+                    validate_cached_vision_snapshot(*restore_snapshot, live_prefix, req.prompt_ids.data(),
+                                                    vision_lookup_keys, live_prefix);
+                    engine_->clear_vision_context();
+                }
+                const auto tr0 = std::chrono::steady_clock::now();
+                engine_->restore_rank_snapshot(restore_snapshot->snap, restore_snapshot->tokens);
+                restore_snapshot_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tr0).count();
+                if (!engine_->slab_active() || engine_->slab_valid_tokens() != live_prefix) {
+                    throw std::runtime_error("Fail-closed: live suffix snapshot restore did not activate slab prefix " +
+                                             std::to_string(live_prefix));
+                }
+                if ((int)engine_->token_history().size() != live_prefix) {
+                    throw std::runtime_error("Fail-closed: live suffix snapshot restore token_history length mismatch");
+                }
+                const std::string cextra = cache_timing_suffix(cache_log, /*include_hit_fields=*/false);
+                std::fprintf(stderr,
+                             "[kv-slab] live suffix fallback: restored cached snapshot prefix=%d in %.1f ms (ensure_slab=%.1f ms) system_base=%d%s\n",
+                             live_prefix, restore_snapshot_ms, ensure_slab_ms, system_base_match ? 1 : 0,
+                             cextra.c_str());
+                if (system_base_match) {
+                    std::fprintf(stderr,
+                                 "[kv-slab] system-base branch: branch=restore_snapshot_suffix split=%d suffix=%d "
+                                 "max_m1_suffix=%d (M=1 suffix threshold)%s\n",
+                                 live_prefix, n_prompt - live_prefix, bin.max_m1_suffix, cextra.c_str());
+                }
+            } else if (branch == xe2::Q4SlabCacheBranch::BaselinePrefillFromSnapshot) {
+                if (vision_cache_bypass || vision_state_request) {
+                    throw std::runtime_error("Fail-closed: vision request cannot use system-base snapshot prefill");
+                }
+                if (!snapshot_cache_ || (!restore_snapshot && !restore_ticket.valid())) {
+                    throw std::runtime_error("Fail-closed: cached system-base snapshot is missing for baseline prefill");
+                }
+                const int base_len = plan.prefix_tokens;
+                if (!system_base_match || base_len != sys_split || base_len < first_sparse_pos ||
+                    base_len >= n_prompt) {
+                    throw std::runtime_error("Fail-closed: cached system-base snapshot branch metadata mismatch");
+                }
+                const auto tb0 = std::chrono::steady_clock::now();
+                ensure_baseline();
+                const auto tb1 = std::chrono::steady_clock::now();
+                const double baseline_construct_ms =
+                    std::chrono::duration<double, std::milli>(tb1 - tb0).count();
+                if (cache_overlap) {
+                    cache_log.active = snapshot_cache_ != nullptr;
+                    cache_log.engine_construct_ms = baseline_construct_ms;
+                    cache_log.system_base = true;
+                    if (restore_ticket.valid()) {
+                        const auto tw0 = std::chrono::steady_clock::now();
+                        restore_snapshot = restore_ticket.wait();
+                        cache_log.load_wait_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - tw0).count();
+                        cache_log.disk_load_ms = restore_ticket.disk_load_ms();
+                        cache_log.overlap = 1;
+                        cache_log.memory = false;
+                    } else {
+                        cache_log.memory = restore_memory;
+                    }
+                    if (!restore_snapshot) {
+                        throw std::runtime_error("Fail-closed: cached system-base snapshot is missing for baseline prefill");
+                    }
+                    cache_log.origin = (int)restore_snapshot->origin;
+                    cache_log.split = restore_snapshot->prefill_split;
+                    cache_log.pinned = restore_snapshot->pinned_base;
+                    const std::string cextra = cache_timing_suffix(cache_log, /*include_hit_fields=*/false);
+                    std::fprintf(stderr,
+                                 "[kv-slab] snapshot cache system-base hit: prefix=%d suffix=%d split=%d "
+                                 "max_m1_suffix=%d branch=baseline_prefill_from_snapshot "
+                                 "system_map_hits=%llu system_map_stores=%llu origin=%u pinned=%d%s\n",
+                                 plan.prefix_tokens, plan.suffix_tokens, sys_split,
+                                 bin.max_m1_suffix,
+                                 (unsigned long long)snapshot_cache_->system_map_hits(),
+                                 (unsigned long long)snapshot_cache_->system_map_stores(),
+                                 (unsigned)cache_log.origin, cache_log.pinned ? 1 : 0, cextra.c_str());
+                }
+                if (!restore_snapshot) {
+                    throw std::runtime_error("Fail-closed: cached system-base snapshot is missing for baseline prefill");
+                }
+                validate_cached_system_base_for_baseline_engine(*restore_snapshot, base_len,
+                                                                req.prompt_ids.data(), sys_split);
+                const auto tbr0 = std::chrono::steady_clock::now();
+                engine_->restore_rank_snapshot(restore_snapshot->snap, restore_snapshot->tokens);
+                const auto tbr1 = std::chrono::steady_clock::now();
+                base_restore_ms = std::chrono::duration<double, std::milli>(tbr1 - tbr0).count();
+                if ((int)engine_->token_history().size() != base_len) {
+                    throw std::runtime_error("Fail-closed: baseline system-base snapshot restore token_history length mismatch");
+                }
+                auto res = qwen4_baseline_prefill_from_snapshot(*engine_, prompt, *restore_snapshot, cfg_.chunk,
+                                                                io, sys_split);
+                prefill_ms = res.prefill_ms;
+                capture_ms = res.capture_ms;
+                auto snap = res.snapshot;
+                const auto ts2 = std::chrono::steady_clock::now();
+                destroy_engine();
+                ensure_slab();
+                const auto ts3 = std::chrono::steady_clock::now();
+                const double slab_construct_ms = std::chrono::duration<double, std::milli>(ts3 - ts2).count();
+                swap_ms = baseline_construct_ms + slab_construct_ms;
+                if (cache_overlap) {
+                    cache_log.slab_construct_ms = slab_construct_ms;
+                    cache_log.engine_construct_ms = baseline_construct_ms;
+                }
+                if (snap) store_snapshot(snap, "prefill_from_system_base");
+                session_snapshot = snap;
+                if (!snapshot_cache_) cached_snapshot_ = snap;
+                const std::string cextra = cache_timing_suffix(cache_log, /*include_hit_fields=*/false);
+                std::fprintf(stderr,
+                             "[kv-slab] baseline prefill from system-base snapshot: split=%d suffix=%d "
+                             "base_restore=%.1f prefill=%.1f capture=%.1f engine_swap=%.1f ms%s\n",
+                             base_len, n_prompt - base_len, base_restore_ms, prefill_ms, capture_ms, swap_ms,
+                             cextra.c_str());
+                std::fprintf(stderr,
+                             "[kv-slab] system-base branch: branch=baseline_prefill_from_snapshot split=%d suffix=%d "
+                             "max_m1_suffix=%d base_restore=%.1f prefill=%.1f capture=%.1f swap=%.1f "
+                             "system_map_hits=%llu system_map_stores=%llu%s\n",
+                             base_len, n_prompt - base_len, bin.max_m1_suffix, base_restore_ms, prefill_ms,
+                             capture_ms, swap_ms,
+                             (unsigned long long)snapshot_cache_->system_map_hits(),
+                             (unsigned long long)snapshot_cache_->system_map_stores(),
+                             cextra.c_str());
+            } else {
+                if (!snapshot_cache_ && !vision_cache_bypass) { // keep text-only snapshots usable across vision bypass
+                    cached_snapshot_.reset();
+                }
+                auto ts0 = std::chrono::steady_clock::now();
+                ensure_baseline();
+                auto ts1 = std::chrono::steady_clock::now();
+                if (snapshot_cache_ && !vision_cache_bypass) make_cache_room_for_snapshot(prompt.size());
+                auto prefill_opts = make_prefill_options(sys_split);
+                auto snap = qwen4_inprocess_prefill_capture(*engine_, prompt, cfg_.chunk, io, prefill_ms, capture_ms,
+                                                            &prefill_opts, vision);
+                auto ts2 = std::chrono::steady_clock::now();
+                destroy_engine();
+                ensure_slab();
+                auto ts3 = std::chrono::steady_clock::now();
+                swap_ms = std::chrono::duration<double, std::milli>(ts1 - ts0).count() +
+                          std::chrono::duration<double, std::milli>(ts3 - ts2).count();
+                if (snap && !vision_cache_bypass) store_snapshot(snap, "prefill");
+                session_snapshot = snap;
+                if (!snapshot_cache_ && !vision_cache_bypass) cached_snapshot_ = snap;
+                if (sys_split > 0) {
+                    std::fprintf(stderr,
+                                 "[kv-slab] system-base branch: branch=baseline_prefill_capture split=%d "
+                                 "max_m1_suffix=%d final_split=%d\n",
+                                 sys_split, bin.max_m1_suffix, sys_split);
+                }
+                std::fprintf(stderr,
+                             "[kv-slab] in-process handoff: fresh snapshot %d tokens (prefill=%.1f capture=%.1f engine_swap=%.1f ms)%s\n",
+                             n_prompt, prefill_ms, capture_ms, swap_ms, request_has_vision ? " vision=1" : "");
+            }
+
+            GenerateStats st;
+            SessionIO io_local = io;
+            io_local.stats = &st;
+            const auto t_sess0 = std::chrono::steady_clock::now();
+            xe2::Q4SlabSnapshot* snap_arg =
+                (branch == xe2::Q4SlabCacheBranch::ExactSnapshot ||
+                 branch == xe2::Q4SlabCacheBranch::BaselinePrefill ||
+                 branch == xe2::Q4SlabCacheBranch::BaselinePrefillFromSnapshot) ? session_snapshot.get() : nullptr;
+            const int live_arg = (branch == xe2::Q4SlabCacheBranch::LiveSuffix ||
+                                  branch == xe2::Q4SlabCacheBranch::RestoreSnapshot) ? live_prefix : -1;
+            // Text-only continuation of an active vision state: reconstruct/expand the vision
+            // context from the stored metadata (images already in the live KV, no re-encode).
+            std::unique_ptr<Qwen4PromptVision> derived_vision;
+            Qwen4PromptVision* session_vision = vision;
+            const bool derived_branch_ok =
+                branch == xe2::Q4SlabCacheBranch::LiveSuffix ||
+                branch == xe2::Q4SlabCacheBranch::RestoreSnapshot ||
+                branch == xe2::Q4SlabCacheBranch::ExactSnapshot;
+            if (derived_branch_ok && active_vision && !request_has_vision) {
+                const int cover_limit = (branch == xe2::Q4SlabCacheBranch::ExactSnapshot) ? n_prompt : live_prefix;
+                if (!xe2::q4_slab_vision_images_covered(active_vision_keys, cover_limit)) {
+                    throw std::runtime_error(
+                        "Fail-closed: text-only active vision state has image tokens beyond the live prefix");
+                }
+                if (static_cast<int>(active_vision_context.pos_t.size()) > n_prompt) {
+                    throw std::runtime_error("Fail-closed: active vision context is longer than the prompt");
+                }
+                derived_vision = std::make_unique<Qwen4PromptVision>();
+                derived_vision->keys = active_vision_keys;
+                derived_vision->context =
+                    xe2::q4_slab_vision_extend_context(active_vision_context, n_prompt);
+                session_vision = derived_vision.get();
+            }
+            const bool capture_post = snapshot_cache_ && cfg_.snapshot_cache_capture_post && !vision_cache_bypass;
+            std::shared_ptr<xe2::Q4SlabSnapshot> post_snapshot;
+            run_qwen4_session(*engine_, prompt, cfg_.chunk, req.max_tokens, 0, req.stop_on_eos, cfg_.eos_ids,
+                              req.sampling, "", io_local, nullptr, nullptr, session_vision, 0, 0, snap_arg, live_arg,
+                              &post_snapshot, /*allow_post_snapshot=*/true, capture_post);
+            const auto t_sess1 = std::chrono::steady_clock::now();
+            const double session_wall_ms = std::chrono::duration<double, std::milli>(t_sess1 - t_sess0).count();
+            if (engine_ && engine_->slab_graph_poisoned()) {
+                throw std::runtime_error("Fail-closed: KV slab graph replay poisoned after request");
+            }
+            if (request_has_vision) {
+                set_active_vision(*vision, n_prompt);
+            } else if (derived_vision) {
+                set_active_vision(*derived_vision, n_prompt);
+            } else {
+                clear_active_vision();
+            }
+            if (post_snapshot && !vision_cache_bypass) {
+                if (snapshot_cache_) {
+                    if (store_snapshot(post_snapshot, "post-decode")) {
+                        std::fprintf(stderr, "[kv-slab] in-process cached snapshot updated to post-decode snapshot tokens=%zu\n",
+                                     post_snapshot->tokens.size());
+                    }
+                } else {
+                    cached_snapshot_ = std::move(post_snapshot);
+                    std::fprintf(stderr, "[kv-slab] in-process cached snapshot updated to post-decode snapshot tokens=%zu\n",
+                                 cached_snapshot_->tokens.size());
+                }
+            }
+
+            if (branch == xe2::Q4SlabCacheBranch::LiveSuffix ||
+                branch == xe2::Q4SlabCacheBranch::RestoreSnapshot) {
+                const double suffix_ms = st.prefill_ms;
+                st.prompt_tokens = n_prompt;
+                st.cached_tokens = live_prefix;
+                st.prefill_tokens = n_prompt - live_prefix;
+                st.prefix_result = PrefixCacheResult::Live;
+                st.prefill_ms = ensure_slab_ms + restore_snapshot_ms + suffix_ms;
+                const std::string cextra = cache_timing_suffix(cache_log, /*include_hit_fields=*/true);
+                std::string vision_log_suffix;
+                if (branch == xe2::Q4SlabCacheBranch::RestoreSnapshot && vision_cache_path) {
+                    const bool mem = cache_overlap ? cache_log.memory : restore_memory;
+                    vision_log_suffix = std::string(" vision=1 cache=") + (mem ? "memory" : "disk");
+                } else if (request_has_vision) {
+                    vision_log_suffix = " vision=1";
+                }
+                std::fprintf(stderr,
+                             "[kv-slab] in-process handoff complete: branch=%s prompt_tokens=%d live_prefix=%d suffix=%d suffix_ingest=%.1f snapshot_restore=%.1f engine_swap=%.1f capture=0.0 total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d system_base=%d%s%s\n",
+                             branch == xe2::Q4SlabCacheBranch::LiveSuffix ? "live_suffix" : "restore_snapshot_suffix",
+                             n_prompt, live_prefix, n_prompt - live_prefix, suffix_ms, restore_snapshot_ms,
+                             ensure_slab_ms, st.prefill_ms, st.decode_ms, session_wall_ms, st.completion_tokens,
+                             (system_base_match && branch == xe2::Q4SlabCacheBranch::RestoreSnapshot) ? 1 : 0,
+                             cextra.c_str(), vision_log_suffix.c_str());
+            } else {
+                const double restore_phase_ms = st.prefill_ms;
+                st.prompt_tokens = n_prompt;
+                st.cached_tokens = 0;
+                st.prefill_tokens = n_prompt;
+                st.prefix_result = PrefixCacheResult::Disabled;
+                if (branch == xe2::Q4SlabCacheBranch::ExactSnapshot) {
+                    st.prefill_ms = restore_phase_ms;
+                    const std::string cextra = cache_timing_suffix(
+                        cache_log, /*include_hit_fields=*/true, /*include_system_base=*/true);
+                    std::string vision_log_suffix;
+                    if (vision_cache_path) {
+                        const bool mem = cache_overlap ? cache_log.memory : exact_memory;
+                        vision_log_suffix = std::string(" vision=1 cache=") + (mem ? "memory" : "disk");
+                    }
+                    std::fprintf(stderr,
+                                 "[kv-slab] in-process handoff complete: branch=exact_snapshot prompt_tokens=%d cached_snapshot=1 prefill=0.0 capture=0.0 engine_swap=0.0 restore+hotload=%.1f total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d%s%s\n",
+                                 n_prompt, restore_phase_ms, st.prefill_ms, st.decode_ms, session_wall_ms,
+                                 st.completion_tokens, cextra.c_str(), vision_log_suffix.c_str());
+                } else if (branch == xe2::Q4SlabCacheBranch::BaselinePrefillFromSnapshot) {
+                    st.prefill_ms = base_restore_ms + prefill_ms + capture_ms + swap_ms + restore_phase_ms;
+                    const std::string cextra = cache_timing_suffix(cache_log, /*include_hit_fields=*/true);
+                    std::fprintf(stderr,
+                                 "[kv-slab] in-process handoff complete: branch=baseline_prefill_from_snapshot prompt_tokens=%d cached_snapshot=0 base_restore=%.1f prefill=%.1f capture=%.1f engine_swap=%.1f restore+hotload=%.1f total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d system_base=1%s\n",
+                                 n_prompt, base_restore_ms, prefill_ms, capture_ms, swap_ms, restore_phase_ms,
+                                 st.prefill_ms, st.decode_ms, session_wall_ms, st.completion_tokens,
+                                 cextra.c_str());
+                } else {
+                    st.prefill_ms = prefill_ms + capture_ms + swap_ms + restore_phase_ms;
+                    std::fprintf(stderr,
+                                 "[kv-slab] in-process handoff complete: branch=baseline_prefill prompt_tokens=%d cached_snapshot=0 prefill=%.1f capture=%.1f engine_swap=%.1f restore+hotload=%.1f total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d system_base=%d%s\n",
+                                 n_prompt, prefill_ms, capture_ms, swap_ms, restore_phase_ms, st.prefill_ms,
+                                 st.decode_ms, session_wall_ms, st.completion_tokens, sys_split > 0 ? 1 : 0,
+                                 request_has_vision ? " vision=1" : "");
+                }
+            }
+            if (st_out) *st_out = st;
+        } catch (...) {
+            cached_snapshot_.reset();
+            // Keep the validated multi-entry snapshot cache: abort/poison/live-state exceptions
+            // destroy only the live engine; cached host snapshots remain restorable on a fresh engine.
+            destroy_engine();
+            std::fprintf(stderr,
+                         "[kv-slab] in-process handoff: live suffix fail-safe reset cached snapshot and destroyed engine after exception/abort\n");
+            throw;
+        }
+    }
+
+    void destroy_engine() {
+        engine_.reset();
+        l0_.reset();
+        slab_engine_ = false;
+        clear_active_vision();
+        vram_bytes_.store(0, std::memory_order_relaxed);
+    }
+
+    void construct_engine(bool slab) {
+        engine_.reset();
+        l0_.reset();
+        slab_engine_ = false;
+        clear_active_vision();
+        vram_bytes_.store(0, std::memory_order_relaxed);
+        const auto t0 = std::chrono::steady_clock::now();
+        l0_ = std::make_unique<xe2::L0Runtime>(cfg_.device_idx);
+        if (l0_->arch_tag_.empty() && !cfg_.force_spirv) {
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS device is not a supported discrete Intel Arc target");
+        }
+        l0_->force_spirv_ = cfg_.force_spirv;
+        device_name_ = l0_->device_name_;
+        const std::string slab_val = slab ? std::to_string(cfg_.slab_tokens) : "0";
+        xe2::MoeCacheOptions moe_cache = cfg_.moe_cache;
+        // The vision transient reserve belongs to the baseline prefill engine only; the slab
+        // all256 decode engine keeps the historical reserve so experts + graph replay stay unchanged.
+        moe_cache.reserve_bytes = xe2::q4_slab_vision_engine_moe_reserve(
+            moe_cache.reserve_bytes, cfg_.vision_enabled ? cfg_.vision_reserve_bytes : 0ULL, slab);
+        {
+            Qwen4HandoffEnvGuard env_guard("XE_KV_SLAB_TOKENS", slab_val.c_str());
+            engine_ = std::make_unique<xe2::Qwen4Engine>(
+                *l0_, cfg_.kernel_dir, cfg_.model_dir, cfg_.ngram_table_path, cfg_.max_seq, cfg_.chunk,
+                0, 1, nullptr, moe_cache, cfg_.kv_layout, 0, -1, cfg_.kv_unified, cfg_.kv_pool_bytes,
+                cfg_.req_decode_batch);
+        }
+        if (cfg_.no_graph) engine_->use_graph_replay_ = false;
+        if (vision_enc_ && vision_enc_->cfg_.out_hidden_size != engine_->cfg_.hidden_size) {
+            throw std::runtime_error("Fail-closed: vision out_hidden_size (" +
+                                     std::to_string(vision_enc_->cfg_.out_hidden_size) +
+                                     ") does not match decoder hidden_size (" +
+                                     std::to_string(engine_->cfg_.hidden_size) + ")");
+        }
+        if (slab) {
+            engine_->warmup_graphs(1, /*include_topk=*/true);
+        }
+        slab_engine_ = slab;
+        vram_bytes_.store(l0_->alloc_device_bytes_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr,
+                     "[kv-slab] in-process handoff: constructed %s engine in %.1f ms (vram=%.2f GiB, device='%s')\n",
+                     slab ? "slab-decode (all256 + slab32K, no linear KV)" : "baseline-prefill (partial MoE + full linear KV)",
+                     ms, vram_gib(), device_name_.c_str());
+    }
+
+    void ensure_baseline() {
+        if (engine_ && !slab_engine_) return;
+        destroy_engine();
+        construct_engine(false);
+    }
+
+    void ensure_slab() {
+        if (engine_ && slab_engine_) return;
+        destroy_engine();
+        construct_engine(true);
+    }
+};
+
+} // namespace
 
 
 static uint16_t eval_f32_to_f16(float x) {
@@ -12967,6 +15235,13 @@ static int run_main(int argc, char** original_argv) {
                 run_qwen4_any(tp_engine, dflash.get(), dflash_k, suffix_k, req.prompt_ids, chunk, req.max_tokens,
                               mtp_k, req.stop_on_eos, eos_ids, req.sampling, "", io, &prefix_cache, &live_state,
                               &vision, req.system_prefix_tokens, 0, 0, q4_solospec_k);
+                if (prefix_cache_system_map > 0) {
+                    // Publish the system base snapshot now so it is pinned/spilled even with no follow-up request.
+                    tp_engine.sync_prefix_cache_for_lookup(
+                        prefix_cache, req.prompt_ids, mtp_k > 0 && tp_engine.cfg_.has_mtp, false,
+                        xe2::q4_request_split(req.prompt_ids, req.system_prefix_tokens),
+                        std::span<const xe2::Qwen4ImageKey>(vision.keys), tp_engine.gdn_state_dtype());
+                }
                 return st;
             });
         }
@@ -13647,6 +15922,146 @@ static int run_main(int argc, char** original_argv) {
         xe2::q4_kv_layout_check_serve(kv_layout, {qwen4_moe_type, tp_size, pp_size, max_concurrent,
                                                   !no_vision && !xe2::vision::discover_vision_weights_path(model_dir, vision_path).empty()});
     }
+    // Temporary decode-only cold-KV slab prototype guards (XE_KV_SLAB_TOKENS, default off): fail closed before loading
+    // weights on anything outside the short-context plain Qwen4 single-slot INT8 path.
+    const bool slab_inprocess_handoff = xe2::env_flag_on("XE_KV_SLAB_INPROCESS");
+    const bool slab_live_suffix = xe2::q4_slab_parse_live_suffix_env(std::getenv("XE_KV_SLAB_LIVE_SUFFIX"));
+    const char* slab_post_export_env = std::getenv("XE_KV_SLAB_POST_SNAPSHOT_EXPORT");
+    const std::string slab_post_export_path = slab_post_export_env ? slab_post_export_env : "";
+    const bool slab_post_export = !slab_post_export_path.empty();
+    const bool slab_vision_available = !no_vision && !vision_weights_path.empty();
+    xe2::Q4SlabSnapshotCacheEnv slab_snapshot_cache_env;
+    if (xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS")) > 0) {
+        const int slab_tok = xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS"));
+        auto slab_fail = [&](const std::string& why) {
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_TOKENS decode-only prototype: " + why);
+        };
+        const std::string cfg_why = xe2::q4_slab_validate_config(slab_tok, max_seq);
+        if (!cfg_why.empty()) slab_fail(cfg_why);
+        if (!qwen4_moe_type) slab_fail("supported on Qwen4 MoE models only (got model_type=" + model_type + ")");
+        if (!(kv_layout == xe2::Q4KvLayout::symmetric(xe2::Q4KvQuant::Int8))) slab_fail("requires --kv-quant int8");
+        if (tp_size != 1 || pp_size != 1 || pp_auto) slab_fail("single-GPU single-stage only (no --tp / --pp / --pp auto)");
+        if (max_concurrent != 1) slab_fail("requires --max-concurrent 1 (multi-slot unsupported)");
+        if (!dflash_dir.empty() || !dflash2_dir.empty() || want_dflash) slab_fail("DFlash is not supported");
+        if (loop_dir != "" || want_loop || loop_depth > 1) slab_fail("--loop is not supported");
+        if (mtp_k != 0 || !mtp_model_dir.empty() || (mtp_weights_cli && mtp_weights_cli[0] != '\0'))
+            slab_fail("MTP is not supported (pass --no-mtp and no --mtp-k/--mtp-weights)");
+        // Keep the old fail-closed behavior when vision is neither disabled nor backed by
+        // discovered weights; vision on the slab stack is opt-in via a discovered sidecar/--vision.
+        if (!no_vision && vision_weights_path.empty())
+            slab_fail("vision/mRoPE is not supported (pass --no-vision)");
+        if (!cli_image_paths.empty() && !slab_vision_available)
+            slab_fail("--image requires Qwen4 vision weights (pass --vision <file_or_dir> or keep "
+                      "qwen4_vision.safetensors inside --model)");
+        if (slab_vision_available) {
+            const std::string why = xe2::q4_slab_vision_residency_error(true, vision_residency);
+            if (!why.empty()) slab_fail(why);
+        }
+        if (kv_unified_flag != 0) slab_fail("requires --no-kv-unified (static KV / 131K snapshot handoff prototype)");
+    }
+    if (slab_inprocess_handoff) {
+        auto inproc_fail = [&](const std::string& why) {
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS long-context in-process handoff: " + why);
+        };
+        const int slab_tok = xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS"));
+        if (slab_tok != 32768) inproc_fail("requires XE_KV_SLAB_TOKENS=32768 (got " + std::to_string(slab_tok) + ")");
+        if (max_seq != 131072 && max_seq != 262144)
+            inproc_fail("requires --max-seq 131072 or 262144 (got " + std::to_string(max_seq) + ")");
+        if (prefix_cache_enabled) inproc_fail("requires --no-prefix-cache (in-process handoff prototype)");
+        if (no_graph || xe2::env_flag_on("XE_SERVE_PROFILE"))
+            inproc_fail("requires graph replay ON (do not pass --no-graph or XE_SERVE_PROFILE=1)");
+        const char* exp_env = std::getenv("XE_KV_SLAB_SNAPSHOT_EXPORT");
+        const char* load_env = std::getenv("XE_KV_SLAB_SNAPSHOT_LOAD");
+        if ((exp_env && *exp_env) || (load_env && *load_env))
+            inproc_fail("cannot combine with XE_KV_SLAB_SNAPSHOT_EXPORT/LOAD (two-process snapshot mode)");
+        if (suffix_k != 0) inproc_fail("--suffix-draft is not supported");
+        if (!eval_seq_in.empty() || !eval_prefill_in.empty()) inproc_fail("eval modes are not supported");
+        if (prefill_layer_slice != 0) inproc_fail("--prefill-layer-slice is not supported");
+        if (thinking_token_budget >= 0) inproc_fail("--thinking-token-budget is not supported");
+    }
+    if (slab_live_suffix) {
+        auto live_fail = [&](const std::string& why) {
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_LIVE_SUFFIX: " + why);
+        };
+        if (!slab_inprocess_handoff) live_fail("requires XE_KV_SLAB_INPROCESS=1");
+        const int slab_tok = xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS"));
+        if (slab_tok != 32768) live_fail("requires XE_KV_SLAB_TOKENS=32768 (got " + std::to_string(slab_tok) + ")");
+        if (max_seq != 131072 && max_seq != 262144)
+            live_fail("requires --max-seq 131072 or 262144 (got " + std::to_string(max_seq) + ")");
+        if (prefix_cache_enabled) live_fail("requires --no-prefix-cache");
+        if (no_graph || xe2::env_flag_on("XE_SERVE_PROFILE")) live_fail("requires graph replay ON");
+        const char* exp_env = std::getenv("XE_KV_SLAB_SNAPSHOT_EXPORT");
+        const char* load_env = std::getenv("XE_KV_SLAB_SNAPSHOT_LOAD");
+        if ((exp_env && *exp_env) || (load_env && *load_env))
+            live_fail("cannot combine with XE_KV_SLAB_SNAPSHOT_EXPORT/LOAD");
+    }
+    if (slab_post_export) {
+        auto post_fail = [&](const std::string& why) {
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_POST_SNAPSHOT_EXPORT: " + why);
+        };
+        const int slab_tok = xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS"));
+        if (slab_tok != 32768) post_fail("requires XE_KV_SLAB_TOKENS=32768 (got " + std::to_string(slab_tok) + ")");
+        if (max_seq != 131072 && max_seq != 262144)
+            post_fail("requires --max-seq 131072 or 262144 (got " + std::to_string(max_seq) + ")");
+        if (prefix_cache_enabled) post_fail("requires --no-prefix-cache");
+        const char* exp_env = std::getenv("XE_KV_SLAB_SNAPSHOT_EXPORT");
+        if (exp_env && *exp_env)
+            post_fail("cannot combine with XE_KV_SLAB_SNAPSHOT_EXPORT (baseline prefill export)");
+        const char* load_env = std::getenv("XE_KV_SLAB_SNAPSHOT_LOAD");
+        const bool has_snapshot_load = load_env && *load_env;
+        if (!slab_inprocess_handoff && !has_snapshot_load)
+            post_fail("requires XE_KV_SLAB_INPROCESS=1 or XE_KV_SLAB_SNAPSHOT_LOAD=<path>");
+        if (!no_vision || !vision_weights_path.empty() || !cli_image_paths.empty())
+            post_fail("vision/mRoPE is not supported with explicit post-decode snapshot export (pass --no-vision)");
+    }
+    // Prototype 131K snapshot handoff (Q4SL131K v1): baseline prefill process exports a full rank snapshot,
+    // slab decode process loads it. Both sides fail closed on unsupported configurations.
+    {
+        const char* exp_env = std::getenv("XE_KV_SLAB_SNAPSHOT_EXPORT");
+        const char* load_env = std::getenv("XE_KV_SLAB_SNAPSHOT_LOAD");
+        const std::string exp_path = exp_env ? exp_env : "";
+        const std::string load_path = load_env ? load_env : "";
+        if (!exp_path.empty() || !load_path.empty()) {
+            auto snap_fail = [&](const std::string& why) {
+                throw std::runtime_error("Fail-closed: XE_KV_SLAB_SNAPSHOT long-context handoff prototype: " + why);
+            };
+            if (!exp_path.empty() && !load_path.empty())
+                snap_fail("set only one of XE_KV_SLAB_SNAPSHOT_EXPORT / XE_KV_SLAB_SNAPSHOT_LOAD");
+            if (!qwen4_moe_type) snap_fail("supported on Qwen4 MoE models only");
+            if (!(kv_layout == xe2::Q4KvLayout::symmetric(xe2::Q4KvQuant::Int8))) snap_fail("requires --kv-quant int8");
+            if (tp_size != 1 || pp_size != 1 || pp_auto) snap_fail("single-GPU single-stage only (no --tp / --pp / --pp auto)");
+            if (max_concurrent != 1) snap_fail("requires --max-concurrent 1");
+            if (!dflash_dir.empty() || !dflash2_dir.empty() || want_dflash) snap_fail("DFlash is not supported");
+            if (loop_dir != "" || want_loop || loop_depth > 1) snap_fail("--loop is not supported");
+            if (mtp_k != 0 || !mtp_model_dir.empty() || (mtp_weights_cli && mtp_weights_cli[0] != '\0'))
+                snap_fail("MTP is not supported (pass --no-mtp)");
+            if (!no_vision || !vision_weights_path.empty() || !cli_image_paths.empty() || !verify_vision_png.empty())
+                snap_fail("vision/mRoPE is not supported (pass --no-vision)");
+            if (kv_unified_flag != 0) snap_fail("requires --no-kv-unified");
+            if (prefix_cache_enabled) snap_fail("requires --no-prefix-cache (snapshot file carries the prefill state)");
+            if (max_seq != 131072 && max_seq != 262144)
+                snap_fail("requires --max-seq 131072 or 262144 (got " + std::to_string(max_seq) + ")");
+            const int slab_tok = xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS"));
+            if (!exp_path.empty()) {
+                if (slab_tok != 0) snap_fail("EXPORT runs the baseline prefill path and requires XE_KV_SLAB_TOKENS unset");
+                if (serve_mode) snap_fail("EXPORT is a CLI-only prefill/export mode (not --serve)");
+            } else {
+                if (slab_tok != 32768) snap_fail("LOAD requires XE_KV_SLAB_TOKENS=32768");
+            }
+        }
+    }
+
+    slab_snapshot_cache_env = xe2::q4_slab_snapshot_cache_env_from_env();
+    if (slab_snapshot_cache_env.cache.enabled) {
+        auto cache_fail = [&](const std::string& why) {
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_SNAPSHOT_CACHE: " + why);
+        };
+        if (!slab_inprocess_handoff) cache_fail("requires XE_KV_SLAB_INPROCESS=1");
+        if (slab_snapshot_cache_env.cache.vision_cache && !slab_vision_available) {
+            cache_fail("XE_KV_SLAB_SNAPSHOT_CACHE_VISION=1 requires Qwen4 vision weights on the slab stack "
+                       "(--vision-residency ram with discovered qwen4_vision.safetensors)");
+        }
+    }
 
     auto make_http_cfg_for = [&](const std::string& device_name, uint64_t alloc_bytes,
                                  int engine_max_seq) -> HttpServerConfig {
@@ -14045,6 +16460,58 @@ static int run_main(int argc, char** original_argv) {
             const double cap_gib = xe2::env_double("XE_VRAM_CAP_GIB", 0.0, 0.0, 1048576.0, xe2::EmptyIs::Error);
             chunk = (cap_gib > 0.0 && cap_gib <= 10.0) ? 512 : 1024;
         }
+        {
+            // DFlash-2 on a 16 GiB full-res card: the default in-place compact head frees ~128 MiB, which lets the
+            // resident expert pool fit with a 512-row chunk (256-row default/flag used to be the max). Keep smaller
+            // chunks on lower-VRAM cards and partial/131K paths unless explicitly requested.
+            const char* ac = std::getenv("XE_DFLASH_AUTO_CHUNK");
+            const char* hi = std::getenv("XE_DFLASH_HEAD_INPLACE");
+            const bool auto_on = !(ac != nullptr && std::string(ac) == "0");
+            const bool inplace_on = !(hi != nullptr && std::string(hi) == "0");
+            if (auto_on && inplace_on && !dflash_dir.empty() && moe_cache.enabled && max_seq <= 8192 &&
+                l0.total_vram_bytes_ >= (15ULL << 30) && l0.total_vram_bytes_ < (20ULL << 30)) {
+                const bool fits1024 = l0.total_vram_bytes_ >= (15ULL << 30) + (64ULL << 20);
+                if (fits1024 && (chunk == 256 || (prefill_chunk == 0 && chunk >= 512))) {
+                    const int old_chunk = chunk;
+                    chunk = 1024;
+                    std::fprintf(stderr, "[Qwen4] DFlash full-res: raising prefill chunk %d -> 1024 (in-place compact head + phase scratch save VRAM)\n",
+                                 old_chunk);
+                } else if (!fits1024 && (chunk == 256 || (prefill_chunk == 0 && chunk > 512))) {
+                    chunk = 512;
+                    std::fprintf(stderr, "[Qwen4] DFlash full-res: setting prefill chunk 512 (in-place compact head frees VRAM)\n");
+                }
+            }
+        }
+        {
+            // Plain Qwen4 full-res on a 16 GiB card: after phase-aliasing the transient HC scratch and gating the
+            // unused row-set scratch, a 1024-row chunk keeps all resident experts with generous headroom and is
+            // bit-exact with the T18 chunk-512 hashes at 29/512/4096/8000. 2048 is faster (~+2-3%) but changes a
+            // near-tie greedy token on a long prompt, so keep it opt-in (--prefill-chunk 2048).
+            const char* ac = std::getenv("XE_QWEN4_AUTO_CHUNK");
+            const bool auto_on = !(ac != nullptr && std::string(ac) == "0");
+            if (auto_on && dflash_dir.empty() && moe_cache.enabled && no_vision &&
+                l0.total_vram_bytes_ >= (15ULL << 30) + (64ULL << 20) && l0.total_vram_bytes_ < (20ULL << 30)) {
+                if (max_seq <= 8192 && (chunk == 512 || prefill_chunk == 0)) {
+                    chunk = 1024;
+                    std::fprintf(stderr, "[Qwen4] Plain full-res: raising prefill chunk %d -> 1024 (phase scratch savings)\n",
+                                 prefill_chunk > 0 ? prefill_chunk : 1024);
+                } else if (max_seq > 8192 && prefill_chunk == 0 && chunk == 1024) {
+                    // The 2048-row chunk adds ~120 MiB of scratch over 1024. Around the 64K max_seq boundary that
+                    // pushes the full 12.30 GiB routed-expert set out of VRAM by one slot/layer (K=255/256), which
+                    // turns graph replay off and drops decode from ~59 to ~23 tok/s. Keep 1024 in the band where
+                    // it is still resident but 2048 is not; <=48K 2048 still fits, and above 64K the cache is
+                    // partial at either chunk so 2048 remains the faster prefill choice.
+                    const bool keep_resident_chunk = max_seq > 49152 && max_seq <= 65536;
+                    if (keep_resident_chunk) {
+                        std::fprintf(stderr, "[Qwen4] Plain long-context: keeping default prefill chunk 1024 at max_seq=%d (2048 would evict an expert slot and disable graph replay)\n",
+                                     max_seq);
+                    } else {
+                        chunk = 2048;
+                        std::fprintf(stderr, "[Qwen4] Partial/131K: raising default prefill chunk 1024 -> 2048 (phase scratch savings)\n");
+                    }
+                }
+            }
+        }
         if (moe_cache.enabled) {
             // VRAM the slots must leave free for allocations made after the engine: Vision and the DFlash drafter.
             // vram keeps the historical 1 GiB for the resident weights; ram needs only one encode's transient.
@@ -14067,7 +16534,18 @@ static int run_main(int argc, char** original_argv) {
         if (kv_host_stream) {
             moe_cache.kv_lend = false; // Full +2.4 GiB is already given permanently to moe-cache!
         }
-        const bool kv_unified = !kv_host_stream && ((kv_unified_flag == 1) || (kv_unified_flag == -1 && loop_depth <= 1));
+        bool kv_unified = !kv_host_stream && ((kv_unified_flag == 1) || (kv_unified_flag == -1 && loop_depth <= 1));
+        // DG2 / Xe-HPG (A770/A770M): at long max_seq the unified paged-KV virtual ranges make every
+        // immediate-list submission several times slower on the Level-Zero/i915 path (T20 #119: 128K
+        // decode 4.2 -> 22.1 tok/s, prefill 508 -> 1020 tok/s with static KV). Single-slot long-context
+        // sessions fit static KV (1.35 GiB @ 131K INT8), so default to static KV on acm_g10; an explicit
+        // --kv-unified still wins and --no-kv-unified is unchanged.
+        if (kv_unified_flag == -1 && kv_unified && max_concurrent <= 1 && loop_depth <= 1 &&
+            max_seq > 8192 && l0.arch_tag_ == "acm_g10") {
+            kv_unified = false;
+            std::fprintf(stderr, "[Qwen4] DG2 long-context: using static KV by default at max_seq=%d (--kv-unified to override; unified paged KV adds driver-side submission overhead)\n",
+                         max_seq);
+        }
         const size_t kv_pool_bytes = (kv_pool_mb > 0) ? ((size_t)kv_pool_mb << 20) : 0;
         const uint64_t kv_slot_bytes = qwen4_paged_kv_slot_bytes(model_dir, max_seq, kv_layout, !xe2::env_flag_on("XE_NO_MTP"));
         const uint64_t kv_all_slots = kv_slot_bytes * (uint64_t)std::max(1, max_concurrent);
@@ -14158,6 +16636,81 @@ static int run_main(int argc, char** original_argv) {
             } catch (...) {}
         }
         req_decode_batch = std::clamp(req_decode_batch, 8, std::min(32, chunk));
+        if (slab_inprocess_handoff) {
+            Qwen4InprocessHandoff::Config hc;
+            hc.device_idx = device_idx;
+            hc.force_spirv = force_spirv;
+            hc.kernel_dir = kernel_dir;
+            hc.model_dir = model_dir;
+            hc.ngram_table_path = ngram_table_path;
+            hc.max_seq = max_seq;
+            hc.chunk = chunk;
+            hc.req_decode_batch = req_decode_batch;
+            hc.kv_unified = kv_unified;
+            hc.kv_pool_bytes = kv_pool_bytes;
+            hc.no_graph = no_graph;
+            hc.live_suffix_enabled = slab_live_suffix;
+            hc.slab_tokens = 32768;
+            hc.snapshot_cache = slab_snapshot_cache_env.cache;
+            hc.snapshot_cache_capture_post = slab_snapshot_cache_env.capture_post;
+            hc.moe_cache = moe_cache;
+            hc.kv_layout = kv_layout;
+            hc.eos_ids = eos_ids;
+            hc.vision_enabled = slab_vision_available;
+            hc.vision_weights_path = vision_weights_path;
+            hc.vision_residency = vision_residency;
+            hc.vision_reserve_bytes = slab_vision_available ? vision_reserve_bytes : 0ULL;
+            hc.vision_image_cache_bytes = vision_image_cache_bytes;
+            if (slab_vision_available) {
+                // main added vision_reserve_bytes to moe_cache above; handoff re-adds it to the
+                // baseline prefill engine only and keeps the slab engine reserve unchanged.
+                const bool was_added = moe_cache.enabled && vision_reserve_bytes > 0;
+                hc.moe_cache.reserve_bytes = xe2::q4_slab_vision_strip_main_moe_reserve(
+                    hc.moe_cache.reserve_bytes, vision_reserve_bytes, was_added);
+            }
+            Qwen4InprocessHandoff handoff(std::move(hc));
+            handoff.init();
+            if (serve_mode) {
+                auto hcfg = make_http_cfg_for(handoff.device_name(), 0, max_seq);
+                hcfg.vram_gib = handoff.vram_gib();
+                hcfg.vram_bytes = [&handoff] { return handoff.vram_bytes(); };
+                hcfg.kv_pool_vram_bytes = [] { return uint64_t{0}; };
+                hcfg.max_concurrent = 1;
+                hcfg.thinking_budget_enforced = true;
+                hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
+                hcfg.prefix_cache = false;
+                hcfg.vision = handoff.vision_ready();
+                hcfg.vision_vram_mib = handoff.vision_vram_mib();
+                if (handoff.vision_ready()) {
+                    hcfg.vision_image_cache_stats = [&handoff] { return handoff.vision_image_cache_stats(); };
+                    hcfg.vision_probe = [&handoff](const uint8_t* b, size_t n, int& gh, int& gw, int& nt,
+                                                   std::string& e) {
+                        return handoff.probe_image_tokens(b, n, gh, gw, nt, e);
+                    };
+                }
+                std::fprintf(stderr,
+                             "[kv-slab] in-process handoff server enabled: baseline prefill engine ready; first long request transitions to slab decode\n");
+                return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                    GenerateStats st;
+                    SessionIO io = make_server_io(req, std::move(cb), st);
+                    handoff.generate(req, io, &st);
+                    return st;
+                });
+            }
+            GenerateRequest req;
+            req.prompt_ids.assign(prompt.begin(), prompt.end());
+            req.images = cli_images;
+            req.max_tokens = max_tokens;
+            req.sampling = sp;
+            req.stop_on_eos = stop_on_eos;
+            Tokenizer::StreamDecoder* dec = nullptr;
+            SessionIO io = make_cli_io(dec);
+            std::fprintf(stderr,
+                         "[kv-slab] in-process handoff CLI enabled: baseline prefill engine ready\n");
+            handoff.generate(req, io, nullptr);
+            finish_cli_io(dec);
+            return 0;
+        }
         xe2::Qwen4Engine engine(l0, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, 0, 1, nullptr, moe_cache, kv_layout,
                                 0, -1, kv_unified, kv_pool_bytes, req_decode_batch);
         if (no_graph) engine.use_graph_replay_ = false;
@@ -14446,6 +16999,13 @@ static int run_main(int argc, char** original_argv) {
                               mtp_k, req.stop_on_eos, eos_ids, req.sampling, "", io, &prefix_cache, &live_state,
                               &vision, req.system_prefix_tokens, prefill_layer_slice, dflash_k_full,
                               q4_solospec_k, pd_client.get(), pd_hash32);
+                if (prefix_cache_system_map > 0) {
+                    // Publish the system base snapshot now so it is pinned/spilled even with no follow-up request.
+                    engine.sync_prefix_cache_for_lookup(
+                        prefix_cache, req.prompt_ids, mtp_k > 0 && engine.cfg_.has_mtp, false,
+                        xe2::q4_request_split(req.prompt_ids, req.system_prefix_tokens),
+                        std::span<const xe2::Qwen4ImageKey>(vision.keys), engine.gdn_state_dtype());
+                }
                 return st;
             });
         }
