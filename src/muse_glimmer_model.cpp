@@ -1033,6 +1033,7 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_silu_mul_split_quant_i8_slm = nullptr; // M <= 16 verify variant (null on older packs)
     ze_kernel_handle_t k_attn_sigmoid_gate = nullptr;
     ze_kernel_handle_t k_attn_sigmoid_gate_strided = nullptr;
+    ze_kernel_handle_t k_attn_sigmoid_gate_had128_actq_row = nullptr;
     ze_kernel_handle_t k_qk_norm_rope_kv_bf16 = nullptr;
     ze_kernel_handle_t k_qk_norm_rope_kv_qkvg_bf16 = nullptr;
     ze_kernel_handle_t k_qk_norm_kv_q4 = nullptr;
@@ -1206,7 +1207,7 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_tp2_ar_unpack_add_i4_g64_o1_post_pre_norm = nullptr;
     ze_kernel_handle_t k_tp2_ar_pack_i6_g64_p2p = nullptr;
     ze_kernel_handle_t k_tp2_ar_unpack_add_i6_g64_post_pre_norm = nullptr;
-    int tp_ar_i4_mode = 0; // XE_MG_TP_AR_I4: 0=i8, 1=i4_b6, 2=i4_all, 3=i4_o1_all, 4=i6_all, 5=i4_o1_b6+i6_other
+    int tp_ar_i4_mode = 4; // XE_MG_TP_AR_I4: 0=i8, 1=i4_b6, 2=i4_all, 3=i4_o1_all, 4=i6_all (default), 5=i4_o1_b6+i6_other
     bool tp_ar_g128 = true;
     bool tp_ar_wg2  = false;
     bool tp_ar_fuse_norm = true;
@@ -1414,6 +1415,7 @@ struct MuseGlimmerModel::Impl {
         k_silu_mul_split_quant_i8_slm = rt->try_get_kernel(mod128, "mg_silu_mul_split_quant_i8_slm_bf16");
         k_attn_sigmoid_gate          = rt->get_kernel(mod128, "mg_attn_sigmoid_gate_bf16");
         k_attn_sigmoid_gate_strided  = rt->get_kernel(mod128, "mg_attn_sigmoid_gate_strided_bf16");
+        k_attn_sigmoid_gate_had128_actq_row = rt->try_get_kernel(mod128, "mg_attn_sigmoid_gate_had128_actq_row");
         k_qk_norm_rope_kv_bf16       = rt->get_kernel(mod128, "mg_qk_norm_rope_kv_bf16");
         k_qk_norm_rope_kv_qkvg_bf16  = rt->get_kernel(mod128, "mg_qk_norm_rope_kv_qkvg_bf16");
         k_qk_norm_kv_q4              = rt->get_kernel(mod128, "mg_qk_norm_kv_q4_global");
@@ -3610,15 +3612,45 @@ struct MuseGlimmerModel::Impl {
                     }
                 });
             } else {
-                if (lw.fused_qkvg) {
-                    rt->launch(k_attn_sigmoid_gate_strided, ceil_div_u32(q_dim, 2048), (uint32_t)M, 1, 256, 1, 1,
-                               d_attn_o, d_qkvg, M, q_dim, gate_off, qkvg_stride);
+                const bool has_o_lora = (lw.lora_scale != 0.0f &&
+                                         lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::OProj)].active());
+                const bool fused_o_pre =
+                    !has_o_lora && !lw.fused_qkvg && target_allow_xmx && (M > 16) &&
+                    exl3_dp_enabled && exl3_dp.row_i8_enabled &&
+                    k_attn_sigmoid_gate_had128_actq_row != nullptr &&
+                    lw.o_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                    lw.o_proj.exl3_parts.size() == 1 &&
+                    lw.o_proj.exl3_parts[0].K == q_dim && q_dim <= 4096 && (q_dim % 128) == 0 &&
+                    exl3_dp_choose(exl3_prefill_dtype, /*auto_int8=*/true,
+                                   lw.o_proj.exl3_parts[0].bits2, M,
+                                   lw.o_proj.exl3_parts[0].N, lw.o_proj.exl3_parts[0].K, /*is_lm_head=*/false,
+                                   exl3_dp_min_rows_i8(exl3_dp.cores)) == Exl3DpPath::StripInt8;
+                if (fused_o_pre) {
+                    const auto& part = lw.o_proj.exl3_parts[0];
+                    rt->ts_project(M, l, "o_proj", [&] { return lw.o_proj.weight_bytes; }, [&] {
+                        rt->launch(k_attn_sigmoid_gate_had128_actq_row, (uint32_t)M, 1u, 1u, 128u, 1u, 1u,
+                                   d_attn_o, d_gate, part.suh,
+                                   exl3_dp_scratch.a_i8, exl3_dp_scratch.sx, exl3_dp_scratch.xhat,
+                                   M, part.K);
+                        Exl3DpPart dpp;
+                        dpp.x = nullptr; dpp.suh = part.suh; dpp.w_pack = part.w_pack;
+                        dpp.svh = part.svh; dpp.out = d_sub_out;
+                        dpp.M = M; dpp.N = part.N; dpp.K = part.K; dpp.bits2 = part.bits2;
+                        dpp.ldc = lw.o_proj.N; dpp.col_off = part.col_offset; dpp.apply_h128 = 1;
+                        dpp.prep_done = true; dpp.row_prep_done = true;
+                        exl3_dp_launch_part(*rt, exl3_dp, exl3_dp_scratch, Exl3DpPath::StripInt8, dpp);
+                    });
                 } else {
-                    const int q_elems = M * q_dim;
-                    rt->launch(k_attn_sigmoid_gate, ceil_div_u32(q_elems, 256), 1, 1, 256, 1, 1,
-                               d_attn_o, d_gate, q_elems);
+                    if (lw.fused_qkvg) {
+                        rt->launch(k_attn_sigmoid_gate_strided, ceil_div_u32(q_dim, 2048), (uint32_t)M, 1, 256, 1, 1,
+                                   d_attn_o, d_qkvg, M, q_dim, gate_off, qkvg_stride);
+                    } else {
+                        const int q_elems = M * q_dim;
+                        rt->launch(k_attn_sigmoid_gate, ceil_div_u32(q_elems, 256), 1, 1, 256, 1, 1,
+                                   d_attn_o, d_gate, q_elems);
+                    }
+                    launch_linear_bf16(lw.o_proj, d_attn_o, d_sub_out, M, l, "o_proj", false, target_allow_xmx);
                 }
-                launch_linear_bf16(lw.o_proj, d_attn_o, d_sub_out, M, l, "o_proj", false, target_allow_xmx);
             }
             if (lw.lora_scale != 0.0f) {
                 launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::OProj)], d_attn_o, d_sub_out, M, D, 0, lw.lora_scale);

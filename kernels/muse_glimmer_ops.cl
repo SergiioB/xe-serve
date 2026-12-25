@@ -4261,7 +4261,8 @@ kernel void mg_tp2_ar_unpack_add_i4_g64_o1_post_pre_norm_bf16(
 }
 
 // 21p. Zero-Barrier Per-64-Group Signed INT6 [-31..31] TP2 Prefill Pack (5,200 B/row @ H=6656, -23.1% vs INT8!).
-//      Layout: [total_M, H/2] low 4-bit nibbles (uint), [total_M, H/4] high 2-bit pairs (ushort/8 elems),
+//      256B/128B-aligned uint bursts (no ushort PCIe writes, no misaligned uint4 writes, 2.3 KiB SLM):
+//      [total_M, H/2] low 4-bit nibbles (uint), [total_M, H/4] high 2-bit pairs (uint),
 //      then [total_M, H/64] half scales. Requires H % 128 == 0 and H <= 8192.
 // Grid: (total_M, 1, 1), Local: (256, 1, 1)
 __attribute__((reqd_work_group_size(256, 1, 1)))
@@ -4282,8 +4283,9 @@ kernel void mg_tp2_ar_pack_i6_g64_p2p(
     const long sc_off  = hi_off + (long)total_M * (long)(H >> 2);
     global const uint4* srow_v = (global const uint4*)(src + (long)m * (long)H);
     global uint*        lo_v   = (global uint*)(dst + (long)m * (long)(H >> 1));
-    global ushort*      hi_v   = ((global ushort*)(dst + hi_off)) + (long)m * (long)(H >> 3);
+    global uint*        hi_u32 = (global uint*)(dst + hi_off + (long)m * (long)(H >> 2));
     global half*        sc_row = ((global half*)(dst + sc_off)) + (long)m * (long)n_grp64;
+    local uint   slm_hi[512];
     local ushort slm_sc[128];
 
     for (int g = sg; g < n_grp128; g += 16) {
@@ -4310,7 +4312,12 @@ kernel void mg_tp2_ar_pack_i6_g64_p2p(
         const uint hi = ((u0 >> 4) & 3u) | (((u1 >> 4) & 3u) << 2) | (((u2 >> 4) & 3u) << 4) | (((u3 >> 4) & 3u) << 6)
                       | (((u4 >> 4) & 3u) << 8) | (((u5 >> 4) & 3u) << 10) | (((u6 >> 4) & 3u) << 12) | (((u7 >> 4) & 3u) << 14);
         lo_v[idx] = lo;
-        hi_v[idx] = (ushort)hi;
+        const uint hi_pair = (hi & 0xFFFFu) | ((sub_group_shuffle_xor(hi, 1u) & 0xFFFFu) << 16);
+        if ((lane & 1) == 0) {
+            const int hidx = idx >> 1;
+            if (hidx < 512) slm_hi[hidx] = hi_pair;
+            else hi_u32[hidx] = hi_pair;
+        }
         if ((lane & 7) == 0) {
             const int g64 = (g << 1) + (lane >> 3);
             if (g64 < 128) slm_sc[g64] = as_ushort(sc_h);
@@ -4318,6 +4325,8 @@ kernel void mg_tp2_ar_pack_i6_g64_p2p(
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
+    const int n_hi = ((H >> 4) < 512) ? (H >> 4) : 512;
+    for (int i = tid; i < n_hi; i += 256) hi_u32[i] = slm_hi[i];
     const int n_pairs = ((n_grp64 < 128) ? n_grp64 : 128) >> 1;
     if (tid < n_pairs) {
         ((global uint*)sc_row)[tid] = (uint)slm_sc[2 * tid] | ((uint)slm_sc[2 * tid + 1] << 16);
@@ -5928,6 +5937,89 @@ kernel void mg_gqa_splitkv_s2_gate_exl3_rot_sum_bf16(
     if (sg == 0) {
         const float tot = sub_group_reduce_add(slm_sum[lane]);
         if (lane == 0) Asum[(long)m * 64 + 0] = tot;
+    }
+}
+
+// Fused attention sigmoid output gate + EXL3 Suh/FWHT128 + per-row INT8 quantization for prefill o_proj.
+// Eliminates 52 mg_attn_sigmoid_gate_bf16 + 52 exl3_input_had128_actq_row launches and 1.75 GB GDDR6 traffic/4K chunk.
+// Requires K % 128 == 0 && K <= 4096.
+// Grid: (M, 1, 1), Local: (128, 1, 1)
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_attn_sigmoid_gate_had128_actq_row(
+    global const ushort* restrict Attn_o,
+    global const ushort* restrict Gate,
+    global const half*   restrict Suh,
+    global char*         restrict Out_i8,
+    global float*        restrict Sx,
+    global float*        restrict Xhat_sum,
+    const int M, const int K
+) {
+    local float  slm_red[8];
+    local ushort slm_rot[4096];
+    const int m    = (int)get_group_id(0);
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    if (m >= M) return;
+    const int n_blk = K >> 7;
+    global const ushort* ap = Attn_o + (long)m * K;
+    global const ushort* gp = Gate   + (long)m * K;
+    global char*         op = Out_i8 + (long)m * K;
+
+    float sg_max = 0.0f;
+    for (int blk = sg; blk < n_blk; blk += 8) {
+        const int k0 = blk * 128;
+        const ushort8 araw = intel_sub_group_block_read_us8(ap + k0);
+        const ushort8 graw = intel_sub_group_block_read_us8(gp + k0);
+        const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + k0));
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float av = mg_bf2f(araw[j]);
+            const float gv = mg_bf2f(graw[j]);
+            const float sig = 1.0f / (1.0f + native_exp(-gv));
+            v[j] = mg_bfr(av * sig) * (float)as_half(sraw[j]);
+        }
+        mg_exl3_fwht128_sg16(v, lane);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            sg_max = fmax(sg_max, fabs(v[j]));
+            slm_rot[k0 + j * 16 + lane] = as_ushort((half)v[j]);
+        }
+    }
+    sg_max = sub_group_reduce_max(sg_max);
+    if (lane == 0) slm_red[sg] = sg_max;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float rmax = 0.0f;
+    #pragma unroll
+    for (int s_i = 0; s_i < 8; ++s_i) rmax = fmax(rmax, slm_red[s_i]);
+    const float scale = fmax(rmax / 127.0f, 1e-12f);
+    const float inv_s = (rmax > 1e-12f) ? (127.0f / rmax) : 0.0f;
+
+    int sg_qsum = 0;
+    for (int blk = sg; blk < n_blk; blk += 8) {
+        const int k0 = blk * 128;
+        uchar8 q_vec;
+        int gsum = 0;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float vj = (float)as_half(slm_rot[k0 + j * 16 + lane]);
+            const int q = clamp((int)rint(vj * inv_s), -127, 127);
+            q_vec[j] = (uchar)(char)q;
+            gsum += q;
+        }
+        intel_sub_group_block_write_uc8((global uchar*)(op + k0), q_vec);
+        sg_qsum += sub_group_reduce_add(gsum);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane == 0) slm_red[sg] = (float)sg_qsum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0 && lane == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int s_i = 0; s_i < 8; ++s_i) tot += slm_red[s_i];
+        Sx[m] = scale;
+        Xhat_sum[m] = scale * tot;
     }
 }
 
