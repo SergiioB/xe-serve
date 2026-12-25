@@ -86,7 +86,7 @@ struct MuseSpecStepResult {
 class MuseGlimmerModel {
 public:
     static constexpr int kMaxVerify = 32;
-    static constexpr int kMaxPrefill = 4096;
+    static constexpr int kMaxPrefill = 8192;
 
     MuseGlimmerModel(const std::string& model_dir, const MuseGlimmerOptions& opt);
     MuseGlimmerModel(L0Runtime& rt, const std::string& model_dir, const MuseGlimmerOptions& opt);

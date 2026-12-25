@@ -734,6 +734,103 @@ kernel void exl3_input_had128_silu_mul_actq_row(
     }
 }
 
+// 1.2d 128-GRF 1-pass register-cached fused SwiGLU silu(gate) * up + H128 + per-row INT8 quantization (K <= 20480):
+//      Local=512 (32 SGs) holds <= 5 blocks/SG of rotated fp16 in 10 GRFs — ZERO Scratch_f16 DRAM write/read
+//      (cuts MLP prep DRAM traffic 736 -> 409 MB/layer, 0-ULP bit-exact vs 1.2c, 0 B spill at 128-GRF!).
+//      Grid: (M, 1, 1), Local: (512, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(512, 1, 1)))
+kernel void exl3_input_had128_silu_mul_actq_row_reg(
+    global const ushort* restrict Gate_bf16,
+    global const ushort* restrict Up_bf16,
+    global const half*   restrict Suh,
+    global char*         restrict Out_i8,
+    global float*        restrict Sx,
+    global float*        restrict Xhat_sum,
+    const int M, const int K
+) {
+    local float slm_red[32];
+    const int m     = (int)get_group_id(0);
+    const int sg    = (int)get_sub_group_id();
+    const int lane  = (int)get_sub_group_local_id();
+    if (m >= M) return;
+    const int n_blk = K >> 7;
+
+    global const ushort* gp = Gate_bf16 + (long)m * K;
+    global const ushort* up = Up_bf16   + (long)m * K;
+    global char*         op = Out_i8    + (long)m * K;
+
+    ushort8 h_cache[5];
+    float sg_max = 0.0f;
+    #pragma unroll
+    for (int it = 0; it < 5; ++it) {
+        const int blk = sg + it * 32;
+        if (blk < n_blk) {
+            const int k0 = blk * 128;
+            const ushort8 graw = intel_sub_group_block_read_us8(gp + k0);
+            const ushort8 uraw = intel_sub_group_block_read_us8(up + k0);
+            const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + k0));
+            float v[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float gv = intel_convert_as_bfloat16_float(graw[j]);
+                const float uv = intel_convert_as_bfloat16_float(uraw[j]);
+                const float a  = (gv / (1.0f + native_exp(-gv))) * uv;
+                v[j] = a * (float)as_half(sraw[j]);
+            }
+            exl3_fwht128_sg16(v, lane);
+            ushort8 hv;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                sg_max = fmax(sg_max, fabs(v[j]));
+                hv[j] = as_ushort((half)v[j]);
+            }
+            h_cache[it] = hv;
+        }
+    }
+    sg_max = sub_group_reduce_max(sg_max);
+    if (lane == 0) slm_red[sg] = sg_max;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        const float rmax = sub_group_reduce_max(fmax(slm_red[lane], slm_red[lane + 16]));
+        if (lane == 0) slm_red[0] = rmax;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float rmax  = slm_red[0];
+    const float scale = fmax(rmax / 127.0f, 1e-12f);
+    const float inv_s = (rmax > 1e-12f) ? (127.0f / rmax) : 0.0f;
+
+    int sg_qsum = 0;
+    #pragma unroll
+    for (int it = 0; it < 5; ++it) {
+        const int blk = sg + it * 32;
+        if (blk < n_blk) {
+            const int k0 = blk * 128;
+            const ushort8 hv = h_cache[it];
+            uchar8 q_vec;
+            int gsum = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int q = clamp((int)rint((float)as_half(hv[j]) * inv_s), -127, 127);
+                q_vec[j] = (uchar)(char)q;
+                gsum += q;
+            }
+            intel_sub_group_block_write_uc8((global uchar*)(op + k0), q_vec);
+            sg_qsum += sub_group_reduce_add(gsum);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane == 0) slm_red[sg] = (float)sg_qsum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        const float tot = sub_group_reduce_add(slm_red[lane] + slm_red[lane + 16]);
+        if (lane == 0) {
+            Sx[m] = scale;
+            Xhat_sum[m] = scale * tot;
+        }
+    }
+}
+
 // 1.3 Routed MoE input rotation -> FP16 (supports both decode Perm==0 and sorted prefill Perm!=0)
 //     Grid: (K / 128, P, 1), Local: (16, 1, 1)
 __attribute__((intel_reqd_sub_group_size(16)))
