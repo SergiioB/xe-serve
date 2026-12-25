@@ -985,6 +985,8 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_gqa_splitkv_s1_bf16_m4 = nullptr;
     ze_kernel_handle_t k_gqa_splitkv_s1_q4_m4 = nullptr;
     ze_kernel_handle_t k_gqa_splitkv_s2 = nullptr;
+    ze_kernel_handle_t k_gqa_splitkv_s2_gate_exl3_rot = nullptr;
+    bool fuse_exl3_rot = true;
     // Fused multi-slot batch kernels (mod128)
     ze_kernel_handle_t k_qk_norm_rope_kv_batch_bf16 = nullptr;
     ze_kernel_handle_t k_qk_norm_rope_kv_qkvg_batch_bf16 = nullptr;
@@ -1347,6 +1349,8 @@ struct MuseGlimmerModel::Impl {
         k_gqa_splitkv_s1_bf16_m4     = rt->get_kernel(mod128, "mg_gqa_splitkv_s1_bf16_m4_d128");
         k_gqa_splitkv_s1_q4_m4       = rt->get_kernel(mod128, "mg_gqa_splitkv_s1_q4_m4_d128");
         k_gqa_splitkv_s2             = rt->get_kernel(mod128, "mg_gqa_splitkv_s2_bf16");
+        k_gqa_splitkv_s2_gate_exl3_rot = rt->try_get_kernel(mod128, "mg_gqa_splitkv_s2_gate_exl3_rot_sum_bf16");
+        fuse_exl3_rot                = !env_flag_on("XE_MG_NO_FUSE_EXL3_ROT");
         k_qk_norm_rope_kv_batch_bf16 = rt->get_kernel(mod128, "mg_qk_norm_rope_kv_batch_bf16");
         k_qk_norm_rope_kv_qkvg_batch_bf16 = rt->get_kernel(mod128, "mg_qk_norm_rope_kv_qkvg_batch_bf16");
         k_qk_norm_kv_q4_batch        = rt->get_kernel(mod128, "mg_qk_norm_kv_q4_global_batch");
@@ -1395,13 +1399,16 @@ struct MuseGlimmerModel::Impl {
         k_gqa_splitkv_xmx           = rt->try_get_kernel(mod256, "mg_gqa_splitkv_xmx_d128");
         k_df_bidir_attn_xmx         = rt->try_get_kernel(mod256, "mg_dflash_bidir_attn_xmx_d128");
         { const char* e = std::getenv("XE_MG_XMX_DRAFT_ATTN"); use_xmx_draft_attn = k_df_bidir_attn_xmx && !(e && e[0] == '0' && e[1] == 0); }
-        { const char* e = std::getenv("XE_MG_XMX_VERIFY_ATTN"); use_xmx_verify_attn = k_gqa_splitkv_xmx && !(e && e[0] == '0' && e[1] == 0); }
+        { const char* e = std::getenv("XE_MG_XMX_VERIFY_ATTN");
+          const bool want_xmx_verify = (slots > 1) ? (e && e[0] == '1' && e[1] == 0) : !(e && e[0] == '0' && e[1] == 0);
+          use_xmx_verify_attn = k_gqa_splitkv_xmx && want_xmx_verify; }
         k_gqa_prefill_q4_xmx        = rt->get_kernel(mod256, "mg_gqa_prefill_q4_xmx_d128");
         k_gqa_prefill_q4_xmx_r16    = rt->try_get_kernel(mod256, "mg_gqa_prefill_q4_xmx_r16_d128");
         k_gqa_splitkv_q4_xmx        = rt->try_get_kernel(mod256, "mg_gqa_splitkv_q4_xmx_d128");
         k_gqa_splitkv_q4_xmx_r16    = rt->try_get_kernel(mod256, "mg_gqa_splitkv_q4_xmx_r16_d128");
         { const char* e = std::getenv("XE_MG_XMX_VERIFY_ATTN");
-          use_xmx_verify_attn_q4 = k_gqa_splitkv_q4_xmx && k_gqa_splitkv_q4_xmx_r16 && !(e && e[0] == '0' && e[1] == 0); }
+          const bool want_xmx_verify = (slots > 1) ? (e && e[0] == '1' && e[1] == 0) : !(e && e[0] == '0' && e[1] == 0);
+          use_xmx_verify_attn_q4 = k_gqa_splitkv_q4_xmx && k_gqa_splitkv_q4_xmx_r16 && want_xmx_verify; }
 
         // Query SKU Xe-core count and L2 cache size for SKU-safe L2-strip sizing (B50..B70).
         ze_device_properties_t props{};
@@ -1607,7 +1614,7 @@ struct MuseGlimmerModel::Impl {
             d_q4_strip = rt->alloc_device(q4_strip_cap_bytes, 64);
         }
         if (!d_skv_m) {
-            skv_cap_rows = (slots > 1) ? std::max({kMaxVerify, slots, 32}) : kMaxVerify;
+            skv_cap_rows = (slots > 1) ? std::max({kMaxVerify, slots, kMaxBatchRows}) : kMaxVerify;
             const size_t skv_n = (size_t)skv_cap_rows * (size_t)hq_local * (size_t)kMaxSkvSplits;
             d_skv_m = rt->alloc_device(skv_n * sizeof(float));
             d_skv_l = rt->alloc_device(skv_n * sizeof(float));
@@ -1904,12 +1911,21 @@ struct MuseGlimmerModel::Impl {
 
     void launch_exl3_linear_bf16(const MuseLinear& lin, void* x, void* y, int M, bool allow_xmx) {
         const bool use_dec = (M <= 16) || !allow_xmx;
-        if (use_dec && lin.exl3_parts.size() == 1 && lin.exl3_parts[0].bits2 == 8 &&
+        if (use_dec && M <= kMaxBatchRows && lin.exl3_parts.size() == 1 &&
+            exl3_quad_kernel(exl3_sk, lin.exl3_parts[0].bits2) != nullptr) {
+            ensure_exl3_a_f16((size_t)M * (size_t)lin.exl3_parts[0].K * sizeof(uint16_t));
+            const Q4Exl3Part* p0 = &lin.exl3_parts[0];
+            void* o0 = y;
+            if (exl3_quad_launch(*rt, exl3_sk, 1, &p0, x, d_exl3_a_f16, exl3_a_f16_bytes, &o0, M, 1)) {
+                return;
+            }
+        }
+        if (use_dec && M <= 16 && lin.exl3_parts.size() == 1 && lin.exl3_parts[0].bits2 == 8 &&
             exl3_pair_b8_launch(*rt, exl3_sk, lin.exl3_parts[0], nullptr,
                                 x, d_exl3_a_f16, exl3_a_f16_bytes, y, nullptr, M, 1)) {
             return;
         }
-        if (use_dec && lin.exl3_parts.size() == 1 && lin.exl3_parts[0].bits2 == 10 &&
+        if (use_dec && M <= 16 && lin.exl3_parts.size() == 1 && lin.exl3_parts[0].bits2 == 10 &&
             exl3_b10_ha_launch(*rt, exl3_sk, lin.exl3_parts[0], nullptr,
                                x, d_exl3_a_f16, exl3_a_f16_bytes, y, nullptr, M, 1)) {
             return;
@@ -1937,8 +1953,15 @@ struct MuseGlimmerModel::Impl {
             rt->launch(k_exl3_in_f16, (uint32_t)(part.K / 128), (uint32_t)M, 1u, 16u, 1u, 1u,
                        x, part.suh, d_exl3_a_f16, M, part.K);
             if (use_dec) {
-                exl3_dense_dec_launch(*rt, exl3_sk, k_exl3_dense_dec[(size_t)slot], part.bits2,
-                                      d_exl3_a_f16, part.w_pack, part.svh, y, M, part.N, part.K, 1, false);
+                for (int r0 = 0; r0 < M; r0 += 16) {
+                    const int nm = std::min(16, M - r0);
+                    const uint8_t* a_ptr = static_cast<const uint8_t*>(d_exl3_a_f16) +
+                                           (size_t)r0 * (size_t)part.K * sizeof(uint16_t);
+                    uint8_t* y_ptr = static_cast<uint8_t*>(y) +
+                                     (size_t)r0 * (size_t)lin.N * sizeof(uint16_t);
+                    exl3_dense_dec_launch(*rt, exl3_sk, k_exl3_dense_dec[(size_t)slot], part.bits2,
+                                          a_ptr, part.w_pack, part.svh, y_ptr, nm, part.N, part.K, 1, false);
+                }
             } else {
                 // exl3_mul1_dense_pre_f16_b* tiles 128 output rows per WG with 128 work-items (8 SGs),
                 // matching gemma4/llama/qwen3_hybrid/deepseek_v41/inkling2.
@@ -2966,8 +2989,8 @@ struct MuseGlimmerModel::Impl {
                        d_res, layers[0].input_ln, d_h, M, D, cfg.rms_norm_eps, 1);
         }
 
-        // Target XMX gating: prefill (M > 16) uses L2-Strip XMX; verify (M <= 16) uses 1-launch 0-ULP XMX.
-        const bool target_allow_xmx = (M > 16) || (xmx_verify && M >= 5);
+        // Target XMX gating: prefill (M > 16) uses L2-Strip XMX; multi-span stays on bit-exact quad decode.
+        const bool target_allow_xmx = !multi_span && ((M > 16) || (xmx_verify && M >= 5));
         bool h_i8_valid = false; // tracks whether d_xi8/d_xsc/d_xgsum already hold quantized d_h
 
         for (size_t idx = 0; idx < layers.size(); ++idx) {
@@ -2997,42 +3020,67 @@ struct MuseGlimmerModel::Impl {
             } else {
                 const bool share_qkvg = (lw.q_proj.fmt == MuseQuantFormat::FRACTIONAL_Q4) && !use_xmx_bf16 &&
                                         !use_bf16_act && (D % 256) == 0;
-                const bool try_qg_pair = (M <= 16) && exl3_sk.pair_b8_enabled &&
-                                         lw.q_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
-                                         lw.gate_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
-                                         lw.q_proj.exl3_parts.size() == 1 &&
-                                         lw.gate_proj.exl3_parts.size() == 1 &&
-                                         lw.q_proj.exl3_parts[0].bits2 == 8 &&
-                                         lw.gate_proj.exl3_parts[0].bits2 == 8;
-                bool did_qg_pair = false;
-                if (try_qg_pair) {
-                    rt->ts_project(M, l, "qg_proj", [&] { return lw.q_proj.weight_bytes + lw.gate_proj.weight_bytes; }, [&] {
-                        did_qg_pair = exl3_pair_b8_launch(*rt, exl3_sk, lw.q_proj.exl3_parts[0], &lw.gate_proj.exl3_parts[0],
-                                                          d_h, d_exl3_a_f16, exl3_a_f16_bytes, d_q, d_gate, M, 1);
-                    });
-                }
-                if (share_qkvg && !h_i8_valid) {
-                    rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
-                               d_h, d_xi8, d_xsc, d_xgsum, M, D);
-                }
-                if (!did_qg_pair) {
-                    launch_linear_bf16(lw.q_proj,    d_h, d_q,    M, l, "q_proj",    share_qkvg, target_allow_xmx);
-                }
-                bool did_kv_pair = false;
-                if (M <= 16 && lw.k_proj.fmt == MuseQuantFormat::EXL3_MUL1 && lw.v_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                const bool use_exl3_dec_qkvg = (!target_allow_xmx || M <= 16) && M <= kMaxBatchRows && exl3_sk.quad_enabled;
+                bool did_qkvg_quad = false;
+                if (use_exl3_dec_qkvg &&
+                    lw.q_proj.fmt == MuseQuantFormat::EXL3_MUL1 && lw.gate_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                    lw.k_proj.fmt == MuseQuantFormat::EXL3_MUL1 && lw.v_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                    lw.q_proj.exl3_parts.size() == 1 && lw.gate_proj.exl3_parts.size() == 1 &&
                     lw.k_proj.exl3_parts.size() == 1 && lw.v_proj.exl3_parts.size() == 1 &&
-                    lw.k_proj.exl3_parts[0].bits2 == 8 && lw.v_proj.exl3_parts[0].bits2 == 8) {
-                    rt->ts_project(M, l, "kv_proj", [&] { return lw.k_proj.weight_bytes + lw.v_proj.weight_bytes; }, [&] {
-                        did_kv_pair = exl3_pair_kv_sk_b8_launch(*rt, exl3_sk, lw.k_proj.exl3_parts[0], lw.v_proj.exl3_parts[0],
-                                                                d_h, d_k, d_v, M, 1);
+                    exl3_quad_kernel(exl3_sk, lw.q_proj.exl3_parts[0].bits2) != nullptr &&
+                    lw.gate_proj.exl3_parts[0].bits2 == lw.q_proj.exl3_parts[0].bits2 &&
+                    lw.k_proj.exl3_parts[0].bits2 == lw.q_proj.exl3_parts[0].bits2 &&
+                    lw.v_proj.exl3_parts[0].bits2 == lw.q_proj.exl3_parts[0].bits2) {
+                    ensure_exl3_a_f16(4u * (size_t)M * (size_t)D * sizeof(uint16_t));
+                    const Q4Exl3Part* ps[4] = {&lw.q_proj.exl3_parts[0], &lw.gate_proj.exl3_parts[0],
+                                               &lw.k_proj.exl3_parts[0], &lw.v_proj.exl3_parts[0]};
+                    void* os[4] = {d_q, d_gate, d_k, d_v};
+                    rt->ts_project(M, l, "qkvg_quad", [&] {
+                        return lw.q_proj.weight_bytes + lw.gate_proj.weight_bytes +
+                               lw.k_proj.weight_bytes + lw.v_proj.weight_bytes;
+                    }, [&] {
+                        did_qkvg_quad = exl3_quad_launch(*rt, exl3_sk, 4, ps, d_h,
+                                                         d_exl3_a_f16, exl3_a_f16_bytes, os, M, 1);
                     });
                 }
-                if (!did_kv_pair) {
-                    launch_linear_bf16(lw.k_proj,    d_h, d_k,    M, l, "k_proj",    share_qkvg, target_allow_xmx);
-                    launch_linear_bf16(lw.v_proj,    d_h, d_v,    M, l, "v_proj",    share_qkvg, target_allow_xmx);
-                }
-                if (!did_qg_pair) {
-                    launch_linear_bf16(lw.gate_proj, d_h, d_gate, M, l, "gate_proj", share_qkvg, target_allow_xmx);
+                if (!did_qkvg_quad) {
+                    const bool try_qg_pair = (M <= 16) && exl3_sk.pair_b8_enabled &&
+                                             lw.q_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                                             lw.gate_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                                             lw.q_proj.exl3_parts.size() == 1 &&
+                                             lw.gate_proj.exl3_parts.size() == 1 &&
+                                             lw.q_proj.exl3_parts[0].bits2 == 8 &&
+                                             lw.gate_proj.exl3_parts[0].bits2 == 8;
+                    bool did_qg_pair = false;
+                    if (try_qg_pair) {
+                        rt->ts_project(M, l, "qg_proj", [&] { return lw.q_proj.weight_bytes + lw.gate_proj.weight_bytes; }, [&] {
+                            did_qg_pair = exl3_pair_b8_launch(*rt, exl3_sk, lw.q_proj.exl3_parts[0], &lw.gate_proj.exl3_parts[0],
+                                                              d_h, d_exl3_a_f16, exl3_a_f16_bytes, d_q, d_gate, M, 1);
+                        });
+                    }
+                    if (share_qkvg && !h_i8_valid) {
+                        rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
+                                   d_h, d_xi8, d_xsc, d_xgsum, M, D);
+                    }
+                    if (!did_qg_pair) {
+                        launch_linear_bf16(lw.q_proj,    d_h, d_q,    M, l, "q_proj",    share_qkvg, target_allow_xmx);
+                    }
+                    bool did_kv_pair = false;
+                    if (M <= 16 && lw.k_proj.fmt == MuseQuantFormat::EXL3_MUL1 && lw.v_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                        lw.k_proj.exl3_parts.size() == 1 && lw.v_proj.exl3_parts.size() == 1 &&
+                        lw.k_proj.exl3_parts[0].bits2 == 8 && lw.v_proj.exl3_parts[0].bits2 == 8) {
+                        rt->ts_project(M, l, "kv_proj", [&] { return lw.k_proj.weight_bytes + lw.v_proj.weight_bytes; }, [&] {
+                            did_kv_pair = exl3_pair_kv_sk_b8_launch(*rt, exl3_sk, lw.k_proj.exl3_parts[0], lw.v_proj.exl3_parts[0],
+                                                                    d_h, d_k, d_v, M, 1);
+                        });
+                    }
+                    if (!did_kv_pair) {
+                        launch_linear_bf16(lw.k_proj,    d_h, d_k,    M, l, "k_proj",    share_qkvg, target_allow_xmx);
+                        launch_linear_bf16(lw.v_proj,    d_h, d_v,    M, l, "v_proj",    share_qkvg, target_allow_xmx);
+                    }
+                    if (!did_qg_pair) {
+                        launch_linear_bf16(lw.gate_proj, d_h, d_gate, M, l, "gate_proj", share_qkvg, target_allow_xmx);
+                    }
                 }
                 if (lw.lora_scale != 0.0f) {
                     const int kv_dim = hkv_local * HD;
@@ -3049,6 +3097,14 @@ struct MuseGlimmerModel::Impl {
             //      - Single-span (slots == 1 or single-slot prefill_batch): direct slot-offset kernels.
             const int swa_win = lw.is_global ? 0 : cfg.sliding_window;
             const int n_splits = lw.is_global ? 32 : 16; // fixed per layer type -> 0-ULP M-invariant (ndiff = 0)!
+            const bool has_o_lora = (lw.lora_scale != 0.0f && lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::OProj)].active());
+            const bool fuse_o_rot = fuse_exl3_rot && !lw.fused_qkvg && !has_o_lora &&
+                                    (multi_span || M <= kMaxVerify) && M <= kMaxBatchRows &&
+                                    k_gqa_splitkv_s2_gate_exl3_rot != nullptr && exl3_sk.quad_enabled &&
+                                    lw.o_proj.fmt == MuseQuantFormat::EXL3_MUL1 && lw.o_proj.exl3_parts.size() == 1 &&
+                                    exl3_quad_kernel(exl3_sk, lw.o_proj.exl3_parts[0].bits2) != nullptr &&
+                                    lw.o_proj.K == hq_local * HD &&
+                                    ((lw.o_proj.N / 128) * ((M + 15) / 16) >= 32);
             if (zc && lw.is_global) {
                 const int gl = lw.global_idx;
                 void* dummy_i32 = d_slot_ids ? d_slot_ids : d_tok_ids;
@@ -3069,8 +3125,10 @@ struct MuseGlimmerModel::Impl {
                     rt->launch(zc->k_s1, (uint32_t)hkv_local, (uint32_t)n_splits, (uint32_t)M, 256, 1, 1,
                                d_q, blk_tbl, d_slot_ids, d_pos_ids, d_skv_m, d_skv_l, d_skv_o,
                                M, hq_local, hkv_local, zc->max_blocks, 1, 0, attn_scale, n_splits);
-                    rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)M, 1, 16, 1, 1,
-                               d_skv_m, d_skv_l, d_skv_o, d_attn_o, M, hq_local, n_splits);
+                    if (!fuse_o_rot) {
+                        rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)M, 1, 16, 1, 1,
+                                   d_skv_m, d_skv_l, d_skv_o, d_attn_o, M, hq_local, n_splits);
+                    }
                 } else {
                     const Span& sp = spans[0];
                     if (gl == 0) zc->prepare_slot_write(sp.slot, sp.position, sp.position + M);
@@ -3090,8 +3148,10 @@ struct MuseGlimmerModel::Impl {
                         rt->launch(zc->k_s1, (uint32_t)hkv_local, (uint32_t)n_splits, (uint32_t)M, 256, 1, 1,
                                    d_q, slot_blks, dummy_i32, dummy_pos, d_skv_m, d_skv_l, d_skv_o,
                                    M, hq_local, hkv_local, zc->max_blocks, 0, sp.position, attn_scale, n_splits);
-                        rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)M, 1, 16, 1, 1,
-                                   d_skv_m, d_skv_l, d_skv_o, d_attn_o, M, hq_local, n_splits);
+                        if (!fuse_o_rot) {
+                            rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)M, 1, 16, 1, 1,
+                                       d_skv_m, d_skv_l, d_skv_o, d_attn_o, M, hq_local, n_splits);
+                        }
                     } else {
                         rt->launch(zc->k_pre_xmx, ceil_div_u32(M, 8), (uint32_t)hkv_local, 1, 256, 1, 1,
                                    d_q, slot_blks, d_attn_o, M, hq_local, hkv_local, sp.position, attn_scale);
@@ -3141,8 +3201,10 @@ struct MuseGlimmerModel::Impl {
                                M, hq_local, hkv_local,
                                (uint64_t)lw.kv_slot_elems, lw.ring_cap, swa_win, attn_scale, n_splits);
                 }
-                rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)M, 1, 16, 1, 1,
-                           d_skv_m, d_skv_l, d_skv_o, d_attn_o, M, hq_local, n_splits);
+                if (!fuse_o_rot) {
+                    rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)M, 1, 16, 1, 1,
+                               d_skv_m, d_skv_l, d_skv_o, d_attn_o, M, hq_local, n_splits);
+                }
             } else {
                 const Span& sp = spans[0];
                 const int sp_pos = sp.position;
@@ -3187,20 +3249,26 @@ struct MuseGlimmerModel::Impl {
                                    (uint32_t)hkv_local, (uint32_t)n_splits, r16 ? 512u : 256u, 1, 1,
                                    d_q, kc, ks, ko, vc, vs, vo,
                                    d_skv_m, d_skv_l, d_skv_o, M, hq_local, hkv_local, sp_pos, attn_scale, n_splits);
-                        rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)M, 1, 16, 1, 1,
-                                   d_skv_m, d_skv_l, d_skv_o, d_attn_o, M, hq_local, n_splits);
+                        if (!fuse_o_rot) {
+                            rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)M, 1, 16, 1, 1,
+                                       d_skv_m, d_skv_l, d_skv_o, d_attn_o, M, hq_local, n_splits);
+                        }
                     } else if (M == 1) {
                         rt->launch(k_gqa_splitkv_s1_q4, (uint32_t)hkv_local, (uint32_t)n_splits, 1u, 256, 1, 1,
                                    d_q, kc, ks, ko, vc, vs, vo,
                                    d_skv_m, d_skv_l, d_skv_o, 1, hq_local, hkv_local, sp_pos, attn_scale, n_splits);
-                        rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, 1u, 1, 16, 1, 1,
-                                   d_skv_m, d_skv_l, d_skv_o, d_attn_o, 1, hq_local, n_splits);
+                        if (!fuse_o_rot) {
+                            rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, 1u, 1, 16, 1, 1,
+                                       d_skv_m, d_skv_l, d_skv_o, d_attn_o, 1, hq_local, n_splits);
+                        }
                     } else if (M <= kMaxVerify) {
                         rt->launch(k_gqa_splitkv_s1_q4_m4, (uint32_t)hkv_local, (uint32_t)n_splits, ceil_div_u32(M, 4), 256, 1, 1,
                                    d_q, kc, ks, ko, vc, vs, vo,
                                    d_skv_m, d_skv_l, d_skv_o, M, hq_local, hkv_local, sp_pos, attn_scale, n_splits);
-                        rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)M, 1, 16, 1, 1,
-                                   d_skv_m, d_skv_l, d_skv_o, d_attn_o, M, hq_local, n_splits);
+                        if (!fuse_o_rot) {
+                            rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)M, 1, 16, 1, 1,
+                                       d_skv_m, d_skv_l, d_skv_o, d_attn_o, M, hq_local, n_splits);
+                        }
                     } else {
                         const bool r16 = k_gqa_prefill_q4_xmx_r16 != nullptr;
                         rt->launch(r16 ? k_gqa_prefill_q4_xmx_r16 : k_gqa_prefill_q4_xmx, ceil_div_u32(M, r16 ? 16 : 8),
@@ -3212,20 +3280,26 @@ struct MuseGlimmerModel::Impl {
                     rt->launch(k_gqa_splitkv_xmx, ceil_div_u32(M, 8), (uint32_t)hkv_local, (uint32_t)n_splits, 256, 1, 1,
                                d_q, kc, vc, d_skv_m, d_skv_l, d_skv_o,
                                M, hq_local, hkv_local, sp_pos, lw.ring_cap, swa_win, attn_scale, n_splits);
-                    rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)M, 1, 16, 1, 1,
-                               d_skv_m, d_skv_l, d_skv_o, d_attn_o, M, hq_local, n_splits);
+                    if (!fuse_o_rot) {
+                        rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)M, 1, 16, 1, 1,
+                                   d_skv_m, d_skv_l, d_skv_o, d_attn_o, M, hq_local, n_splits);
+                    }
                 } else if (M == 1) {
                     rt->launch(k_gqa_splitkv_s1_bf16, (uint32_t)hkv_local, (uint32_t)n_splits, 1u, 256, 1, 1,
                                d_q, kc, vc, d_skv_m, d_skv_l, d_skv_o,
                                1, hq_local, hkv_local, sp_pos, lw.ring_cap, swa_win, attn_scale, n_splits);
-                    rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, 1u, 1, 16, 1, 1,
-                               d_skv_m, d_skv_l, d_skv_o, d_attn_o, 1, hq_local, n_splits);
+                    if (!fuse_o_rot) {
+                        rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, 1u, 1, 16, 1, 1,
+                                   d_skv_m, d_skv_l, d_skv_o, d_attn_o, 1, hq_local, n_splits);
+                    }
                 } else if (M <= kMaxVerify) {
                     rt->launch(k_gqa_splitkv_s1_bf16_m4, (uint32_t)hkv_local, (uint32_t)n_splits, ceil_div_u32(M, 4), 256, 1, 1,
                                d_q, kc, vc, d_skv_m, d_skv_l, d_skv_o,
                                M, hq_local, hkv_local, sp_pos, lw.ring_cap, swa_win, attn_scale, n_splits);
-                    rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)M, 1, 16, 1, 1,
-                               d_skv_m, d_skv_l, d_skv_o, d_attn_o, M, hq_local, n_splits);
+                    if (!fuse_o_rot) {
+                        rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)M, 1, 16, 1, 1,
+                                   d_skv_m, d_skv_l, d_skv_o, d_attn_o, M, hq_local, n_splits);
+                    }
                 } else {
                     rt->launch(k_gqa_prefill_xmx, ceil_div_u32(M, 8), (uint32_t)hkv_local, 1, 256, 1, 1,
                                d_q, kc, vc, d_attn_o,
@@ -3233,15 +3307,31 @@ struct MuseGlimmerModel::Impl {
                 }
             }
             // 4. Sigmoid output gate + o_proj + optional TP2 AllReduce
-            if (lw.fused_qkvg) {
-                rt->launch(k_attn_sigmoid_gate_strided, ceil_div_u32(q_dim, 2048), (uint32_t)M, 1, 256, 1, 1,
-                           d_attn_o, d_qkvg, M, q_dim, gate_off, qkvg_stride);
+            if (fuse_o_rot) {
+                ensure_exl3_a_f16((size_t)M * (size_t)lw.o_proj.K * sizeof(uint16_t));
+                const Q4Exl3Part* o_p = &lw.o_proj.exl3_parts[0];
+                void* o_out = d_sub_out;
+                rt->launch(k_gqa_splitkv_s2_gate_exl3_rot, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
+                           d_skv_m, d_skv_l, d_skv_o, d_gate, o_p->suh,
+                           d_exl3_a_f16, exl3_sk.pair_asum, M, hq_local, n_splits, 1);
+                rt->ts_project(M, l, "o_proj", [&] { return lw.o_proj.weight_bytes; }, [&] {
+                    if (!exl3_quad_launch(*rt, exl3_sk, 1, &o_p, d_attn_o,
+                                          d_exl3_a_f16, exl3_a_f16_bytes, &o_out, M, 1,
+                                          /*skip_rot=*/true, /*override_n_part=*/1)) {
+                        throw std::runtime_error("MuseGlimmer: fail-closed exl3_quad_launch failed for fused o_proj");
+                    }
+                });
             } else {
-                const int q_elems = M * q_dim;
-                rt->launch(k_attn_sigmoid_gate, ceil_div_u32(q_elems, 256), 1, 1, 256, 1, 1,
-                           d_attn_o, d_gate, q_elems);
+                if (lw.fused_qkvg) {
+                    rt->launch(k_attn_sigmoid_gate_strided, ceil_div_u32(q_dim, 2048), (uint32_t)M, 1, 256, 1, 1,
+                               d_attn_o, d_qkvg, M, q_dim, gate_off, qkvg_stride);
+                } else {
+                    const int q_elems = M * q_dim;
+                    rt->launch(k_attn_sigmoid_gate, ceil_div_u32(q_elems, 256), 1, 1, 256, 1, 1,
+                               d_attn_o, d_gate, q_elems);
+                }
+                launch_linear_bf16(lw.o_proj, d_attn_o, d_sub_out, M, l, "o_proj", false, target_allow_xmx);
             }
-            launch_linear_bf16(lw.o_proj, d_attn_o, d_sub_out, M, l, "o_proj", false, target_allow_xmx);
             if (lw.lora_scale != 0.0f) {
                 launch_lora_apply(lw.lora[(size_t)muse_lora_module_index(MuseLoraModule::OProj)], d_attn_o, d_sub_out, M, D, 0, lw.lora_scale);
             }
@@ -3291,15 +3381,28 @@ struct MuseGlimmerModel::Impl {
                     launch_linear_bf16(lw.mlp_down, d_mlp_act, d_sub_out, M, l, "mlp_down", false, target_allow_xmx);
                 }
             } else {
-                const bool try_gu_pair = (M <= 16) && exl3_sk.pair_b8_enabled &&
-                                         lw.mlp_gate.fmt == MuseQuantFormat::EXL3_MUL1 &&
-                                         lw.mlp_up.fmt == MuseQuantFormat::EXL3_MUL1 &&
-                                         lw.mlp_gate.exl3_parts.size() == 1 &&
-                                         lw.mlp_up.exl3_parts.size() == 1 &&
-                                         lw.mlp_gate.exl3_parts[0].bits2 == 8 &&
-                                         lw.mlp_up.exl3_parts[0].bits2 == 8;
+                const bool use_exl3_dec_gu = (!target_allow_xmx || M <= 16) && M <= kMaxBatchRows && exl3_sk.quad_enabled;
                 bool did_gu_pair = false;
-                if (try_gu_pair) {
+                if (use_exl3_dec_gu &&
+                    lw.mlp_gate.fmt == MuseQuantFormat::EXL3_MUL1 && lw.mlp_up.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                    lw.mlp_gate.exl3_parts.size() == 1 && lw.mlp_up.exl3_parts.size() == 1 &&
+                    exl3_quad_kernel(exl3_sk, lw.mlp_gate.exl3_parts[0].bits2) != nullptr &&
+                    lw.mlp_up.exl3_parts[0].bits2 == lw.mlp_gate.exl3_parts[0].bits2) {
+                    ensure_exl3_a_f16(2u * (size_t)M * (size_t)D * sizeof(uint16_t));
+                    const Q4Exl3Part* ps[2] = {&lw.mlp_gate.exl3_parts[0], &lw.mlp_up.exl3_parts[0]};
+                    void* os[2] = {d_mlp_g, d_mlp_u};
+                    rt->ts_project(M, l, "mlp_gu", [&] { return lw.mlp_gate.weight_bytes + lw.mlp_up.weight_bytes; }, [&] {
+                        did_gu_pair = exl3_quad_launch(*rt, exl3_sk, 2, ps, d_h,
+                                                       d_exl3_a_f16, exl3_a_f16_bytes, os, M, 1);
+                    });
+                }
+                if (!did_gu_pair && (M <= 16) && exl3_sk.pair_b8_enabled &&
+                    lw.mlp_gate.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                    lw.mlp_up.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                    lw.mlp_gate.exl3_parts.size() == 1 &&
+                    lw.mlp_up.exl3_parts.size() == 1 &&
+                    lw.mlp_gate.exl3_parts[0].bits2 == 8 &&
+                    lw.mlp_up.exl3_parts[0].bits2 == 8) {
                     rt->ts_project(M, l, "mlp_gu", [&] { return lw.mlp_gate.weight_bytes + lw.mlp_up.weight_bytes; }, [&] {
                         did_gu_pair = exl3_pair_b8_launch(*rt, exl3_sk, lw.mlp_gate.exl3_parts[0], &lw.mlp_up.exl3_parts[0],
                                                           d_h, d_exl3_a_f16, exl3_a_f16_bytes, d_mlp_g, d_mlp_u, M, 1);
@@ -3353,7 +3456,18 @@ struct MuseGlimmerModel::Impl {
                     });
                 } else {
                     bool did_silu_down = false;
-                    if (!has_down_lora && M <= 16 && lw.mlp_down.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                    if (!has_down_lora && (!target_allow_xmx || M <= 16) && M <= kMaxBatchRows &&
+                        exl3_sk.quad_enabled && lw.mlp_down.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                        lw.mlp_down.exl3_parts.size() == 1 &&
+                        exl3_quad_kernel(exl3_sk, lw.mlp_down.exl3_parts[0].bits2) != nullptr) {
+                        ensure_exl3_a_f16((size_t)M * (size_t)inter_local * sizeof(uint16_t));
+                        rt->ts_project(M, l, "mlp_down", [&] { return lw.mlp_down.weight_bytes; }, [&] {
+                            did_silu_down = exl3_quad_silu_down_launch(*rt, exl3_sk, lw.mlp_down.exl3_parts[0],
+                                                                       d_mlp_g, d_mlp_u, d_exl3_a_f16, exl3_a_f16_bytes,
+                                                                       d_sub_out, M, 1);
+                        });
+                    }
+                    if (!did_silu_down && !has_down_lora && M <= 16 && lw.mlp_down.fmt == MuseQuantFormat::EXL3_MUL1 &&
                         lw.mlp_down.exl3_parts.size() == 1 && lw.mlp_down.exl3_parts[0].bits2 == 8) {
                         rt->ts_project(M, l, "mlp_down", [&] { return lw.mlp_down.weight_bytes; }, [&] {
                             did_silu_down = exl3_silu_down_b8_launch(*rt, exl3_sk, lw.mlp_down.exl3_parts[0],
@@ -3719,15 +3833,31 @@ struct MuseGlimmerModel::Impl {
             }
 
             if (!dl.fused_qkv) {
-                const bool use_i8 = (dl.q_proj.fmt == MuseQuantFormat::FRACTIONAL_Q4) && !use_xmx_bf16 &&
-                                    !use_bf16_act && (D % 256) == 0;
-                if (use_i8) {
-                    rt->launch(k_act_quant_i8, (uint32_t)B, 1, 1, 256, 1, 1,
-                               attn_in, d_xi8, d_xsc, d_xgsum, B, D);
+                bool did_df_qkv = false;
+                if (B <= kMaxBatchRows && exl3_sk.quad_enabled &&
+                    dl.q_proj.fmt == MuseQuantFormat::EXL3_MUL1 && dl.k_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                    dl.v_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                    dl.q_proj.exl3_parts.size() == 1 && dl.k_proj.exl3_parts.size() == 1 && dl.v_proj.exl3_parts.size() == 1 &&
+                    exl3_quad_kernel(exl3_sk, dl.q_proj.exl3_parts[0].bits2) != nullptr &&
+                    dl.k_proj.exl3_parts[0].bits2 == dl.q_proj.exl3_parts[0].bits2 &&
+                    dl.v_proj.exl3_parts[0].bits2 == dl.q_proj.exl3_parts[0].bits2) {
+                    ensure_exl3_a_f16(3u * (size_t)B * (size_t)D * sizeof(uint16_t));
+                    const Q4Exl3Part* ps[3] = {&dl.q_proj.exl3_parts[0], &dl.k_proj.exl3_parts[0], &dl.v_proj.exl3_parts[0]};
+                    void* os[3] = {df.d_q, df.d_k, df.d_v};
+                    did_df_qkv = exl3_quad_launch(*rt, exl3_sk, 3, ps, attn_in,
+                                                  d_exl3_a_f16, exl3_a_f16_bytes, os, B, 1);
                 }
-                launch_linear_bf16(dl.q_proj, attn_in, df.d_q, B, -1, "df_q", use_i8);
-                launch_linear_bf16(dl.k_proj, attn_in, df.d_k, B, -1, "df_k", use_i8);
-                launch_linear_bf16(dl.v_proj, attn_in, df.d_v, B, -1, "df_v", use_i8);
+                if (!did_df_qkv) {
+                    const bool use_i8 = (dl.q_proj.fmt == MuseQuantFormat::FRACTIONAL_Q4) && !use_xmx_bf16 &&
+                                        !use_bf16_act && (D % 256) == 0;
+                    if (use_i8) {
+                        rt->launch(k_act_quant_i8, (uint32_t)B, 1, 1, 256, 1, 1,
+                                   attn_in, d_xi8, d_xsc, d_xgsum, B, D);
+                    }
+                    launch_linear_bf16(dl.q_proj, attn_in, df.d_q, B, -1, "df_q", use_i8);
+                    launch_linear_bf16(dl.k_proj, attn_in, df.d_k, B, -1, "df_k", use_i8);
+                    launch_linear_bf16(dl.v_proj, attn_in, df.d_v, B, -1, "df_v", use_i8);
+                }
             } else {
                 const int Q = Hq * HD;
                 const int KV = Hkv * HD;
@@ -3740,6 +3870,13 @@ struct MuseGlimmerModel::Impl {
                            static_cast<const uint8_t*>(df.d_qkv) + (size_t)(Q + KV) * 2, (size_t)QKV * 2, (size_t)KV * 2, (size_t)B);
             }
 
+            const bool df_fuse_o_rot = fuse_exl3_rot && (jobs.size() == 1) && (B <= kMaxBatchRows) &&
+                                       k_gqa_splitkv_s2_gate_exl3_rot != nullptr && exl3_sk.quad_enabled &&
+                                       dl.o_proj.fmt == MuseQuantFormat::EXL3_MUL1 && dl.o_proj.exl3_parts.size() == 1 &&
+                                       exl3_quad_kernel(exl3_sk, dl.o_proj.exl3_parts[0].bits2) != nullptr &&
+                                       dl.o_proj.K == Hq * HD &&
+                                       ((dl.o_proj.N / 128) * ((B + 15) / 16) >= 32);
+            int df_splits_last = 4;
             size_t offset = 0;
             for (const auto& job : jobs) {
                 const int B = job.span.rows;
@@ -3758,6 +3895,7 @@ struct MuseGlimmerModel::Impl {
 
                 const int tot_keys = ctx_len + B;
                 const int df_splits = (tot_keys >= 4096) ? 32 : ((tot_keys >= 512) ? 16 : 4);
+                df_splits_last = df_splits;
                 if (use_xmx_draft_attn && B <= 16 && (Hq / Hkv) * ((B + 7) / 8) <= 16) {
                     rt->launch(k_df_bidir_attn_xmx, (uint32_t)Hkv, (uint32_t)df_splits, 1u, 256, 1, 1,
                                q, ring(dl.k_cache, job.span.slot), ring(dl.v_cache, job.span.slot), keys, values,
@@ -3768,12 +3906,28 @@ struct MuseGlimmerModel::Impl {
                            q, ring(dl.k_cache, job.span.slot), ring(dl.v_cache, job.span.slot), keys, values,
                            df.d_skv_m, df.d_skv_l, df.d_skv_o,
                            B, ctx_len, df.ring_cap, ctx_start, Hq, Hkv, attn_scale, df_splits);
-                rt->launch(k_gqa_splitkv_s2, (uint32_t)Hq, (uint32_t)B, 1, 16, 1, 1,
-                           df.d_skv_m, df.d_skv_l, df.d_skv_o, attn, B, Hq, df_splits);
+                if (!df_fuse_o_rot) {
+                    rt->launch(k_gqa_splitkv_s2, (uint32_t)Hq, (uint32_t)B, 1, 16, 1, 1,
+                               df.d_skv_m, df.d_skv_l, df.d_skv_o, attn, B, Hq, df_splits);
+                }
 
             }
 
-            launch_linear_bf16(dl.o_proj, df.d_attn_o, df.d_o, B, -1, "df_o", false);
+            if (df_fuse_o_rot) {
+                ensure_exl3_a_f16((size_t)B * (size_t)dl.o_proj.K * sizeof(uint16_t));
+                const Q4Exl3Part* dfo_p = &dl.o_proj.exl3_parts[0];
+                void* dfo_o = df.d_o;
+                rt->launch(k_gqa_splitkv_s2_gate_exl3_rot, (uint32_t)B, 1u, 1u, 256u, 1u, 1u,
+                           df.d_skv_m, df.d_skv_l, df.d_skv_o, df.d_attn_o, dfo_p->suh,
+                           d_exl3_a_f16, exl3_sk.pair_asum, B, Hq, df_splits_last, 0);
+                if (!exl3_quad_launch(*rt, exl3_sk, 1, &dfo_p, df.d_attn_o,
+                                      d_exl3_a_f16, exl3_a_f16_bytes, &dfo_o, B, 1,
+                                      /*skip_rot=*/true, /*override_n_part=*/1)) {
+                    throw std::runtime_error("MuseDFlash: fail-closed exl3_quad_launch failed for fused df_o");
+                }
+            } else {
+                launch_linear_bf16(dl.o_proj, df.d_attn_o, df.d_o, B, -1, "df_o", false);
+            }
             if (df.tp_size > 1) tp2_allreduce_inplace(df.d_o, B, D);
 
             void* attn_res = df.d_o;
@@ -3818,7 +3972,18 @@ struct MuseGlimmerModel::Impl {
                                mlp_in, d_xi8, d_xsc, d_xgsum, B, D);
                 }
                 bool did_df_gu = false;
-                if (B <= 16 && dl.mlp_gate.fmt == MuseQuantFormat::EXL3_MUL1 && dl.mlp_up.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                if (B <= kMaxBatchRows && exl3_sk.quad_enabled &&
+                    dl.mlp_gate.fmt == MuseQuantFormat::EXL3_MUL1 && dl.mlp_up.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                    dl.mlp_gate.exl3_parts.size() == 1 && dl.mlp_up.exl3_parts.size() == 1 &&
+                    exl3_quad_kernel(exl3_sk, dl.mlp_gate.exl3_parts[0].bits2) != nullptr &&
+                    dl.mlp_up.exl3_parts[0].bits2 == dl.mlp_gate.exl3_parts[0].bits2) {
+                    ensure_exl3_a_f16(2u * (size_t)B * (size_t)D * sizeof(uint16_t));
+                    const Q4Exl3Part* ps[2] = {&dl.mlp_gate.exl3_parts[0], &dl.mlp_up.exl3_parts[0]};
+                    void* os[2] = {df.d_mlp_g, df.d_mlp_u};
+                    did_df_gu = exl3_quad_launch(*rt, exl3_sk, 2, ps, mlp_in,
+                                                 d_exl3_a_f16, exl3_a_f16_bytes, os, B, 1);
+                }
+                if (!did_df_gu && B <= 16 && dl.mlp_gate.fmt == MuseQuantFormat::EXL3_MUL1 && dl.mlp_up.fmt == MuseQuantFormat::EXL3_MUL1 &&
                     dl.mlp_gate.exl3_parts.size() == 1 && dl.mlp_up.exl3_parts.size() == 1 &&
                     dl.mlp_gate.exl3_parts[0].bits2 == 10 && dl.mlp_up.exl3_parts[0].bits2 == 10) {
                     did_df_gu = exl3_b10_ha_launch(*rt, exl3_sk, dl.mlp_gate.exl3_parts[0], &dl.mlp_up.exl3_parts[0],
@@ -3828,9 +3993,20 @@ struct MuseGlimmerModel::Impl {
                     launch_linear_bf16(dl.mlp_gate, mlp_in, df.d_mlp_g, B, -1, "df_mlp_g", use_i8);
                     launch_linear_bf16(dl.mlp_up,   mlp_in, df.d_mlp_u, B, -1, "df_mlp_u", use_i8);
                 }
-                rt->launch(k_silu_mul, ceil_div_u32(B * I, 2048), 1, 1, 256, 1, 1,
-                           df.d_mlp_g, df.d_mlp_u, df.d_mlp_act, B * I);
-                launch_linear_bf16(dl.mlp_down, df.d_mlp_act, df.d_mlp_out, B, -1, "df_mlp_down", false);
+                bool did_df_down = false;
+                if (B <= kMaxBatchRows && exl3_sk.quad_enabled &&
+                    dl.mlp_down.fmt == MuseQuantFormat::EXL3_MUL1 && dl.mlp_down.exl3_parts.size() == 1 &&
+                    exl3_quad_kernel(exl3_sk, dl.mlp_down.exl3_parts[0].bits2) != nullptr) {
+                    ensure_exl3_a_f16((size_t)B * (size_t)I * sizeof(uint16_t));
+                    did_df_down = exl3_quad_silu_down_launch(*rt, exl3_sk, dl.mlp_down.exl3_parts[0],
+                                                             df.d_mlp_g, df.d_mlp_u, d_exl3_a_f16, exl3_a_f16_bytes,
+                                                             df.d_mlp_out, B, 1);
+                }
+                if (!did_df_down) {
+                    rt->launch(k_silu_mul, ceil_div_u32(B * I, 2048), 1, 1, 256, 1, 1,
+                               df.d_mlp_g, df.d_mlp_u, df.d_mlp_act, B * I);
+                    launch_linear_bf16(dl.mlp_down, df.d_mlp_act, df.d_mlp_out, B, -1, "df_mlp_down", false);
+                }
             }
 
             if (df.tp_size > 1) tp2_allreduce_inplace(df.d_mlp_out, B, D);

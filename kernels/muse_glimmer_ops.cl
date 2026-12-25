@@ -4681,6 +4681,139 @@ kernel void mg_logit_scale_softcap_f32(
 }
 
 // ============================================================================================================
+// Fused EXL3 M=1..64 Input Rotation + Hoisted Asum Producer (128-GRF, 0 B spill, 0-ULP bit-exact!)
+// Writes Asum[(long)m * 64 + 0] = tot to match EXL3_ASUM_PART_STRIDE == 64 in exl3_quad_dec_b{6,8,10}.
+// ============================================================================================================
+
+inline float mg_exl3_fwht16_lane(float x, const int lane) {
+    #pragma unroll
+    for (int s = 1; s < 16; s <<= 1) {
+        const float p = sub_group_shuffle_xor(x, s);
+        x = (lane & s) ? (p - x) : (x + p);
+    }
+    return x;
+}
+
+inline void mg_exl3_fwht128_sg16(float v[8], const int lane) {
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) v[j] = mg_exl3_fwht16_lane(v[j], lane);
+    #pragma unroll
+    for (int j = 0; j < 8; j += 2) {
+        const float a = v[j], b = v[j + 1];
+        v[j] = a + b; v[j + 1] = a - b;
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; j += 4) {
+        const float a0 = v[j], a1 = v[j + 1], b0 = v[j + 2], b1 = v[j + 3];
+        v[j] = a0 + b0; v[j + 2] = a0 - b0;
+        v[j + 1] = a1 + b1; v[j + 3] = a1 - b1;
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float a = v[j], b = v[j + 4];
+        v[j]     = (a + b) * 0.08838834764831845f;
+        v[j + 4] = (a - b) * 0.08838834764831845f;
+    }
+}
+
+// Fuses mg_gqa_splitkv_s2_bf16 + optional mg_attn_sigmoid_gate_bf16 + exl3_quad_rot_asum_mwg (1-way o_proj, n_part=1).
+// Eliminates d_attn_o VRAM write/read and collapses 3 launches -> 1 per layer (also serves DFlash with has_gate=0).
+// Grid: (M, 1, 1), Local: (256, 1, 1)
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_gqa_splitkv_s2_gate_exl3_rot_sum_bf16(
+    const global float*  restrict part_m,
+    const global float*  restrict part_l,
+    const global float*  restrict part_o,
+    const global ushort* restrict gate,
+    const global half*   restrict Suh,
+    global half*         restrict Out_f16,
+    global float*        restrict Asum,
+    const int M, const int H_q, const int n_splits, const int has_gate
+) {
+    local ushort slm_h[16][128];
+    local float  slm_sum[16];
+    const int m    = (int)get_group_id(0);
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    if (m >= M) return;
+
+    const int K = H_q * 128;
+    global half* op = Out_f16 + (long)m * (long)K;
+    float sg_sum = 0.0f;
+
+    for (int hq = sg; hq < H_q; hq += 16) {
+        const size_t base = ((size_t)m * (size_t)H_q + (size_t)hq) * (size_t)n_splits;
+        float g_max = -1e30f;
+        for (int sp = 0; sp < n_splits; ++sp) {
+            if (part_l[base + (size_t)sp] > 0.0f) {
+                g_max = fmax(g_max, part_m[base + (size_t)sp]);
+            }
+        }
+        float tot_l  = 0.0f;
+        float8 tot_o = (float8)(0.0f);
+        for (int sp = 0; sp < n_splits; ++sp) {
+            const float sl_v = part_l[base + (size_t)sp];
+            if (sl_v > 0.0f) {
+                const float w = native_exp2((part_m[base + (size_t)sp] - g_max) * MG_LOG2E);
+                tot_l = fma(sl_v, w, tot_l);
+                const float8 po = vload8(0, part_o + (base + (size_t)sp) * 128ULL + (size_t)lane * 8ULL);
+                tot_o = fma(po, (float8)(w), tot_o);
+            }
+        }
+        const float inv_l = (tot_l > 0.0f) ? (1.0f / tot_l) : 0.0f;
+        const ushort8 o_bf = as_ushort8(mg_pack_bf16_8(tot_o * inv_l));
+        const int l8 = lane * 8;
+        if (has_gate != 0) {
+            const ushort8 g_bf = as_ushort8(((const global uint4*)(gate + ((size_t)m * (size_t)H_q + (size_t)hq) * 128ULL))[lane]);
+            slm_h[sg][l8 + 0] = mg_f2bf(mg_bf2f(o_bf.s0) * mg_sigmoid(mg_bf2f(g_bf.s0)));
+            slm_h[sg][l8 + 1] = mg_f2bf(mg_bf2f(o_bf.s1) * mg_sigmoid(mg_bf2f(g_bf.s1)));
+            slm_h[sg][l8 + 2] = mg_f2bf(mg_bf2f(o_bf.s2) * mg_sigmoid(mg_bf2f(g_bf.s2)));
+            slm_h[sg][l8 + 3] = mg_f2bf(mg_bf2f(o_bf.s3) * mg_sigmoid(mg_bf2f(g_bf.s3)));
+            slm_h[sg][l8 + 4] = mg_f2bf(mg_bf2f(o_bf.s4) * mg_sigmoid(mg_bf2f(g_bf.s4)));
+            slm_h[sg][l8 + 5] = mg_f2bf(mg_bf2f(o_bf.s5) * mg_sigmoid(mg_bf2f(g_bf.s5)));
+            slm_h[sg][l8 + 6] = mg_f2bf(mg_bf2f(o_bf.s6) * mg_sigmoid(mg_bf2f(g_bf.s6)));
+            slm_h[sg][l8 + 7] = mg_f2bf(mg_bf2f(o_bf.s7) * mg_sigmoid(mg_bf2f(g_bf.s7)));
+        } else {
+            slm_h[sg][l8 + 0] = o_bf.s0;
+            slm_h[sg][l8 + 1] = o_bf.s1;
+            slm_h[sg][l8 + 2] = o_bf.s2;
+            slm_h[sg][l8 + 3] = o_bf.s3;
+            slm_h[sg][l8 + 4] = o_bf.s4;
+            slm_h[sg][l8 + 5] = o_bf.s5;
+            slm_h[sg][l8 + 6] = o_bf.s6;
+            slm_h[sg][l8 + 7] = o_bf.s7;
+        }
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+
+        const int k0 = hq * 128;
+        const ushort8 sraw = intel_sub_group_block_read_us8((const global ushort*)(Suh + k0));
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            v[j] = mg_bf2f(slm_h[sg][j * 16 + lane]) * (float)as_half(sraw[j]);
+        }
+        mg_exl3_fwht128_sg16(v, lane);
+        ushort8 out_h;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const half hj = (half)v[j];
+            out_h[j] = as_ushort(hj);
+            sg_sum += (float)hj;
+        }
+        intel_sub_group_block_write_us8((global ushort*)(op + k0), out_h);
+    }
+
+    sg_sum = sub_group_reduce_add(sg_sum);
+    if (lane == 0) slm_sum[sg] = sg_sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        const float tot = sub_group_reduce_add(slm_sum[lane]);
+        if (lane == 0) Asum[(long)m * 64 + 0] = tot;
+    }
+}
+
+// ============================================================================================================
 // Multi-Slot Continuous Batching Kernels (128-GRF, 0 B spill on bmg_g21 / bmg_g31):
 //   Fused QK-norm/RoPE/KV-store and Split-KV Stage-1 kernels across mixed multi-slot decode/verify batches.
 // ============================================================================================================
