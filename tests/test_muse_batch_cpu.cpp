@@ -954,9 +954,10 @@ int main() {
         assert(depth == limits[active - 1]);
         assert(j.depth(active, 3, false) == 3);
         j.reduced = true;
-        assert(j.depth(active, 7, true) == 3);
+        assert(j.depth(active, 7, true) == (active == 1 ? 7 : 3));
         j.reduced = false;
     }
+    assert(j.depth(1, 15, true) == 7);
     j.stats.completion_tokens = 126;
     assert(j.depth(1, 7, true) == 1);
     j.stats.completion_tokens = 127;

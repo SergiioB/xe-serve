@@ -130,12 +130,8 @@ struct Job {
     vector<vector<int>> ids;
     vector<vector<float>> probs;
     static SpecBackoffConfig config(int depth) {
-        auto c = SpecAdaptiveBackoff::default_config();
-        if (depth >= 4) {
-            c.collapse_rate = .04;
-            c.recover_rate = .065;
-        }
-        return c;
+        if (depth >= 4) return break_even_backoff_config(depth, 0.35);
+        return SpecAdaptiveBackoff::default_config();
     }
     SpecAdaptiveBackoff backoff;
     MuseSpecPolicy spec_policy;
@@ -177,19 +173,20 @@ struct Job {
                 const char* s = getenv(nm);
                 return (s && s[0]) ? max(0, atoi(s)) : dflt;
             };
+            static const int c1_k  = env_k("XE_MUSE_C1_K", 7);
             static const int c2_k  = env_k("XE_MUSE_C2_K", 3);
             static const int c4_k  = env_k("XE_MUSE_C4_K", 3);
             static const int c8_k  = env_k("XE_MUSE_C8_K", 0);
             static const int c16_k = env_k("XE_MUSE_C16_K", 0);
             int want = K;
-            if (active == 1) want = min(K, 7);
+            if (active == 1) want = min(K, c1_k);
             else if (active == 2) want = min(K, c2_k);
             else if (active == 3) want = min(K, 4);
             else if (active == 4) want = min(K, c4_k);
             else if (active <= 6) want = (c8_k > 0) ? min(K, c8_k) : min(K, (16 / active) - 1);
             else if (active <= 8) want = min(K, c8_k);
             else want = min(K, c16_k);
-            cap = reduced ? min(want, 3) : want;
+            cap = (reduced && active > 1) ? min(want, 3) : want;
             cap = min(cap, max_row_k);
         } else if (active * (cap + 1) > 64) {
             cap = max(0, (64 / active) - 1);
