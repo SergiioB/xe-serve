@@ -37,16 +37,15 @@ inline bool muse_joint_admit_enabled() {
 // Two env vars, kept separate so "is it on" is never confused with "where does it go":
 //   XE_MUSE_ADAPTIVE_K_TELEMETRY=1   enable (any value other than unset/empty/"0")
 //   XE_MUSE_ADAPTIVE_K_TELEMETRY_FILE=<path>   override the output path
-// Default path is /srv/xe-serve/muse_adaptive_k_telemetry.csv, which is the sshfs mount
-// root on vllm01 — so the file is visible from the local ~/work/sshfs/xe-serve workspace
-// without an ssh round-trip. Returns nullptr when telemetry is off.
+// Default path is muse_adaptive_k_telemetry.csv in the current working
+// directory. Returns nullptr when telemetry is off.
 inline const char* muse_adaptive_k_telemetry_path() {
     const char* v = std::getenv("XE_MUSE_ADAPTIVE_K_TELEMETRY");
     if (v == nullptr || v[0] == '\0') return nullptr;            // unset or empty: off
     if (v[0] == '0' && v[1] == '\0') return nullptr;            // explicit off
     const char* f = std::getenv("XE_MUSE_ADAPTIVE_K_TELEMETRY_FILE");
     if (f != nullptr && f[0] != '\0') return f;                 // explicit path
-    return "/srv/xe-serve/muse_adaptive_k_telemetry.csv";       // default: sshfs-visible
+    return "muse_adaptive_k_telemetry.csv";       // default: cwd-relative
 }
 // The caller owns the server lifetime. All HTTP workers finish before serve returns.
 template<class Device, class Serve, class Events = NoEvents>
@@ -656,9 +655,9 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                 // joint admission is off, so the per-slot path below is unchanged.
                 vector<int> joint_k;
                 if (joint_admit && !decoding.empty()) {
-                    vector<const float*> confs;
+                    std::vector<std::span<const float>> confs;
                     confs.reserve(decoding.size());
-                    for (int i : decoding) confs.push_back(slots[size_t(i)]->conf.data());
+                    for (int i : decoding) confs.emplace_back(slots[size_t(i)]->conf);
                     verify_cost.note_submit(); // one round = the whole batched step
                     joint_k = adaptive_policy.choose_joint(confs, K, verify_cost);
                 }
@@ -678,7 +677,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             k = joint_k[di]; // batched ratio-optimal allocation (Option C)
                         } else {
                             verify_cost.note_submit();
-                            k = adaptive_policy.choose(j.conf.data(), K, verify_cost);
+                            k = adaptive_policy.choose(j.conf, K, verify_cost);
                         }
                     }
                     j.drafts.clear();
@@ -721,6 +720,12 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         // The fixed part (draft + commit + ingest) is the step minus verify;
                         // the cost model separates them so the policy prices marginal rows.
                         verify_cost.observe(m_ver, step_ms * 0.8, step_ms * 0.2);
+                        // Close the round: the next note_submit() resets slots_ to 1.
+                        // Without this, slots_ grows every step and choose() bails to
+                        // k_cap forever (drafting_slots() > 1). The Muse verify is a
+                        // single batched forward with no per-M command-list recording,
+                        // so recorded() stays all-ones (~0u).
+                        verify_cost.note_finish(~0u);
                     }
                     vector<int> counts;
                     vector<pair<int, shared_ptr<Job>>> clean_finished;
