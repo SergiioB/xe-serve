@@ -94,6 +94,12 @@ public:
 
     // One entry per independent sequence.
     struct Span { int slot, position, rows; };
+    struct PrefillSpanReq {
+        Span span;
+        int total = 0;
+        bool capture_dflash_full = false;
+        int dflash_target_pos = -1;
+    };
     void layout(std::vector<Span> spans);
     struct Proposal {
         Span span; // anchor plus masks
@@ -114,6 +120,12 @@ public:
                        int dflash_target_pos = -1);
     void validate_prefill_batch(Span span, const std::vector<int32_t>& tokens, int prompt_size) const;
     void finish_prefill_batch(Span span, int prompt_size, bool capture_dflash_full = false, int dflash_target_pos = -1);
+    void validate_prefill_batch_multi(const std::vector<PrefillSpanReq>& reqs, const std::vector<int32_t>& ids) const;
+    void forward_prefill_multi(const std::vector<PrefillSpanReq>& reqs, const std::vector<int32_t>& ids,
+                               std::vector<MuseGlimmerTopKRow>& fin_rows, std::vector<int>& fin_indices);
+    void finish_prefill_batch_multi(const std::vector<PrefillSpanReq>& reqs);
+    void prefill_batch_multi(const std::vector<PrefillSpanReq>& reqs, const std::vector<int32_t>& ids,
+                             std::vector<MuseGlimmerTopKRow>& fin_rows, std::vector<int>& fin_indices);
     void sync_device();
     int validate_propose_batch(const std::vector<Proposal>& jobs) const;
     void propose_batch_shard(const std::vector<Proposal>& jobs, int total_rows,
@@ -319,6 +331,7 @@ public:
                       const MuseGlimmerVisionContext* vision = nullptr);
     // muse_batch::run Device interface (1x GPU 2..32 slots or TP=2 2..16 slots)
     using Span = MuseGlimmerModel::Span;
+    using PrefillSpanReq = MuseGlimmerModel::PrefillSpanReq;
     using Proposal = MuseGlimmerModel::Proposal;
     int chunk_limit() const;
     int slot_pos(int slot) const;
@@ -338,6 +351,8 @@ public:
                        const MuseGlimmerVisionContext* vision = nullptr,
                        bool capture_dflash_full = false,
                        int dflash_target_pos = -1);
+    void prefill_batch_multi(const std::vector<PrefillSpanReq>& reqs, const std::vector<int32_t>& ids,
+                             std::vector<MuseGlimmerTopKRow>& fin_rows, std::vector<int>& fin_indices);
     void propose_batch(const std::vector<Proposal>& jobs);
     void commit_batch(const std::vector<int>& counts);
     void forward_topk(const std::vector<int32_t>& tokens, int pos, MuseGlimmerStageState* /*unused*/,

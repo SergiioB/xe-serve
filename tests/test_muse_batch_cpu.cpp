@@ -1073,4 +1073,88 @@ int main() {
             return 0;
         }, xe2::muse_batch::NoEvents{}, pc);
     }
+
+    // Multi-slot concurrent prefill packing test (HasMultiPrefill)
+    {
+        struct MultiFake : Fake {
+            int limit = 4096;
+            int chunk_limit() const { return limit; }
+            int multi_calls = 0;
+            int max_packed_spans = 0;
+            int total_packed_rows = 0;
+            int single_vision_calls = 0;
+            void prefill_batch(Model::Span part, const std::vector<int>& ids, int total, std::vector<Row>& out,
+                               const xe2::MuseGlimmerVisionContext* vision, bool cap_full = false) {
+                if (vision) ++single_vision_calls;
+                Fake::prefill_batch(part, ids, total, out, vision, cap_full);
+            }
+            void prefill_batch_multi(const std::vector<Model::PrefillSpanReq>& reqs,
+                                     const std::vector<int>& ids,
+                                     std::vector<Row>& fin_rows,
+                                     std::vector<int>& fin_indices) {
+                ++multi_calls;
+                max_packed_spans = std::max(max_packed_spans, (int)reqs.size());
+                total_packed_rows += (int)ids.size();
+                int sum = 0;
+                fin_rows.clear();
+                fin_indices.clear();
+                for (size_t i = 0; i < reqs.size(); ++i) {
+                    const auto& sp = reqs[i].span;
+                    sum += sp.rows;
+                    slot_positions.at((size_t)sp.slot) = sp.position + sp.rows;
+                    if (sp.position + sp.rows == reqs[i].total) {
+                        fin_indices.push_back((int)i);
+                        Row r = row();
+                        r.idx[0] = 100 + sp.slot;
+                        fin_rows.push_back(r);
+                    }
+                }
+                assert(sum == (int)ids.size());
+                assert(sum <= limit);
+            }
+        } mf;
+        mf.limit = 4096;
+        HttpServerConfig cfg;
+        cfg.max_concurrent = 4;
+        cfg.max_seq = 8192;
+        xe2::muse_batch::run(mf, cfg, {}, 0, false, [&](auto submit) {
+            std::vector<std::thread> ths;
+            std::atomic<int> done_cnt{0};
+            std::atomic<bool> vis_entered{false}, release_vis{false};
+            mf.on_vision = [&](const xe2::MuseGlimmerVisionContext* v) {
+                if (v) {
+                    vis_entered = true;
+                    while (!release_vis.load()) std::this_thread::yield();
+                }
+            };
+            std::thread tvis([&] {
+                auto vr = image_request(1);
+                vr.max_tokens = 1;
+                auto st = submit(vr, [](int, const xe2::TokenLogprobInfo*) { return true; });
+                assert(st.completion_tokens == 1);
+                ++done_cnt;
+            });
+            while (!vis_entered.load()) std::this_thread::yield();
+            for (int i = 0; i < 3; ++i) {
+                ths.emplace_back([&, i] {
+                    auto rq = request(1);
+                    rq.prompt_ids.assign(1024, 10 + i);
+                    auto st = submit(rq, [](int, const xe2::TokenLogprobInfo*) { return true; });
+                    assert(st.completion_tokens == 1);
+                    assert(st.prefill_tokens == 1024);
+                    ++done_cnt;
+                });
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            release_vis = true;
+            tvis.join();
+            for (auto& t : ths) t.join();
+            assert(done_cnt == 4);
+            return 0;
+        });
+        assert(mf.single_vision_calls == 1);
+        assert(mf.multi_calls >= 1);
+        assert(mf.max_packed_spans >= 2);
+        assert(mf.total_packed_rows == 3072 || mf.total_packed_rows >= 2048);
+    }
 }

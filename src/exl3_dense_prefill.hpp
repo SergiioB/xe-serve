@@ -40,6 +40,7 @@ struct Exl3DpKernels {
     ze_kernel_handle_t prep_f16              = nullptr;  // exl3_input_had128_bf16
     ze_kernel_handle_t prep_i8               = nullptr;  // exl3_input_had128_actq_g128
     bool int4_enabled   = false;                // opt-in via XE_EXL3_DP_INT4=1 or want_i4
+    bool auto_promote_i4 = true;                // false keeps StripInt8 unless caller explicitly selects StripInt4
     bool row_i8_enabled = false;                // default-ON when kernels present; rollback via XE_NO_EXL3_ROW_I8=1
     int cores = kExl3DpCores;               // Xe cores of the device = work-groups per GEMM wave (strip planner input)
     size_t max_strip_bytes = kExl3DpStripBytesMax;
@@ -71,11 +72,12 @@ struct Exl3DpPart {
 
 inline Exl3DpKernels exl3_dp_load_kernels(L0Runtime& l0, const std::string& kernel_dir, bool want_i8,
                                           ze_kernel_handle_t prep_f16, ze_kernel_handle_t prep_i8,
-                                          bool want_i4 = false) {
+                                          bool want_i4 = false, bool auto_promote_i4 = true) {
     Exl3DpKernels k;
     const bool load_i4 = want_i4 || exl3_dp_parse_int4_env(std::getenv("XE_EXL3_DP_INT4"),
                                                            std::getenv("XE_EXL3_PREFILL_DTYPE"));
     k.int4_enabled = load_i4;
+    k.auto_promote_i4 = auto_promote_i4 && load_i4;
     {
         ze_device_properties_t props{};
         props.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
@@ -187,7 +189,7 @@ inline void exl3_dp_launch_part(L0Runtime& l0, const Exl3DpKernels& k, const Exl
     if (path == Exl3DpPath::Legacy || !k.ready() || !exl3_dp_shape_ok(p.N, p.K) || p.M < 1) {
         throw std::runtime_error("Fail-closed: exl3_dp_launch_part without strip kernels or on an unsupported shape");
     }
-    if (path == Exl3DpPath::StripInt8 && k.int4_enabled && k.gemm_i4 != nullptr && p.bits2 <= 10) {
+    if (path == Exl3DpPath::StripInt8 && k.int4_enabled && k.auto_promote_i4 && !p.prep_done && !p.row_prep_done && k.gemm_i4 != nullptr && p.bits2 <= 10) {
         path = Exl3DpPath::StripInt4;
     }
     const bool i4 = path == Exl3DpPath::StripInt4;

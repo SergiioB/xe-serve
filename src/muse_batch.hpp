@@ -282,6 +282,13 @@ concept HasDFlashTargetPrefill = requires(Device& m, Model::Span sp, const std::
                                           const MuseGlimmerVisionContext* vis, bool cap_full, int df_target) {
     m.prefill_batch(sp, ids, total, rows, vis, cap_full, df_target);
 };
+template <class Device>
+concept HasMultiPrefill = requires(Device& m, const std::vector<Model::PrefillSpanReq>& reqs,
+                                   const std::vector<int32_t>& ids,
+                                   std::vector<MuseGlimmerTopKRow>& fin_rows,
+                                   std::vector<int>& fin_indices) {
+    m.prefill_batch_multi(reqs, ids, fin_rows, fin_indices);
+};
 inline bool muse_pos_cuts_image(const std::vector<MuseImageTag>& tags, int pos) {
     for (const auto& t : tags) {
         if (t.prompt_pos < pos && pos < t.prompt_pos + t.num_tokens) return true;
@@ -860,6 +867,105 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                               : (j.bp.history_think_pos > j.pos) ? j.bp.history_think_pos
                                               : (j.bp.pre_think_pos > j.pos) ? j.bp.pre_think_pos : 0;
                         const bool need_df_full = (upcoming_bp > 0) && (j.pos + n > upcoming_bp - 4096);
+                        bool did_multi_prefill = false;
+                        if constexpr (HasMultiPrefill<Device>) {
+                            if (!zc_pc && !lineage_pc && r.images.empty() && n < limit) {
+                                struct PackedItem {
+                                    int slot;
+                                    int pos;
+                                    int n;
+                                    int next_bp;
+                                    int upcoming_bp;
+                                    bool need_df_full;
+                                };
+                                vector<PackedItem> packed;
+                                packed.push_back({pre, j.pos, n, next_bp, upcoming_bp, need_df_full});
+                                vector<Model::PrefillSpanReq> reqs;
+                                reqs.push_back({{pre, j.pos, n}, (int)r.prompt_ids.size(), false, ram_cache_on ? upcoming_bp : -1});
+                                vector<int> all_ids(r.prompt_ids.begin() + j.pos, r.prompt_ids.begin() + j.pos + n);
+                                int packed_rows = n;
+                                const int pack_cap = (!decoding.empty() && limit == 4096) ? 2048 : limit;
+                                for (int a = 1; a < n_slots && packed_rows < pack_cap; ++a) {
+                                    const int cs = (pre + a) % n_slots;
+                                    if (!slots[cs]) continue;
+                                    auto& cj = *slots[cs];
+                                    auto& cr = cj.req;
+                                    if (cj.cancelled || cj.pos >= (int)cr.prompt_ids.size() || !cr.images.empty() || cj.encoding()) continue;
+                                    int cn = min(pack_cap - packed_rows, (int)cr.prompt_ids.size() - cj.pos);
+                                    int c_next_bp = 0;
+                                    if (ram_cache_on) {
+                                        c_next_bp = muse_next_breakpoint(cj.bp, cj.pos, (int)cr.prompt_ids.size());
+                                        if (c_next_bp > 0 && cj.pos + cn > c_next_bp) cn = c_next_bp - cj.pos;
+                                    }
+                                    if (cn <= 0) continue;
+                                    if (!cj.started) {
+                                        cj.started = true;
+                                        if (cr.on_start) cr.on_start();
+                                        cj.start = Clock::now();
+                                        cj.stats.prompt_tokens = cr.prompt_ids.size();
+                                    }
+                                    if (!cj.pc_checked) cj.pc_checked = true;
+                                    const int c_up_bp = (cj.bp.system_pos > cj.pos) ? cj.bp.system_pos
+                                                      : (cj.bp.history_think_pos > cj.pos) ? cj.bp.history_think_pos
+                                                      : (cj.bp.pre_think_pos > cj.pos) ? cj.bp.pre_think_pos : 0;
+                                    const bool c_df_full = (c_up_bp > 0) && (cj.pos + cn > c_up_bp - 4096);
+                                    packed.push_back({cs, cj.pos, cn, c_next_bp, c_up_bp, c_df_full});
+                                    reqs.push_back({{cs, cj.pos, cn}, (int)cr.prompt_ids.size(), false, ram_cache_on ? c_up_bp : -1});
+                                    all_ids.insert(all_ids.end(), cr.prompt_ids.begin() + cj.pos, cr.prompt_ids.begin() + cj.pos + cn);
+                                    packed_rows += cn;
+                                }
+                                if (packed.size() >= 2) {
+                                    vector<MuseGlimmerTopKRow> fin_rows;
+                                    vector<int> fin_indices;
+                                    model.prefill_batch_multi(reqs, all_ids, fin_rows, fin_indices);
+                                    const auto now = events.window_now();
+                                    bool any_last = false;
+                                    int total_packed_n = 0;
+                                    for (size_t pk_i = 0; pk_i < packed.size(); ++pk_i) {
+                                        const auto& pk = packed[pk_i];
+                                        auto& pj = *slots[pk.slot];
+                                        auto& pr = pj.req;
+                                        if (track_ram_tokens) {
+                                            pj.committed_tokens.insert(pj.committed_tokens.end(),
+                                                                       pr.prompt_ids.begin() + pk.pos,
+                                                                       pr.prompt_ids.begin() + pk.pos + pk.n);
+                                        }
+                                        pj.pos += pk.n;
+                                        pj.stats.prefill_tokens += pk.n;
+                                        total_packed_n += pk.n;
+                                        if (pk.next_bp > 0 && ram_cache_on) capture_to_cache(pk.slot, pj, pj.pos);
+                                        if (pj.pos == (int)pr.prompt_ids.size()) {
+                                            any_last = true;
+                                            pj.prefill_done = true;
+                                            pj.slice_tokens = 0;
+                                            pj.slice_start = now;
+                                            if (ram_cache_on && pj.bp.capture_prompt_end) capture_to_cache(pk.slot, pj, pj.pos);
+                                        }
+                                    }
+                                    for (size_t fi = 0; fi < fin_indices.size(); ++fi) {
+                                        const int pk_idx = fin_indices[fi];
+                                        const int s_idx = packed[(size_t)pk_idx].slot;
+                                        auto& pj = *slots[s_idx];
+                                        const auto& row = fin_rows.at(fi);
+                                        shared_ptr<Job> done_job;
+                                        send(s_idx, pj.sampler.sample_from_topk(row.val, row.idx, row.count, pj.req.sampling), &done_job);
+                                        if (ram_cache_on && done_job) {
+                                            meta[(size_t)s_idx].tokens = done_job->committed_tokens;
+                                            meta[(size_t)s_idx].image_tags = muse_slice_image_tags(done_job->image_tags, done_job->pos);
+                                            meta[(size_t)s_idx].valid = true;
+                                            meta[(size_t)s_idx].lru_tick = ++slot_tick;
+                                            capture_to_cache(s_idx, *done_job, done_job->pos);
+                                        }
+                                    }
+                                    const bool pressure = DecodeWindow::under_pressure(backlog - total_packed_n, remaining);
+                                    window.after_chunk(pre != short_job, any_last, pressure, now);
+                                    gave_priority = false;
+                                    cursor = (packed.back().slot + 1) % n_slots;
+                                    did_multi_prefill = true;
+                                }
+                            }
+                        }
+                        if (did_multi_prefill) continue;
                         vector<int> ids(r.prompt_ids.begin() + j.pos, r.prompt_ids.begin() + j.pos + n);
                         if constexpr (HasDFlashTargetPrefill<Device>) {
                             model.prefill_batch({pre, j.pos, n}, ids, r.prompt_ids.size(), rows,
