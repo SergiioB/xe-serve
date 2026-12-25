@@ -214,6 +214,8 @@ public:
     int dflash_block_size() const;
     void dflash_reset();
     void dflash_observe_tokens(const int32_t* ids, int n);
+    bool dflash_l2_head_ready() const;
+    void set_dflash_l2_head_peer_active(bool on);
     void dflash_ingest_last(int pos0, int n_rows, int row_offset = 0);
     void dflash_ingest_host_taps(int pos0, int n_rows,
                                  const std::vector<std::pair<int, std::vector<uint16_t>>>& taps_host,
@@ -344,6 +346,7 @@ public:
         forward_topk(tokens, pos, all_rows, out_rows, vision);
     }
     void set_slot_position(int slot, int pos);
+    void dflash_observe_tokens(const int32_t* ids, int n);
     int dflash_sliding_window() const;
     size_t estimate_slot_snapshot_bytes(int len) const;
     std::shared_ptr<MuseSlotSnapshot> capture_slot_snapshot(

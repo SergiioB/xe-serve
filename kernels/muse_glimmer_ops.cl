@@ -3660,6 +3660,7 @@ kernel void mg_tp2_ar_unpack_add_i8(
 }
 
 // 21i. Zero-Barrier Single-Pass Per-128-Group INT8 TP2 Pack (H % 128 == 0; 1 SG = 16 lanes x 8 elems = 128-elem group).
+//      Coalesces scale writes via SLM -> single uint burst per row (eliminates 52 tiny 2B PCIe TLPs/row).
 //      Layout: [total_M, H] int8 followed immediately by [total_M, H/128] half scales at offset (total_M * H).
 // Grid: (total_M, 1, 1), Local: (256, 1, 1)
 __attribute__((reqd_work_group_size(256, 1, 1)))
@@ -3673,11 +3674,13 @@ kernel void mg_tp2_ar_pack_i8_g128_p2p(
     if (m >= total_M) return;
     const int sg    = (int)get_sub_group_id();
     const int lane  = (int)get_sub_group_local_id();
+    const int tid   = (int)get_local_id(0);
     const int n_grp = H >> 7;
     const long sc_off = (long)total_M * (long)H;
     global const uint4* srow_v = (global const uint4*)(src + (long)m * (long)H);
     global uint2*       qrow_v = (global uint2*)(dst + (long)m * (long)H);
     global half*        sc_row = ((global half*)(dst + sc_off)) + (long)m * (long)n_grp;
+    local ushort slm_sc[64];
 
     for (int g = sg; g < n_grp; g += 16) {
         const int idx = (g << 4) + lane;
@@ -3692,7 +3695,20 @@ kernel void mg_tp2_ar_pack_i8_g128_p2p(
         const uint p0 = mg_quant4_pack(a.s0, a.s1, a.s2, a.s3, inv_sc, &dummy);
         const uint p1 = mg_quant4_pack(a.s4, a.s5, a.s6, a.s7, inv_sc, &dummy);
         qrow_v[idx] = (uint2)(p0, p1);
-        if (lane == 0) sc_row[g] = sc_h;
+        if (lane == 0) {
+            if (g < 64) slm_sc[g] = as_ushort(sc_h);
+            else sc_row[g] = sc_h;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const int sc_lim = (n_grp < 64) ? n_grp : 64;
+    if ((n_grp & 1) == 0) {
+        const int n_pairs = sc_lim >> 1;
+        if (tid < n_pairs) {
+            ((global uint*)sc_row)[tid] = (uint)slm_sc[2 * tid] | ((uint)slm_sc[2 * tid + 1] << 16);
+        }
+    } else if (tid < sc_lim) {
+        ((global ushort*)sc_row)[tid] = slm_sc[tid];
     }
 }
 
@@ -3722,6 +3738,288 @@ kernel void mg_tp2_ar_unpack_add_i8_g128(
         const float8 a = mg_unpack_bf16_8(arow_v[idx]);
         const float8 o = fma(convert_float8(q), (float8)(sc), a);
         arow_v[idx] = mg_pack_bf16_8(o);
+    }
+}
+
+// 21k. Fused Prefill Per-128-Group INT8 Dequant + Add + Centered Sandwich Norm (0-ULP vs 21j + 4a, 0 sub_out writeback!).
+//      Register-cached uint4 loc[4] requires H <= 8192 and H % 128 == 0.
+// Grid: (total_M, 1, 1), Local: (256, 1, 1)
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_tp2_ar_unpack_add_i8_g128_post_pre_norm_bf16(
+    global const uchar*  restrict my_slot,
+    global const ushort* restrict sub_out,
+    global ushort*       restrict residual,
+    global const ushort* restrict post_w,
+    global const ushort* restrict pre_w,
+    global ushort*       restrict norm_out,
+    const int total_M, const int H, const float post_eps, const float pre_eps
+) {
+    const int m = (int)get_group_id(0);
+    if (m >= total_M) return;
+    const int sg    = (int)get_sub_group_id();
+    const int lane  = (int)get_sub_group_local_id();
+    const int lid   = (int)get_local_id(0);
+    const int n_grp = H >> 7;
+    const int n_vec = H >> 3;
+    const long row_off = (long)m * (long)H;
+    const long sc_off  = (long)total_M * (long)H;
+    global const half*  sc_row = ((global const half*)(my_slot + sc_off)) + (long)m * (long)n_grp;
+    global const uint2* qrow_v = (global const uint2*)(my_slot + row_off);
+    global const uint4* sv     = (global const uint4*)(sub_out + row_off);
+
+    local float sg_red[16];
+    local float sg_res[2];
+    uint4 loc[4];
+    float sum2_s = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int g = sg + k * 16;
+        if (g < n_grp) {
+            const int idx  = (g << 4) + lane;
+            const float sc = (float)sc_row[g];
+            const char8 q  = as_char8(qrow_v[idx]);
+            const float8 a = mg_unpack_bf16_8(sv[idx]);
+            const float8 o = fma(convert_float8(q), (float8)(sc), a);
+            const uint4 sp = mg_pack_bf16_8(o);
+            loc[k] = sp;
+            const float8 fv = mg_unpack_bf16_8(sp);
+            sum2_s = fma(fv.s0, fv.s0, fma(fv.s1, fv.s1, fma(fv.s2, fv.s2, fma(fv.s3, fv.s3, sum2_s))));
+            sum2_s = fma(fv.s4, fv.s4, fma(fv.s5, fv.s5, fma(fv.s6, fv.s6, fma(fv.s7, fv.s7, sum2_s))));
+        }
+    }
+    float sgs = sub_group_reduce_add(sum2_s);
+    if (lane == 0) sg_red[sg] = sgs;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        const float tot = sub_group_reduce_add(sg_red[lane]);
+        if (lane == 0) sg_res[0] = rsqrt(tot / (float)H + post_eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float inv_post = sg_res[0];
+
+    global uint4*       rv  = (global uint4*)(residual + row_off);
+    global const uint4* pwv = (global const uint4*)post_w;
+    float sum2_r = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int v = lid + k * 256;
+        if (v < n_vec) {
+            const float8 u   = mg_unpack_bf16_8(loc[k]);
+            const float8 pw  = mg_unpack_bf16_8(pwv[v]);
+            const float8 rv0 = mg_unpack_bf16_8(rv[v]);
+            const float8 r = (float8)(
+                mg_bfr(rv0.s0 + mg_bfr(u.s0 * inv_post * (1.0f + pw.s0))),
+                mg_bfr(rv0.s1 + mg_bfr(u.s1 * inv_post * (1.0f + pw.s1))),
+                mg_bfr(rv0.s2 + mg_bfr(u.s2 * inv_post * (1.0f + pw.s2))),
+                mg_bfr(rv0.s3 + mg_bfr(u.s3 * inv_post * (1.0f + pw.s3))),
+                mg_bfr(rv0.s4 + mg_bfr(u.s4 * inv_post * (1.0f + pw.s4))),
+                mg_bfr(rv0.s5 + mg_bfr(u.s5 * inv_post * (1.0f + pw.s5))),
+                mg_bfr(rv0.s6 + mg_bfr(u.s6 * inv_post * (1.0f + pw.s6))),
+                mg_bfr(rv0.s7 + mg_bfr(u.s7 * inv_post * (1.0f + pw.s7)))
+            );
+            const uint4 rp = mg_pack_bf16_8(r);
+            rv[v]  = rp;
+            loc[k] = rp;
+            sum2_r = fma(r.s0, r.s0, fma(r.s1, r.s1, fma(r.s2, r.s2, fma(r.s3, r.s3, sum2_r))));
+            sum2_r = fma(r.s4, r.s4, fma(r.s5, r.s5, fma(r.s6, r.s6, fma(r.s7, r.s7, sum2_r))));
+        }
+    }
+    sgs = sub_group_reduce_add(sum2_r);
+    if (lane == 0) sg_red[sg] = sgs;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        const float tot = sub_group_reduce_add(sg_red[lane]);
+        if (lane == 0) sg_res[1] = rsqrt(tot / (float)H + pre_eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float inv_pre = sg_res[1];
+
+    global const uint4* prw = (global const uint4*)pre_w;
+    global uint4*       nv  = (global uint4*)(norm_out + row_off);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int v = lid + k * 256;
+        if (v < n_vec) {
+            const float8 r  = mg_unpack_bf16_8(loc[k]);
+            const float8 pw = mg_unpack_bf16_8(prw[v]);
+            nv[v] = mg_pack_bf16_8(r * inv_pre * ((float8)(1.0f) + pw));
+        }
+    }
+}
+
+// 21l. Zero-Barrier Per-64-Group Signed INT4 TP2 Prefill Pack (~1.91x less PCIe traffic vs INT8!).
+//      Layout: [total_M, H/2] packed s4 nibbles (uint = 8 elems) + [total_M, H/64] half scales at offset (total_M * H/2).
+//      Requires H % 128 == 0 and H <= 8192 (n_grp64 <= 128).
+// Grid: (total_M, 1, 1), Local: (256, 1, 1)
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_tp2_ar_pack_i4_g64_p2p(
+    global const ushort* restrict src,
+    global uchar*        restrict dst,
+    const int total_M, const int H
+) {
+    const int m = (int)get_group_id(0);
+    if (m >= total_M) return;
+    const int sg       = (int)get_sub_group_id();
+    const int lane     = (int)get_sub_group_local_id();
+    const int tid      = (int)get_local_id(0);
+    const int n_grp128 = H >> 7;
+    const int n_grp64  = H >> 6;
+    const long sc_off  = (long)total_M * (long)(H >> 1);
+    global const uint4* srow_v = (global const uint4*)(src + (long)m * (long)H);
+    global uint*        qrow_v = (global uint*)(dst + (long)m * (long)(H >> 1));
+    global half*        sc_row = ((global half*)(dst + sc_off)) + (long)m * (long)n_grp64;
+    local ushort slm_sc[128];
+
+    for (int g = sg; g < n_grp128; g += 16) {
+        const int idx = (g << 4) + lane;
+        const float8 a = mg_unpack_bf16_8(srow_v[idx]);
+        float amax = fmax(fmax(fmax(fabs(a.s0), fabs(a.s1)), fmax(fabs(a.s2), fabs(a.s3))),
+                          fmax(fmax(fabs(a.s4), fabs(a.s5)), fmax(fabs(a.s6), fabs(a.s7))));
+        amax = fmax(amax, sub_group_shuffle_xor(amax, 1u));
+        amax = fmax(amax, sub_group_shuffle_xor(amax, 2u));
+        amax = fmax(amax, sub_group_shuffle_xor(amax, 4u));
+        const half  sc_h = (half)((amax > 0.0f) ? (amax * (1.0f / 7.0f)) : 0.0f);
+        const float sc_f = (float)sc_h;
+        const float inv_sc = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+        uint pw = 0u;
+        pw |= (uint)(clamp((int)rint(a.s0 * inv_sc), -7, 7) & 15);
+        pw |= (uint)(clamp((int)rint(a.s1 * inv_sc), -7, 7) & 15) << 4;
+        pw |= (uint)(clamp((int)rint(a.s2 * inv_sc), -7, 7) & 15) << 8;
+        pw |= (uint)(clamp((int)rint(a.s3 * inv_sc), -7, 7) & 15) << 12;
+        pw |= (uint)(clamp((int)rint(a.s4 * inv_sc), -7, 7) & 15) << 16;
+        pw |= (uint)(clamp((int)rint(a.s5 * inv_sc), -7, 7) & 15) << 20;
+        pw |= (uint)(clamp((int)rint(a.s6 * inv_sc), -7, 7) & 15) << 24;
+        pw |= (uint)(clamp((int)rint(a.s7 * inv_sc), -7, 7) & 15) << 28;
+        qrow_v[idx] = pw;
+        if ((lane & 7) == 0) {
+            const int g64 = (g << 1) + (lane >> 3);
+            if (g64 < 128) slm_sc[g64] = as_ushort(sc_h);
+            else sc_row[g64] = sc_h;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const int n_pairs = ((n_grp64 < 128) ? n_grp64 : 128) >> 1;
+    if (tid < n_pairs) {
+        ((global uint*)sc_row)[tid] = (uint)slm_sc[2 * tid] | ((uint)slm_sc[2 * tid + 1] << 16);
+    }
+}
+
+// 21m. Fused Prefill Per-64-Group Signed INT4 Dequant + Add + Centered Sandwich Norm (0 sub_out writeback!).
+//      Register-cached uint4 loc[4] requires H <= 8192 and H % 128 == 0.
+// Grid: (total_M, 1, 1), Local: (256, 1, 1)
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_tp2_ar_unpack_add_i4_g64_post_pre_norm_bf16(
+    global const uchar*  restrict my_slot,
+    global const ushort* restrict sub_out,
+    global ushort*       restrict residual,
+    global const ushort* restrict post_w,
+    global const ushort* restrict pre_w,
+    global ushort*       restrict norm_out,
+    const int total_M, const int H, const float post_eps, const float pre_eps
+) {
+    const int m = (int)get_group_id(0);
+    if (m >= total_M) return;
+    const int sg       = (int)get_sub_group_id();
+    const int lane     = (int)get_sub_group_local_id();
+    const int lid      = (int)get_local_id(0);
+    const int n_grp128 = H >> 7;
+    const int n_grp64  = H >> 6;
+    const int n_vec    = H >> 3;
+    const long row_off = (long)m * (long)H;
+    const long sc_off  = (long)total_M * (long)(H >> 1);
+    global const half*  sc_row = ((global const half*)(my_slot + sc_off)) + (long)m * (long)n_grp64;
+    global const uint*  qrow_v = (global const uint*)(my_slot + (long)m * (long)(H >> 1));
+    global const uint4* sv     = (global const uint4*)(sub_out + row_off);
+
+    local float sg_red[16];
+    local float sg_res[2];
+    uint4 loc[4];
+    float sum2_s = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int g = sg + k * 16;
+        if (g < n_grp128) {
+            const int idx  = (g << 4) + lane;
+            const float sc = (float)sc_row[(g << 1) + (lane >> 3)];
+            const uint pw  = qrow_v[idx];
+            const float8 a = mg_unpack_bf16_8(sv[idx]);
+            const float8 o = (float8)(
+                fma((float)((int)(( pw        & 15u) ^ 8u) - 8), sc, a.s0),
+                fma((float)((int)(((pw >>  4) & 15u) ^ 8u) - 8), sc, a.s1),
+                fma((float)((int)(((pw >>  8) & 15u) ^ 8u) - 8), sc, a.s2),
+                fma((float)((int)(((pw >> 12) & 15u) ^ 8u) - 8), sc, a.s3),
+                fma((float)((int)(((pw >> 16) & 15u) ^ 8u) - 8), sc, a.s4),
+                fma((float)((int)(((pw >> 20) & 15u) ^ 8u) - 8), sc, a.s5),
+                fma((float)((int)(((pw >> 24) & 15u) ^ 8u) - 8), sc, a.s6),
+                fma((float)((int)(((pw >> 28) & 15u) ^ 8u) - 8), sc, a.s7)
+            );
+            const uint4 sp = mg_pack_bf16_8(o);
+            loc[k] = sp;
+            const float8 fv = mg_unpack_bf16_8(sp);
+            sum2_s = fma(fv.s0, fv.s0, fma(fv.s1, fv.s1, fma(fv.s2, fv.s2, fma(fv.s3, fv.s3, sum2_s))));
+            sum2_s = fma(fv.s4, fv.s4, fma(fv.s5, fv.s5, fma(fv.s6, fv.s6, fma(fv.s7, fv.s7, sum2_s))));
+        }
+    }
+    float sgs = sub_group_reduce_add(sum2_s);
+    if (lane == 0) sg_red[sg] = sgs;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        const float tot = sub_group_reduce_add(sg_red[lane]);
+        if (lane == 0) sg_res[0] = rsqrt(tot / (float)H + post_eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float inv_post = sg_res[0];
+
+    global uint4*       rv  = (global uint4*)(residual + row_off);
+    global const uint4* pwv = (global const uint4*)post_w;
+    float sum2_r = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int v = lid + k * 256;
+        if (v < n_vec) {
+            const float8 u   = mg_unpack_bf16_8(loc[k]);
+            const float8 pw  = mg_unpack_bf16_8(pwv[v]);
+            const float8 rv0 = mg_unpack_bf16_8(rv[v]);
+            const float8 r = (float8)(
+                mg_bfr(rv0.s0 + mg_bfr(u.s0 * inv_post * (1.0f + pw.s0))),
+                mg_bfr(rv0.s1 + mg_bfr(u.s1 * inv_post * (1.0f + pw.s1))),
+                mg_bfr(rv0.s2 + mg_bfr(u.s2 * inv_post * (1.0f + pw.s2))),
+                mg_bfr(rv0.s3 + mg_bfr(u.s3 * inv_post * (1.0f + pw.s3))),
+                mg_bfr(rv0.s4 + mg_bfr(u.s4 * inv_post * (1.0f + pw.s4))),
+                mg_bfr(rv0.s5 + mg_bfr(u.s5 * inv_post * (1.0f + pw.s5))),
+                mg_bfr(rv0.s6 + mg_bfr(u.s6 * inv_post * (1.0f + pw.s6))),
+                mg_bfr(rv0.s7 + mg_bfr(u.s7 * inv_post * (1.0f + pw.s7)))
+            );
+            const uint4 rp = mg_pack_bf16_8(r);
+            rv[v]  = rp;
+            loc[k] = rp;
+            sum2_r = fma(r.s0, r.s0, fma(r.s1, r.s1, fma(r.s2, r.s2, fma(r.s3, r.s3, sum2_r))));
+            sum2_r = fma(r.s4, r.s4, fma(r.s5, r.s5, fma(r.s6, r.s6, fma(r.s7, r.s7, sum2_r))));
+        }
+    }
+    sgs = sub_group_reduce_add(sum2_r);
+    if (lane == 0) sg_red[sg] = sgs;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        const float tot = sub_group_reduce_add(sg_red[lane]);
+        if (lane == 0) sg_res[1] = rsqrt(tot / (float)H + pre_eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float inv_pre = sg_res[1];
+
+    global const uint4* prw = (global const uint4*)pre_w;
+    global uint4*       nv  = (global uint4*)(norm_out + row_off);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int v = lid + k * 256;
+        if (v < n_vec) {
+            const float8 r  = mg_unpack_bf16_8(loc[k]);
+            const float8 pw = mg_unpack_bf16_8(prw[v]);
+            nv[v] = mg_pack_bf16_8(r * inv_pre * ((float8)(1.0f) + pw));
+        }
     }
 }
 

@@ -10,6 +10,7 @@
 #include "muse_batch_vision.hpp"
 #include "muse_glimmer_model.hpp"
 #include "muse_ram_cache.hpp"
+#include "muse_spec_policy.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -137,6 +138,9 @@ struct Job {
         return c;
     }
     SpecAdaptiveBackoff backoff;
+    MuseSpecPolicy spec_policy;
+    bool spec_policy_on = false;
+    bool spec_copy_active = false;
     int pressure = 0;
     bool reduced = false;
     bool started = false;
@@ -156,18 +160,37 @@ struct Job {
     int admission_reuse = 0;
     int next = 0, pos = 0;
     Clock::time_point start, decode;
-    Job(const GenerateRequest &r, int k) : req(r), sampler(r.sampling, r.prompt_ids), backoff(config(k)) {
+    Job(const GenerateRequest &r, int k)
+        : req(r), sampler(r.sampling, r.prompt_ids), backoff(config(k)),
+          spec_policy(max(1, k)), spec_policy_on(k > 0 && MuseSpecPolicy::env_enabled()) {
         if (r.muse_vision) image_tags = r.muse_vision->image_tags;
+        if (spec_policy_on && !r.prompt_ids.empty()) {
+            spec_policy.observe(r.prompt_ids.data(), r.prompt_ids.size());
+        }
     }
     int depth(int active, int K, bool adaptive) const {
         if (K <= 0) return 0;
         int cap = K;
         if (adaptive) {
-            if (active > 6) return 0;
-            if (active <= 4)
-                cap = reduced ? min(K, 3) : active == 1 ? min(K, 7) : active == 3 ? min(K, 4) : min(K, 3);
-            else
-                cap = min(K, (16 / active) - 1);
+            const int max_row_k = max(0, (64 / max(1, active)) - 1);
+            auto env_k = [](const char* nm, int dflt) {
+                const char* s = getenv(nm);
+                return (s && s[0]) ? max(0, atoi(s)) : dflt;
+            };
+            static const int c2_k  = env_k("XE_MUSE_C2_K", 3);
+            static const int c4_k  = env_k("XE_MUSE_C4_K", 3);
+            static const int c8_k  = env_k("XE_MUSE_C8_K", 0);
+            static const int c16_k = env_k("XE_MUSE_C16_K", 0);
+            int want = K;
+            if (active == 1) want = min(K, 7);
+            else if (active == 2) want = min(K, c2_k);
+            else if (active == 3) want = min(K, 4);
+            else if (active == 4) want = min(K, c4_k);
+            else if (active <= 6) want = (c8_k > 0) ? min(K, c8_k) : min(K, (16 / active) - 1);
+            else if (active <= 8) want = min(K, c8_k);
+            else want = min(K, c16_k);
+            cap = reduced ? min(want, 3) : want;
+            cap = min(cap, max_row_k);
         } else if (active * (cap + 1) > 64) {
             cap = max(0, (64 / active) - 1);
         }
@@ -945,13 +968,29 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     j.drafts.clear();
                     j.ids.clear();
                     j.probs.clear();
+                    j.spec_copy_active = false;
+                    if (k > 0 && j.spec_policy_on) {
+                        j.spec_policy.propose_copy(k, j.drafts);
+                        if (!j.drafts.empty()) {
+                            j.spec_copy_active = true;
+                            k = (int)j.drafts.size();
+                            if (r.sampling.temperature > 0) {
+                                j.ids.reserve((size_t)k);
+                                j.probs.reserve((size_t)k);
+                                for (int d = 0; d < k; ++d) {
+                                    j.ids.push_back({j.drafts[(size_t)d]});
+                                    j.probs.push_back({1.0f});
+                                }
+                            }
+                        }
+                    }
                     spans.push_back({i, j.pos, k + 1});
-                    if (k) {
+                    if (k && !j.spec_copy_active) {
                         bool sample = r.sampling.temperature > 0;
                         proposals.push_back({spans.back(), j.next, sample ? &r.sampling : nullptr,
                                              sample ? &j.sampler : nullptr, &j.drafts,
                                              sample ? &j.ids : nullptr, sample ? &j.probs : nullptr});
-                    } else if (j.backoff.blocked())
+                    } else if (!j.spec_copy_active && j.backoff.blocked())
                         j.backoff.tick();
                 }
 
@@ -997,13 +1036,27 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             const auto &row = rows.at(off + k);
                             bonus = j.sampler.sample_from_topk(row.val, row.idx, row.count, sp);
                         }
-                        j.observe(k, accepted);
+                        if (j.spec_copy_active) {
+                            j.spec_policy.on_copy_round(k, accepted);
+                            j.spec_copy_active = false;
+                        } else {
+                            j.observe(k, accepted);
+                        }
                         int count = clamp_spec_accepted_tokens(j.drafts.data(), accepted, bonus,
                                                                j.stats.completion_tokens, r.max_tokens,
                                                                r.stop_on_eos, eos);
                         if (count < 1 || count > span.rows)
                             throw runtime_error("invalid commit");
                         counts.push_back(count);
+                        if (j.spec_policy_on) {
+                            j.spec_policy.observe(anchor_tok);
+                            for (int t = 1; t < count; ++t) j.spec_policy.observe(j.drafts[(size_t)(t - 1)]);
+                        }
+                        if constexpr (requires { model.dflash_observe_tokens((const int32_t*)nullptr, 0); }) {
+                            const int32_t a32 = (int32_t)anchor_tok;
+                            model.dflash_observe_tokens(&a32, 1);
+                            if (count > 1) model.dflash_observe_tokens(j.drafts.data(), count - 1);
+                        }
                         if (track_ram_tokens) {
                             j.committed_tokens.push_back(anchor_tok);
                             for (int t = 1; t < count; ++t) j.committed_tokens.push_back(j.drafts[(size_t)(t - 1)]);

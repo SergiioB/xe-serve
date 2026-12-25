@@ -770,7 +770,7 @@ void test_high_concurrency_slots() {
         assert(rejected);
     }
 
-    // 2. Adaptive DFlash depth for active=5..32: steps down to 2 (active=5), 1 (active=6), 0 (active>6).
+    // 2. Adaptive DFlash depth for active=5..32: single-wave M<=16 budget (5->2, 6->1, 7+->0 by default).
     {
         using xe2::muse_batch::Job;
         GenerateRequest req = request(128);
@@ -778,6 +778,7 @@ void test_high_concurrency_slots() {
         assert(j.depth(5, 7, true) == 2);
         assert(j.depth(6, 7, true) == 1);
         assert(j.depth(7, 7, true) == 0);
+        assert(j.depth(8, 7, true) == 0);
         assert(j.depth(16, 7, true) == 0);
         assert(j.depth(32, 7, true) == 0);
         assert(j.depth(16, 3, false) == 3);
@@ -948,7 +949,7 @@ int main() {
     Job j(req, 7);
     for (int active = 1; active <= 4; ++active) {
         const int depth = j.depth(active, 7, true);
-        assert(depth > 0 && active * (depth + 1) <= 16);
+        assert(depth > 0 && active * (depth + 1) <= 64);
         constexpr int limits[] = {7, 3, 4, 3};
         assert(depth == limits[active - 1]);
         assert(j.depth(active, 3, false) == 3);
