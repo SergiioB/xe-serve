@@ -433,7 +433,7 @@ inline bool exl3_quad_launch(L0Runtime& l0, const Exl3DecSk& s, int n_proj,
     if ((size_t)n_proj * (size_t)M * (size_t)K * sizeof(uint16_t) > a_f16_bytes) return false;
     const int gy = (M + 15) / 16;
     if (n_proj == 1 && (parts[0]->N / 128) * gy < 32) return false;
-    if (skip_rot && (n_proj != 1 || override_n_part < 1 || override_n_part > kExl3AsumPartStride)) return false;
+    if (skip_rot && (n_proj < 1 || n_proj > 4 || override_n_part < 1 || override_n_part > kExl3AsumPartStride)) return false;
     const int n_part = skip_rot ? override_n_part : exl3_rot_asum_n_part(K);
     if (!skip_rot) {
         l0.launch(s.quad_rot_asum_mwg, (uint32_t)n_part, (uint32_t)M, (uint32_t)n_proj, 16u, 1u, 1u,
