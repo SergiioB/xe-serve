@@ -1234,7 +1234,9 @@ struct MuseGlimmerModel::Impl {
     bool use_xmx_verify_attn = false;
     ze_kernel_handle_t k_gqa_prefill_q4_xmx = nullptr;
     ze_kernel_handle_t k_gqa_prefill_q4_xmx_r16 = nullptr; // 16 query rows per work-group; null on older packs
+    ze_kernel_handle_t k_gqa_prefill_q4_xmx_r16_bc32 = nullptr; // Bc=32 interior-unmasked fast path; default ON (opt-out XE_MG_Q4_BC32=0)
     ze_kernel_handle_t k_gqa_prefill_q4_xmx_r32 = nullptr; // 32 query rows per work-group; null on older packs
+    bool use_q4_bc32 = false;
     bool use_q4_r32 = false;
     ze_kernel_handle_t k_gqa_splitkv_q4_xmx = nullptr;     // XMX split-KV verify attention (Q4 KV, M <= 8); null on older packs
     ze_kernel_handle_t k_gqa_splitkv_q4_xmx_r16 = nullptr; // same rows, 9 <= M <= 16
@@ -1496,7 +1498,10 @@ struct MuseGlimmerModel::Impl {
           use_xmx_verify_attn = k_gqa_splitkv_xmx && want_xmx_verify; }
         k_gqa_prefill_q4_xmx        = rt->get_kernel(mod256, "mg_gqa_prefill_q4_xmx_d128");
         k_gqa_prefill_q4_xmx_r16    = rt->try_get_kernel(mod256, "mg_gqa_prefill_q4_xmx_r16_d128");
+        k_gqa_prefill_q4_xmx_r16_bc32 = rt->try_get_kernel(mod256, "mg_gqa_prefill_q4_xmx_r16_bc32_d128");
         k_gqa_prefill_q4_xmx_r32    = rt->try_get_kernel(mod256, "mg_gqa_prefill_q4_xmx_r32_d128");
+        { const char* e = std::getenv("XE_MG_Q4_BC32");
+          use_q4_bc32 = k_gqa_prefill_q4_xmx_r16_bc32 != nullptr && !(e && e[0] == '0' && e[1] == '\0'); }
         use_q4_r32 = env_flag_on("XE_MG_Q4_R32");
         k_gqa_splitkv_q4_xmx        = rt->try_get_kernel(mod256, "mg_gqa_splitkv_q4_xmx_d128");
         k_gqa_splitkv_q4_xmx_r16    = rt->try_get_kernel(mod256, "mg_gqa_splitkv_q4_xmx_r16_d128");
@@ -3461,9 +3466,11 @@ struct MuseGlimmerModel::Impl {
                                        q_ptr, kc, ks, ko, vc, vs, vo, o_ptr,
                                        sp_M, hq_local, hkv_local, sp_pos, attn_scale);
                         } else {
+                            const bool bc32 = use_q4_bc32 && sp_M >= 256;
                             const bool r16 = k_gqa_prefill_q4_xmx_r16 != nullptr;
-                            rt->launch(r16 ? k_gqa_prefill_q4_xmx_r16 : k_gqa_prefill_q4_xmx, ceil_div_u32(sp_M, r16 ? 16 : 8),
-                                       (uint32_t)hkv_local, 1, r16 ? 512u : 256u, 1, 1,
+                            rt->launch(bc32 ? k_gqa_prefill_q4_xmx_r16_bc32 : (r16 ? k_gqa_prefill_q4_xmx_r16 : k_gqa_prefill_q4_xmx),
+                                       ceil_div_u32(sp_M, (bc32 || r16) ? 16 : 8),
+                                       (uint32_t)hkv_local, 1, (bc32 || r16) ? 512u : 256u, 1, 1,
                                        q_ptr, kc, ks, ko, vc, vs, vo, o_ptr,
                                        sp_M, hq_local, hkv_local, sp_pos, attn_scale);
                         }
@@ -3558,9 +3565,11 @@ struct MuseGlimmerModel::Impl {
                                    d_q, kc, ks, ko, vc, vs, vo, d_attn_o,
                                    M, hq_local, hkv_local, sp_pos, attn_scale);
                     } else {
+                        const bool bc32 = use_q4_bc32 && M >= 256;
                         const bool r16 = k_gqa_prefill_q4_xmx_r16 != nullptr;
-                        rt->launch(r16 ? k_gqa_prefill_q4_xmx_r16 : k_gqa_prefill_q4_xmx, ceil_div_u32(M, r16 ? 16 : 8),
-                                   (uint32_t)hkv_local, 1, r16 ? 512u : 256u, 1, 1,
+                        rt->launch(bc32 ? k_gqa_prefill_q4_xmx_r16_bc32 : (r16 ? k_gqa_prefill_q4_xmx_r16 : k_gqa_prefill_q4_xmx),
+                                   ceil_div_u32(M, (bc32 || r16) ? 16 : 8),
+                                   (uint32_t)hkv_local, 1, (bc32 || r16) ? 512u : 256u, 1, 1,
                                    d_q, kc, ks, ko, vc, vs, vo, d_attn_o,
                                    M, hq_local, hkv_local, sp_pos, attn_scale);
                     }
