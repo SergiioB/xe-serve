@@ -1224,10 +1224,13 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_nvfp4_dp_gemm_bf16_sm = nullptr;
     ze_kernel_handle_t k_bf16_gemm_xmx_bf16 = nullptr;
     ze_kernel_handle_t k_gqa_prefill_xmx = nullptr;
+    ze_kernel_handle_t k_gqa_prefill_xmx_r16 = nullptr;
     ze_kernel_handle_t k_gqa_splitkv_xmx = nullptr; // XMX split-KV verify attention (BF16 KV, M <= 16); null on older packs
     bool use_xmx_verify_attn = false;
     ze_kernel_handle_t k_gqa_prefill_q4_xmx = nullptr;
     ze_kernel_handle_t k_gqa_prefill_q4_xmx_r16 = nullptr; // 16 query rows per work-group; null on older packs
+    ze_kernel_handle_t k_gqa_prefill_q4_xmx_r32 = nullptr; // 32 query rows per work-group; null on older packs
+    bool use_q4_r32 = false;
     ze_kernel_handle_t k_gqa_splitkv_q4_xmx = nullptr;     // XMX split-KV verify attention (Q4 KV, M <= 8); null on older packs
     ze_kernel_handle_t k_gqa_splitkv_q4_xmx_r16 = nullptr; // same rows, 9 <= M <= 16
     bool use_xmx_verify_attn_q4 = false;
@@ -1474,6 +1477,7 @@ struct MuseGlimmerModel::Impl {
         k_nvfp4_dp_gemm_bf16_sm     = rt->get_kernel(mod256, "mg_nvfp4_dp_gemm_bf16_sm");
         k_bf16_gemm_xmx_bf16        = rt->get_kernel(mod256, "mg_bf16_gemm_xmx_bf16");
         k_gqa_prefill_xmx           = rt->get_kernel(mod256, "mg_gqa_prefill_xmx_d128");
+        k_gqa_prefill_xmx_r16       = rt->try_get_kernel(mod256, "mg_gqa_prefill_xmx_r16_d128");
         k_gqa_splitkv_xmx           = rt->try_get_kernel(mod256, "mg_gqa_splitkv_xmx_d128");
         k_df_bidir_attn_xmx         = rt->try_get_kernel(mod256, "mg_dflash_bidir_attn_xmx_d128");
         { const char* e = std::getenv("XE_MG_XMX_DRAFT_ATTN"); use_xmx_draft_attn = k_df_bidir_attn_xmx && !(e && e[0] == '0' && e[1] == 0); }
@@ -1482,6 +1486,8 @@ struct MuseGlimmerModel::Impl {
           use_xmx_verify_attn = k_gqa_splitkv_xmx && want_xmx_verify; }
         k_gqa_prefill_q4_xmx        = rt->get_kernel(mod256, "mg_gqa_prefill_q4_xmx_d128");
         k_gqa_prefill_q4_xmx_r16    = rt->try_get_kernel(mod256, "mg_gqa_prefill_q4_xmx_r16_d128");
+        k_gqa_prefill_q4_xmx_r32    = rt->try_get_kernel(mod256, "mg_gqa_prefill_q4_xmx_r32_d128");
+        use_q4_r32 = env_flag_on("XE_MG_Q4_R32");
         k_gqa_splitkv_q4_xmx        = rt->try_get_kernel(mod256, "mg_gqa_splitkv_q4_xmx_d128");
         k_gqa_splitkv_q4_xmx_r16    = rt->try_get_kernel(mod256, "mg_gqa_splitkv_q4_xmx_r16_d128");
         { const char* e = std::getenv("XE_MG_XMX_VERIFY_ATTN");
@@ -3427,6 +3433,11 @@ struct MuseGlimmerModel::Impl {
                                        d_skv_m, d_skv_l, d_skv_o, sp_M, hq_local, hkv_local, sp_pos, attn_scale, n_splits);
                             rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)sp_M, 1, 16, 1, 1,
                                        d_skv_m, d_skv_l, d_skv_o, o_ptr, sp_M, hq_local, n_splits);
+                        } else if (use_q4_r32 && k_gqa_prefill_q4_xmx_r32 != nullptr && sp_M >= 256) {
+                            rt->launch(k_gqa_prefill_q4_xmx_r32, ceil_div_u32(sp_M, 32),
+                                       (uint32_t)hkv_local, 1, 512u, 1, 1,
+                                       q_ptr, kc, ks, ko, vc, vs, vo, o_ptr,
+                                       sp_M, hq_local, hkv_local, sp_pos, attn_scale);
                         } else {
                             const bool r16 = k_gqa_prefill_q4_xmx_r16 != nullptr;
                             rt->launch(r16 ? k_gqa_prefill_q4_xmx_r16 : k_gqa_prefill_q4_xmx, ceil_div_u32(sp_M, r16 ? 16 : 8),
@@ -3447,7 +3458,9 @@ struct MuseGlimmerModel::Impl {
                         rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)sp_M, 1, 16, 1, 1,
                                    d_skv_m, d_skv_l, d_skv_o, o_ptr, sp_M, hq_local, n_splits);
                     } else {
-                        rt->launch(k_gqa_prefill_xmx, ceil_div_u32(sp_M, 8), (uint32_t)hkv_local, 1, 256, 1, 1,
+                        const bool r16_b = k_gqa_prefill_xmx_r16 != nullptr && sp_M >= 256;
+                        rt->launch(r16_b ? k_gqa_prefill_xmx_r16 : k_gqa_prefill_xmx,
+                                   ceil_div_u32(sp_M, r16_b ? 16 : 8), (uint32_t)hkv_local, 1, r16_b ? 512u : 256u, 1, 1,
                                    q_ptr, kc, vc, o_ptr,
                                    sp_M, hq_local, hkv_local, sp_pos, lw.ring_cap, swa_win, attn_scale);
                     }
@@ -3517,6 +3530,11 @@ struct MuseGlimmerModel::Impl {
                             rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)M, 1, 16, 1, 1,
                                        d_skv_m, d_skv_l, d_skv_o, d_attn_o, M, hq_local, n_splits);
                         }
+                    } else if (use_q4_r32 && k_gqa_prefill_q4_xmx_r32 != nullptr && M >= 256) {
+                        rt->launch(k_gqa_prefill_q4_xmx_r32, ceil_div_u32(M, 32),
+                                   (uint32_t)hkv_local, 1, 512u, 1, 1,
+                                   d_q, kc, ks, ko, vc, vs, vo, d_attn_o,
+                                   M, hq_local, hkv_local, sp_pos, attn_scale);
                     } else {
                         const bool r16 = k_gqa_prefill_q4_xmx_r16 != nullptr;
                         rt->launch(r16 ? k_gqa_prefill_q4_xmx_r16 : k_gqa_prefill_q4_xmx, ceil_div_u32(M, r16 ? 16 : 8),
@@ -3549,7 +3567,9 @@ struct MuseGlimmerModel::Impl {
                                    d_skv_m, d_skv_l, d_skv_o, d_attn_o, M, hq_local, n_splits);
                     }
                 } else {
-                    rt->launch(k_gqa_prefill_xmx, ceil_div_u32(M, 8), (uint32_t)hkv_local, 1, 256, 1, 1,
+                    const bool r16_b = k_gqa_prefill_xmx_r16 != nullptr && M >= 256;
+                    rt->launch(r16_b ? k_gqa_prefill_xmx_r16 : k_gqa_prefill_xmx,
+                               ceil_div_u32(M, r16_b ? 16 : 8), (uint32_t)hkv_local, 1, r16_b ? 512u : 256u, 1, 1,
                                d_q, kc, vc, d_attn_o,
                                M, hq_local, hkv_local, sp_pos, lw.ring_cap, swa_win, attn_scale);
                 }
