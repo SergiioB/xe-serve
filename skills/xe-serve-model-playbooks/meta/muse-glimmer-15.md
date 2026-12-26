@@ -216,5 +216,5 @@ Measured live on `Muse-Glimmer-1.5-30B-EXL3-4.0bpw` (`25.16B` dense = `50.33 GFL
   - Under sustained 230 W INT8 prefill, `Arc Pro B70` (`32` Xe2 cores) sustains **`2,083–2,200 MHz`** (`273–288 TOPS` live INT8 XMX ceiling).
   - `exl3_dp_gemm_i8_row` sustains **`229.4 TOPS` (`84.0%` of live 230 W XMX peak, including H128 + BF16 epilogue)** on `1×` and **`224 TOPS`/card (`82%`)** on `TP=2`. Every non-GEMM prep/norm/SwiGLU/strip kernel runs at **`93–113%` of `456 GB/s` GDDR6 peak**.
   - On `16K`, `TP=2` (`5,494.3 tok/s`) now beats `PP=2` (`5,127.2 tok/s`) by **`+367 tok/s`** while simultaneously delivering **`55 tok/s`** serial decode vs `35 tok/s`.
-
-
+- **Wave-3 verified prefill dead ends (do not repeat):** interleaving `QK0`/`QK1` inside `r64_h4` attention (`+25 ms`), promoting `exl3_input_had128_silu_mul_actq_row_reg` to 256-GRF (`+10.1 ms` net — keep 128-GRF for BW occupancy), 5-slice TP2 taper (`+3.9 ms` vs 4-slice + 2-stage overlapped unpack), deeper EXL3 GEMM software prefetch `EXL3_DP_PF_DIST=2` (`+34 ms`), and 2D-B weight loads on EXL3 INT8 L2-strip (net wash).
+- **Merged batch & prefix-cache upgrades (`#487/#488/#489/#497`):** SHA-256 multimodal batch prefix cache with ViT skip, per-slot L0 graph replay + single-active Tree-DFlash, multi-slot L0 graph replay (`mg_gqa_splitkv_batch_{bf16,q4}_xmx_d128`), and device-side RoPE `inv_freq` (`mg_rope_inv_freq`).

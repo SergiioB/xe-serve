@@ -12,15 +12,16 @@ Which optimization to try, and which already failed: `xe-serve-xe2-xmx-playbooks
 ## 1. Measure the kernel's share first
 
 1. Take a baseline on the exact model, quant, depth, concurrency and drafter.
-2. Attribute GPU time and MBU with `XE_SERVE_TS_PROFILE=1 XE_SERVE_TS_MBU_GBPS=<bw>` (also emits `[TS-RUNTIME]` with syncs, implicit drains, launches, barriers, arg-cache hit %, fast-cache hit %, and H2D/D2H bytes), and host time + wait outcomes with `XE_SERVE_HOST_PROFILE=1` (`sync(ccs/q/b0/b1/ev)`, `spin%`, `block`, `drain`, `arg_hit%`). TS profiling turns graph replay off, so its wall time is not production wall time. `XE_SERVE_PROFILE=1` adds `sync()` calls: do not time with it.
-3. State the ceiling: `step_ms / (step_ms - kernel_ms)`. For Qwen4, `scripts/qwen4_flops_bytes.py <dir>/config.json --mode prefill|decode` in this skill counts FLOPs and bytes.
+2. Attribute GPU time, gaps (`gpu_active / gpu_span`), and MBU with `XE_SERVE_TS_PROFILE=1 XE_SERVE_TS_MBU_GBPS=<bw>` (also emits `[TS-RUNTIME]` with syncs, implicit drains, launches, barriers, arg-cache hit %, fast-cache hit %, and H2D/D2H bytes), and host time + wait outcomes with `XE_SERVE_HOST_PROFILE=1` (`sync(ccs/q/b0/b1/ev)`, `spin%`, `block`, `drain`, `arg_hit%`). Sample live `sysfs` clock/power under sustained prefill load (`Arc Pro B70` throttles from `2,800 MHz` boost to `2,083–2,200 MHz` @ `230 W`, i.e., `273–288 TOPS` live INT8 peak — never price utilization against boost clock). TS profiling turns graph replay off, so its wall time is not production wall time. `XE_SERVE_PROFILE=1` adds `sync()` calls: do not time with it.
+3. State the ceiling: `step_ms / (step_ms - kernel_ms)` and split step time into (a) XMX GEMM compute vs live-clock peak, (b) BW-bound prep/norm/strip kernels vs pin BW, and (c) inter-kernel / BCS wait gaps (`gpu_span - gpu_active`). For Qwen4, `scripts/qwen4_flops_bytes.py <dir>/config.json --mode prefill|decode` in this skill counts FLOPs and bytes.
 
-Done when you can name the kernel's ms per step and the largest end-to-end gain it can give. A 15% faster kernel that takes 20% of the step gives about 3%.
+Done when you can name the kernel's ms per step, total gap ms, and the largest end-to-end gain it can give. A 15% faster kernel that takes 20% of the step gives about 3%.
 
 ## 2. Write the kernel
 
-- **GRF:** 128-GRF runs `64` threads per Xe-core, 256-GRF runs `32`. Start decode and verify at 128, tall DPAS tiles at 256, then let the profile decide per kernel.
+- **GRF & mode continuity:** 128-GRF runs `64` threads per Xe-core, 256-GRF runs `32`. Start decode and verify at 128, tall DPAS tiles at 256, then let the profile decide per kernel. **Avoid `128 <-> 256` GRF ping-pong during prefill (`M > 16`):** interleaving `128-GRF` helper kernels between `256-GRF` XMX DPAS GEMMs forces a `STATE_COMPUTE_MODE` pipeline flush (`~20–50 µs` gap/switch). Prefer `256-GRF`, `0 B` SLM, `0`-barrier, register-cached row-wide prefill helpers (`mg_qk_norm_rope_kv_bf16_row_d128`, `mg_attn_sigmoid_gate_had128_actq_row`, `mg_tp2_ar_pack_i8_g128_p2p`), while still checking BW-bound kernels per-kernel (`exl3_input_had128_silu_mul_actq_row_reg` remained `10.1 ms` faster at `128-GRF`).
 - **Work-group size:** at SIMD16 keep 256-GRF groups at `<= 512` work-items. A larger one builds cleanly and fails only at `zeKernelCreate` (`0x78000013`), so load the kernel on a GPU before you trust the build.
+- **Guard single-lane / first-split loads in hot DPAS epilogues:** e.g. restricting `exl3_load_sx8(Xhat_sum)` in `exl3_dp_gemm_i8_row` to `if ((BIAS_ON) && _sp == 0 && lane == 0)` saved `6.4 ms` (`0-ULP` bit-exact) on `1× 4K` by eliminating wasted LSU traffic on non-consuming lanes.
 - **Order is part of the contract:** keep subgroup size, reduction order and FP32 accumulation order. Keep the module's build flags, `-cl-fp32-correctly-rounded-divide-sqrt` included.
 - **Shared helpers** go in `kernels/xe2_common.h`. Before you write a decoder or converter, look there; before you change one, list every module that includes it and rebuild them all.
 - **IGC & subgroup convergence traps** (gates 18 and 19 in `tests/audit_static.py`, plus `#460`):
