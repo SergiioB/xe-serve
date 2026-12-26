@@ -726,7 +726,7 @@ inline float exl3_dp_h4(const float v0, const float v1, const float v2, const fl
 //   H128 = H4 (across 4 sub-groups, via SLM) x H2 (the two N-tiles of this SG) x H16 (lanes).
 //   KSH = scale applied after the H128 butterfly (includes 1/sqrt(128)), KSN = scale when apply_out_h128 == 0.
 //   BIAS_ON adds the zero-bias term sqrt(128) * BIAS_F32 * Xhat_sum[m] at n_local == 0 (or every column when no H128).
-#define EXL3_DP_EPI_RB_EX(FA, FB, ROW0, BIAS_ON, BIAS_F32, KSH, KSN) { \
+#define EXL3_DP_EPI_RB_EX_B(FA, FB, ROW0, BIAS_ON, BIAS_F32, KSH, KSN, TAIL_BAR) { \
     const int _r0 = (ROW0); \
     if (apply_out_h128 != 0) { \
         const float8 _t0 = (FA) + (FB); \
@@ -756,7 +756,7 @@ inline float exl3_dp_h4(const float v0, const float v1, const float v2, const fl
             EXL3_DP_STORE8(colx0, _r0, _ob0); \
             EXL3_DP_STORE8(colx1, _r0, _ob1); \
         } \
-        barrier(CLK_LOCAL_MEM_FENCE); \
+        if (TAIL_BAR) barrier(CLK_LOCAL_MEM_FENCE); \
     } else if (live_n && _r0 < M) { \
         float8 _xh = (float8)(0.0f); \
         if (BIAS_ON) _xh = exl3_load_sx8(Xhat_sum, _r0, M); \
@@ -772,8 +772,14 @@ inline float exl3_dp_h4(const float v0, const float v1, const float v2, const fl
     } \
 }
 
+#define EXL3_DP_EPI_RB_EX(FA, FB, ROW0, BIAS_ON, BIAS_F32, KSH, KSN) \
+    EXL3_DP_EPI_RB_EX_B(FA, FB, ROW0, BIAS_ON, BIAS_F32, KSH, KSN, 1)
+
 #define EXL3_DP_EPI_RB(FA, FB, ROW0, BIAS_ON, KSH, KSN) \
-    EXL3_DP_EPI_RB_EX(FA, FB, ROW0, BIAS_ON, EXL3_I8_ZERO_BIAS_F32, KSH, KSN)
+    EXL3_DP_EPI_RB_EX_B(FA, FB, ROW0, BIAS_ON, EXL3_I8_ZERO_BIAS_F32, KSH, KSN, 1)
+
+#define EXL3_DP_EPI_RB_LAST(FA, FB, ROW0, BIAS_ON, KSH, KSN) \
+    EXL3_DP_EPI_RB_EX_B(FA, FB, ROW0, BIAS_ON, EXL3_I8_ZERO_BIAS_F32, KSH, KSN, 0)
 
 // ---- B.1 INT8 W8A8 g128 strip GEMM (per-128-group int32 -> fp32 rescale) ----
 //   A_i8 [M, K] int8 (H128-rotated, per-128-group quantized), Sx [K/128, M], Xhat_sum [M]
@@ -1442,7 +1448,7 @@ kernel void exl3_dp_gemm_i8_row(
     EXL3_DP_EPI_RB(f0, f4, rm0 +  0, 1, EXL3_C_MUL1_4X_F32 * EXL3_INV_SQRT128, EXL3_C_MUL1_4X_F32);
     EXL3_DP_EPI_RB(f1, f5, rm0 +  8, 1, EXL3_C_MUL1_4X_F32 * EXL3_INV_SQRT128, EXL3_C_MUL1_4X_F32);
     EXL3_DP_EPI_RB(f2, f6, rm0 + 16, 1, EXL3_C_MUL1_4X_F32 * EXL3_INV_SQRT128, EXL3_C_MUL1_4X_F32);
-    EXL3_DP_EPI_RB(f3, f7, rm0 + 24, 1, EXL3_C_MUL1_4X_F32 * EXL3_INV_SQRT128, EXL3_C_MUL1_4X_F32);
+    EXL3_DP_EPI_RB_LAST(f3, f7, rm0 + 24, 1, EXL3_C_MUL1_4X_F32 * EXL3_INV_SQRT128, EXL3_C_MUL1_4X_F32);
 }
 
 // ---- Exact-int32 2-Pass L2-Hot Split-K for K >= 16384 (e.g. 1x/PP2 mlp_down K=19968 -> 2x K=9984 < 24 MiB L2) ----
@@ -1667,6 +1673,7 @@ kernel void exl3_dp_gemm_i8_row_sk_p1(
     EXL3_DP_EPI_RB(f0, f4, rm0 +  0, 1, EXL3_C_MUL1_4X_F32 * EXL3_INV_SQRT128, EXL3_C_MUL1_4X_F32);
     EXL3_DP_EPI_RB(f1, f5, rm0 +  8, 1, EXL3_C_MUL1_4X_F32 * EXL3_INV_SQRT128, EXL3_C_MUL1_4X_F32);
     EXL3_DP_EPI_RB(f2, f6, rm0 + 16, 1, EXL3_C_MUL1_4X_F32 * EXL3_INV_SQRT128, EXL3_C_MUL1_4X_F32);
-    EXL3_DP_EPI_RB(f3, f7, rm0 + 24, 1, EXL3_C_MUL1_4X_F32 * EXL3_INV_SQRT128, EXL3_C_MUL1_4X_F32);
+    EXL3_DP_EPI_RB_LAST(f3, f7, rm0 + 24, 1, EXL3_C_MUL1_4X_F32 * EXL3_INV_SQRT128, EXL3_C_MUL1_4X_F32);
 }
+
 

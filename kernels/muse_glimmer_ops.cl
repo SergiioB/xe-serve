@@ -8071,10 +8071,11 @@ kernel void mg_tp2_ar_pack_i8_g128_p2p(
     const int lane  = (int)get_sub_group_local_id();
     const int tid   = (int)get_local_id(0);
     const int n_grp = H >> 7;
-    const long sc_off = (long)total_M * (long)H;
+    const long row_stride = ((long)H + (long)n_grp * 2L + 63L) & ~63L;
+    global uchar* row_base = dst + (long)m * row_stride;
     global const uint4* srow_v = (global const uint4*)(src + (long)m * (long)H);
-    global uint2*       qrow_v = (global uint2*)(dst + (long)m * (long)H);
-    global half*        sc_row = ((global half*)(dst + sc_off)) + (long)m * (long)n_grp;
+    global uint2*       qrow_v = (global uint2*)row_base;
+    global half*        sc_row = (global half*)(row_base + H);
     local ushort slm_sc[64];
 
     for (int g = sg; g < n_grp; g += 16) {
@@ -8121,10 +8122,11 @@ kernel void mg_tp2_ar_unpack_add_i8_g128(
     const int sg    = (int)get_sub_group_id();
     const int lane  = (int)get_sub_group_local_id();
     const int n_grp = H >> 7;
-    const long sc_off = (long)total_M * (long)H;
-    global const half*  sc_row = ((global const half*)(my_slot + sc_off)) + (long)m * (long)n_grp;
+    const long row_stride = ((long)H + (long)n_grp * 2L + 63L) & ~63L;
+    global const uchar* row_base = my_slot + (long)m * row_stride;
+    global const half*  sc_row = (global const half*)(row_base + H);
     global uint4*       arow_v = (global uint4*)(buf + (long)m * (long)H);
-    global const uint2* qrow_v = (global const uint2*)(my_slot + (long)m * (long)H);
+    global const uint2* qrow_v = (global const uint2*)row_base;
 
     for (int g = sg; g < n_grp; g += 16) {
         const int idx = (g << 4) + lane;
@@ -8158,9 +8160,10 @@ kernel void mg_tp2_ar_unpack_add_i8_g128_post_pre_norm_bf16(
     const int n_grp = H >> 7;
     const int n_vec = H >> 3;
     const long row_off = (long)m * (long)H;
-    const long sc_off  = (long)total_M * (long)H;
-    global const half*  sc_row = ((global const half*)(my_slot + sc_off)) + (long)m * (long)n_grp;
-    global const uint2* qrow_v = (global const uint2*)(my_slot + row_off);
+    const long row_stride = ((long)H + (long)n_grp * 2L + 63L) & ~63L;
+    global const uchar* row_base = my_slot + (long)m * row_stride;
+    global const half*  sc_row = (global const half*)(row_base + H);
+    global const uint2* qrow_v = (global const uint2*)row_base;
     global const uint4* sv     = (global const uint4*)(sub_out + row_off);
 
     local float sg_red[16];
@@ -8711,8 +8714,9 @@ kernel void mg_tp2_ar_unpack_add_i8_g128_post_pre_norm_had128_actq2_bf16(
     const int lane  = (int)get_sub_group_local_id();
     const int n_grp = H >> 7;
     const long row_off = (long)m * (long)H;
-    const long sc_off  = (long)total_M * (long)H;
-    global const half* sc_row = ((global const half*)(my_slot + sc_off)) + (long)m * (long)n_grp;
+    const long row_stride = ((long)H + (long)n_grp * 2L + 63L) & ~63L;
+    global const uchar* row_base = my_slot + (long)m * row_stride;
+    global const half* sc_row = (global const half*)(row_base + H);
 
     local float sg_nred[2][16];
     local float sg_mred[2][16];
@@ -8726,7 +8730,7 @@ kernel void mg_tp2_ar_unpack_add_i8_g128_post_pre_norm_had128_actq2_bf16(
         if (g < n_grp) {
             const int k0 = g << 7;
             const float   sc = (float)sc_row[g];
-            const char8   q  = as_char8(intel_sub_group_block_read_uc8(my_slot + row_off + k0));
+            const char8   q  = as_char8(intel_sub_group_block_read_uc8(row_base + k0));
             const ushort8 a  = intel_sub_group_block_read_us8(sub_out + row_off + k0);
             ushort8 sp;
             #pragma unroll
@@ -8796,7 +8800,7 @@ kernel void mg_tp2_ar_unpack_add_i8_g128_post_pre_norm_had128_actq2_bf16(
     }
 }
 
-// 21q. Zero-d_h Fused TP=2 Column-Striped (or flat strip_cols==H) INT8 Unpack-Add + Sandwich Norm + 4-Way H128 ActQuant (Post-MLP -> QKVG).
+// 21q. Zero-d_h Fused TP=2 Column-Striped (or flat row-interleaved strip_cols==H) INT8 Unpack-Add + Sandwich Norm + 4-Way H128 ActQuant (Post-MLP -> QKVG).
 // Grid: (total_M, 1, 1), Local: (256, 1, 1)
 __attribute__((reqd_work_group_size(256, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(MG_SG)))
@@ -8832,6 +8836,8 @@ kernel void mg_tp2_ar_unpack_add_i8_g128_cols_post_pre_norm_had128_actq4_bf16(
     const int strip_g = strip_cols >> 7;
     const long row_off = (long)m * (long)H;
     const long strip_stride = (((long)total_M * (long)strip_cols + (long)total_M * (long)strip_g * 2L) + 63L) & ~63L;
+    const long flat_row_stride = ((long)H + (long)n_grp * 2L + 63L) & ~63L;
+    global const uchar* flat_row_base = my_slot + (long)m * flat_row_stride;
 
     local float sg_nred[2][16];
     local float sg_mred[4][16];
@@ -8843,13 +8849,20 @@ kernel void mg_tp2_ar_unpack_add_i8_g128_cols_post_pre_norm_had128_actq4_bf16(
     for (int k = 0; k < 4; ++k) {
         const int g = sg + k * 16;
         if (g < n_grp) {
-            const int st = g / strip_g;
-            const int lg = g - st * strip_g;
-            const int st_cols = min(strip_cols, H - st * strip_cols);
-            const int st_g    = st_cols >> 7;
-            global const uchar* st_base = my_slot + (long)st * strip_stride;
-            const float   sc = (float)(((global const half*)(st_base + (long)total_M * (long)st_cols))[(long)m * (long)st_g + lg]);
-            const char8   q  = as_char8(intel_sub_group_block_read_uc8(st_base + (long)m * (long)st_cols + (lg << 7)));
+            float sc;
+            char8 q;
+            if (strip_cols == H) {
+                sc = (float)(((global const half*)(flat_row_base + H))[g]);
+                q  = as_char8(intel_sub_group_block_read_uc8(flat_row_base + (g << 7)));
+            } else {
+                const int st = g / strip_g;
+                const int lg = g - st * strip_g;
+                const int st_cols = min(strip_cols, H - st * strip_cols);
+                const int st_g    = st_cols >> 7;
+                global const uchar* st_base = my_slot + (long)st * strip_stride;
+                sc = (float)(((global const half*)(st_base + (long)total_M * (long)st_cols))[(long)m * (long)st_g + lg]);
+                q  = as_char8(intel_sub_group_block_read_uc8(st_base + (long)m * (long)st_cols + (lg << 7)));
+            }
             const ushort8 a  = intel_sub_group_block_read_us8(sub_out + row_off + (g << 7));
             ushort8 sp;
             #pragma unroll

@@ -2037,6 +2037,11 @@ struct MuseGlimmerModel::Impl {
         h_top64_vals      = static_cast<float*>(rt->alloc_host((size_t)head_cap * 64ULL * sizeof(float)));
     }
 
+    static size_t tp2_i8_g128_pack_bytes(int nr, int H) {
+        const size_t row_stride = ((size_t)H + (size_t)(H >> 7) * sizeof(uint16_t) + 63ULL) & ~63ULL;
+        return (size_t)nr * row_stride;
+    }
+
     void init_tp2_buffers() {
         if (opt.tp_size <= 1 || opt.tp_peer == nullptr) return;
         if (opt.tp_peer->p2p && !rt->has_copy_engine()) rt->init_copy_engine(16);
@@ -2055,10 +2060,7 @@ struct MuseGlimmerModel::Impl {
         // (e.g. 1000 rows -> 13,312,000 bytes) would otherwise leave the slot
         // tail unpadded. The fail-closed check in tp2_allreduce_inplace guards
         // any future format that outgrows the slot.
-        const size_t sc_per_row = std::max<size_t>(
-            sizeof(float), ((size_t)cfg.hidden_size / 128ULL + 1ULL) * sizeof(uint16_t));
-        const size_t pack_b_g128 = ((((size_t)tp_max_rows * (size_t)cfg.hidden_size) + 63ULL) & ~63ULL) +
-                                   (size_t)tp_max_rows * sc_per_row + 512ULL;
+        const size_t pack_b_g128 = tp2_i8_g128_pack_bytes(tp_max_rows, cfg.hidden_size) + 512ULL;
         const size_t pack_b_full = ((((size_t)tp_max_rows * (size_t)cfg.hidden_size) + 15ULL) & ~15ULL) +
                                     (size_t)tp_max_rows * sizeof(float);
         const size_t pack_b_max = std::max(pack_b_full, pack_b_g128);
@@ -2154,7 +2156,7 @@ struct MuseGlimmerModel::Impl {
                 const uint64_t ep = ++tp_ar_seq;
                 const int slot = (int)(ep & 1ULL);
                 if (use_g128) {
-                    const size_t pb = (size_t)nr * (size_t)D + (size_t)nr * (size_t)(D / 128) * sizeof(uint16_t);
+                    const size_t pb = tp2_i8_g128_pack_bytes(nr, D);
                     if (pb > tp_epoch_bytes) {
                         throw std::runtime_error("Fail-closed: TP i8_g128 pack exceeds epoch slot (" +
                                                  std::to_string(pb) + " > " + std::to_string(tp_epoch_bytes) + ")");
@@ -2237,7 +2239,7 @@ struct MuseGlimmerModel::Impl {
             void* n_ptr = static_cast<uint8_t*>(norm_out) + row_off_b;
             const uint64_t ep = ++tp_ar_seq;
             const int slot = (int)(ep & 1ULL);
-            const size_t pb = (size_t)nr * (size_t)D + (size_t)nr * (size_t)(D / 128) * sizeof(uint16_t);
+            const size_t pb = tp2_i8_g128_pack_bytes(nr, D);
             if (bcs_ok && pb <= tp_pack_local_bytes && pb <= tp_slot_bytes) {
                 ze_event_handle_t ev0 = rt->copy_event(0);
                 ze_event_handle_t ev_done = rt->copy_event(4);
@@ -2393,7 +2395,7 @@ struct MuseGlimmerModel::Impl {
     }
 
     bool can_exl3_dp_i8_part(const MuseLinear& lin, int M, int D, int layer_idx) const {
-        if (!exl3_dp_enabled || !exl3_dp.row_i8_enabled || exl3_dp.int4_enabled) return false;
+        if (!exl3_dp_enabled || !exl3_dp.row_i8_enabled) return false;
         if (lin.fmt != MuseQuantFormat::EXL3_MUL1 || lin.exl3_parts.size() != 1) return false;
         const auto& p = lin.exl3_parts[0];
         if (p.K != D || p.col_offset != 0 || p.N != lin.N) return false;
@@ -2506,7 +2508,7 @@ struct MuseGlimmerModel::Impl {
         if (M <= slice_rows || (M + slice_rows - 1) / slice_rows > 8) return false;
 
         auto pack_bytes_for = [&](int nr) -> size_t {
-            return (size_t)nr * (size_t)D + (size_t)nr * (size_t)(D / 128) * sizeof(uint16_t);
+            return tp2_i8_g128_pack_bytes(nr, D);
         };
         std::vector<Exl3DpRowSlice> slices;
         size_t total_packed = 0;
@@ -2582,7 +2584,171 @@ struct MuseGlimmerModel::Impl {
         return true;
     }
 
-    bool muse_tp2_can_defer_gate_proj(
+    struct Tp2SliceRec { int r0; int nr; size_t byte_off; };
+
+    // Geometric tapering slice planner for CCS/BCS P2P overlap:
+    // Keeps slices large (up to max_nr, 256-aligned for full XMX M-tiles) and tapers >= 0.50x
+    // so slice i+1's CCS hides 100% of slice i's BCS P2P DMA, leaving only a <= 512-row tail.
+    static bool plan_tp2_tapered_slices(int M, int max_nr, int D, Tp2SliceRec* recs, int max_recs,
+                                        int& out_n_slices, size_t& out_total_packed) {
+        out_n_slices = 0;
+        out_total_packed = 0;
+        int r0 = 0;
+        while (r0 < M) {
+            if (out_n_slices >= max_recs) return false;
+            const int left = M - r0;
+            int nr = left;
+            if (left > max_nr + 1536) {
+                nr = max_nr;
+            } else if (left > 512) {
+                int target = (left * 55 + 50) / 100;
+                int cap = (left * 67) / 100;
+                nr = ((target + 128) / 256) * 256;
+                if (nr > cap) nr = (cap / 256) * 256;
+                if (nr > max_nr) nr = max_nr;
+                if (nr < 256) nr = 256;
+                if (nr >= left) nr = 256;
+            }
+            const size_t pb = tp2_i8_g128_pack_bytes(nr, D);
+            recs[out_n_slices++] = {r0, nr, out_total_packed};
+            out_total_packed += pb;
+            r0 += nr;
+        }
+        return (out_n_slices >= 2 && out_n_slices <= max_recs);
+    }
+
+    struct Tp2MlpStripPlan {
+        int gslot = -1, uslot = -1, dslot = -1;
+        int max_nr = 0;
+        bool use_dh_for_u = false;
+        void* g_slice = nullptr;
+        void* u_slice = nullptr;
+        void* gate_strip = nullptr;
+        void* up_strip = nullptr;
+        void* down_strip = nullptr;
+        void* silu_a_i8 = nullptr;
+    };
+
+    bool muse_tp2_plan_mlp_strips(const MuseLayerWeights& lw, int layer_idx, int M, int D, Tp2MlpStripPlan& out) const {
+        if (muse_tp_overlap_req_slices() < 0) return false;
+        if (opt.tp_size <= 1 || opt.tp_peer == nullptr || !opt.tp_peer->p2p || tp_bf16_prefill) return false;
+        if (!use_bcs_ar || !rt->has_copy_engine() || tp_pack_local_dev == nullptr) return false;
+        if (M < 1024 || M > tp_max_rows || D > 8192 || (D % 128) != 0 || (inter_local % 128) != 0 || inter_local > 20480) return false;
+        if (lw.fused_mlp_gu || lw.lora_scale != 0.0f || !exl3_dp_enabled || !exl3_dp.row_i8_enabled) return false;
+        if (exl3_dp.gemm_i8_row == nullptr || exl3_dp.prep_silu_i8_row_128_reg == nullptr) return false;
+        if (k_tp2_ar_pack_i8_g128_p2p == nullptr || k_tp2_ar_unpack_add_i8_g128_post_pre_norm == nullptr) return false;
+        if (lw.mlp_gate.fmt != MuseQuantFormat::EXL3_MUL1 || lw.mlp_gate.exl3_parts.size() != 1) return false;
+        if (lw.mlp_up.fmt   != MuseQuantFormat::EXL3_MUL1 || lw.mlp_up.exl3_parts.size()   != 1) return false;
+        if (lw.mlp_down.fmt != MuseQuantFormat::EXL3_MUL1 || lw.mlp_down.exl3_parts.size() != 1) return false;
+
+        const auto& gp = lw.mlp_gate.exl3_parts[0];
+        const auto& up = lw.mlp_up.exl3_parts[0];
+        const auto& dp = lw.mlp_down.exl3_parts[0];
+        if (gp.N != inter_local || gp.K != D || gp.col_offset != 0) return false;
+        if (up.N != inter_local || up.K != D || up.col_offset != 0) return false;
+        if (dp.N != D || dp.K != inter_local || dp.col_offset != 0) return false;
+        if (exl3_dp_choose_layer(layer_idx, gp.bits2, M, gp.N, gp.K) != Exl3DpPath::StripInt8) return false;
+        if (exl3_dp_choose_layer(layer_idx, up.bits2, M, up.N, up.K) != Exl3DpPath::StripInt8) return false;
+        if (exl3_dp_choose_layer(layer_idx, dp.bits2, M, dp.N, dp.K) != Exl3DpPath::StripInt8) return false;
+        out.gslot = exl3_dp_i8_slot(gp.bits2);
+        out.uslot = exl3_dp_i8_slot(up.bits2);
+        out.dslot = exl3_dp_i8_slot(dp.bits2);
+        if (out.gslot < 0 || out.uslot < 0 || out.dslot < 0) return false;
+        if (!exl3_dp.strip_i8[static_cast<size_t>(out.gslot)] ||
+            !exl3_dp.strip_i8[static_cast<size_t>(out.uslot)] ||
+            !exl3_dp.strip_i8[static_cast<size_t>(out.dslot)]) return false;
+
+        const size_t mlp_g_bytes      = (size_t)scratch_rows * (size_t)(2 * inter_local) * sizeof(uint16_t);
+        const size_t mlp_act_bytes    = (size_t)scratch_rows * (size_t)inter_local * sizeof(uint16_t);
+        const size_t dh_bytes         = (size_t)scratch_rows * (size_t)D * sizeof(uint16_t);
+        const size_t gu_strip_bytes   = ((size_t)inter_local * (size_t)D + 63ULL) & ~63ULL;
+        const size_t down_strip_bytes = ((size_t)D * (size_t)inter_local + 63ULL) & ~63ULL;
+        if (2ULL * gu_strip_bytes + 128ULL >= mlp_g_bytes || down_strip_bytes + 64ULL >= mlp_act_bytes) return false;
+
+        const size_t rem_g = mlp_g_bytes - 2ULL * gu_strip_bytes - 128ULL;
+        const size_t rem_a = mlp_act_bytes - down_strip_bytes;
+        const int max_nr_g2 = (int)(rem_g / (2ULL * (size_t)inter_local * sizeof(uint16_t)));
+        const int max_nr_g1 = (int)(rem_g / ((size_t)inter_local * sizeof(uint16_t)));
+        const int max_nr_dh = (int)(dh_bytes / ((size_t)inter_local * sizeof(uint16_t)));
+        const int max_nr_a  = (int)(rem_a / (size_t)inter_local);
+        out.use_dh_for_u = (std::min(max_nr_g1, max_nr_dh) > max_nr_g2);
+        const int max_nr_gu = out.use_dh_for_u ? std::min(max_nr_g1, max_nr_dh) : max_nr_g2;
+        out.max_nr = std::min({max_nr_gu, max_nr_a, M, 2048});
+        out.max_nr = (out.max_nr / 256) * 256;
+        if (out.max_nr < 512) return false;
+
+        const size_t gu_slice_bytes = ((size_t)out.max_nr * (size_t)inter_local * sizeof(uint16_t) + 63ULL) & ~63ULL;
+        const size_t silu_a_bytes   = (size_t)out.max_nr * (size_t)inter_local;
+        const size_t n_g_in_mlpg    = out.use_dh_for_u ? 1ULL : 2ULL;
+        if (n_g_in_mlpg * gu_slice_bytes + 2ULL * gu_strip_bytes > mlp_g_bytes) return false;
+        if (out.use_dh_for_u && gu_slice_bytes > dh_bytes) return false;
+        if (down_strip_bytes + silu_a_bytes > mlp_act_bytes) return false;
+
+        out.g_slice    = d_mlp_g;
+        out.u_slice    = out.use_dh_for_u ? d_h : (static_cast<uint8_t*>(d_mlp_g) + gu_slice_bytes);
+        out.gate_strip = static_cast<uint8_t*>(d_mlp_g) + n_g_in_mlpg * gu_slice_bytes;
+        out.up_strip   = static_cast<uint8_t*>(out.gate_strip) + gu_strip_bytes;
+        out.down_strip = d_mlp_act;
+        out.silu_a_i8  = static_cast<uint8_t*>(d_mlp_act) + down_strip_bytes;
+        return true;
+    }
+
+    // Overlap next-stage MLP weight strip dequant with the final slice's BCS P2P DMA (0 aliasing: d_mlp_g & d_mlp_act are dead!).
+    bool muse_tp2_try_predecode_mlp_strips(const MuseLayerWeights& lw, int layer_idx, int M, int D) {
+        Tp2MlpStripPlan mp;
+        if (!muse_tp2_plan_mlp_strips(lw, layer_idx, M, D, mp)) return false;
+        Tp2SliceRec recs[12];
+        int n_slices = 0;
+        size_t total_packed = 0;
+        if (!plan_tp2_tapered_slices(M, mp.max_nr, D, recs, 12, n_slices, total_packed)) return false;
+        if (total_packed > tp_pack_local_bytes || total_packed > tp_slot_bytes) return false;
+        const auto& gp = lw.mlp_gate.exl3_parts[0];
+        const auto& up = lw.mlp_up.exl3_parts[0];
+        const auto& dp = lw.mlp_down.exl3_parts[0];
+        const uint32_t gu_blk_groups   = (uint32_t)((D / 128 + kExl3DpBlocksPerItem - 1) / kExl3DpBlocksPerItem);
+        const uint32_t down_blk_groups = (uint32_t)((inter_local / 128 + kExl3DpBlocksPerItem - 1) / kExl3DpBlocksPerItem);
+        const uint32_t gu_strip_gx     = (uint32_t)((inter_local + 127) / 128);
+        const uint32_t down_strip_gx   = (uint32_t)((D + 127) / 128);
+        rt->launch(exl3_dp.strip_i8[static_cast<size_t>(mp.gslot)], gu_strip_gx, gu_blk_groups, 1u, 128u, 1u, 1u,
+                   gp.w_pack, mp.gate_strip, gp.N, 0, gp.N, gp.K, kExl3DpBlocksPerItem);
+        rt->launch(exl3_dp.strip_i8[static_cast<size_t>(mp.uslot)], gu_strip_gx, gu_blk_groups, 1u, 128u, 1u, 1u,
+                   up.w_pack, mp.up_strip, up.N, 0, up.N, up.K, kExl3DpBlocksPerItem);
+        rt->launch(exl3_dp.strip_i8[static_cast<size_t>(mp.dslot)], down_strip_gx, down_blk_groups, 1u, 128u, 1u, 1u,
+                   dp.w_pack, mp.down_strip, dp.N, 0, dp.N, dp.K, kExl3DpBlocksPerItem);
+        return true;
+    }
+
+    // Overlap next-layer Attn (gate_proj + q_proj + o_proj) strip dequant in dead d_mlp_g with MLP's final BCS P2P DMA!
+    bool muse_tp2_try_predecode_attn_strips(const MuseLayerWeights& next_lw, int M, int q_dim, int D) {
+        if (!muse_tp2_can_defer_q_and_gate(next_lw, next_lw.layer_idx, M, q_dim, D)) return false;
+        const auto& gp = next_lw.gate_proj.exl3_parts[0];
+        const auto& qp = next_lw.q_proj.exl3_parts[0];
+        const auto& op = next_lw.o_proj.exl3_parts[0];
+        const size_t gate_strip_bytes = ((size_t)gp.N * (size_t)gp.K + 63ULL) & ~63ULL;
+        const size_t q_strip_bytes    = ((size_t)qp.N * (size_t)qp.K + 63ULL) & ~63ULL;
+        const size_t o_strip_bytes    = ((size_t)op.N * (size_t)op.K + 63ULL) & ~63ULL;
+        const size_t mlp_g_bytes      = (size_t)scratch_rows * (size_t)(2 * inter_local) * sizeof(uint16_t);
+        if (gate_strip_bytes + q_strip_bytes + o_strip_bytes > mlp_g_bytes) return false;
+        const int gslot = exl3_dp_i8_slot(gp.bits2);
+        const int qslot = exl3_dp_i8_slot(qp.bits2);
+        const int oslot = exl3_dp_i8_slot(op.bits2);
+        if (gslot < 0 || qslot < 0 || oslot < 0) return false;
+        void* gate_strip = d_mlp_g;
+        void* q_strip    = static_cast<uint8_t*>(d_mlp_g) + gate_strip_bytes;
+        void* o_strip    = static_cast<uint8_t*>(q_strip) + q_strip_bytes;
+        const uint32_t g_blk = (uint32_t)((gp.K / 128 + kExl3DpBlocksPerItem - 1) / kExl3DpBlocksPerItem);
+        const uint32_t q_blk = (uint32_t)((qp.K / 128 + kExl3DpBlocksPerItem - 1) / kExl3DpBlocksPerItem);
+        const uint32_t o_blk = (uint32_t)((op.K / 128 + kExl3DpBlocksPerItem - 1) / kExl3DpBlocksPerItem);
+        rt->launch(exl3_dp.strip_i8[static_cast<size_t>(gslot)], (uint32_t)((gp.N + 127) / 128), g_blk, 1u, 128u, 1u, 1u,
+                   gp.w_pack, gate_strip, gp.N, 0, gp.N, gp.K, kExl3DpBlocksPerItem);
+        rt->launch(exl3_dp.strip_i8[static_cast<size_t>(qslot)], (uint32_t)((qp.N + 127) / 128), q_blk, 1u, 128u, 1u, 1u,
+                   qp.w_pack, q_strip, qp.N, 0, qp.N, qp.K, kExl3DpBlocksPerItem);
+        rt->launch(exl3_dp.strip_i8[static_cast<size_t>(oslot)], (uint32_t)((op.N + 127) / 128), o_blk, 1u, 128u, 1u, 1u,
+                   op.w_pack, o_strip, op.N, 0, op.N, op.K, kExl3DpBlocksPerItem);
+        return true;
+    }
+
+    bool muse_tp2_can_defer_q_and_gate(
         const MuseLayerWeights& lw, int layer_idx, int M, int q_dim, int D
     ) const {
         if (muse_tp_overlap_req_slices() < 0) return false;
@@ -2592,9 +2758,11 @@ struct MuseGlimmerModel::Impl {
         if (lw.kv_q4 || lw.fused_qkvg || lw.lora_scale != 0.0f) return false;
         if (lw.o_proj.fmt != MuseQuantFormat::EXL3_MUL1 || lw.o_proj.exl3_parts.size() != 1 || !exl3_dp_enabled) return false;
         if (lw.gate_proj.fmt != MuseQuantFormat::EXL3_MUL1 || lw.gate_proj.exl3_parts.size() != 1) return false;
+        if (lw.q_proj.fmt != MuseQuantFormat::EXL3_MUL1 || lw.q_proj.exl3_parts.size() != 1) return false;
         const int gqa_n = (hkv_local > 0) ? (hq_local / hkv_local) : 0;
         if (!use_bf16_r64h4_prefill || !use_bf16_r16_prefill || gqa_n < 4 || (gqa_n % 4) != 0) return false;
         if (k_gqa_prefill_xmx_r64_h4_bc32 == nullptr || k_attn_sigmoid_gate_had128_actq_row == nullptr) return false;
+        if (k_qk_norm_rope_kv_bf16 == nullptr) return false;
         if (k_tp2_ar_pack_i8_g128_p2p == nullptr || k_tp2_ar_unpack_add_i8_g128_post_pre_norm == nullptr) return false;
 
         const auto& opart = lw.o_proj.exl3_parts[0];
@@ -2606,50 +2774,45 @@ struct MuseGlimmerModel::Impl {
         if (oslot < 0 || exl3_dp.strip_i8[static_cast<size_t>(oslot)] == nullptr) return false;
 
         const auto& gpart = lw.gate_proj.exl3_parts[0];
+        const auto& qpart = lw.q_proj.exl3_parts[0];
         if (gpart.N != q_dim || lw.gate_proj.N != q_dim || gpart.col_offset != 0 || gpart.K != D) return false;
-        const Exl3DpPath gdp = exl3_dp_choose_layer(layer_idx, gpart.bits2, M, gpart.N, gpart.K);
-        if (gdp != Exl3DpPath::StripInt8) return false;
+        if (qpart.N != q_dim || lw.q_proj.N != q_dim || qpart.col_offset != 0 || qpart.K != D) return false;
+        if (exl3_dp_choose_layer(layer_idx, gpart.bits2, M, gpart.N, gpart.K) != Exl3DpPath::StripInt8) return false;
+        if (exl3_dp_choose_layer(layer_idx, qpart.bits2, M, qpart.N, qpart.K) != Exl3DpPath::StripInt8) return false;
         const int gslot = exl3_dp_i8_slot(gpart.bits2);
+        const int qslot = exl3_dp_i8_slot(qpart.bits2);
         if (gslot < 0 || exl3_dp.strip_i8[static_cast<size_t>(gslot)] == nullptr) return false;
-        const size_t gate_strip_bytes = (size_t)gpart.N * (size_t)gpart.K;
+        if (qslot < 0 || exl3_dp.strip_i8[static_cast<size_t>(qslot)] == nullptr) return false;
+        const size_t gate_strip_bytes = ((size_t)gpart.N * (size_t)gpart.K + 63ULL) & ~63ULL;
+        const size_t q_strip_bytes    = ((size_t)qpart.N * (size_t)qpart.K + 63ULL) & ~63ULL;
         const size_t mlp_g_bytes = (size_t)scratch_rows * (size_t)(2 * inter_local) * sizeof(uint16_t);
-        if (gate_strip_bytes > mlp_g_bytes) return false;
+        if (gate_strip_bytes + q_strip_bytes > mlp_g_bytes) return false;
+        // o_proj input uses slot 2 (d_mlp_act, sx/xhat + 2*M) which is dead after full-M k_proj/v_proj!
+        if ((size_t)inter_local * sizeof(uint16_t) < 2ULL * (size_t)D) return false;
 
-        auto pack_bytes_for = [&](int nr) -> size_t {
-            return (size_t)nr * (size_t)D + (size_t)nr * (size_t)(D >> 7) * sizeof(uint16_t);
-        };
-        int n_slices = 1;
-        size_t total_packed = pack_bytes_for(512);
-        int r0 = 512;
-        while (r0 < M) {
-            if (n_slices >= 12) return false;
-            const int left = M - r0;
-            int nr = left;
-            if (left > 1536 + 512) nr = 1536;
-            else if (left > 1024) {
-                nr = ((left - 512 + 511) / 512) * 512;
-                if (nr >= left) nr = 512;
-            } else if (left > 512) nr = 512;
-            total_packed = ((total_packed + 63ULL) & ~63ULL) + pack_bytes_for(nr);
-            ++n_slices;
-            r0 += nr;
-        }
-        return (n_slices >= 2 && n_slices <= 12 &&
-                total_packed <= tp_pack_local_bytes && total_packed <= tp_slot_bytes);
+        Tp2SliceRec recs[12];
+        int n_slices = 0;
+        size_t total_packed = 0;
+        if (!plan_tp2_tapered_slices(M, std::min(M, 2048), D, recs, 12, n_slices, total_packed)) return false;
+        return (total_packed <= tp_pack_local_bytes && total_packed <= tp_slot_bytes);
     }
 
-    // Wave-aligned (512-row) Causal Attention (r64_h4) + optional deferred gate_proj (L2-hot!) + SigmoidGate/H128/ActQ
-    // + o_proj GEMM + BCS P2P AllReduce + Zero-d_h Sandwich Norm & 2-Way MLP H128 ActQuant.
-    // On TP=2 (Hkv=1, Hq=16, gy=4), 512 rows = 32 WGs = 1 exact full wave on 32 Xe-cores (eliminates half-wave stalls!),
-    // while leading 512-row slice starts BCS quickly and final <= 512-row slice keeps the exposed BCS tail tiny.
+    // Wave-aligned Causal Sliced Attention (optional deferred q_proj + qk_norm_rope_kv + r64_h4 + gate_proj)
+    // + SigmoidGate/H128/ActQ + o_proj GEMM + BCS P2P AllReduce + 1-Launch Contiguous Zero-d_h Sandwich Norm & 2-Way MLP ActQuant.
+    // Moving q_proj + qk_norm_rope_kv + gate_proj inside the slice loop keeps d_q, d_attn_o, d_gate L2-hot
+    // AND extends CCS behind BCS P2P DMA while wave-aligning o_proj (2048 rows -> gx=52*gy=8 = 13.0 exact full waves!).
     bool muse_tp2_sliced_attn_and_o_proj_ar(
         const MuseLayerWeights& lw, int layer_idx,
         void* kc, void* vc, int M, int sp_pos, int swa_win, float attn_scale,
         int q_dim, int D,
         const void* mlp_gate_suh = nullptr, const void* mlp_up_suh = nullptr, bool* out_mlp_prepped = nullptr,
-        bool defer_gate_proj = false
+        bool defer_q_and_gate = false,
+        bool attn_strips_predecoded = false,
+        bool predecode_mlp = false,
+        bool* out_mlp_strips_predecoded = nullptr
     ) {
         if (out_mlp_prepped) *out_mlp_prepped = false;
+        if (out_mlp_strips_predecoded) *out_mlp_strips_predecoded = false;
         if (muse_tp_overlap_req_slices() < 0) return false;
         if (opt.tp_size <= 1 || opt.tp_peer == nullptr || !opt.tp_peer->p2p || tp_bf16_prefill) return false;
         if (!use_bcs_ar || !rt->has_copy_engine() || tp_pack_local_dev == nullptr) return false;
@@ -2670,63 +2833,69 @@ struct MuseGlimmerModel::Impl {
         const int bslot = exl3_dp_i8_slot(part.bits2);
         if (bslot < 0 || exl3_dp.strip_i8[static_cast<size_t>(bslot)] == nullptr) return false;
 
-        int gslot = -1;
-        if (defer_gate_proj) {
-            if (q_dim > D || lw.gate_proj.fmt != MuseQuantFormat::EXL3_MUL1 || lw.gate_proj.exl3_parts.size() != 1) return false;
+        int gslot = -1, qslot = -1;
+        size_t gate_strip_bytes = 0, q_strip_bytes = 0;
+        const size_t mlp_g_bytes = (size_t)scratch_rows * (size_t)(2 * inter_local) * sizeof(uint16_t);
+        if (defer_q_and_gate) {
+            if (q_dim > D || k_qk_norm_rope_kv_bf16 == nullptr) return false;
+            if ((size_t)inter_local * sizeof(uint16_t) < 2ULL * (size_t)D) return false;
+            if (lw.gate_proj.fmt != MuseQuantFormat::EXL3_MUL1 || lw.gate_proj.exl3_parts.size() != 1) return false;
+            if (lw.q_proj.fmt != MuseQuantFormat::EXL3_MUL1 || lw.q_proj.exl3_parts.size() != 1) return false;
             const auto& gp = lw.gate_proj.exl3_parts[0];
+            const auto& qp = lw.q_proj.exl3_parts[0];
             if (gp.N != q_dim || lw.gate_proj.N != q_dim || gp.col_offset != 0 || gp.K != D) return false;
+            if (qp.N != q_dim || lw.q_proj.N != q_dim || qp.col_offset != 0 || qp.K != D) return false;
             gslot = exl3_dp_i8_slot(gp.bits2);
+            qslot = exl3_dp_i8_slot(qp.bits2);
             if (gslot < 0 || exl3_dp.strip_i8[static_cast<size_t>(gslot)] == nullptr) return false;
-            if ((size_t)gp.N * (size_t)gp.K > (size_t)scratch_rows * (size_t)(2 * inter_local) * sizeof(uint16_t)) return false;
+            if (qslot < 0 || exl3_dp.strip_i8[static_cast<size_t>(qslot)] == nullptr) return false;
+            gate_strip_bytes = ((size_t)gp.N * (size_t)gp.K + 63ULL) & ~63ULL;
+            q_strip_bytes    = ((size_t)qp.N * (size_t)qp.K + 63ULL) & ~63ULL;
+            if (gate_strip_bytes + q_strip_bytes > mlp_g_bytes) return false;
         }
+        const size_t o_strip_bytes = ((size_t)part.N * (size_t)part.K + 63ULL) & ~63ULL;
+        const bool use_predecoded_attn = defer_q_and_gate && attn_strips_predecoded &&
+                                         (gate_strip_bytes + q_strip_bytes + o_strip_bytes <= mlp_g_bytes);
 
         auto pack_bytes_for = [&](int nr) -> size_t {
-            return (size_t)nr * (size_t)D + (size_t)nr * (size_t)(D >> 7) * sizeof(uint16_t);
+            return tp2_i8_g128_pack_bytes(nr, D);
         };
-        // Full-wave 512-row leading slice + 1536-row (3-wave) middle slices + <= 512-row final tail.
-        struct SliceRec { int r0; int nr; size_t byte_off; };
-        SliceRec recs[12];
+        Tp2SliceRec recs[12];
         int n_slices = 0;
         size_t total_packed = 0;
-        auto push_slice = [&](int r0, int nr) {
-            total_packed = (total_packed + 63ULL) & ~63ULL;
-            recs[n_slices++] = {r0, nr, total_packed};
-            total_packed += pack_bytes_for(nr);
-        };
-        const int s0 = 512;
-        push_slice(0, s0);
-        int r0 = s0;
-        while (r0 < M) {
-            if (n_slices >= 12) return false;
-            const int left = M - r0;
-            int nr = left;
-            if (left > 1536 + 512) {
-                nr = 1536;
-            } else if (left > 1024) {
-                // Leave a small <= 512-row final slice so the exposed BCS tail is tiny while keeping middle wave-aligned.
-                nr = ((left - 512 + 511) / 512) * 512;
-                if (nr >= left) nr = 512;
-            } else if (left > 512) {
-                nr = 512;
-            }
-            push_slice(r0, nr);
-            r0 += nr;
-        }
-        if (n_slices < 2 || n_slices > 12) return false;
+        if (!plan_tp2_tapered_slices(M, std::min(M, 2048), D, recs, 12, n_slices, total_packed)) return false;
         if (total_packed > tp_pack_local_bytes || total_packed > tp_slot_bytes) return false;
 
-        // Decode o_proj (13 MiB) and optional deferred gate_proj (13 MiB in dead d_mlp_g) ONCE before slice 0.
-        const uint32_t blk_groups = (uint32_t)((part.K / 128 + kExl3DpBlocksPerItem - 1) / kExl3DpBlocksPerItem);
-        rt->launch(exl3_dp.strip_i8[static_cast<size_t>(bslot)], (uint32_t)((part.N + 127) / 128), blk_groups, 1u, 128u, 1u, 1u,
-                   part.w_pack, exl3_dp_scratch.strip, part.N, 0, part.N, part.K, kExl3DpBlocksPerItem);
+        // Decode o_proj (13 MiB) and optional deferred gate_proj + q_proj (2x13 MiB in dead d_mlp_g) ONCE before slice 0,
+        // or consume them directly when already pre-decoded during the previous layer's MLP final BCS P2P DMA!
         const Q4Exl3Part* gpart_ptr = nullptr;
-        uint32_t gate_gx = 0;
+        const Q4Exl3Part* qpart_ptr = nullptr;
+        void* gate_strip = d_mlp_g;
+        void* q_strip    = static_cast<uint8_t*>(d_mlp_g) + gate_strip_bytes;
+        void* o_strip    = use_predecoded_attn ? (static_cast<uint8_t*>(q_strip) + q_strip_bytes) : exl3_dp_scratch.strip;
+        uint32_t gate_gx = 0, q_gx = 0;
+        const Exl3DpScratch gv0 = exl3_dp_i8_view(0, M, D);
         const Exl3DpScratch gv1 = exl3_dp_i8_view(1, M, D);
-        if (defer_gate_proj) {
+        // When defer_q_and_gate is active, gv0/gv1 live in d_xi8 + sx/xhat[0..2*M), while slot 2
+        // (d_mlp_act + sx/xhat[2*M..3*M)) is completely dead after k_proj/v_proj -> zero-aliasing o_proj input!
+        const Exl3DpScratch o_in = defer_q_and_gate ? exl3_dp_i8_view(2, M, D) : exl3_dp_scratch;
+        if (!use_predecoded_attn) {
+            const uint32_t blk_groups = (uint32_t)((part.K / 128 + kExl3DpBlocksPerItem - 1) / kExl3DpBlocksPerItem);
+            rt->launch(exl3_dp.strip_i8[static_cast<size_t>(bslot)], (uint32_t)((part.N + 127) / 128), blk_groups, 1u, 128u, 1u, 1u,
+                       part.w_pack, o_strip, part.N, 0, part.N, part.K, kExl3DpBlocksPerItem);
+        }
+        if (defer_q_and_gate) {
             gpart_ptr = &lw.gate_proj.exl3_parts[0];
-            const uint32_t g_blk_groups = (uint32_t)((gpart_ptr->K / 128 + kExl3DpBlocksPerItem - 1) / kExl3DpBlocksPerItem);
-            rt->launch(exl3_dp.strip_i8[static_cast<size_t>(gslot)], (uint32_t)((gpart_ptr->N + 127) / 128), g_blk_groups, 1u, 128u, 1u, 1u,
-                       gpart_ptr->w_pack, d_mlp_g, gpart_ptr->N, 0, gpart_ptr->N, gpart_ptr->K, kExl3DpBlocksPerItem);
+            qpart_ptr = &lw.q_proj.exl3_parts[0];
+            if (!use_predecoded_attn) {
+                const uint32_t g_blk_groups = (uint32_t)((gpart_ptr->K / 128 + kExl3DpBlocksPerItem - 1) / kExl3DpBlocksPerItem);
+                const uint32_t q_blk_groups = (uint32_t)((qpart_ptr->K / 128 + kExl3DpBlocksPerItem - 1) / kExl3DpBlocksPerItem);
+                rt->launch(exl3_dp.strip_i8[static_cast<size_t>(qslot)], (uint32_t)((qpart_ptr->N + 127) / 128), q_blk_groups, 1u, 128u, 1u, 1u,
+                           qpart_ptr->w_pack, q_strip, qpart_ptr->N, 0, qpart_ptr->N, qpart_ptr->K, kExl3DpBlocksPerItem);
+                rt->launch(exl3_dp.strip_i8[static_cast<size_t>(gslot)], (uint32_t)((gpart_ptr->N + 127) / 128), g_blk_groups, 1u, 128u, 1u, 1u,
+                           gpart_ptr->w_pack, gate_strip, gpart_ptr->N, 0, gpart_ptr->N, gpart_ptr->K, kExl3DpBlocksPerItem);
+            }
+            q_gx    = (uint32_t)((qpart_ptr->N + kExl3DpWgTileN - 1) / kExl3DpWgTileN);
             gate_gx = (uint32_t)((gpart_ptr->N + kExl3DpWgTileN - 1) / kExl3DpWgTileN);
         }
 
@@ -2734,6 +2903,7 @@ struct MuseGlimmerModel::Impl {
         const int slot = (int)(ep & 1ULL);
         const uint32_t gx = (uint32_t)((part.N + kExl3DpWgTileN - 1) / kExl3DpWgTileN);
         const uint32_t attn_gy = (uint32_t)(hkv_local * (gqa_n / 4));
+        const int kv_dim = hkv_local * cfg.head_dim;
         ze_event_handle_t ev_done = rt->copy_event(15);
 
         for (int si = 0; si < n_slices; ++si) {
@@ -2741,34 +2911,48 @@ struct MuseGlimmerModel::Impl {
             const int nr  = recs[si].nr;
             const bool is_last = (si + 1 == n_slices);
             const size_t q_off_b = (size_t)sr0 * (size_t)q_dim * sizeof(uint16_t);
-            void* q_ptr    = static_cast<uint8_t*>(d_q) + q_off_b;
-            void* gate_ptr = defer_gate_proj ? d_gate : (static_cast<uint8_t*>(d_gate) + q_off_b);
+            void* q_ptr    = defer_q_and_gate ? d_q    : (static_cast<uint8_t*>(d_q) + q_off_b);
+            void* gate_ptr = defer_q_and_gate ? d_gate : (static_cast<uint8_t*>(d_gate) + q_off_b);
             void* sub_ptr  = static_cast<uint8_t*>(d_sub_out) + (size_t)sr0 * (size_t)D * sizeof(uint16_t);
             const uint32_t gy = (uint32_t)((nr + kExl3DpWgTileM - 1) / kExl3DpWgTileM);
 
+            // 0. Optional deferred q_proj + QK-norm/RoPE/KV-store for [sr0, sr0+nr) -> L2-hot d_q[0..nr)!
+            //    Causal mask only attends to positions <= sp_pos + sr0 + nr - 1, all written by slices 0..si!
+            if (defer_q_and_gate) {
+                rt->launch(exl3_dp.gemm_i8_row, q_gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
+                           static_cast<uint8_t*>(gv0.a_i8) + (size_t)sr0 * (size_t)D,
+                           static_cast<float*>(gv0.sx) + sr0,
+                           static_cast<float*>(gv0.xhat) + sr0,
+                           q_strip, qpart_ptr->svh, d_q,
+                           nr, qpart_ptr->N, qpart_ptr->K, 0, q_dim, 0, 1);
+                const size_t kv_off_b = (size_t)sr0 * (size_t)kv_dim * sizeof(uint16_t);
+                rt->launch(k_qk_norm_rope_kv_bf16, (uint32_t)(hq_local + hkv_local), (uint32_t)nr, 1u, 64u, 1u, 1u,
+                           d_q, static_cast<uint8_t*>(d_k) + kv_off_b, static_cast<uint8_t*>(d_v) + kv_off_b,
+                           kc, vc, nr, hq_local, hkv_local, cfg.head_dim, sp_pos + sr0, lw.ring_cap,
+                           lw.use_rope ? 1 : 0, lw.rope_theta, cfg.qk_scale_factor, cfg.rms_norm_eps);
+            }
             // 1. Causal GQA prefill for [sr0, sr0+nr) -> d_attn_o[0..nr) (L2-hot!)
             rt->launch(k_gqa_prefill_xmx_r64_h4_bc32,
                        ceil_div_u32(nr, 64u), attn_gy, 1u, 512u, 1u, 1u,
                        q_ptr, kc, vc, d_attn_o,
                        nr, hq_local, hkv_local, sp_pos + sr0, lw.ring_cap, swa_win, attn_scale);
             // 1b. Optional deferred gate_proj for [sr0, sr0+nr) -> d_gate[0..nr) (L2-hot for step 2 & extends CCS behind BCS!)
-            if (defer_gate_proj) {
+            if (defer_q_and_gate) {
                 rt->launch(exl3_dp.gemm_i8_row, gate_gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
                            static_cast<uint8_t*>(gv1.a_i8) + (size_t)sr0 * (size_t)D,
                            static_cast<float*>(gv1.sx) + sr0,
                            static_cast<float*>(gv1.xhat) + sr0,
-                           d_mlp_g, gpart_ptr->svh, d_gate,
+                           gate_strip, gpart_ptr->svh, d_gate,
                            nr, gpart_ptr->N, gpart_ptr->K, 0, q_dim, 0, 1);
             }
-            // 2. Fused SigmoidGate + H128 + per-row INT8 act quant -> exl3_dp_scratch.{a_i8, sx, xhat}[0..nr)
-            //    Safe wrt gv1 because nr * q_dim <= M * D and nr <= M!
+            // 2. Fused SigmoidGate + H128 + per-row INT8 act quant -> o_in.{a_i8, sx, xhat}[0..nr)
             rt->launch(k_attn_sigmoid_gate_had128_actq_row, (uint32_t)nr, 1u, 1u, 128u, 1u, 1u,
-                       d_attn_o, gate_ptr, part.suh, exl3_dp_scratch.a_i8,
-                       exl3_dp_scratch.sx, exl3_dp_scratch.xhat, nr, q_dim);
+                       d_attn_o, gate_ptr, part.suh, o_in.a_i8,
+                       o_in.sx, o_in.xhat, nr, q_dim);
             // 3. o_proj XMX GEMM reusing the single decoded strip -> d_sub_out[sr0..sr0+nr)
             rt->launch(exl3_dp.gemm_i8_row, gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
-                       exl3_dp_scratch.a_i8, exl3_dp_scratch.sx, exl3_dp_scratch.xhat,
-                       exl3_dp_scratch.strip, part.svh, sub_ptr,
+                       o_in.a_i8, o_in.sx, o_in.xhat,
+                       o_strip, part.svh, sub_ptr,
                        nr, part.N, part.K, 0, D, 0, 1);
             // 4. Pack slice + kick off asynchronous BCS P2P DMA while CCS runs slice si+1!
             void* pack_dst = static_cast<uint8_t*>(tp_pack_local_dev) + recs[si].byte_off;
@@ -2782,36 +2966,59 @@ struct MuseGlimmerModel::Impl {
             rt->copy_bcs(peer_dst, pack_dst, pack_bytes_for(nr), is_last ? ev_done : nullptr, 0, nullptr);
         }
 
+        const bool do_actq2 = (mlp_gate_suh != nullptr && mlp_up_suh != nullptr &&
+                               k_tp2_ar_unpack_add_i8_g128_post_pre_norm_had128_actq2 != nullptr);
+        // Hide the final slice's BCS P2P DMA completely behind CCS by pre-decoding MLP strips into dead d_mlp_g & d_mlp_act!
+        if (predecode_mlp && do_actq2 && out_mlp_strips_predecoded != nullptr) {
+            *out_mlp_strips_predecoded = muse_tp2_try_predecode_mlp_strips(lw, layer_idx, M, D);
+        }
+
         rt->ccs_wait(ev_done);
         rt->ccs_reset_event(ev_done);
         rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1, tp_peer_flags_dev, tp_sync_dev, opt.tp_rank);
         rt->barrier(); // L1/L2 invalidate after peer BCS P2P DMA into tp_recv_dev[slot]!
 
-        const bool do_actq2 = (mlp_gate_suh != nullptr && mlp_up_suh != nullptr &&
-                               k_tp2_ar_unpack_add_i8_g128_post_pre_norm_had128_actq2 != nullptr);
         const Exl3DpScratch v0 = exl3_dp_i8_view(0, M, D);
         const Exl3DpScratch v1 = exl3_dp_i8_view(1, M, D);
+        bool contiguous_pack = true;
         for (int i = 0; i < n_slices; ++i) {
-            const int sr0 = recs[i].r0;
-            const int nr  = recs[i].nr;
-            void* my_sl = static_cast<uint8_t*>(tp_recv_dev[slot]) + recs[i].byte_off;
-            const size_t row_off_b = (size_t)sr0 * (size_t)D * sizeof(uint16_t);
-            void* s_ptr = static_cast<uint8_t*>(d_sub_out) + row_off_b;
-            void* r_ptr = static_cast<uint8_t*>(d_res)     + row_off_b;
+            if (recs[i].byte_off != pack_bytes_for(recs[i].r0)) { contiguous_pack = false; break; }
+        }
+        if (contiguous_pack) {
             if (do_actq2) {
-                const size_t a_off = (size_t)sr0 * (size_t)D;
-                rt->launch(k_tp2_ar_unpack_add_i8_g128_post_pre_norm_had128_actq2, (uint32_t)nr, 1u, 1u, 256u, 1u, 1u,
-                           my_sl, s_ptr, r_ptr, lw.post_attn_ln, lw.pre_ffn_ln,
+                rt->launch(k_tp2_ar_unpack_add_i8_g128_post_pre_norm_had128_actq2, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
+                           tp_recv_dev[slot], d_sub_out, d_res, lw.post_attn_ln, lw.pre_ffn_ln,
                            mlp_gate_suh, mlp_up_suh,
-                           static_cast<uint8_t*>(v0.a_i8) + a_off, static_cast<uint8_t*>(v1.a_i8) + a_off,
-                           static_cast<float*>(v0.sx) + sr0, static_cast<float*>(v1.sx) + sr0,
-                           static_cast<float*>(v0.xhat) + sr0, static_cast<float*>(v1.xhat) + sr0,
-                           nr, D, cfg.post_norm_eps, cfg.rms_norm_eps);
+                           v0.a_i8, v1.a_i8, v0.sx, v1.sx, v0.xhat, v1.xhat,
+                           M, D, cfg.post_norm_eps, cfg.rms_norm_eps);
             } else {
-                void* n_ptr = static_cast<uint8_t*>(d_h) + row_off_b;
-                rt->launch(k_tp2_ar_unpack_add_i8_g128_post_pre_norm, (uint32_t)nr, 1u, 1u, 256u, 1u, 1u,
-                           my_sl, s_ptr, r_ptr, lw.post_attn_ln, lw.pre_ffn_ln, n_ptr,
-                           nr, D, cfg.post_norm_eps, cfg.rms_norm_eps);
+                rt->launch(k_tp2_ar_unpack_add_i8_g128_post_pre_norm, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
+                           tp_recv_dev[slot], d_sub_out, d_res, lw.post_attn_ln, lw.pre_ffn_ln, d_h,
+                           M, D, cfg.post_norm_eps, cfg.rms_norm_eps);
+            }
+        } else {
+            for (int i = 0; i < n_slices; ++i) {
+                const int sr0 = recs[i].r0;
+                const int nr  = recs[i].nr;
+                void* my_sl = static_cast<uint8_t*>(tp_recv_dev[slot]) + recs[i].byte_off;
+                const size_t row_off_b = (size_t)sr0 * (size_t)D * sizeof(uint16_t);
+                void* s_ptr = static_cast<uint8_t*>(d_sub_out) + row_off_b;
+                void* r_ptr = static_cast<uint8_t*>(d_res)     + row_off_b;
+                if (do_actq2) {
+                    const size_t a_off = (size_t)sr0 * (size_t)D;
+                    rt->launch(k_tp2_ar_unpack_add_i8_g128_post_pre_norm_had128_actq2, (uint32_t)nr, 1u, 1u, 256u, 1u, 1u,
+                               my_sl, s_ptr, r_ptr, lw.post_attn_ln, lw.pre_ffn_ln,
+                               mlp_gate_suh, mlp_up_suh,
+                               static_cast<uint8_t*>(v0.a_i8) + a_off, static_cast<uint8_t*>(v1.a_i8) + a_off,
+                               static_cast<float*>(v0.sx) + sr0, static_cast<float*>(v1.sx) + sr0,
+                               static_cast<float*>(v0.xhat) + sr0, static_cast<float*>(v1.xhat) + sr0,
+                               nr, D, cfg.post_norm_eps, cfg.rms_norm_eps);
+                } else {
+                    void* n_ptr = static_cast<uint8_t*>(d_h) + row_off_b;
+                    rt->launch(k_tp2_ar_unpack_add_i8_g128_post_pre_norm, (uint32_t)nr, 1u, 1u, 256u, 1u, 1u,
+                               my_sl, s_ptr, r_ptr, lw.post_attn_ln, lw.pre_ffn_ln, n_ptr,
+                               nr, D, cfg.post_norm_eps, cfg.rms_norm_eps);
+                }
             }
         }
         if (do_actq2 && out_mlp_prepped) *out_mlp_prepped = true;
@@ -2820,119 +3027,54 @@ struct MuseGlimmerModel::Impl {
 
     // Zero-re-dequant full-strip row-sliced SwiGLU MLP (mlp_gate + mlp_up + silu_actq + mlp_down) + BCS P2P AllReduce
     // + Zero-d_h Sandwich Norm & 4-Way Next-Layer QKVG H128 ActQuant.
-    // All 3 weight strips (gate, up, down) are decoded ONCE into existing scratch (d_mlp_g tail + d_mlp_act head, 0 extra VRAM!).
+    // All 3 weight strips (gate, up, down) are decoded ONCE into existing scratch (d_mlp_g tail + d_mlp_act head, 0 extra VRAM!)
+    // — or pre-decoded behind Attention's final BCS P2P DMA for zero tail stall!
     // Geometric tapering slices hide ~94% of the BCS P2P wire transfer behind the ~6.7 ms MLP CCS while keeping
     // each slice's A_i8 + B_panel <= 20.5 MiB (< 24 MiB L2) with 1 full-N gx=52/78 GEMM per slice!
     bool muse_tp2_sliced_mlp_and_down_ar(
         const MuseLayerWeights& lw, int layer_idx, int M, int D,
         void* next_input_ln,
-        const void* const* qkvg_suhs = nullptr, bool* out_qkvg_prepped = nullptr
+        const void* const* qkvg_suhs = nullptr, bool* out_qkvg_prepped = nullptr,
+        bool mlp_strips_predecoded = false,
+        const MuseLayerWeights* next_lw_for_attn_predecode = nullptr,
+        int next_q_dim = 0,
+        bool* out_next_attn_strips_predecoded = nullptr
     ) {
         if (out_qkvg_prepped) *out_qkvg_prepped = false;
-        if (muse_tp_overlap_req_slices() < 0) return false;
-        if (opt.tp_size <= 1 || opt.tp_peer == nullptr || !opt.tp_peer->p2p || tp_bf16_prefill) return false;
-        if (!use_bcs_ar || !rt->has_copy_engine() || tp_pack_local_dev == nullptr) return false;
-        if (M < 1024 || M > tp_max_rows || D > 8192 || (D % 128) != 0 || (inter_local % 128) != 0 || inter_local > 20480) return false;
-        if (lw.fused_mlp_gu || lw.lora_scale != 0.0f || !exl3_dp_enabled || !exl3_dp.row_i8_enabled || exl3_dp.int4_enabled) return false;
-        if (exl3_dp.gemm_i8_row == nullptr || exl3_dp.prep_silu_i8_row_128_reg == nullptr) return false;
-        if (k_tp2_ar_pack_i8_g128_p2p == nullptr || k_tp2_ar_unpack_add_i8_g128_post_pre_norm == nullptr) return false;
-        if (lw.mlp_gate.fmt != MuseQuantFormat::EXL3_MUL1 || lw.mlp_gate.exl3_parts.size() != 1) return false;
-        if (lw.mlp_up.fmt   != MuseQuantFormat::EXL3_MUL1 || lw.mlp_up.exl3_parts.size()   != 1) return false;
-        if (lw.mlp_down.fmt != MuseQuantFormat::EXL3_MUL1 || lw.mlp_down.exl3_parts.size() != 1) return false;
+        if (out_next_attn_strips_predecoded) *out_next_attn_strips_predecoded = false;
+
+        Tp2MlpStripPlan mp;
+        if (!muse_tp2_plan_mlp_strips(lw, layer_idx, M, D, mp)) return false;
 
         const auto& gp = lw.mlp_gate.exl3_parts[0];
         const auto& up = lw.mlp_up.exl3_parts[0];
         const auto& dp = lw.mlp_down.exl3_parts[0];
-        if (gp.N != inter_local || gp.K != D || gp.col_offset != 0) return false;
-        if (up.N != inter_local || up.K != D || up.col_offset != 0) return false;
-        if (dp.N != D || dp.K != inter_local || dp.col_offset != 0) return false;
-        if (exl3_dp_choose_layer(layer_idx, gp.bits2, M, gp.N, gp.K) != Exl3DpPath::StripInt8) return false;
-        if (exl3_dp_choose_layer(layer_idx, up.bits2, M, up.N, up.K) != Exl3DpPath::StripInt8) return false;
-        if (exl3_dp_choose_layer(layer_idx, dp.bits2, M, dp.N, dp.K) != Exl3DpPath::StripInt8) return false;
-        const int gslot = exl3_dp_i8_slot(gp.bits2);
-        const int uslot = exl3_dp_i8_slot(up.bits2);
-        const int dslot = exl3_dp_i8_slot(dp.bits2);
-        if (gslot < 0 || uslot < 0 || dslot < 0) return false;
-        if (!exl3_dp.strip_i8[static_cast<size_t>(gslot)] ||
-            !exl3_dp.strip_i8[static_cast<size_t>(uslot)] ||
-            !exl3_dp.strip_i8[static_cast<size_t>(dslot)]) return false;
-
-        // Zero-VRAM scratch partitioning:
-        //   d_mlp_g   : [g_slice (max_nr*I*2) | u_slice (max_nr*I*2) | gate_strip (I*D) | up_strip (I*D)]
-        //   d_mlp_act : [down_strip (D*I) | silu_a_i8 (max_nr*I)]
-        //   sx/xhat   : slot 2 ([2*M .. 3*M)), completely disjoint from live v0/v1 ([0 .. 2*M))!
-        const size_t mlp_g_bytes      = (size_t)scratch_rows * (size_t)(2 * inter_local) * sizeof(uint16_t);
-        const size_t mlp_act_bytes    = (size_t)scratch_rows * (size_t)inter_local * sizeof(uint16_t);
-        const size_t gu_strip_bytes   = ((size_t)inter_local * (size_t)D + 63ULL) & ~63ULL;
-        const size_t down_strip_bytes = ((size_t)D * (size_t)inter_local + 63ULL) & ~63ULL;
-        if (2ULL * gu_strip_bytes + 128ULL >= mlp_g_bytes || down_strip_bytes + 64ULL >= mlp_act_bytes) return false;
-
-        const size_t rem_g = mlp_g_bytes - 2ULL * gu_strip_bytes - 128ULL;
-        const size_t rem_a = mlp_act_bytes - down_strip_bytes;
-        const int max_nr_g = (int)(rem_g / (2ULL * (size_t)inter_local * sizeof(uint16_t)));
-        const int max_nr_a = (int)(rem_a / (size_t)inter_local);
-        int max_nr = std::min({max_nr_g, max_nr_a, M, 1024});
-        max_nr = (max_nr / 256) * 256;
-        if (max_nr < 512) return false;
-
-        const size_t gu_slice_bytes = ((size_t)max_nr * (size_t)inter_local * sizeof(uint16_t) + 63ULL) & ~63ULL;
-        const size_t silu_a_bytes   = (size_t)max_nr * (size_t)inter_local;
-        if (2ULL * gu_slice_bytes + 2ULL * gu_strip_bytes > mlp_g_bytes) return false;
-        if (down_strip_bytes + silu_a_bytes > mlp_act_bytes) return false;
 
         auto pack_bytes_for = [&](int nr) -> size_t {
-            return (size_t)nr * (size_t)D + (size_t)nr * (size_t)(D >> 7) * sizeof(uint16_t);
+            return tp2_i8_g128_pack_bytes(nr, D);
         };
-        struct SliceRec { int r0; int nr; size_t byte_off; };
-        SliceRec recs[12];
+        Tp2SliceRec recs[12];
         int n_slices = 0;
         size_t total_packed = 0;
-        auto push_slice = [&](int r0, int nr) {
-            total_packed = (total_packed + 63ULL) & ~63ULL;
-            recs[n_slices++] = {r0, nr, total_packed};
-            total_packed += pack_bytes_for(nr);
-        };
-        // Full max_nr slices while plenty of rows remain, then geometric ~0.55x taper so every BCS transfer
-        // finishes before the next slice's CCS and the final exposed BCS tail is <= 384 rows (~0.20 ms)!
-        int r0 = 0;
-        while (r0 < M) {
-            if (n_slices >= 12) return false;
-            const int left = M - r0;
-            int nr = left;
-            if (left > max_nr + 768) {
-                nr = max_nr;
-            } else if (left > 384) {
-                nr = (((left * 55 + 50) / 100 + 128) / 256) * 256;
-                if (nr < 256) nr = 256;
-                if (nr > max_nr) nr = max_nr;
-                if (nr >= left) nr = 256;
-            }
-            push_slice(r0, nr);
-            r0 += nr;
-        }
-        if (n_slices < 2 || n_slices > 12) return false;
+        if (!plan_tp2_tapered_slices(M, mp.max_nr, D, recs, 12, n_slices, total_packed)) return false;
         if (total_packed > tp_pack_local_bytes || total_packed > tp_slot_bytes) return false;
 
-        void* g_slice    = d_mlp_g;
-        void* u_slice    = static_cast<uint8_t*>(d_mlp_g) + gu_slice_bytes;
-        void* gate_strip = static_cast<uint8_t*>(d_mlp_g) + 2ULL * gu_slice_bytes;
-        void* up_strip   = static_cast<uint8_t*>(gate_strip) + gu_strip_bytes;
-        void* down_strip = d_mlp_act;
-        void* silu_a_i8  = static_cast<uint8_t*>(d_mlp_act) + down_strip_bytes;
-        void* silu_sx    = static_cast<float*>(exl3_dp_scratch.sx)   + (size_t)2 * (size_t)M;
-        void* silu_xhat  = static_cast<float*>(exl3_dp_scratch.xhat) + (size_t)2 * (size_t)M;
+        void* silu_sx   = static_cast<float*>(exl3_dp_scratch.sx)   + (size_t)2 * (size_t)M;
+        void* silu_xhat = static_cast<float*>(exl3_dp_scratch.xhat) + (size_t)2 * (size_t)M;
 
-        // Decode all 3 trellis weight matrices ONCE into scratch before slice 0 (0 re-dequant!).
-        const uint32_t gu_blk_groups   = (uint32_t)((D / 128 + kExl3DpBlocksPerItem - 1) / kExl3DpBlocksPerItem);
-        const uint32_t down_blk_groups = (uint32_t)((inter_local / 128 + kExl3DpBlocksPerItem - 1) / kExl3DpBlocksPerItem);
-        const uint32_t gu_strip_gx     = (uint32_t)((inter_local + 127) / 128);
-        const uint32_t down_strip_gx   = (uint32_t)((D + 127) / 128);
-        rt->launch(exl3_dp.strip_i8[static_cast<size_t>(gslot)], gu_strip_gx, gu_blk_groups, 1u, 128u, 1u, 1u,
-                   gp.w_pack, gate_strip, gp.N, 0, gp.N, gp.K, kExl3DpBlocksPerItem);
-        rt->launch(exl3_dp.strip_i8[static_cast<size_t>(uslot)], gu_strip_gx, gu_blk_groups, 1u, 128u, 1u, 1u,
-                   up.w_pack, up_strip, up.N, 0, up.N, up.K, kExl3DpBlocksPerItem);
-        rt->launch(exl3_dp.strip_i8[static_cast<size_t>(dslot)], down_strip_gx, down_blk_groups, 1u, 128u, 1u, 1u,
-                   dp.w_pack, down_strip, dp.N, 0, dp.N, dp.K, kExl3DpBlocksPerItem);
+        // Decode all 3 trellis weight matrices ONCE into scratch before slice 0 (unless already pre-decoded during Attn BCS tail!).
+        if (!mlp_strips_predecoded) {
+            const uint32_t gu_blk_groups   = (uint32_t)((D / 128 + kExl3DpBlocksPerItem - 1) / kExl3DpBlocksPerItem);
+            const uint32_t down_blk_groups = (uint32_t)((inter_local / 128 + kExl3DpBlocksPerItem - 1) / kExl3DpBlocksPerItem);
+            const uint32_t gu_strip_gx     = (uint32_t)((inter_local + 127) / 128);
+            const uint32_t down_strip_gx   = (uint32_t)((D + 127) / 128);
+            rt->launch(exl3_dp.strip_i8[static_cast<size_t>(mp.gslot)], gu_strip_gx, gu_blk_groups, 1u, 128u, 1u, 1u,
+                       gp.w_pack, mp.gate_strip, gp.N, 0, gp.N, gp.K, kExl3DpBlocksPerItem);
+            rt->launch(exl3_dp.strip_i8[static_cast<size_t>(mp.uslot)], gu_strip_gx, gu_blk_groups, 1u, 128u, 1u, 1u,
+                       up.w_pack, mp.up_strip, up.N, 0, up.N, up.K, kExl3DpBlocksPerItem);
+            rt->launch(exl3_dp.strip_i8[static_cast<size_t>(mp.dslot)], down_strip_gx, down_blk_groups, 1u, 128u, 1u, 1u,
+                       dp.w_pack, mp.down_strip, dp.N, 0, dp.N, dp.K, kExl3DpBlocksPerItem);
+        }
 
         const uint64_t ep = ++tp_ar_seq;
         const int slot = (int)(ep & 1ULL);
@@ -2950,26 +3092,26 @@ struct MuseGlimmerModel::Impl {
             const size_t in_a_off = (size_t)sr0 * (size_t)D;
             void* sub_ptr = static_cast<uint8_t*>(d_sub_out) + (size_t)sr0 * (size_t)D * sizeof(uint16_t);
 
-            // 1. mlp_gate & mlp_up slices -> L2-warm g_slice / u_slice
+            // 1. mlp_gate & mlp_up -> mp.g_slice / mp.u_slice
             rt->launch(exl3_dp.gemm_i8_row, gu_gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
                        static_cast<uint8_t*>(iv0.a_i8) + in_a_off,
                        static_cast<float*>(iv0.sx) + sr0,
                        static_cast<float*>(iv0.xhat) + sr0,
-                       gate_strip, gp.svh, g_slice,
+                       mp.gate_strip, gp.svh, mp.g_slice,
                        nr, gp.N, gp.K, 0, inter_local, 0, 1);
             rt->launch(exl3_dp.gemm_i8_row, gu_gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
                        static_cast<uint8_t*>(iv1.a_i8) + in_a_off,
                        static_cast<float*>(iv1.sx) + sr0,
                        static_cast<float*>(iv1.xhat) + sr0,
-                       up_strip, up.svh, u_slice,
+                       mp.up_strip, up.svh, mp.u_slice,
                        nr, up.N, up.K, 0, inter_local, 0, 1);
-            // 2. Fused register-only SiLU*Up + H128 + per-row INT8 ActQuant -> silu_a_i8[0..nr)
+            // 2. Fused register-only SiLU*Up + H128 + per-row INT8 ActQuant -> mp.silu_a_i8[0..nr)
             rt->launch(exl3_dp.prep_silu_i8_row_128_reg, (uint32_t)nr, 1u, 1u, 512u, 1u, 1u,
-                       g_slice, u_slice, dp.suh, silu_a_i8, silu_sx, silu_xhat, nr, inter_local);
-            // 3. Full-N mlp_down XMX GEMM (single launch, A+B panel <= 20.5 MiB L2-hot!) -> d_sub_out[sr0..sr0+nr)
+                       mp.g_slice, mp.u_slice, dp.suh, mp.silu_a_i8, silu_sx, silu_xhat, nr, inter_local);
+            // 3. Full-N mlp_down XMX GEMM -> d_sub_out[sr0..sr0+nr)
             rt->launch(exl3_dp.gemm_i8_row, down_gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
-                       silu_a_i8, silu_sx, silu_xhat,
-                       down_strip, dp.svh, sub_ptr,
+                       mp.silu_a_i8, silu_sx, silu_xhat,
+                       mp.down_strip, dp.svh, sub_ptr,
                        nr, dp.N, dp.K, 0, D, 0, 1);
             // 4. Pack slice + kick off asynchronous BCS P2P DMA while CCS runs slice si+1!
             void* pack_dst = static_cast<uint8_t*>(tp_pack_local_dev) + recs[si].byte_off;
@@ -2983,41 +3125,66 @@ struct MuseGlimmerModel::Impl {
             rt->copy_bcs(peer_dst, pack_dst, pack_bytes_for(nr), is_last ? ev_done : nullptr, 0, nullptr);
         }
 
+        const bool do_actq4 = (qkvg_suhs != nullptr &&
+                               k_tp2_ar_unpack_add_i8_g128_cols_post_pre_norm_had128_actq4 != nullptr);
+        // Hide the final slice's BCS P2P DMA behind CCS by pre-decoding next layer's gate/q/o strips into dead d_mlp_g!
+        if (do_actq4 && next_lw_for_attn_predecode != nullptr && out_next_attn_strips_predecoded != nullptr) {
+            *out_next_attn_strips_predecoded = muse_tp2_try_predecode_attn_strips(*next_lw_for_attn_predecode, M, next_q_dim, D);
+        }
+
         rt->ccs_wait(ev_done);
         rt->ccs_reset_event(ev_done);
         rt->launch(k_tp2_barrier_peer, 1, 1, 1, 1, 1, 1, tp_peer_flags_dev, tp_sync_dev, opt.tp_rank);
         rt->barrier(); // L1/L2 invalidate after peer BCS P2P DMA into tp_recv_dev[slot]!
 
-        const bool do_actq4 = (qkvg_suhs != nullptr &&
-                               k_tp2_ar_unpack_add_i8_g128_cols_post_pre_norm_had128_actq4 != nullptr);
         const Exl3DpScratch ov0 = exl3_dp_i8_view(0, M, D);
         const Exl3DpScratch ov1 = exl3_dp_i8_view(1, M, D);
         const Exl3DpScratch ov2 = exl3_dp_i8_view(2, M, D);
         const Exl3DpScratch ov3 = exl3_dp_i8_view(3, M, D);
+        bool contiguous_pack = true;
         for (int i = 0; i < n_slices; ++i) {
-            const int sr0 = recs[i].r0;
-            const int nr  = recs[i].nr;
-            void* my_sl = static_cast<uint8_t*>(tp_recv_dev[slot]) + recs[i].byte_off;
-            const size_t row_off_b = (size_t)sr0 * (size_t)D * sizeof(uint16_t);
-            void* s_ptr = static_cast<uint8_t*>(d_sub_out) + row_off_b;
-            void* r_ptr = static_cast<uint8_t*>(d_res)     + row_off_b;
+            if (recs[i].byte_off != pack_bytes_for(recs[i].r0)) { contiguous_pack = false; break; }
+        }
+        if (contiguous_pack) {
             if (do_actq4) {
-                const size_t a_off = (size_t)sr0 * (size_t)D;
-                rt->launch(k_tp2_ar_unpack_add_i8_g128_cols_post_pre_norm_had128_actq4, (uint32_t)nr, 1u, 1u, 256u, 1u, 1u,
-                           my_sl, s_ptr, r_ptr, lw.post_ffn_ln, next_input_ln,
+                rt->launch(k_tp2_ar_unpack_add_i8_g128_cols_post_pre_norm_had128_actq4, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
+                           tp_recv_dev[slot], d_sub_out, d_res, lw.post_ffn_ln, next_input_ln,
                            qkvg_suhs[0], qkvg_suhs[1], qkvg_suhs[2], qkvg_suhs[3],
-                           static_cast<uint8_t*>(ov0.a_i8) + a_off, static_cast<uint8_t*>(ov1.a_i8) + a_off,
-                           static_cast<uint8_t*>(ov2.a_i8) + a_off, static_cast<uint8_t*>(ov3.a_i8) + a_off,
-                           static_cast<float*>(ov0.sx) + sr0, static_cast<float*>(ov1.sx) + sr0,
-                           static_cast<float*>(ov2.sx) + sr0, static_cast<float*>(ov3.sx) + sr0,
-                           static_cast<float*>(ov0.xhat) + sr0, static_cast<float*>(ov1.xhat) + sr0,
-                           static_cast<float*>(ov2.xhat) + sr0, static_cast<float*>(ov3.xhat) + sr0,
-                           nr, D, /*strip_cols=*/D, cfg.post_norm_eps, cfg.rms_norm_eps);
+                           ov0.a_i8, ov1.a_i8, ov2.a_i8, ov3.a_i8,
+                           ov0.sx, ov1.sx, ov2.sx, ov3.sx,
+                           ov0.xhat, ov1.xhat, ov2.xhat, ov3.xhat,
+                           M, D, /*strip_cols=*/D, cfg.post_norm_eps, cfg.rms_norm_eps);
             } else {
-                void* n_ptr = static_cast<uint8_t*>(d_h) + row_off_b;
-                rt->launch(k_tp2_ar_unpack_add_i8_g128_post_pre_norm, (uint32_t)nr, 1u, 1u, 256u, 1u, 1u,
-                           my_sl, s_ptr, r_ptr, lw.post_ffn_ln, next_input_ln, n_ptr,
-                           nr, D, cfg.post_norm_eps, cfg.rms_norm_eps);
+                rt->launch(k_tp2_ar_unpack_add_i8_g128_post_pre_norm, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
+                           tp_recv_dev[slot], d_sub_out, d_res, lw.post_ffn_ln, next_input_ln, d_h,
+                           M, D, cfg.post_norm_eps, cfg.rms_norm_eps);
+            }
+        } else {
+            for (int i = 0; i < n_slices; ++i) {
+                const int sr0 = recs[i].r0;
+                const int nr  = recs[i].nr;
+                void* my_sl = static_cast<uint8_t*>(tp_recv_dev[slot]) + recs[i].byte_off;
+                const size_t row_off_b = (size_t)sr0 * (size_t)D * sizeof(uint16_t);
+                void* s_ptr = static_cast<uint8_t*>(d_sub_out) + row_off_b;
+                void* r_ptr = static_cast<uint8_t*>(d_res)     + row_off_b;
+                if (do_actq4) {
+                    const size_t a_off = (size_t)sr0 * (size_t)D;
+                    rt->launch(k_tp2_ar_unpack_add_i8_g128_cols_post_pre_norm_had128_actq4, (uint32_t)nr, 1u, 1u, 256u, 1u, 1u,
+                               my_sl, s_ptr, r_ptr, lw.post_ffn_ln, next_input_ln,
+                               qkvg_suhs[0], qkvg_suhs[1], qkvg_suhs[2], qkvg_suhs[3],
+                               static_cast<uint8_t*>(ov0.a_i8) + a_off, static_cast<uint8_t*>(ov1.a_i8) + a_off,
+                               static_cast<uint8_t*>(ov2.a_i8) + a_off, static_cast<uint8_t*>(ov3.a_i8) + a_off,
+                               static_cast<float*>(ov0.sx) + sr0, static_cast<float*>(ov1.sx) + sr0,
+                               static_cast<float*>(ov2.sx) + sr0, static_cast<float*>(ov3.sx) + sr0,
+                               static_cast<float*>(ov0.xhat) + sr0, static_cast<float*>(ov1.xhat) + sr0,
+                               static_cast<float*>(ov2.xhat) + sr0, static_cast<float*>(ov3.xhat) + sr0,
+                               nr, D, /*strip_cols=*/D, cfg.post_norm_eps, cfg.rms_norm_eps);
+                } else {
+                    void* n_ptr = static_cast<uint8_t*>(d_h) + row_off_b;
+                    rt->launch(k_tp2_ar_unpack_add_i8_g128_post_pre_norm, (uint32_t)nr, 1u, 1u, 256u, 1u, 1u,
+                               my_sl, s_ptr, r_ptr, lw.post_ffn_ln, next_input_ln, n_ptr,
+                               nr, D, cfg.post_norm_eps, cfg.rms_norm_eps);
+                }
             }
         }
         if (do_actq4 && out_qkvg_prepped) *out_qkvg_prepped = true;
@@ -4169,6 +4336,8 @@ struct MuseGlimmerModel::Impl {
         bool exl3_mlp_rot_ready   = false; // post-attn fused norm+2-way rot into d_exl3_a_f16
         bool exl3_dp_qkvg_prepped = false; // previous layer fused sandwich norm + 4-way H128 per-row INT8 actq
         bool exl3_dp_mlp_prepped  = false; // post-attn fused sandwich norm + 2-way H128 per-row INT8 actq
+        bool tp2_attn_strips_predecoded = false; // previous layer MLP BCS tail pre-decoded next layer gate/q/o strips into d_mlp_g
+        bool tp2_mlp_strips_predecoded  = false; // current layer Attn BCS tail pre-decoded MLP gate/up/down strips into d_mlp_g/d_mlp_act
 
         auto can_exl3_quad_qkvg = [&](const MuseLayerWeights& w) -> bool {
             if (M > 64 || !exl3_sk.quad_enabled || w.fused_qkvg || w.lora_scale != 0.0f) return false;
@@ -4213,9 +4382,12 @@ struct MuseGlimmerModel::Impl {
             const int qkvg_stride = 2 * q_dim + 2 * kv_dim;
             const int gate_off = q_dim + 2 * kv_dim;
             exl3_dp_mlp_prepped = false;
+            const bool layer_attn_strips_predecoded = tp2_attn_strips_predecoded;
+            tp2_attn_strips_predecoded = false;
+            tp2_mlp_strips_predecoded = false;
 
             // 1. Attention Q/K/V/Gate projections (ONE shared matmul across ALL active slots!)
-            bool gate_proj_deferred = false;
+            bool q_and_gate_deferred = false;
             if (lw.fused_qkvg) {
                 exl3_qkvg_rot_ready = false;
                 exl3_dp_qkvg_prepped = false;
@@ -4237,9 +4409,9 @@ struct MuseGlimmerModel::Impl {
                         (lw.fused_mlp_gu ? (lw.mlp_gu.fmt == MuseQuantFormat::FRACTIONAL_Q4)
                                          : (lw.mlp_gate.fmt == MuseQuantFormat::FRACTIONAL_Q4 &&
                                             lw.mlp_up.fmt == MuseQuantFormat::FRACTIONAL_Q4));
-                    gate_proj_deferred = !(zc && lw.is_global) && !multi_span && !use_meta &&
-                                         target_allow_xmx && !mlp_is_q4_pre &&
-                                         muse_tp2_can_defer_gate_proj(lw, l, M, q_dim, D);
+                    q_and_gate_deferred = !(zc && lw.is_global) && !multi_span && !use_meta &&
+                                          target_allow_xmx && !mlp_is_q4_pre &&
+                                          muse_tp2_can_defer_q_and_gate(lw, l, M, q_dim, D);
                     auto run_prepped_qkvg = [&](const MuseLinear& lin, void* out_ptr, int slot_idx, const char* pname) {
                         const auto& part = lin.exl3_parts[0];
                         const Exl3DpScratch view = exl3_dp_i8_view(slot_idx, M, D);
@@ -4253,8 +4425,8 @@ struct MuseGlimmerModel::Impl {
                             exl3_dp_launch_part(*rt, exl3_dp, view, Exl3DpPath::StripInt8, dpp);
                         });
                     };
-                    run_prepped_qkvg(lw.q_proj,    d_q,    0, "q_proj");
-                    if (!gate_proj_deferred) {
+                    if (!q_and_gate_deferred) {
+                        run_prepped_qkvg(lw.q_proj,    d_q,    0, "q_proj");
                         run_prepped_qkvg(lw.gate_proj, d_gate, 1, "gate_proj");
                     }
                     run_prepped_qkvg(lw.k_proj,    d_k,    2, "k_proj");
@@ -4637,7 +4809,7 @@ struct MuseGlimmerModel::Impl {
                         rt->launch(k_qk_norm_kv_q4, (uint32_t)(hq_local + hkv_local), (uint32_t)M, 1, 64, 1, 1,
                                    d_q, d_k, d_v, kc, ks, ko, vc, vs, vo,
                                    M, hq_local, hkv_local, HD, sp_pos, cfg.qk_scale_factor, cfg.rms_norm_eps);
-                    } else {
+                    } else if (!q_and_gate_deferred) {
                         rt->launch(k_qk_norm_rope_kv_bf16, (uint32_t)(hq_local + hkv_local), (uint32_t)M, 1, 64, 1, 1,
                                    d_q, d_k, d_v, kc, vc,
                                    M, hq_local, hkv_local, HD, sp_pos, lw.ring_cap,
@@ -4702,13 +4874,17 @@ struct MuseGlimmerModel::Impl {
                                                         (D <= 8192) && ((D % 128) == 0) && (D >= 512) &&
                                                         can_exl3_dp_i8_part(lw.mlp_gate, M, D, l) &&
                                                         can_exl3_dp_i8_part(lw.mlp_up,   M, D, l);
+                            const bool can_predecode_mlp = (idx + 1 < layers.size()) && fuse_mlp_actq2;
                             if (target_allow_xmx && !mlp_is_q4 &&
                                 muse_tp2_sliced_attn_and_o_proj_ar(
                                     lw, l, kc, vc, M, sp_pos, swa_win, attn_scale, q_dim, D,
                                     fuse_mlp_actq2 ? lw.mlp_gate.exl3_parts[0].suh : nullptr,
                                     fuse_mlp_actq2 ? lw.mlp_up.exl3_parts[0].suh   : nullptr,
                                     &exl3_dp_mlp_prepped,
-                                    gate_proj_deferred)) {
+                                    q_and_gate_deferred,
+                                    layer_attn_strips_predecoded,
+                                    can_predecode_mlp,
+                                    &tp2_mlp_strips_predecoded)) {
                                 did_fused_attn_o_ar = true;
                             } else {
                                 rt->launch(k_gqa_prefill_xmx_r64_h4_bc32,
@@ -4936,10 +5112,18 @@ struct MuseGlimmerModel::Impl {
                             can_fuse_qkvg_dp_actq4 ? layers[idx + 1].k_proj.exl3_parts[0].suh    : nullptr,
                             can_fuse_qkvg_dp_actq4 ? layers[idx + 1].v_proj.exl3_parts[0].suh    : nullptr
                         };
+                        const bool mlp_strips_predecoded = tp2_mlp_strips_predecoded;
+                        tp2_mlp_strips_predecoded = false;
+                        const bool can_predecode_next_attn = can_fuse_qkvg_dp_actq4 && !multi_span && !use_meta &&
+                                                             !(zc && layers[idx + 1].is_global);
                         if (muse_tp2_sliced_mlp_and_down_ar(
                                 lw, l, M, D, layers[idx + 1].input_ln,
                                 can_fuse_qkvg_dp_actq4 ? qkvg_suhs : nullptr,
-                                &exl3_dp_qkvg_prepped)) {
+                                &exl3_dp_qkvg_prepped,
+                                mlp_strips_predecoded,
+                                can_predecode_next_attn ? &layers[idx + 1] : nullptr,
+                                q_dim,
+                                &tp2_attn_strips_predecoded)) {
                             mlp_ar_rc = 2;
                             did_fused_mlp_down_ar = true;
                             did_prepped_dp_mlp = true;
@@ -8761,8 +8945,9 @@ int MuseGlimmerPipeline::prefill_from(const std::vector<int32_t>& prompt, int st
         // Exact 2-stage balanced pipeline makespan theorem:
         // T(c) = sum_i t_i + t_max is minimized by uniform chunks c* = sqrt((a/b) * N),
         // with a/b ~= 208 tok (fixed launch/strip overhead vs per-token compute).
+        // Align to 256 rows (kExl3DpWgTileM) so every XMX GEMM M-tile is 100% full!
         const int opt_c = std::clamp((int)std::lround(std::sqrt(208.0 * (double)rem_tot)), 512, max_step);
-        max_step = std::min(max_step, (opt_c + 63) & ~63);
+        max_step = std::min(max_step, (opt_c + 255) & ~255);
     }
     if (const char* ec = std::getenv("XE_MG_PREFILL_CHUNK")) {
         const int v = std::atoi(ec);
@@ -8778,7 +8963,10 @@ int MuseGlimmerPipeline::prefill_from(const std::vector<int32_t>& prompt, int st
     if (!tp_mode_ && stages_.size() >= 2 && pp_workers_ != nullptr && !capture_dflash && rem_tot > step) {
         const int n_chk = (rem_tot + step - 1) / step;
         int bal_step = std::min(step, (rem_tot + n_chk - 1) / n_chk);
-        if (!has_env_chunk && bal_step >= 128) {
+        if (!has_env_chunk && bal_step >= 512) {
+            const int aligned = (bal_step + 255) & ~255;
+            if (aligned <= step && aligned <= MuseGlimmerModel::kMaxPrefill) bal_step = aligned;
+        } else if (!has_env_chunk && bal_step >= 128) {
             const int aligned = (bal_step + 63) & ~63;
             if (aligned <= step && aligned <= MuseGlimmerModel::kMaxPrefill) bal_step = aligned;
         }
