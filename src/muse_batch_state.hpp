@@ -251,7 +251,7 @@ struct Job {
                 return (s && s[0]) ? max(0, atoi(s)) : dflt;
             };
             static const int c1_k  = env_k("XE_MUSE_C1_K", 7);
-            static const int c2_k  = env_k("XE_MUSE_C2_K", 3);
+            static const int c2_k  = env_k("XE_MUSE_C2_K", 7);
             static const int c4_k  = env_k("XE_MUSE_C4_K", 3);
             static const int c8_k  = env_k("XE_MUSE_C8_K", 0);
             static const int c16_k = env_k("XE_MUSE_C16_K", 0);
