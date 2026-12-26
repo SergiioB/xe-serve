@@ -1596,8 +1596,9 @@ void test_model_residency(const Tokenizer& tok) {
     check(next.at("previous_response_id").str == saved.at("id").str, "Responses history survives reload");
     check(has(status_of(control("/v1/load")), " 200 ") && loads == 3, "idempotent load");
     Client probe(cfg.port);
-    probe.send(health);
-    check(has(body_of(probe.response()), R"("vram_gib":3.00)"), "health uses the current model callbacks");
+    // Read until the server closes: it holds the model lease until then, and a held lease refuses the unload below.
+    probe.send("GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    check(has(body_of(probe.until_closed()), R"("vram_gib":3.00)"), "health uses the current model callbacks");
     check(has(status_of(generate()), " 200 "), "inference after reload");
     check(metric(cfg.port, "xe_serve_prefix_cache_idle_persisted_total") == 9,
           "reloaded residency reports idle persist metrics");
