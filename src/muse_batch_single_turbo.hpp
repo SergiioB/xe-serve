@@ -32,11 +32,12 @@ bool try_single_active_slot_turbo(Device& model, const HttpServerConfig& cfg,
                                   vector<SlotMeta>& meta, uint64_t& slot_tick,
                                   bool ram_cache_on, bool track_ram_tokens,
                                   vector<MuseGlimmerTopKRow>& rows,
-                                  SendFn&& send, CaptureFn&& capture_to_cache) {
+                                  SendFn&& send, CaptureFn&& capture_to_cache,
+                                  XeRamNgramPool* ngram_pool = nullptr) {
     if constexpr (!HasSingleSlotTreeTurbo<Device>) {
         (void)model; (void)cfg; (void)eos; (void)K; (void)adaptive; (void)decoding;
         (void)slots; (void)meta; (void)slot_tick; (void)ram_cache_on; (void)track_ram_tokens;
-        (void)rows; (void)send; (void)capture_to_cache;
+        (void)rows; (void)send; (void)capture_to_cache; (void)ngram_pool;
         return false;
     } else {
         if (decoding.size() != 1 || K <= 0 || !model.can_spec_tree()) return false;
@@ -133,6 +134,15 @@ bool try_single_active_slot_turbo(Device& model, const HttpServerConfig& cfg,
                     tree_temp, use_tree_noise, seed_key, plan, tree_slope);
             }
             if (n_nodes > 1) {
+                if (!force_serial && j.spec_policy_on && rem_toks > 0) {
+                    vector<int32_t> graft_toks;
+                    float graft_p = 0.0f;
+                    if (j.spec_policy.suggest_tree_graft(min(8, rem_toks), ngram_pool, graft_toks, graft_p) > 0) {
+                        muse_graft_suffix_into_tree(plan, tw + 1, graft_toks.data(),
+                                                    (int)graft_toks.size(), graft_p, 6);
+                        n_nodes = plan.num_nodes;
+                    }
+                }
                 MuseTreeVerifyResult vr;
                 if (greedy) {
                     vector<int> t_argmax;
@@ -149,6 +159,7 @@ bool try_single_active_slot_turbo(Device& model, const HttpServerConfig& cfg,
                     });
                 }
                 j.backoff.on_round(k_eff, vr.n_acc);
+                if (j.spec_policy_on) j.spec_policy.on_tree_draft_round(n_nodes - 1, vr.n_acc);
                 n_commit = clamp_spec_accepted_tokens(vr.accepted_tokens.data(), vr.n_acc, vr.bonus,
                                                       j.stats.completion_tokens, r.max_tokens,
                                                       r.stop_on_eos, eos);
@@ -176,8 +187,7 @@ bool try_single_active_slot_turbo(Device& model, const HttpServerConfig& cfg,
         if (n_commit < 1 || n_commit > MuseGlimmerModel::kMaxVerify)
             throw runtime_error("invalid single-slot tree commit");
         if (j.spec_policy_on) {
-            j.spec_policy.observe(anchor_tok);
-            for (int t = 0; t + 1 < n_commit; ++t) j.spec_policy.observe(emitted[(size_t)t]);
+            j.spec_policy.observe(emitted.data(), emitted.size());
         }
         if constexpr (requires { model.dflash_observe_tokens((const int32_t*)nullptr, 0); }) {
             const int32_t a32 = (int32_t)anchor_tok;
