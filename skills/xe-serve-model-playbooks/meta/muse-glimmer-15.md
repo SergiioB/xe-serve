@@ -192,4 +192,29 @@ Measured live on `Muse-Glimmer-1.5-30B-EXL3-4.0bpw` (`25.16B` dense = `50.33 GFL
 - **`256K` Q4 KV fit (`1× B70 --max-seq 262144 --kv-quant int4`):** PASS (`15.18 GiB` weights + `1.24 GiB` Q4 KV, `3,009.3 tok/s` INT8 prefill, `XE2-MUSE-994218` exact).
 - **Day-0 Native 50L Vision (`1× B70`):** PASS (`3.58 GiB` VRAM, `4,239` tokens in `1,472.2 ms` = `2,879.4 tok/s`, verbatim OCR).
 
+---
+
+## 9. Wave-3 Silicon-Max Default `INT8` Prefill Receipts (`1×` & `2× Arc Pro B70`)
+
+Measured live on `Muse-Glimmer-1.5-30B-EXL3-4.0bpw` (`25.16B` dense = `50.33 GFLOP/tok`) across `1×` and `2× Intel Arc Pro B70` (`bmg_g31`, `230 W` TDP/GPU), **100% default lossless `INT8` prefill out of the box** (zero opt-in flags, zero `W4A4`/INT4 shortcuts, `ndiff = 0` bit-exact `16/16` parity across all topologies):
+
+| Topology | Prompt | Wave-2 Default `INT8` | **Wave-3 Default `INT8`** | Gain | GPU Busy (`TS-PROFILE`) | Parity (`ndiff`) |
+|---|---:|---:|---:|---:|---:|---|
+| `1× B70` | `4,757` tok (`4K`) | `2,946.7 tok/s` | **`3,409.8 tok/s`** (`1,395.11 ms`) | **`+15.7%`** | **`99.90%`** (`1.33 ms` gaps) | `ndiff = 0` (`16/16`) |
+| `1× B70` | `15,029` tok (`16K`) | `2,858.4 tok/s` | **`3,246.4 tok/s`** (`4,629.43 ms`) | **`+13.6%`** | `99.9%` | `ndiff = 0` (`16/16`) |
+| `2× B70 --tp 2` | `4,757` tok (`4K`) | `3,909.7 tok/s` | **`5,808.7 tok/s`** (`818.95 ms`; r1 `821.32 ms / 5,791.9`) | **`+48.6%`** | **`99.06%`** (`7.68 ms` gaps) | `ndiff = 0` (`16/16`) |
+| `2× B70 --tp 2` | `15,029` tok (`16K`) | `3,909.4 tok/s` | **`5,494.3 tok/s`** (`2,735.37 ms`) | **`+40.5%`** | `>99%` | `ndiff = 0` (`16/16`) |
+| `2× B70 --pp 2` | `4,757` tok (`4K`) | `4,151.0 tok/s` | **`4,548.1 tok/s`** (`1,045.92 ms`) | **`+9.6%`** | — | `ndiff = 0` (`16/16`) |
+| `2× B70 --pp 2` | `15,029` tok (`16K`) | `4,793.2 tok/s` | **`5,127.2 tok/s`** (`2,931.20 ms`) | **`+7.0%`** | — | `ndiff = 0` (`16/16`) |
+
+- **Key Wave-3 default out-of-the-box optimizations:**
+  1. **256-GRF row-wide QK-norm + RoPE + KV-store (`mg_qk_norm_rope_kv_bf16_row_d128`):** `0 B` SLM, `0` WG barriers, single-pass register-cached Q/K, hoisted `sincos` reused across heads (`37.8 ms -> 13.6 ms` on `1× 4K`, `0.4 us` gap — eliminates `128<->256` `STATE_COMPUTE_MODE` pipeline flushes).
+  2. **2-stage early-slice overlapped TP2 AllReduce unpack + zero-wait Attn taper (`[1536, 1536, 1024, 661]` on `4K`):** early slices (`[0..3072)` Attn / `[0..3584)` MLP) unpack/norm/quantize on CCS while the final slices' BCS P2P DMA drains in parallel, collapsing MLP BCS wait to **`0.19 ms`** (`3.7 us` avg) and Attention BCS wait to **`0.70 ms`** (`13.5 us` avg), driving total TP2 GPU busy to **`99.06%`** (`7.68 ms` gaps across `3,435` launches and `104` AllReduces).
+  3. **Full-strip zero-re-dequant sliced TP2 Attention & MLP + BCS-overlapped strip pre-decode:** 64B row-interleaved INT8-g128 P2P wire format (`mg_tp2_ar_pack_i8_g128_p2p` + `mg_tp2_ar_unpack_add_i8_g128_{post_pre_norm_had128_actq2,cols_post_pre_norm_had128_actq4}_bf16`), deferred `q_proj`/`gate_proj` causal slice, Layer-51 sliced MLP, and `256-GRF` `mg_attn_sigmoid_gate_had128_actq_row` & `mg_tp2_ar_pack_i8_g128_p2p` prefill launches.
+  4. **EXL3 GEMM `Xhat_sum` guard (`exl3_dp_gemm_i8_row`):** restricts `exl3_load_sx8(Xhat_sum)` to `_sp == 0 && lane == 0` where it is consumed (`-6.4 ms` on `1× 4K`, bit-exact `0-ULP`, `0 B` spill dual-SKU).
+- **Physical 230 W silicon roofline (`Muse-Glimmer-1.5-30B`, `50.33 GFLOP/tok`):**
+  - Under sustained 230 W INT8 prefill, `Arc Pro B70` (`32` Xe2 cores) sustains **`2,083–2,200 MHz`** (`273–288 TOPS` live INT8 XMX ceiling).
+  - `exl3_dp_gemm_i8_row` sustains **`229.4 TOPS` (`84.0%` of live 230 W XMX peak, including H128 + BF16 epilogue)** on `1×` and **`224 TOPS`/card (`82%`)** on `TP=2`. Every non-GEMM prep/norm/SwiGLU/strip kernel runs at **`93–113%` of `456 GB/s` GDDR6 peak**.
+  - On `16K`, `TP=2` (`5,494.3 tok/s`) now beats `PP=2` (`5,127.2 tok/s`) by **`+367 tok/s`** while simultaneously delivering **`55 tok/s`** serial decode vs `35 tok/s`.
+
 
