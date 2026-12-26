@@ -1298,6 +1298,122 @@ kernel void mg_qk_norm_rope_kv_bf16(
     }
 }
 
+#ifndef MG_DECODE128_ONLY
+// 11a-row. Prefill row-wide 256-GRF QK-norm + RoPE + KV-store for D == 128 (M > 16).
+// 1 WG per row (256 threads = 16 SGs, 0 B SLM, 0 WG barriers):
+//   - Computes RoPE (cos, sin) ONCE per SG and reuses across all heads assigned to that SG.
+//   - Single-pass global read of Q/K into registers (no double-read, no SLM reduction).
+//   - Preserves exact (r0+r1)+(r2+r3) sub-group reduction order for 0-ULP parity with mg_qk_norm_rope_kv_bf16.
+//   - Compiled in mod256 so prefill loops suffer zero 256<->128 GRF STATE_COMPUTE_MODE flushes.
+// Grid: (M, 1, 1), Local: (256, 1, 1)
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_qk_norm_rope_kv_bf16_row_d128(
+    global ushort*       restrict Q,
+    const global ushort* restrict K_in,
+    const global ushort* restrict V_in,
+    global ushort*       restrict K_cache,
+    global ushort*       restrict V_cache,
+    const int M, const int H_q, const int H_kv,
+    const int pos0, const int ring_cap, const int use_rope,
+    const float rope_theta, const float qk_scale, const float eps
+) {
+    const int m = (int)get_group_id(0);
+    if (m >= M) return;
+
+    const int tid  = (int)get_local_id(0);
+    const int sg   = tid >> 4;
+    const int lane = tid & 15;
+    const int pos  = pos0 + m;
+    const int slot = (ring_cap > 0) ? (pos % ring_cap) : pos;
+    const int n_tot = H_q + H_kv;
+
+    float c0 = 1.0f, s0 = 0.0f;
+    float c1 = 1.0f, s1 = 0.0f;
+    float c2 = 1.0f, s2 = 0.0f;
+    float c3 = 1.0f, s3 = 0.0f;
+    if (use_rope) {
+        const float neg_log2_theta_over_d = -2.0f * log2(rope_theta) / 128.0f;
+        const float fpos = (float)pos;
+        s0 = sincos(fpos * native_exp2((float)(lane +  0) * neg_log2_theta_over_d), &c0);
+        s1 = sincos(fpos * native_exp2((float)(lane + 16) * neg_log2_theta_over_d), &c1);
+        s2 = sincos(fpos * native_exp2((float)(lane + 32) * neg_log2_theta_over_d), &c2);
+        s3 = sincos(fpos * native_exp2((float)(lane + 48) * neg_log2_theta_over_d), &c3);
+    }
+
+    for (int h_idx = sg; h_idx < n_tot; h_idx += 16) {
+        if (h_idx < H_q) {
+            global ushort* qr = Q + ((size_t)m * (size_t)H_q + (size_t)h_idx) * 128ul;
+            float a0 = mg_bf2f(qr[lane +  0]), b0 = mg_bf2f(qr[lane +  64]);
+            float a1 = mg_bf2f(qr[lane + 16]), b1 = mg_bf2f(qr[lane +  80]);
+            float a2 = mg_bf2f(qr[lane + 32]), b2 = mg_bf2f(qr[lane +  96]);
+            float a3 = mg_bf2f(qr[lane + 48]), b3 = mg_bf2f(qr[lane + 112]);
+
+            const float r0 = sub_group_reduce_add(fma(a0, a0, fma(b0, b0, 0.0f)));
+            const float r1 = sub_group_reduce_add(fma(a1, a1, fma(b1, b1, 0.0f)));
+            const float r2 = sub_group_reduce_add(fma(a2, a2, fma(b2, b2, 0.0f)));
+            const float r3 = sub_group_reduce_add(fma(a3, a3, fma(b3, b3, 0.0f)));
+            const float tot = (r0 + r1) + (r2 + r3);
+            const float inv = rsqrt(tot / 128.0f + eps) * qk_scale;
+
+            a0 *= inv; b0 *= inv;
+            a1 *= inv; b1 *= inv;
+            a2 *= inv; b2 *= inv;
+            a3 *= inv; b3 *= inv;
+            if (use_rope) {
+                const float t0 = fma(a0, c0, -b0 * s0); b0 = fma(b0, c0, a0 * s0); a0 = t0;
+                const float t1 = fma(a1, c1, -b1 * s1); b1 = fma(b1, c1, a1 * s1); a1 = t1;
+                const float t2 = fma(a2, c2, -b2 * s2); b2 = fma(b2, c2, a2 * s2); a2 = t2;
+                const float t3 = fma(a3, c3, -b3 * s3); b3 = fma(b3, c3, a3 * s3); a3 = t3;
+            }
+            qr[lane +   0] = mg_f2bf(a0); qr[lane +  64] = mg_f2bf(b0);
+            qr[lane +  16] = mg_f2bf(a1); qr[lane +  80] = mg_f2bf(b1);
+            qr[lane +  32] = mg_f2bf(a2); qr[lane +  96] = mg_f2bf(b2);
+            qr[lane +  48] = mg_f2bf(a3); qr[lane + 112] = mg_f2bf(b3);
+        } else {
+            const int h_kv = h_idx - H_q;
+            const size_t src_off = ((size_t)m    * (size_t)H_kv + (size_t)h_kv) * 128ul;
+            const size_t dst_off = ((size_t)slot * (size_t)H_kv + (size_t)h_kv) * 128ul;
+            const global ushort* kr = K_in + src_off;
+            const global ushort* vr = V_in + src_off;
+            global ushort* kd = K_cache + dst_off;
+            global ushort* vd = V_cache + dst_off;
+
+            float a0 = mg_bf2f(kr[lane +  0]), b0 = mg_bf2f(kr[lane +  64]);
+            float a1 = mg_bf2f(kr[lane + 16]), b1 = mg_bf2f(kr[lane +  80]);
+            float a2 = mg_bf2f(kr[lane + 32]), b2 = mg_bf2f(kr[lane +  96]);
+            float a3 = mg_bf2f(kr[lane + 48]), b3 = mg_bf2f(kr[lane + 112]);
+
+            const float r0 = sub_group_reduce_add(fma(a0, a0, fma(b0, b0, 0.0f)));
+            const float r1 = sub_group_reduce_add(fma(a1, a1, fma(b1, b1, 0.0f)));
+            const float r2 = sub_group_reduce_add(fma(a2, a2, fma(b2, b2, 0.0f)));
+            const float r3 = sub_group_reduce_add(fma(a3, a3, fma(b3, b3, 0.0f)));
+            const float tot = (r0 + r1) + (r2 + r3);
+            const float inv = rsqrt(tot / 128.0f + eps);
+
+            a0 *= inv; b0 *= inv;
+            a1 *= inv; b1 *= inv;
+            a2 *= inv; b2 *= inv;
+            a3 *= inv; b3 *= inv;
+            if (use_rope) {
+                const float t0 = fma(a0, c0, -b0 * s0); b0 = fma(b0, c0, a0 * s0); a0 = t0;
+                const float t1 = fma(a1, c1, -b1 * s1); b1 = fma(b1, c1, a1 * s1); a1 = t1;
+                const float t2 = fma(a2, c2, -b2 * s2); b2 = fma(b2, c2, a2 * s2); a2 = t2;
+                const float t3 = fma(a3, c3, -b3 * s3); b3 = fma(b3, c3, a3 * s3); a3 = t3;
+            }
+            kd[lane +   0] = mg_f2bf(a0); kd[lane +  64] = mg_f2bf(b0);
+            kd[lane +  16] = mg_f2bf(a1); kd[lane +  80] = mg_f2bf(b1);
+            kd[lane +  32] = mg_f2bf(a2); kd[lane +  96] = mg_f2bf(b2);
+            kd[lane +  48] = mg_f2bf(a3); kd[lane + 112] = mg_f2bf(b3);
+            vd[lane +   0] = vr[lane +   0]; vd[lane +  64] = vr[lane +  64];
+            vd[lane +  16] = vr[lane +  16]; vd[lane +  80] = vr[lane +  80];
+            vd[lane +  32] = vr[lane +  32]; vd[lane +  96] = vr[lane +  96];
+            vd[lane +  48] = vr[lane +  48]; vd[lane + 112] = vr[lane + 112];
+        }
+    }
+}
+#endif // !MG_DECODE128_ONLY
+
 // 11b. Zero-copy strided QKVG consumer: reads Q at m*qkvg_stride + 0, K at + H_q*D, V at + (H_q+H_kv)*D;
 //      writes normed+RoPE Q to q_out [M, H_q*D], normed+RoPE K to K_cache, V to V_cache.
 // Grid: (H_q + H_kv, M, 1), Local: (64, 1, 1)

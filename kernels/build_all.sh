@@ -322,7 +322,7 @@ TARGETS = [
     # cooperative 128-GRF SLM FlashDecoding, DFlash-2 grouped conv + bidirectional attn, and 256-GRF Xe2 XMX DPAS prefill.
     ("muse_glimmer_ops", "muse_glimmer_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     140, True, None),  # 140 = 134 (main + #493 + #497) + 6 Wave-3 zero-d_h sandwich-norm / had128_actq2/4 kernels
+     141, True, None),  # 141 = 134 (main + #493 + #497) + 6 Wave-3 sandwich-norm/actq2/4 + 1 row-wide 256-GRF RoPE d128
     ("muse_glimmer_ops_decode128", "muse_glimmer_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMG_DECODE128_ONLY",
      112, False, ("mg_",)),

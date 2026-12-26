@@ -741,7 +741,7 @@ inline float exl3_dp_h4(const float v0, const float v1, const float v2, const fl
             const int _g0 = sgm * EXL3_DP_SG_N + (sgn & ~3); \
             const int _sp = sgn & 3; \
             float8 _xh = (float8)(0.0f); \
-            if (BIAS_ON) _xh = exl3_load_sx8(Xhat_sum, _r0, M); \
+            if ((BIAS_ON) && _sp == 0 && lane == 0) _xh = exl3_load_sx8(Xhat_sum, _r0, M); \
             ushort _ob0[8], _ob1[8]; \
             _Pragma("unroll") \
             for (int _e = 0; _e < 8; ++_e) { \
