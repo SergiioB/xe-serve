@@ -628,13 +628,33 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     auto &j = *slots[i];
                     auto &r = j.req;
                     int k = j.depth(decoding.size(), K, adaptive);
+                    j.drafts.clear();
+                    j.ids.clear();
+                    j.probs.clear();
+                    j.spec_copy_active = false;
+                    if (k > 0 && j.spec_policy_on) {
+                        j.spec_policy.propose_copy(k, j.drafts);
+                        if (!j.drafts.empty()) {
+                            j.spec_copy_active = true;
+                            k = (int)j.drafts.size();
+                            if (r.sampling.temperature > 0) {
+                                j.ids.reserve((size_t)k);
+                                j.probs.reserve((size_t)k);
+                                for (int d = 0; d < k; ++d) {
+                                    j.ids.push_back({j.drafts[(size_t)d]});
+                                    j.probs.push_back({1.0f});
+                                }
+                            }
+                        }
+                    }
                     // XE_MUSE_ADAPTIVE_K: override the static cap with the exact stopping
                     // rule. conf[] is the PREVIOUS step's per-step confidence (history-only,
                     // so the stopping rule stays exact); the selector walk refills j.conf
                     // with this step's confidence via Proposal::conf for the next step.
                     // k_cap = the configured K (the --dflash-k ceiling): the policy adapts
                     // the effective depth WITHIN [1, K], it never exceeds the ceiling.
-                    if (adaptive_k && k > 0) {
+                    // Skipped on the spec-copy path: the copy depth is the policy's own.
+                    if (adaptive_k && k > 0 && !j.spec_copy_active) {
                         if (!joint_k.empty()) {
                             k = joint_k[di]; // batched ratio-optimal allocation (Option C)
                         } else {
@@ -642,17 +662,14 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             k = adaptive_policy.choose(j.conf, K, verify_cost);
                         }
                     }
-                    j.drafts.clear();
-                    j.ids.clear();
-                    j.probs.clear();
                     spans.push_back({i, j.pos, k + 1});
-                    if (k) {
+                    if (k && !j.spec_copy_active) {
                         bool sample = r.sampling.temperature > 0;
                         proposals.push_back({spans.back(), j.next, sample ? &r.sampling : nullptr,
                                              sample ? &j.sampler : nullptr, &j.drafts,
                                              sample ? &j.ids : nullptr, sample ? &j.probs : nullptr,
                                              adaptive_k ? &j.conf : nullptr});
-                    } else if (j.backoff.blocked())
+                    } else if (!j.spec_copy_active && j.backoff.blocked())
                         j.backoff.tick();
                 }
 
@@ -715,6 +732,12 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         if (accepted == k) {
                             const auto &row = rows.at(off + k);
                             bonus = j.sampler.sample_from_topk(row.val, row.idx, row.count, sp);
+                        }
+                        if (j.spec_copy_active) {
+                            j.spec_policy.on_copy_round(k, accepted);
+                            j.spec_copy_active = false;
+                        } else {
+                            j.observe(k, accepted);
                         }
                         // XE_MUSE_ADAPTIVE_K: recalibrate the policy's per-position acceptance
                         // EMA from the ACTUAL verify result (vLLM's online acceptance estimator).
