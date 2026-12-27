@@ -30,6 +30,7 @@ namespace xe2 {
 enum class MuseKvQuant {
     BF16 = 0,
     Q4 = 1, // QAT fractional_q4 (group_size=32) on global attention layers; SWA layers stay BF16
+    INT8 = 2, // symmetric INT8, one FP32 scale per (position, head) on global attention layers; SWA layers stay BF16
 };
 
 struct MuseGlimmerOptions {

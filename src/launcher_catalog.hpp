@@ -708,7 +708,7 @@ inline Recipe make_muse_glimmer_recipe(const HardwareState& hw) {
     r.id = "muse-glimmer-15-30b-int4";
     r.name = "Muse Glimmer 1.5 30B INT4";
     r.model_subdir = "Muse-Glimmer-1.5-30B-INT4";
-    r.kv_quant_options = {"bf16", "int4"};
+    r.kv_quant_options = {"bf16", "int8", "int4"};
     r.downloads.push_back({"model", "Muse-Glimmer-1.5-30B-INT4 (fractional_q4, gs=256)",
                            "meta-models/Muse-Glimmer-1.5-30B-INT4", "", {}, {}, r.model_subdir, kMuseInt4DiskGib, false});
 

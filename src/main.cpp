@@ -12095,14 +12095,14 @@ static int run_main(int argc, char** original_argv) {
     if (muse_batch_mode && (!serve_mode || repl_mode || max_concurrent > muse_batch_max_c ||
                             (tp_size != 1 && tp_size != 2) ||
                             pp_auto || (pp_set && pp_size != 1) ||
-                            (kv_quant_str != "int4" && kv_quant_str != "bf16") ||
+                            (kv_quant_str != "int4" && kv_quant_str != "int8" && kv_quant_str != "bf16") ||
                             thinking_token_budget > 0 || prefill_chunk > 0)) {
         throw std::runtime_error("Muse batching requires serve, 1 GPU (--max-concurrent 2..32) "
-                                 "or --tp 2 (--max-concurrent 2..16), --kv-quant int4|bf16, "
+                                 "or --tp 2 (--max-concurrent 2..16), --kv-quant int4|int8|bf16, "
                                  "automatic prefill and no thinking budget");
     }
     if (muse_glimmer_type && (tp_size > 2 || (tp_size > 1 && (pp_set && pp_size > 1)) || ep_size > 1 || moe_cache.enabled || suffix_k > 0 || want_loop || mtp_k > 0 || !pp_split_arg.empty())) {
-        throw std::runtime_error("muse_glimmer supports 1x GPU, --tp 2, or --pp N|auto (exclusive), --dflash [dir], --kv-quant bf16|int4, no --ep / --pp-split / --moe-cache-slots / --mtp-k / --loop");
+        throw std::runtime_error("muse_glimmer supports 1x GPU, --tp 2, or --pp N|auto (exclusive), --dflash [dir], --kv-quant bf16|int8|int4, no --ep / --pp-split / --moe-cache-slots / --mtp-k / --loop");
     }
     if (!tool_loop_guard_set) {
         if (const char* ev = std::getenv("XE_TOOL_LOOP_GUARD"); ev && ev[0] != '\0') {
@@ -12453,11 +12453,11 @@ static int run_main(int argc, char** original_argv) {
     if (llama_dense_type && (kv_layout.asymmetric() || (kv_quant != xe2::Q4KvQuant::Bf16 && kv_quant != xe2::Q4KvQuant::Int8))) {
         throw std::runtime_error("--kv-quant " + kv_quant_str + " is not supported on Llama/Qwen dense models (use int8 or bf16)");
     }
-    if (muse_glimmer_type && (kv_layout.asymmetric() || (kv_quant != xe2::Q4KvQuant::Bf16 && kv_quant != xe2::Q4KvQuant::Int4))) {
-        throw std::runtime_error("--kv-quant " + kv_quant_str + " is not supported on muse_glimmer (use bf16 or int4 for QAT fractional_q4 global KV)");
+    if (muse_glimmer_type && (kv_layout.asymmetric() || (kv_quant != xe2::Q4KvQuant::Bf16 && kv_quant != xe2::Q4KvQuant::Int4 && kv_quant != xe2::Q4KvQuant::Int8))) {
+        throw std::runtime_error("--kv-quant " + kv_quant_str + " is not supported on muse_glimmer (use bf16, int8 or int4 for global KV)");
     }
     if ((kv_layout.asymmetric() || kv_quant != xe2::Q4KvQuant::Bf16) && !qwen4_moe_type && !qwen3_hybrid_type && !llama_dense_type && !muse_glimmer_type) {
-        throw std::runtime_error("--kv-quant " + kv_quant_str + " is supported on Qwen4 MoE (int8, int4, manifold_2b..5b, k8v4), Qwen3.5/3.8 hybrid (int8), Llama/Qwen dense (int8) and Muse Glimmer (int4) only (got model_type=" + model_type + ")");
+        throw std::runtime_error("--kv-quant " + kv_quant_str + " is supported on Qwen4 MoE (int8, int4, manifold_2b..5b, k8v4), Qwen3.5/3.8 hybrid (int8), Llama/Qwen dense (int8) and Muse Glimmer (int8, int4) only (got model_type=" + model_type + ")");
     }
     const xe2::Q3KvQuant q3_kv_quant = (kv_quant == xe2::Q4KvQuant::Int8) ? xe2::Q3KvQuant::Int8 : xe2::Q3KvQuant::Bf16;
 
@@ -13800,7 +13800,9 @@ static int run_main(int argc, char** original_argv) {
         po.devices = selected;
         po.model.kernel_dir = kernel_dir;
         po.model.max_seq_len = max_seq;
-        po.model.kv_quant = (kv_quant == xe2::Q4KvQuant::Int4) ? xe2::MuseKvQuant::Q4 : xe2::MuseKvQuant::BF16;
+        po.model.kv_quant = (kv_quant == xe2::Q4KvQuant::Int4) ? xe2::MuseKvQuant::Q4
+                             : (kv_quant == xe2::Q4KvQuant::Int8) ? xe2::MuseKvQuant::INT8
+                             : xe2::MuseKvQuant::BF16;
         if (want_dflash && !dflash_dir.empty()) {
             po.model.dflash_dir = dflash_dir;
             po.model.dflash_k = dflash_k;

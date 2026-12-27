@@ -113,7 +113,7 @@ slots. TP, EP and multi-stage PP are unsupported in this mode.
 | `--kv-unified` / `--no-kv-unified`, `--kv-pool-mb <N>` | auto, `0` | Qwen4 hardware-MMU paged KV pool and its cap |
 | `--kv-resident <tokens>` | `0` (off) | Qwen4 INT8 paged KV: pin attention-sink block 0 and the most recent `<tokens>` in VRAM while demoting aged cold blocks to pinned Host RAM (`XE_KV_HOST_RESIDENT_TOKENS`). Keeps compact `idx_k_pool` in VRAM and stages one QSA layer at a time into temporary VRAM via Slab Loan during layer-major prefill |
 | `--kv-dtype <bf16\|bf16-shared\|int8-shared>` | `bf16` | Gemma-4 KV layout only |
-| `--kv-quant <v>` | `bf16` | Qwen4: `bf16`, `int8`, `int4`, `manifold_2b..5b`, `manifold_s4d2b`, `k8v4` (alias `asym`; `--max-concurrent 1 --no-vision`). Muse Glimmer 1.5: `bf16`, `int4` (global Q4 KV; enables `1M` single-card context on 32 GB GPUs). Hybrid and dense: `bf16`, `int8` |
+| `--kv-quant <v>` | `bf16` | Qwen4: `bf16`, `int8`, `int4`, `manifold_2b..5b`, `manifold_s4d2b`, `k8v4` (alias `asym`; `--max-concurrent 1 --no-vision`). Muse Glimmer 1.5: `bf16`, `int8`, `int4` (global KV; `int8` supports batching, `int4` enables `1M` single-card context on 32 GB GPUs). Hybrid and dense: `bf16`, `int8` |
 | `--moe-cache-slots <N\|auto\|off>` | `off` | Routed-expert cache: Qwen4 `5..512` (per-layer `64..512`), Gemma-4 `16..128` (a partial Gemma-4 cache requires `--max-concurrent 1`; multi-slot decode needs all experts resident); excludes `--tp > 1` |
 | `--moe-cache-policy <global\|per-layer\|rrip>` | `global` | Qwen4 only |
 | `--moe-host-gb <GiB\|auto\|off>` | `auto` | Pinned host expert tier (`off` disables persistent host tier on DeepSeek-V4.1-Flash, GLM-5.3-Flash, and Mistral 5 / NemoChonk). EXL3 `4.17` Qwen4 needs `16` for a full mirror |
