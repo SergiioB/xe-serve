@@ -120,6 +120,34 @@ Image encoding holds the engine lock, so several uncached images in one prefill
 segment can delay other requests' decode steps. Vision supports at most four
 slots. TP, EP and multi-stage PP are unsupported in this mode.
 
+**Muse Glimmer 1.5 video.** Single-slot `serve` with `--vision` (no
+`--no-vision`) also accepts OpenAI `video_url` content parts. Only inline
+base64 data URIs are accepted: `data:video/mp4;base64,...` (H.264) or
+`data:video/webm;base64,...` (VP8/VP9/AV1); remote URLs and other containers
+fail closed, as do payloads without a valid MP4 `ftyp` / Matroska EBML header.
+Decoding is CPU-only (FFmpeg `libavformat`/`libavcodec`/`libswscale`, in-memory
+streams, self-contained files only): frames are sampled uniformly at up to
+2 fps (at most 600 samples), resized with Lanczos-3, and packed as consecutive
+frame pairs into one temporal patch (`patch_temporal == 2`), exactly like
+single images. The prompt expands to `<|vid_start|>`, per-pair `Time: X.Xs`
+plus `<|vid_patch|>` runs, `<|vid_frame_separator|>` between pairs, and
+`<|vid_end|>`. Per-pair token cap comes from `video_processor.max_video_frame_tokens`
+(default 256); total video tokens are capped at 4096. Hard limits: 20 MiB
+encoded payload, 18000 source frames, 64 MiB per source frame. The
+multi-slot batch server (`--max-concurrent >= 2`) does not expand video yet;
+use single-slot serve for video requests.
+
+Video support requires an FFmpeg build linked at compile time. `XE_FFMPEG`
+defaults to `ON`; CMake probes `libavformat`/`libavcodec`/`libswscale`/
+`libavutil` via pkg-config in `XE_FFMPEG_ROOT` (default: `~/ffmpeg-xpu-webm`
+if present, else `~/ffmpeg-xpu`; the WebM-enabled build is preferred because
+the H.264-only `~/ffmpeg-xpu` build cannot decode WebM). If the probe fails
+the build still succeeds with a stub and `video_url` requests fail closed with
+an error instead of decoding. Point at another prefix with
+`-DXE_FFMPEG_ROOT=<prefix>`; use `-DXE_FFMPEG=OFF` to build without video
+support at all. `install.sh` builds with the default probe, so a missing
+FFmpeg prefix only disables video, never the rest of the server.
+
 ## Memory and cache
 
 | Option | Default | Notes |
