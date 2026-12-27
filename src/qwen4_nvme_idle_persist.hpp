@@ -104,6 +104,7 @@ inline NvmeIdlePersistOptions resolve_nvme_idle_persist_cli(
 class NvmeIdleActivity {
     std::atomic<int> inflight_{0};
     std::atomic<int64_t> last_busy_ns_{now_ns()};
+    std::atomic<uint64_t> epoch_{0};
     mutable std::mutex mu_;
     std::condition_variable cv_;
 
@@ -140,14 +141,18 @@ public:
     void begin() {
         inflight_.fetch_add(1, std::memory_order_acq_rel);
         last_busy_ns_.store(now_ns(), std::memory_order_release);
+        epoch_.fetch_add(1, std::memory_order_acq_rel);
         cv_.notify_all();
     }
 
     void end() {
         last_busy_ns_.store(now_ns(), std::memory_order_release);
+        epoch_.fetch_add(1, std::memory_order_acq_rel);
         inflight_.fetch_sub(1, std::memory_order_acq_rel);
         cv_.notify_all();
     }
+
+    uint64_t epoch() const { return epoch_.load(std::memory_order_acquire); }
 
     int inflight() const { return inflight_.load(std::memory_order_acquire); }
 
@@ -247,7 +252,19 @@ class NvmeIdlePersister {
         pending_spills_before_ = ~uint64_t{0};
     }
 
-    void persist_pass(bool require_idle) {
+    std::vector<std::string> snapshot_ram_keys() const {
+        auto entries = cache_.ram_entries();
+        std::vector<std::string> keys;
+        keys.reserve(entries.size());
+        for (const auto& entry : entries) {
+            if (!entry || entry->tokens.empty() || entry->ranks.empty()) continue;
+            keys.push_back(store_.make_entry_key(*entry));
+        }
+        std::sort(keys.begin(), keys.end());
+        return keys;
+    }
+
+    bool persist_pass(bool require_idle) {
         // Idle debounce is the write-amplification guard: rapidly extending turns wait until the
         // idle window, then every completed RAM snapshot still resident is persisted by
         // prefill-seconds saved per GB. Ancestors that remain in RAM stay eligible so a later
@@ -260,35 +277,46 @@ class NvmeIdlePersister {
         for (const auto& entry : entries) {
             if (stopping_.load(std::memory_order_acquire) && require_idle) {
                 finish_batch();
-                return;
+                return false;
             }
             if (require_idle && activity_->busy()) {
                 finish_batch();
-                return;
+                return false;
             }
             if (!entry || entry->tokens.empty() || entry->ranks.empty()) continue;
             if (!persist_one(entry, require_idle)) {
                 finish_batch();
-                return;
+                return false;
             }
             if (pending_keys_.size() >= 8) finish_batch();
         }
         finish_batch();
+        return !(require_idle && (stopping_.load(std::memory_order_acquire) || activity_->busy()));
     }
 
     void worker_loop() {
-        while (true) {
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait_for(lk, std::chrono::milliseconds(50), [&] {
-                    return stopping_.load(std::memory_order_acquire) || activity_->idle_for_ms(opt_.idle_ms);
-                });
-                if (stopping_.load(std::memory_order_acquire)) break;
+        const int poll_ms = std::clamp(opt_.idle_ms / 2, 10, 200);
+        uint64_t clean_epoch = ~uint64_t{0};
+        std::vector<std::string> clean_keys;
+        bool has_clean_pass = false;
+        while (!stopping_.load(std::memory_order_acquire)) {
+            if (activity_->idle_for_ms(opt_.idle_ms)) {
+                const uint64_t ep = activity_->epoch();
+                const auto cur_keys = snapshot_ram_keys();
+                if (!has_clean_pass || ep != clean_epoch || cur_keys != clean_keys) {
+                    if (persist_pass(/*require_idle=*/true)) {
+                        clean_epoch = ep;
+                        clean_keys = snapshot_ram_keys();
+                        has_clean_pass = true;
+                    }
+                }
             }
-            if (!activity_->idle_for_ms(opt_.idle_ms)) continue;
-            persist_pass(/*require_idle=*/true);
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_.wait_for(lk, std::chrono::milliseconds(poll_ms), [&] {
+                return stopping_.load(std::memory_order_acquire);
+            });
         }
-        persist_pass(/*require_idle=*/false);
+        (void)persist_pass(/*require_idle=*/false);
     }
 
 public:

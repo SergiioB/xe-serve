@@ -507,7 +507,7 @@ private:
     bool started_ = false;
     std::atomic<bool> stopping_{false};
 
-    void persist_pass(bool require_idle) {
+    bool persist_pass(bool require_idle) {
         auto items = collect_();
         std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
             if (a.first.size() != b.first.size()) return a.first.size() > b.first.size();
@@ -516,14 +516,17 @@ private:
             return sa > sb;
         });
         std::atomic<size_t> next{0};
+        std::atomic<bool> preempted{false};
         const int nthreads = std::min(nvme_io::kMaxIoThreads, std::max(1, static_cast<int>(items.size())));
         std::vector<std::thread> workers;
         workers.reserve(static_cast<size_t>(nthreads));
         for (int t = 0; t < nthreads; ++t) {
             workers.emplace_back([&] {
                 while (true) {
-                    if (require_idle && (stopping_.load(std::memory_order_acquire) || activity_->busy()))
+                    if (require_idle && (stopping_.load(std::memory_order_acquire) || activity_->busy())) {
+                        preempted.store(true, std::memory_order_release);
                         return;
+                    }
                     const size_t i = next.fetch_add(1, std::memory_order_relaxed);
                     if (i >= items.size()) return;
                     auto& item = items[i];
@@ -546,21 +549,30 @@ private:
             });
         }
         for (auto& w : workers) w.join();
+        return !preempted.load(std::memory_order_acquire) &&
+               !(require_idle && (stopping_.load(std::memory_order_acquire) || activity_->busy()));
     }
 
     void worker_loop() {
-        while (true) {
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait_for(lk, std::chrono::milliseconds(50), [&] {
-                    return stopping_.load(std::memory_order_acquire) || activity_->idle_for_ms(opt_.idle_ms);
-                });
-                if (stopping_.load(std::memory_order_acquire)) break;
+        const int poll_ms = std::clamp(opt_.idle_ms / 2, 10, 200);
+        uint64_t clean_epoch = ~uint64_t{0};
+        bool has_clean_pass = false;
+        while (!stopping_.load(std::memory_order_acquire)) {
+            if (activity_->idle_for_ms(opt_.idle_ms)) {
+                const uint64_t ep = activity_->epoch();
+                if (!has_clean_pass || ep != clean_epoch) {
+                    if (persist_pass(true)) {
+                        clean_epoch = ep;
+                        has_clean_pass = true;
+                    }
+                }
             }
-            if (!activity_->idle_for_ms(opt_.idle_ms)) continue;
-            persist_pass(true);
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_.wait_for(lk, std::chrono::milliseconds(poll_ms), [&] {
+                return stopping_.load(std::memory_order_acquire);
+            });
         }
-        persist_pass(false);
+        (void)persist_pass(false);
     }
 };
 

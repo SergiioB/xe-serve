@@ -476,6 +476,35 @@ static void test_qwen4_restart_bench() {
     }
 }
 
+static void test_idle_no_busy_spin() {
+    TempDir td("nospin");
+    constexpr size_t kHostRam = 64ULL << 30;
+    auto cfg = make_cfg(td, 64ULL << 20, "nospin");
+    auto store = std::make_shared<NvmePrefixStore>(cfg);
+    Q4PrefixCache cache(true, 64, kHostRam);
+    cache.attach_tier3(store);
+    CHECK(cache.put(make_entry(make_tokens(30000, 128), 81)));
+
+    NvmeIdlePersistOptions opt;
+    opt.enabled = true;
+    opt.idle_ms = 20;
+    NvmeIdlePersister persister(cache, *store, opt);
+    persister.start();
+    CHECK(wait_until([&] { return persister.stats().idle_persisted >= 1; }, 2000));
+    const uint64_t dedup_after_first = persister.stats().idle_skipped_dedup;
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    // Must sleep cleanly instead of tight-looping persist_pass() and inflating idle_skipped_dedup.
+    CHECK(persister.stats().idle_skipped_dedup == dedup_after_first);
+
+    // Adding a new entry without activity->begin()/end() still wakes and persists cleanly.
+    CHECK(cache.put(make_entry(make_tokens(31000, 128), 82)));
+    CHECK(wait_until([&] { return persister.stats().idle_persisted >= 2; }, 2000));
+    const uint64_t dedup_after_second = persister.stats().idle_skipped_dedup;
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    CHECK(persister.stats().idle_skipped_dedup == dedup_after_second);
+    persister.stop();
+}
+
 int main() {
     SECTION("CLI & env rollback for idle persist", test_cli_and_env);
     SECTION("Idle checkpoint keeps RAM hot and survives restart", test_idle_checkpoint_keeps_ram_and_restarts);
@@ -484,6 +513,7 @@ int main() {
     SECTION("Active request pauses idle writes; idle resumes after", test_preemption_and_idle_resume);
     SECTION("Truncated temp file is cleaned without harming valid entries", test_crash_truncated_tmp_ignored);
     SECTION("Concurrent capture/lookup/shutdown stays consistent", test_concurrency_and_shutdown);
+    SECTION("Idle worker sleeps without busy-spinning once persisted", test_idle_no_busy_spin);
     SECTION("Qwen4 idle persist restart bench", test_qwen4_restart_bench);
     std::printf("%s: %d passed, %d failed\n", g_fail ? "FAIL" : "OK", g_pass, g_fail);
     return g_fail ? 1 : 0;

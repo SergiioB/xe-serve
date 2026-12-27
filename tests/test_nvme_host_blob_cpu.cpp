@@ -349,12 +349,62 @@ static void test_restart_bench() {
     }
 }
 
+static void test_host_idle_no_busy_spin() {
+    TempDir td("host_nospin");
+    NvmeHostBlobConfig cfg;
+    cfg.dir = td.str();
+    cfg.max_bytes = 32ULL << 20;
+    cfg.family = kXeb1FamilyLlama;
+    cfg.identity_hash = 0x7777;
+    NvmeHostBlobStore store(cfg);
+    auto activity = std::make_shared<NvmeIdleActivity>();
+    std::atomic<int> collect_calls{0};
+    std::mutex items_mu;
+    std::vector<std::pair<std::vector<int32_t>, std::vector<uint8_t>>> items;
+    items.emplace_back(std::vector<int32_t>{10, 20, 30, 40}, std::vector<uint8_t>(8192, 1));
+
+    HostNvmeIdlePersister persister(
+        store, NvmeIdlePersistOptions{true, 20},
+        [&] {
+            collect_calls.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lk(items_mu);
+            return items;
+        },
+        activity);
+    persister.start();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (persister.stats().idle_persisted < 1 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(persister.stats().idle_persisted == 1);
+    const int calls_after_first = collect_calls.load(std::memory_order_relaxed);
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    // Must not re-run collect_() or busy-spin while idle in the same activity epoch.
+    CHECK(collect_calls.load(std::memory_order_relaxed) == calls_after_first);
+    CHECK(persister.stats().idle_skipped_dedup == 0);
+
+    // New activity cycle triggers exactly one fresh persist pass for the newly added snapshot.
+    activity->begin();
+    {
+        std::lock_guard<std::mutex> lk(items_mu);
+        items.emplace_back(std::vector<int32_t>{50, 60, 70, 80}, std::vector<uint8_t>(8192, 2));
+    }
+    activity->end();
+    const auto deadline2 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (persister.stats().idle_persisted < 2 && std::chrono::steady_clock::now() < deadline2) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(persister.stats().idle_persisted == 2);
+    persister.stop();
+}
+
 int main() {
     test_gemma4_roundtrip();
     test_llama_roundtrip();
     test_inkling2_roundtrip();
     test_quota_keeps_longer_prefix();
     test_sigkill_tmp_ignored();
+    test_host_idle_no_busy_spin();
     test_restart_bench();
     std::printf("%s: %d passed, %d failed\n", g_fail ? "FAIL" : "OK", g_pass, g_fail);
     return g_fail ? 1 : 0;
