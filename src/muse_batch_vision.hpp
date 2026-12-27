@@ -162,11 +162,11 @@ struct Vision {
             const auto start = pos;
             while (pos < r.prompt_ids.size() && r.prompt_ids[pos] == patch) ++pos;
             const size_t i = context.spans.size();
-            if (i >= r.images.size() || pos - start != size_t(r.images[i].num_tokens))
+            if (i >= r.media.size() || pos - start != size_t(r.media[i].num_tokens))
                 throw std::invalid_argument("Muse image patch run mismatch");
             context.spans.push_back({int(start), int(pos - start), nullptr});
         }
-        if (context.spans.size() != r.images.size())
+        if (context.spans.size() != r.media.size())
             throw std::invalid_argument("Muse image count mismatch");
     }
 };
@@ -183,14 +183,14 @@ inline bool prepare_vision(GenerateRequest& r, Encoder& encoder,
     // Preserve the existing HTTP fast path and its early decode errors for
     // small inputs. The threshold limits eager memory, not request length.
     size_t tokens = 0;
-    for (const auto& im : r.images) tokens += im.num_tokens;
+    for (const auto& im : r.media) tokens += im.num_tokens;
     if (tokens > 8192) {
         state->prepare = [&encoder, budget](const std::vector<uint8_t>& bytes) {
             std::lock_guard lock(budget->resize);
             return encoder.prepare_image(bytes.data(), bytes.size());
         };
-        state->deferred.reserve(r.images.size());
-        for (auto& im : r.images) {
+        state->deferred.reserve(r.media.size());
+        for (auto& im : r.media) {
             MusePreparedImage image;
             image.grid_h = im.grid_h;
             image.grid_w = im.grid_w;
@@ -203,7 +203,7 @@ inline bool prepare_vision(GenerateRequest& r, Encoder& encoder,
         r.muse_vision = std::move(state);
         return true;
     }
-    for (auto& im : r.images) {
+    for (auto& im : r.media) {
         std::lock_guard lock(budget->resize);
         auto image = encoder.prepare_image(im.bytes.data(), im.bytes.size());
         if (image.num_tokens != im.num_tokens || image.grid_h != im.grid_h || image.grid_w != im.grid_w)

@@ -194,7 +194,7 @@ inline std::pair<int, int> image_token_grid(int w, int h, const NcVisionConfig& 
     return {(wi - 1) / tp + 1, (hi - 1) / tp + 1};
 }
 
-// RequestImage stores the patch grid before merging. Tekken renders one row
+// RequestMedia stores the patch grid before merging. Tekken renders one row
 // of merged tokens at a time, so return its column count for the CLI template.
 inline int request_grid(int w, int h, const NcVisionConfig& c, int& grid_h, int& grid_w, int& num_tokens) {
     const auto [cols, rows] = image_token_grid(w, h, c);

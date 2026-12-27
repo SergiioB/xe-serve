@@ -267,7 +267,7 @@ void check_vision_policy() {
 // Two scheduler turns interleaved at a split image, using a one-image LRU to force eviction.
 void check_vision_turns() {
     using namespace xe2;
-    using Image = RequestImage;
+    using Image = RequestMedia;
     struct Encoder {
         NcVisionConfig cfg;
         explicit Encoder(size_t budget = 8) : cache(budget) { cfg.text_dim = 1; }

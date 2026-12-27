@@ -22,8 +22,11 @@
 
 namespace xe2 { class MistralToolConstraint; }
 
-struct RequestImage {
-    bool is_video = false; // true: `bytes` holds an MP4 payload (video_url), not an image
+struct RequestMedia {
+    // Image: `bytes` is an encoded image. Video: `bytes` holds an MP4/WebM
+    // payload (video_url) decoded in the Muse Glimmer session, not here.
+    enum class Kind { Image, Video };
+    Kind kind = Kind::Image;
     std::vector<uint8_t> bytes;
     int grid_h = 0;
     int grid_w = 0;
@@ -46,7 +49,7 @@ namespace xe2::muse_batch { struct Vision; }
 
 struct GenerateRequest {
     std::vector<int32_t> prompt_ids;
-    std::vector<RequestImage> images;
+    std::vector<RequestMedia> media;
     std::shared_ptr<xe2::muse_batch::Vision> muse_vision;
     int max_tokens = 512;
     bool max_tokens_defaulted = false; // the client sent no max_tokens / max_completion_tokens (observability only)
@@ -228,7 +231,7 @@ struct HttpServerConfig {
                                              std::string& err)>;
     VisionProbeFn vision_probe;
     // Optional async frame pre-ingestion callbacks (POST /v1/frame_ingest + xe-frame://<id> resolution).
-    using FrameResolveFn = std::function<bool(std::string_view frame_id, RequestImage& out_img, std::string& err)>;
+    using FrameResolveFn = std::function<bool(std::string_view frame_id, RequestMedia& out_img, std::string& err)>;
     using FrameIngestHttpFn = std::function<bool(
         bool is_raw, const std::string& session_id, int width, int height, int stride_bytes,
         int pixel_fmt, bool sparse_delta, bool force_full, bool async,

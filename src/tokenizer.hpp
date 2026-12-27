@@ -30,7 +30,6 @@ struct ChatContentPart {
     std::string text;
     int num_image_tokens = 0; // for Kind::Image: (grid_h / 2) * (grid_w / 2)
     int image_cols = 0;       // for Kind::Image: merged tokens per row (grid_w / 2); NemoChonk emits [IMG_BREAK] per row
-    bool is_video = false;    // for Kind::Image: bytes hold an MP4 payload (video_url), not an image
 };
 
 struct ChatAssistantBlock {

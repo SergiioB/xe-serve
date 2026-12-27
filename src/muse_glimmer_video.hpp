@@ -43,7 +43,7 @@ struct MuseGlimmerVideoLimits {
 bool muse_glimmer_video_available();
 
 // Decodes `bytes` into frame pairs. Throws std::runtime_error on invalid or
-// unsupported input (non-MP4, non-H.264, limits exceeded).
+// unsupported input (non-MP4/WebM, unsupported codec, limits exceeded).
 std::vector<MuseGlimmerVideoFramePair> decode_muse_glimmer_video(
     const uint8_t* bytes, size_t len, const MuseGlimmerVideoLimits& limits,
     int patch_size, int merge_size, int max_tokens_per_pair);

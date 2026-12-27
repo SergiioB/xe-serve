@@ -752,7 +752,7 @@ public:
         if ((int)req.prompt_ids.size() >= engine_.max_seq_) {
             throw std::invalid_argument("dense scheduler prompt must leave room for one generated token");
         }
-        if (!req.images.empty()) throw std::invalid_argument("dense scheduler does not accept images");
+        if (!req.media.empty()) throw std::invalid_argument("dense scheduler does not accept media");
 
         auto j = std::make_shared<Job>(req);
         std::exception_ptr callback_error;

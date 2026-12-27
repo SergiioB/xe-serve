@@ -174,7 +174,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         int best = -1;
                         int best_hit = -1;
                         int best_held = INT_MAX;
-                        const bool has_vis = !next_req.images.empty();
+                        const bool has_vis = !next_req.media.empty();
                         const vector<int>* next_key = !has_vis ? &next_req.prompt_ids
                             : (next_req.muse_vision &&
                                next_req.muse_vision->cache_key.size() == next_req.prompt_ids.size())
@@ -280,7 +280,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         const bool needs_vis_encode =
                             j.encoding() && (!j.req.muse_vision || j.req.muse_vision->needs_encode_after(reused));
                         if (short_job < 0 && size - reused <= model.chunk_limit() &&
-                            (!needs_vis_encode || (j.req.images.size() == 1 && j.req.images[0].num_tokens <= 512)))
+                            (!needs_vis_encode || (j.req.media.size() == 1 && j.req.media[0].num_tokens <= 512)))
                             short_job = i;
                     } else if (j.writable()) {
                         decoding.push_back(i);
@@ -312,7 +312,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         j.start = Clock::now();
                         j.stats.prompt_tokens = r.prompt_ids.size();
                         if constexpr (requires { model.zc_try_attach_prefix(0, r.prompt_ids, 0); }) {
-                            if (zc_pc && r.images.empty()) {
+                            if (zc_pc && r.media.empty()) {
                                 const size_t hit = model.zc_try_attach_prefix(pre, r.prompt_ids, r.system_prefix_tokens);
                                 if (hit > 0) {
                                     j.pos = static_cast<int>(hit);
@@ -327,7 +327,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     }
                     int n = 0;
                     const int prev_pos = j.pos;
-                    const bool has_vis = !r.images.empty();
+                    const bool has_vis = !r.media.empty();
                     const vector<int>* cache_key = !has_vis ? &r.prompt_ids
                         : (r.muse_vision && r.muse_vision->cache_key.size() == r.prompt_ids.size())
                               ? &r.muse_vision->cache_key
@@ -429,7 +429,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     } else {
                         bool did_multi_prefill = false;
                         if constexpr (HasMultiPrefill<Device>) {
-                            if (!zc_pc && !lineage_pc && r.images.empty() && n < limit) {
+                            if (!zc_pc && !lineage_pc && r.media.empty() && n < limit) {
                                 struct PackedItem {
                                     int slot;
                                     int pos;
@@ -451,7 +451,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                                     if (!slots[cs]) continue;
                                     auto& cj = *slots[cs];
                                     auto& cr = cj.req;
-                                    if (cj.cancelled || cj.pos >= (int)cr.prompt_ids.size() || !cr.images.empty() || cj.encoding()) continue;
+                                    if (cj.cancelled || cj.pos >= (int)cr.prompt_ids.size() || !cr.media.empty() || cj.encoding()) continue;
                                     if (!cj.pc_checked) {
                                         cj.pc_checked = true;
                                         if (!ram_cache_on) {
@@ -582,7 +582,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     }
                     bool last = j.pos == (int)r.prompt_ids.size();
                     if constexpr (requires { model.zc_publish_prefix(0, r.prompt_ids, 0); }) {
-                        if (zc_pc && r.images.empty() && n > 0) {
+                        if (zc_pc && r.media.empty() && n > 0) {
                             const int sys_full = (r.system_prefix_tokens >= 1024)
                                                      ? (r.system_prefix_tokens / 1024) * 1024
                                                      : 0;
@@ -827,7 +827,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
             throw invalid_argument("Muse batching does not support repetition_guard or max_generation_seconds");
         if (r.structured || s.has_penalties() || s.reports_logprobs() || s.suppressed_token_id >= 0 ||
             (s.temperature > 0 && (s.top_k <= 0 || s.top_k > 64)) || r.prompt_ids.empty() ||
-            r.thinking_budget.enabled() || (r.images.empty() != (r.muse_vision == nullptr)) || r.max_tokens < 1 ||
+            r.thinking_budget.enabled() || (r.media.empty() != (r.muse_vision == nullptr)) || r.max_tokens < 1 ||
             r.prompt_ids.size() + r.max_tokens > size_t(cfg.max_seq))
             throw runtime_error("Muse batching: greedy or top_k 1..64 required");
         auto j = make_shared<Job>(r, K);

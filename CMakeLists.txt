@@ -246,6 +246,12 @@ add_executable(xe-serve
 target_include_directories(xe-serve PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
 target_compile_options(xe-serve PRIVATE ${XE_ENGINE_FLAGS})
 target_link_libraries(xe-serve PRIVATE ${XE_LINK_LIBS} ${XE_VIDEO_LINK_LIBS})
+if(XE_FAST_LINKER_FLAG AND NOT WIN32)
+    target_link_options(xe-serve PRIVATE ${XE_FAST_LINKER_FLAG})
+endif()
+if(XE_LTO_FLAG AND NOT WIN32)
+    target_link_options(xe-serve PRIVATE ${XE_LTO_FLAG})
+endif()
 
 # Hot inference engine TUs share the -O3 PCH; CLI (-Os) and HTTP/launcher (-O2) glue TUs
 # each get a matching PCH so incremental rebuilds of src/main.cpp and src/http_server.cpp
