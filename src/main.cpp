@@ -79,6 +79,7 @@
 #include "nemochonk_vision_request.hpp"
 #include "muse_glimmer_model.hpp"
 #include "muse_batch.hpp"
+#include "muse_glimmer_video.hpp"
 #include "muse_glimmer_vision.hpp"
 #include "glm5_spec.hpp"
 #include "lineage_parking.hpp"
@@ -9527,6 +9528,84 @@ static xe2::MuseGlimmerVisionContext align_muse_glimmer_vision_spans(
     return vctx;
 }
 
+// Expand a video_url placeholder (< |video|>, one token from the chat template)
+// into the upstream video prompt layout: < |vid_start|>, then per frame pair
+// "Time: X.Xs" + < |vid_patch|> x num_tokens, pairs separated by
+// < |vid_frame_separator|>, and < |vid_end|>. Encoded pairs are appended to
+// `encoded_storage` in prompt order; the caller aligns spans against the
+// expanded prompt with the vid_patch id.
+static std::vector<int> expand_muse_glimmer_video_prompt(
+    xe2::MuseGlimmerVisionEncoder* encoder, const Tokenizer& tok, const std::vector<int>& prompt,
+    const std::vector<RequestImage>& videos, std::vector<xe2::MuseGlimmerImageInput>& encoded_storage) {
+    const size_t hidden = (size_t)encoder->out_hidden_size();
+    const int video_id = encoder->video_patch_token_id();
+    const int start_id = encoder->video_start_token_id();
+    const int end_id = encoder->video_end_token_id();
+    const int sep_id = encoder->video_frame_sep_token_id();
+    std::vector<int> out;
+    out.reserve(prompt.size());
+    size_t vid_idx = 0;
+    if (const char* dbg = std::getenv("XE_DEBUG_VIDEO"); dbg && dbg[0] == '1') {
+        std::fprintf(stderr, "[video-dbg] expand: prompt_len=%zu videos=%zu video_patch_id=%d "
+                            "available=%d supported=%d\n",
+                     prompt.size(), videos.size(), video_id, (int)xe2::muse_glimmer_video_available(),
+                     (int)encoder->video_supported());
+    }
+    for (int token : prompt) {
+        if (token != video_id) {
+            out.push_back(token);
+            continue;
+        }
+        if (const char* dbg = std::getenv("XE_DEBUG_VIDEO"); dbg && dbg[0] == '1') {
+            std::fprintf(stderr, "[video-dbg] expand: placeholder at prompt pos %zu\n", out.size());
+        }
+        if (vid_idx >= videos.size()) {
+            throw std::runtime_error("Muse Glimmer video alignment failed: more < |video|> placeholders than videos (" +
+                                     std::to_string(videos.size()) + ")");
+        }
+        const auto& vid = videos[vid_idx++];
+        if (!xe2::muse_glimmer_video_available() || !encoder->video_supported()) {
+            throw std::runtime_error("Muse Glimmer video requires FFmpeg H.264 support (build with XE_FFMPEG)");
+        }
+        xe2::MuseGlimmerVideoLimits limits;
+        std::vector<xe2::MuseGlimmerVideoFramePair> pairs;
+        try {
+            pairs = xe2::decode_muse_glimmer_video(vid.bytes.data(), vid.bytes.size(), limits,
+                                                   encoder->patch_size(), encoder->merge_size(),
+                                                   encoder->max_video_tokens_per_pair());
+        } catch (const std::exception& e) {
+            throw std::runtime_error(std::string("Muse Glimmer video decode failed for video ") +
+                                     std::to_string(vid_idx - 1) + ": " + e.what());
+        }
+        if (const char* dbg = std::getenv("XE_DEBUG_VIDEO"); dbg && dbg[0] == '1') {
+            std::fprintf(stderr, "[video-dbg] expand: video %zu decoded %zu pairs (bytes=%zu)\n",
+                         vid_idx - 1, pairs.size(), vid.bytes.size());
+        }
+        out.push_back(start_id);
+        for (size_t pi = 0; pi < pairs.size(); ++pi) {
+            const auto& pair = pairs[pi];
+            if (pi != 0) out.push_back(sep_id);
+            char ts[32];
+            std::snprintf(ts, sizeof(ts), "Time: %.1fs", pair.timestamp);
+            std::vector<int> stamp = tok.encode(ts);
+            out.insert(out.end(), stamp.begin(), stamp.end());
+            auto enc = encoder->encode_frame_pair(pair.rgb_first.data(), pair.rgb_second.data(), pair.target_h,
+                                                  pair.target_w);
+            if (enc.num_tokens != pair.num_tokens || enc.embeds_bf16.size() != (size_t)enc.num_tokens * hidden) {
+                throw std::runtime_error("Muse Glimmer video frame-pair embedding shape mismatch");
+            }
+            out.insert(out.end(), static_cast<size_t>(enc.num_tokens), video_id);
+            encoded_storage.push_back(std::move(enc));
+        }
+        out.push_back(end_id);
+    }
+    if (vid_idx != videos.size()) {
+        throw std::runtime_error("Muse Glimmer video alignment failed: prompt has " + std::to_string(vid_idx) +
+                                 " < |video|> placeholders for " + std::to_string(videos.size()) + " videos");
+    }
+    return out;
+}
+
 static xe2::MuseGlimmerVisionContext build_muse_glimmer_vision_context(
     xe2::MuseGlimmerVisionEncoder* encoder,
     const std::vector<int>& prompt,
@@ -14079,14 +14158,52 @@ static int run_main(int argc, char** original_argv) {
                 SessionIO io = make_server_io(req, std::move(cb), st);
                 std::vector<xe2::MuseGlimmerImageInput> req_mg_encoded;
                 xe2::MuseGlimmerVisionContext req_vctx;
+                std::vector<int> session_prompt = req.prompt_ids;
                 if (!req.images.empty()) {
-                    req_vctx = build_muse_glimmer_vision_context(
-                        mg_vision.get(), req.prompt_ids, req.images, req_mg_encoded);
+                    // Split images and videos: images keep the single < |patch|> runs;
+                    // videos are expanded (vid_start / Time: / vid_patch runs) before
+                    // alignment so spans land on the expanded prompt.
+                    std::vector<RequestImage> plain_images;
+                    std::vector<RequestImage> videos;
+                    for (const auto& img : req.images) {
+                        (img.is_video ? videos : plain_images).push_back(img);
+                    }
+                    if (!videos.empty()) {
+                        if (!mg_vision) {
+                            throw std::runtime_error("Multimodal request received but Muse Glimmer vision encoder is not loaded");
+                        }
+                        // Expand videos first (decodes MP4 -> frame pairs, encodes
+                        // them) and align their spans against the expanded prompt;
+                        // then encode plain images against the same expanded prompt.
+                        std::vector<xe2::MuseGlimmerImageInput> video_encoded;
+                        session_prompt = expand_muse_glimmer_video_prompt(
+                            mg_vision.get(), tok, session_prompt, videos, video_encoded);
+                        req_vctx = align_muse_glimmer_vision_spans(
+                            mg_vision->video_patch_token_id(), session_prompt, video_encoded);
+                        const size_t video_count = video_encoded.size();
+                        req_mg_encoded.insert(req_mg_encoded.end(),
+                                              std::make_move_iterator(video_encoded.begin()),
+                                              std::make_move_iterator(video_encoded.end()));
+                        std::vector<xe2::MuseGlimmerImageInput> image_encoded;
+                        auto image_ctx = build_muse_glimmer_vision_context(
+                            mg_vision.get(), session_prompt, plain_images, image_encoded);
+                        req_vctx.spans.insert(req_vctx.spans.end(), image_ctx.spans.begin(), image_ctx.spans.end());
+                        req_mg_encoded.insert(req_mg_encoded.end(),
+                                              std::make_move_iterator(image_encoded.begin()),
+                                              std::make_move_iterator(image_encoded.end()));
+                        (void)video_count;
+                    } else {
+                        req_vctx = build_muse_glimmer_vision_context(
+                            mg_vision.get(), session_prompt, plain_images, req_mg_encoded);
+                    }
                 }
                 const bool has_vis = req_vctx.active();
                 // Key the prefix cache by each image's SHA-256 so multi-turn image chats stay cached.
+                // Videos always invalidate: their expansion shifts every position.
                 std::vector<int> req_cache_key;
-                if (has_vis && mg_pc.enabled() && req_vctx.spans.size() == req.images.size()) {
+                bool has_video = false;
+                for (const auto& img : req.images) has_video = has_video || img.is_video;
+                if (has_vis && !has_video && mg_pc.enabled() && req_vctx.spans.size() == req.images.size()) {
                     std::vector<std::pair<int, int>> key_spans;
                     std::vector<uint64_t> key_digests;
                     key_spans.reserve(req_vctx.spans.size());
@@ -14100,12 +14217,12 @@ static int run_main(int argc, char** original_argv) {
                         key_spans.emplace_back(req_vctx.spans[i].prompt_pos, req_vctx.spans[i].num_tokens);
                         key_digests.push_back(h);
                     }
-                    req_cache_key = xe2::muse_vision::cache_key_prompt(req.prompt_ids, key_spans, key_digests);
+                    req_cache_key = xe2::muse_vision::cache_key_prompt(session_prompt, key_spans, key_digests);
                 } else if (has_vis && mg_pc.enabled()) {
                     mg_pc.invalidate_all();
                 }
                 const bool keyed = !req_cache_key.empty();
-                run_muse_glimmer_session(pipe, req.prompt_ids, req.max_tokens, eff_dflash_k, prefill_chunk,
+                run_muse_glimmer_session(pipe, session_prompt, req.max_tokens, eff_dflash_k, prefill_chunk,
                                          req.stop_on_eos, eos_ids, req.sampling, "", io,
                                          ((!has_vis || keyed) && mg_pc.enabled()) ? &mg_pc : nullptr,
                                          req.system_prefix_tokens, mg_think_open,

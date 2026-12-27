@@ -223,6 +223,46 @@ inline bool parse_image_data_uri(std::string_view url, std::vector<uint8_t>& out
     return decode_base64(url.substr(comma + 1), out_bytes, err);
 }
 
+// data:video/mp4;base64,<payload> or data:video/webm;base64,<payload> — the
+// only video forms accepted (same as muse-inference's Client.video_part).
+// Validates the MP4 ftyp box / Matroska EBML header cheaply.
+inline bool parse_video_data_uri(std::string_view url, std::vector<uint8_t>& out_bytes, std::string& err) {
+    if (url.size() < 20) {
+        err = "Invalid video_url: expected a data:video/mp4;base64,... or data:video/webm;base64,... URI";
+        return false;
+    }
+    auto lower_prefix = [&](size_t n) {
+        std::string s(url.substr(0, n));
+        for (char& ch : s) if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+        return s;
+    };
+    if (lower_prefix(11) != "data:video/") {
+        err = "Unsupported video_url scheme (only inline data:video/mp4;base64,... and data:video/webm;base64,... URIs are accepted)";
+        return false;
+    }
+    size_t comma = url.find(',');
+    if (comma == std::string::npos) {
+        err = "Malformed video data URI (missing comma separator)";
+        return false;
+    }
+    if (lower_prefix(comma).find(";base64") == std::string::npos) {
+        err = "Unsupported video data URI encoding (only ;base64 is supported)";
+        return false;
+    }
+    if (!decode_base64(url.substr(comma + 1), out_bytes, err)) return false;
+    if (out_bytes.size() < 12) {
+        err = "video_url payload is too short";
+        return false;
+    }
+    const bool is_mp4 = std::memcmp(out_bytes.data() + 4, "ftyp", 4) == 0;
+    const bool is_webm = out_bytes[0] == 0x1A && out_bytes[1] == 0x45 && out_bytes[2] == 0xDF && out_bytes[3] == 0xA3;
+    if (!is_mp4 && !is_webm) {
+        err = "video_url payload is not an MP4 or WebM file";
+        return false;
+    }
+    return true;
+}
+
 // Decodes PNG / JPEG / BMP / GIF / TGA / PNM bytes into tightly packed RGB uint8 [H * W * 3].
 bool decode_image_rgb(const uint8_t* bytes, size_t len, int& out_w, int& out_h,
                       std::vector<uint8_t>& out_rgb, std::string& err);

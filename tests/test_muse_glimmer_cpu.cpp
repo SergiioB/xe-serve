@@ -872,6 +872,29 @@ void test_muse_reasoning_splitter_and_atem_parser() {
         assert(rb.open_id == 200002 && rb.close_id == 200008 && rb.reopens);
     }
 
+    // Video-only message must be reported by chat_image_message_order, or the
+    // HTTP layer drops the video bytes before expansion (regression: video_url
+    // requests answered text-only with no [video-dbg] expand log).
+    {
+        std::vector<ChatMessage> msgs;
+        ChatMessage video_msg;
+        video_msg.role = "user";
+        video_msg.parts.push_back({ChatContentPart::Kind::Video, "", 0, 0, true});
+        video_msg.parts.push_back({ChatContentPart::Kind::Text, "What is in this video?", 0, 0, false});
+        msgs.push_back(std::move(video_msg));
+        ChatMessage text_only;
+        text_only.role = "user";
+        text_only.content = "Hello";
+        msgs.push_back(std::move(text_only));
+        ChatTemplateOptions opt;
+        opt.add_generation_prompt = true;
+        opt.enable_thinking = true;
+        const auto order = tok.chat_image_message_order("muse_glimmer", msgs, opt);
+        assert(order.size() == 1 && order[0] == 0);
+        const auto ids = tok.encode_chat("muse_glimmer", msgs, opt);
+        assert(std::find(ids.begin(), ids.end(), 200013) != ids.end());
+    }
+
     // ReasoningSplitter streaming 1 byte at a time: to=self -> to=commentary -> to=tool1 -> to=tool2
     {
         const std::string stream =
@@ -1107,7 +1130,9 @@ int run_dump_template(const std::string& cases_path) {
                 for (const auto& part : jm.at("content").arr) {
                     const std::string pt = part.has("type") ? part.at("type").str : "";
                     if (pt == "image" || pt == "input_image" || pt == "image_url") {
-                        m.parts.push_back({ChatContentPart::Kind::Image, "", 1});
+                        m.parts.push_back({ChatContentPart::Kind::Image, "", 1, 0, false});
+                    } else if (pt == "video" || pt == "input_video" || pt == "video_url") {
+                        m.parts.push_back({ChatContentPart::Kind::Video, "", 0, 0, true});
                     } else if (pt == "text" || pt == "input_text" || pt == "output_text") {
                         m.parts.push_back({ChatContentPart::Kind::Text, part.has("text") ? part.at("text").str : "", 0});
                     }

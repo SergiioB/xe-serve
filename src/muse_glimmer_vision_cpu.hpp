@@ -208,6 +208,40 @@ inline void patchify_rgb_bf16(const float* rgb_01, int target_h, int target_w, i
                            mean, inv_std, out_patches_bf16);
 }
 
+// Two-frame variant: temporal slot t packs frame t (t=0 first, t=1 second),
+// unlike patchify_rgb_bf16_norm which duplicates frame 0 into every slot.
+inline void patchify_rgb_pair_bf16_norm(const float* rgb_first, const float* rgb_second, int target_h,
+                                        int target_w, int patch_size, int pad_k_to, const float mean[3],
+                                        const float inv_std[3], std::vector<uint16_t>& out_patches_bf16) {
+    if (!rgb_first || !rgb_second || target_h <= 0 || target_w <= 0 || patch_size <= 0 ||
+        (target_h % patch_size) != 0 || (target_w % patch_size) != 0) {
+        throw std::invalid_argument("muse_vision::patchify_rgb_pair_bf16_norm: invalid dimensions");
+    }
+    const int grid_h = target_h / patch_size, grid_w = target_w / patch_size;
+    const int frame_k = 3 * patch_size * patch_size;
+    const int row_k = std::max(2 * frame_k, pad_k_to);
+    out_patches_bf16.assign(static_cast<size_t>(grid_h) * grid_w * row_k, static_cast<uint16_t>(0));
+    const float* frames[2] = {rgb_first, rgb_second};
+    for (int gh = 0; gh < grid_h; ++gh) {
+        for (int gw = 0; gw < grid_w; ++gw) {
+            uint16_t* dst = out_patches_bf16.data() + static_cast<size_t>(gh * grid_w + gw) * row_k;
+            for (int t = 0; t < 2; ++t) {
+                uint16_t* dslot = dst + static_cast<size_t>(t) * frame_k;
+                for (int c = 0; c < 3; ++c) {
+                    for (int py = 0; py < patch_size; ++py) {
+                        const int sy = gh * patch_size + py;
+                        for (int px = 0; px < patch_size; ++px) {
+                            const float v =
+                                frames[t][(static_cast<size_t>(sy) * target_w + gw * patch_size + px) * 3u + c];
+                            dslot[(c * patch_size + py) * patch_size + px] = f32_to_bf16((v - mean[c]) * inv_std[c]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Matches transformers 5.15 MuseGlimmerVisionPatchEmbedder.forward:
 // get_vision_interpolation_indices_and_weights(grid_thw[:, [0, 2, 1]], side, bilinear, align_corners=False, zeros).
 inline void build_bilinear_pos_weights(int grid_h, int grid_w, int side,

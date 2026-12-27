@@ -1319,7 +1319,6 @@ bool Tokenizer::load(const std::string& model_dir) {
         }
         vocab_[at.content] = at.id;
     }
-
     // Build merge rank + pre-resolved merged_id table keyed by (id_a << 32) | id_b.
     // Also detect whether any valid merge crosses into a '▁' (U+2581) boundary from a non-'▁' token;
     // when none does, splitting MetaspaceFirst/ReplaceSpace segments before '▁' is mathematically exact.
@@ -1942,6 +1941,17 @@ void Tokenizer::encode_into(std::string_view text, bool add_bos, bool allow_spec
         flush_seg(0, n);
         return;
     }
+    if (const char* dbg = std::getenv("XE_DEBUG_VIDEO"); dbg && dbg[0] == '1' &&
+        text.find("< |video|>") != std::string::npos) {
+        const size_t vpos = text.find("< |video|>");
+        std::fprintf(stderr, "[video-dbg] encode_into: text contains '< |video|>' at %zu (len=%zu, mask_size=%zu, "
+                             "mask_at_video=%d, mask_range=%d..%d, context='%.20s')\n",
+                     vpos, n, scaffold_mask ? scaffold_mask->size() : (size_t)-1,
+                     scaffold_mask && vpos < scaffold_mask->size() ? (*scaffold_mask)[vpos] : -1,
+                     scaffold_mask && vpos + 9 < scaffold_mask->size() ? (*scaffold_mask)[vpos + 9] : -1,
+                     scaffold_mask && vpos < scaffold_mask->size() ? (*scaffold_mask)[vpos] : -1,
+                     text.substr(vpos, 20).data());
+    }
     while (pos < n) {
         unsigned char b0 = (unsigned char)text[pos];
         const auto& cands = added_by_first_byte_[b0];
@@ -1957,8 +1967,35 @@ void Tokenizer::encode_into(std::string_view text, bool add_bos, bool allow_spec
                 break;
             }
         }
+        if (b0 == '<' && text.substr(pos, 10) == "< |video|") {
+            if (const char* dbg = std::getenv("XE_DEBUG_VIDEO"); dbg && dbg[0] == '1') {
+                std::fprintf(stderr, "[video-dbg] encode_into: at pos=%zu '< |video|>' matched_idx=%d cands=%zu "
+                                     "mask=%d..%d\n",
+                             pos, matched_idx, cands.size(),
+                             scaffold_mask ? (*scaffold_mask)[pos] : -1,
+                             scaffold_mask && pos + 9 < scaffold_mask->size() ? (*scaffold_mask)[pos + 9] : -1);
+                for (size_t idx : cands) {
+                    const auto& at = added_tokens_[idx];
+                    if (at.id == 200091 || at.id == 200092 || at.id == 200082) {
+                        const bool cm = (pos + at.content.size() <= n &&
+                                         std::memcmp(text.data() + pos, at.content.data(), at.content.size()) == 0);
+                        const bool m1 = scaffold_mask && pos + at.content.size() <= scaffold_mask->size() &&
+                                        std::all_of(scaffold_mask->begin() + (ptrdiff_t)pos,
+                                                    scaffold_mask->begin() + (ptrdiff_t)(pos + at.content.size()),
+                                                    [](uint8_t m) { return m != 0; });
+                        std::fprintf(stderr, "  cand id=%d size=%zu content='%s' memcmp=%d mask_all=%d\n",
+                                     at.id, at.content.size(), at.content.c_str(), (int)cm, (int)m1);
+                    }
+                }
+            }
+        }
         if (matched_idx >= 0) {
             const auto& at = added_tokens_[(size_t)matched_idx];
+            if (const char* dbg = std::getenv("XE_DEBUG_VIDEO"); dbg && dbg[0] == '1' &&
+                (at.content.find("vid") != std::string::npos || at.content.find("patch") != std::string::npos)) {
+                std::fprintf(stderr, "[video-dbg] encode_into: matched id=%d content='%s' at pos=%zu (n=%zu)\n",
+                             at.id, at.content.c_str(), pos, n);
+            }
             size_t seg_end = pos;
             if (at.lstrip) {
                 while (seg_end > seg_start && std::isspace((unsigned char)text[seg_end - 1])) --seg_end;
@@ -1985,7 +2022,31 @@ void Tokenizer::encode_spans_joined(const std::vector<ChatSpan>& spans, BpeWorks
         text.clear();
         mask.clear();
     };
+    if (const char* dbg = std::getenv("XE_DEBUG_VIDEO"); dbg && dbg[0] == '1') {
+        for (const auto& s : spans) {
+            if (s.text.find("< |") != std::string::npos) {
+                std::fprintf(stderr, "[video-dbg] span text='%s' scaffold=%d direct_token=%d direct_count=%d\n",
+                             s.text.c_str(), (int)s.scaffold, s.direct_token, s.direct_count);
+            }
+        }
+        const auto& cands = added_by_first_byte_['<'];
+        std::fprintf(stderr, "[video-dbg] added_tokens_by_first_byte['<']=%zu (total added=%zu)\n",
+                     cands.size(), added_tokens_.size());
+        for (size_t idx : cands) {
+            const auto& at = added_tokens_[idx];
+            if (at.content.find("vid") != std::string::npos || at.content.find("patch") != std::string::npos) {
+                std::fprintf(stderr, "[video-dbg]   added_token id=%d content='%s' special=%d\n",
+                             at.id, at.content.c_str(), (int)at.special);
+            }
+        }
+    }
     for (const auto& s : spans) {
+        if (s.text == "< |video|>" || (s.direct_token == 200091 && s.direct_count > 0)) {
+            if (const char* dbg = std::getenv("XE_DEBUG_VIDEO"); dbg && dbg[0] == '1') {
+                std::fprintf(stderr, "[video-dbg] encode_spans_joined: VIDEO span text='%s' scaffold=%d direct_token=%d direct_count=%d\n",
+                             s.text.c_str(), (int)s.scaffold, s.direct_token, s.direct_count);
+            }
+        }
         if (s.direct_count > 0 && s.direct_token >= 0) {
             flush();
             out.insert(out.end(), (size_t)s.direct_count, s.direct_token);
@@ -4021,6 +4082,7 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
         const int32_t img_start_id = token_to_id("<|image_start|>");
         const int32_t img_end_id = token_to_id("<|image_end|>");
         const int32_t patch_id = token_to_id("<|patch|>");
+        const int32_t video_id = token_to_id("<|video|>");
         auto emit_muse_content = [&](const ChatMessage& msg, bool apply_effort_replace) -> bool {
             if (msg.parts.empty()) {
                 std::string s = muse_esc(msg.content);
@@ -4039,7 +4101,21 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
             image_msgs.push_back(&msg);
             bool any = false;
             for (const auto& part : msg.parts) {
-                if (part.kind == ChatContentPart::Kind::Image) {
+                if (part.kind == ChatContentPart::Kind::Video) {
+                    // One placeholder per video; the session expands it into
+                    // vid_start / Time: / vid_patch runs / vid_end.
+                    if (const char* dbg = std::getenv("XE_DEBUG_VIDEO"); dbg && dbg[0] == '1') {
+                        std::fprintf(stderr, "[video-dbg] emit_muse_content: Video part, video_id=%d, "
+                                           "patch_id=%d, img_start=%d, img_end=%d\n",
+                                     video_id, patch_id, img_start_id, img_end_id);
+                    }
+                    if (video_id >= 0) {
+                        spans.push_back({"<|video|>", true, video_id, 1});
+                    } else {
+                        sp("<|video|>");
+                    }
+                    any = true;
+                } else if (part.kind == ChatContentPart::Kind::Image) {
                     if (part.num_image_tokens > 0 && img_start_id >= 0 && img_end_id >= 0) {
                         spans.push_back({"<|image_start|>", true, img_start_id, 1});
                         if (patch_id >= 0) {
@@ -4087,6 +4163,7 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
             std::string out;
             for (const auto& part : msg.parts) {
                 if (part.kind == ChatContentPart::Kind::Image) out += "<|patch|>";
+                else if (part.kind == ChatContentPart::Kind::Video) out += "< |video|>";
                 else if (part.kind == ChatContentPart::Kind::Text) out += muse_esc(part.text);
             }
             return out;
@@ -4862,7 +4939,9 @@ std::vector<size_t> Tokenizer::chat_image_message_order(const std::string& model
     render_chat_spans(model_family, messages, opt, spans, image_msgs);
     std::vector<size_t> order;
     for (const ChatMessage* m : image_msgs) {
-        if (std::ranges::any_of(m->parts, [](const ChatContentPart& p) { return p.kind == ChatContentPart::Kind::Image; })) {
+        if (std::ranges::any_of(m->parts, [](const ChatContentPart& p) {
+                return p.kind == ChatContentPart::Kind::Image || p.kind == ChatContentPart::Kind::Video;
+            })) {
             order.push_back((size_t)(m - messages.data()));
         }
     }

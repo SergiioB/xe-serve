@@ -163,6 +163,7 @@ struct MuseVisionConfig {
 
     // Processor defaults
     int max_image_tokens = 4096;
+    int max_video_frame_tokens = 256; // video_processor.max_video_frame_tokens
     std::array<float, 3> image_mean{0.5f, 0.5f, 0.5f};
     std::array<float, 3> image_std{0.5f, 0.5f, 0.5f};
 
@@ -264,6 +265,10 @@ struct MuseVisionConfig {
             };
             parse_vec3("image_mean", c.image_mean);
             parse_vec3("image_std", c.image_std);
+            if (proc.has("video_processor") && proc.at("video_processor").type == JsonVal::Object) {
+                const auto& vp = proc.at("video_processor");
+                c.max_video_frame_tokens = opt_int_field(vp, "max_video_frame_tokens", c.max_video_frame_tokens, kCtx);
+            }
         }
 
         c.validate();
@@ -1224,6 +1229,57 @@ MuseGlimmerImageInput MuseGlimmerVisionEncoder::encode_image_file(const std::str
     }
     return encode_image(buf.data(), buf.size());
 }
+
+MuseGlimmerImageInput MuseGlimmerVisionEncoder::encode_frame_pair(const uint8_t* rgb_first,
+                                                                   const uint8_t* rgb_second, int target_h,
+                                                                   int target_w) {
+    const auto& cfg = impl_->cfg;
+    if (cfg.patch_temporal != 2) {
+        throw std::runtime_error("MuseGlimmerVision: video frame pairs require patch_temporal == 2");
+    }
+    if (!rgb_first || !rgb_second || target_h <= 0 || target_w <= 0 || (target_h % cfg.patch_size) != 0 ||
+        (target_w % cfg.patch_size) != 0) {
+        throw std::invalid_argument("MuseGlimmerVision: invalid frame-pair dimensions");
+    }
+    const int grid_h = target_h / cfg.patch_size;
+    const int grid_w = target_w / cfg.patch_size;
+    const int num_tokens = (grid_h / cfg.merge_size) * (grid_w / cfg.merge_size);
+    if (num_tokens <= 0 || num_tokens > cfg.max_image_tokens) {
+        throw std::invalid_argument("MuseGlimmerVision: frame-pair token count out of range");
+    }
+    const size_t frame_elems = static_cast<size_t>(target_h) * target_w * 3u;
+    std::vector<float> first_01(frame_elems), second_01(frame_elems);
+    for (size_t i = 0; i < frame_elems; ++i) {
+        first_01[i] = static_cast<float>(rgb_first[i]) / 255.0f;
+        second_01[i] = static_cast<float>(rgb_second[i]) / 255.0f;
+    }
+    MusePreparedImage image;
+    image.grid_h = grid_h;
+    image.grid_w = grid_w;
+    image.num_tokens = num_tokens;
+    image.digest = sha256_bytes({rgb_first, frame_elems});
+    const float inv_std[3] = {1.0f / cfg.image_std[0], 1.0f / cfg.image_std[1], 1.0f / cfg.image_std[2]};
+    muse_vision::patchify_rgb_pair_bf16_norm(first_01.data(), second_01.data(), target_h, target_w,
+                                             cfg.patch_size, cfg.pad_patch_k(), cfg.image_mean.data(), inv_std,
+                                             image.patches);
+    auto embeds = encode_prepared(image);
+    MuseGlimmerImageInput result;
+    result.grid_h = grid_h;
+    result.grid_w = grid_w;
+    result.num_tokens = num_tokens;
+    result.content_hash = muse_vision::fnv1a64(rgb_first, frame_elems);
+    result.embeds_bf16 = *embeds;
+    return result;
+}
+
+bool MuseGlimmerVisionEncoder::video_supported() const { return impl_->cfg.patch_temporal == 2; }
+int MuseGlimmerVisionEncoder::video_patch_token_id() const { return 200091; }
+int MuseGlimmerVisionEncoder::video_start_token_id() const { return 200082; }
+int MuseGlimmerVisionEncoder::video_end_token_id() const { return 200083; }
+int MuseGlimmerVisionEncoder::video_frame_sep_token_id() const { return 200087; }
+int MuseGlimmerVisionEncoder::max_video_tokens_per_pair() const { return std::max(1, impl_->cfg.max_video_frame_tokens); }
+int MuseGlimmerVisionEncoder::patch_size() const { return impl_->cfg.patch_size; }
+int MuseGlimmerVisionEncoder::merge_size() const { return impl_->cfg.merge_size; }
 
 size_t MuseGlimmerVisionEncoder::weight_vram_bytes() const { return impl_->weight_bytes; }
 size_t MuseGlimmerVisionEncoder::weight_host_bytes() const { return impl_->host_bytes; }

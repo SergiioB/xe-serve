@@ -10,6 +10,17 @@ option(XE_SERVE_USE_PCH "Use precompiled headers to accelerate C++ builds" ON)
 option(XE_SERVE_USE_CCACHE "Use ccache or sccache compiler launcher when available" ON)
 option(XE_SERVE_USE_FAST_LINKER "Use mold or lld linker when available" ON)
 option(XE_SERVE_LTO "Enable interprocedural optimization (LTO) for release builds" OFF)
+option(XE_FFMPEG "Enable Muse Glimmer video support (CPU MP4/H.264 via FFmpeg)" ON)
+# Prefer a WebM-enabled (matroska + VP8/VP9/AV1) FFmpeg when present; the
+# H.264-only build in ~/ffmpeg-xpu (muse-inference recipe) cannot decode WebM.
+if(EXISTS "$ENV{HOME}/ffmpeg-xpu-webm/lib/pkgconfig/libavformat.pc")
+    set(XE_FFMPEG_ROOT_DEFAULT "$ENV{HOME}/ffmpeg-xpu-webm")
+elseif(EXISTS "$ENV{HOME}/ffmpeg-xpu/lib/pkgconfig/libavformat.pc")
+    set(XE_FFMPEG_ROOT_DEFAULT "$ENV{HOME}/ffmpeg-xpu")
+else()
+    set(XE_FFMPEG_ROOT_DEFAULT "")
+endif()
+set(XE_FFMPEG_ROOT "${XE_FFMPEG_ROOT_DEFAULT}" CACHE PATH "FFmpeg install prefix (default: ~/ffmpeg-xpu-webm if present, else ~/ffmpeg-xpu)")
 
 set(XE_SERVE_PCH_ENABLED OFF)
 if(XE_USE_PCH AND XE_SERVE_USE_PCH)
@@ -158,6 +169,42 @@ add_library(xe_serve_http_o2 OBJECT
 target_include_directories(xe_serve_http_o2 PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
 target_compile_options(xe_serve_http_o2 PRIVATE ${XE_HTTP_FLAGS})
 
+# Muse Glimmer video: CPU-only FFmpeg (mov demuxer + H.264 + swscale). No CUDA.
+# Detection happens before add_executable so the decoder TU is selected at
+# configure time; without FFmpeg the stub TU is used and video_url fails closed.
+set(XE_VIDEO_SRC src/muse_glimmer_video_stub.cpp)
+set(XE_VIDEO_LINK_LIBS "")
+if(NOT WIN32 AND XE_FFMPEG)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        if(XE_FFMPEG_ROOT)
+            # pkg_check_modules caches its results; drop any cached probe so a
+            # switch of XE_FFMPEG_ROOT (e.g. to a WebM-enabled build) re-probes.
+            unset(XE_FFMPEG_FOUND CACHE)
+            unset(XE_FFMPEG_INCLUDE_DIRS CACHE)
+            unset(XE_FFMPEG_LDFLAGS CACHE)
+            unset(XE_FFMPEG_LDFLAGS_OTHER CACHE)
+            unset(XE_FFMPEG_LIBRARIES CACHE)
+            unset(XE_FFMPEG_LIBRARY_DIRS CACHE)
+            if(DEFINED ENV{PKG_CONFIG_PATH} AND NOT "$ENV{PKG_CONFIG_PATH}" STREQUAL "")
+                set(ENV{PKG_CONFIG_PATH} "${XE_FFMPEG_ROOT}/lib/pkgconfig:$ENV{PKG_CONFIG_PATH}")
+            else()
+                set(ENV{PKG_CONFIG_PATH} "${XE_FFMPEG_ROOT}/lib/pkgconfig")
+            endif()
+        endif()
+        pkg_check_modules(XE_FFMPEG QUIET IMPORTED_TARGET libavformat libavcodec libswscale libavutil)
+        if(XE_FFMPEG_FOUND)
+            message(STATUS "xe-serve: FFmpeg video support enabled (${XE_FFMPEG_VERSION})")
+            set(XE_VIDEO_SRC src/muse_glimmer_video_ffmpeg.cpp)
+            set(XE_VIDEO_LINK_LIBS PkgConfig::XE_FFMPEG)
+        else()
+            message(WARNING "xe-serve: FFmpeg not found (pkg-config); video_url disabled")
+        endif()
+    else()
+        message(WARNING "xe-serve: pkg-config not found; video_url disabled")
+    endif()
+endif()
+
 # Longest TUs are listed first so parallel builds schedule the critical path at t=0.
 add_executable(xe-serve
     $<TARGET_OBJECTS:xe_serve_cli_os>
@@ -169,6 +216,7 @@ add_executable(xe-serve
     src/nemochonk_model.cpp
     src/muse_glimmer_model.cpp
     src/muse_glimmer_vision.cpp
+    ${XE_VIDEO_SRC}
     src/nemochonk_vision.cpp
     src/vision_sidecar.cpp
     src/gemma4_model.cpp
@@ -197,13 +245,7 @@ add_executable(xe-serve
 )
 target_include_directories(xe-serve PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
 target_compile_options(xe-serve PRIVATE ${XE_ENGINE_FLAGS})
-target_link_libraries(xe-serve PRIVATE ${XE_LINK_LIBS})
-if(XE_FAST_LINKER_FLAG AND NOT WIN32)
-    target_link_options(xe-serve PRIVATE ${XE_FAST_LINKER_FLAG})
-endif()
-if(XE_LTO_FLAG AND NOT WIN32)
-    target_link_options(xe-serve PRIVATE ${XE_LTO_FLAG})
-endif()
+target_link_libraries(xe-serve PRIVATE ${XE_LINK_LIBS} ${XE_VIDEO_LINK_LIBS})
 
 # Hot inference engine TUs share the -O3 PCH; CLI (-Os) and HTTP/launcher (-O2) glue TUs
 # each get a matching PCH so incremental rebuilds of src/main.cpp and src/http_server.cpp

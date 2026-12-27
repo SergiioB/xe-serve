@@ -23,6 +23,7 @@
 namespace xe2 { class MistralToolConstraint; }
 
 struct RequestImage {
+    bool is_video = false; // true: `bytes` holds an MP4 payload (video_url), not an image
     std::vector<uint8_t> bytes;
     int grid_h = 0;
     int grid_w = 0;

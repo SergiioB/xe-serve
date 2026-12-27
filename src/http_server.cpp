@@ -1837,6 +1837,36 @@ bool extract_message_content(const JsonVal& content_val, bool vision_enabled,
                         has_image = true;
                         continue;
                     }
+                    if (ty == "video_url") {
+                        if (!vision_enabled || !vision_probe) {
+                            err = "Chat content part type 'video_url' is not supported (this server is text only)";
+                            return false;
+                        }
+                        std::string_view url;
+                        if (part.has("video_url")) {
+                            const auto& vu = part.at("video_url");
+                            if (vu.type == JsonVal::String) url = vu.str;
+                            else if (vu.type == JsonVal::Object && vu.has("url") && vu.at("url").type == JsonVal::String) {
+                                url = vu.at("url").str;
+                            }
+                        }
+                        if (url.empty()) {
+                            err = "video_url content part requires a non-empty 'video_url.url' string";
+                            return false;
+                        }
+                        RequestImage vid;
+                        vid.is_video = true;
+                        // Raw MP4 bytes only: decoding happens in the Muse Glimmer
+                        // session (FFmpeg, CPU), not in the generic vision probe.
+                        std::fprintf(stderr, "[video-dbg] video_url part accepted (url_len=%zu, url_prefix=%.24s)\n",
+                                     url.size(), url.data());
+                        if (!xe2::vision::parse_video_data_uri(url, vid.bytes, err)) return false;
+                        vid.content_hash = xe2::vision::hash_bytes_fnv1a64(vid.bytes.data(), vid.bytes.size());
+                        images.push_back(std::move(vid));
+                        parts.push_back(ChatContentPart{ChatContentPart::Kind::Video, "", 0, 0, true});
+                        has_image = true;
+                        continue;
+                    }
                     if (ty != "text" && ty != "refusal") {
                         err = "Chat content part type '" + ty.substr(0, 32) + "' is not supported (this server is text only)";
                         return false;
@@ -2150,6 +2180,27 @@ std::string build_timings_json(const GenerateStats& st) {
         json += vbuf;
     }
     return json + '}';
+}
+
+// Server-side counterpart of build_timings_json: same rates, one stderr line
+// per successful generation. Suppressed by XE_SERVE_QUIET_TIMINGS.
+void log_timing(const char* route, const GenerateStats& st) {
+    if (std::getenv("XE_SERVE_QUIET_TIMINGS")) return;
+    const int new_prompt_toks = std::max(0, st.prompt_tokens - st.cached_tokens);
+    const double pre_tps = (new_prompt_toks > 0 && st.prefill_ms > 0.0)
+                               ? 1000.0 * new_prompt_toks / st.prefill_ms : 0.0;
+    const int decoded = st.decode_tokens();
+    const double dec_tps = (decoded > 0 && st.decode_ms > 0.0)
+                               ? 1000.0 * decoded / st.decode_ms : 0.0;
+    std::string spec;
+    if (st.spec_drafted > 0)
+        spec = " | spec " + std::to_string(st.spec_accepted) + "/" +
+               std::to_string(st.spec_drafted) + " accepted";
+    std::fprintf(stderr,
+        "[http] %s done: prompt %d tok (%.2f tok/s) | decode %d tok (%.2f tok/s) "
+        "| finish=%s%s\n",
+        route, new_prompt_toks, pre_tps, st.completion_tokens, dec_tps,
+        st.finish_reason.c_str(), spec.c_str());
 }
 
 // Holdback filter ensuring stop strings spanning multiple tokens NEVER leak their prefix.
@@ -3576,6 +3627,7 @@ int run_openai_http_server(
                 metrics->record_success();
                 prep.greq.on_start = {};
                 metric_request.reset();
+                log_timing(req.path.c_str(), gen.stats);
                 GenerateStats& stats = gen.stats;
                 const bool client_disconnected = gen.client_disconnected;
                 const std::string& full_reasoning = gen.full_reasoning;
@@ -3812,6 +3864,7 @@ int run_openai_http_server(
                 metrics->record_success();
                 prep.greq.on_start = {};
                 metric_request.reset();
+                log_timing(req.path.c_str(), gen.stats);
                 if (gen.client_disconnected) return;
                 xe2::proto::UsageCounts usage = usage_from(gen.stats);
                 usage.cache_creation_tokens = anthropic_cache_creation_tokens(
@@ -3965,6 +4018,7 @@ int run_openai_http_server(
                 metrics->record_success();
                 prep.greq.on_start = {};
                 metric_request.reset();
+                log_timing(req.path.c_str(), gen.stats);
                 if (gen.client_disconnected) return;
                 xe2::proto::UsageCounts usage = usage_from(gen.stats);
                 if (!gen.full_reasoning.empty()) {
