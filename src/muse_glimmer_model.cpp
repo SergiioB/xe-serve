@@ -10446,8 +10446,12 @@ MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anc
             ++n_acc;
         }
         bonus = t_argmax[(size_t)n_acc];
-    } else if (coupled_gumbel && res.copied) {
-        // Coupled Gumbel-Max on context copy (point-mass draft): identical acceptance P(y*=d)=p(d) AND bit-exact!
+    } else if (coupled_gumbel) {
+        // Coupled Gumbel-Max acceptance for any draft (context copy or DFlash): y* is sampled from
+        // the target with per-position coupled noise, so the emitted token is y* whether accepted
+        // or replaced -- identical acceptance P(y*=d)=p(d) AND bit-exact vs serial at T>0.
+        // (Linear verify previously fell through to stateful rejection sampling here, which
+        // diverged from serial on INT8, where tree verify is unavailable.)
         const int V = config().vocab_size;
         if (gpu_topk_exact) {
             std::vector<MuseGlimmerTopKRow> rows;

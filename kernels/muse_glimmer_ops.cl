@@ -11486,10 +11486,11 @@ void mgx_i8_attn(
         const float8 p = native_exp2(sc - m_max);
         lp += p;
         // PV, FP16 DPAS: V was dequantized unscaled, so fold the per-(position, head) V scale
-        // into P here (lane = token). The 2^14 pre-scale keeps tiny P*V weights normal in FP16,
-        // as in mgx_q4_attn; it is undone once below.
+        // into P here (lane = token). A 2^8 pre-scale keeps tiny P*V weights normal in FP16
+        // without overflowing it for large V scales (vs > 4.0, i.e. |v| > 508, would overflow
+        // at 2^14); the min() guard saturates instead of ever producing Inf -> NaN. Undone below.
         const float vs = (tok < k_end) ? V_sc[(size_t)tok * (size_t)H_kv + (size_t)hk] : 0.0f;
-        const short8 ph = as_short8(convert_half8(p * (vs * 0x1.0p14f)));
+        const short8 ph = as_short8(convert_half8(min(p * (vs * 0x1.0p8f), 65504.0f)));
         local const uint* vb_ = v_slm + cur * MGX_VT;
         #define MGX_PV(N) { const int8 _nvb = as_int8(intel_sub_group_block_read8(vb_ + 128 * N)); \
             o##N = intel_sub_group_f16_f16_matrix_mad_k16(ph, _nvb, o##N); }
@@ -11502,9 +11503,9 @@ void mgx_i8_attn(
     #undef MGX_T0
 
     if (!hvalid) return;
-    // Undo the common 2^14 PV pre-scale once on the FP32 numerator (both output paths).
-    o0 *= 0x1.0p-14f; o1 *= 0x1.0p-14f; o2 *= 0x1.0p-14f; o3 *= 0x1.0p-14f;
-    o4 *= 0x1.0p-14f; o5 *= 0x1.0p-14f; o6 *= 0x1.0p-14f; o7 *= 0x1.0p-14f;
+    // Undo the common 2^8 PV pre-scale once on the FP32 numerator (both output paths).
+    o0 *= 0x1.0p-8f; o1 *= 0x1.0p-8f; o2 *= 0x1.0p-8f; o3 *= 0x1.0p-8f;
+    o4 *= 0x1.0p-8f; o5 *= 0x1.0p-8f; o6 *= 0x1.0p-8f; o7 *= 0x1.0p-8f;
     if (n_splits > 0) {
         #define MGX_STORE_PART(R) if ((R) < q_cnt) { \
             const float _nl = sub_group_reduce_add(lp.s##R); \
@@ -11679,8 +11680,8 @@ kernel void mg_gqa_prefill_i8_xmx_r16_bc32_d128(
             lp += p0 + p1;
             const int tok0 = (j << 5) + lane;
             const int tok1 = (j << 5) + 16 + lane;
-            const short8 ph0 = as_short8(convert_half8(p0 * (V_sc[(size_t)tok0 * (size_t)H_kv + (size_t)hk] * 0x1.0p14f)));
-            const short8 ph1 = as_short8(convert_half8(p1 * (V_sc[(size_t)tok1 * (size_t)H_kv + (size_t)hk] * 0x1.0p14f)));
+            const short8 ph0 = as_short8(convert_half8(min(p0 * (V_sc[(size_t)tok0 * (size_t)H_kv + (size_t)hk] * 0x1.0p8f), 65504.0f)));
+            const short8 ph1 = as_short8(convert_half8(min(p1 * (V_sc[(size_t)tok1 * (size_t)H_kv + (size_t)hk] * 0x1.0p8f), 65504.0f)));
             local const uint* vb0 = v_slm + (base + 0) * MGX_VT;
             local const uint* vb1 = v_slm + (base + 1) * MGX_VT;
             #define MGB_PV2(N) \
@@ -11749,7 +11750,7 @@ kernel void mg_gqa_prefill_i8_xmx_r16_bc32_d128(
             lp += p;
             const int tok = (i << 4) + lane;
             const float vs = (tok < k_end) ? V_sc[(size_t)tok * (size_t)H_kv + (size_t)hk] : 0.0f;
-            const short8 ph = as_short8(convert_half8(p * (vs * 0x1.0p14f)));
+            const short8 ph = as_short8(convert_half8(min(p * (vs * 0x1.0p8f), 65504.0f)));
             local const uint* vb = v_slm + cur * MGX_VT;
             #define MGB_PVT(N) o##N = intel_sub_group_f16_f16_matrix_mad_k16(ph, as_int8(intel_sub_group_block_read8(vb + 128 * N)), o##N);
             MGB_PVT(0) MGB_PVT(1) MGB_PVT(2) MGB_PVT(3) MGB_PVT(4) MGB_PVT(5) MGB_PVT(6) MGB_PVT(7)
@@ -11761,8 +11762,8 @@ kernel void mg_gqa_prefill_i8_xmx_r16_bc32_d128(
     }
 
     if (!hvalid) return;
-    o0 *= 0x1.0p-14f; o1 *= 0x1.0p-14f; o2 *= 0x1.0p-14f; o3 *= 0x1.0p-14f;
-    o4 *= 0x1.0p-14f; o5 *= 0x1.0p-14f; o6 *= 0x1.0p-14f; o7 *= 0x1.0p-14f;
+    o0 *= 0x1.0p-8f; o1 *= 0x1.0p-8f; o2 *= 0x1.0p-8f; o3 *= 0x1.0p-8f;
+    o4 *= 0x1.0p-8f; o5 *= 0x1.0p-8f; o6 *= 0x1.0p-8f; o7 *= 0x1.0p-8f;
     #define MGB_ST(R) if ((R) < q_cnt) { \
         const float _nl = sub_group_reduce_add(lp.s##R); \
         const float _ni = (_nl > 0.0f) ? (1.0f / _nl) : 0.0f; \

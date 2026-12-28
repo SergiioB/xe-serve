@@ -405,6 +405,39 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // Large-magnitude V stress: vs = amax/127 for amax 1024 / 4096 (|v| up to 4096).
+    // With the old 2^14 FP16 PV pre-scale, p * (vs * 2^14) overflows FP16 (> 65504)
+    // for vs > 4.0 at p ~= 1 -> Inf -> NaN. The 2^8 pre-scale + min() guard must hold.
+    for (float amax : {1024.0f, 4096.0f}) {
+        const float vs_big = amax / 127.0f;
+        const int pos = 500, M = 40;
+        limit(pos + M);
+        {
+            std::vector<float> img = V.sc;
+            for (size_t i = 0; i < size_t(pos + M) * kHkv; ++i) img[i] = vs_big;
+            std::fill(img.begin() + (long)std::min(img.size(), size_t(pos + M) * kHkv), img.end(), std::nan(""));
+            rt.h2d(V.dsc, img.data(), img.size() * 4);
+            rt.sync();
+        }
+        for (size_t r = 0; r < rows; ++r)
+            for (int d = 0; d < kHd; ++d)
+                vf[r * kHd + d] = float(V.q[r * kHd + d]) * (r / kHkv < size_t(pos + M) ? vs_big : V.sc[r]);
+        const auto a = run(Pre8, 0, M, pos);
+        const double e = error(a, 0, M, pos);
+        worst_new = std::max(worst_new, e);
+        expect(e < 1.1e-2, "large-V stress prefill r8", M, pos, e);
+        if (pre_bc32) {
+            const auto c = run(PreBc32, 0, M, pos);
+            const double ec = error(c, 0, M, pos);
+            worst_new = std::max(worst_new, ec);
+            expect(ec < 1.1e-2, "large-V stress prefill bc32", M, pos, ec);
+        }
+        const auto v = run(Ver8, 0, 8, pos);
+        const double ev = error(v, 0, 8, pos);
+        worst_new = std::max(worst_new, ev);
+        expect(ev < 1.1e-2, "large-V stress verify", 8, pos, ev);
+    }
+    limit(max_pos + max_m); // restore normal V scales for the batch section below
     // Batch INT8 attention: two slots with distinct KV and positions, one launch per span.
     if (batch8 && batch16) {
         constexpr int kBatchCap = 6000;
