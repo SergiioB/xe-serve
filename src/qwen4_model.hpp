@@ -426,6 +426,7 @@ public:
     bool kv_zc_enabled_ = false;       // Zero-copy shared-prefix paged KV block table (XE_KV_ZEROCOPY_PREFIX=1)
     bool kv_host_stream_ = false;      // Host-RAM cold-KV streaming (--kv-resident / XE_KV_HOST_RESIDENT_TOKENS)
     int  kv_resident_blocks_ = 0;      // Max QSA KV blocks (1024 tok each) kept resident in VRAM
+    #include "qwen4_kv_resident.hpp"
     std::unique_ptr<Q4ZcKvState> zc_;  // Allocated only when kv_zc_enabled_ is true
     size_t kv_pool_bytes_ = 0;         // Explicit physical KV pool budget in bytes (0 = auto from free VRAM)
     std::vector<KvRangeShape> kv_slot_shapes_; // one slot's pooled ranges on this rank, in slot_kv_range_ids order
@@ -1764,6 +1765,19 @@ public:
                d_slice_dflash_taps_stash_bytes_;
     }
     bool can_layer_major_prefill() const;
+    void kv_resident_release_stage();
+    void kv_resident_clear_cache();
+    void kv_resident_restore_attn_tbl();
+    void kv_resident_wait_tbl();
+    void kv_resident_flush_tbl();
+    bool kv_resident_stage_layer(int ql);
+    void kv_resident_resolve_selected(int ql, int M);
+    void kv_resident_release_sparse();
+    void kv_resident_sparse_copy(int ql, int M, const int* sel, const int* pos, int sel_n, int ratio);
+    void kv_resident_release_gpu();
+    void kv_resident_ensure_gpu();
+    bool kv_resident_sparse_gpu(int ql, int M);
+    uint64_t kv_resident_free_bytes() const;
     // Hint the next prefill chunk so forward_batch can overlap CPU embed + PLE gather into the alternate staging bank
     // while the GPU executes the current chunk. Consumed by the next forward_batch call.
     void set_next_prefill_hint(const int* full_prompt, int full_prompt_len, int next_pos0, int next_M) {
@@ -1775,6 +1789,14 @@ public:
                                     const std::function<bool()>& should_abort = nullptr,
                                     bool feed_mtp = false,
                                     const std::function<bool(int)>& on_progress = {});
+    // Resident-expert kv-resident prefill; returns 0 when the path declines.
+    bool can_resident_kv_stage_prefill() const;
+    int forward_prefill_resident_stage(const int* tok_ids, int pos0, int n_tokens, int chunk_size,
+                                       int* out_next_token, bool compute_lm_head, float* dump_last_logits,
+                                       bool compute_topk = false,
+                                       const std::function<bool()>& should_abort = nullptr,
+                                       bool feed_mtp = false,
+                                       bool allow_chunk_groups = true);
 
     // Commit n_commit accepted tokens (1 <= n_commit <= M_verify) onto GDN S_state, GDN conv_ring, PLE ring, and token_history_!
     // defer (XE_ASYNC_COMMIT): a commit that replays its graph is left in flight; the next sync of the replay
@@ -2376,6 +2398,9 @@ public:
     bool can_layer_major_prefill() const { return false; }
     void set_next_prefill_hint(const int* full_prompt, int full_prompt_len, int next_pos0, int next_M) { ranks_[0]->set_next_prefill_hint(full_prompt, full_prompt_len, next_pos0, next_M); }
     int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false, const std::function<bool()>& = nullptr, bool = false, const std::function<bool(int)>& = {}) { return 0; }
+    bool can_resident_kv_stage_prefill() const { return false; }
+    int forward_prefill_resident_stage(const int*, int, int, int, int*, bool, float*, bool = false,
+                                       const std::function<bool()>& = nullptr, bool = false, bool = true) { return 0; }
     // defer: every rank whose commit replays its graph leaves it in flight. Rank 0's completes under the
     // drafter's next queue sync. On the other ranks the next forward may be submitted while it still runs; the
     // barrier that opens enqueue_step_body orders the two, and the commit's host positions have their own stage.

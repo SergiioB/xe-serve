@@ -1246,3 +1246,284 @@ kernel void qwen4_pg_qsa_xmx_prefill_v2_i8(
         #undef PG3_STORE_ROW
     }
 }
+
+
+// Copy packed K/V/scale slices into 1024-token CLOCK slots. One group per slice.
+kernel void qwen4_pg_kv_scatter_slices(
+    global const uchar* staging,
+    global const ulong* dst_base,
+    global const int* tok0,
+    global const int* ntok,
+    global const int* stage_off,
+    const int n,
+    const int Hkv)
+{
+    const int i = (int)get_group_id(0);
+    const int lid = (int)get_local_id(0);
+    const int lsz = (int)get_local_size(0);
+    if (i >= n) return;
+    global uchar* dst = (global uchar*)(ulong)dst_base[i];
+    const int t0 = tok0[i];
+    const int nt = ntok[i];
+    const int soff = stage_off[i];
+    const long k_tok = (long)Hkv * 256L;
+    const long s_tok = (long)Hkv * 4L;
+    const long k_plane = 1024L * k_tok;
+    const long s_plane = 1024L * s_tok;
+    const long kb = (long)nt * k_tok;
+    const long sb = (long)nt * s_tok;
+    const long tok = (long)t0;
+    for (long b = lid; b < kb; b += lsz) {
+        dst[tok * k_tok + b] = staging[soff + b];
+        dst[k_plane + tok * k_tok + b] = staging[soff + kb + b];
+    }
+    for (long b = lid; b < sb; b += lsz) {
+        dst[2L * k_plane + tok * s_tok + b] = staging[soff + 2L * kb + b];
+        dst[2L * k_plane + s_plane + tok * s_tok + b] = staging[soff + 2L * kb + sb + b];
+    }
+}
+
+// Decode CLOCK resolve for sparse kv-resident slots.
+// A work-group marks cold groups, lane 0 runs CLOCK and updates the block table,
+// then lanes emit missing 4-token slices in parallel.
+kernel void qwen4_pg_kv_sparse_resolve(
+    global const int* sel,
+    global const int* pos,
+    const int M,
+    const int sel_n,
+    const int ratio,
+    const int n_blocks,
+    global const uchar* is_host,
+    global const ulong* base_ptr,
+    const int n_slots,
+    const int ql,
+    global int* slot_ql,
+    global int* slot_blk,
+    global ulong* slot_host,
+    global uchar* slot_ref,
+    global uchar* slot_used,
+    global ulong* slot_groups,
+    global int* hand,
+    global ulong* block_table,
+    const ulong cache_base,
+    const ulong slot_bytes,
+    global int* miss_blk,
+    global int* miss_slot,
+    global int* miss_tok0,
+    global int* miss_ntok,
+    global int* miss_count,
+    global int* status,
+    global ulong* want_g,
+    const int miss_cap,
+    global int* slot_map,
+    const int map_stride,
+    global uchar* wanted)
+{
+    const int lid = (int)get_local_id(0);
+    const int lsz = (int)get_local_size(0);
+    const int step = ratio > 0 ? ratio : 4;
+    if (lid == 0) {
+        status[0] = 0;
+        miss_count[0] = 0;
+    }
+    for (int b = lid; b < n_blocks; b += lsz) {
+        block_table[b] = base_ptr[b];
+        wanted[b] = 0;
+        want_g[b * 4 + 0] = 0;
+        want_g[b * 4 + 1] = 0;
+        want_g[b * 4 + 2] = 0;
+        want_g[b * 4 + 3] = 0;
+    }
+    for (int s = lid; s < n_slots; s += lsz) slot_ref[s] = 0;
+    barrier(CLK_GLOBAL_MEM_FENCE);
+
+    const int nsel = M * sel_n;
+    for (int idx = lid; idx < nsel; idx += lsz) {
+        const int g = sel[idx];
+        if (g < 0) continue;
+        const int tok = g * step;
+        if (tok < 0) continue;
+        const int b = tok >> 10;
+        if (b < 0 || b >= n_blocks || !is_host[b]) continue;
+        const int gg = (tok & 1023) / step;
+        if (gg < 0 || gg >= 256) continue;
+        atomic_or((volatile global uint*)(want_g + b * 4 + (gg >> 6)) + ((gg & 63) >= 32 ? 1 : 0),
+                  1u << (gg & 31));
+        wanted[b] = 1;
+    }
+    barrier(CLK_GLOBAL_MEM_FENCE);
+
+    if (lid == 0) {
+        for (int m = 0; m < M; ++m) {
+            const int p = pos[m];
+            if (p < 0) continue;
+            const int tail_start = ((p + 1) >> 2) * 4;
+            const int tail_len = (p + 1) - tail_start;
+            for (int t = 0; t < tail_len; ++t) {
+                const int b = (tail_start + t) >> 10;
+                if (b >= 0 && b < n_blocks && is_host[b]) wanted[b] = 1;
+            }
+        }
+        int n_want = 0;
+        for (int b = 0; b < n_blocks; ++b) if (wanted[b]) ++n_want;
+        if (n_want > n_slots || n_slots <= 0) status[0] = 1;
+        if (n_want > 0 && status[0] == 0) {
+            for (int b = 0; b < n_blocks; ++b) {
+                if (!wanted[b]) continue;
+                const int s = slot_map[ql * map_stride + b];
+                if (s >= 0 && s < n_slots && slot_used[s] && slot_ql[s] == ql && slot_blk[s] == b && slot_host[s] == base_ptr[b])
+                    slot_ref[s] = 1;
+            }
+            for (int b = 0; b < n_blocks; ++b) {
+                if (!wanted[b]) continue;
+                const ulong host_u = base_ptr[b];
+                int s = slot_map[ql * map_stride + b];
+                if (s < 0 || s >= n_slots || !slot_used[s] || slot_ql[s] != ql || slot_blk[s] != b || slot_host[s] != host_u) s = -1;
+                if (s < 0) {
+                    s = -1;
+                    for (int i = 0; i < n_slots; ++i) {
+                        if (!slot_used[i]) { s = i; break; }
+                    }
+                    if (s < 0) {
+                        for (int n = 0; n < n_slots * 2; ++n) {
+                            const int i = hand[0];
+                            hand[0] = (hand[0] + 1) % n_slots;
+                            if (slot_ref[i]) { slot_ref[i] = 0; continue; }
+                            s = i;
+                            break;
+                        }
+                        if (s < 0) s = hand[0];
+                    }
+                    if (slot_used[s]) {
+                        const int old_ql = slot_ql[s];
+                        const int old_blk = slot_blk[s];
+                        if (old_ql >= 0 && old_blk >= 0 && old_blk < map_stride)
+                            slot_map[old_ql * map_stride + old_blk] = -1;
+                    }
+                    slot_ql[s] = ql;
+                    slot_blk[s] = b;
+                    slot_host[s] = host_u;
+                    slot_used[s] = 1;
+                    slot_groups[s * 4 + 0] = 0;
+                    slot_groups[s * 4 + 1] = 0;
+                    slot_groups[s * 4 + 2] = 0;
+                    slot_groups[s * 4 + 3] = 0;
+                    slot_map[ql * map_stride + b] = s;
+                }
+                slot_ref[s] = 1;
+                block_table[b] = cache_base + (ulong)s * slot_bytes;
+            }
+        }
+    }
+    barrier(CLK_GLOBAL_MEM_FENCE);
+    if (status[0] != 0) return;
+
+    for (int b = lid; b < n_blocks; b += lsz) {
+        if (!wanted[b]) continue;
+        const int s = slot_map[ql * map_stride + b];
+        if (s < 0 || s >= n_slots) continue;
+        for (int gg = 0; gg < 256; ++gg) {
+            const int w = gg >> 6;
+            const ulong bit = 1ul << (gg & 63);
+            if ((want_g[b * 4 + w] & bit) == 0) continue;
+            if (slot_groups[s * 4 + w] & bit) continue;
+            const int i = atomic_add(miss_count, 1);
+            if (i >= miss_cap) { status[0] = 2; continue; }
+            miss_blk[i] = b;
+            miss_slot[i] = s;
+            miss_tok0[i] = (b << 10) + gg * step;
+            miss_ntok[i] = step;
+            slot_groups[s * 4 + w] |= bit;
+        }
+    }
+    barrier(CLK_GLOBAL_MEM_FENCE);
+    if (lid != 0) return;
+    if (miss_count[0] > miss_cap) miss_count[0] = miss_cap;
+
+    int nmiss = miss_count[0];
+    for (int m = 0; m < M; ++m) {
+        const int p = pos[m];
+        if (p < 0) continue;
+        const int tail_start = ((p + 1) >> 2) * 4;
+        const int tail_len = (p + 1) - tail_start;
+        for (int t = 0; t < tail_len; ++t) {
+            const int tok = tail_start + t;
+            const int b = tok >> 10;
+            if (b < 0 || b >= n_blocks || !is_host[b]) continue;
+            int seen = 0;
+            for (int i = 0; i < nmiss; ++i) {
+                if (miss_ntok[i] == 1 && miss_tok0[i] == tok) { seen = 1; break; }
+            }
+            if (seen) continue;
+            const int gg = (tok & 1023) / step;
+            const int s = slot_map[ql * map_stride + b];
+            if (s < 0 || s >= n_slots) continue;
+            if (gg >= 0 && gg < 256 && (slot_groups[s * 4 + (gg >> 6)] & (1ul << (gg & 63)))) continue;
+            if (nmiss >= miss_cap) { status[0] = 2; miss_count[0] = nmiss; return; }
+            miss_blk[nmiss] = b;
+            miss_slot[nmiss] = s;
+            miss_tok0[nmiss] = tok;
+            miss_ntok[nmiss] = 1;
+            ++nmiss;
+        }
+    }
+    miss_count[0] = nmiss;
+    if (status[0] != 0) {
+        for (int b = 0; b < n_blocks; ++b) block_table[b] = base_ptr[b];
+    }
+}
+
+// Copy missing 4-token slices from pinned host KV into CLOCK slots.
+// miss_count stays on the device, so decode does not download the selection.
+kernel void qwen4_pg_kv_gather_slices(
+    global const ulong* base_ptr,
+    global const int* miss_blk,
+    global const int* miss_slot,
+    global const int* miss_tok0,
+    global const int* miss_ntok,
+    global const int* miss_count,
+    global const int* status,
+    const ulong cache_base,
+    const ulong slot_bytes,
+    const int Hkv)
+{
+    if (status[0] != 0) return;
+    const int n = miss_count[0];
+    const int gid = (int)get_group_id(0);
+    const int gsz = (int)get_num_groups(0);
+    const int lid = (int)get_local_id(0);
+    const int lsz = (int)get_local_size(0);
+    const long k_tok = (long)Hkv * 256L;
+    const long s_tok = (long)Hkv * 4L;
+    const long k_plane = 1024L * k_tok;
+    const long s_plane = 1024L * s_tok;
+    for (int i = gid; i < n; i += gsz) {
+        global const uchar* src = (global const uchar*)(ulong)base_ptr[miss_blk[i]];
+        global uchar* dst = (global uchar*)(cache_base + (ulong)miss_slot[i] * slot_bytes);
+        const long tok = (long)(miss_tok0[i] & 1023);
+        const long kb = (long)miss_ntok[i] * k_tok;
+        const long sb = (long)miss_ntok[i] * s_tok;
+        global const ulong4* src_k0 = (global const ulong4*)(src + tok * k_tok);
+        global const ulong4* src_k1 = (global const ulong4*)(src + k_plane + tok * k_tok);
+        global ulong4* dst_k0 = (global ulong4*)(dst + tok * k_tok);
+        global ulong4* dst_k1 = (global ulong4*)(dst + k_plane + tok * k_tok);
+        const long kw = kb >> 5;
+        for (long o = lid; o < kw; o += lsz) {
+            dst_k0[o] = src_k0[o];
+            dst_k1[o] = src_k1[o];
+        }
+        global const ulong* src_s0 = (global const ulong*)(src + 2L * k_plane + tok * s_tok);
+        global const ulong* src_s1 = (global const ulong*)(src + 2L * k_plane + s_plane + tok * s_tok);
+        global ulong* dst_s0 = (global ulong*)(dst + 2L * k_plane + tok * s_tok);
+        global ulong* dst_s1 = (global ulong*)(dst + 2L * k_plane + s_plane + tok * s_tok);
+        const long sw = sb >> 3;
+        for (long o = lid; o < sw; o += lsz) {
+            dst_s0[o] = src_s0[o];
+            dst_s1[o] = src_s1[o];
+        }
+        for (long o = (sw << 3) + lid; o < sb; o += lsz) {
+            dst[2L * k_plane + tok * s_tok + o] = src[2L * k_plane + tok * s_tok + o];
+            dst[2L * k_plane + s_plane + tok * s_tok + o] = src[2L * k_plane + s_plane + tok * s_tok + o];
+        }
+    }
+}
