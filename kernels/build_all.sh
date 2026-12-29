@@ -322,10 +322,11 @@ TARGETS = [
     # cooperative 128-GRF SLM FlashDecoding, DFlash-2 grouped conv + bidirectional attn, and 256-GRF Xe2 XMX DPAS prefill.
     ("muse_glimmer_ops", "muse_glimmer_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     142, True, None),  # 141 + fused BF16 vision FC1 (bias + exact GELU)
+     150, True, None),  # 150 = 142 (upstream: 141 + fused BF16 vision FC1) + 8 INT8 (--kv-quant int8): mg_q_quant_i8 + mg_gqa_prefill_i8_xmx_{,r16_,r16_bc32_}d128 + mg_gqa_splitkv_i8_xmx_{,r16_}d128 + mg_gqa_splitkv_i8_xmx_batch_{,r16_}d128
+
     ("muse_glimmer_ops_decode128", "muse_glimmer_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMG_DECODE128_ONLY",
-     112, False, ("mg_",)),
+     118, False, ("mg_",)),  # 118 = 112 (upstream) + 6 INT8 decode128-only stores: mg_qk_norm_kv_i8_global{,_qkvg,_batch,_qkvg_batch} + mg_v_i8_store_{range,batch}
     # 8 = Mistral 5 / NemoChonk Pixtral vision tower helpers (RMSNorm, 2D RoPE, scalar + XMX D128 attention,
     # SwiGLU, add, 2x2 patch merge, GELU-tanh); GEMMs reuse nemochonk_ops' nc_bf16_xmx_gemm_nt. 256-GRF, 0-spill gated.
     ("nemochonk_vision", "nemochonk_vision.cl",

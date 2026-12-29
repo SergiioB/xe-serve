@@ -337,11 +337,10 @@ static void test_profiles() {
                   arg_of(a2b, "--kv-quant") == "int4" && arg_of(a2b, "--max-seq") == "1048576" &&
                   has(a2b, "--no-vision"),
               "Muse 2x B580: fits --tp 2 + DFlash-2 + int4 KV + 1M + --no-vision");
-        LaunchOverrides bad_kv;
-        bad_kv.kv_quant = "int8";
-        bool rejected_i8 = false;
-        try { (void)argv_of(m2b, bad_kv); } catch (const std::invalid_argument&) { rejected_i8 = true; }
-        check(rejected_i8, "Muse Glimmer launcher rejects unsupported --kv-quant int8");
+        LaunchOverrides i8_kv;
+        i8_kv.kv_quant = "int8";
+        check(arg_of(argv_of(m2b, i8_kv), "--kv-quant") == "int8",
+              "Muse Glimmer launcher accepts --kv-quant int8");
 
         auto b570_3x = build_catalog(make_hw(3, 9.5, 0xE20C, 64.0, 400.0, "nvme"), kModels, 8000, "127.0.0.1");
         const auto& m3b = need(b570_3x, "muse-glimmer-15-30b-int4", "Muse 3x B570");
