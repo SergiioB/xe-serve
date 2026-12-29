@@ -10068,8 +10068,15 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
             emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
         }
     }
-    if (prefix_cache && prefix_cache->enabled() && !io.should_abort()) {
-        prefix_cache->set_live(std::move(kv_tokens), spec_on);
+    if (prefix_cache && prefix_cache->enabled()) {
+        if (!io.should_abort()) {
+            prefix_cache->set_live(std::move(kv_tokens), spec_on);
+        } else {
+            // Issue #536: clean client abort during decode after prefill completed. Decode only writes
+            // KV rows >= n_prompt, so committed checkpoints (len <= n_prompt) stay valid while live
+            // VRAM state is invalidated fail-closed (mid-prefill aborts & throws still invalidate_all).
+            prefix_cache->invalidate_live();
+        }
         cache_committed = true;
     }
     const double dec_ms = xe2::core::xe_ms_since(t1);

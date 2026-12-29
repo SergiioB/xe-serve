@@ -52,7 +52,7 @@ struct Engine {
     void write(int t) { ring = mix(ring, t); vram[(size_t)pos++] = ring; }
 
     // One request the way run_muse_glimmer_session() drives the cache. Returns the reused tokens.
-    int run(const std::vector<int>& prompt, const std::vector<int>& answer, int sys = 0) {
+    int run(const std::vector<int>& prompt, const std::vector<int>& answer, int sys = 0, bool abort_during_decode = false) {
         lot.select(cache, prompt, false);
         Snap s;
         const auto m = cache.match_and_prepare(prompt, false, &s);
@@ -73,7 +73,8 @@ struct Engine {
         lot.settle(cache);
         std::vector<int> live = prompt;
         for (int t : answer) { write(t); live.push_back(t); }
-        cache.set_live(live, false);
+        if (abort_during_decode) cache.invalidate_live();
+        else cache.set_live(live, false);
         prefilled += (int)prompt.size() - reused;
         CHECK(lot.bytes() + cache.cur_bytes() <= std::max<uint64_t>(cache.max_bytes(), cache.cur_bytes()));
         return reused;
@@ -144,6 +145,19 @@ int main() {
         CHECK(e.cache.reusable_len(a2, true) == 0);
         e.lot.select(e.cache, a2, true);
         CHECK(e.lot.resumed == 0);
+    }
+    { // Issue #536: client cancels during decode after prefill committed prompt-end checkpoint.
+      // Next turn reuses the full prompt via Snapshot, and parking a live-invalidated chat works too.
+        Engine e(1 << 20);
+        CHECK(e.run(a1, ans, /*sys=*/0, /*abort_during_decode=*/true) == 0);
+        CHECK(!e.cache.live_valid() && e.cache.held_tokens() == (int)a1.size());
+        // Follow-up turn (e.g. user redirected the cancelled reply) hits the prompt-end checkpoint.
+        CHECK(e.run(cat(a1, tool), ans) == (int)a1.size());
+        // Cancel again, then a short foreign probe parks the cancelled chat without losing it.
+        const auto a3 = cat(a1, tool);
+        CHECK(e.run(a3, ans, 0, /*abort_during_decode=*/true) == (int)a1.size());
+        CHECK(e.run(probe, ans) == 0 && e.lot.size() == 1);
+        CHECK(e.run(cat(a3, seq(50, 99)), ans) == (int)a3.size() && e.lot.size() == 0);
     }
     // Random interleavings of growing conversations; Engine::run() checks every reused row.
     long long reused = 0, cold = 0;

@@ -325,6 +325,15 @@ public:
         live_valid_ = true;
     }
 
+    // Fail-closed invalidation of live VRAM state only (preserving committed host checkpoints whose
+    // KV rows [0..ckpt.len) were never overwritten, e.g., clean client cancel during decode after
+    // prompt prefill finished). Next match must restore from a checkpoint snapshot, never live state.
+    void invalidate_live() {
+        live_tokens_.clear();
+        live_has_spec_ = false;
+        live_valid_ = false;
+    }
+
     // Fail-closed invalidation on mid-prefill abort or error (GPU KV may be partially written).
     void invalidate_all() { clear(); }
 

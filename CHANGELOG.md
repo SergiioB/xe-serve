@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- **Muse Glimmer single-slot post-prefill abort prefix cache preservation (`#536`, `src/lineage_prefix_cache.hpp`, `src/main.cpp`, `tests/test_lineage_prefix_cache_cpu.cpp`, `tests/test_lineage_parking_cpu.cpp`):** adds `LineagePrefixCache::invalidate_live()` and calls it on clean post-prefill decode aborts in `run_muse_glimmer_session` so committed prompt-end checkpoints stay reusable via snapshot restore while live VRAM state is dropped fail-closed.
+
 ---
 
 ## [0.20.1] - 2026-12-29

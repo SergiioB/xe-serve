@@ -188,6 +188,41 @@ int main() {
         auto m_next = c.match_and_prepare(continued, /*need_spec=*/true, &hit_out);
         assert(m_next.kind == Cache::MatchKind::Live);
         assert(m_next.matched_len == 4096);
+
+        // Issue #536: clean post-prefill client cancel during decode calls invalidate_live().
+        // Live VRAM state is dropped (never reused as Live), while committed checkpoints up to
+        // prompt end remain valid for a Snapshot hit on the next turn.
+        Cache abort_c(true, 1024, 4);
+        auto long_chat = seq(27000);
+        assert(abort_c.record_checkpoint(std::vector<int>(long_chat.begin(), long_chat.begin() + 1536), true, 100, FakeSnap{20, 1536}));
+        assert(abort_c.record_checkpoint(long_chat, true, 100, FakeSnap{21, 27000}));
+        auto live_before_abort = long_chat;
+        live_before_abort.push_back(999001);
+        abort_c.set_live(live_before_abort, true);
+        assert(abort_c.live_valid() && abort_c.num_checkpoints() == 2 && abort_c.cur_bytes() == 200);
+
+        abort_c.invalidate_live();
+        assert(!abort_c.live_valid() && abort_c.live_len() == 0);
+        assert(abort_c.num_checkpoints() == 2 && abort_c.cur_bytes() == 200);
+        assert(abort_c.held_tokens() == 27000);
+
+        // Next turn extending past the prompt (even if matching the pre-abort live token) must take
+        // Snapshot at 27000, never stale Live at 27001.
+        auto next_turn = live_before_abort;
+        next_turn.push_back(999002);
+        FakeSnap snap_out{};
+        auto m_after_abort = abort_c.match_and_prepare(next_turn, /*need_spec=*/true, &snap_out);
+        assert(m_after_abort.kind == Cache::MatchKind::Snapshot);
+        assert(m_after_abort.matched_len == 27000);
+        assert(snap_out.id == 21 && snap_out.pos == 27000);
+
+        // Negative control: invalidate_live() with no checkpoints (e.g. max_bytes == 0) still misses.
+        Cache no_ckpt(true, /*max_bytes=*/0, 4);
+        no_ckpt.set_live(long_chat, true);
+        no_ckpt.invalidate_live();
+        assert(!no_ckpt.live_valid() && no_ckpt.num_checkpoints() == 0);
+        auto m_empty = no_ckpt.match_and_prepare(next_turn, true, &snap_out);
+        assert(m_empty.kind == Cache::MatchKind::Miss);
     }
 
     // 4. Budget eviction keeps the earliest (system) checkpoint when evicting middle checkpoints.
