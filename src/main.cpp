@@ -7331,48 +7331,6 @@ static int run_qwen4_session(EngineT& engine,
             q4_abort_prefill_cleanup(engine, live_state);
             return 0;
         }
-        if (eats64 == nullptr && prefill_layer_slice == 0 && engine.can_resident_kv_stage_prefill() && !(vision && vision->context.active()) && !pc_snapshots_active) {
-            const int rs_n = use_mtp ? (n_prompt - pos - 1) : (n_prompt - pos);
-            const bool rs_want_lm = !use_mtp;
-            const bool rs_full_logits = rs_want_lm && (!dump_logits_path.empty() || (do_sample && !use_gpu_topk));
-            int rs_out_tok = 0;
-            const int rs_done = (rs_n > 0)
-                ? engine.forward_prefill_resident_stage(&prompt[pos], pos, rs_n, prefill_chunk,
-                                                        rs_want_lm ? &rs_out_tok : nullptr,
-                                                        /*compute_lm_head=*/rs_want_lm,
-                                                        rs_full_logits ? logits_host.data() : nullptr,
-                                                        /*compute_topk=*/rs_want_lm && use_gpu_topk,
-                                                        io.abort_probe, /*feed_mtp=*/use_mtp,
-                                                        /*allow_chunk_groups=*/true)
-                : 0;
-            if (rs_done > 0) pos += rs_done;
-            if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) {
-                q4_abort_prefill_cleanup(engine, live_state);
-                return 0;
-            }
-            if (rs_done > 0) {
-                if (pos < n_prompt) continue;
-                if (!dump_logits_path.empty()) {
-                    std::ofstream ofs(dump_logits_path, std::ios::binary);
-                    ofs.write(reinterpret_cast<const char*>(logits_host.data()), (size_t)vocab_size * sizeof(float));
-                }
-                if (io.thinking_budget && io.thinking_budget->must_force_close()) {
-                    first_tok = io.thinking_budget->apply_step(rs_out_tok);
-                    if (io.structured) io.structured->accept(first_tok);
-                } else {
-                    if (!do_sample) {
-                        first_tok = rs_out_tok;
-                    } else if (use_gpu_topk) {
-                        engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
-                        first_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
-                    } else {
-                        first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
-                    }
-                    if (io.thinking_budget) io.thinking_budget->on_token(first_tok);
-                }
-                break;
-            }
-        }
         if (eats64 == nullptr && prefill_layer_slice == 0 && engine.can_layer_major_prefill() && !(vision && vision->context.active()) && !pc_snapshots_active) {
             const int lm_n = use_mtp ? (n_prompt - pos - 1) : (n_prompt - pos);
             const bool lm_want_lm = !use_mtp;
@@ -7484,24 +7442,11 @@ static int run_qwen4_session(EngineT& engine,
                 sl.complete_slice(sp_slice);
             }
         } else {
-            int rs_chunk_done = 0;
-            if (eats64 == nullptr && prefill_layer_slice == 0 && engine.can_resident_kv_stage_prefill() &&
-                !(vision && vision->context.active()) && pc_snapshots_active && chunk > 16) {
-                rs_chunk_done = engine.forward_prefill_resident_stage(
-                    &prompt[pos], pos, chunk, chunk,
-                    is_last ? &out_tok : nullptr,
-                    /*compute_lm_head=*/is_last,
-                    need_full_logits ? logits_host.data() : nullptr,
-                    /*compute_topk=*/use_gpu_topk,
-                    io.abort_probe, /*feed_mtp=*/false, /*allow_chunk_groups=*/false);
-            }
-            if (rs_chunk_done != chunk) {
-                engine.forward_batch(&prompt[pos], positions_buf.data(), chunk,
-                                     is_last ? &out_tok : nullptr,
-                                     /*compute_lm_head=*/is_last,
-                                     need_full_logits ? logits_host.data() : nullptr,
-                                     /*is_verify=*/false, /*compute_topk=*/use_gpu_topk);
-            }
+            engine.forward_batch(&prompt[pos], positions_buf.data(), chunk,
+                                 is_last ? &out_tok : nullptr,
+                                 /*compute_lm_head=*/is_last,
+                                 need_full_logits ? logits_host.data() : nullptr,
+                                 /*is_verify=*/false, /*compute_topk=*/use_gpu_topk);
         }
         if (eats64 != nullptr) {
             if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {

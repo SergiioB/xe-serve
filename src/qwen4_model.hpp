@@ -1789,14 +1789,6 @@ public:
                                     const std::function<bool()>& should_abort = nullptr,
                                     bool feed_mtp = false,
                                     const std::function<bool(int)>& on_progress = {});
-    // Resident-expert kv-resident prefill; returns 0 when the path declines.
-    bool can_resident_kv_stage_prefill() const;
-    int forward_prefill_resident_stage(const int* tok_ids, int pos0, int n_tokens, int chunk_size,
-                                       int* out_next_token, bool compute_lm_head, float* dump_last_logits,
-                                       bool compute_topk = false,
-                                       const std::function<bool()>& should_abort = nullptr,
-                                       bool feed_mtp = false,
-                                       bool allow_chunk_groups = true);
 
     // Commit n_commit accepted tokens (1 <= n_commit <= M_verify) onto GDN S_state, GDN conv_ring, PLE ring, and token_history_!
     // defer (XE_ASYNC_COMMIT): a commit that replays its graph is left in flight; the next sync of the replay

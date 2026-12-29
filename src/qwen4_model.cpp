@@ -4,6 +4,7 @@
 #include "qwen4_model.hpp"
 #include "xe_host_cache.hpp"
 #include "env_num.hpp"
+#include "qwen4_kv_stage_cpu.hpp"
 #include "qwen4_kv_block_table.hpp"
 #include "host_util.hpp"
 #include "host_pin_budget.hpp"
@@ -18382,20 +18383,7 @@ void Qwen4Engine::kv_resident_resolve_selected(int ql, int M) {
         return -1;
     };
     auto pick_victim = [&]() -> int {
-        for (int s = 0; s < kv_res_slots_; ++s) {
-            if (!kv_res_meta_[(size_t)s].used) return s;
-        }
-        for (int n = 0; n < kv_res_slots_ * 2; ++n) {
-            const int s = kv_res_hand_;
-            kv_res_hand_ = (kv_res_hand_ + 1) % kv_res_slots_;
-            KvResCacheSlot& e = kv_res_meta_[(size_t)s];
-            if (e.ref) {
-                e.ref = 0;
-                continue;
-            }
-            return s;
-        }
-        return kv_res_hand_;
+        return q4_kv_clock_pick(kv_res_meta_.data(), kv_res_slots_, kv_res_hand_);
     };
 
     for (int s = 0; s < kv_res_slots_; ++s) kv_res_meta_[(size_t)s].ref = 0;
@@ -18448,7 +18436,7 @@ void Qwen4Engine::kv_resident_sparse_copy(int ql, int M, const int* sel, const i
         if (!zc_->pool->is_host_block(pid)) return;
         const int g = (int)(((size_t)tok & Q4KvBlockGeom::kBlockMask) / (size_t)std::max(1, ratio));
         if (g < 0 || g >= groups_per_block) return;
-        want_g[b * 4 + (size_t)(g >> 6)] |= (1ull << (g & 63));
+        q4_kv_stage_group_set(&want_g[b * 4], g);
     };
     auto mark_tail = [&](int p) {
         if (p < 0) return;
@@ -18506,20 +18494,10 @@ void Qwen4Engine::kv_resident_sparse_copy(int ql, int M, const int* sel, const i
         return -1;
     };
     auto pick_victim = [&]() -> int {
-        for (int s = 0; s < kv_res_slots_; ++s) {
-            if (!kv_res_meta_[(size_t)s].used) return s;
-        }
-        for (int n = 0; n < kv_res_slots_ * 2; ++n) {
-            const int s = kv_res_hand_;
-            kv_res_hand_ = (kv_res_hand_ + 1) % kv_res_slots_;
-            KvResCacheSlot& e = kv_res_meta_[(size_t)s];
-            if (e.ref) { e.ref = 0; continue; }
-            return s;
-        }
-        return kv_res_hand_;
+        return q4_kv_clock_pick(kv_res_meta_.data(), kv_res_slots_, kv_res_hand_);
     };
     auto group_on = [](const uint64_t* mask, int g) -> bool {
-        return (mask[g >> 6] >> (g & 63)) & 1ull;
+        return q4_kv_stage_group_on(mask, g);
     };
 
     for (int s = 0; s < kv_res_slots_; ++s) kv_res_meta_[(size_t)s].ref = 0;
@@ -18550,7 +18528,7 @@ void Qwen4Engine::kv_resident_sparse_copy(int ql, int M, const int* sel, const i
             if (!group_on(&want_g[(size_t)b * 4], g)) continue;
             if (group_on(kv_res_meta_[(size_t)s].groups, g)) continue;
             slices.push_back(Slice{s, (b << Q4KvBlockGeom::kBlockShift) + g * ratio, ratio});
-            kv_res_meta_[(size_t)s].groups[g >> 6] |= (1ull << (g & 63));
+            q4_kv_stage_group_set(kv_res_meta_[(size_t)s].groups, g);
         }
     }
     for (int tok : tail_tok) {
@@ -18585,8 +18563,6 @@ void Qwen4Engine::kv_resident_sparse_copy(int ql, int M, const int* sel, const i
         }
         auto* stage = static_cast<uint8_t*>(h_kv_sparse_stage_);
         size_t off = 0;
-        const size_t k_plane = (size_t)Q4KvBlockGeom::kBlockTokens * k_tok;
-        const size_t s_plane = (size_t)Q4KvBlockGeom::kBlockTokens * s_tok;
         for (int i = 0; i < nd; ++i) {
             const Slice& sl = slices[(size_t)i];
             const int b = sl.tok0 >> Q4KvBlockGeom::kBlockShift;
@@ -18595,10 +18571,7 @@ void Qwen4Engine::kv_resident_sparse_copy(int ql, int M, const int* sel, const i
             const size_t local = (size_t)(sl.tok0 & (int)Q4KvBlockGeom::kBlockMask);
             const size_t kb = (size_t)sl.ntok * k_tok;
             const size_t sb = (size_t)sl.ntok * s_tok;
-            std::memcpy(stage + off, host + local * k_tok, kb);
-            std::memcpy(stage + off + kb, host + k_plane + local * k_tok, kb);
-            std::memcpy(stage + off + 2 * kb, host + 2 * k_plane + local * s_tok, sb);
-            std::memcpy(stage + off + 2 * kb + sb, host + 2 * k_plane + s_plane + local * s_tok, sb);
+            q4_kv_stage_pack_slice(host, stage + off, hkv, (int)local, sl.ntok);
             h_kv_sparse_dst_[i] = (uint64_t)reinterpret_cast<uintptr_t>(slot_ptr(sl.slot));
             h_kv_sparse_tok0_[i] = sl.tok0 & (int)Q4KvBlockGeom::kBlockMask;
             h_kv_sparse_ntok_[i] = sl.ntok;
@@ -18820,8 +18793,6 @@ bool Qwen4Engine::kv_resident_sparse_gpu(int ql, int M) {
         }
         auto* stage = static_cast<uint8_t*>(h_kv_sparse_stage_);
         size_t off = 0;
-        const size_t k_plane = (size_t)Q4KvBlockGeom::kBlockTokens * k_tok;
-        const size_t s_plane = (size_t)Q4KvBlockGeom::kBlockTokens * s_tok;
         auto slot_ptr = [&](int s) -> uint8_t* {
             return static_cast<uint8_t*>(d_kv_res_cache_) + (size_t)s * kv_res_slot_bytes_;
         };
@@ -18834,10 +18805,7 @@ bool Qwen4Engine::kv_resident_sparse_gpu(int ql, int M) {
             const size_t local_tok = (size_t)(tok0 & (int)Q4KvBlockGeom::kBlockMask);
             const size_t kb = (size_t)ntok * k_tok;
             const size_t sb = (size_t)ntok * s_tok;
-            std::memcpy(stage + off, host + local_tok * k_tok, kb);
-            std::memcpy(stage + off + kb, host + k_plane + local_tok * k_tok, kb);
-            std::memcpy(stage + off + 2 * kb, host + 2 * k_plane + local_tok * s_tok, sb);
-            std::memcpy(stage + off + 2 * kb + sb, host + 2 * k_plane + s_plane + local_tok * s_tok, sb);
+            q4_kv_stage_pack_slice(host, stage + off, hkv, (int)local_tok, ntok);
             h_kv_sparse_dst_[i] = (uint64_t)reinterpret_cast<uintptr_t>(slot_ptr(h_kv_gpu_miss_slot_[i]));
             h_kv_sparse_tok0_[i] = (int)local_tok;
             h_kv_sparse_ntok_[i] = ntok;
@@ -18859,248 +18827,6 @@ bool Qwen4Engine::kv_resident_sparse_gpu(int ql, int M) {
         kv_sparse_logged_ = true;
     }
     return true;
-}
-
-bool Qwen4Engine::can_resident_kv_stage_prefill() const {
-    if (!kv_resident_stage_ || !kv_host_stream_ || moe_slots_ != 0) return false;
-    if (tp_size_ != 1 || pp_stage() || loop_.enabled) return false;
-    if (!zc_ || !zc_->pool) return false;
-    if (vision_ctx_.active()) return false;
-    if (!dflash_tap_slot_.empty() || l0_.ts_enabled_) return false;
-    if (layer_begin_ != 0 || layer_end_ != cfg_.num_layers) return false;
-    return true;
-}
-
-int Qwen4Engine::forward_prefill_resident_stage(const int* tok_ids, int pos0, int n_tokens, int chunk_size,
-                                                int* out_next_token, bool compute_lm_head, float* dump_last_logits,
-                                                bool compute_topk, const std::function<bool()>& should_abort,
-                                                bool feed_mtp, bool allow_chunk_groups) {
-    check_not_poisoned();
-    if (!can_resident_kv_stage_prefill() || tok_ids == nullptr || n_tokens <= 0) return 0;
-    if (pos0 < 0 || pos0 + n_tokens > max_seq_) throw std::runtime_error("Position exceeds max_seq");
-    if (chunk_size <= 0 || chunk_size > max_batch_) return 0;
-    step_decode_rows_ = q4_step_decode_rows(/*decode_step=*/false, max_decode_batch_);
-    if (chunk_size <= step_decode_rows_) return 0;
-
-    std::vector<int> cand_len;
-    for (int off = 0; off < n_tokens;) {
-        const int len = std::min(chunk_size, n_tokens - off);
-        if (len <= step_decode_rows_) break;
-        cand_len.push_back(len);
-        off += len;
-    }
-    if (cand_len.empty()) return 0;
-
-    const int n_qsa_probe_end = pos0 + n_tokens;
-    zc_prepare_slot_write(active_slot_, pos0, n_qsa_probe_end);
-    const size_t n_cold = zc_->pool->count_slot_host_blocks(active_slot_);
-    const size_t stage_bytes = n_cold * zc_->geom.pool_off();
-    if (stage_bytes > 0 && stage_bytes > kv_resident_free_bytes()) {
-        if (!kv_stage_fallback_logged_) {
-            std::fprintf(stderr, "[KV-Stage] prefill fallback: one-layer staging needs %.1f MiB, free %.1f MiB\n",
-                         (double)stage_bytes / 1048576.0, (double)kv_resident_free_bytes() / 1048576.0);
-            kv_stage_fallback_logged_ = true;
-        }
-        return 0;
-    }
-
-    const size_t hc_bytes_one = (size_t)chunk_size * (size_t)cfg_.hc_dim() * 2;
-    const size_t ple_bytes_one = (size_t)chunk_size * (size_t)cfg_.ple_embed_dim * 2;
-    const size_t pos_bytes_one = (size_t)chunk_size * sizeof(int);
-    const size_t h_bytes_one = (size_t)chunk_size * (size_t)cfg_.hc_dim() * 2;
-    int sc_cap = allow_chunk_groups ? (int)cand_len.size() : 1;
-    if (sc_cap < 1) sc_cap = 1;
-    const uint64_t free_b = kv_resident_free_bytes();
-    const uint64_t per = (uint64_t)hc_bytes_one + ple_bytes_one + pos_bytes_one + h_bytes_one;
-    int sc_fit = 1;
-    if (per > 0 && free_b > stage_bytes) {
-        sc_fit = (int)std::min<uint64_t>((uint64_t)sc_cap, (free_b - stage_bytes) / per);
-    }
-    if (sc_fit < 1) sc_fit = 1;
-    // The resident window must still cover a whole group so newly written blocks stay in VRAM until the group ends.
-    const int max_stream_toks = std::max(chunk_size, (kv_resident_blocks_ - 2) * (int)Q4KvBlockGeom::kBlockTokens);
-    while (sc_fit > 1 && sc_fit * chunk_size > max_stream_toks) --sc_fit;
-
-    ensure_prefill_slice_stash();
-    invalidate_prefill_prefetch();
-    eval_prefill_rows_ = 0;
-    ue_reset_forward();
-
-    struct GroupBuf {
-        void* hc = nullptr;
-        void* ple = nullptr;
-        void* pos = nullptr;
-        void* hpre = nullptr;
-        size_t hc_b = 0, ple_b = 0, pos_b = 0, h_b = 0;
-    };
-    std::vector<GroupBuf> group;
-    auto free_group = [&]() {
-        for (auto& g : group) {
-            if (g.hc) l0_.free_device(g.hc, g.hc_b);
-            if (g.ple) l0_.free_device(g.ple, g.ple_b);
-            if (g.pos) l0_.free_device(g.pos, g.pos_b);
-            if (g.hpre) l0_.free_device(g.hpre, g.h_b);
-        }
-        group.clear();
-    };
-
-    int done = 0;
-    int chunk_i = 0;
-    try {
-        while (chunk_i < (int)cand_len.size()) {
-            if (should_abort && should_abort()) break;
-            int sc = std::min(sc_fit, (int)cand_len.size() - chunk_i);
-            int group_toks = 0;
-            for (int c = 0; c < sc; ++c) group_toks += cand_len[(size_t)chunk_i + (size_t)c];
-            if (sc > 1) {
-                try {
-                    free_group();
-                    group.resize((size_t)sc);
-                    for (int c = 0; c < sc; ++c) {
-                        const int Mc = cand_len[(size_t)chunk_i + (size_t)c];
-                        auto& g = group[(size_t)c];
-                        g.hc_b = (size_t)Mc * (size_t)cfg_.hc_dim() * 2;
-                        g.ple_b = (size_t)Mc * (size_t)cfg_.ple_embed_dim * 2;
-                        g.pos_b = (size_t)Mc * sizeof(int);
-                        g.h_b = g.hc_b;
-                        g.hc = l0_.alloc_device(g.hc_b, 64);
-                        g.ple = l0_.alloc_device(g.ple_b, 64);
-                        g.pos = l0_.alloc_device(g.pos_b, 64);
-                        if (feed_mtp && cfg_.has_mtp && tp_rank_ == 0) g.hpre = l0_.alloc_device(g.h_b, 64);
-                    }
-                } catch (const std::exception&) {
-                    free_group();
-                    sc = 1;
-                    group_toks = cand_len[(size_t)chunk_i];
-                }
-            } else {
-                free_group();
-            }
-
-            const int group_pos0 = pos0 + done;
-            zc_prepare_slot_write(active_slot_, group_pos0, group_pos0 + group_toks);
-            ensure_slot_kv_capacity(active_slot_, group_pos0 + group_toks);
-
-            std::vector<int> c_off((size_t)sc, 0);
-            for (int c = 1; c < sc; ++c) c_off[(size_t)c] = c_off[(size_t)c - 1] + cand_len[(size_t)chunk_i + (size_t)c - 1];
-
-            auto save_chunk = [&](int c, int Mc) {
-                if (sc <= 1) return;
-                auto& g = group[(size_t)c];
-                l0_.d2d(g.hc, d_slice_hc_stash_, (size_t)Mc * (size_t)cfg_.hc_dim() * 2);
-                l0_.d2d(g.pos, d_slice_positions_, (size_t)Mc * sizeof(int));
-                if (cfg_.ple_layer_idx >= 0) l0_.d2d(g.ple, d_slice_ple_stash_, (size_t)Mc * (size_t)cfg_.ple_embed_dim * 2);
-            };
-            auto load_chunk = [&](int c, int Mc) {
-                if (sc <= 1) return;
-                auto& g = group[(size_t)c];
-                l0_.d2d(d_slice_hc_stash_, g.hc, (size_t)Mc * (size_t)cfg_.hc_dim() * 2);
-                l0_.d2d(d_slice_positions_, g.pos, (size_t)Mc * sizeof(int));
-                if (cfg_.ple_layer_idx >= 0) l0_.d2d(d_slice_ple_stash_, g.ple, (size_t)Mc * (size_t)cfg_.ple_embed_dim * 2);
-            };
-
-            for (int l = 0; l < cfg_.num_layers; ++l) {
-                if (l > 0 && should_abort && should_abort()) {
-                    kv_stage_hold_ = false;
-                    kv_resident_restore_attn_tbl();
-                    free_group();
-                    return done;
-                }
-                const auto& lw = layers_[(size_t)l];
-                int staged_ql = -1;
-                if (!lw.is_linear) {
-                    const int ql = zc_->qsa_idx_of_layer[(size_t)l];
-                    if (ql >= 0) staged_ql = ql;
-                }
-                // Hold the staged table across the group's chunks. launch_qsa stages only
-                // after the KV store, then leaves the rewrite in place until this layer ends.
-                kv_stage_hold_ = staged_ql >= 0;
-                for (int c = 0; c < sc; ++c) {
-                    const int Mc = cand_len[(size_t)chunk_i + (size_t)c];
-                    const int c_pos0 = group_pos0 + c_off[(size_t)c];
-                    const bool last_layer = (l + 1 == cfg_.num_layers);
-                    const bool this_chunk_finishes_call = (chunk_i + c == (int)cand_len.size() - 1);
-                    const bool lm_here = compute_lm_head && last_layer && this_chunk_finishes_call;
-                    if (sc == 1) {
-                        std::vector<int> positions((size_t)Mc);
-                        for (int i = 0; i < Mc; ++i) positions[(size_t)i] = c_pos0 + i;
-                        prefill_chunk_layer_slice(tok_ids + done + c_off[(size_t)c], positions.data(), Mc,
-                                                  l, l + 1,
-                                                  lm_here ? out_next_token : nullptr,
-                                                  lm_here,
-                                                  lm_here ? dump_last_logits : nullptr,
-                                                  compute_topk);
-                    } else if (l == 0) {
-                        std::vector<int> positions((size_t)Mc);
-                        for (int i = 0; i < Mc; ++i) positions[(size_t)i] = c_pos0 + i;
-                        gather_host_inputs(tok_ids + done + c_off[(size_t)c], c_pos0, Mc, /*commit_hist=*/true);
-                        slice_pos_host_ = positions;
-                        slice_M_ = Mc;
-                        const int bucket = depth_bucket(c_pos0 + Mc - 1);
-                        enqueue_step_body(Mc, bucket, /*compute_lm_head=*/false, /*is_verify=*/false,
-                                          compute_topk, /*replayable=*/false, 0, 1);
-                        l0_.sync();
-                    } else {
-                        load_chunk(c, Mc);
-                        slice_pos_host_.resize((size_t)Mc);
-                        for (int i = 0; i < Mc; ++i) slice_pos_host_[(size_t)i] = c_pos0 + i;
-                        slice_M_ = Mc;
-                        const int bucket = depth_bucket(c_pos0 + Mc - 1);
-                        enqueue_step_body(Mc, bucket, lm_here, /*is_verify=*/false,
-                                          compute_topk, /*replayable=*/false, l, l + 1);
-                        l0_.sync();
-                    }
-                    if (!last_layer) {
-                        // Non-final slices stash into the single slice arena. Keep a private copy when the group has several chunks.
-                        save_chunk(c, Mc);
-                    } else if (feed_mtp && cfg_.has_mtp && tp_rank_ == 0 && sc > 1 && group[(size_t)c].hpre) {
-                        l0_.d2d(group[(size_t)c].hpre, d_h_pre_mixer_, (size_t)Mc * (size_t)cfg_.hc_dim() * 2);
-                    }
-                    if (lm_here) {
-                        l0_.sync();
-                        if (out_next_token) out_next_token[0] = h_out_tok_[0];
-                        if (dump_last_logits != nullptr) {
-                            l0_.d2h(ensure_logits_d2h_stage((size_t)cfg_.vocab_size), d_logits_, (size_t)cfg_.vocab_size * sizeof(float));
-                            l0_.sync();
-                            std::memcpy(dump_last_logits, logits_d2h_stage_.get(), (size_t)cfg_.vocab_size * sizeof(float));
-                        }
-                        topk_ready_ = compute_topk;
-                    }
-                }
-                kv_stage_hold_ = false;
-                if (staged_ql >= 0) kv_resident_restore_attn_tbl();
-            }
-
-            if (feed_mtp && cfg_.has_mtp && tp_rank_ == 0) {
-                std::vector<int> c_pos((size_t)chunk_size);
-                for (int c = 0; c < sc; ++c) {
-                    const int Mc = cand_len[(size_t)chunk_i + (size_t)c];
-                    const int c_pos0 = group_pos0 + c_off[(size_t)c];
-                    if (sc > 1 && group[(size_t)c].hpre) {
-                        l0_.d2d(d_h_pre_mixer_, group[(size_t)c].hpre, (size_t)Mc * (size_t)cfg_.hc_dim() * 2);
-                    }
-                    for (int i = 0; i < Mc; ++i) c_pos[(size_t)i] = c_pos0 + i;
-                    mtp_forward(tok_ids + done + c_off[(size_t)c] + 1, c_pos.data(), Mc,
-                                /*from_target_h=*/true, nullptr, /*compute_lm_head=*/false, /*compute_topk=*/false);
-                }
-            }
-
-            l0_.sync();
-            done += group_toks;
-            chunk_i += sc;
-            imm_dirty_ = false;
-        }
-    } catch (...) {
-        kv_stage_hold_ = false;
-        kv_resident_restore_attn_tbl();
-        free_group();
-        recover_step_on_error(false);
-        throw;
-    }
-    free_group();
-    eval_prefill_rows_ = done;
-    ue_finish_forward(done > 0 ? cand_len.back() : 0, /*is_verify=*/false);
-    return done;
 }
 
 bool Qwen4Engine::can_layer_major_prefill() const {
