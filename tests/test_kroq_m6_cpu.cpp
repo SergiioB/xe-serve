@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 xe-serve contributors
 //
-// CPU Parity & Dual-Sentinel OOB Verification for Wave 2 Lane B (Moonshot M6 — KroQ 150+ tok/s fusions):
-//   1. VerifyXmxM2_16 (H_128 + k4/k3/k2, M=1,2,4,8,16, ldc/col_off/tail, row-invariance, XE_KROQ_NO_FUSE rollback)
-//   2. Quad-matrix M=1 decode (quad_dec_m1_k4/k3 + quad_splitk_h128_epilogue, ks=1 & ks>1, heterogeneous N)
-//   3. M=1 MoE single pre-rotation + shared-expert folding (moe_prerot_m1 + gateup_silu_sh + down_sh, w2d vs raw)
-//   4. Pillar 3B Fused Verify M<=16 MoE (verify_m16_gusu_{t512,t256}_{k4,k3}, M=1,2,4,8,16, nr<=8/9..16/17..32)
-//   Every test enforces dual-sentinel OOB guards (0xdead reference / 0xbabe candidate).
+// CPU Software Model, Tile-Decoder Bijection & C++ Route/Rollback Verification for Wave 2 Lane B (Moonshot M6):
+//   NOTE: This suite is compiled with XE_SAFETENSORS_CPU_ONLY and does NOT execute OpenCL GPU kernels.
+//         Actual GPU kernel parity and hardware dual-sentinel OOB proofs are run in tests/bench_kroq_m6_gpu.cpp
+//         and tests/xe_exact_parity_harness.py.
+//   1. CPU model: VerifyXmxM2_16 natural-lane tile decoder bijection (k4/k3/k2) & M={1,2,3,5,7,8,13,16} model bounds
+//   2. CPU model: Quad-matrix M=1 interleaved split-K schedule (my_k0=ks_wg*4, ks_step=4*k_splits, sg_k tree reduce)
+//   3. C++ repack + CPU model: xefitq_v4_moe_repack_w2d_inplace bijection + M=1 MoE prerot/shared-fold schedule
+//   4. CPU model: Pillar 3B 16-row-chunked verify_m16_gusu schedule (t512/t256, nr={1,2,3,5,7,8,13,16,20})
+//   5. C++ routing: select_xefitq_v4_route default-ON M6 verify routes & XE_KROQ_NO_FUSE=1 rollback
 
 #include "prefill_precision.hpp"
 #include "xefitq_v4_dispatch.hpp"
@@ -457,10 +460,10 @@ void test_verify_xmx_m2_16_parity_and_oob() {
         for (int k = 0; k < 16; ++k)
             for (int n = 0; n < 16; ++n)
                 if (ref[k][n] != nat[k][n]) ok = false;
-        check(ok, "VerifyXmxM2_16 natural-lane tile decoder matches reference 0-ULP");
+        check(ok, "CPU model: VerifyXmxM2_16 natural-lane tile decoder matches canonical reference");
     }
 
-    // 1b. Sweep M in {1,2,4,8,16}, k in {4,3,2}, apply_h128 in {0,1}, aligned + non-128-multiple tail, ldc/col_off.
+    // 1b. Sweep M in {1,2,3,5,7,8,13,16}, k in {4,3,2}, apply_h128 in {0,1}, aligned + non-128-multiple tail, ldc/col_off.
     struct Shape { int N_pad, N_out, ldc, col_off, apply_h128; };
     const std::vector<Shape> shapes = {
         {128, 128, 128, 0,  1},
@@ -481,7 +484,7 @@ void test_verify_xmx_m2_16_parity_and_oob() {
             for (auto& s : svh) s = xefitq_v4_f32_to_fp16_rne(0.25f + 0.5f * std::fabs(rng_f32(rng)));
             const float g_scale = 0.75f;
 
-            // Fixed 16-row input pool so we can verify cross-M row invariance across M=1,2,4,8,16!
+            // Fixed 16-row input pool to verify CPU model cross-M row invariance across M={1,2,3,5,7,8,13,16}.
             std::vector<int8_t> a8_all(16u * K);
             std::vector<float> sx_all(16u);
             for (auto& v : a8_all) v = static_cast<int8_t>(static_cast<int>(rng_next(rng) % 255u) - 127);
@@ -498,7 +501,7 @@ void test_verify_xmx_m2_16_parity_and_oob() {
                             one.data() + sh.col_off, static_cast<size_t>(sh.N_out) * 2u);
             }
 
-            for (int M : {1, 2, 4, 8, 16}) {
+            for (int M : {1, 2, 3, 5, 7, 8, 13, 16}) {
                 const size_t total_elems = static_cast<size_t>(M + 2 * kGuardRows) * sh.ldc;
                 std::vector<uint16_t> ref_buf(total_elems, kSentRef);
                 std::vector<uint16_t> got_buf(total_elems, kSentGot);
@@ -530,16 +533,19 @@ void test_verify_xmx_m2_16_parity_and_oob() {
                         }
                     }
                 }
-                check(exact_ok, "VerifyXmxM2_16 0-ULP parity vs reference");
-                check(sent_ok, "VerifyXmxM2_16 dual-sentinel (0xdead/0xbabe) OOB intact");
-                check(inv_ok, "VerifyXmxM2_16 bit-exact row invariance across M=1,2,4,8,16");
+                check(exact_ok, "CPU model: VerifyXmxM2_16 nat-decoder matches canonical decoder");
+                check(sent_ok, "CPU model: VerifyXmxM2_16 software sentinel bounds intact");
+                check(inv_ok, "CPU model: VerifyXmxM2_16 row invariance across M={1,2,3,5,7,8,13,16}");
             }
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Test 2: Quad-matrix M=1 decode + fused quad_splitk_h128_epilogue
+// Test 2: CPU model — Quad-matrix M=1 interleaved split-K + fused epilogue
+// Mirrors kernels/xefitq_v4_decode.cl interleaved split-K schedule:
+//   my_k0 = ks_wg * 4, ks_step = k_splits * 4, k_blk = my_k0 + j * ks_step + sg_k
+//   and 4-slice sg_k tree reduction: (s0 + s1) + (s2 + s3).
 // ---------------------------------------------------------------------------
 void prerot_m1_cpu(const uint16_t* x_bf16, const uint16_t* suh, int use_suh, int h_in, int K,
                    std::vector<float>& out_x_f16) {
@@ -565,35 +571,54 @@ void prerot_m1_cpu(const uint16_t* x_bf16, const uint16_t* suh, int use_suh, int
     }
 }
 
-void dec_m1_single_cpu(
+void dec_m1_single_interleaved_cpu(
     const uint16_t* payload, const uint16_t* svh_f16, const float* x_rot_f16,
     uint16_t* dst_bf16, int K, int N_pad, int N_out, int k_bits, int h_out, float g_scale, int k_splits) {
     const int n16 = k_bits * 16;
     const int tiles_n = N_pad >> 4;
-    const int n_kblk = K >> 7;
+    const int n_kblk = (K + 127) >> 7;
+    const int ks_step = k_splits * 4;
     std::vector<float> partial(static_cast<size_t>(k_splits) * N_pad, 0.0f);
 
-    for (int ks = 0; ks < k_splits; ++ks) {
-        const int b_start = (ks * n_kblk) / k_splits;
-        const int b_end = ((ks + 1) * n_kblk) / k_splits;
+    // Exact GPU interleaved split-K schedule (decode.cl:1091-1109, 2578-2596).
+    std::vector<int> kblk_visits(static_cast<size_t>(n_kblk), 0);
+    for (int ks_wg = 0; ks_wg < k_splits; ++ks_wg) {
+        const int my_k0 = ks_wg * 4;
+        const int n_j = (n_kblk > my_k0) ? (((n_kblk - my_k0) + ks_step - 1) / ks_step) : 0;
+        for (int j = 0; j < n_j; ++j) {
+            for (int sg_k = 0; sg_k < 4; ++sg_k) {
+                const int k_blk = my_k0 + j * ks_step + sg_k;
+                if (k_blk < n_kblk) kblk_visits[static_cast<size_t>(k_blk)]++;
+            }
+        }
         for (int tn = 0; tn < tiles_n; ++tn) {
-            float acc[16] = {};
-            for (int blk = b_start; blk < b_end; ++blk) {
-                for (int sub = 0; sub < 8; ++sub) {
-                    const int kt = blk * 8 + sub;
-                    float w[16][16];
-                    decode_tile_fold3_raw(payload + (static_cast<size_t>(kt) * tiles_n + tn) * n16, k_bits, w);
-                    for (int k = 0; k < 16; ++k) {
-                        const float xv = x_rot_f16[kt * 16 + k];
-                        for (int n = 0; n < 16; ++n) acc[n] += xv * w[k][n];
+            float acc_sgk[4][16] = {};
+            for (int j = 0; j < n_j; ++j) {
+                for (int sg_k = 0; sg_k < 4; ++sg_k) {
+                    const int k_blk = my_k0 + j * ks_step + sg_k;
+                    if (k_blk >= n_kblk) continue;
+                    for (int sub = 0; sub < 8; ++sub) {
+                        const int kt = k_blk * 8 + sub;
+                        float w[16][16];
+                        decode_tile_fold3_raw(payload + (static_cast<size_t>(kt) * tiles_n + tn) * n16, k_bits, w);
+                        for (int k = 0; k < 16; ++k) {
+                            const float xv = x_rot_f16[kt * 16 + k];
+                            for (int n = 0; n < 16; ++n) acc_sgk[sg_k][n] += xv * w[k][n];
+                        }
                     }
                 }
             }
             for (int n = 0; n < 16; ++n) {
-                partial[static_cast<size_t>(ks) * N_pad + tn * 16 + n] = acc[n];
+                partial[static_cast<size_t>(ks_wg) * N_pad + tn * 16 + n] =
+                    (acc_sgk[0][n] + acc_sgk[1][n]) + (acc_sgk[2][n] + acc_sgk[3][n]);
             }
         }
     }
+    bool part_exact = true;
+    for (int v : kblk_visits) {
+        if (v != 1) part_exact = false;
+    }
+    check(part_exact, "CPU model: interleaved split-K schedule visits every K-block exactly once");
 
     for (int blk = 0; blk < ((N_pad + 127) >> 7); ++blk) {
         float row[128] = {};
@@ -601,7 +626,7 @@ void dec_m1_single_cpu(
             const int gn = blk * 128 + c;
             if (gn >= N_pad) continue;
             float s = 0.0f;
-            for (int ks = 0; ks < k_splits; ++ks) s += partial[static_cast<size_t>(ks) * N_pad + gn];
+            for (int ks_wg = 0; ks_wg < k_splits; ++ks_wg) s += partial[static_cast<size_t>(ks_wg) * N_pad + gn];
             row[c] = s;
         }
         if (h_out == 2) fwht128_inplace(row);
@@ -623,7 +648,7 @@ void dec_m1_single_cpu(
 
 void test_quad_dec_m1_and_splitk_epilogue() {
     uint64_t rng = 0xAABBCCDD11223344ULL;
-    const int K = 256;
+    const int K = 2048; // 16 K-blocks of 128 -> exercises multi-wave interleaved split-K (n_j >= 2).
     const std::array<int, 4> n_pads = {256, 128, 128, 128};
     const std::array<int, 4> n_outs = {240, 128, 96, 128};
     constexpr int kPadGuard = 16;
@@ -638,7 +663,7 @@ void test_quad_dec_m1_and_splitk_epilogue() {
     for (int k_bits : {4, 3}) {
         const int n16 = k_bits * 16;
         for (int h_out : {0, 2}) {
-            for (int ks : {1, 2}) {
+            for (int ks : {1, 2, 3, 4}) {
                 std::array<std::vector<uint16_t>, 4> payloads, svhs;
                 std::array<float, 4> g_scales = {0.8f, 1.0f, 0.5f, 1.25f};
                 for (int p = 0; p < 4; ++p) {
@@ -650,55 +675,72 @@ void test_quad_dec_m1_and_splitk_epilogue() {
                 std::vector<float> x_rot;
                 prerot_m1_cpu(x_bf16.data(), suh_f16.data(), 2, 2, K, x_rot);
 
-                // Reference: 4 independent single-matrix decodes with sentinel guards.
+                // Reference CPU model: 4 independent solo interleaved split-K decodes.
                 std::array<std::vector<uint16_t>, 4> ref_out, got_out;
                 for (int p = 0; p < 4; ++p) {
                     const int eff_out = (h_out == 2) ? n_pads[p] : n_outs[p];
                     ref_out[p].assign(static_cast<size_t>(eff_out + 2 * kPadGuard), kSentRef);
                     got_out[p].assign(static_cast<size_t>(eff_out + 2 * kPadGuard), kSentGot);
-                    dec_m1_single_cpu(payloads[p].data(), svhs[p].data(), x_rot.data(),
-                                      ref_out[p].data() + kPadGuard, K, n_pads[p], eff_out,
-                                      k_bits, h_out, g_scales[p], ks);
+                    dec_m1_single_interleaved_cpu(payloads[p].data(), svhs[p].data(), x_rot.data(),
+                                                  ref_out[p].data() + kPadGuard, K, n_pads[p], eff_out,
+                                                  k_bits, h_out, g_scales[p], ks);
                 }
 
-                // Candidate: quad_dec_m1_{k4,k3} dispatches 4 parts sharing one x_rot read + fused quad epilogue.
-                const int max_blocks = (256 + 127) >> 7;
+                // Candidate CPU model: packed 1D quad dispatch (V4_QUAD_PACKED_SELECT) + interleaved split-K.
+                std::array<int, 4> tiles_p{};
+                std::array<int, 4> ks_p = {ks, ks, ks, ks};
+                int total_wgs = 0;
+                for (int p = 0; p < 4; ++p) {
+                    tiles_p[p] = n_pads[p] >> 7;
+                    total_wgs += tiles_p[p] * ks_p[p];
+                }
+                const int w_a = tiles_p[0] * ks_p[0];
+                const int w_b = tiles_p[1] * ks_p[1];
+                const int w_c = tiles_p[2] * ks_p[2];
+
                 std::array<std::vector<float>, 4> partials;
-                for (int p = 0; p < 4; ++p) partials[p].assign(static_cast<size_t>(ks) * n_pads[p], 0.0f);
-                const int n_kblk = K >> 7;
-                for (int blk = 0; blk < max_blocks; ++blk) {
-                    for (int s = 0; s < ks; ++s) {
-                        const int b0 = (s * n_kblk) / ks;
-                        const int b1 = ((s + 1) * n_kblk) / ks;
-                        for (int p = 0; p < 4; ++p) {
-                            const int n0 = blk * 128;
-                            if (n0 >= n_pads[p]) continue;
-                            const int tiles_n = n_pads[p] >> 4;
-                            for (int sg_n = 0; sg_n < 8; ++sg_n) {
-                                const int tn = (n0 >> 4) + sg_n;
-                                if (tn >= tiles_n) continue;
-                                float acc[16] = {};
-                                for (int kb = b0; kb < b1; ++kb) {
-                                    for (int sub = 0; sub < 8; ++sub) {
-                                        const int kt = kb * 8 + sub;
-                                        float w[16][16];
-                                        decode_tile_fold3_raw(
-                                            payloads[p].data() + (static_cast<size_t>(kt) * tiles_n + tn) * n16,
-                                            k_bits, w);
-                                        for (int k = 0; k < 16; ++k) {
-                                            const float xv = x_rot[kt * 16 + k];
-                                            for (int n = 0; n < 16; ++n) acc[n] += xv * w[k][n];
-                                        }
+                for (int p = 0; p < 4; ++p) partials[p].assign(static_cast<size_t>(ks_p[p]) * n_pads[p], 0.0f);
+                const int n_kblk = (K + 127) >> 7;
+
+                for (int wg = 0; wg < total_wgs; ++wg) {
+                    const int p = (wg < w_a) ? 0 : ((wg < w_a + w_b) ? 1 : ((wg < w_a + w_b + w_c) ? 2 : 3));
+                    const int loc = (p == 0) ? wg : ((p == 1) ? (wg - w_a) : ((p == 2) ? (wg - w_a - w_b) : (wg - w_a - w_b - w_c)));
+                    const int ks_wg = loc / tiles_p[p];
+                    const int local_gid = loc - ks_wg * tiles_p[p];
+                    const int n0 = local_gid * 128;
+                    const int tiles_n = n_pads[p] >> 4;
+                    const int ks_step = ks_p[p] * 4;
+                    const int my_k0 = ks_wg * 4;
+                    const int n_j = (n_kblk > my_k0) ? (((n_kblk - my_k0) + ks_step - 1) / ks_step) : 0;
+
+                    for (int sg_n = 0; sg_n < 8; ++sg_n) {
+                        const int tn = (n0 >> 4) + sg_n;
+                        if (tn >= tiles_n) continue;
+                        float acc_sgk[4][16] = {};
+                        for (int j = 0; j < n_j; ++j) {
+                            for (int sg_k = 0; sg_k < 4; ++sg_k) {
+                                const int k_blk = my_k0 + j * ks_step + sg_k;
+                                if (k_blk >= n_kblk) continue;
+                                for (int sub = 0; sub < 8; ++sub) {
+                                    const int kt = k_blk * 8 + sub;
+                                    float w[16][16];
+                                    decode_tile_fold3_raw(
+                                        payloads[p].data() + (static_cast<size_t>(kt) * tiles_n + tn) * n16,
+                                        k_bits, w);
+                                    for (int k = 0; k < 16; ++k) {
+                                        const float xv = x_rot[kt * 16 + k];
+                                        for (int n = 0; n < 16; ++n) acc_sgk[sg_k][n] += xv * w[k][n];
                                     }
-                                }
-                                for (int n = 0; n < 16; ++n) {
-                                    partials[p][static_cast<size_t>(s) * n_pads[p] + tn * 16 + n] = acc[n];
                                 }
                             }
                         }
+                        for (int n = 0; n < 16; ++n) {
+                            partials[p][static_cast<size_t>(ks_wg) * n_pads[p] + tn * 16 + n] =
+                                (acc_sgk[0][n] + acc_sgk[1][n]) + (acc_sgk[2][n] + acc_sgk[3][n]);
+                        }
                     }
                 }
-                // Fused quad_splitk_h128_epilogue across all 4 outputs in 1 launch (gz in 0..3).
+                // Fused quad_splitk_h128_epilogue CPU model across all 4 outputs in 1 packed 1D grid.
                 for (int p = 0; p < 4; ++p) {
                     const int eff_out = (h_out == 2) ? n_pads[p] : n_outs[p];
                     for (int blk = 0; blk < ((n_pads[p] + 127) >> 7); ++blk) {
@@ -706,7 +748,7 @@ void test_quad_dec_m1_and_splitk_epilogue() {
                         for (int c = 0; c < 128; ++c) {
                             const int gn = blk * 128 + c;
                             float sum = 0.0f;
-                            for (int s = 0; s < ks; ++s) sum += partials[p][static_cast<size_t>(s) * n_pads[p] + gn];
+                            for (int s = 0; s < ks_p[p]; ++s) sum += partials[p][static_cast<size_t>(s) * n_pads[p] + gn];
                             row[c] = sum;
                         }
                         if (h_out == 2) fwht128_inplace(row);
@@ -732,8 +774,8 @@ void test_quad_dec_m1_and_splitk_epilogue() {
                         }
                     }
                 }
-                check(eq_ok, "Quad M1 decode + splitk epilogue 0-ULP parity vs 4 single decodes");
-                check(sent_ok, "Quad M1 decode dual-sentinel (0xdead/0xbabe) OOB intact");
+                check(eq_ok, "CPU model: Quad M1 packed interleaved split-K matches 4 solo models");
+                check(sent_ok, "CPU model: Quad M1 software sentinel bounds intact");
             }
         }
     }
@@ -768,7 +810,7 @@ void test_moe_m1_prerot_and_shared_fold() {
                         if (f32_bits(tr[k][n]) != f32_bits(tw[k][n])) match = false;
             }
         }
-        check(match, "MoE w2d repack exact 0-ULP bijection vs canonical raw layout (k4/k3)");
+        check(match, "C++ repack: xefitq_v4_moe_repack_w2d_inplace exact 0-ULP bijection vs canonical raw layout (k4/k3)");
     }
 
     // 3b. End-to-end M=1 MoE folded shared expert (has_sh=1 & has_sh=0, share_gu_suh=true & false).
@@ -942,15 +984,15 @@ void test_moe_m1_prerot_and_shared_fold() {
                 if (live) { if (ref_sh_out[i] != got_sh_out[i]) ok_sh = false; }
                 else      { if (ref_sh_out[i] != kSentRef || got_sh_out[i] != kSentGot) ok_sent = false; }
             }
-            check(ok_exp, "M=1 MoE prerot + folded routed experts 0-ULP parity");
-            check(ok_sh, "M=1 MoE folded shared expert (raw layout + FP16 suh) 0-ULP parity");
-            check(ok_sent, "M=1 MoE folded dual-sentinel (0xdead/0xbabe) OOB intact");
+            check(ok_exp, "CPU model: M=1 MoE prerot + folded routed experts matches unfused model");
+            check(ok_sh, "CPU model: M=1 MoE folded shared expert (raw layout + FP16 suh) matches unfused model");
+            check(ok_sent, "CPU model: M=1 MoE folded software sentinel bounds intact");
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Test 4: Pillar 3B Fused Verify M<=16 MoE (verify_m16_gusu_{t512,t256}_{k4,k3})
+// Test 4: CPU Model — Pillar 3B Fused Verify M<=16 MoE (verify_m16_gusu_{t512,t256}_{k4,k3})
 // ---------------------------------------------------------------------------
 void test_pillar3b_verify_m16_gusu() {
     uint64_t rng = 0xCAFE1234DEADBEEFULL;
@@ -972,8 +1014,8 @@ void test_pillar3b_verify_m16_gusu() {
                 suh_d[i] = f32_to_bf16_rne((rng_next(rng) & 1u) ? 1.0f : -1.0f);
             }
 
-            // Test M=1,2,4,8,16 plus nr=20 (multi-chunk 16+4 inside a single 32-row bucket tile).
-            for (int nr : {1, 2, 4, 8, 16, 20}) {
+            // Sweep odd/even M in {1,2,3,5,7,8,13,16} plus nr=20 (multi-chunk 16+4 inside a 32-row bucket tile).
+            for (int nr : {1, 2, 3, 5, 7, 8, 13, 16, 20}) {
                 std::vector<int8_t> a8_g(static_cast<size_t>(nr) * K), a8_u(static_cast<size_t>(nr) * K);
                 std::vector<float> sx_g(static_cast<size_t>(nr)), sx_u(static_cast<size_t>(nr));
                 for (auto& v : a8_g) v = static_cast<int8_t>(static_cast<int>(rng_next(rng) % 255u) - 127);
@@ -1065,11 +1107,72 @@ void test_pillar3b_verify_m16_gusu() {
                         }
                     }
                 }
-                check(eq_ok, "Pillar 3B verify_m16_gusu 0-ULP parity vs 2-step grp_xmx_m32+silu_actq");
-                check(sent_ok, "Pillar 3B verify_m16_gusu dual-sentinel OOB intact");
+                check(eq_ok, "CPU model: Pillar 3B 16-row-chunked verify_m16_gusu matches 2-step model");
+                check(sent_ok, "CPU model: Pillar 3B verify_m16_gusu software sentinel bounds intact");
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Production C++ Route Selection & XE_KROQ_NO_FUSE=1 Rollback
+// ---------------------------------------------------------------------------
+void test_m6_route_selection_and_rollback() {
+    auto make_hdr = [](uint32_t n16, bool h128_out, uint32_t n_out, uint32_t n_pad) {
+        XeFitqV4Header h{};
+        h.magic = kKroqMagicKrq1;
+        h.state_bits = 16u;
+        h.n16 = n16;
+        h.mask16 = 0u;
+        h.n_out = n_out;
+        h.n_pad = n_pad;
+        h.k_in = 2048u;
+        h.k_pad = 2048u;
+        h.flags = h128_out ? kXeFitqV4FlagUseH128Out : 0u;
+        return h;
+    };
+
+    XeFitqV4EnvFlags def_env{};
+    XeFitqV4EnvFlags no_fuse_env{};
+    no_fuse_env.no_fuse = true;
+    XeFitqV4EnvFlags no_verify_env{};
+    no_verify_env.no_verify_xmx = true;
+
+    // 5a. Default-ON M6 routes: H_128 + k4/k3/k2 and plain k3 route to VerifyXmxM2_16 for M in [2,16].
+    for (uint32_t n16 : {64u, 48u, 32u}) {
+        const XeFitqV4Header h_h128 = make_hdr(n16, true, 512u, 512u);
+        const XeFitqV4Header h_plain = make_hdr(n16, false, 512u, 512u);
+        check(select_xefitq_v4_route(1, h_h128, Exl3PrefillDtype::Int8, false, def_env) == XeFitqV4Route::DecodeM1,
+              "C++ routing: M=1 always selects DecodeM1");
+        for (int m : {2, 3, 5, 7, 13, 16}) {
+            check(select_xefitq_v4_route(m, h_h128, Exl3PrefillDtype::Int8, false, def_env) == XeFitqV4Route::VerifyXmxM2_16,
+                  "C++ routing: default-ON H128 k4/k3/k2 M in [2,16] selects VerifyXmxM2_16");
+            check(select_xefitq_v4_route(m, h_plain, Exl3PrefillDtype::Int8, false, def_env) == XeFitqV4Route::VerifyXmxM2_16,
+                  "C++ routing: default-ON plain k4/k3/k2 M in [2,16] selects VerifyXmxM2_16");
+            // XE_KROQ_NO_FUSE=1 disables M6 verify extensions (H_128 k4/k3/k2 and plain k3), falling back to DirectRegBatchXmx.
+            check(select_xefitq_v4_route(m, h_h128, Exl3PrefillDtype::Int8, false, no_fuse_env) == XeFitqV4Route::DirectRegBatchXmx,
+                  "C++ routing: XE_KROQ_NO_FUSE=1 rolls back H128 verify to DirectRegBatchXmx");
+            const XeFitqV4Route expected_plain_nf = (n16 == 48u) ? XeFitqV4Route::DirectRegBatchXmx : XeFitqV4Route::VerifyXmxM2_16;
+            check(select_xefitq_v4_route(m, h_plain, Exl3PrefillDtype::Int8, false, no_fuse_env) == expected_plain_nf,
+                  "C++ routing: XE_KROQ_NO_FUSE=1 rolls back plain k3 verify while preserving legacy plain k4/k2");
+            // XE_KROQ_NO_VERIFY_XMX=1 disables VerifyXmxM2_16 completely.
+            check(select_xefitq_v4_route(m, h_plain, Exl3PrefillDtype::Int8, false, no_verify_env) == XeFitqV4Route::DirectRegBatchXmx,
+                  "C++ routing: XE_KROQ_NO_VERIFY_XMX=1 disables VerifyXmxM2_16");
+        }
+        // M > 16 never enters VerifyXmxM2_16.
+        for (int m : {17, 32}) {
+            check(select_xefitq_v4_route(m, h_h128, Exl3PrefillDtype::Int8, false, def_env) == XeFitqV4Route::DirectRegBatchXmx,
+                  "C++ routing: M in [17,32] selects DirectRegBatchXmx (not VerifyXmxM2_16)");
+        }
+    }
+
+    // 5b. Fail-closed guard: unaligned H_128 (n_pad % 128 != 0) or tail (n_out != n_pad) never enters VerifyXmxM2_16.
+    const XeFitqV4Header h_unaligned = make_hdr(64u, true, 192u, 192u);
+    check(select_xefitq_v4_route(8, h_unaligned, Exl3PrefillDtype::Int8, false, def_env) == XeFitqV4Route::L2StripS8S8,
+          "C++ routing: fail-closed unaligned H128 (n_pad%128!=0) falls back to L2StripS8S8");
+    const XeFitqV4Header h_tail = make_hdr(64u, true, 500u, 512u);
+    check(select_xefitq_v4_route(8, h_tail, Exl3PrefillDtype::Int8, false, def_env) == XeFitqV4Route::DirectRegBatchXmx,
+          "C++ routing: fail-closed tail (n_out!=n_pad) bypasses VerifyXmxM2_16");
 }
 
 } // namespace
@@ -1079,11 +1182,13 @@ int main() {
     test_quad_dec_m1_and_splitk_epilogue();
     test_moe_m1_prerot_and_shared_fold();
     test_pillar3b_verify_m16_gusu();
+    test_m6_route_selection_and_rollback();
 
     if (g_fail != 0) {
         std::fprintf(stderr, "test_kroq_m6_cpu: %d failure(s), %d passed\n", g_fail, g_pass);
         return 1;
     }
-    std::printf("test_kroq_m6_cpu: ALL PASS (%d checks)\n", g_pass);
+    std::printf("test_kroq_m6_cpu: ALL PASS (%d CPU model/decoder/routing checks; GPU kernel parity requires bench_kroq_m6_gpu)\n",
+                g_pass);
     return 0;
 }
