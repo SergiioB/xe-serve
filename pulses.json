@@ -2,6 +2,30 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "pr:577",
+      "source": "pr",
+      "agent": "@Danmoreng",
+      "author": "Danmoreng",
+      "topic": "feat(nemochonk): enable single-GPU DFlash2 prefix caching",
+      "branch": "feat/nemochonk-dflash2-prefix-cache",
+      "pr": 577,
+      "url": "https://github.com/SergiioB/xe-serve/pull/577",
+      "sha": "6125fb95d24946fc03d243a8a79cd562af0bb8be",
+      "areas": [
+        "src/nc_dflash.hpp",
+        "src/nc_dflash_prefix.hpp",
+        "src/nemochonk_model.cpp",
+        "src/nemochonk_model.hpp",
+        "tests/check_nemochonk_dflash_prefix_gpu.cpp",
+        "tests/test_nc_dflash_prefix_cpu.cpp"
+      ],
+      "commits": 0,
+      "note": "PR #577 synchronize",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T14:37:33Z",
+      "expires_at": "2026-12-30T14:39:33Z"
+    },
+    {
       "key": "pr:569",
       "source": "pr",
       "agent": "@riceharvest",
