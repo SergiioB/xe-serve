@@ -2,27 +2,30 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:648",
+      "key": "pr:511",
       "source": "pr",
-      "agent": "@tuhochi",
-      "author": "tuhochi",
-      "topic": "fix(nemochonk): reject orphan [ARGS] before a declared Mistral tool name",
-      "branch": "fix/nemochonk-orphan-args",
-      "pr": 648,
-      "url": "https://github.com/SergiioB/xe-serve/pull/648",
-      "sha": "da3a75dd48f14d71b7f1b42e496b46afe3cc98c6",
+      "agent": "@hotschmoe",
+      "author": "hotschmoe",
+      "topic": "feat(spec): host-RAM hybrid n-gram pool, lossless tree branch fusion, and wave-capped C=8 copy",
+      "branch": "pr-wave3-ram-ngram-tree-fusion",
+      "pr": 511,
+      "url": "https://github.com/SergiioB/xe-serve/pull/511",
+      "sha": "072d6a6c2e05ce43d3ea8071e5317b8bb04eb5e8",
       "areas": [
-        "src/mistral_tool_constraint.hpp",
-        "src/nemochonk_slot_rows.hpp",
-        "src/structured_output.cpp",
-        "tests/test_mistral_tool_constraint_cpu.cpp",
-        "tests/test_nemochonk_slot_rows_cpu.cpp"
+        "src/muse_batch.hpp",
+        "src/muse_batch_single_turbo.hpp",
+        "src/muse_batch_state.hpp",
+        "src/muse_glimmer_model.cpp",
+        "src/muse_spec_policy.hpp",
+        "src/muse_tree_spec.hpp",
+        "src/xe_ram_ngram.hpp",
+        "tests/test_xe_ram_ngram_cpu.cpp"
       ],
       "commits": 0,
-      "note": "PR #648 opened",
+      "note": "PR #511 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T20:59:43Z",
-      "expires_at": "2026-12-30T21:01:43Z"
+      "updated_at": "2026-12-30T21:02:23Z",
+      "expires_at": "2026-12-30T21:04:23Z"
     }
   ]
 }
