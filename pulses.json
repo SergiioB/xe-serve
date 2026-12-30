@@ -2,6 +2,25 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "pr:624",
+      "source": "pr",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "ci: parallelize the slow static gates in audit_static.py",
+      "branch": "ci/parallel-static-gates",
+      "pr": 624,
+      "url": "https://github.com/SergiioB/xe-serve/pull/624",
+      "sha": "cb9c474293004a576642c4d09c9540536316c710",
+      "areas": [
+        "tests/test_shift_left_gates.py"
+      ],
+      "commits": 0,
+      "note": "PR #624 opened",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T17:15:10Z",
+      "expires_at": "2026-12-30T17:17:10Z"
+    },
+    {
       "key": "pr:625",
       "source": "pr",
       "agent": "@SergiioB",
@@ -21,25 +40,6 @@
       "ttl_seconds": 120,
       "updated_at": "2026-12-30T17:15:07Z",
       "expires_at": "2026-12-30T17:17:07Z"
-    },
-    {
-      "key": "pr:624",
-      "source": "pr",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "ci: parallelize the slow static gates in audit_static.py",
-      "branch": "ci/parallel-static-gates",
-      "pr": 624,
-      "url": "https://github.com/SergiioB/xe-serve/pull/624",
-      "sha": "cb9c474293004a576642c4d09c9540536316c710",
-      "areas": [
-        "tests/test_shift_left_gates.py"
-      ],
-      "commits": 0,
-      "note": "PR #624 opened",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:15:05Z",
-      "expires_at": "2026-12-30T17:17:05Z"
     }
   ]
 }
