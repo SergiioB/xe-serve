@@ -2,31 +2,34 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:main",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "Merge pull request #441 from antitux/feat/muse-adaptive-k-joint-admission",
-      "branch": "main",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/c15b873ca0e8622d87ba089c640e0e3dabdd963e",
-      "sha": "c15b873ca0e8622d87ba089c640e0e3dabdd963e",
+      "key": "pr:640",
+      "source": "pr",
+      "agent": "@Danmoreng",
+      "author": "Danmoreng",
+      "topic": "MiniCPM-o 5.5 [1/6] Render streaming speech with native Level Zero Token2wav",
+      "branch": "feat/minicpmo55-native-token2wav",
+      "pr": 640,
+      "url": "https://github.com/SergiioB/xe-serve/pull/640",
+      "sha": "0556834fb62ba1db59ad82070d9047237025e7e0",
       "areas": [
-        "src/muse_batch.hpp",
-        "src/muse_batch_state.hpp",
-        "src/muse_glimmer_model.cpp",
-        "src/muse_glimmer_model.hpp",
-        "src/muse_verify_cost.hpp",
-        "src/qwen4_adaptive_k.hpp",
-        "tests/test_muse_adaptive_k_cpu.cpp",
-        "tests/test_xe_release_bench.py",
-        "tools/xe_release_bench.py"
+        "kernels/build_all.sh",
+        "kernels/minicpmo55_ops.cl",
+        "kernels/minicpmo55_voice.h",
+        "src/minicpmo55_voice.cpp",
+        "src/minicpmo55_voice.hpp",
+        "src/minicpmo55_voice_dsp.hpp",
+        "tests/check_minicpmo55_token2wav_gpu.cpp",
+        "tests/check_minicpmo55_voice_gpu.cpp",
+        "tests/test_engine_parity_matrix.py",
+        "tests/test_minicpmo55_voice_cpu.cpp",
+        "docs/models/minicpmo/minicpmo55.md",
+        "tools/xe_prepare_minicpmo55_voice.py"
       ],
-      "commits": 13,
-      "note": "Pushed 13 commit(s) to main",
+      "commits": 0,
+      "note": "PR #640 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T19:34:47Z",
-      "expires_at": "2026-12-30T19:36:47Z"
+      "updated_at": "2026-12-30T19:53:31Z",
+      "expires_at": "2026-12-30T19:55:31Z"
     }
   ]
 }
