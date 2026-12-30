@@ -292,7 +292,7 @@ void test_all_37_eighth_rungs_and_headers() {
         check_ring(16);
         if (n16 >= kXeFitqV4B18MinN16) check_ring(18);
 
-        // XEV4 v4.1 header roundtrip including 0xFF sentinel for n16 in [88, 96].
+        // XEV4 v4.1 header roundtrip including 0xFF sentinel for n16 in [12, 23] and [88, 96].
         XeFitqV4Header h{};
         h.wire_ver_raw = kXeFitqV4WireVer41;
         h.wire_ver_u32 = kXeFitqV4WireVer41;
@@ -302,21 +302,24 @@ void test_all_37_eighth_rungs_and_headers() {
         h.flags = kXeFitqV4FlagZeroSlm3600;
         const auto words = make_xefitq_v4_header_words(h);
         const uint32_t enc = (words[9] >> 16) & 0xFFu;
-        if (n16 <= kXeFitqV4InlineMaxN16) check(enc == n16 - kXeFitqV4MinN16, "hdr[9] inline n16-24 encoding");
-        else check(enc == kXeFitqV4SentinelN16, "hdr[9] 0xFF sentinel for n16 in [88,96]");
+        if (n16 >= kXeFitqV4InlineMinN16 && n16 <= kXeFitqV4InlineMaxN16) {
+            check(enc == n16 - kXeFitqV4InlineMinN16, "hdr[9] inline n16-24 encoding");
+        } else {
+            check(enc == kXeFitqV4SentinelN16, "hdr[9] 0xFF sentinel for n16 in [12,23] or [88,96]");
+        }
         XeFitqV4Header parsed{};
         std::string err;
         check(parse_xefitq_v4_header(words, parsed, &err), "v4.1 header roundtrip parse");
         check(parsed.n16 == n16 && parsed.p_extra == (n16 & 15u), "v4.1 parsed n16/p_extra exact");
     }
-    check(eighth_count == 37u, "exactly 37 1/8-bpw rungs in [1.500, 6.000]");
+    check(eighth_count == 43u, "exactly 43 1/8-bpw rungs in [0.750, 6.000]");
 
     // XFTQ 1-byte bijection across all 256 byte values.
     for (uint32_t b = 0; b < 256u; ++b) {
         XeFitqV4Codebook cb{};
         uint32_t n16 = 0;
         const bool ok = xefitq_v4_decode_xftq_byte(static_cast<uint8_t>(b), cb, n16);
-        const bool expect_ok = !((b & 3u) == 3u && (kXeFitqV4MinN16 + (b >> 2)) > kXeFitqV4PairMaxN16);
+        const bool expect_ok = !((b & 3u) == 3u && (kXeFitqV4InlineMinN16 + (b >> 2)) > kXeFitqV4PairMaxN16);
         check(ok == expect_ok, "XFTQ byte decode codebook_id=3 <= 2.25 bpw gate");
         if (ok) {
             uint8_t re = 0;
@@ -1414,13 +1417,27 @@ void test_glm5_slab_kroq_promotion_and_view_binding() {
               view.d_suh_bit1 == nullptr && view.suh_bit1_bytes == 0u &&
               view.h_out == XeFitqV4HMode::Identity,
               "GLM-5 slab FP16 suh view binds d_suh_f16, nulls d_suh_bit1, sets h_out=Identity");
+        // Phase B3 P0-2: default preserve_fp16_suh=true preserves exact FP16 suh bits (no BF16 truncation).
+        const auto* got_f16 = reinterpret_cast<const uint16_t*>(view.d_suh_bf16);
+        bool fp16_exact_ok = true;
+        for (uint32_t k = 0; k < K; ++k) {
+            if (got_f16[k] != suh_f16[k]) { fp16_exact_ok = false; break; }
+        }
+        check(fp16_exact_ok, "GLM-5 slab default preserve_fp16_suh=true preserves exact FP16 suh bits");
+        // Explicit preserve_fp16_suh=false still performs exact FP16->BF16 RNE conversion.
+        std::vector<uint16_t> legacy_bf16(K, 0u), legacy_svh(N, 0u);
+        std::memcpy(legacy_svh.data(), slot_buf.data() + off_svh, N * sizeof(uint16_t));
+        auto prep_legacy = prepare_xefitq_v4_slab_proj_meta(
+            st, "layers.3.mlp.experts.8.down_proj", N, K, 65536u, 4096u, XeFitqV4HMode::H16);
+        finalize_xefitq_v4_slab_proj_host(
+            prep_legacy.meta, prep_legacy.s_row, slot_buf.data() + off_aux,
+            legacy_bf16.data(), legacy_svh.data(), /*preserve_fp16_suh=*/false);
         const auto expect_bf16 = materialize_xefitq_suh_bf16_from_fp16(suh_f16);
-        const auto* got_bf16 = reinterpret_cast<const uint16_t*>(view.d_suh_bf16);
         bool fp16_suh_ok = true;
         for (uint32_t k = 0; k < K; ++k) {
-            if (got_bf16[k] != expect_bf16[k]) { fp16_suh_ok = false; break; }
+            if (legacy_bf16[k] != expect_bf16[k]) { fp16_suh_ok = false; break; }
         }
-        check(fp16_suh_ok, "GLM-5 slab d_suh_bf16 matches exact FP16->BF16 RNE conversion");
+        check(fp16_suh_ok, "GLM-5 slab explicit preserve_fp16_suh=false matches exact FP16->BF16 RNE conversion");
 
         // Fail-closed: payload & suh slot-capacity overflow must throw.
         bool threw_w = false, threw_aux = false;
@@ -2485,6 +2502,101 @@ void test_wave3b_5to6bpw_and_zipf_adjoint() {
     }
 }
 
+void test_phase_b1_sub1bpw_and_variable_4bucket_slab() {
+    // 1. Sub-1.0 bpw (n16 in [12..23]) header round-trip via 0xFF sentinel + fail-closed out-of-range bounds.
+    for (uint32_t ver : {kKroqWireVer1, kXeFitqV4WireVer41}) {
+        for (uint32_t n16 = 12u; n16 <= 23u; ++n16) {
+            XeFitqV4Header h{};
+            h.magic = kKroqMagicKrq1;
+            h.wire_ver_raw = ver;
+            h.wire_ver_u32 = ver;
+            h.n_out = 128; h.k_in = 256; h.n_pad = 128; h.k_pad = 256;
+            h.state_bits = 16; h.n16 = n16;
+            h.codebook = XeFitqV4Codebook::XeTrellisV4B16;
+            h.flags = kXeFitqV4FlagZeroSlm3600V1 | kXeFitqV4FlagSuhIsFp16;
+            const auto words = make_kroq_v1_header_words(h);
+            check(((words[9] >> 16) & 0xFFu) == kXeFitqV4SentinelN16,
+                  "Phase B1 sub-1.5bpw uses 0xFF sentinel in hdr[9]");
+            XeFitqV4Header parsed{};
+            std::string err;
+            check(parse_xefitq_v4_header(words, parsed, &err), "Phase B1 sub-1.5bpw KRQ1 parse");
+            check(parsed.n16 == n16 && parsed.ka == (n16 >> 4) && parsed.p_extra == (n16 & 15u),
+                  "Phase B1 sub-1.5bpw parsed ka/p_extra/n16 exact");
+            if (n16 < 16u) {
+                check(parsed.ka == 0u, "Phase B1 sub-1.0bpw has ka == 0");
+            }
+        }
+    }
+    // Fail-closed: n16=10 (<12) and n16=98 (>96) must be rejected.
+    for (uint32_t bad_n16 : {10u, 11u, 97u, 98u}) {
+        XeFitqV4Header h{};
+        h.magic = kKroqMagicKrq1;
+        h.wire_ver_raw = kKroqWireVer1;
+        h.wire_ver_u32 = kKroqWireVer1;
+        h.n_out = 128; h.k_in = 256; h.n_pad = 128; h.k_pad = 256;
+        h.state_bits = 16; h.n16 = bad_n16;
+        h.codebook = XeFitqV4Codebook::XeTrellisV4B16;
+        auto words = make_kroq_v1_header_words(h);
+        XeFitqV4Header parsed{};
+        std::string err;
+        check(!parse_xefitq_v4_header(words, parsed, &err), "Fail-closed rejects n16 outside [12, 96]");
+    }
+
+    // 2. Variable 4-bucket Router-Zipf MoE slab (zero-ABI-change kernel_expert_stride_bytes == 0ULL + absolute dev_meta offsets).
+    // Simulate 8 experts across 4 buckets: n16 = 12 (0.75bpw), 32 (2.0bpw), 48 (3.0bpw), 64 (4.0bpw).
+    // Dimensions: H=2048, I=512 -> 4096 tiles per proj (gate/up/down), each tile = 2 * n16 bytes.
+    constexpr uint32_t kTiles = (512u / 16u) * (2048u / 16u); // 4096
+    const std::array<uint32_t, 8> exp_n16 = {64u, 48u, 32u, 12u, 64u, 12u, 32u, 48u};
+    std::vector<uint64_t> raw_sizes(8, 0ULL);
+    for (size_t e = 0; e < 8; ++e) {
+        const uint64_t proj_bytes = static_cast<uint64_t>(kTiles) * static_cast<uint64_t>(exp_n16[e]) * 2ULL;
+        raw_sizes[e] = 3ULL * proj_bytes;
+    }
+    const XeFitqMoeSlabLayout var_lay = build_variable_odirect_slab(raw_sizes);
+    check(var_lay.variable_bucket_slab, "variable 4-bucket slab sets variable_bucket_slab=true");
+    check(var_lay.kernel_expert_stride_bytes() == 0ULL, "variable 4-bucket slab passes stride=0 to kernels");
+    check(var_lay.num_experts == 8u, "variable 4-bucket slab num_experts=8");
+    const uint64_t max_proj = static_cast<uint64_t>(kTiles) * 64ULL * 2ULL;
+    const XeFitqMoeExpertShape uni_shape{2048u, 512u, 64u, true, true, 3u};
+    const XeFitqMoeSlabLayout uni_lay = validate_odirect_slab(uni_shape, 8u, 0ULL, moe_align_up(3ULL * max_proj));
+    check(!uni_lay.variable_bucket_slab, "uniform slab keeps variable_bucket_slab=false");
+    check(uni_lay.kernel_expert_stride_bytes() == uni_lay.expert_stride_bytes,
+          "uniform slab passes uniform expert_stride_bytes to kernels");
+    check(var_lay.total_slab_bytes() < uni_lay.total_slab_bytes(),
+          "4-bucket variable slab strictly saves VRAM vs uniform max-bucket slab");
+
+    std::vector<uint8_t> fake_slab(static_cast<size_t>(var_lay.total_slab_bytes()), 0u);
+    uint64_t expect_off = 0ULL;
+    for (uint32_t e = 0; e < 8u; ++e) {
+        const uint64_t off = var_lay.expert_slab_offset(e);
+        const uint64_t stride = var_lay.expert_slot_stride(e);
+        check(off == expect_off && (off % 4096ULL) == 0ULL, "4-bucket expert_slab_offset is 4KiB aligned & monotonic");
+        check((stride % 4096ULL) == 0ULL && stride >= raw_sizes[e], "4-bucket expert_slot_stride covers raw payload");
+        const uint8_t* ptr = xefitq_moe_expert_slot_ptr(std::span<const uint8_t>(fake_slab), var_lay, e);
+        check(ptr == fake_slab.data() + off, "xefitq_moe_expert_slot_ptr resolves variable offset");
+        const uint64_t proj_b = static_cast<uint64_t>(kTiles) * static_cast<uint64_t>(exp_n16[e]) * 2ULL;
+        XeFitqV4Header eh{};
+        eh.n16 = exp_n16[e];
+        eh.ka = exp_n16[e] >> 4;
+        eh.p_extra = exp_n16[e] & 15u;
+        eh.mask16 = xefitq_v4_bresenham_mask16(eh.p_extra);
+        eh.state_bits = 16u;
+        const auto dm = make_xefitq_v4_moe_dev_meta(
+            off, off + proj_b, off + 2ULL * proj_b, eh, eh, eh,
+            XeFitqV4HMode::H128, XeFitqV4HMode::H128, 1u, 1.0f,
+            XeFitqV4HMode::H128, XeFitqV4HMode::H128, 1u, 1.0f,
+            XeFitqV4HMode::H128, XeFitqV4HMode::H128, 1u, 1.0f,
+            true);
+        check(dm.gate_off == static_cast<uint32_t>(off) &&
+              dm.up_off == static_cast<uint32_t>(off + proj_b) &&
+              dm.down_off == static_cast<uint32_t>(off + 2ULL * proj_b),
+              "4-bucket dev_meta stores exact absolute offsets for zero-ABI stride=0 kernels");
+        check(dm.gate_n16 == exp_n16[e], "4-bucket dev_meta preserves per-expert n16");
+        expect_off += stride;
+    }
+    check(expect_off == var_lay.total_slab_bytes(), "4-bucket strides sum exactly to total_slab_bytes");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2512,6 +2624,7 @@ int main(int argc, char** argv) {
     test_canonical_16x16_perm_a_h128_matvec();
     test_kroq_k4a_moe_dev_meta();
     test_wave3b_5to6bpw_and_zipf_adjoint();
+    test_phase_b1_sub1bpw_and_variable_4bucket_slab();
 
     if (g_fails != 0) {
         std::fprintf(stderr, "test_xefitq_v4_cpu: %d failure(s)\n", g_fails);

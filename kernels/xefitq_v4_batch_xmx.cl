@@ -300,23 +300,27 @@ inline int4 xb_unpack_k5_vnni(__global const uint *__restrict tw32, const int la
     return xb_quads_to_vnni_col(c0_lo, c0_hi, c1_lo, c1_hi, lane);
 }
 
-// Shift helpers for cold arbitrary-mask fallback modes (k_step in [1..5], UB-free).
+// Shift helpers for cold arbitrary-mask fallback modes (k_step in [0..5], UB-free for n16 >= 12).
 #define XB_SHL64_STEP(HI, MI, KA, M16, J, OUT) \
     do { \
         const uint _k = (KA) + (((M16) >> (J)) & 1u); \
-        const uint _r = 32u - _k; \
-        (HI) = ((HI) << _k) | ((MI) >> _r); \
-        (MI) = (MI) << _k; \
+        if (_k != 0u) { \
+            const uint _r = 32u - _k; \
+            (HI) = ((HI) << _k) | ((MI) >> _r); \
+            (MI) = (MI) << _k; \
+        } \
         (OUT) = (ushort)((HI) >> 16); \
     } while (0)
 
 #define XB_SHL96_STEP(HI, MI, LO, KA, M16, J, OUT) \
     do { \
         const uint _k = (KA) + (((M16) >> (J)) & 1u); \
-        const uint _r = 32u - _k; \
-        (HI) = ((HI) << _k) | ((MI) >> _r); \
-        (MI) = ((MI) << _k) | ((LO) >> _r); \
-        (LO) = (LO) << _k; \
+        if (_k != 0u) { \
+            const uint _r = 32u - _k; \
+            (HI) = ((HI) << _k) | ((MI) >> _r); \
+            (MI) = ((MI) << _k) | ((LO) >> _r); \
+            (LO) = (LO) << _k; \
+        } \
         (OUT) = (ushort)((HI) >> 16); \
     } while (0)
 
@@ -688,8 +692,9 @@ inline int8 xb_cpu_dpas_col(
 #define XB_UNPACK_HI_7(B_HI, LANE) const int4 B_HI = xb_unpack_k5_vnni(_tw_cur + _row_words, (LANE)); _tw_cur += _step_words;
 
 #define XB_DECLARE_UNPACK_STATE_8(TREL, N16, KA, M16, LANE, N_TILES_N, N_TILE, KT_BEG) \
-    const uint _n32 = (uint)(N16) >> 1; \
-    const uint _sb  = ((LANE) == 0) ? ((uint)(N16) * 16u - 16u) : ((uint)(LANE) * (uint)(N16) - 16u); \
+    const uint _n32   = (uint)(N16) >> 1; \
+    const uint _end_b = (uint)(LANE) * (uint)(N16); \
+    const uint _sb    = (_end_b < 16u) ? ((uint)(N16) * 16u + _end_b - 16u) : (_end_b - 16u); \
     const uint _u0  = _sb >> 5; \
     const uint _u1  = xb_wrap_idx(_u0 + 1u, _n32); \
     const uint _u2  = xb_wrap_idx(_u1 + 1u, _n32); \
@@ -705,8 +710,9 @@ inline int8 xb_cpu_dpas_col(
 #define XB_UNPACK_HI_8(B_HI, LANE) const int4 B_HI = xb_unpack_even_le48_vnni(_tw_cur + _row_words, _u0, _u1, _u2, _boff, _rsh, _nz, _ka, _m16, (LANE)); _tw_cur += _step_words;
 
 #define XB_DECLARE_UNPACK_STATE_9(TREL, N16, KA, M16, LANE, N_TILES_N, N_TILE, KT_BEG) \
-    const uint _n32 = (uint)(N16) >> 1; \
-    const uint _sb  = ((LANE) == 0) ? ((uint)(N16) * 16u - 16u) : ((uint)(LANE) * (uint)(N16) - 16u); \
+    const uint _n32   = (uint)(N16) >> 1; \
+    const uint _end_b = (uint)(LANE) * (uint)(N16); \
+    const uint _sb    = (_end_b < 16u) ? ((uint)(N16) * 16u + _end_b - 16u) : (_end_b - 16u); \
     const uint _u0  = _sb >> 5; \
     const uint _u1  = xb_wrap_idx(_u0 + 1u, _n32); \
     const uint _u2  = xb_wrap_idx(_u1 + 1u, _n32); \
@@ -723,8 +729,9 @@ inline int8 xb_cpu_dpas_col(
 #define XB_UNPACK_HI_9(B_HI, LANE) const int4 B_HI = xb_unpack_even_gt48_vnni(_tw_cur + _row_words, _u0, _u1, _u2, _u3, _boff, _rsh, _nz, _ka, _m16, (LANE)); _tw_cur += _step_words;
 
 #define XB_DECLARE_UNPACK_STATE_10(TREL, N16, KA, M16, LANE, N_TILES_N, N_TILE, KT_BEG) \
-    const uint _n16 = (uint)(N16); \
-    const uint _sb  = ((LANE) == 0) ? (_n16 * 16u - 16u) : ((uint)(LANE) * _n16 - 16u); \
+    const uint _n16   = (uint)(N16); \
+    const uint _end_b = (uint)(LANE) * _n16; \
+    const uint _sb    = (_end_b < 16u) ? (_n16 * 16u + _end_b - 16u) : (_end_b - 16u); \
     const uint _w0  = _sb >> 4; \
     const uint _boff16 = _sb & 15u; \
     const uint _rsh16  = (32u - _boff16) & 31u; \

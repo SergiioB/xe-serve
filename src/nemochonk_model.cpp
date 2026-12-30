@@ -4689,7 +4689,7 @@ struct NemoChonkModel::Impl {
             rt->d2h(xf_moe_h_ids_, s_moe_ids, (size_t)P * sizeof(int32_t));
             rt->sync();
         }
-        const XeFitqV4RowScratch sc{xf_h16_, xf_a8_, xf_sx_, xf_strip_, xf_strip_bytes_};
+        const XeFitqV4RowScratch sc{xf_h16_, xf_a8_, xf_sx_, xf_strip_, xf_strip_bytes_, 256, 0, xf_sx_bytes_};
         const XeFitqV4EnvFlags env = xefitq_state_ ? xefitq_state_->env : XeFitqV4EnvFlags{};
         const uint32_t suh_stride = (uint32_t)(L + I);
         const uint32_t svh_stride = (uint32_t)(I + L);

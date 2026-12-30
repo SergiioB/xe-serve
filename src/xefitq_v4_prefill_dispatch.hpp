@@ -152,7 +152,7 @@ inline void xefitq_v4_launch_strip_s8(
     const int ka = static_cast<int>(w.hdr.n16 >> 4);
     const uint32_t frac_mask16 = static_cast<uint32_t>(w.hdr.mask16);
     ze_kernel_handle_t gk = nullptr;
-    if (w.hdr.state_bits == 16u && (w.hdr.n16 & 1u) == 0u && w.hdr.n16 >= 24u && w.hdr.n16 <= 96u) {
+    if (w.hdr.state_bits == 16u && (w.hdr.n16 & 1u) == 0u && w.hdr.n16 >= 12u && w.hdr.n16 <= 96u) {
         gk = (w.hdr.n16 <= 48u) ? k.k_strip_even_le48 : k.k_strip_even_gt48;
     }
     if (!gk) gk = (w.hdr.state_bits == 18u) ? k.k_strip_b18_generic : k.k_strip_generic;
@@ -194,7 +194,7 @@ inline void xefitq_v4_launch_prefill_fp16_exact(
 
 inline ze_kernel_handle_t xefitq_v4_select_batch_xmx_kernel(
     const XeFitqV4Kernels& k, int m_rows, const XeFitqV4Header& hdr) noexcept {
-    if (hdr.state_bits != 16u || hdr.n16 < 24u || hdr.n16 > 80u) return nullptr;
+    if (hdr.state_bits != 16u || hdr.n16 < kXeFitqV4MinN16 || hdr.n16 > 80u) return nullptr;
     const auto* arr = (m_rows > 16) ? k.k_batch_m32 : k.k_batch_m16;
     const uint32_t m16 = static_cast<uint32_t>(hdr.mask16);
     switch (hdr.n16) {
@@ -406,6 +406,7 @@ struct XeFitqV4RowScratch {
     size_t strip_bytes = 0;
     int max_rows = 256;
     int a8_max_rows = 0; // Optional independent INT8 activation row cap (0 => use max_rows)
+    size_t sx_bytes = 0; // Byte capacity of d_sx; enables per-128-group g128 ActQ+GEMM when >= rows*(k_dim>>7)*4
 };
 
 // Dense-equivalent KRQ1 linear: M=1 specialized/Horner decode, M>1 verify/strip/FP16 fallback.
@@ -485,10 +486,23 @@ inline void xefitq_v4_launch_linear_rows_ext(
     }
 
     static const bool no_bigm_hoist_env = env_bool("XE_XF_NO_BIGM_HOIST");
+    static const bool no_dense_g128 = env_bool("XE_KROQ_NO_DENSE_G128");
     const bool no_bigm_hoist = (m_rows > chunk_rows) && no_bigm_hoist_env;
     const int eff_i8_cap = no_bigm_hoist ? chunk_rows : a8_chunk_rows;
+    auto can_g128 = [&](int rows_now) noexcept -> bool {
+        if (no_dense_g128 || !k.has_prefill_g128() || (k_dim & 127) != 0) return false;
+        const size_t need = static_cast<size_t>(rows_now) * static_cast<size_t>(k_dim >> 7) * sizeof(float);
+        return sc.sx_bytes >= need;
+    };
 
     if (m_rows <= eff_i8_cap) {
+        if (route == XeFitqV4Route::L2StripS8S8 && can_g128(m_rows)) {
+            xefitq_v4_launch_prefill_actq_g128(l0, k, d_x_bf16, d_suh, sc.d_a8, sc.d_sx, m_rows, k_dim, use_h128, use_suh);
+            xefitq_v4_launch_prefill_linear_g128(
+                l0, k, w, sc.d_a8, sc.d_sx, sc.d_strip, sc.strip_bytes,
+                /*d_res_bf16=*/nullptr, d_out_bf16, m_rows, eff_ldc, col_off);
+            return;
+        }
         xefitq_v4_launch_prefill_actq(l0, k, d_x_bf16, d_suh, sc.d_a8, sc.d_sx, m_rows, k_dim, use_h128, use_suh);
         xefitq_v4_launch_prefill_linear(
             l0, k, w, sc.d_a8, sc.d_sx, sc.d_strip, sc.strip_bytes,
@@ -523,11 +537,18 @@ inline void xefitq_v4_launch_linear_rows_ext(
             const int rows = std::min(eff_i8_cap, m_rows - r0);
             const void* xr = static_cast<const uint8_t*>(d_x_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(k_dim) * 2u;
             void* yr = static_cast<uint8_t*>(d_out_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(eff_ldc) * 2u;
-            xefitq_v4_launch_prefill_actq(l0, k, xr, d_suh, sc.d_a8, sc.d_sx, rows, k_dim, use_h128, use_suh);
-            xefitq_v4_launch_prefill_linear(
-                l0, k, w, sc.d_a8, sc.d_sx, sc.d_strip, sc.strip_bytes,
-                /*d_res_bf16=*/nullptr, yr, rows, eff_ldc, col_off, policy,
-                is_gemma4_12b, env);
+            if (can_g128(rows)) {
+                xefitq_v4_launch_prefill_actq_g128(l0, k, xr, d_suh, sc.d_a8, sc.d_sx, rows, k_dim, use_h128, use_suh);
+                xefitq_v4_launch_prefill_linear_g128(
+                    l0, k, w, sc.d_a8, sc.d_sx, sc.d_strip, sc.strip_bytes,
+                    /*d_res_bf16=*/nullptr, yr, rows, eff_ldc, col_off);
+            } else {
+                xefitq_v4_launch_prefill_actq(l0, k, xr, d_suh, sc.d_a8, sc.d_sx, rows, k_dim, use_h128, use_suh);
+                xefitq_v4_launch_prefill_linear(
+                    l0, k, w, sc.d_a8, sc.d_sx, sc.d_strip, sc.strip_bytes,
+                    /*d_res_bf16=*/nullptr, yr, rows, eff_ldc, col_off, policy,
+                    is_gemma4_12b, env);
+            }
         }
         return;
     }
@@ -539,9 +560,15 @@ inline void xefitq_v4_launch_linear_rows_ext(
         [&](int n_begin, int n_cnt, int r0, int rows) {
             const void* xr = static_cast<const uint8_t*>(d_x_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(k_dim) * 2u;
             void* yr = static_cast<uint8_t*>(d_out_bf16) + static_cast<size_t>(r0) * static_cast<size_t>(eff_ldc) * 2u;
-            xefitq_v4_launch_prefill_actq(l0, k, xr, d_suh, sc.d_a8, sc.d_sx, rows, k_dim, use_h128, use_suh);
-            xefitq_v4_launch_gemm_s8s8(l0, k, sc.d_a8, sc.d_sx, sc.d_strip, w.d_svh_f16, nullptr, yr,
-                                       rows, n_cnt, k_dim, n_begin, eff_ldc, col_off, n_out, w_scale, apply_h128, 0);
+            if (can_g128(rows)) {
+                xefitq_v4_launch_prefill_actq_g128(l0, k, xr, d_suh, sc.d_a8, sc.d_sx, rows, k_dim, use_h128, use_suh);
+                xefitq_v4_launch_gemm_s8s8_g128(l0, k, sc.d_a8, sc.d_sx, sc.d_strip, w.d_svh_f16, nullptr, yr,
+                                                rows, n_cnt, k_dim, n_begin, eff_ldc, col_off, n_out, w_scale, apply_h128, 0);
+            } else {
+                xefitq_v4_launch_prefill_actq(l0, k, xr, d_suh, sc.d_a8, sc.d_sx, rows, k_dim, use_h128, use_suh);
+                xefitq_v4_launch_gemm_s8s8(l0, k, sc.d_a8, sc.d_sx, sc.d_strip, w.d_svh_f16, nullptr, yr,
+                                           rows, n_cnt, k_dim, n_begin, eff_ldc, col_off, n_out, w_scale, apply_h128, 0);
+            }
         });
 }
 

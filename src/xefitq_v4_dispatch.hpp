@@ -64,7 +64,7 @@ inline XeFitqV4Route select_xefitq_v4_route(int m_rows, const XeFitqV4Header& hd
         return XeFitqV4Route::VerifyXmxM2_16;
     }
     if (m_rows <= 32 && !env.no_batch_xmx && h128_aligned &&
-        hdr.state_bits == 16u && hdr.n16 >= 24u && hdr.n16 <= 80u) {
+        hdr.state_bits == 16u && hdr.n16 >= kXeFitqV4MinN16 && hdr.n16 <= 80u) {
         return XeFitqV4Route::DirectRegBatchXmx;
     }
     if (m_rows <= 32 && no_h128_or_tail && is_k4_b16) {
@@ -132,6 +132,11 @@ struct XeFitqV4Kernels {
     ze_kernel_handle_t k_dec_m1_k5p625 = nullptr, k_dec_m1_k5p75 = nullptr, k_dec_m1_k5p875 = nullptr, k_dec_m1_k6 = nullptr;
     ze_kernel_handle_t k_pair_gateup_silu = nullptr, k_triple_qkv = nullptr, k_h128_epilogue = nullptr, k_splitk_epilogue = nullptr;
     ze_kernel_handle_t k_rot_x_m1 = nullptr, k_dec_m1_s32_k3 = nullptr, k_dec_m1_s32_k4 = nullptr;
+    ze_kernel_handle_t k_dec_m1_s32_k3p5 = nullptr, k_dec_m1_s32_k5 = nullptr, k_dec_m1_s32_gen_even = nullptr;
+    ze_kernel_handle_t k_pair_dec_m1_s32_k3 = nullptr, k_pair_dec_m1_s32_k4 = nullptr;
+    ze_kernel_handle_t k_pair_dec_m1_s32_k3p5 = nullptr, k_pair_dec_m1_s32_k5 = nullptr, k_pair_dec_m1_s32_gen_even = nullptr;
+    ze_kernel_handle_t k_triple_dec_m1_s32_k3 = nullptr, k_triple_dec_m1_s32_k4 = nullptr;
+    ze_kernel_handle_t k_triple_dec_m1_s32_k3p5 = nullptr, k_triple_dec_m1_s32_k5 = nullptr, k_triple_dec_m1_s32_gen_even = nullptr;
     ze_kernel_handle_t k_dec_m1_s32_l512_k3 = nullptr, k_dec_m1_s32_l512_k4 = nullptr;
     ze_kernel_handle_t k_rmsnorm_had16 = nullptr, k_verify_m16_k4 = nullptr, k_verify_m16_k3 = nullptr, k_verify_m16_k2 = nullptr;
     ze_kernel_handle_t k_verify_m16_h128_k4 = nullptr, k_verify_m16_h128_k3 = nullptr, k_verify_m16_h128_k2 = nullptr;
@@ -166,11 +171,14 @@ struct XeFitqV4Kernels {
     ze_kernel_handle_t k_moe_bucket_actq_g128_s8 = nullptr, k_moe_bucket_actq_gu_tok_g128_s8 = nullptr, k_moe_bucket_silu_actq_g128_s8 = nullptr;
     ze_kernel_handle_t k_moe_bucket_xmx_m32_k4 = nullptr, k_moe_bucket_xmx_m32_generic = nullptr;
     ze_kernel_handle_t k_moe_grp_xmx_m32_k4 = nullptr, k_moe_grp_xmx_m32_k3 = nullptr;
+    ze_kernel_handle_t k_moe_grp_xmx_m32_g128_k4 = nullptr, k_moe_grp_xmx_m32_g128_k3 = nullptr, k_moe_grp_xmx_m32_g128_k3p5 = nullptr, k_moe_grp_xmx_m32_g128_k5 = nullptr, k_moe_grp_xmx_m32_g128_generic = nullptr;
     ze_kernel_handle_t k_moe_bucket_xmx_m64_k4 = nullptr, k_moe_bucket_xmx_m128_k4 = nullptr, k_moe_bucket_xmx_m64_n512_k4 = nullptr, k_moe_bucket_xmx_m128_n512_k4 = nullptr, k_moe_bucket_xmx_m64_k3 = nullptr, k_moe_bucket_xmx_m64_n512_k3 = nullptr, k_moe_bucket_xmx_m128_n512_k3 = nullptr;
     ze_kernel_handle_t k_moe_pre_m128_t512_k4 = nullptr, k_moe_pre_m128_t512_k3 = nullptr, k_moe_pre_m128_t256_k4 = nullptr, k_moe_pre_m128_t256_k3 = nullptr;
     ze_kernel_handle_t k_moe_pre_m128_t512_silu_k4 = nullptr, k_moe_pre_m128_t512_silu_k3 = nullptr, k_moe_pre_m128_t256_silu_k4 = nullptr, k_moe_pre_m128_t256_silu_k3 = nullptr;
     ze_kernel_handle_t k_moe_pre_m64_g128_t512_k4 = nullptr, k_moe_pre_m64_g128_t512_k3 = nullptr, k_moe_pre_m64_g128_t256_k4 = nullptr, k_moe_pre_m64_g128_t256_k3 = nullptr;
     ze_kernel_handle_t k_moe_pre_m64_g128_t512_silu_k4 = nullptr, k_moe_pre_m64_g128_t512_silu_k3 = nullptr, k_moe_pre_m64_g128_t256_silu_k4 = nullptr, k_moe_pre_m64_g128_t256_silu_k3 = nullptr;
+    ze_kernel_handle_t k_moe_pre_m64_g128_t512_generic = nullptr, k_moe_pre_m64_g128_t256_generic = nullptr;
+    ze_kernel_handle_t k_moe_pre_m64_g128_t512_silu_generic = nullptr, k_moe_pre_m64_g128_t256_silu_generic = nullptr;
     ze_kernel_handle_t k_moe_pre_m64_t256_k4 = nullptr, k_moe_pre_m64_t256_k3 = nullptr;
     ze_kernel_handle_t k_moe_pre_m64_t512_gusu_k4 = nullptr, k_moe_pre_m64_t512_gusu_k3 = nullptr, k_moe_pre_m64_t256_gusu_k4 = nullptr, k_moe_pre_m64_t256_gusu_k3 = nullptr;
     ze_kernel_handle_t k_moe_pre_m128_t256_down_atomic_k4 = nullptr, k_moe_pre_m128_t256_down_atomic_k3 = nullptr;
@@ -211,6 +219,14 @@ struct XeFitqV4Kernels {
         if (!k_moe_bucket_actq_s8 || !k_moe_bucket_silu_actq_s8) return false;
         return (eff_k == 4) ? (k_moe_grp_xmx_m32_k4 != nullptr) : (eff_k == 3 && k_moe_grp_xmx_m32_k3 != nullptr);
     }
+    bool has_moe_grp_xmx_m32_g128(int eff_k) const noexcept {
+        if (!k_moe_bucket_actq_g128_s8 || !k_moe_bucket_silu_actq_g128_s8) return false;
+        if (eff_k == 4) return k_moe_grp_xmx_m32_g128_k4 != nullptr;
+        if (eff_k == 3) return k_moe_grp_xmx_m32_g128_k3 != nullptr;
+        if (eff_k == 35 && k_moe_grp_xmx_m32_g128_k3p5 != nullptr) return true;
+        if (eff_k == 5  && k_moe_grp_xmx_m32_g128_k5   != nullptr) return true;
+        return k_moe_grp_xmx_m32_g128_generic != nullptr;
+    }
     bool has_moe_pre_m128(int eff_k, int I) const noexcept {
         if (eff_k == 4) return (I == 512) ? (k_moe_pre_m128_t512_k4 && k_moe_pre_m128_t512_silu_k4 && k_moe_pre_m128_t256_k4) : (I == 256 && k_moe_pre_m128_t256_k4 && k_moe_pre_m128_t256_silu_k4);
         if (eff_k == 3) return (I == 512) ? (k_moe_pre_m128_t512_k3 && k_moe_pre_m128_t512_silu_k3 && k_moe_pre_m128_t256_k3) : (I == 256 && k_moe_pre_m128_t256_k3 && k_moe_pre_m128_t256_silu_k3);
@@ -220,6 +236,7 @@ struct XeFitqV4Kernels {
         if (!k_moe_bucket_actq_g128_s8) return false;
         if (eff_k == 4) return (I == 512) ? (k_moe_pre_m64_g128_t512_k4 && k_moe_pre_m64_g128_t512_silu_k4 && k_moe_pre_m64_g128_t256_k4) : (I == 256 && k_moe_pre_m64_g128_t256_k4 && k_moe_pre_m64_g128_t256_silu_k4);
         if (eff_k == 3) return (I == 512) ? (k_moe_pre_m64_g128_t512_k3 && k_moe_pre_m64_g128_t512_silu_k3 && k_moe_pre_m64_g128_t256_k3) : (I == 256 && k_moe_pre_m64_g128_t256_k3 && k_moe_pre_m64_g128_t256_silu_k3);
+        if (eff_k == 0) return (I == 512) ? (k_moe_pre_m64_g128_t512_generic && k_moe_pre_m64_g128_t512_silu_generic && k_moe_pre_m64_g128_t256_generic) : (I == 256 && k_moe_pre_m64_g128_t256_generic && k_moe_pre_m64_g128_t256_silu_generic);
         return false;
     }
     bool has_moe_pre_m128_down_atomic(int eff_k) const noexcept {
@@ -277,7 +294,15 @@ struct XeFitqV4Kernels {
         k_pair_gateup_silu = gk(mod_decode, "xefitq_v4_pair_dec_gateup_silu");      k_triple_qkv    = gk(mod_decode, "xefitq_v4_triple_dec_qkv");
         k_h128_epilogue    = gk(mod_decode, "xefitq_v4_h128_svh_epilogue");         k_splitk_epilogue = gk(mod_decode, "xefitq_v4_splitk_h128_epilogue");
         k_rot_x_m1         = gk(mod_decode, "xefitq_v4_rot_x_m1");                  k_dec_m1_s32_k3 = gk(mod_decode, "xefitq_v4_dec_m1_s32_k3");
-        k_dec_m1_s32_k4    = gk(mod_decode, "xefitq_v4_dec_m1_s32_k4");             k_dec_m1_s32_l512_k3 = gk(mod_decode, "xefitq_v4_dec_m1_s32_l512_k3");
+        k_dec_m1_s32_k4    = gk(mod_decode, "xefitq_v4_dec_m1_s32_k4");             k_dec_m1_s32_k3p5 = gk(mod_decode, "xefitq_v4_dec_m1_s32_k3p5");
+        k_dec_m1_s32_k5    = gk(mod_decode, "xefitq_v4_dec_m1_s32_k5");             k_dec_m1_s32_gen_even = gk(mod_decode, "xefitq_v4_dec_m1_s32_gen_even");
+        k_pair_dec_m1_s32_k3   = gk(mod_decode, "xefitq_v4_pair_dec_m1_s32_k3");    k_pair_dec_m1_s32_k4   = gk(mod_decode, "xefitq_v4_pair_dec_m1_s32_k4");
+        k_pair_dec_m1_s32_k3p5 = gk(mod_decode, "xefitq_v4_pair_dec_m1_s32_k3p5");  k_pair_dec_m1_s32_k5   = gk(mod_decode, "xefitq_v4_pair_dec_m1_s32_k5");
+        k_pair_dec_m1_s32_gen_even = gk(mod_decode, "xefitq_v4_pair_dec_m1_s32_gen_even");
+        k_triple_dec_m1_s32_k3   = gk(mod_decode, "xefitq_v4_triple_dec_m1_s32_k3");   k_triple_dec_m1_s32_k4   = gk(mod_decode, "xefitq_v4_triple_dec_m1_s32_k4");
+        k_triple_dec_m1_s32_k3p5 = gk(mod_decode, "xefitq_v4_triple_dec_m1_s32_k3p5"); k_triple_dec_m1_s32_k5   = gk(mod_decode, "xefitq_v4_triple_dec_m1_s32_k5");
+        k_triple_dec_m1_s32_gen_even = gk(mod_decode, "xefitq_v4_triple_dec_m1_s32_gen_even");
+        k_dec_m1_s32_l512_k3 = gk(mod_decode, "xefitq_v4_dec_m1_s32_l512_k3");
         k_dec_m1_s32_l512_k4 = gk(mod_decode, "xefitq_v4_dec_m1_s32_l512_k4");
         k_rmsnorm_had16    = gk(mod_decode, "xefitq_v4_rmsnorm_had16_fuse");        k_verify_m16_k4 = gk(mod_decode, "xefitq_v4_xmx_m16_i8_verify");
         k_verify_m16_k3    = gk(mod_decode, "xefitq_v4_xmx_m16_i8_verify_k3");      k_verify_m16_k2 = gk(mod_decode, "xefitq_v4_xmx_m16_i8_verify_k2");
@@ -344,6 +369,9 @@ struct XeFitqV4Kernels {
             k_moe_bucket_silu_actq_g128_s8 = gk(m128, "xefitq_v4_moe_bucket_silu_actq_g128_s8");
             k_moe_bucket_xmx_m32_k4 = gk(m128, "xefitq_v4_moe_bucket_xmx_m32_k4"); k_moe_bucket_xmx_m32_generic = gk(m128, "xefitq_v4_moe_bucket_xmx_m32_generic");
             k_moe_grp_xmx_m32_k4 = gk(m128, "xefitq_v4_moe_grp_xmx_m32_k4"); k_moe_grp_xmx_m32_k3 = gk(m128, "xefitq_v4_moe_grp_xmx_m32_k3");
+            k_moe_grp_xmx_m32_g128_k4 = gk(m128, "xefitq_v4_moe_grp_xmx_m32_g128_k4"); k_moe_grp_xmx_m32_g128_k3 = gk(m128, "xefitq_v4_moe_grp_xmx_m32_g128_k3");
+            k_moe_grp_xmx_m32_g128_k3p5 = gk(m128, "xefitq_v4_moe_grp_xmx_m32_g128_k3p5"); k_moe_grp_xmx_m32_g128_k5 = gk(m128, "xefitq_v4_moe_grp_xmx_m32_g128_k5");
+            k_moe_grp_xmx_m32_g128_generic = gk(m128, "xefitq_v4_moe_grp_xmx_m32_g128_generic");
             k_moe_bucket_xmx_m64_k4 = gk(m128, "xefitq_v4_moe_bucket_xmx_m64_k4"); k_moe_bucket_xmx_m64_k3 = gk(m128, "xefitq_v4_moe_bucket_xmx_m64_k3");
             k_moe_bucket_xmx_m64_n512_k4 = gk(m128, "xefitq_v4_moe_bucket_xmx_m64_n512_k4"); k_moe_bucket_xmx_m64_n512_k3 = gk(mod_moe, "xefitq_v4_moe_bucket_xmx_m64_n512_k3");
             k_moe_pre_m128_t512_k4 = gk(mod_moe, "xefitq_v4_moe_pre_m128_t512_k4"); k_moe_pre_m128_t512_k3 = gk(mod_moe, "xefitq_v4_moe_pre_m128_t512_k3");
@@ -354,6 +382,8 @@ struct XeFitqV4Kernels {
             k_moe_pre_m64_g128_t256_k4 = gk(mod_moe, "xefitq_v4_moe_pre_m64_g128_t256_k4"); k_moe_pre_m64_g128_t256_k3 = gk(mod_moe, "xefitq_v4_moe_pre_m64_g128_t256_k3");
             k_moe_pre_m64_g128_t512_silu_k4 = gk(mod_moe, "xefitq_v4_moe_pre_m64_g128_t512_silu_k4"); k_moe_pre_m64_g128_t512_silu_k3 = gk(mod_moe, "xefitq_v4_moe_pre_m64_g128_t512_silu_k3");
             k_moe_pre_m64_g128_t256_silu_k4 = gk(mod_moe, "xefitq_v4_moe_pre_m64_g128_t256_silu_k4"); k_moe_pre_m64_g128_t256_silu_k3 = gk(mod_moe, "xefitq_v4_moe_pre_m64_g128_t256_silu_k3");
+            k_moe_pre_m64_g128_t512_generic = gk(mod_moe, "xefitq_v4_moe_pre_m64_g128_t512_generic"); k_moe_pre_m64_g128_t256_generic = gk(mod_moe, "xefitq_v4_moe_pre_m64_g128_t256_generic");
+            k_moe_pre_m64_g128_t512_silu_generic = gk(mod_moe, "xefitq_v4_moe_pre_m64_g128_t512_silu_generic"); k_moe_pre_m64_g128_t256_silu_generic = gk(mod_moe, "xefitq_v4_moe_pre_m64_g128_t256_silu_generic");
             k_moe_pre_m64_t256_k4 = gk(mod_moe, "xefitq_v4_moe_pre_m64_t256_k4"); k_moe_pre_m64_t256_k3 = gk(mod_moe, "xefitq_v4_moe_pre_m64_t256_k3");
             k_moe_pre_m64_t512_gusu_k4 = gk(mod_moe, "xefitq_v4_moe_pre_m64_t512_gusu_k4"); k_moe_pre_m64_t512_gusu_k3 = gk(mod_moe, "xefitq_v4_moe_pre_m64_t512_gusu_k3");
             k_moe_pre_m64_t256_gusu_k4 = gk(mod_moe, "xefitq_v4_moe_pre_m64_t256_gusu_k4"); k_moe_pre_m64_t256_gusu_k3 = gk(mod_moe, "xefitq_v4_moe_pre_m64_t256_gusu_k3");
@@ -373,11 +403,13 @@ struct XeFitqV4Kernels {
             k_moe_bucket_actq_s8 = k_moe_bucket_actq_gu_tok_s8 = k_moe_bucket_actq_gu_tile_s8 = k_moe_bucket_silu_actq_s8 = nullptr;
             k_moe_bucket_actq_g128_s8 = k_moe_bucket_actq_gu_tok_g128_s8 = k_moe_bucket_silu_actq_g128_s8 = nullptr;
             k_moe_bucket_xmx_m32_k4 = k_moe_bucket_xmx_m32_generic = k_moe_grp_xmx_m32_k4 = k_moe_grp_xmx_m32_k3 = nullptr;
+            k_moe_grp_xmx_m32_g128_k4 = k_moe_grp_xmx_m32_g128_k3 = k_moe_grp_xmx_m32_g128_k3p5 = k_moe_grp_xmx_m32_g128_k5 = k_moe_grp_xmx_m32_g128_generic = nullptr;
             k_moe_bucket_xmx_m64_k4 = k_moe_bucket_xmx_m64_k3 = k_moe_bucket_xmx_m64_n512_k4 = k_moe_bucket_xmx_m64_n512_k3 = nullptr;
             k_moe_pre_m128_t512_k4 = k_moe_pre_m128_t512_k3 = k_moe_pre_m128_t256_k4 = k_moe_pre_m128_t256_k3 = nullptr;
             k_moe_pre_m128_t512_silu_k4 = k_moe_pre_m128_t512_silu_k3 = k_moe_pre_m128_t256_silu_k4 = k_moe_pre_m128_t256_silu_k3 = nullptr;
             k_moe_pre_m64_g128_t512_k4 = k_moe_pre_m64_g128_t512_k3 = k_moe_pre_m64_g128_t256_k4 = k_moe_pre_m64_g128_t256_k3 = nullptr;
             k_moe_pre_m64_g128_t512_silu_k4 = k_moe_pre_m64_g128_t512_silu_k3 = k_moe_pre_m64_g128_t256_silu_k4 = k_moe_pre_m64_g128_t256_silu_k3 = nullptr;
+            k_moe_pre_m64_g128_t512_generic = k_moe_pre_m64_g128_t256_generic = k_moe_pre_m64_g128_t512_silu_generic = k_moe_pre_m64_g128_t256_silu_generic = nullptr;
             k_moe_pre_m64_t256_k4 = k_moe_pre_m64_t256_k3 = nullptr;
             k_moe_pre_m64_t512_gusu_k4 = k_moe_pre_m64_t512_gusu_k3 = k_moe_pre_m64_t256_gusu_k4 = k_moe_pre_m64_t256_gusu_k3 = nullptr;
             k_moe_pre_m128_t256_down_atomic_k4 = k_moe_pre_m128_t256_down_atomic_k3 = nullptr;
@@ -551,9 +583,18 @@ inline void xefitq_v4_launch_decode_m1_fused(
     const int h_in_mode = (w.h_in == XeFitqV4HMode::H128) ? 2 : (w.h_in == XeFitqV4HMode::H16 ? 1 : 0);
     const int ks = xefitq_v4_choose_m1_ksplits(k, w, n, k_dim, d_partial, partial_bytes);
     if (xefitq_v4_s32_m1_enabled() && w.hdr.state_bits == 16u &&
-        (w.hdr.n16 == 48u || w.hdr.n16 == 64u) && k_dim > 0 && (k_dim & 127) == 0 &&
-        k.k_rot_x_m1 != nullptr && d_partial != nullptr) {
-        ze_kernel_handle_t s32_k = (w.hdr.n16 == 64u) ? k.k_dec_m1_s32_k4 : k.k_dec_m1_s32_k3;
+        (w.hdr.n16 & 1u) == 0u && w.hdr.n16 >= 12u && w.hdr.n16 <= 96u &&
+        k_dim > 0 && (k_dim & 127) == 0 && k.k_rot_x_m1 != nullptr && d_partial != nullptr) {
+        ze_kernel_handle_t s32_k = nullptr;
+        bool is_gen_even = false;
+        if (w.hdr.n16 == 64u) s32_k = k.k_dec_m1_s32_k4;
+        else if (w.hdr.n16 == 48u) s32_k = k.k_dec_m1_s32_k3;
+        else if (w.hdr.n16 == 56u && w.hdr.mask16 == 0xAAAAu) s32_k = k.k_dec_m1_s32_k3p5;
+        else if (w.hdr.n16 == 80u) s32_k = k.k_dec_m1_s32_k5;
+        if (s32_k == nullptr && k.k_dec_m1_s32_gen_even != nullptr) {
+            s32_k = k.k_dec_m1_s32_gen_even;
+            is_gen_even = true;
+        }
         const size_t part_bytes = (ks > 1) ? (static_cast<size_t>(n) * static_cast<size_t>(ks) * sizeof(float)) : 0u;
         const size_t xr_off = (part_bytes + 255u) & ~static_cast<size_t>(255u);
         const size_t xr_bytes = static_cast<size_t>(k_dim) * sizeof(float);
@@ -569,9 +610,15 @@ inline void xefitq_v4_launch_decode_m1_fused(
             void* d_xrot = static_cast<char*>(d_partial) + xr_off;
             xefitq_v4_launch_rot_x_m1(l0, k, d_x_bf16, d_suh, d_suh, d_suh, d_suh,
                                       d_xrot, k_dim, 1, use_suh, use_suh, use_suh, use_suh, h_in_mode);
-            l0.launch(s32_k, gx, gy, 1u, 1024u, 1u, 1u,
-                      w.d_payload, d_xrot, w.d_svh_f16, d_out_bf16, partial_ptr,
-                      n, n_out, k_dim, h_mode);
+            if (is_gen_even) {
+                l0.launch(s32_k, gx, gy, 1u, 1024u, 1u, 1u,
+                          w.d_payload, d_xrot, w.d_svh_f16, d_out_bf16, partial_ptr,
+                          n, n_out, k_dim, h_mode, static_cast<uint32_t>(w.hdr.n16), static_cast<uint32_t>(w.hdr.mask16));
+            } else {
+                l0.launch(s32_k, gx, gy, 1u, 1024u, 1u, 1u,
+                          w.d_payload, d_xrot, w.d_svh_f16, d_out_bf16, partial_ptr,
+                          n, n_out, k_dim, h_mode);
+            }
             if (gy > 1u) {
                 l0.launch(k.k_splitk_epilogue, gx, 1u, 1u, 128u, 1u, 1u,
                           partial_ptr, w.d_svh_f16, d_out_bf16, n, n_out, static_cast<int>(gy), h_mode);

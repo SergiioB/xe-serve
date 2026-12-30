@@ -1079,8 +1079,9 @@ struct MuseXeFitqScratch {
         rt = &r;
         const size_t need_f16 = (size_t)eff_rows * (size_t)max_k * sizeof(uint16_t);
         const size_t need_i8  = (size_t)eff_a8_rows * (size_t)max_k;
-        // 4 contiguous per-row scale vectors (for 4-way fused sandwich-norm + ActQ4).
-        const size_t need_sx  = std::max<size_t>(4ULL * (size_t)eff_a8_rows * sizeof(float), 4096ULL);
+        // Contiguous scale scratch: fits both 4-way per-row ActQ4 AND per-128-group g128 ActQ.
+        const size_t sx_per_row = std::max<size_t>(4ULL, (static_cast<size_t>(max_k) + 127ULL) / 128ULL);
+        const size_t need_sx  = std::max<size_t>(sx_per_row * (size_t)eff_a8_rows * sizeof(float), 4096ULL);
         const size_t strip_cap = (r.total_vram_bytes_ >= (24ULL << 30) && xe_cores >= 32)
             ? (size_t(40) << 20) : (size_t(20) << 20);
         const int strip_n = xefitq_v4_l2_strip_n_s8(std::max(128, max_n), std::max(256, max_k),
@@ -1520,7 +1521,7 @@ struct MuseXeFitqState {
         const void* d_suh = xefitq_v4_suh_ptr(s.w, use_suh);
         const XeFitqV4RowScratch row_sc{scratch.d_a_f16, scratch.d_a_i8, scratch.d_sx,
                                         scratch.d_strip, scratch.strip_bytes, scratch.cap_rows,
-                                        scratch.a8_cap_rows};
+                                        scratch.a8_cap_rows, scratch.sx_bytes};
         xefitq_v4_launch_linear_rows_ext(rt, kernels, s.w, x_bf16, d_suh, use_suh,
                                          y_bf16, M, out_n, /*col_off=*/0, row_sc, policy,
                                          /*is_gemma4_12b=*/false, env);

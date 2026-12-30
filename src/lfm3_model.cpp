@@ -262,7 +262,7 @@ struct Lfm3XeFitqScratch {
         try {
             a_f16_bytes = max_m * max_k * sizeof(uint16_t);
             a_i8_bytes  = max_m * max_k;
-            sx_bytes    = max_m * sizeof(float);
+            sx_bytes    = max_m * std::max<size_t>(1u, max_k / 128u) * sizeof(float);
             strip_bytes = std::max<size_t>(16ULL << 20, 1024ULL * max_k * sizeof(uint16_t));
             d_a_f16 = rt.alloc_device(a_f16_bytes, 64);
             d_a_i8  = rt.alloc_device(a_i8_bytes, 64);
@@ -310,6 +310,17 @@ void launch_lfm3_xefitq_linear(L0Runtime& l0, const XeFitqV4Kernels& kernels, co
         xefitq_v4_launch_prefill_fp16_exact(l0, kernels, w, d_x_bf16, d_suh,
                                             sc.d_a_f16, sc.d_strip, sc.strip_bytes,
                                             nullptr, d_out_bf16, M, ldc, col_off, use_suh);
+        return;
+    }
+
+    static const bool no_g128 = env_flag_on("XE_KROQ_NO_G128");
+    if (!actq_prepped && route == XeFitqV4Route::L2StripS8S8 && !no_g128 &&
+        (k_dim & 127) == 0 && w.hdr.state_bits == 16u && kernels.has_prefill_g128() &&
+        sc.sx_bytes >= static_cast<size_t>(M) * static_cast<size_t>(k_dim >> 7) * sizeof(float)) {
+        xefitq_v4_launch_prefill_actq_g128(l0, kernels, d_x_bf16, d_suh,
+                                           sc.d_a_i8, sc.d_sx, M, k_dim, use_h128_in, use_suh);
+        xefitq_v4_launch_prefill_linear_g128(l0, kernels, w, sc.d_a_i8, sc.d_sx,
+                                             sc.d_strip, sc.strip_bytes, nullptr, d_out_bf16, M, ldc, col_off);
         return;
     }
 

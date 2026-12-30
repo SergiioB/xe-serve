@@ -2934,6 +2934,418 @@ __kernel void KNAME( \
 V4_DEFINE_TRIPLE_S32(xefitq_v4_triple_dec_m1_s32_k3, 0)
 V4_DEFINE_TRIPLE_S32(xefitq_v4_triple_dec_m1_s32_k4, 1)
 
+// ===========================================================================
+// (7d) Phase B3 Crown: SIMD32 L=1024 M=1 KroQ Decode for k3p5 (n16=56),
+//      k5 (n16=80), and gen_even (ALL even n16 in [12..96], including mixed-n16
+//      pairs & triples) — eliminates the -33.4 tok/s mixed-n16 dense cliff!
+// ===========================================================================
+#define V4_SHL128_STEP(W0, W1, W2, W3, ST, S_OUT) \
+    do { \
+        const uint _st = (ST); \
+        const uint _nz = (uint)(-(int)(_st != 0u)); \
+        const uint _rs = (32u - _st) & 31u; \
+        (W0) = ((W0) << _st) | (((W1) >> _rs) & _nz); \
+        (W1) = ((W1) << _st) | (((W2) >> _rs) & _nz); \
+        (W2) = ((W2) << _st) | (((W3) >> _rs) & _nz); \
+        (W3) = ((W3) << _st); \
+        (S_OUT) = (ushort)((W0) >> 16); \
+    } while (0)
+
+#define V4_K3P5_STEP_S32_F8(R0, R1, R2, BOFF, RSH, NZM, XF, A0, B0, A1, B1) \
+    do { \
+        const uint _a0 = v4_load_word_be16((R0)); \
+        const uint _a1 = v4_load_word_be16((R1)); \
+        const uint _a2 = v4_load_word_be16((R2)); \
+        const uint _w0 = (_a0 << (BOFF)) | ((_a1 >> (RSH)) & (NZM)); \
+        const uint _w1 = (_a1 << (BOFF)) | ((_a2 >> (RSH)) & (NZM)); \
+        const uint _w2 = (_a2 << (BOFF)); \
+        V4_ACCUM16_F8_4ACC( \
+            (ushort)(_w0 >> 13), (ushort)(_w0 >> 9), (ushort)(_w0 >> 6), (ushort)(_w0 >> 2), \
+            (ushort)((_w0 <<  1) | (_w1 >> 31)), (ushort)((_w0 <<  5) | (_w1 >> 27)), \
+            (ushort)((_w0 <<  8) | (_w1 >> 24)), (ushort)((_w0 << 12) | (_w1 >> 20)), \
+            (ushort)((_w0 << 15) | (_w1 >> 17)), (ushort)(_w1 >> 13), (ushort)(_w1 >> 10), (ushort)(_w1 >> 6), \
+            (ushort)(_w1 >>  3), (ushort)((_w1 <<  1) | (_w2 >> 31)), \
+            (ushort)((_w1 <<  4) | (_w2 >> 28)), (ushort)((_w1 <<  8) | (_w2 >> 24)), \
+            (XF), (A0), (B0), (A1), (B1)); \
+    } while (0)
+
+#define V4_K5_STEP_S32_XP(R0, R1, R2, R3, BOFF, RSH, NZM, XP, A0, B0, A1, B1) \
+    do { \
+        const uint _a0 = v4_load_word_be16((R0)); \
+        const uint _a1 = v4_load_word_be16((R1)); \
+        const uint _a2 = v4_load_word_be16((R2)); \
+        const uint _a3 = v4_load_word_be16((R3)); \
+        const uint _w0 = (_a0 << (BOFF)) | ((_a1 >> (RSH)) & (NZM)); \
+        const uint _w1 = (_a1 << (BOFF)) | ((_a2 >> (RSH)) & (NZM)); \
+        { \
+            const float4 _xl = vload4(0, (XP)); \
+            (A0) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_w0 >> 11)), _xl.x, (A0)); \
+            (B0) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_w0 >>  6)), _xl.y, (B0)); \
+            (A1) = fma(v4_cubic02_fold3_f32_from_s16((ushort)((_w0 <<  9) | (_w1 >> 23))), _xl.x, (A1)); \
+            (B1) = fma(v4_cubic02_fold3_f32_from_s16((ushort)((_w0 << 14) | (_w1 >> 18))), _xl.y, (B1)); \
+            (A0) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_w0 >>  1)), _xl.z, (A0)); \
+            (B0) = fma(v4_cubic02_fold3_f32_from_s16((ushort)((_w0 <<  4) | (_w1 >> 28))), _xl.w, (B0)); \
+            (A1) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_w1 >> 13)), _xl.z, (A1)); \
+            (B1) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_w1 >>  8)), _xl.w, (B1)); \
+        } \
+        { \
+            const uint _w2 = (_a2 << (BOFF)) | ((_a3 >> (RSH)) & (NZM)); \
+            const float4 _xh = vload4(1, (XP)); \
+            (A0) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_w1 >>  3)), _xh.x, (A0)); \
+            (B0) = fma(v4_cubic02_fold3_f32_from_s16((ushort)((_w1 <<  2) | (_w2 >> 30))), _xh.y, (B0)); \
+            (A1) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_w2 >> 15)), _xh.x, (A1)); \
+            (B1) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_w2 >> 10)), _xh.y, (B1)); \
+            (A0) = fma(v4_cubic02_fold3_f32_from_s16((ushort)((_w1 <<  7) | (_w2 >> 25))), _xh.z, (A0)); \
+            (B0) = fma(v4_cubic02_fold3_f32_from_s16((ushort)((_w1 << 12) | (_w2 >> 20))), _xh.w, (B0)); \
+            (A1) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_w2 >>  5)), _xh.z, (A1)); \
+            (B1) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_w2)),       _xh.w, (B1)); \
+        } \
+    } while (0)
+
+#define V4_GEN_EVEN_STEP_S32_REGS(R0, R1, R2, R3, R4, NEED5, BOFF, RSH, NZM, KA, M16, XP_PTR, A0, B0, A1, B1) \
+    do { \
+        const uint _a0 = v4_load_word_be16((R0)); \
+        const uint _a1 = v4_load_word_be16((R1)); \
+        const uint _a2 = v4_load_word_be16((R2)); \
+        const uint _a3 = v4_load_word_be16((R3)); \
+        const uint _a4 = (NEED5) ? v4_load_word_be16((R4)) : 0u; \
+        uint _w0 = (_a0 << (BOFF)) | ((_a1 >> (RSH)) & (NZM)); \
+        uint _w1 = (_a1 << (BOFF)) | ((_a2 >> (RSH)) & (NZM)); \
+        uint _w2 = (_a2 << (BOFF)) | ((_a3 >> (RSH)) & (NZM)); \
+        uint _w3 = (NEED5) ? ((_a3 << (BOFF)) | ((_a4 >> (RSH)) & (NZM))) : 0u; \
+        __attribute__((opencl_unroll_hint(1))) \
+        for (uint _h = 0u; _h < 2u; ++_h) { \
+            const float4 _x4 = vload4(_h, (XP_PTR)); \
+            const uint _m8 = ((M16) >> (_h << 3)) & 0xFFu; \
+            ushort _s; \
+            V4_SHL128_STEP(_w0, _w1, _w2, _w3, (KA) + ((_m8 >> 0u) & 1u), _s); \
+            (A0) = fma(v4_cubic02_fold3_f32_from_s16(_s), _x4.x, (A0)); \
+            V4_SHL128_STEP(_w0, _w1, _w2, _w3, (KA) + ((_m8 >> 1u) & 1u), _s); \
+            (B0) = fma(v4_cubic02_fold3_f32_from_s16(_s), _x4.y, (B0)); \
+            V4_SHL128_STEP(_w0, _w1, _w2, _w3, (KA) + ((_m8 >> 2u) & 1u), _s); \
+            (A0) = fma(v4_cubic02_fold3_f32_from_s16(_s), _x4.z, (A0)); \
+            V4_SHL128_STEP(_w0, _w1, _w2, _w3, (KA) + ((_m8 >> 3u) & 1u), _s); \
+            (B0) = fma(v4_cubic02_fold3_f32_from_s16(_s), _x4.w, (B0)); \
+            V4_SHL128_STEP(_w0, _w1, _w2, _w3, (KA) + ((_m8 >> 4u) & 1u), _s); \
+            (A1) = fma(v4_cubic02_fold3_f32_from_s16(_s), _x4.x, (A1)); \
+            V4_SHL128_STEP(_w0, _w1, _w2, _w3, (KA) + ((_m8 >> 5u) & 1u), _s); \
+            (B1) = fma(v4_cubic02_fold3_f32_from_s16(_s), _x4.y, (B1)); \
+            V4_SHL128_STEP(_w0, _w1, _w2, _w3, (KA) + ((_m8 >> 6u) & 1u), _s); \
+            (A1) = fma(v4_cubic02_fold3_f32_from_s16(_s), _x4.z, (A1)); \
+            V4_SHL128_STEP(_w0, _w1, _w2, _w3, (KA) + ((_m8 >> 7u) & 1u), _s); \
+            (B1) = fma(v4_cubic02_fold3_f32_from_s16(_s), _x4.w, (B1)); \
+        } \
+    } while (0)
+
+// MODE: 1 = k3p5 (n16=56), 2 = k5 (n16=80), 0 = gen_even (any even n16 in [12..96])
+#define V4_S32_M1_BODY_EVEN(MODE, N16_EXPR, M16_EXPR, N_SGK, KS_WG_EXPR, XR_PTR) \
+    const int ks_wg     = (KS_WG_EXPR); \
+    const int wg_active = (wg_n0 < N && ks_wg < k_splits); \
+    const int sg      = (int)get_sub_group_id(); \
+    const int lane32  = (int)get_sub_group_local_id(); \
+    const int half_sg = lane32 >> 4; \
+    const int lane16  = lane32 & 15; \
+    const int odd     = lane16 & 1; \
+    const int sg_n    = sg & 7; \
+    const int sg_k    = sg >> 3; \
+    const int tiles_n = N >> 4; \
+    const int tiles_k = K >> 4; \
+    const int tn      = (wg_n0 >> 4) + sg_n; \
+    const uint n16_v  = ((MODE) == 1) ? 56u : (((MODE) == 2) ? 80u : (uint)(N16_EXPR)); \
+    const uint m16_v  = ((MODE) == 1) ? 0xAAAAu : (((MODE) == 2) ? 0u : ((uint)(M16_EXPR) & 0xFFFFu)); \
+    const uint ka_v   = n16_v >> 4; \
+    const uint n32    = n16_v >> 1; \
+    const uint end_b  = (uint)lane16 * n16_v; \
+    const uint sb     = (end_b < 16u) ? ((n16_v << 4) + end_b - 16u) : (end_b - 16u); \
+    const uint u0_i   = sb >> 5; \
+    const uint u1_i   = select(u0_i + 1u, 0u, u0_i + 1u == n32); \
+    const uint u2_i   = select(u1_i + 1u, 0u, u1_i + 1u == n32); \
+    const uint u3_i   = select(u2_i + 1u, 0u, u2_i + 1u == n32); \
+    const uint u4_i   = select(u3_i + 1u, 0u, u3_i + 1u == n32); \
+    const uint boff   = sb & 31u; \
+    const uint rsh    = (32u - boff) & 31u; \
+    const uint nz_m   = (uint)(-(int)(boff != 0u)); \
+    const int need5   = ((MODE) == 0 && n16_v > 80u); \
+    const size_t tk_stride = (size_t)tiles_n * (size_t)n32; \
+    const int n_kblk  = K >> 7; \
+    const int w_start = (ks_wg * n_kblk) / k_splits; \
+    const int w_end   = ((ks_wg + 1) * n_kblk) / k_splits; \
+    const int tk0     = w_start << 3; \
+    const int tk1     = min(tiles_k, w_end << 3); \
+    const int k_step  = (N_SGK) * 2; \
+    float a0 = 0.0f, b0 = 0.0f, a1 = 0.0f, b1 = 0.0f; \
+    if (wg_active && tn < tiles_n && tk0 < tk1) { \
+        const int tk_base = tk0 + sg_k * 2 + half_sg; \
+        __global const uint *tw = W_trel + ((size_t)tk_base * (size_t)tiles_n + (size_t)tn) * (size_t)n32; \
+        __global const float *xp = (XR_PTR) + (tk_base << 4) + (odd << 3); \
+        const size_t w_step = (size_t)k_step * tk_stride; \
+        const int x_step    = k_step << 4; \
+        if ((MODE) == 1) { \
+            int tk = tk0 + sg_k * 2; \
+            __attribute__((opencl_unroll_hint(1))) \
+            for (; tk + k_step < tk1; tk += 2 * k_step) { \
+                const uint ra0 = tw[u0_i]; \
+                const uint ra1 = tw[u1_i]; \
+                const uint ra2 = tw[u2_i]; \
+                __global const uint *twb = tw + w_step; \
+                const uint rb0 = twb[u0_i]; \
+                const uint rb1 = twb[u1_i]; \
+                const uint rb2 = twb[u2_i]; \
+                tw += 2u * w_step; \
+                const float8 xa = V4_VLOAD8_F32(xp); \
+                const float8 xb = V4_VLOAD8_F32(xp + x_step); \
+                xp += 2 * x_step; \
+                V4_K3P5_STEP_S32_F8(ra0, ra1, ra2, boff, rsh, nz_m, xa, a0, b0, a1, b1); \
+                V4_K3P5_STEP_S32_F8(rb0, rb1, rb2, boff, rsh, nz_m, xb, a0, b0, a1, b1); \
+            } \
+            if (tk < tk1) { \
+                const uint ra0 = tw[u0_i]; \
+                const uint ra1 = tw[u1_i]; \
+                const uint ra2 = tw[u2_i]; \
+                const float8 xa = V4_VLOAD8_F32(xp); \
+                V4_K3P5_STEP_S32_F8(ra0, ra1, ra2, boff, rsh, nz_m, xa, a0, b0, a1, b1); \
+            } \
+        } else { \
+            int tk = tk0 + sg_k * 2; \
+            if (tk < tk1) { \
+                uint r0 = tw[u0_i]; \
+                uint r1 = tw[u1_i]; \
+                uint r2 = tw[u2_i]; \
+                uint r3 = tw[u3_i]; \
+                uint r4 = need5 ? tw[u4_i] : 0u; \
+                tw += w_step; \
+                __attribute__((opencl_unroll_hint(1))) \
+                for (; tk < tk1; tk += k_step) { \
+                    uint r0_n = r0, r1_n = r1, r2_n = r2, r3_n = r3, r4_n = r4; \
+                    if (tk + k_step < tk1) { \
+                        r0_n = tw[u0_i]; \
+                        r1_n = tw[u1_i]; \
+                        r2_n = tw[u2_i]; \
+                        r3_n = tw[u3_i]; \
+                        if (need5) r4_n = tw[u4_i]; \
+                        tw += w_step; \
+                    } \
+                    if ((MODE) == 2) { \
+                        V4_K5_STEP_S32_XP(r0, r1, r2, r3, boff, rsh, nz_m, xp, a0, b0, a1, b1); \
+                    } else { \
+                        V4_GEN_EVEN_STEP_S32_REGS(r0, r1, r2, r3, r4, need5, boff, rsh, nz_m, ka_v, m16_v, xp, a0, b0, a1, b1); \
+                    } \
+                    xp += x_step; \
+                    r0 = r0_n; r1 = r1_n; r2 = r2_n; r3 = r3_n; r4 = r4_n; \
+                } \
+            } \
+        } \
+    } \
+    V4_M1_S32_EPILOGUE_128(a0, b0, a1, b1, half_sg, lane16, odd, wg_active, wg_n0, N, n_out, sg_n, sg_k, N_SGK, ks_wg, k_splits, Svh, Out_bf16, Partial, h_mode, slm_red);
+
+#define V4_DEFINE_SOLO_S32_CONST_EVEN(KNAME, MODE) \
+__attribute__((intel_reqd_sub_group_size(32), reqd_work_group_size(1024, 1, 1))) \
+__kernel void KNAME( \
+    __global const uint  *__restrict W_trel, \
+    __global const float *__restrict X_rot, \
+    __global const half  *__restrict Svh, \
+    __global ushort      *__restrict Out_bf16, \
+    __global float       *__restrict Partial, \
+    const int N, const int n_out, const int K, const int h_mode \
+) { \
+    __local float slm_red[4][128]; \
+    const int wg_n0    = (int)get_group_id(0) * 128; \
+    const int k_splits = (int)get_num_groups(1); \
+    V4_S32_M1_BODY_EVEN(MODE, 0u, 0u, 4, (int)get_group_id(1), X_rot) \
+}
+
+V4_DEFINE_SOLO_S32_CONST_EVEN(xefitq_v4_dec_m1_s32_k3p5, 1)
+V4_DEFINE_SOLO_S32_CONST_EVEN(xefitq_v4_dec_m1_s32_k5,   2)
+
+__attribute__((intel_reqd_sub_group_size(32), reqd_work_group_size(1024, 1, 1)))
+__kernel void xefitq_v4_dec_m1_s32_gen_even(
+    __global const uint  *__restrict W_trel,
+    __global const float *__restrict X_rot,
+    __global const half  *__restrict Svh,
+    __global ushort      *__restrict Out_bf16,
+    __global float       *__restrict Partial,
+    const int N, const int n_out, const int K, const int h_mode,
+    const uint n16_in, const uint mask16_in
+) {
+    __local float slm_red[4][128];
+    const int wg_n0    = (int)get_group_id(0) * 128;
+    const int k_splits = (int)get_num_groups(1);
+    V4_S32_M1_BODY_EVEN(0, n16_in, mask16_in, 4, (int)get_group_id(1), X_rot)
+}
+
+#define V4_DEFINE_PAIR_S32_CONST_EVEN(KNAME, MODE) \
+__attribute__((intel_reqd_sub_group_size(32), reqd_work_group_size(1024, 1, 1))) \
+__kernel void KNAME( \
+    __global const uint  *__restrict W_a, \
+    __global const uint  *__restrict W_b, \
+    __global const float *__restrict X_rot, \
+    __global const half  *__restrict Svh_a, \
+    __global const half  *__restrict Svh_b, \
+    __global ushort      *__restrict Out_a, \
+    __global ushort      *__restrict Out_b, \
+    __global float       *__restrict Partial_a, \
+    __global float       *__restrict Partial_b, \
+    const int N_a, const int n_out_a, \
+    const int N_b, const int n_out_b, \
+    const int K, const int h_mode, \
+    const int k_splits_a, const int k_splits_b, \
+    const int xr_stride \
+) { \
+    __local float slm_red[4][128]; \
+    const int tiles_a = N_a >> 7; \
+    const int gid     = (int)get_group_id(0); \
+    const int which   = (gid < tiles_a) ? 0 : 1; \
+    __global const uint  *W_trel   = which ? W_b       : W_a; \
+    __global const half  *Svh      = which ? Svh_b     : Svh_a; \
+    __global ushort      *Out_bf16 = which ? Out_b     : Out_a; \
+    __global float       *Partial  = which ? Partial_b : Partial_a; \
+    const int N        = which ? N_b        : N_a; \
+    const int n_out    = which ? n_out_b    : n_out_a; \
+    const int wg_n0    = (which ? (gid - tiles_a) : gid) * 128; \
+    const int k_splits = which ? k_splits_b : k_splits_a; \
+    __global const float *Xr = X_rot + (size_t)(which * xr_stride); \
+    V4_S32_M1_BODY_EVEN(MODE, 0u, 0u, 4, (int)get_group_id(1), Xr) \
+}
+
+V4_DEFINE_PAIR_S32_CONST_EVEN(xefitq_v4_pair_dec_m1_s32_k3p5, 1)
+V4_DEFINE_PAIR_S32_CONST_EVEN(xefitq_v4_pair_dec_m1_s32_k5,   2)
+
+__attribute__((intel_reqd_sub_group_size(32), reqd_work_group_size(1024, 1, 1)))
+__kernel void xefitq_v4_pair_dec_m1_s32_gen_even(
+    __global const uint  *__restrict W_a,
+    __global const uint  *__restrict W_b,
+    __global const float *__restrict X_rot,
+    __global const half  *__restrict Svh_a,
+    __global const half  *__restrict Svh_b,
+    __global ushort      *__restrict Out_a,
+    __global ushort      *__restrict Out_b,
+    __global float       *__restrict Partial_a,
+    __global float       *__restrict Partial_b,
+    const int N_a, const int n_out_a,
+    const int N_b, const int n_out_b,
+    const int K, const int h_mode,
+    const int k_splits_a, const int k_splits_b,
+    const int xr_stride,
+    const uint n16_a, const uint mask16_a,
+    const uint n16_b, const uint mask16_b
+) {
+    __local float slm_red[4][128];
+    const int tiles_a = N_a >> 7;
+    const int gid     = (int)get_group_id(0);
+    const int which   = (gid < tiles_a) ? 0 : 1;
+    __global const uint  *W_trel   = which ? W_b       : W_a;
+    __global const half  *Svh      = which ? Svh_b     : Svh_a;
+    __global ushort      *Out_bf16 = which ? Out_b     : Out_a;
+    __global float       *Partial  = which ? Partial_b : Partial_a;
+    const int N        = which ? N_b        : N_a;
+    const int n_out    = which ? n_out_b    : n_out_a;
+    const int wg_n0    = (which ? (gid - tiles_a) : gid) * 128;
+    const int k_splits = which ? k_splits_b : k_splits_a;
+    const uint n16_p   = which ? n16_b      : n16_a;
+    const uint m16_p   = which ? mask16_b   : mask16_a;
+    __global const float *Xr = X_rot + (size_t)(which * xr_stride);
+    V4_S32_M1_BODY_EVEN(0, n16_p, m16_p, 4, (int)get_group_id(1), Xr)
+}
+
+#define V4_DEFINE_TRIPLE_S32_CONST_EVEN(KNAME, MODE) \
+__attribute__((intel_reqd_sub_group_size(32), reqd_work_group_size(1024, 1, 1))) \
+__kernel void KNAME( \
+    __global const uint  *__restrict W_a, \
+    __global const uint  *__restrict W_b, \
+    __global const uint  *__restrict W_c, \
+    __global const float *__restrict X_rot, \
+    __global const half  *__restrict Svh_a, \
+    __global const half  *__restrict Svh_b, \
+    __global const half  *__restrict Svh_c, \
+    __global ushort      *__restrict Out_a, \
+    __global ushort      *__restrict Out_b, \
+    __global ushort      *__restrict Out_c, \
+    __global float       *__restrict Partial_a, \
+    __global float       *__restrict Partial_b, \
+    __global float       *__restrict Partial_c, \
+    const int N_a, const int n_out_a, \
+    const int N_b, const int n_out_b, \
+    const int N_c, const int n_out_c, \
+    const int K, const int h_mode, \
+    const int k_splits_a, const int k_splits_b, const int k_splits_c, \
+    const int xr_stride \
+) { \
+    __local float slm_red[4][128]; \
+    const int tiles_a = N_a >> 7; \
+    const int tiles_b = N_b >> 7; \
+    const int gid     = (int)get_group_id(0); \
+    const int which   = (gid < tiles_a) ? 0 : ((gid < tiles_a + tiles_b) ? 1 : 2); \
+    __global const uint  *W_trel   = (which == 0) ? W_a       : ((which == 1) ? W_b       : W_c); \
+    __global const half  *Svh      = (which == 0) ? Svh_a     : ((which == 1) ? Svh_b     : Svh_c); \
+    __global ushort      *Out_bf16 = (which == 0) ? Out_a     : ((which == 1) ? Out_b     : Out_c); \
+    __global float       *Partial  = (which == 0) ? Partial_a : ((which == 1) ? Partial_b : Partial_c); \
+    const int N        = (which == 0) ? N_a        : ((which == 1) ? N_b        : N_c); \
+    const int n_out    = (which == 0) ? n_out_a    : ((which == 1) ? n_out_b    : n_out_c); \
+    const int lgid     = (which == 0) ? gid        : ((which == 1) ? (gid - tiles_a) : (gid - tiles_a - tiles_b)); \
+    const int wg_n0    = lgid * 128; \
+    const int k_splits = (which == 0) ? k_splits_a : ((which == 1) ? k_splits_b : k_splits_c); \
+    __global const float *Xr = X_rot + (size_t)(which * xr_stride); \
+    V4_S32_M1_BODY_EVEN(MODE, 0u, 0u, 4, (int)get_group_id(1), Xr) \
+}
+
+V4_DEFINE_TRIPLE_S32_CONST_EVEN(xefitq_v4_triple_dec_m1_s32_k3p5, 1)
+V4_DEFINE_TRIPLE_S32_CONST_EVEN(xefitq_v4_triple_dec_m1_s32_k5,   2)
+
+__attribute__((intel_reqd_sub_group_size(32), reqd_work_group_size(1024, 1, 1)))
+__kernel void xefitq_v4_triple_dec_m1_s32_gen_even(
+    __global const uint  *__restrict W_a,
+    __global const uint  *__restrict W_b,
+    __global const uint  *__restrict W_c,
+    __global const float *__restrict X_rot,
+    __global const half  *__restrict Svh_a,
+    __global const half  *__restrict Svh_b,
+    __global const half  *__restrict Svh_c,
+    __global ushort      *__restrict Out_a,
+    __global ushort      *__restrict Out_b,
+    __global ushort      *__restrict Out_c,
+    __global float       *__restrict Partial_a,
+    __global float       *__restrict Partial_b,
+    __global float       *__restrict Partial_c,
+    const int N_a, const int n_out_a,
+    const int N_b, const int n_out_b,
+    const int N_c, const int n_out_c,
+    const int K, const int h_mode,
+    const int k_splits_a, const int k_splits_b, const int k_splits_c,
+    const int xr_stride,
+    const uint n16_a, const uint mask16_a,
+    const uint n16_b, const uint mask16_b,
+    const uint n16_c, const uint mask16_c
+) {
+    __local float slm_red[4][128];
+    const int tiles_a = N_a >> 7;
+    const int tiles_b = N_b >> 7;
+    const int gid     = (int)get_group_id(0);
+    const int which   = (gid < tiles_a) ? 0 : ((gid < tiles_a + tiles_b) ? 1 : 2);
+    __global const uint  *W_trel   = (which == 0) ? W_a       : ((which == 1) ? W_b       : W_c);
+    __global const half  *Svh      = (which == 0) ? Svh_a     : ((which == 1) ? Svh_b     : Svh_c);
+    __global ushort      *Out_bf16 = (which == 0) ? Out_a     : ((which == 1) ? Out_b     : Out_c);
+    __global float       *Partial  = (which == 0) ? Partial_a : ((which == 1) ? Partial_b : Partial_c);
+    const int N        = (which == 0) ? N_a        : ((which == 1) ? N_b        : N_c);
+    const int n_out    = (which == 0) ? n_out_a    : ((which == 1) ? n_out_b    : n_out_c);
+    const int lgid     = (which == 0) ? gid        : ((which == 1) ? (gid - tiles_a) : (gid - tiles_a - tiles_b));
+    const int wg_n0    = lgid * 128;
+    const int k_splits = (which == 0) ? k_splits_a : ((which == 1) ? k_splits_b : k_splits_c);
+    const uint n16_p   = (which == 0) ? n16_a      : ((which == 1) ? n16_b      : n16_c);
+    const uint m16_p   = (which == 0) ? mask16_a   : ((which == 1) ? mask16_b   : mask16_c);
+    __global const float *Xr = X_rot + (size_t)(which * xr_stride);
+    V4_S32_M1_BODY_EVEN(0, n16_p, m16_p, 4, (int)get_group_id(1), Xr)
+}
+
+#undef V4_DEFINE_TRIPLE_S32_CONST_EVEN
+#undef V4_DEFINE_PAIR_S32_CONST_EVEN
+#undef V4_DEFINE_SOLO_S32_CONST_EVEN
+#undef V4_S32_M1_BODY_EVEN
+#undef V4_GEN_EVEN_STEP_S32_REGS
+#undef V4_SHFL_HALF_U32
+#undef V4_SHL128_STEP
+#undef V4_K5_STEP_S32_F8
+#undef V4_K3P5_STEP_S32_F8
+
 // Packed 4-way Quad M=1 SIMD32 (both k=3 & k=4: L=512 N_SGK=2 for wave-balanced 224-WG split-K on 32 Xe-cores)
 #define V4_DEFINE_QUAD_S32(KNAME, IS_K4, LSIZE, N_SGK) \
 __attribute__((intel_reqd_sub_group_size(32), reqd_work_group_size(LSIZE, 1, 1))) \

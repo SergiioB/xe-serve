@@ -2404,7 +2404,8 @@ __kernel void KNAME( \
     const int kb0    = (int)get_group_id(1) * XF_STRIP_BLK_PER_ITEM; \
     const int g_nt_n = (n_begin >> 4) + nt_n; \
     const uint n32   = (uint)((N_U16) >> 1); \
-    const uint sb    = (lane == 0) ? ((uint)((N_U16) << 4) - 16u) : ((uint)lane * (uint)(N_U16) - 16u); \
+    const uint end_b = (uint)lane * (uint)(N_U16); \
+    const uint sb    = (end_b < 16u) ? ((uint)((N_U16) << 4) + end_b - 16u) : (end_b - 16u); \
     const uint u0_i  = sb >> 5; \
     const uint u1_i  = xf_wrap_idx_once(u0_i + 1u, n32); \
     const uint u2_i  = xf_wrap_idx_once(u1_i + 1u, n32); \
@@ -2593,7 +2594,8 @@ __kernel void xefitq_v4_strip_s8_zeroslm_even_le48(
     const uint n_u16      = (uint)(16 * ka) + popcount(m16);
     const uint n32        = n_u16 >> 1;
     const uint total_bits = n_u16 << 4;
-    const uint sb         = (lane == 0) ? (total_bits - 16u) : ((uint)lane * n_u16 - 16u);
+    const uint end_b      = (uint)lane * n_u16;
+    const uint sb         = (end_b < 16u) ? (total_bits + end_b - 16u) : (end_b - 16u);
     const uint u0_i       = sb >> 5;
     const uint u1_i       = xf_wrap_idx_once(u0_i + 1u, n32);
     const uint u2_i       = xf_wrap_idx_once(u1_i + 1u, n32);
@@ -2649,7 +2651,8 @@ __kernel void xefitq_v4_strip_s8_zeroslm_even_gt48(
     const uint n_u16      = (uint)(16 * ka) + popcount(m16);
     const uint n32        = n_u16 >> 1;
     const uint total_bits = n_u16 << 4;
-    const uint sb         = (lane == 0) ? (total_bits - 16u) : ((uint)lane * n_u16 - 16u);
+    const uint end_b      = (uint)lane * n_u16;
+    const uint sb         = (end_b < 16u) ? (total_bits + end_b - 16u) : (end_b - 16u);
     const uint u0_i       = sb >> 5;
     const uint u1_i       = xf_wrap_idx_once(u0_i + 1u, n32);
     const uint u2_i       = xf_wrap_idx_once(u1_i + 1u, n32);
@@ -2826,7 +2829,8 @@ __kernel void xefitq_v4_strip_s8_zeroslm_generic(
     const uint m16        = (frac_mask16 == 1u) ? 0xAAAAu : (frac_mask16 & 0xFFFFu);
     const uint n_u16      = (uint)(16 * ka) + popcount(m16);
     const uint total_bits = n_u16 << 4;
-    const uint sb         = (lane == 0) ? (total_bits - 16u) : ((uint)lane * n_u16 - 16u);
+    const uint end_b      = (uint)lane * n_u16;
+    const uint sb         = (end_b < 16u) ? (total_bits + end_b - 16u) : (end_b - 16u);
     const int need_words  = (n_u16 <= 48u) ? 2 : ((n_u16 <= 80u) ? 3 : 4);
     const long tw_step    = (long)n_tiles_n_tot * (long)n_u16;
     __global uint *Wq = (__global uint *)W_i8 + (long)nt_n * kb_tot * 128L;
@@ -2975,7 +2979,8 @@ __kernel void xefitq_v4_strip_s8_zeroslm_b18_generic(
     const uint m16        = (frac_mask16 == 1u) ? 0xAAAAu : (frac_mask16 & 0xFFFFu);
     const uint n_u16      = (uint)(16 * ka) + popcount(m16);
     const uint total_bits = n_u16 << 4;
-    const uint sb         = (lane == 0) ? (total_bits - 18u) : ((uint)lane * n_u16 - 18u);
+    const uint end_b      = (uint)lane * n_u16;
+    const uint sb         = (end_b < 18u) ? (total_bits + end_b - 18u) : (end_b - 18u);
     const int need_words  = (n_u16 <= 46u) ? 2 : ((n_u16 <= 78u) ? 3 : 4);
     const long tw_step    = (long)n_tiles_n_tot * (long)n_u16;
     __global uint *Wq = (__global uint *)W_i8 + (long)nt_n * kb_tot * 128L;
@@ -3044,7 +3049,8 @@ __kernel void xefitq_v4_strip_f16_generic(
     XF_COMPUTE_E16(ka, m16);
     uint b[16];
     if (is_b18 != 0) {
-        const uint sb = (lane == 0) ? (total_bits - 18u) : ((uint)lane * n_u16 - 18u);
+        const uint end_b = (uint)lane * n_u16;
+        const uint sb = (end_b < 18u) ? (total_bits + end_b - 18u) : (end_b - 18u);
         const int need_words = (n_u16 <= 46u) ? 2 : ((n_u16 <= 78u) ? 3 : 4);
         uint hi, mid, lo, xlo;
         xf_load_bitwin(tw, n_u16, sb, need_words, &hi, &mid, &lo, &xlo);
@@ -3055,7 +3061,8 @@ __kernel void xefitq_v4_strip_f16_generic(
         #pragma unroll
         for (int j = 0; j < 16; ++j) b[j] = xf_bsum_b18_6400(s[j]);
     } else {
-        const uint sb = (lane == 0) ? (total_bits - 16u) : ((uint)lane * n_u16 - 16u);
+        const uint end_b = (uint)lane * n_u16;
+        const uint sb = (end_b < 16u) ? (total_bits + end_b - 16u) : (end_b - 16u);
         const int need_words = (n_u16 <= 48u) ? 2 : ((n_u16 <= 80u) ? 3 : 4);
         uint hi, mid, lo, xlo;
         xf_load_bitwin(tw, n_u16, sb, need_words, &hi, &mid, &lo, &xlo);
