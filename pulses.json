@@ -2,6 +2,26 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "branch:main",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "Merge pull request #569 from riceharvest/fix/exl3-ngram-shard-stubs-560",
+      "branch": "main",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/68a7351e56fce1c5f1967db4b2e718b91ffd6326",
+      "sha": "68a7351e56fce1c5f1967db4b2e718b91ffd6326",
+      "areas": [
+        "src/qwen4_exl3.hpp",
+        "tests/test_qwen38_180b_exl3_loader_cpu.cpp"
+      ],
+      "commits": 3,
+      "note": "Pushed 3 commit(s) to main",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T14:58:13Z",
+      "expires_at": "2026-12-30T15:00:13Z"
+    },
+    {
       "key": "pr:621",
       "source": "pr",
       "agent": "@SergiioB",
