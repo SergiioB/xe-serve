@@ -2,6 +2,27 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "pr:530",
+      "source": "pr",
+      "agent": "@wronglebowsk",
+      "author": "wronglebowsk",
+      "topic": "fix(uma): cap auto Qwen4 prefill chunk at 1024 on integrated GPUs and clarify prefix-cache clamp",
+      "branch": "fix/uma-lnl-chunk-cap",
+      "pr": 530,
+      "url": "https://github.com/SergiioB/xe-serve/pull/530",
+      "sha": "10da7ad4e834511eb0d0ca4585d055b57df63ff7",
+      "areas": [
+        "src/qwen4_prefix_cache.hpp",
+        "src/vram_reserve.hpp",
+        "tests/test_vram_reserve_cpu.cpp"
+      ],
+      "commits": 0,
+      "note": "PR #530 synchronize",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T14:38:32Z",
+      "expires_at": "2026-12-30T14:40:32Z"
+    },
+    {
       "key": "pr:577",
       "source": "pr",
       "agent": "@Danmoreng",
