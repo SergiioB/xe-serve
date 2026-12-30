@@ -225,7 +225,12 @@ void test_swarm_conf_rows_monotonicity_and_fail_closed() {
 
     // 4) Arena fail-closed: smaller engine arena (< 32) never over-commits verify rows.
     {
+        xe2::SwarmVerifyBudgetPolicy def_pol{};
+        check(def_pol.disable_adaptive_m32, "default policy keeps adaptive M32 opt-in (disable_adaptive_m32=true)");
+        xe2::Qwen4InterleavePolicy def_il{};
+        check(!def_il.adaptive_budget_enabled, "default interleave keeps adaptive budget opt-in (false)");
         xe2::SwarmVerifyBudgetPolicy pol{};
+        pol.disable_adaptive_m32 = false;
         pol.is_exl3 = true;
         pol.engine_max_decode_batch = 16;
         pol.input_slots = 16;

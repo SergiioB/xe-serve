@@ -16,7 +16,7 @@
 //     confidence-weighted marginal expected accepted tokens (priority_weight * alpha^(k+1)), failing
 //     closed (`rows = 0`, `InvalidTelemetry`) on NaN/Inf/out-of-range telemetry.
 //   - Opt-in `--swarm-row-alloc dp`: exact finite-DP allocator with the same fail-closed contract.
-//   - Rollback (`XE_DISABLE_ADAPTIVE_SWARM_M32=1`): restores baseline EXL3 `exl3_exact16` (`M <= 16`,
+//   - Opt-in (`XE_ENABLE_ADAPTIVE_SWARM_M32=1`): enables `conf_rows` + EXL3 `M <= 32` swarm verify (default OFF: keeps baseline EXL3 `exl3_exact16` `M <= 16`,
 //     `C <= 8`) and the legacy uniform + deficit-round-robin planner across quants (1: every active
 //     lane gets its anchor row; 2: uniform cap `(budget - active) / drafting`; 3: for C > 4, leftover
 //     rows rotate one at a time via a persisted cursor).
@@ -49,14 +49,14 @@ struct SwarmCaps {
 // speculative quants (EXL3, KroQ, etc.) and lifts EXL3 batched verify up to
 // min(engine_max_decode_batch, 32): 32 rows on 32 GiB B70 (all C <= 16 lanes in one round), and
 // 16 rows on 12-16 GiB B580 (where weighted deficit round-robin serves 8 lanes/round with zero
-// starvation). Setting disable_adaptive_m32 (XE_DISABLE_ADAPTIVE_SWARM_M32=1) restores exact
+// starvation). Default disable_adaptive_m32=true (enable via XE_ENABLE_ADAPTIVE_SWARM_M32=1) preserves exact
 // baseline scheduling (EXL3 exact16 M <= 16 / C <= 8 and legacy uniform/deficit row planning).
 struct SwarmVerifyBudgetPolicy {
     bool is_exl3 = false;
     int engine_max_decode_batch = kMaxMultiSlotVerifyM;
     int input_slots = 0;
     bool swarm_row_alloc_dp = false;
-    bool disable_adaptive_m32 = false;
+    bool disable_adaptive_m32 = true;
     bool force_m32 = false;
 };
 

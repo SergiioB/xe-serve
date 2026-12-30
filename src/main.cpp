@@ -4134,7 +4134,7 @@ public:
         if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
             adaptive_mtp_k_ = mtp_batch_k_ == 3 && xe2::env_flag_on("XE_MTP_ADAPTIVE_K");
         }
-        interleave_.adaptive_budget_enabled = !xe2::env_flag_on("XE_DISABLE_ADAPTIVE_INTERLEAVE");
+        interleave_.adaptive_budget_enabled = xe2::env_flag_on("XE_ENABLE_ADAPTIVE_INTERLEAVE");
         if (stats) queue_stats_ = std::move(stats);
         engine_.init_slot_pool(max_slots_);
         worker_ = std::thread([this]() { run_loop(); });
@@ -4451,7 +4451,7 @@ private:
         const int input_slots = (int)indices.size();
         if (input_slots < 1 || input_slots > xe2::kMaxMultiSlotVerifyM) return false;
         static const bool force_swarm_m32 = xe2::env_flag_on("XE_DFLASH_SWARM_M32");
-        static const bool disable_adaptive_m32 = xe2::env_flag_on("XE_DISABLE_ADAPTIVE_SWARM_M32");
+        static const bool disable_adaptive_m32 = !xe2::env_flag_on("XE_ENABLE_ADAPTIVE_SWARM_M32");
         const auto budget_decision = xe2::resolve_swarm_verify_budget(xe2::SwarmVerifyBudgetPolicy{
             engine_.is_exl3(),
             engine_.max_decode_batch_,
@@ -4528,7 +4528,7 @@ private:
         swarm_caps.max_verify_rows = budget_decision.max_verify_rows;
         // --swarm-row-alloc dp (or XE_SWARM_ROW_ALLOC_DP) selects the exact finite-DP allocator;
         // otherwise default-ON adaptive M<=32 enables confidence-weighted unequal-row allocation
-        // (`use_conf_rows`), and XE_DISABLE_ADAPTIVE_SWARM_M32=1 restores the legacy uniform planner.
+        // (`use_conf_rows`) when XE_ENABLE_ADAPTIVE_SWARM_M32=1 is set; default keeps the legacy uniform planner.
         xe2::SwarmRoundTuning swarm_tuning;
         swarm_tuning.use_finite_dp = swarm_row_alloc_dp_;
         swarm_tuning.use_conf_rows = budget_decision.use_conf_rows;

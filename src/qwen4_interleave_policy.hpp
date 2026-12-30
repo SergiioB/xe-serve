@@ -26,12 +26,12 @@ namespace xe2 {
 struct Qwen4InterleavePolicy {
     int decode_steps_per_prefill = 1;
     long long decode_steps_since_prefill = 1LL << 40;  // "long ago": the first prefill chunk is never held back
-    // Adaptive step-time budget (default-ON; rollback via XE_DISABLE_ADAPTIVE_INTERLEAVE=1):
+    // Adaptive step-time budget (opt-in via XE_ENABLE_ADAPTIVE_INTERLEAVE=1; default OFF on Pro B70):
     // Caps prefill-induced decode stalls around T* = budget_overhead_ms + max(8 ms, 1.0 * decode_step_ema_ms)
     // by (a) shrinking interleaved text prefill chunks down to 64-token tiles when prefill_ms_per_tok_ema
     // indicates a long-context stall, and (b) deferring subsequent prefill chunks while paying down any
     // overshoot debt (bounded by max_adaptive_defer_steps so prefill is never starved).
-    bool adaptive_budget_enabled = true;
+    bool adaptive_budget_enabled = false;
     double decode_step_ema_ms = 0.0;
     double prefill_ms_per_tok_ema = 0.0;
     double budget_overhead_ms = 4.0;
@@ -68,7 +68,7 @@ struct Qwen4InterleavePolicy {
         if (!has_decoding || preserve_fixed_chunk) return base_chunk;
         const int cap = std::min(base_chunk, 512);
         // Vision jobs keep main's stable 512-token interleaved cap (never adaptively shrunk below 512
-        // and never bypassing the 512 cap on XE_DISABLE_ADAPTIVE_INTERLEAVE=1 rollback).
+        // and never bypassing the 512 cap when adaptive_budget_enabled is false).
         if (is_vision || !adaptive_budget_enabled || prefill_ms_per_tok_ema <= 0.0 || cap <= 64) return cap;
         const double raw = prefill_budget_ms() / prefill_ms_per_tok_ema;
         if (raw >= static_cast<double>(cap)) return cap;
