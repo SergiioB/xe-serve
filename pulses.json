@@ -2,34 +2,23 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:main",
+      "key": "branch:smoke/billboard-pr-pulse",
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "fix(minicpmo55): address line-by-line review findings from #561 (#618)",
-      "branch": "main",
+      "topic": "docs: temporary billboard PR presence smoke test",
+      "branch": "smoke/billboard-pr-pulse",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/79546dc70310f1a0115b2e21971638ec950350c7",
-      "sha": "79546dc70310f1a0115b2e21971638ec950350c7",
+      "url": "https://github.com/SergiioB/xe-serve/commit/52b1654a27763daab48cbd09b2bef3efa0e8eda9",
+      "sha": "52b1654a27763daab48cbd09b2bef3efa0e8eda9",
       "areas": [
-        "src/checkpoint_inspect.cpp",
-        "src/minicpmo55_audio.cpp",
-        "src/minicpmo55_audio.hpp",
-        "src/minicpmo55_canvas.hpp",
-        "src/minicpmo55_config.hpp",
-        "src/minicpmo55_duplex.hpp",
-        "src/minicpmo55_fc.hpp",
-        "src/minicpmo55_fc_xml.hpp",
-        "src/minicpmo55_manifest.hpp",
-        "src/minicpmo55_model.cpp",
-        "src/minicpmo55_model.hpp",
-        "src/minicpmo55_talker.cpp"
+        "docs/BILLBOARD-SMOKE-TEST.md"
       ],
       "commits": 1,
-      "note": "Pushed 1 commit(s) to main",
+      "note": "Pushed 1 commit(s) to smoke/billboard-pr-pulse",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T12:58:35Z",
-      "expires_at": "2026-12-30T13:00:35Z"
+      "updated_at": "2026-12-30T13:40:26Z",
+      "expires_at": "2026-12-30T13:42:26Z"
     }
   ]
 }
