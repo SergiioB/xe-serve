@@ -195,6 +195,32 @@ inline TopologySelection select_topology(const std::vector<std::string>& args,
             const int n = parse_positive(v);
             if (n > 0) apply_first_n(n);
         }
+        return sel;
+    }
+    // Respect Level Zero ZE_AFFINITY_MASK (e.g. ZE_AFFINITY_MASK=0 or 0,1) so sysfs GPU counts
+    // never over-provision --tp / VRAM budgets when the caller pins a card via the environment.
+    if (const char* mask_env = xe_env_first({"ZE_AFFINITY_MASK"}); mask_env && mask_env[0] != '\0') {
+        std::string mask(mask_env);
+        std::vector<int> ids;
+        size_t start = 0;
+        while (start <= mask.size()) {
+            size_t comma = mask.find(',', start);
+            std::string part = mask.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+            // Strip leading/trailing spaces and optional sub-device suffix (e.g. "0.0" -> "0")
+            while (!part.empty() && (part.front() == ' ' || part.front() == '	')) part.erase(part.begin());
+            while (!part.empty() && (part.back() == ' ' || part.back() == '	')) part.pop_back();
+            size_t dot = part.find('.');
+            if (dot != std::string::npos) part = part.substr(0, dot);
+            const int id = parse_positive(part);
+            if (!part.empty() && (part == "0" || id > 0)) {
+                bool seen = false;
+                for (int x : ids) if (x == id) { seen = true; break; }
+                if (!seen) ids.push_back(id);
+            }
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+        if (!ids.empty()) apply_subset(ids);
     }
     return sel;
 }
