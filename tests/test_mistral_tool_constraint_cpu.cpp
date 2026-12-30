@@ -117,6 +117,38 @@ int main() {
     opt.tool_choice_mode = "auto";
     MistralToolConstraint c(tok, vocab, tools, opt);
     assert(c.opener() == open && !c.active());
+    // A bare tool name is ordinary text. It cannot introduce native arguments.
+    feed(c, "write_stdin");
+    assert(!allowed(c, args) && allowed(c, end) && allowed(c, open));
+    {
+        bool rejected = false;
+        try { c.accept(args); } catch (const std::runtime_error&) { rejected = true; }
+        assert(rejected && !c.active());
+
+        // The draft can still propose the control. Only the target is masked.
+        xe2::SamplingParams sp;
+        sp.temperature = 1.f;
+        sp.min_p = 0.005f;
+        const float q = 1.f;
+        for (bool full : {false, true}) {
+            xe2::Sampler sampler(1337);
+            int replacement = -1;
+            float scores[] = {50.f, 1.f};
+            int ids[] = {args, open};
+            const int n = c.filter_candidates(scores, ids, 2, (int)logits.size(), eos);
+            assert(n == 1 && ids[0] == open && scores[0] == 1.f);
+            std::fill(logits.begin(), logits.end(), -100.f);
+            logits[args] = 50.f;
+            logits[open] = 1.f;
+            c.mask(logits.data(), (int)logits.size(), eos);
+            const bool ok = full
+                ? sampler.verify_draft_token_dist(logits.data(), (int)logits.size(), args, &args, &q, 1, sp, replacement)
+                : sampler.verify_draft_token_dist_topk(scores, ids, n, args, &args, &q, 1, sp, replacement);
+            assert(!ok && replacement == open && !c.active());
+        }
+    }
+    feed(c, "[ARGS]{}");  // Literal bytes remain legal.
+    assert(!c.active());
     feed(c, "Literal [TOOL_CALLS]edit[ARGS]{}");
     assert(!c.active() && allowed(c, end));
     feed(c, "[THINK]plan[TOOL_CALLS]", true);
@@ -162,7 +194,7 @@ int main() {
     feed(c, "}]");
     assert(!allowed(c, end) && !allowed(c, byte_base + '}')); // Missing root path.
     feed(c, R"(,"path":"a"})");
-    assert(!c.active() && allowed(c, end) && allowed(c, open));
+    assert(!c.active() && allowed(c, end) && allowed(c, open) && !allowed(c, args));
 
     // Reversing the usual field order is legal, including in a nested object.
     feed(c, "[TOOL_CALLS]edit[ARGS]", true);

@@ -385,6 +385,7 @@ static void test_draft_policy() {
     struct Row {
         int count = 2;
         float val[2] = {-0.5f, 0.0f};
+        int idx[2] = {1, 2};
         float tail_bound = -8.0f;
     } row;
     CHECK(nc_row_certified(row, .005f, 1.f));
@@ -436,6 +437,18 @@ static void test_draft_policy() {
     right.keep_full = false;
     right.capture(batch, 2, 1, read);
     CHECK(right.full[0].empty());
+
+    // A masked peak can invalidate a previously certified target or bonus.
+    // Save only the affected row before another writer reuses the device buffer.
+    right.idle_veto = 4;
+    batch[3].tail_bound = -8.f;
+    batch[3].idx[1] = 4;
+    right.capture(batch, 2, 1, read);
+    CHECK(right.full[0].empty() && right.full[1] == std::vector<float>{3.f});
+    right.capture(batch, 3, 0, read);
+    CHECK(right.full[0] == std::vector<float>{3.f} && right.full[1].empty());
+    left.capture(batch, 3, 0, read);
+    CHECK(left.full[0].empty());
 
     // T=2 admits -8.5 below the GPU gather margin of 8, even with Min-P .005.
     batch[0].count = 1;

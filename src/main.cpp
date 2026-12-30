@@ -9941,7 +9941,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
     // Prompt checkpoints include the draft even for turns that decode without
     // speculation. Generated rows may not have corresponding committed taps.
     const bool need_spec_prefix = df || want_mtp;
-    const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr || (tools && want_mtp);
+    const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr || tools != nullptr;
     const bool want_logits = do_sample || tool_tail || !dump_logits_path.empty();
     xe2::Glm5SpecPlan plan;
     plan.mode = xe2::Glm5SoloMode::Off;
@@ -10071,7 +10071,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
     auto pick_target = [&](int argmax) {
         return budgeted_token(io, [&] {
             if (!do_sample && !tool_tail) return argmax;
-            if (tools && tools->active()) tools->mask(logits.data(), vocab, eos_ids);
+            if (tools) tools->mask(logits.data(), vocab, eos_ids);
             return xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids);
         });
     };
@@ -10120,7 +10120,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         // The proposal must retain exactly the distribution it was drawn from.
         // Only filter target candidates. Re-certify using the original tail
         // bound since a veto of the peak can lower the Min-P threshold.
-        if (tools && tools->active()) {
+        if (tools) {
             row.count = tools->filter_candidates(row.val, row.idx, row.count, vocab, eos_ids);
         }
         return topk_row_is_exact(row);
@@ -10128,7 +10128,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
     const bool share_min_p = gpu_topk_eligible && sp.top_k == 0 && sp.min_p > 0.0f &&
                              (pipe.num_stages() == 1 || pipe.tp2()) && xe2::env_flag_on("XE_NC_SHARED_MIN_P");
     // Unmasked nucleus masses do not certify a masked distribution.
-    const bool gpu_nucleus = do_sample && !io.structured && !io.thinking_budget && !(tools && want_mtp) &&
+    const bool gpu_nucleus = do_sample && !io.structured && !io.thinking_budget && !tools &&
                              xe2::Sampler::nucleus_from_topk_ok(sp) && sp.min_p == 0.0f;
     bool shares_steps = turn && !tool_tail && (gpu_topk_eligible ? (bounded_k || share_min_p)
                                                                : (gpu_nucleus || (!do_sample && !io.thinking_budget)));
@@ -10145,6 +10145,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         if (shares_steps) shared_round = !turn->alone();
         else if (turn) turn->yield();
         step_output.keep_full = tools && tools->active();
+        step_output.idle_veto = tools && !step_output.keep_full ? tools->args_id() : -1;
     };
     if (gpu_topk_eligible) {
         step_output.top_k = sp.top_k;
@@ -10171,7 +10172,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             shared_has_picked = false;
             return shared_picked;
         }
-        if (tools && tools->active()) {
+        if (tools) {
             if (certify_target(shared_rows[0])) return pick_shared(shared_rows[0]);
             auto& full = step_output.full[0];
             if (full.size() != (size_t)vocab) throw std::logic_error("missing shared target logits");
@@ -10357,7 +10358,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         };
         std::vector<float> masked;
         auto masked_row = [&](const float* row) -> const float* {
-            if (!tools || !tools->active()) return row;
+            if (!tools) return row;
             masked.assign(row, row + vocab);
             tools->mask(masked.data(), vocab, eos_ids);
             ++tool_full;
@@ -10618,10 +10619,11 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             } else if (gpu_topk_eligible) {
                 pipe.forward_topk({(int32_t)tok}, pos, false, tk_rows);
                 kv_tokens.push_back(prev);
-                if (!tk_rows.empty() && topk_row_is_exact(tk_rows[0])) {
+                if (!tk_rows.empty() && certify_target(tk_rows[0])) {
                     tok = sampler.sample_from_topk(tk_rows[0].val, tk_rows[0].idx, tk_rows[0].count, sp);
                 } else {
                     pipe.read_last_logits_row(0, logits);
+                    if (tools) tools->mask(logits.data(), vocab, eos_ids);
                     tok = sampler.sample_one(logits.data(), vocab, sp);
                 }
             } else if (gpu_nucleus) {

@@ -2125,7 +2125,11 @@ MistralToolConstraint::MistralToolConstraint(const Tokenizer& tok, std::shared_p
 
 void MistralToolConstraint::mask(float* logits, int size, const std::set<int>& eos) {
     if (arguments_) return arguments_->mask(logits, size, eos);
-    if (node_ < 0) return;
+    if (node_ < 0) {
+        // Only a complete declared name can introduce native arguments.
+        if (args_id_ < size) logits[args_id_] = -std::numeric_limits<float>::infinity();
+        return;
+    }
     allowed_.clear();
     const auto allow = [&](int id) {
         if (id >= 0 && id < size && !eos.contains(id) && std::isfinite(logits[id]))
@@ -2140,7 +2144,16 @@ void MistralToolConstraint::mask(float* logits, int size, const std::set<int>& e
 
 int MistralToolConstraint::filter_candidates(float* scores, int* ids, int count, int vocab,
                                               const std::set<int>& eos) {
-    if (!active()) return count;
+    if (!active()) {
+        // Keep ordinary text, EOS and the opener. Never interpret literal bytes as controls.
+        int kept = 0;
+        for (int i = 0; i < count; ++i) {
+            if (ids[i] == args_id_) continue;
+            ids[kept] = ids[i];
+            scores[kept++] = scores[i];
+        }
+        return kept;
+    }
     const auto mask = arguments_ ? arguments_->prepare_gpu_bitmask(eos, -1, vocab) : GrammarGpuMaskView{};
     int kept = 0;
     for (int i = 0; i < count; ++i) {
@@ -2164,6 +2177,7 @@ void MistralToolConstraint::accept(int token) {
         arguments_->accept(token);
         if (arguments_->complete()) arguments_.reset();
     } else if (node_ < 0) {
+        if (token == args_id_) throw std::runtime_error("unexpected Mistral [ARGS] outside a tool call");
         if (token == open_id_) node_ = 0;
     } else if (token == args_id_ && names_[node_].spec.grammar) {
         arguments_ = std::make_unique<StructuredOutput>(names_[node_].spec, tok_, vocab_, false);
