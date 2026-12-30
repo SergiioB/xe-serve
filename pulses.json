@@ -2,28 +2,34 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:540",
+      "key": "pr:645",
       "source": "pr",
-      "agent": "@athenagaliotos-pixel",
-      "author": "athenagaliotos-pixel",
-      "topic": "fix(nemotron_h): load Cascade-3 EXL3 files from exllamav3 1.7.4 and later",
-      "branch": "cascade-exl3-loader",
-      "pr": 540,
-      "url": "https://github.com/SergiioB/xe-serve/pull/540",
-      "sha": "bcc4324d53ee866e1e6519169283825b243c5706",
+      "agent": "@Danmoreng",
+      "author": "Danmoreng",
+      "topic": "MiniCPM-o 5.5 [6/6] Stream validated client tool calls during duplex conversations",
+      "branch": "feat/minicpmo55-live-tools",
+      "pr": 645,
+      "url": "https://github.com/SergiioB/xe-serve/pull/645",
+      "sha": "6129efe240be5b4f5541e792cbf63ab9b1b88f4c",
       "areas": [
-        "src/nemotron_h_config.hpp",
-        "src/nemotron_h_exl3.hpp",
-        "src/nemotron_h_layout.hpp",
-        "src/nemotron_h_model.cpp",
-        "tests/nemotron_h_ref_generate.cpp",
-        "tests/test_nemotron_h_exl3_cpu.cpp"
+        "kernels/build_all.sh",
+        "kernels/minicpmo55_asr.h",
+        "kernels/minicpmo55_ops.cl",
+        "kernels/minicpmo55_voice.h",
+        "src/cohere_asr.cpp",
+        "src/cohere_asr.hpp",
+        "src/cohere_asr_config.hpp",
+        "src/cohere_asr_features.hpp",
+        "src/http_connection.hpp",
+        "src/http_server.cpp",
+        "src/http_server.hpp",
+        "src/json_mini.hpp"
       ],
       "commits": 0,
-      "note": "PR #540 synchronize",
+      "note": "PR #645 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T20:00:18Z",
-      "expires_at": "2026-12-30T20:02:18Z"
+      "updated_at": "2026-12-30T20:02:51Z",
+      "expires_at": "2026-12-30T20:04:51Z"
     }
   ]
 }
