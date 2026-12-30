@@ -36,6 +36,13 @@ struct Qwen3GdnSnapshot {
     }
 };
 
+// Multi-slot server: complete state of one slot after n_tokens. Per layer: GDN state and conv ring, or the first
+// n_tokens rows of K and V and, with INT8 KV, of their scales.
+struct Qwen3SlotPrefix {
+    int n_tokens = 0;
+    std::vector<uint8_t> state;
+};
+
 inline size_t q3_gdn_snapshot_conv_bytes(int c_qkv) {
     return 16ULL * (size_t)c_qkv * sizeof(uint16_t);
 }

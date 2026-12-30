@@ -478,6 +478,11 @@ public:
     void restore_prefix_snapshot(const Qwen3GdnSnapshot& snap);
     size_t prefix_snapshot_bytes() const;
 
+    // One slot's complete state after n_tokens (GDN state plus KV rows) for qwen3_prefix_cache.hpp. Single GPU.
+    size_t slot_prefix_bytes(int n_tokens) const;
+    void capture_slot_prefix(int slot, int n_tokens, Qwen3SlotPrefix& out);
+    void restore_slot_prefix(int slot, const Qwen3SlotPrefix& snap);
+
     // GPU top-64 + softmax mass (single GPU; serial nucleus path and scheduler nucleus rows).
     void read_top64_and_mass(float temperature, GpuTop64Mass& out);
     void read_top64_and_mass_rows(int n, const float* temperatures, GpuTop64Mass* out);
@@ -566,6 +571,7 @@ private:
     void enqueue_top64(void* logits, int rows);
     void merge_candidates(int rows, float* vals, int* ids, int* next);
     void read_logits_rows(float* dst, int start, int rows);
+    template <class F> void for_slot_prefix(int slot, int n_tokens, F&& part) const;
     void invalidate_step_graphs();
     void enqueue_step_body(int M, int num_splits, bool compute_lm_head, bool is_verify,
                            int out_mode = 0, float mass_temp = 0.0f);

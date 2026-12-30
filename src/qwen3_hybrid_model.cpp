@@ -2853,6 +2853,67 @@ void Qwen3HybridEngine::reset_slot(int slot) {
     slots_topk_ready_ = false;
 }
 
+// Every part of a slot's state after n_tokens: part(device pointer, bytes). KV rows are [position][Hkv][D].
+template <class F>
+void Qwen3HybridEngine::for_slot_prefix(int slot, int n_tokens, F&& part) const {
+    const size_t s = (size_t)slot, rows = (size_t)n_tokens * (size_t)local_.Hkv;
+    const Q3KvRowBytes row = q3_kv_row_bytes(kv_quant_, local_.D);
+    for (const auto& lw : layers_) {
+        if (lw.is_linear) {
+            part(lw.slot_S_state[s], gdn_sstate_layer_bytes());
+            part(lw.slot_conv_ring[s], q3_gdn_snapshot_conv_bytes(c_qkv_));
+        } else {
+            part(lw.slot_k_cache[s], rows * row.data);
+            part(lw.slot_v_cache[s], rows * row.data);
+            if (row.scale != 0) {
+                part(lw.slot_k_scale[s], rows * row.scale);
+                part(lw.slot_v_scale[s], rows * row.scale);
+            }
+        }
+    }
+}
+
+size_t Qwen3HybridEngine::slot_prefix_bytes(int n_tokens) const {
+    size_t total = 0;
+    for_slot_prefix(0, n_tokens, [&](void*, size_t bytes) { total += bytes; });
+    return total;
+}
+
+void Qwen3HybridEngine::capture_slot_prefix(int slot, int n_tokens, Qwen3SlotPrefix& out) {
+    if (!peers_.empty() || shard_.size != 1) throw std::runtime_error("Fail-closed: Qwen3 slot prefix requires a single-GPU engine");
+    if (slot < 0 || slot >= num_slots_ || n_tokens < 1 || n_tokens > max_seq_) {
+        throw std::runtime_error("Qwen3HybridEngine::capture_slot_prefix slot or n_tokens out of range");
+    }
+    drain_deferred();
+    l0_.sync();
+    imm_dirty_ = false;
+    out.n_tokens = n_tokens;
+    out.state.resize(slot_prefix_bytes(n_tokens));
+    L0Runtime::DmaUnwindGuard guard(l0_);
+    size_t off = 0;
+    for_slot_prefix(slot, n_tokens, [&](void* p, size_t bytes) { l0_.d2h(out.state.data() + off, p, bytes); off += bytes; });
+    l0_.sync();
+}
+
+void Qwen3HybridEngine::restore_slot_prefix(int slot, const Qwen3SlotPrefix& snap) {
+    if (!peers_.empty() || shard_.size != 1) throw std::runtime_error("Fail-closed: Qwen3 slot prefix requires a single-GPU engine");
+    if (slot < 0 || slot >= num_slots_ || snap.n_tokens < 1 || snap.n_tokens > max_seq_ ||
+        snap.state.size() != slot_prefix_bytes(snap.n_tokens)) {
+        throw std::invalid_argument("Fail-closed: Qwen3 slot prefix does not fit this engine");
+    }
+    drain_deferred();
+    l0_.sync();
+    imm_dirty_ = false;
+    L0Runtime::DmaUnwindGuard guard(l0_);
+    size_t off = 0;
+    for_slot_prefix(slot, snap.n_tokens, [&](void* p, size_t bytes) {
+        l0_.h2d(p, snap.state.data() + off, bytes); // h2d-batch-synced
+        off += bytes;
+    });
+    l0_.sync();
+    invalidate_m1_sample_cache();
+}
+
 size_t Qwen3HybridEngine::prefix_snapshot_bytes() const {
     int n_linear = 0;
     for (bool lin : cfg_.is_linear) if (lin) ++n_linear;

@@ -51,6 +51,7 @@
 #include "nemotron_h_prefix_cache.hpp"
 #include "qwen3_hybrid_model.hpp"
 #include "qwen3_dflash2.hpp"
+#include "qwen3_prefix_cache.hpp"
 #include "qwen4_model.hpp"
 #include "qwen4_vision.hpp"
 #include "frame_ingest.hpp"
@@ -13043,8 +13044,9 @@ static int run_main(int argc, char** original_argv) {
         if (tp_size != 1 || pp_size != 1 || pp_auto) {
             throw std::runtime_error("--max-concurrent > 1 dense batching does not support --tp or --pp");
         }
-        if (prefix_cache_mb > 0 && model_type != "inkling2_loop" && model_type != "llama" && model_type != "qwen3") {
-            throw std::runtime_error("--prefix-cache-mb is Qwen4 / Llama / Qwen3 / Inkling-2 dense batching only");
+        if (prefix_cache_mb > 0 && model_type != "inkling2_loop" && model_type != "llama" && model_type != "qwen3" &&
+            model_type != "qwen3_5" && model_type != "qwen3_5_text") {
+            throw std::runtime_error("--prefix-cache-mb is Qwen4 / Llama / Qwen3 / Qwen3.5 / Inkling-2 dense batching only");
         }
     }
     if (nemochonk_type && max_concurrent > 1 && (!serve_mode || max_concurrent > xe2::kNemoChonkSlotRowsMax)) {
@@ -15007,12 +15009,24 @@ static int run_main(int argc, char** original_argv) {
             }
             auto hcfg = http_cfg(engine.max_seq_);
             hcfg.max_concurrent = max_concurrent;
-            hcfg.prefix_cache = false;
             hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
             hcfg.drafter = "none";
             hcfg.thinking_budget_enforced = true;
-            std::printf("[prefix-cache] disabled (qwen3_5 dense multi-slot: per-slot GDN state resets on admission)\n");
-            xe2::DenseBatchScheduler scheduler(engine, chunk, eos_ids, decode_steps_per_prefill, false, log_requests);
+            // Live slots plus host copies of shared system texts, never more than 25% of MemAvailable.
+            std::unique_ptr<xe2::Qwen3SlotPrefixCache<xe2::Qwen3HybridEngine>> tier2;
+            if (prefix_cache_enabled && prefix_cache_mb != 0) {
+                const uint64_t budget = (prefix_cache_mb > 0) ? ((uint64_t)prefix_cache_mb << 20) : (1024ULL << 20);
+                tier2 = std::make_unique<xe2::Qwen3SlotPrefixCache<xe2::Qwen3HybridEngine>>(
+                    engine, (size_t)std::min<uint64_t>(budget, xe2::mem_available_bytes() / 4));
+                hcfg.prefix_cache_bytes = [cache = tier2.get()] { return (uint64_t)cache->bytes(); };
+            }
+            hcfg.prefix_cache = tier2 != nullptr;
+            std::printf("[prefix-cache] %s (%s)\n", tier2 ? "enabled" : "disabled",
+                        tier2 ? ("live slots + shared system prefixes, budget=" +
+                                 std::to_string(tier2->budget_bytes() >> 20) + " MiB").c_str()
+                              : "--no-prefix-cache");
+            xe2::DenseBatchScheduler scheduler(engine, chunk, eos_ids, decode_steps_per_prefill, tier2 != nullptr,
+                                               log_requests, {}, tier2.get());
             hcfg.queue_wait = scheduler.queue_wait_stats();
             return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 return scheduler.submit(req, std::move(cb));

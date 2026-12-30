@@ -45,22 +45,6 @@ inline bool dense_batch_model(std::string_view type) noexcept {
            type == "inkling2_loop" || type == "gemma4";
 }
 
-// Optional Tier-2 prefix store behind the scheduler: host snapshots of a slot's restoreable state,
-// so a conversation whose slot was reused can resume without re-prefilling (Inkling-2 today).
-// All calls run on the scheduler worker thread, which owns the engine; implementers only need
-// their own locking for diagnostic reads from other threads.
-struct DensePrefixTier2 {
-    virtual ~DensePrefixTier2() = default;
-    // Restore the longest cached strict prefix of `prompt` into a freshly reset slot.
-    // Returns the restored token count (0 = miss). Sets `restore_ms` when non-null.
-    virtual int restore(int slot, const std::vector<int32_t>& prompt, double* restore_ms = nullptr) = 0;
-    // Snapshot the slot's live state covering `n_tokens` (prompt + generated). Returns bytes stored, or -1 when skipped.
-    virtual int64_t capture(int slot, int n_tokens, const std::vector<int32_t>& tokens, double* capture_ms = nullptr) = 0;
-    // Diagnostics.
-    virtual size_t entries() const = 0;
-    virtual size_t bytes() const = 0;
-};
-
 template <class Engine>
 class DenseBatchScheduler {
     using Clock = std::chrono::steady_clock;
@@ -80,6 +64,7 @@ class DenseBatchScheduler {
         int pos = 0;          // prefill cursor until admission completes, then current decode position
         int token = 0;        // latest generated token fed to decode_slots
         int prefill_pos = 0;
+        int system_stop = 0;  // end of a system text the Tier-2 store still wants; one prefill chunk ends there
         uint64_t id = 0;
         Clock::time_point enqueued, start, first;
         QueueWaitReason wait_reason = QueueWaitReason::NotBlocked;
@@ -246,8 +231,10 @@ class DenseBatchScheduler {
             if (!prefix_cache_enabled_) return {static_cast<int>(s), 0};
             const auto& p = prefixes_[s];
             const size_t limit = std::min(p.tokens.size(), prompt.size() - 1);
-            const size_t n =
-                std::mismatch(prompt.begin(), prompt.begin() + limit, p.tokens.begin()).first - prompt.begin();
+            size_t n = std::mismatch(prompt.begin(), prompt.begin() + limit, p.tokens.begin()).first - prompt.begin();
+            // A ring slot is reset unless its whole history matches, so a partial match must not cost another
+            // conversation its state while an empty or older slot is free.
+            if (ring && n != p.tokens.size()) n = 0;
             const bool tie = best >= 0 && n == longest;
             const bool better_positive = tie && n != 0 && p.last_use > prefixes_[best].last_use;
             const bool older_zero = tie && n == 0 && p.last_use < prefixes_[best].last_use;
@@ -319,6 +306,9 @@ class DenseBatchScheduler {
                             j->stats.tier2_restore_ms = restore_ms;
                         }
                     }
+                    const int system = j->req.system_prefix_tokens;
+                    if (tier2_ != nullptr && system > (int)effective_match && system < (int)j->req.prompt_ids.size() &&
+                        tier2_->wants_system_prefix(system)) j->system_stop = system;
                 }
             } catch (...) {
                 admission_error = std::current_exception();
@@ -415,7 +405,7 @@ class DenseBatchScheduler {
         try {
             const int total = (int)j->req.prompt_ids.size();
             const int begin = j->prefill_pos;
-            const int m = std::min(chunk_, total - begin);
+            const int m = std::min(chunk_, (begin < j->system_stop ? j->system_stop : total) - begin);
             const bool last = begin + m == total;
             if ((int)prefill_pos_buf_.size() < m) prefill_pos_buf_.resize((size_t)m);
             if ((int)prefill_out_buf_.size() < m) prefill_out_buf_.resize((size_t)m);
@@ -432,6 +422,13 @@ class DenseBatchScheduler {
             }
             j->prefill_pos = begin + m;
             j->stats.prefill_tokens += m;
+            if (j->prefill_pos == j->system_stop) {
+                try {
+                    tier2_->capture_system_prefix(j->slot, prefixes_[(size_t)j->slot].tokens);
+                } catch (const std::exception& e) {   // an optional copy must not fail the request
+                    std::fprintf(stderr, "[dense-sched] system prefix capture failed: %s\n", e.what());
+                }
+            }
             j->publish_progress(j->prefill_pos, (int64_t)std::llround(ms_since(j->start, Clock::now())));
             if (j->cancelled.load(std::memory_order_relaxed) || xe2::serve_stop_requested()) {
                 finish_job(j);

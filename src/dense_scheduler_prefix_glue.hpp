@@ -17,6 +17,26 @@
 
 namespace xe2 {
 
+// Optional Tier-2 prefix store behind the scheduler: host snapshots of a slot's restoreable state,
+// so a conversation whose slot was reused can resume without re-prefilling (Inkling-2 and Qwen3.5 today).
+// All calls run on the scheduler worker thread, which owns the engine; implementers only need
+// their own locking for diagnostic reads from other threads.
+struct DensePrefixTier2 {
+    virtual ~DensePrefixTier2() = default;
+    // Restore the longest cached strict prefix of `prompt` into a freshly reset slot.
+    // Returns the restored token count (0 = miss). Sets `restore_ms` when non-null.
+    virtual int restore(int slot, const std::vector<int32_t>& prompt, double* restore_ms = nullptr) = 0;
+    // Snapshot the slot's live state covering `n_tokens` (prompt + generated). Returns bytes stored, or -1 when skipped.
+    virtual int64_t capture(int slot, int n_tokens, const std::vector<int32_t>& tokens, double* capture_ms = nullptr) = 0;
+    // Opt-in for stores that keep system texts shared by many requests: when true, prefill of a prompt whose system
+    // text is not cached stops once at its end and hands the slot's state after `tokens` to capture_system_prefix().
+    virtual bool wants_system_prefix(int /*n_tokens*/) const { return false; }
+    virtual int64_t capture_system_prefix(int /*slot*/, const std::vector<int32_t>& /*tokens*/) { return -1; }
+    // Diagnostics.
+    virtual size_t entries() const = 0;
+    virtual size_t bytes() const = 0;
+};
+
 template <class Engine>
 inline constexpr bool dense_has_planned_v = requires(Engine& e, int n, const int* s, const int* t,
                                                      const int* p, int* o, int mode, float mt) {
