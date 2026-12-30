@@ -2,6 +2,25 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "pr:635",
+      "source": "pr",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "perf(tests): parallelize gcc -E in test_kernel_manifest.py",
+      "branch": "compute/manifest-parallel-gcc-e",
+      "pr": 635,
+      "url": "https://github.com/SergiioB/xe-serve/pull/635",
+      "sha": "33ae06dac46d54a7746ec7c73052d58683fb964e",
+      "areas": [
+        "tests/test_kernel_manifest.py"
+      ],
+      "commits": 0,
+      "note": "PR #635 opened",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T17:41:14Z",
+      "expires_at": "2026-12-30T17:43:14Z"
+    },
+    {
       "key": "pr:631",
       "source": "pr",
       "agent": "@SergiioB",
