@@ -6,19 +6,27 @@
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "Merge pull request #637 from SergiioB/cursor/add-t3-json-850a",
+      "topic": "Merge pull request #639 from vogeligor-oss/perf/muse-q4-inline-scales",
       "branch": "main",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/d70adcfd16ef667980dc304d130a39965af1ff33",
-      "sha": "d70adcfd16ef667980dc304d130a39965af1ff33",
+      "url": "https://github.com/SergiioB/xe-serve/commit/5dba0887dd29eee54615211800769a3a01d959e0",
+      "sha": "5dba0887dd29eee54615211800769a3a01d959e0",
       "areas": [
-        "t3.json"
+        "kernels/build_all.sh",
+        "kernels/muse_glimmer_ops.cl",
+        "src/muse_glimmer_model.cpp",
+        "src/muse_int4_defaults.hpp",
+        "src/muse_q4_strip.hpp",
+        "tests/test_muse_q4_strip_cpu.cpp",
+        "tests/test_muse_q4_t16_gpu.cpp",
+        "docs/reference/xe2-xmx-kroq-playbooks.md",
+        "skills/xe-serve-xe2-xmx-playbooks/SKILL.md"
       ],
       "commits": 2,
       "note": "Pushed 2 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T18:44:52Z",
-      "expires_at": "2026-12-30T18:46:52Z"
+      "updated_at": "2026-12-30T18:46:56Z",
+      "expires_at": "2026-12-30T18:48:56Z"
     }
   ]
 }
