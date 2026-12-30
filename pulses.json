@@ -1,4 +1,24 @@
 {
   "schema": 1,
-  "pulses": []
+  "pulses": [
+    {
+      "key": "branch:main",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "Merge pull request #572 from riceharvest/docs/b50-receipt-564",
+      "branch": "main",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/d937c7c905f113123a547faaeb49a568d317e67e",
+      "sha": "d937c7c905f113123a547faaeb49a568d317e67e",
+      "areas": [
+        "docs/BENCHMARKS.md"
+      ],
+      "commits": 2,
+      "note": "Pushed 2 commit(s) to main",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T13:46:31Z",
+      "expires_at": "2026-12-30T13:48:31Z"
+    }
+  ]
 }
