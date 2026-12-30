@@ -239,8 +239,9 @@ struct QsaSharedVerifyGate {
 };
 
 inline constexpr int qsa_shared_verify_min_m(QsaSharedVerifyFormat fmt, int min_m_override = 0) noexcept {
+    (void)fmt;
     if (min_m_override >= 1) return min_m_override;
-    return (fmt == QsaSharedVerifyFormat::Int8Xq) ? 1 : 2;
+    return 2; // Pro B70 silicon: M=1 stays on fast per-row kernel (0.49x-0.74x in XQ-I8); M>=2 wins up to 2.00x
 }
 
 inline constexpr bool qsa_shared_verify_allows(QsaSharedVerifyFormat fmt, int n, int max_batch,

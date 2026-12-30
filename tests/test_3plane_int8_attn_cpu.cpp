@@ -805,10 +805,10 @@ static void test_shared_verify_min_m_gate() {
     const Fmt non_xq[] = {Fmt::Bf16, Fmt::Int4, Fmt::Manifold, Fmt::K8V4};
     const int kMaxBatch = 16;
 
-    // Default gate: M=1 allowed ONLY for Int8Xq; INT4 / Manifold / k8v4 / BF16 require M >= 2.
+    // Default gate: all formats (including Int8Xq) keep M=1 on fast per-row kernel and activate at M >= 2.
     const QsaSharedVerifyGate def_gate{/*shared_kv_enabled=*/true, /*xq_i8_enabled=*/true, /*min_m_override=*/0};
-    CHECK(qsa_shared_verify_min_m(Fmt::Int8Xq, 0) == 1, "Int8Xq default min_m must be 1");
-    CHECK(qsa_shared_verify_allows(Fmt::Int8Xq, 1, kMaxBatch, def_gate), "Int8Xq must allow M=1");
+    CHECK(qsa_shared_verify_min_m(Fmt::Int8Xq, 0) == 2, "Int8Xq default min_m must be 2");
+    CHECK(!qsa_shared_verify_allows(Fmt::Int8Xq, 1, kMaxBatch, def_gate), "Int8Xq must keep M=1 on per-row kernel");
     CHECK(qsa_shared_verify_allows(Fmt::Int8Xq, 2, kMaxBatch, def_gate), "Int8Xq must allow M=2");
     CHECK(qsa_shared_verify_allows(Fmt::Int8Xq, 16, kMaxBatch, def_gate), "Int8Xq must allow M=16");
     CHECK(!qsa_shared_verify_allows(Fmt::Int8Xq, 0, kMaxBatch, def_gate), "M=0 must be rejected");
