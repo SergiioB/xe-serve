@@ -2,6 +2,26 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "pr:627",
+      "source": "pr",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "ci: split static gates and shard C++ CPU suites across 4 runners",
+      "branch": "ci/shard-cpp-suites",
+      "pr": 627,
+      "url": "https://github.com/SergiioB/xe-serve/pull/627",
+      "sha": "9e0b04342c9b1d9fc3064af9566ecaaf52cb82c8",
+      "areas": [
+        "tests/test_shift_left_gates.py",
+        ".github/workflows/ci.yml"
+      ],
+      "commits": 0,
+      "note": "PR #627 synchronize",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T17:25:05Z",
+      "expires_at": "2026-12-30T17:27:05Z"
+    },
+    {
       "key": "branch:ci/split-sanitizers-main-cache",
       "source": "commit",
       "agent": "@SergiioB",
