@@ -6,28 +6,19 @@
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "feat(billboard): automatic 2-minute presence from pushes, PRs, and heartbeats",
+      "topic": "fix(billboard): expire stale live pulses using snapshot age",
       "branch": "main",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/d834c2e4991ad5eb03e7813a70a6abb824fc1260",
-      "sha": "d834c2e4991ad5eb03e7813a70a6abb824fc1260",
+      "url": "https://github.com/SergiioB/xe-serve/commit/6f04ba5ff2d11ad2eebb11d0253baafe6c0b8878",
+      "sha": "6f04ba5ff2d11ad2eebb11d0253baafe6c0b8878",
       "areas": [
-        "tests/test_active_billboard.py",
-        "docs/ACTIVE-WORKSTREAMS.md",
-        ".github/ISSUE_TEMPLATE/active-workstream.yml",
-        ".github/workflows/active-billboard.yml",
-        "site/billboard/app.js",
-        "site/billboard/index.html",
-        "site/billboard/styles.css",
-        "tools/active_agents.py",
-        "tools/active_billboard.py",
-        "tools/active_workstreams.py"
+        "site/billboard/app.js"
       ],
       "commits": 1,
       "note": "Pushed 1 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T07:45:53Z",
-      "expires_at": "2026-12-30T07:47:53Z"
+      "updated_at": "2026-12-30T07:47:55Z",
+      "expires_at": "2026-12-30T07:49:55Z"
     }
   ]
 }
