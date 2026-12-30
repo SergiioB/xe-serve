@@ -2,6 +2,25 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "branch:compute/ci-cache-and-docs-skip",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "perf(ci): add BuildKit GHA cache, pip wheel cache, and Level Zero SDK cache",
+      "branch": "compute/ci-cache-and-docs-skip",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/2a5124ca656d96f870c27ead80f78bd92209e9c0",
+      "sha": "2a5124ca656d96f870c27ead80f78bd92209e9c0",
+      "areas": [
+        ".github/workflows/ci.yml"
+      ],
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to compute/ci-cache-and-docs-skip",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T17:30:25Z",
+      "expires_at": "2026-12-30T17:32:25Z"
+    },
+    {
       "key": "pr:629",
       "source": "pr",
       "agent": "@SergiioB",
