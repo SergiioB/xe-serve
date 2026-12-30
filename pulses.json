@@ -2,62 +2,25 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:compute/manifest-parallel-gcc-e",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "perf(tests): parallelize gcc -E preprocessing in test_kernel_manifest.py",
-      "branch": "compute/manifest-parallel-gcc-e",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/33ae06dac46d54a7746ec7c73052d58683fb964e",
-      "sha": "33ae06dac46d54a7746ec7c73052d58683fb964e",
-      "areas": [
-        "tests/test_kernel_manifest.py"
-      ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to compute/manifest-parallel-gcc-e",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:26:47Z",
-      "expires_at": "2026-12-30T17:28:47Z"
-    },
-    {
-      "key": "pr:627",
+      "key": "pr:629",
       "source": "pr",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "ci: split static gates and shard C++ CPU suites across 4 runners",
-      "branch": "ci/shard-cpp-suites",
-      "pr": 627,
-      "url": "https://github.com/SergiioB/xe-serve/pull/627",
-      "sha": "9e0b04342c9b1d9fc3064af9566ecaaf52cb82c8",
+      "topic": "perf(tests): parallelize and cache static PR gates (30x faster audit_static)",
+      "branch": "perf/tool-win-1-audit-static-fast",
+      "pr": 629,
+      "url": "https://github.com/SergiioB/xe-serve/pull/629",
+      "sha": "68f418fe32b751120b5ef32962c0521ae98db947",
       "areas": [
-        "tests/test_shift_left_gates.py",
-        ".github/workflows/ci.yml"
+        "tests/test_kernel_manifest.py",
+        "tests/test_ratchet.py",
+        "scripts/check-pr.sh"
       ],
       "commits": 0,
-      "note": "PR #627 synchronize",
+      "note": "PR #629 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:25:05Z",
-      "expires_at": "2026-12-30T17:27:05Z"
-    },
-    {
-      "key": "branch:ci/split-sanitizers-main-cache",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "ci: skip cache save when the main cache key already exists",
-      "branch": "ci/split-sanitizers-main-cache",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/cda245ba595fbd2d87de87d526f5d0d458110fe1",
-      "sha": "cda245ba595fbd2d87de87d526f5d0d458110fe1",
-      "areas": [
-        ".github/workflows/ci.yml"
-      ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to ci/split-sanitizers-main-cache",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:24:58Z",
-      "expires_at": "2026-12-30T17:26:58Z"
+      "updated_at": "2026-12-30T17:30:06Z",
+      "expires_at": "2026-12-30T17:32:06Z"
     }
   ]
 }
