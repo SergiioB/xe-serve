@@ -2,34 +2,23 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:main",
+      "key": "branch:perf/moonshot-m4-shared-kv-3plane-xmx-attn",
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "fix(auto,tools): zero-flag auto-tune per engine family, sibling-safe tool recovery, GPU filter & Windows launcher (#603)",
-      "branch": "main",
+      "topic": "chore(qwen4): compact new verify kernel handle declarations within G6 header ceiling",
+      "branch": "perf/moonshot-m4-shared-kv-3plane-xmx-attn",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/012548c28570b1b4602e7380eca9388ddb00a521",
-      "sha": "012548c28570b1b4602e7380eca9388ddb00a521",
+      "url": "https://github.com/SergiioB/xe-serve/commit/106461b14fb81ff93a1e89f65962428e6d050211",
+      "sha": "106461b14fb81ff93a1e89f65962428e6d050211",
       "areas": [
-        "src/agent_launcher.hpp",
-        "src/auto_profile.hpp",
-        "src/gpu_sampler_filter.hpp",
-        "src/hardware_doctor.hpp",
-        "src/hardware_policy.hpp",
-        "src/hardware_recommend.hpp",
-        "src/http_server.cpp",
-        "src/launcher_server.cpp",
-        "src/platform_compat.hpp",
-        "src/platform_process.hpp",
-        "tests/ratchet_baseline.json",
-        "tests/test_auto_profile_cpu.cpp"
+        "src/qwen4_model.hpp"
       ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to main",
+      "commits": 4,
+      "note": "Pushed 4 commit(s) to perf/moonshot-m4-shared-kv-3plane-xmx-attn",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T08:43:05Z",
-      "expires_at": "2026-12-30T08:45:05Z"
+      "updated_at": "2026-12-30T08:46:12Z",
+      "expires_at": "2026-12-30T08:48:12Z"
     }
   ]
 }
