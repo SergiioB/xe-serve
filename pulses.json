@@ -2,6 +2,27 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "pr:634",
+      "source": "pr",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "fix(scripts): align xe-exec GPU locks, multi-GPU & disk guard, RAM-aware check-pr",
+      "branch": "compute/scripts-xe-exec-and-check-pr",
+      "pr": 634,
+      "url": "https://github.com/SergiioB/xe-serve/pull/634",
+      "sha": "b0bd79d3cd48822c5e5dc74b4e234e819e1d8e87",
+      "areas": [
+        "tests/test_xe_exec_and_check_pr.py",
+        "scripts/check-pr.sh",
+        "scripts/xe-exec"
+      ],
+      "commits": 0,
+      "note": "PR #634 opened",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T17:40:59Z",
+      "expires_at": "2026-12-30T17:42:59Z"
+    },
+    {
       "key": "pr:633",
       "source": "pr",
       "agent": "@SergiioB",
