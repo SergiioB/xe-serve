@@ -2,28 +2,29 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:568",
+      "key": "pr:563",
       "source": "pr",
       "agent": "@vogeligor-oss",
       "author": "vogeligor-oss",
-      "topic": "feat(muse): penalties, fair prefill turns and longer drafts with several slots",
-      "branch": "feat/muse-multi-slot-fairness",
-      "pr": 568,
-      "url": "https://github.com/SergiioB/xe-serve/pull/568",
-      "sha": "721f502a1a52d2a9272d242f00779be852c1f1ad",
+      "topic": "fix(muse): pick prefill chunk and tree width that suit INT4 on one card",
+      "branch": "fix/muse-int4-defaults",
+      "pr": 563,
+      "url": "https://github.com/SergiioB/xe-serve/pull/563",
+      "sha": "9de5e3981148e1ce9322ee4701fd856540cf2325",
       "areas": [
-        "src/http_server.cpp",
-        "src/muse_batch.hpp",
-        "src/muse_batch_state.hpp",
+        "src/muse_batch_single_turbo.hpp",
         "src/muse_glimmer_model.cpp",
-        "tests/test_muse_batch_cpu.cpp",
-        "docs/MUSE-BATCHING.md"
+        "src/muse_glimmer_model.hpp",
+        "src/muse_int4_defaults.hpp",
+        "tests/test_muse_int4_defaults_cpu.cpp",
+        "docs/models/meta/muse-glimmer-15.md",
+        "docs/reference/speculative-decoding.md"
       ],
       "commits": 0,
-      "note": "PR #568 synchronize",
+      "note": "PR #563 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T14:17:51Z",
-      "expires_at": "2026-12-30T14:19:51Z"
+      "updated_at": "2026-12-30T14:21:33Z",
+      "expires_at": "2026-12-30T14:23:33Z"
     }
   ]
 }
