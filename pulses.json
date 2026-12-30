@@ -2,6 +2,25 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "branch:build/scope-build-commit-define",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "build: scope XE_SERVE_BUILD_COMMIT to the two TUs that print it",
+      "branch": "build/scope-build-commit-define",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/83838917a62187b11835df7802c6d84e49657d43",
+      "sha": "83838917a62187b11835df7802c6d84e49657d43",
+      "areas": [
+        "tests/test_shift_left_gates.py"
+      ],
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to build/scope-build-commit-define",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T17:19:09Z",
+      "expires_at": "2026-12-30T17:21:09Z"
+    },
+    {
       "key": "branch:compute/cpu-suites-ram-jobs-shared-obj",
       "source": "commit",
       "agent": "@SergiioB",
