@@ -2,25 +2,27 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:647",
+      "key": "pr:648",
       "source": "pr",
-      "agent": "@brentmakesapps",
-      "author": "brentmakesapps",
-      "topic": "feat(nemochonk): extend TP2 multi-slot Pixtral vision to 16 slots",
-      "branch": "feat/nemochonk-vision-tp16",
-      "pr": 647,
-      "url": "https://github.com/SergiioB/xe-serve/pull/647",
-      "sha": "050737346258923e25173c77011703e171613378",
+      "agent": "@tuhochi",
+      "author": "tuhochi",
+      "topic": "fix(nemochonk): reject orphan [ARGS] before a declared Mistral tool name",
+      "branch": "fix/nemochonk-orphan-args",
+      "pr": 648,
+      "url": "https://github.com/SergiioB/xe-serve/pull/648",
+      "sha": "da3a75dd48f14d71b7f1b42e496b46afe3cc98c6",
       "areas": [
-        "src/nemochonk_vision_request.hpp",
-        "tests/test_nemochonk_vision_cpu.cpp",
-        "docs/models/mistral/nemochonk.md"
+        "src/mistral_tool_constraint.hpp",
+        "src/nemochonk_slot_rows.hpp",
+        "src/structured_output.cpp",
+        "tests/test_mistral_tool_constraint_cpu.cpp",
+        "tests/test_nemochonk_slot_rows_cpu.cpp"
       ],
       "commits": 0,
-      "note": "PR #647 opened",
+      "note": "PR #648 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T20:47:55Z",
-      "expires_at": "2026-12-30T20:49:55Z"
+      "updated_at": "2026-12-30T20:59:43Z",
+      "expires_at": "2026-12-30T21:01:43Z"
     }
   ]
 }
