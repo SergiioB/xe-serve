@@ -2,42 +2,23 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:632",
+      "key": "pr:633",
       "source": "pr",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "ci: run ASan and TSan as parallel matrix jobs and save Linux ccache on main only",
-      "branch": "ci/split-sanitizers-main-cache",
-      "pr": 632,
-      "url": "https://github.com/SergiioB/xe-serve/pull/632",
-      "sha": "f2a5e771fe67b600f0118586240a5ea97c139288",
+      "topic": "perf(ci): cache Docker BuildKit layers, pip wheels, and Windows L0 SDK",
+      "branch": "compute/ci-cache-and-docs-skip",
+      "pr": 633,
+      "url": "https://github.com/SergiioB/xe-serve/pull/633",
+      "sha": "2a5124ca656d96f870c27ead80f78bd92209e9c0",
       "areas": [
         ".github/workflows/ci.yml"
       ],
       "commits": 0,
-      "note": "PR #632 opened",
+      "note": "PR #633 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:37:22Z",
-      "expires_at": "2026-12-30T17:39:22Z"
-    },
-    {
-      "key": "branch:compute/cpu-suites-ram-jobs-shared-obj",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "perf(tests): RAM-aware cpu_suites jobs, -pipe/-fuse-ld=lld, -Wuninitialized .o sharing, and --changed",
-      "branch": "compute/cpu-suites-ram-jobs-shared-obj",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/f5c1518ef0015f02611bfda90d3895b6b2c83915",
-      "sha": "f5c1518ef0015f02611bfda90d3895b6b2c83915",
-      "areas": [
-        "tests/test_cpu_suites_runner.py"
-      ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to compute/cpu-suites-ram-jobs-shared-obj",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:35:29Z",
-      "expires_at": "2026-12-30T17:37:29Z"
+      "updated_at": "2026-12-30T17:40:53Z",
+      "expires_at": "2026-12-30T17:42:53Z"
     }
   ]
 }
