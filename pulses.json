@@ -2,6 +2,25 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "branch:compute/billboard-workflow-throttle",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "perf(ci): slow idle billboard cron to hourly and cancel superseded build bursts",
+      "branch": "compute/billboard-workflow-throttle",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/070dc5e86546d9c12f95ec9b180769c5207006d1",
+      "sha": "070dc5e86546d9c12f95ec9b180769c5207006d1",
+      "areas": [
+        ".github/workflows/active-billboard.yml"
+      ],
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to compute/billboard-workflow-throttle",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T17:32:20Z",
+      "expires_at": "2026-12-30T17:34:20Z"
+    },
+    {
       "key": "pr:630",
       "source": "pr",
       "agent": "@SergiioB",
@@ -38,27 +57,6 @@
       "ttl_seconds": 120,
       "updated_at": "2026-12-30T17:30:25Z",
       "expires_at": "2026-12-30T17:32:25Z"
-    },
-    {
-      "key": "pr:629",
-      "source": "pr",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "perf(tests): parallelize and cache static PR gates (30x faster audit_static)",
-      "branch": "perf/tool-win-1-audit-static-fast",
-      "pr": 629,
-      "url": "https://github.com/SergiioB/xe-serve/pull/629",
-      "sha": "68f418fe32b751120b5ef32962c0521ae98db947",
-      "areas": [
-        "tests/test_kernel_manifest.py",
-        "tests/test_ratchet.py",
-        "scripts/check-pr.sh"
-      ],
-      "commits": 0,
-      "note": "PR #629 opened",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:30:06Z",
-      "expires_at": "2026-12-30T17:32:06Z"
     }
   ]
 }
