@@ -120,6 +120,21 @@ def test_scorecard_and_perf_demon_fault_injection() -> None:
     assert demon["alarms"][0]["status"] == "RED"
 
 
+def test_cpp_warning_check_fault_injection() -> None:
+    with tempfile.TemporaryDirectory(prefix="xe_fault_cpp_") as tmp:
+        d = Path(tmp)
+        clean = d / "clean.cpp"
+        clean.write_text("int f(int x) { return x + 1; }\n")
+        audit_static._cpp_warnings([str(clean)])
+        warn = d / "warn.cpp"
+        warn.write_text("int g() { int unused; return 0; }\n")
+        _expect_raises(lambda: audit_static._cpp_warnings([str(clean), str(warn)]),
+                       "unused variable warning")
+        broken = d / "broken.cpp"
+        broken.write_text("int h( { return 0; }\n")
+        _expect_raises(lambda: audit_static._cpp_warnings([str(broken)]), "syntax error")
+
+
 def test_xe_exec_guard_and_eval_self_test() -> None:
     xe_exec = ROOT / "scripts/xe-exec"
     # 1. --cpu-only must block GPU binary invocations with rc=3
@@ -153,6 +168,7 @@ def main() -> int:
     test_math_family_fault_injection()
     test_skill_budget_fault_injection()
     test_scorecard_and_perf_demon_fault_injection()
+    test_cpp_warning_check_fault_injection()
     test_xe_exec_guard_and_eval_self_test()
     print("[PASS] test_shift_left_gates (math-family, skill-budget, scorecard/PerfDemon, xe-exec, eval_skills_ab)")
     return 0

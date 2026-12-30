@@ -28,6 +28,7 @@ Catches:
 21. Raw zeMemFree / zeMemAllocDevice gate across src/** (must route through L0Runtime so kernel_dispatch_cache_ is always invalidated).
 """
 import ast
+import concurrent.futures
 import glob
 import os
 import re
@@ -41,10 +42,29 @@ sys.path.insert(0, os.path.join(ROOT, "tests"))
 import add_spdx_headers  # noqa: E402
 
 
+def _parallel_map(fn, items):
+    """Run fn(item) for every item on a bounded thread pool, preserving input order.
+
+    The slow gates are several independent compiler/preprocessor subprocesses; threads are
+    enough because each task waits on a child process. Workers default to the CPU count so CI
+    uses every vCPU the runner has.
+    """
+    items = list(items)
+    if not items:
+        return []
+    workers = min(len(items), max(1, os.cpu_count() or 2))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(fn, items))
+
+
 def check_macro_self_shadowing():
     bad = []
-    for path in sorted(glob.glob(f"{ROOT}/kernels/*.cl")):
-        r = subprocess.run(["gcc", "-E", "-P", "-x", "c", path], capture_output=True, text=True)
+    paths = sorted(glob.glob(f"{ROOT}/kernels/*.cl"))
+    preprocessed = _parallel_map(
+        lambda path: subprocess.run(["gcc", "-E", "-P", "-x", "c", path], capture_output=True, text=True),
+        paths,
+    )
+    for path, r in zip(paths, preprocessed):
         hits = re.findall(
             r"\b(?:const\s+)?(?:int|uint|long|ulong|float|ushort|short|char|uchar|half|bool)\s+([A-Za-z_]\w*)\s*=\s*\(?\s*\1\s*\)?\s*[;,]",
             r.stdout,
@@ -64,24 +84,32 @@ def _collect_cl_kernels():
     global _CL_KERNEL_CACHE
     if _CL_KERNEL_CACHE is not None:
         return _CL_KERNEL_CACHE
-    k_sigs = {}
-    by_file = {}
     cl_flags = {}
     for _stem, cl_file, opts, *_ in _parse_build_all_targets():
         defs = [tok for tok in opts.split() if tok.startswith("-D")]
         cl_flags.setdefault(cl_file, set()).add(tuple(defs))
-    for path in sorted(glob.glob(f"{ROOT}/kernels/*.cl")):
-        bn = os.path.basename(path)
-        file_kernels = set()
-        for defs in sorted(cl_flags.get(bn, {()})):
-            r = subprocess.run(["gcc", "-E", "-P", "-x", "c", *defs, path], capture_output=True, text=True)
-            if r.returncode != 0:
-                raise AssertionError(f"gcc preprocessing failed for {bn} ({defs}): {r.stderr[-500:]}")
-            for m in re.finditer(r"\b(?:__)?kernel\s+void\s+([A-Za-z_]\w*)\s*\(([^)]*)\)", r.stdout):
-                args = [a.strip() for a in m.group(2).split(",") if a.strip()]
-                k_sigs[m.group(1)] = (bn, len(args))
-                file_kernels.add(m.group(1))
-        by_file[bn] = sorted(file_kernels)
+    paths = sorted(glob.glob(f"{ROOT}/kernels/*.cl"))
+    jobs = [
+        (path, os.path.basename(path), defs)
+        for path in paths
+        for defs in sorted(cl_flags.get(os.path.basename(path), {()}))
+    ]
+    results = _parallel_map(
+        lambda job: subprocess.run(
+            ["gcc", "-E", "-P", "-x", "c", *job[2], job[0]], capture_output=True, text=True
+        ),
+        jobs,
+    )
+    k_sigs = {}
+    file_kernels = {os.path.basename(path): set() for path in paths}
+    for (path, bn, defs), r in zip(jobs, results):
+        if r.returncode != 0:
+            raise AssertionError(f"gcc preprocessing failed for {bn} ({defs}): {r.stderr[-500:]}")
+        for m in re.finditer(r"\b(?:__)?kernel\s+void\s+([A-Za-z_]\w*)\s*\(([^)]*)\)", r.stdout):
+            args = [a.strip() for a in m.group(2).split(",") if a.strip()]
+            k_sigs[m.group(1)] = (bn, len(args))
+            file_kernels[bn].add(m.group(1))
+    by_file = {bn: sorted(names) for bn, names in file_kernels.items()}
     _CL_KERNEL_CACHE = (k_sigs, by_file)
     return _CL_KERNEL_CACHE
 
@@ -598,7 +626,16 @@ def check_decode128_spill_coverage():
         for stem, _cl, _opts, _n, check_all, pref in targets
         if not check_all
     }
-    preprocessed = {}
+    needed = sorted({
+        cl_file for _stem, cl_file, _opts, _expected_n, check_all, prefixes in targets
+        if not check_all and prefixes
+    })
+    preprocessed = dict(zip(
+        needed,
+        _parallel_map(
+            lambda cl: _preprocessed_kernel_names(os.path.join(ROOT, "kernels", cl)), needed
+        ),
+    ))
     bad = []
     for stem, cl_file, _opts, _expected_n, check_all, prefixes in targets:
         if check_all:
@@ -606,9 +643,6 @@ def check_decode128_spill_coverage():
         if not prefixes:
             bad.append(f"{stem}: check_all=False without a prefix tuple")
             continue
-        path = os.path.join(ROOT, "kernels", cl_file)
-        if cl_file not in preprocessed:
-            preprocessed[cl_file] = _preprocessed_kernel_names(path)
         if not any(any(k.startswith(p) for p in prefixes) for k in preprocessed[cl_file]):
             bad.append(f"{stem}: prefix tuple matches zero kernels in {cl_file}")
         if cl_file not in check_all_files:
@@ -641,15 +675,29 @@ def check_decode128_spill_coverage():
     print(f"[PASS] VER-019 _decode128 spill-coverage gate ({len(prefixes_by_stem)} filtered builds, {dispatched_checked} dispatched _decode128 lookups covered)")
 
 
-def check_cpp_warnings():
-    r = subprocess.run(
-        [os.environ.get("CXX") or "g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Wuninitialized",
-         "-Wno-unused-parameter", "-Isrc", "-fsyntax-only", *sorted(glob.glob(f"{ROOT}/src/*.cpp"))],
-        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+def _cpp_warnings(paths, cxx=None):
+    """Compile each source with -fsyntax-only in parallel and fail on warnings or errors."""
+    cxx = cxx or os.environ.get("CXX") or "g++"
+    base = [cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Wuninitialized",
+            "-Wno-unused-parameter", "-Isrc", "-fsyntax-only"]
+    results = _parallel_map(
+        lambda path: subprocess.run(
+            [*base, path], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        ),
+        paths,
     )
-    bad = [l for l in r.stdout.splitlines() if "warning:" in l or "error:" in l]
-    if r.returncode != 0 or bad:
+    bad = []
+    failed = False
+    for r in results:
+        if r.returncode != 0:
+            failed = True
+        bad.extend(l for l in r.stdout.splitlines() if "warning:" in l or "error:" in l)
+    if failed or bad:
         raise AssertionError("C++ warnings/errors:\n" + "\n".join(bad[:30]))
+
+
+def check_cpp_warnings():
+    _cpp_warnings(sorted(glob.glob(f"{ROOT}/src/*.cpp")))
     print("[PASS] C++ -Wall -Wextra -Wuninitialized check (0 warnings)")
 
 
