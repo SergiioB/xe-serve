@@ -2391,6 +2391,9 @@ void Qwen4DFlash2Drafter::restore_kv_snapshot(const std::vector<std::vector<uint
 }
 
 void Qwen4DFlash2Drafter::reset_state() {
+    // Pinned batch staging banks (h_batch_emb_banks_ / h_batch_row_pos_banks_) are live for the
+    // replay queue until sync_replay_queue(); reset_state() is only invoked between rounds once no
+    // async batched proposes are in flight, and each bank is overwritten before its next submit.
     const size_t kv_bytes = kv_ring_bytes();
     for (auto& rk : ranks_) {
         rk->l0_.drain_deferred();

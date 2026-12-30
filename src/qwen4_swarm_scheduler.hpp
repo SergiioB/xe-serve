@@ -5,20 +5,24 @@
 // Row-budget planner for batched DFlash speculative rounds (header-only, no Level Zero, CPU-testable:
 // tests/test_qwen4_swarm_scheduler_cpu.cpp).
 //
-// One round verifies every decoding slot in ONE packed forward: slot i contributes an anchor row plus
+// One round verifies active decoding slots in ONE packed forward: slot i contributes an anchor row plus
 // k_i draft rows, contiguous, in lane order. The packed batch is capped by the multi-slot verify width
 // (kMaxMultiSlotVerifyM = 32 rows, the engine's kMsRows / kGraphSlots extent) and by the engine's
-// max_decode_batch_. The planner splits that budget across up to kSwarmMaxSlots = 16 lanes:
+// max_decode_batch_ (32 on 32 GiB B70; 16 on 12-16 GiB B580, where weighted deficit selection serves
+// 8 lanes/round with zero starvation). Across up to kSwarmMaxSlots = 16 participants:
 //
-//   1. every active lane gets its anchor row (no lane is ever starved of decode progress);
-//   2. every drafting lane gets the uniform cap  (budget - active) / drafting,  clamped by its own ceiling;
-//   3. for C > kSwarmLegacyMaxSlots (4) only: rows the uniform cap leaves unused go one at a time,
-//      round-robin from a persisted cursor, to lanes that still want more. The cursor advances past the
-//      last recipient, so over consecutive rounds the extra rows rotate and no lane falls behind by more
-//      than one row (deficit round-robin).
+//   - Default-ON (`use_conf_rows` for C >= 2 across speculative quants — EXL3, KroQ, etc.): every
+//     active lane gets its anchor row first, then remaining verify rows are assigned greedily by
+//     confidence-weighted marginal expected accepted tokens (priority_weight * alpha^(k+1)), failing
+//     closed (`rows = 0`, `InvalidTelemetry`) on NaN/Inf/out-of-range telemetry.
+//   - Opt-in `--swarm-row-alloc dp`: exact finite-DP allocator with the same fail-closed contract.
+//   - Rollback (`XE_DISABLE_ADAPTIVE_SWARM_M32=1`): restores baseline EXL3 `exl3_exact16` (`M <= 16`,
+//     `C <= 8`) and the legacy uniform + deficit-round-robin planner across quants (1: every active
+//     lane gets its anchor row; 2: uniform cap `(budget - active) / drafting`; 3: for C > 4, leftover
+//     rows rotate one at a time via a persisted cursor).
 //
-// C <= 4 keeps step 2 only, which is exactly the pre-swarm run_dflash_round arithmetic.
-// The plan is an upper bound: adaptive K may lower a lane's k after propose, never raise it.
+// C == 1 keeps the single-slot ceiling only. The plan is an upper bound: adaptive K may lower a lane's
+// k after propose, never raise it.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -32,7 +36,7 @@ namespace xe2 {
 inline constexpr int kSwarmMaxSlots = 16;        // lanes per round (one bit each in RoundPlan::active_mask)
 inline constexpr int kMaxMultiSlotVerifyM = 32;  // packed verify rows per round (== Qwen4Engine::kMsRows)
 inline constexpr int kSwarmMaxDraftK = 15;       // per-lane draft rows (DFlash-2 K=7 / Glimpse B=16 K=15)
-inline constexpr int kSwarmLegacyMaxSlots = 4;   // C <= 4: uniform cap only (pre-swarm behaviour)
+inline constexpr int kSwarmLegacyMaxSlots = 4;   // C <= 4: uniform cap only (legacy rollback behaviour)
 
 struct SwarmCaps {
     int max_active_slots = kSwarmMaxSlots;
@@ -41,11 +45,12 @@ struct SwarmCaps {
 };
 
 // Inputs for deciding the verify row budget and participant cap of a DFlash swarm round.
-// Default-ON lifts EXL3 batched verify from 16 -> 32 rows (when engine_max_decode_batch >= 32,
-// failing closed to engine_max_decode_batch on smaller arenas) and unlocks confidence-weighted
-// unequal-row allocation across C=9..16 (and priority/deficit participant selection for C>16).
-// Setting disable_adaptive_m32 (XE_DISABLE_ADAPTIVE_SWARM_M32=1) cleanly restores the legacy
-// EXL3 exact16 cap and C>8 fallback behavior.
+// Default-ON enables confidence-weighted unequal-row allocation (`conf_rows`) for C >= 2 across
+// speculative quants (EXL3, KroQ, etc.) and lifts EXL3 batched verify up to
+// min(engine_max_decode_batch, 32): 32 rows on 32 GiB B70 (all C <= 16 lanes in one round), and
+// 16 rows on 12-16 GiB B580 (where weighted deficit round-robin serves 8 lanes/round with zero
+// starvation). Setting disable_adaptive_m32 (XE_DISABLE_ADAPTIVE_SWARM_M32=1) restores exact
+// baseline scheduling (EXL3 exact16 M <= 16 / C <= 8 and legacy uniform/deficit row planning).
 struct SwarmVerifyBudgetPolicy {
     bool is_exl3 = false;
     int engine_max_decode_batch = kMaxMultiSlotVerifyM;

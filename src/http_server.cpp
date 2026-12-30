@@ -3224,7 +3224,9 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     }
     if (r.stats.prompt_tokens <= 0) r.stats.prompt_tokens = (int)p.greq.prompt_ids.size();
     if (!r.full_reasoning.empty()) {
-        r.reasoning_tokens = std::min(r.stats.completion_tokens, std::max(1, rsplit.reasoning_tokens()));
+        r.reasoning_tokens = std::min(r.stats.completion_tokens, std::max(0, rsplit.reasoning_tokens()));
+    } else {
+        r.reasoning_tokens = 0;
     }
     return r;
 }

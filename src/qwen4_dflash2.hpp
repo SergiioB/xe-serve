@@ -464,10 +464,13 @@ public:
     // Returns true when this drafter (the batch leader) can execute slots[0..n_slots-1] in ONE
     // packed <= 16-row batched propose pass (reading shared drafter weights once instead of n_slots times).
     bool can_batch_propose(const Q4DFlash2BatchSlot* slots, int n_slots) const;
-    // Pinned host staging banks for multi-chunk batched propose (<= 32 verify rows pack into <= 3
-    // <=16-row propose chunks, so 4 banks let all chunks pipeline onto the replay queue without
-    // an inter-chunk sync_replay_queue()).
-    static constexpr int kBatchStageBanks = 4;
+    // Pinned host staging banks for multi-chunk batched propose: C=16 at K=7 packs 16 x (1 + 7) = 128
+    // rows into 8 <=16-row chunks, so 8 banks pipeline the full C=16 K=7 round onto the replay queue
+    // without an inter-chunk sync_replay_queue(). Rounds exceeding kBatchStageBanks async batched chunks
+    // trigger a wrap-around sync_replay_queue() strictly before bank 0 is reused (Q4DFlashStageBankTracker).
+    // Staging banks stay live for the replay queue until sync_replay_queue(); callers never invoke
+    // reset_state() while async batched proposes are in flight.
+    static constexpr int kBatchStageBanks = kQ4DFlashBatchStageBanks;
     // Batched multi-slot propose: runs shared linear/FFN/lm_head projections ONCE across M_tot = sum(1 + k_i) <= 16
     // while keeping every slot's gconv boundaries, DSpine injection, RoPE positions, KV ring, compact ring rows,
     // and CandidateSelector edge scores 100% isolated (bit-exact with serial propose_submit). Writes each slot's

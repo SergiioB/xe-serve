@@ -12,6 +12,7 @@
 //  4) HTTP/SSE hot path: HttpSsePrefix byte-for-byte parity + zero-reallocation buffer reuse,
 //     HttpSseHeartbeat non-blocking active writes & prompt stop(), and O(1) ReasoningSplitter
 //     reasoning_tokens() accuracy across Qwen / Gemma-4 / Muse Glimmer / multi-token UTF-8 / tool calls.
+#include "batched_spec_draft.hpp"
 #include "dense_batch_scheduler.hpp"
 #include "http_sse.hpp"
 #include "qwen4_interleave_policy.hpp"
@@ -259,6 +260,182 @@ void test_swarm_conf_rows_monotonicity_and_fail_closed() {
     }
 }
 
+void test_dflash_stage_banks_rotation_and_wrap_sync() {
+    check(xe2::kQ4DFlashBatchStageBanks == 8,
+          "kQ4DFlashBatchStageBanks == 8 fits full C=16 K=7 round without wrap stalls");
+
+    // 1) C=16, K=7 packs into 8 <=16-row chunks (16 x 8 = 128 rows) => banks 0..7 with ZERO wrap syncs.
+    {
+        std::array<int, 16> ks{};
+        ks.fill(7);
+        const auto chunks = xe2::q4_dflash_plan_batch_chunks(ks.data(), 16, xe2::kQ4DraftMaxRows);
+        check(chunks.size() == 8 && chunks.size() == (size_t)xe2::kQ4DFlashBatchStageBanks,
+              "C=16 K=7 packs into 8 chunks matching kQ4DFlashBatchStageBanks");
+
+        xe2::Q4DFlashStageBankTracker tr{};
+        std::array<bool, xe2::kQ4DFlashBatchStageBanks> bank_busy{};
+        int wrap_syncs = 0;
+        std::vector<int> used_banks;
+        for (size_t ci = 0; ci < chunks.size(); ++ci) {
+            if (tr.need_wrap_sync()) {
+                ++wrap_syncs;
+                bank_busy.fill(false);
+                tr.on_wrap_synced();
+            }
+            const int bank = tr.next_bank();
+            check(bank >= 0 && bank < xe2::kQ4DFlashBatchStageBanks && !bank_busy[(size_t)bank],
+                  "C=16 K=7 chunk " + std::to_string(ci) + " stages into an idle bank");
+            bank_busy[(size_t)bank] = true;
+            used_banks.push_back(bank);
+            tr.on_batched_submit(/*chunk_async=*/true);
+        }
+        check(wrap_syncs == 0, "C=16 K=7 requires zero inter-chunk wrap syncs across 8 banks");
+        check(used_banks == std::vector<int>({0, 1, 2, 3, 4, 5, 6, 7}),
+              "C=16 K=7 rotates banks strictly 0..7");
+        check(tr.any_async_propose && tr.any_propose_ran, "end-of-round sync remains armed after 8 chunks");
+    }
+
+    // 2) chunks > kBatchStageBanks (10 chunks across 8 banks): wrap sync MUST fire strictly before reusing bank 0.
+    {
+        std::array<int, 20> ks{};
+        ks.fill(7);
+        const auto chunks = xe2::q4_dflash_plan_batch_chunks(ks.data(), 20, xe2::kQ4DraftMaxRows);
+        check(chunks.size() == 10, "20 lanes at K=7 pack into 10 chunks (> 8 banks)");
+
+        xe2::Q4DFlashStageBankTracker tr{};
+        std::array<bool, xe2::kQ4DFlashBatchStageBanks> bank_busy{};
+        int wrap_syncs = 0;
+        size_t wrap_chunk_idx = 999;
+        std::vector<int> used_banks;
+        bool dma_alias = false;
+        for (size_t ci = 0; ci < chunks.size(); ++ci) {
+            if (tr.need_wrap_sync()) {
+                ++wrap_syncs;
+                wrap_chunk_idx = ci;
+                bank_busy.fill(false);
+                tr.on_wrap_synced();
+            }
+            const int bank = tr.next_bank();
+            if (bank < 0 || bank >= xe2::kQ4DFlashBatchStageBanks || bank_busy[(size_t)bank]) {
+                dma_alias = true;
+            } else {
+                bank_busy[(size_t)bank] = true;
+            }
+            used_banks.push_back(bank);
+            tr.on_batched_submit(/*chunk_async=*/true);
+        }
+        check(!dma_alias, "wrap-around never overwrites an in-flight staging bank");
+        check(wrap_syncs == 1 && wrap_chunk_idx == 8,
+              "wrap-around sync fires strictly before chunk 8 reuses bank 0");
+        check(used_banks == std::vector<int>({0, 1, 2, 3, 4, 5, 6, 7, 0, 1}),
+              "10 chunks across 8 banks rotate 0..7, sync, then 0..1");
+    }
+
+    // 3) Mixed serial chunk after 8 async batched chunks does not drop wrap-around sync before next batched chunk.
+    {
+        xe2::Q4DFlashStageBankTracker tr{};
+        std::array<bool, xe2::kQ4DFlashBatchStageBanks> bank_busy{};
+        for (int ci = 0; ci < xe2::kQ4DFlashBatchStageBanks; ++ci) {
+            check(!tr.need_wrap_sync(), "pre-full chunk does not spuriously wrap");
+            const int b = tr.next_bank();
+            bank_busy[(size_t)b] = true;
+            tr.on_batched_submit(/*chunk_async=*/true);
+        }
+        // Serial chunk uses per-slot h_blk_emb_, not batch staging banks.
+        tr.on_serial_submit(/*chunk_async=*/true);
+        // Next batched chunk MUST still see need_wrap_sync() == true before reusing bank 0.
+        check(tr.need_wrap_sync(), "intervening serial chunk preserves wrap-around sync before bank 0 reuse");
+        bank_busy.fill(false);
+        tr.on_wrap_synced();
+        const int b = tr.next_bank();
+        check(b == 0 && !bank_busy[0], "post-wrap batched chunk safely reuses bank 0 after sync");
+        tr.on_batched_submit(/*chunk_async=*/true);
+        check(tr.banks_in_flight == 1 && tr.any_async_propose, "tracker advances cleanly to bank 1");
+    }
+}
+
+void test_b580_cap16_fairness_and_dual_sku_table() {
+    // 1) Table-driven CLI/code parity across {16, 32} x {EXL3, KroQ} x {C=1, 2, 8, 16}.
+    for (int arena : {16, 32}) {
+        for (bool is_exl3 : {true, false}) {
+            for (int C : {1, 2, 8, 16}) {
+                // Default-ON: conf_rows activates for C >= 2 across BOTH EXL3 and KroQ;
+                // verify budget is min(arena, 32); participant cap is min(C, verify_rows / 2).
+                xe2::SwarmVerifyBudgetPolicy pol{};
+                pol.is_exl3 = is_exl3;
+                pol.engine_max_decode_batch = arena;
+                pol.input_slots = C;
+                pol.disable_adaptive_m32 = false;
+                const auto dec = xe2::resolve_swarm_verify_budget(pol);
+                const int exp_part = std::min(C, std::max(1, arena / 2));
+                check(dec.allow_round && dec.max_verify_rows == arena &&
+                          dec.participant_capacity == exp_part &&
+                          dec.need_participant_selection == (exp_part < C) &&
+                          dec.use_conf_rows == (exp_part >= 2),
+                      "default-ON dual-SKU table parity arena=" + std::to_string(arena) +
+                          " exl3=" + std::to_string(is_exl3) + " C=" + std::to_string(C));
+
+                // Rollback (XE_DISABLE_ADAPTIVE_SWARM_M32=1): uniform planner everywhere, EXL3 C=16 refuses.
+                pol.disable_adaptive_m32 = true;
+                const auto rb = xe2::resolve_swarm_verify_budget(pol);
+                check(!rb.use_conf_rows, "rollback disables conf_rows across all quants/arenas");
+                if (is_exl3 && C > 8) {
+                    check(!rb.allow_round, "rollback restores EXL3 C>8 refuse");
+                } else {
+                    check(rb.allow_round, "rollback keeps non-refused baseline rounds active");
+                }
+            }
+        }
+    }
+
+    // 2) 12-16 GiB B580 geometry (C=16, engine_max_decode_batch=16): deficit round-robin serves 8 lanes/round
+    //    with exact equal fairness across 16 rounds (each of the 16 lanes served 8 times, zero starvation).
+    for (bool is_exl3 : {true, false}) {
+        xe2::SwarmVerifyBudgetPolicy pol{};
+        pol.is_exl3 = is_exl3;
+        pol.engine_max_decode_batch = 16;
+        pol.input_slots = 16;
+        pol.disable_adaptive_m32 = false;
+        const auto dec = xe2::resolve_swarm_verify_budget(pol);
+        check(dec.allow_round && dec.max_verify_rows == 16 && dec.participant_capacity == 8 &&
+                  dec.need_participant_selection && dec.use_conf_rows,
+              "B580 cap=16 C=16 selects 8 participants/round with conf_rows");
+
+        std::array<uint8_t, 32> lag{};
+        xe2::SwarmRoundState st{};
+        std::array<int, 16> served{};
+        std::array<xe2::SwarmParticipantCandidate, 16> cands{};
+        for (int i = 0; i < 16; ++i) {
+            cands[(size_t)i] = xe2::SwarmParticipantCandidate{(size_t)i, i, 1.0};
+        }
+        for (int round = 0; round < 16; ++round) {
+            std::array<size_t, xe2::kSwarmMaxSlots> active_lanes{};
+            const size_t n = xe2::select_swarm_participants(
+                cands, lag, (size_t)dec.participant_capacity,
+                std::span<size_t>(active_lanes.data(), (size_t)dec.participant_capacity));
+            check(n == 8, "B580 cap=16 round serves exactly 8 lanes");
+            for (size_t i = 0; i < n; ++i) ++served[active_lanes[i]];
+
+            std::array<int8_t, xe2::kSwarmMaxSlots> k_want{};
+            k_want.fill(-1);
+            xe2::SwarmRoundTuning tuning{};
+            tuning.use_conf_rows = dec.use_conf_rows;
+            for (size_t i = 0; i < n; ++i) {
+                k_want[i] = 7;
+                tuning.acceptance[i] = 0.5;
+            }
+            const auto plan = xe2::plan_swarm_round(
+                xe2::SwarmCaps{}, dec.max_verify_rows, mask_n((int)n), k_want, st, &tuning);
+            check(plan.rows == 16 && plan.drafting_slots == 8,
+                  "B580 cap=16 packs 8 anchors + 8 draft rows == 16 rows");
+        }
+        const int min_s = *std::min_element(served.begin(), served.end());
+        const int max_s = *std::max_element(served.begin(), served.end());
+        check(min_s == 8 && max_s == 8,
+              "B580 cap=16 C=16 gives all 16 lanes exact equal fair service (8/16 rounds each, zero starvation)");
+    }
+}
+
 // ============================================================================
 // 2. DenseBatchScheduler: No Slot Drops on probe_due / Multi-Slot Jitter
 // ============================================================================
@@ -495,7 +672,8 @@ void test_adaptive_interleave_100k_stall_cap() {
         check(pol.prefill_now(true, true), "fast prefill resumes immediately after 1 decode step");
     }
 
-    // Rollback (XE_DISABLE_ADAPTIVE_INTERLEAVE=1 -> adaptive_budget_enabled=false): legacy behavior.
+    // Rollback (XE_DISABLE_ADAPTIVE_INTERLEAVE=1 -> adaptive_budget_enabled=false): legacy behavior,
+    // including main's exact 512-token vision prefill cap next to active decoders.
     {
         xe2::Qwen4InterleavePolicy pol{};
         pol.adaptive_budget_enabled = false;
@@ -503,10 +681,28 @@ void test_adaptive_interleave_100k_stall_cap() {
         pol.observe_prefill_ms(512, 140.0, /*had_decoding=*/true);
         pol.on_prefill(/*had_decoding=*/true);
         check(pol.effective_prefill_chunk(512, /*has_decoding=*/true, /*preserve_fixed=*/false) == 512,
-              "adaptive_budget_enabled=false rollback keeps 512-token chunk");
+              "adaptive_budget_enabled=false rollback keeps 512-token text chunk");
+        check(pol.effective_prefill_chunk(2048, /*has_decoding=*/true, /*preserve_fixed=*/false, /*is_vision=*/true) == 512,
+              "adaptive_budget_enabled=false rollback restores main's exact 512 vision prefill cap");
+        check(pol.effective_prefill_chunk(4096, /*has_decoding=*/true, /*preserve_fixed=*/false, /*is_vision=*/true) == 512,
+              "adaptive_budget_enabled=false rollback caps 4096 vision prefill to 512 next to decode");
+        check(pol.effective_prefill_chunk(2048, /*has_decoding=*/false, /*preserve_fixed=*/false, /*is_vision=*/true) == 2048,
+              "vision prefill without active decoders keeps full base_chunk");
+        check(pol.effective_prefill_chunk(2048, /*has_decoding=*/true, /*preserve_fixed=*/true, /*is_vision=*/true) == 2048,
+              "dflash+vision keeps base_chunk matching main (!j->dflash)");
         pol.on_decode();
         check(pol.prefill_now(true, true),
               "adaptive_budget_enabled=false rollback restores static 1-step cadence");
+    }
+
+    // With adaptive interleave ON, vision prefill stays capped at 512 next to decode (neither 2048 stall nor <512 shrink).
+    {
+        xe2::Qwen4InterleavePolicy pol{};
+        pol.adaptive_budget_enabled = true;
+        pol.observe_decode_ms(12.0);
+        pol.observe_prefill_ms(512, 140.0, /*had_decoding=*/true);
+        check(pol.effective_prefill_chunk(2048, /*has_decoding=*/true, /*preserve_fixed=*/false, /*is_vision=*/true) == 512,
+              "adaptive interleave keeps vision prefill stable at 512 next to active decoders");
     }
 }
 
@@ -749,6 +945,65 @@ void test_reasoning_tokens_o1_incremental() {
         check(rsplit.reasoning_tokens() == 2,
               "tool-call interrupt closes reasoning without counting tool payload tokens");
     }
+
+    // 6) Spanning </think> single piece ("world</think>ans") and split close ("a</th", "ink>b").
+    {
+        Tokenizer::ReasoningSplitter rsplit("qwen4", PromptReasoning::Open);
+        std::string full_r, full_c;
+        for (const char* p : {"hello", " world</think>ans"}) {
+            auto d = rsplit.push(-1, p, 1);
+            full_r += d.reasoning;
+            full_c += d.content;
+        }
+        auto tail = rsplit.finish();
+        full_r += tail.reasoning;
+        full_c += tail.content;
+        check(full_r == "hello world" && full_c == "ans" && rsplit.reasoning_tokens() == 2,
+              "spanning </think> piece counts both reasoning pieces accurately");
+    }
+    {
+        Tokenizer::ReasoningSplitter rsplit("qwen4", PromptReasoning::Open);
+        std::string full_r, full_c;
+        for (const char* p : {"a</th", "ink>b"}) {
+            auto d = rsplit.push(-1, p, 1);
+            full_r += d.reasoning;
+            full_c += d.content;
+        }
+        auto tail = rsplit.finish();
+        full_r += tail.reasoning;
+        full_c += tail.content;
+        check(full_r == "a" && full_c == "b" && rsplit.reasoning_tokens() == 1,
+              "split </think> across pieces ('a</th', 'ink>b') credits the emitted reasoning token");
+    }
+
+    // 7) Empty reasoning / control-only whitespace block must never inflate 0 -> 1.
+    {
+        Tokenizer::ReasoningSplitter rsplit("qwen4", PromptReasoning::Closed);
+        std::string full_r, full_c;
+        for (const auto& [p, u] : std::initializer_list<std::pair<std::string, int>>{
+                 {"<think>", 0}, {"\n\n", 1}, {"</think>", 0}, {"\n", 1}, {"ok", 1}}) {
+            auto d = rsplit.push(-1, p, u);
+            full_r += d.reasoning;
+            full_c += d.content;
+        }
+        auto tail = rsplit.finish();
+        full_r += tail.reasoning;
+        full_c += tail.content;
+        const int server_count = full_r.empty() ? 0 : std::min(5, std::max(0, rsplit.reasoning_tokens()));
+        check(full_r.empty() && full_c == "ok" && rsplit.reasoning_tokens() == 0 && server_count == 0,
+              "empty/whitespace-only closed reasoning block reports 0 reasoning_tokens (no 0->1 inflation)");
+    }
+    {
+        // Even if a zero-unit synthetic piece lands in reasoning, server clamp must not inflate 0 -> 1.
+        Tokenizer::ReasoningSplitter rsplit("qwen4", PromptReasoning::Open);
+        std::string full_r;
+        full_r += rsplit.push(-1, " ", 0).reasoning;
+        full_r += rsplit.push(151668, "</think>", 0).reasoning;
+        full_r += rsplit.finish().reasoning;
+        const int server_count = full_r.empty() ? 0 : std::min(5, std::max(0, rsplit.reasoning_tokens()));
+        check(rsplit.reasoning_tokens() == 0 && server_count == 0,
+              "zero-unit reasoning piece does not trigger 0->1 inflation");
+    }
 }
 
 } // namespace
@@ -756,6 +1011,8 @@ void test_reasoning_tokens_o1_incremental() {
 int main() {
     test_swarm_c1_to_c32_no_cliff();
     test_swarm_conf_rows_monotonicity_and_fail_closed();
+    test_dflash_stage_banks_rotation_and_wrap_sync();
+    test_b580_cap16_fairness_and_dual_sku_table();
     test_dense_batch_no_drop_on_probe_due_and_jitter();
     test_adaptive_interleave_100k_stall_cap();
     test_http_sse_prefix_byte_parity_and_reuse();

@@ -63,10 +63,13 @@ struct Qwen4InterleavePolicy {
         }
     }
 
-    int effective_prefill_chunk(int base_chunk, bool has_decoding, bool preserve_fixed_chunk) const noexcept {
+    int effective_prefill_chunk(int base_chunk, bool has_decoding, bool preserve_fixed_chunk,
+                                bool is_vision = false) const noexcept {
         if (!has_decoding || preserve_fixed_chunk) return base_chunk;
         const int cap = std::min(base_chunk, 512);
-        if (!adaptive_budget_enabled || prefill_ms_per_tok_ema <= 0.0 || cap <= 64) return cap;
+        // Vision jobs keep main's stable 512-token interleaved cap (never adaptively shrunk below 512
+        // and never bypassing the 512 cap on XE_DISABLE_ADAPTIVE_INTERLEAVE=1 rollback).
+        if (is_vision || !adaptive_budget_enabled || prefill_ms_per_tok_ema <= 0.0 || cap <= 64) return cap;
         const double raw = prefill_budget_ms() / prefill_ms_per_tok_ema;
         if (raw >= static_cast<double>(cap)) return cap;
         const int q = (static_cast<int>(raw) / 64) * 64;

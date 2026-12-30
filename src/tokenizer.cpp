@@ -5105,7 +5105,9 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_gemma4(int32_t id, const std::
 
     const bool started_thinking = in_thinking_;
     const size_t prev_size = hold_.size();
+    size_t think_prev_size = started_thinking ? prev_size : 0;
     bool piece_credited = false;
+    int credited_now = 0;
     hold_ += piece;
     if (trim_nl_after_end_) {
         const size_t nz = hold_.find_first_not_of("\r\n");
@@ -5138,9 +5140,11 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_gemma4(int32_t id, const std::
             if (is_start) {
                 hold_.erase(0, start_tag_.size());
                 in_thinking_ = true;
+                think_prev_size = 0;
                 held_reasoning_tokens_ = 0;
                 if (!hold_.empty() && units > 0 && !piece_credited) {
                     held_reasoning_tokens_ += units;
+                    credited_now = units;
                     piece_credited = true;
                 }
                 continue;
@@ -5154,19 +5158,22 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_gemma4(int32_t id, const std::
         if (end == std::string::npos) {
             if (started_thinking && !piece_credited && units > 0) {
                 held_reasoning_tokens_ += units;
+                credited_now = units;
                 piece_credited = true;
             }
             if (!hold_block_) {
                 const size_t keep = partial_tag_suffix(hold_, end_tag_);
                 if (hold_.size() > keep) {
-                    d.reasoning += hold_.substr(0, hold_.size() - keep);
-                    hold_.erase(0, hold_.size() - keep);
-                    if (keep == 0) {
+                    const size_t emit_n = hold_.size() - keep;
+                    d.reasoning += hold_.substr(0, emit_n);
+                    hold_.erase(0, emit_n);
+                    if (keep == 0 || emit_n > think_prev_size) {
                         reasoning_tokens_ += held_reasoning_tokens_;
                         held_reasoning_tokens_ = 0;
-                    } else if (held_reasoning_tokens_ > 1) {
-                        reasoning_tokens_ += (held_reasoning_tokens_ - 1);
-                        held_reasoning_tokens_ = 1;
+                    } else {
+                        const int keep_units = std::min(held_reasoning_tokens_, credited_now);
+                        reasoning_tokens_ += (held_reasoning_tokens_ - keep_units);
+                        held_reasoning_tokens_ = keep_units;
                     }
                 }
             }
@@ -5213,7 +5220,9 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_muse_glimmer(int32_t /*id*/, c
     const int units = std::max(0, token_units);
     const bool started_self = (muse_state_ == MuseState::BodySelf);
     const size_t prev_size = hold_.size();
+    size_t self_prev_size = started_self ? prev_size : 0;
     bool piece_credited = false;
+    int credited_now = 0;
     hold_ += piece;
 
     for (;;) {
@@ -5265,9 +5274,11 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_muse_glimmer(int32_t /*id*/, c
             if (recipient == "self") {
                 muse_state_ = MuseState::BodySelf;
                 in_thinking_ = true;
+                self_prev_size = 0;
                 held_reasoning_tokens_ = 0;
                 if (!hold_.empty() && units > 0 && !piece_credited) {
                     held_reasoning_tokens_ += units;
+                    credited_now = units;
                     piece_credited = true;
                 }
             } else {
@@ -5285,6 +5296,7 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_muse_glimmer(int32_t /*id*/, c
         if (cut == std::string::npos) {
             if (muse_state_ == MuseState::BodySelf && started_self && !piece_credited && units > 0) {
                 held_reasoning_tokens_ += units;
+                credited_now = units;
                 piece_credited = true;
             }
             const size_t keep = std::max({partial_tag_suffix(hold_, kEom),
@@ -5294,12 +5306,13 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_muse_glimmer(int32_t /*id*/, c
                 const size_t emit_n = hold_.size() - keep;
                 if (muse_state_ == MuseState::BodySelf) {
                     d.reasoning.append(hold_, 0, emit_n);
-                    if (keep == 0) {
+                    if (keep == 0 || emit_n > self_prev_size) {
                         reasoning_tokens_ += held_reasoning_tokens_;
                         held_reasoning_tokens_ = 0;
-                    } else if (held_reasoning_tokens_ > 1) {
-                        reasoning_tokens_ += (held_reasoning_tokens_ - 1);
-                        held_reasoning_tokens_ = 1;
+                    } else {
+                        const int keep_units = std::min(held_reasoning_tokens_, credited_now);
+                        reasoning_tokens_ += (held_reasoning_tokens_ - keep_units);
+                        held_reasoning_tokens_ = keep_units;
                     }
                 } else {
                     d.content.append(hold_, 0, emit_n);
@@ -5375,7 +5388,9 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t id, const std::string&
     }
     const bool was_thinking = in_thinking_;
     const size_t prev_size = hold_.size();
+    size_t think_prev_size = was_thinking ? prev_size : 0;
     bool piece_credited = false;
+    int credited_now = 0;
     hold_ += piece;
 
     if (!in_thinking_) {
@@ -5384,9 +5399,11 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t id, const std::string&
             d.content += hold_.substr(0, pos);
             hold_.erase(0, pos + start_tag_.size());
             in_thinking_ = true;
+            think_prev_size = 0;
             held_reasoning_tokens_ = 0;
             if (!hold_.empty() && units > 0) {
                 held_reasoning_tokens_ += units;
+                credited_now = units;
                 piece_credited = true;
             }
         } else {
@@ -5426,6 +5443,7 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t id, const std::string&
             if (was_thinking && !piece_credited && units > 0 && pos > prev_size &&
                 !(id >= 0 && id == end_tag_id_) && piece != end_tag_) {
                 held_reasoning_tokens_ += units;
+                credited_now = units;
                 piece_credited = true;
             }
             std::string reasoning = hold_.substr(0, pos);
@@ -5447,6 +5465,7 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t id, const std::string&
         } else {
             if (was_thinking && !piece_credited && units > 0) {
                 held_reasoning_tokens_ += units;
+                credited_now = units;
                 piece_credited = true;
             }
             if (!hold_block_) {
@@ -5455,15 +5474,17 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t id, const std::string&
                     if (hold_.compare(hold_.size() - k, k, end_tag_, 0, k) == 0) { keep = k; break; }
                 }
                 if (hold_.size() > keep) {
-                    d.reasoning += hold_.substr(0, hold_.size() - keep);
-                    last_out_ = hold_[hold_.size() - keep - 1];
-                    hold_.erase(0, hold_.size() - keep);
-                    if (keep == 0) {
+                    const size_t emit_n = hold_.size() - keep;
+                    d.reasoning += hold_.substr(0, emit_n);
+                    last_out_ = hold_[emit_n - 1];
+                    hold_.erase(0, emit_n);
+                    if (keep == 0 || emit_n > think_prev_size) {
                         reasoning_tokens_ += held_reasoning_tokens_;
                         held_reasoning_tokens_ = 0;
-                    } else if (held_reasoning_tokens_ > 1) {
-                        reasoning_tokens_ += (held_reasoning_tokens_ - 1);
-                        held_reasoning_tokens_ = 1;
+                    } else {
+                        const int keep_units = std::min(held_reasoning_tokens_, credited_now);
+                        reasoning_tokens_ += (held_reasoning_tokens_ - keep_units);
+                        held_reasoning_tokens_ = keep_units;
                     }
                 }
             }

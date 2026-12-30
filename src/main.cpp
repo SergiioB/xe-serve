@@ -4067,6 +4067,8 @@ public:
     std::atomic<uint64_t> swarm_dp_zero_capacity_{0};
     std::atomic<uint64_t> swarm_dp_invalid_telemetry_{0};
     bool swarm_dp_invalid_logged_ = false;
+    std::atomic<uint64_t> swarm_conf_invalid_telemetry_{0};
+    bool swarm_conf_invalid_logged_ = false;
     std::vector<xe2::Q4LiveSlotState> slot_live_;
     uint64_t slot_tick_ = 0;
     std::mutex mu_;
@@ -4573,6 +4575,14 @@ private:
                              (unsigned long long)swarm_dp_rounds_active_.load(std::memory_order_relaxed),
                              weights.c_str(), ks.c_str());
             }
+        } else if (swarm_tuning.use_conf_rows && plan.status == xe2::PlanStatus::InvalidTelemetry) {
+            const uint64_t n = swarm_conf_invalid_telemetry_.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (!swarm_conf_invalid_logged_) {
+                swarm_conf_invalid_logged_ = true;
+                std::fprintf(stderr,
+                             "[swarm-conf] invalid telemetry: planner failed closed to plain decode (count=%llu); further occurrences are counted silently\n",
+                             (unsigned long long)n);
+            }
         }
         if (plan.rows == 0) return false;
         int rows = 0;
@@ -4581,8 +4591,7 @@ private:
         // Phase 1: check zero-GPU-cost suffix/prompt lookup first; pack remaining active drafting slots into
         // <= 16-row batched propose chunks (XE_DFLASH_BATCH_PROPOSE=1) so shared drafter weights + lm_head are
         // read once per chunk instead of C times; fall back to serial propose_submit when C == 1 or ineligible.
-        bool any_propose_ran = false;
-        bool any_async_propose = false;
+        xe2::Q4DFlashStageBankTracker stage_banks{};
         std::array<int, max_lanes> prop_k{};
         for (int i = 0; i < slots; ++i) {
             auto& j = *active[round_indices[i]];
@@ -4612,7 +4621,6 @@ private:
         }
         const auto batch_chunks = xe2::q4_dflash_plan_batch_chunks(prop_k.data(), slots, xe2::kQ4DraftMaxRows);
         auto* batch_leader = drafters_[0];
-        int banks_in_flight = 0;
         for (size_t ci = 0; ci < batch_chunks.size(); ++ci) {
             const auto& ch = batch_chunks[ci];
             std::array<xe2::Q4DFlash2BatchSlot, xe2::kQ4DraftMaxRows> bslots{};
@@ -4621,35 +4629,32 @@ private:
                 auto& j = *active[round_indices[(size_t)idx]];
                 bslots[(size_t)s] = xe2::Q4DFlash2BatchSlot{j.dflash, j.cur_tok, j.cur_pos, ch.k[(size_t)s], nullptr};
             }
-            bool chunk_async = false;
             if (batch_leader != nullptr && batch_leader->can_batch_propose(bslots.data(), ch.n_slots)) {
-                if (banks_in_flight >= xe2::Qwen4DFlash2Drafter::kBatchStageBanks && any_async_propose) {
-                    // Fail-safe wrap: only sync if more than kBatchStageBanks (4) batched chunks are queued.
-                    // For M <= 32 verify rows, greedy <= 16-row chunking produces <= 3 chunks, so zero
-                    // inter-chunk sync_replay_queue() stalls occur on the common path.
+                if (stage_banks.need_wrap_sync(xe2::Qwen4DFlash2Drafter::kBatchStageBanks)) {
+                    // Wrap-around sync strictly before bank 0 is reused when > kBatchStageBanks (8)
+                    // async batched chunks are queued (C=16, K=7 packs 8 chunks => zero wrap syncs).
                     engine_.sync_replay_queue();
-                    any_async_propose = false;
-                    banks_in_flight = 0;
+                    stage_banks.on_wrap_synced();
                 }
-                any_propose_ran = true;
-                chunk_async = batch_leader->propose_batch_slots(bslots.data(), ch.n_slots, banks_in_flight);
-                if (chunk_async) ++banks_in_flight;
+                const int bank = stage_banks.next_bank();
+                const bool chunk_async = batch_leader->propose_batch_slots(bslots.data(), ch.n_slots, bank);
+                stage_banks.on_batched_submit(chunk_async);
             } else {
+                bool chunk_async = false;
                 for (int s = 0; s < ch.n_slots; ++s) {
-                    any_propose_ran = true;
                     if (bslots[(size_t)s].drafter->propose_submit(bslots[(size_t)s].anchor_tok,
                                                                   bslots[(size_t)s].anchor_pos,
                                                                   bslots[(size_t)s].k)) {
                         chunk_async = true;
                     }
                 }
+                stage_banks.on_serial_submit(chunk_async);
             }
-            if (chunk_async) any_async_propose = true;
         }
-        if (any_async_propose) {
+        if (stage_banks.any_async_propose) {
             // Completing all submitted propose graphs also completes any deferred commit/ingest ahead of them.
             engine_.sync_replay_queue();
-        } else if (!any_propose_ran) {
+        } else if (!stage_banks.any_propose_ran) {
             // No propose ran on the replay queue: drain any deferred commit/ingest before target verify.
             engine_.drain_deferred();
         }
@@ -5929,12 +5934,12 @@ private:
                 int ch = 0;
                 bool is_last = false;
                 int out_tok = 0;
-                const bool preserve_prefill_shape =
-                    (j->dflash != nullptr) || j->vision.context.active() || !j->vision.keys.empty();
+                const bool has_dflash = (j->dflash != nullptr);
+                const bool is_vision = j->vision.context.active() || !j->vision.keys.empty();
                 if (prefill_layer_slice_ > 0) {
                     if (!active_slice_.in_flight()) {
-                        // Keep DFlash / vision prefill shapes stable; adapt text prefill chunking to T*.
-                        eff_chunk = interleave_.effective_prefill_chunk(prefill_chunk_, has_decoding, preserve_prefill_shape);
+                        // Keep DFlash full-chunk & vision 512-cap shapes stable; adapt text prefill chunking to T*.
+                        eff_chunk = interleave_.effective_prefill_chunk(prefill_chunk_, has_decoding, has_dflash, is_vision);
                         ch = (j->tier2.system_len > 0)
                             ? j->tier2.clamp_chunk_end(j->prefill_pos, std::min(eff_chunk, n_prompt - j->prefill_pos))
                             : checkpoint.chunk_size(j->prefill_pos, eff_chunk);
@@ -5975,8 +5980,8 @@ private:
                     }
                     sliced_job_.reset();
                 } else {
-                    // Keep DFlash / vision prefill shapes stable; adapt text prefill chunking to T*.
-                    eff_chunk = interleave_.effective_prefill_chunk(prefill_chunk_, has_decoding, preserve_prefill_shape);
+                    // Keep DFlash full-chunk & vision 512-cap shapes stable; adapt text prefill chunking to T*.
+                    eff_chunk = interleave_.effective_prefill_chunk(prefill_chunk_, has_decoding, has_dflash, is_vision);
                     ch = (j->tier2.system_len > 0)
                         ? j->tier2.clamp_chunk_end(j->prefill_pos, std::min(eff_chunk, n_prompt - j->prefill_pos))
                         : checkpoint.chunk_size(j->prefill_pos, eff_chunk);
