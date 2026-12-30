@@ -7,6 +7,7 @@
 #include "nemochonk_slot_rows.hpp"
 #include "sampler.hpp"
 #include "structured_output.hpp"
+#include "structured_speculative.hpp"
 #include "tokenizer.hpp"
 
 #include <algorithm>
@@ -88,6 +89,70 @@ int main() {
     const int end = tok.token_to_id("</s>");
     const std::set<int> eos{end};
     std::vector<float> logits(tok.vocab_size());
+    // Native sampling: byte-level fixtures exercise split markers, overlapping
+    // names, checkpoints, request isolation and GPU/CPU selection parity.
+    ChatTemplateOptions native_opt;
+    native_opt.tools_json = {"{}"};
+    native_opt.enable_thinking = false;
+    auto feed_native = [&](xe2::StructuredOutput& g, const std::string& text) {
+        for (int id : tok.encode(text, false, false)) {
+            const auto view = g.prepare_gpu_bitmask(eos);
+            assert(view.kind == xe2::GrammarGpuMaskView::Kind::Bitmask);
+            assert(view.bitmask_words[id / 32] & (1u << (id % 32)));
+            g.accept(id);
+        }
+    };
+    auto native_case = [&](const std::string& family, const std::string& prefix, const std::string& tail) {
+        xe2::StructuredOutput g(tok, vocab, tools, native_opt, family);
+        assert(g.can_try_unmasked_topk());
+        feed_native(g, "hello" + prefix);
+        const auto initial = g.save_state();
+        assert(!g.complete() && !g.can_try_unmasked_topk());
+        std::fill(logits.begin(), logits.end(), 0.f);
+        logits[byte_base + 'z'] = 100;
+        g.mask(logits.data(), (int)logits.size(), eos);
+        assert(!std::isfinite(logits[byte_base + 'z']) && !std::isfinite(logits[end]));
+        assert(std::isfinite(logits[byte_base + 'e']));
+        // The rejected proposal must not consume its following draft rows.
+        xe2::Sampler sampler(1337);
+        xe2::SamplingParams sp;
+        sp.temperature = 0.f;
+        const int draft[] = {byte_base + 'e', byte_base + 'z'};
+        std::vector<float> rows(logits.size() * 3, -100.f);
+        rows[draft[0]] = 10.f;
+        rows[logits.size() + draft[1]] = 100.f;
+        rows[logits.size() + byte_base + 'd'] = 10.f;
+        auto verdict = xe2::verify_structured_draft_tokens(sampler, rows.data(), (int)logits.size(),
+                                                          draft, 2, sp, g, eos);
+        assert(verdict.accepted == 1 && verdict.bonus == byte_base + 'd');
+        feed_native(g, "itor" + tail);
+        assert(g.complete() && g.can_try_unmasked_topk());
+        g.restore_state(initial);
+        feed_native(g, "edit" + tail);
+        assert(g.complete());
+        auto forced = native_opt;
+        forced.tool_choice_mode = "function";
+        forced.tool_choice_name = "edit";
+        xe2::StructuredOutput sibling(tok, vocab, tools, forced, family);
+        assert(!sibling.complete());
+        feed_native(sibling, tail.substr(tok.chat_tool_choice_prefill(family, forced).size() - prefix.size() - 4));
+        assert(sibling.complete());
+        feed_native(sibling, prefix + "edit");
+        assert(!sibling.prefix_is_valid("or"));
+        if (family == "gemma4") assert(!sibling.prefix_is_valid("{x:]}"));
+        if (family == "qwen3_5") assert(!sibling.prefix_is_valid("\", \"arguments\": ["));
+        assert(g.complete());
+    };
+    native_case("qwen4", "<tool_call>\n<function=", ">\n<parameter=path>x</parameter>\n</function>\n</tool_call>");
+    native_case("qwen3_5", "<tool_call>\n{\"name\": \"", "\", \"arguments\": {\"path\":\"a\"}}\n</tool_call>");
+    native_case("glm5_next", "<tool_call>", "<arg_key>x</arg_key><arg_value>y</arg_value></tool_call>");
+    native_case("hy_v4_flash", "<tool_calls:opensource><tool_call:opensource>",
+                "</tool_call:opensource></tool_calls:opensource>");
+    native_case("deepseek_v41", "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"",
+                "\">\n<｜DSML｜ parameter name=\"x\" string=\"true\">y</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>");
+    native_case("muse_glimmer", "<atem:function_calls>\n<atem:invoke name=\"",
+                "\">\n<atem:parameter name=\"x\">value</atem:parameter>\n</atem:invoke>\n</atem:function_calls>");
+    native_case("gemma4", "<|tool_call>call:", "{x:[<|\"|>}<|\"|>]}<tool_call|>");
     auto allowed = [&](MistralToolConstraint& c, int id) {
         std::fill(logits.begin(), logits.end(), 0.0f);
         logits.at(id) = 100.0f; // Even the highest-scoring token must obey the constraint.

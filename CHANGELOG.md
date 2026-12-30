@@ -59,6 +59,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 - **Tool calling:** Check declared names and named tool choices before publishing calls across all native HTTP tool formats. Reject orphan native argument and close controls. NemoChonk also masks orphan `[ARGS]` during shared and speculative sampling. Literal `[ARGS]` text remains ordinary output.
+- **Experimental native tool sampling:** Set `XE_NATIVE_TOOL_GRAMMAR=1` to constrain canonical tool headers, names and argument framing via structured sampling. This can change speculative decoding availability and latency. Muse requires single-request serving. The dedicated Mistral grammar is unchanged.
 - **Qwen3 INT8 D=256 FullAttn 0-spill fix (`#542`, `#617`, `kernels/qwen3_gdn.cl`):** restores the single-accumulator unrolled QK loop on the `is_i8` branch of `q3fa_dense_d256_m64_g2`, eliminating the `256 B` register spill introduced by `1b23d84f` on both `bmg_g21` and `bmg_g31`.
 - **Router Mode transition deadlock, structured `/v1/responses` continuity, pre-eviction validation, endpoint parity, and `/ui` multi-model selector (`#525`, `src/router_server.{hpp,cpp}`, `src/router_responses_store.hpp`, `src/router_config.hpp`, `src/web_ui_asset.hpp`, `src/main.cpp`, `tests/test_router_cpu.cpp`, `docs/ROUTER.md`):**
   - Serializes per-device worker transitions (`DeviceTransitionGuard`), enforces `load_timeout_s` across drain+wait, rolls draining victims back to `Ready` on challenger cancel/timeout, and cleans up orphaned workers if a profile changes mid-`Starting`.

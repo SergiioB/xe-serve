@@ -220,6 +220,7 @@ struct HttpServerConfig {
     double compact_threshold = 0.85;
     bool vision = false;
     bool constrain_mistral_tools = false;
+    bool constrain_native_tools = false;
     int vision_vram_mib = 0;
     int loop_depth = 1;
     std::string loop_sha256;

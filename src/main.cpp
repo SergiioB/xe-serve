@@ -7018,7 +7018,7 @@ private:
             int full_rows_needed = 0;
             for (int m = 0; m < M; ++m) {
                 const auto& jm = active[dec_indices[m]];
-                const bool can_think_topk = jm->req.structured && jm->req.structured->is_thinking() &&
+                const bool can_think_topk = jm->req.structured && jm->req.structured->can_try_unmasked_topk() &&
                                             jm->req.sampling.uses_gpu_topk();
                 const bool can_m1_nucleus = kHasGpuNucleus && (M == 1) && jm->full_vocab && !jm->req.structured &&
                                             xe2::Sampler::nucleus_from_topk_ok(jm->req.sampling);
@@ -7056,7 +7056,7 @@ private:
                     tok = j->thinking_budget.apply_step(tok);
                     if (j->req.structured) j->req.structured->accept(tok);
                 } else if (j->req.sampling.needs_cpu_selection() || j->req.structured) {
-                    const bool can_think_topk = j->req.structured && j->req.structured->is_thinking() &&
+                    const bool can_think_topk = j->req.structured && j->req.structured->can_try_unmasked_topk() &&
                                                 j->req.sampling.uses_gpu_topk();
                     const bool can_m1_nucleus = kHasGpuNucleus && (M == 1) && j->full_vocab && !j->req.structured &&
                                                 xe2::Sampler::nucleus_from_topk_ok(j->req.sampling);
@@ -8182,7 +8182,7 @@ static int run_qwen4_session(EngineT& engine,
                                    (int)last_accepted_toks.size(), true, nullptr, false, false);
             int next_tok = 0;
             const auto t_ser0 = solospec ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            const bool think_topk = io.structured && io.structured->is_thinking() && sp.uses_gpu_topk();
+            const bool think_topk = io.structured && io.structured->can_try_unmasked_topk() && sp.uses_gpu_topk();
             const bool gpu_filtered = !use_gpu_topk && !gpu_nucleus && !think_topk && gpu_filter_dev &&
                                       gpu_filter_dev->available() && gpu_filter_plan.fits() &&
                                       xe2::engine_can_gpu_filter_logits(engine, sp, want_gpu_filter);
@@ -14673,7 +14673,9 @@ static int run_main(int argc, char** original_argv) {
         d.thinking_budget_message = thinking_budget_message;
         d.api_key = api_key;
         d.idle_exit_seconds = idle_exit_seconds;
-        return build_http_server_config(d, device_name, alloc_bytes, engine_max_seq);
+        auto config = build_http_server_config(d, device_name, alloc_bytes, engine_max_seq);
+        config.constrain_native_tools = xe2::env_flag_on("XE_NATIVE_TOOL_GRAMMAR");
+        return config;
     };
 
     // Serving body shared by the tensor-parallel and pipeline-parallel groups: both expose the surface the Qwen4

@@ -4,6 +4,7 @@
 #include "structured_output.hpp"
 
 #include "json_mini.hpp"
+#include "gemma_tool_format.hpp"
 #include "live_repo_bitmask.hpp"
 #include "mistral_tool_constraint.hpp"
 #include "sampler.hpp"
@@ -328,7 +329,7 @@ public:
         int max_actions = 1;           // 1..16 actions per turn
     };
 
-    JsonGrammar(JsonVal s, bool object, bool tool = false);
+    JsonGrammar(JsonVal s, bool object, bool tool = false, bool gemma = false);
     explicit JsonGrammar(RilSpec ril);
     bool documents_match(std::string_view text) const {
         if (object_only || ril_mode) return true;
@@ -415,7 +416,7 @@ private:
     std::shared_ptr<const CachedMask> candidates_locked(VocabMaskCache& vc, const StructuredVocabulary& vocab, int state) const;
 };
 
-JsonGrammar::JsonGrammar(JsonVal s, bool object, bool tool)
+JsonGrammar::JsonGrammar(JsonVal s, bool object, bool tool, bool gemma)
     : schema(std::move(s)), object_only(object), tool_fields(tool) {
     // Bounded JSON whitespace (#297): allows compact JSON (""), a single inline space (" "),
     // or a newline (\n / \r\n) followed by up to 16 spaces/tabs for pretty-printed output.
@@ -459,7 +460,31 @@ JsonGrammar::JsonGrammar(JsonVal s, bool object, bool tool)
     number_ = node({{integer_, frac, exp}});
 
     any_ = node();
-    int member = node({{string_, sp_, ch(':'), sp_, any_}});
+    int key = string_;
+    if (gemma) {
+        // Gemma objects use bare identifiers or quoted keys. A quote is
+        // a complete control sequence, not a single ASCII double quote.
+        std::array<int, gemma_quote.size()> body;
+        for (auto& state : body) state = node();
+        for (size_t i = 0; i < body.size(); ++i) {
+            const unsigned char expected = gemma_quote[i];
+            const int match = ch(expected);
+            const int restart = ch('<');
+            const int other = term({{0, 255}});
+            terms[-other - 1].reset(expected).reset('<');
+            Rules alternatives{{other, body[0]}};
+            if (i) alternatives.push_back({restart, body[1]});
+            if (i + 1 == body.size()) alternatives.push_back({match});
+            else alternatives.push_back({match, body[i + 1]});
+            rules[body[i]] = std::move(alternatives);
+        }
+        string_ = node({{literal(gemma_quote), body[0]}});
+        const int id = term({{'a', 'z'}, {'A', 'Z'}, {'0', '9'}, {'_', '_'}, {'-', '-'}});
+        const int tail = node();
+        rules[tail] = {{}, {id, tail}};
+        key = node({{id, tail}, {string_}});
+    }
+    int member = node({{key, sp_, ch(':'), sp_, any_}});
     generic_object_ = node({{ch('{'), list(member, ch('}'))}});
     generic_array_ = node({{ch('['), list(any_, ch(']'))}});
     rules[any_] = {{generic_object_}, {generic_array_}, {string_}, {number_},
@@ -745,6 +770,12 @@ public:
     std::vector<Node> nodes{1};
     std::vector<Edge> edges;
     std::vector<std::string> raw_tokens;
+    std::vector<int> special_ids;
+    struct DelimiterIndex {
+        std::vector<uint32_t> safe;
+        std::vector<int> candidates;
+    };
+    DelimiterIndex tag_end, attribute_end;
     std::vector<uint8_t> string_body_mask;
     std::vector<uint32_t> string_body_words;
     std::vector<int> non_string_body_ids;
@@ -755,9 +786,12 @@ public:
     explicit StructuredVocabulary(const Tokenizer& tok)
         : raw_tokens(tok.vocab_size()), string_body_mask(tok.vocab_size()),
           string_body_words((tok.vocab_size() + 31) / 32, 0) {
+        tag_end.safe.resize((tok.vocab_size() + 31) / 32);
+        attribute_end.safe.resize(tag_end.safe.size());
         non_string_body_ids.reserve(tok.vocab_size() / 4);
         for (int i = 0; i < (int)tok.vocab_size(); ++i) {
             if (tok.is_special_token(i)) {
+                special_ids.push_back(i);
                 non_string_body_ids.push_back(i);
                 continue;
             }
@@ -767,6 +801,12 @@ public:
                 continue;
             }
             raw_tokens[i] = bytes;
+            auto index = [&](DelimiterIndex& dst, char last) {
+                if (bytes.find(last) == std::string::npos) dst.safe[i >> 5] |= 1u << (i & 31);
+                else dst.candidates.push_back(i);
+            };
+            index(tag_end, '>');
+            index(attribute_end, '"');
             // All supported reasoning end tags close with '>'. Only tokens with
             // bytes after that character can include an invalid JSON suffix.
             if (bytes.find('>') < bytes.size() - 1) reasoning_tails.emplace_back(i, bytes);
@@ -1775,7 +1815,221 @@ struct OpenObjectKeyTracker {
     }
 };
 
+// Request-local byte transitions. Match across BPE boundaries, including tokens
+// that finish a name and begin its arguments. Only committed tokens move pos.
+class NativeToolGrammar {
+    struct Node {
+        std::map<char, int> edges;
+        bool whitespace = false;
+        int terminal = -1;
+        std::string delimiter;
+        int after = -1;
+    };
+    std::vector<Node> nodes{1};
+    int header = -1, json = -1, finish = -1;
+    bool gemma = false;
+    std::string opener;
+    std::set<std::string> controls;
+    const JsonGrammar& object;
+    const StructuredVocabulary& vocab;
+    const Tokenizer& tok;
+
+    int node(bool whitespace = false) {
+        nodes.emplace_back();
+        nodes.back().whitespace = whitespace;
+        return (int)nodes.size() - 1;
+    }
+    void path(int from, std::string_view bytes, int to) {
+        for (char c : bytes) {
+            auto [it, added] = nodes[from].edges.emplace(c, (int)nodes.size());
+            from = it->second;
+            if (added) node();
+        }
+        if (nodes[from].terminal >= 0 && nodes[from].terminal != to)
+            throw std::invalid_argument("ambiguous tool grammar");
+        nodes[from].terminal = to;
+    }
+    int field(std::string end, int next) {
+        int n = node();
+        nodes[n].delimiter = std::move(end);
+        nodes[n].after = next;
+        return n;
+    }
+
+public:
+    struct Position {
+        int n = 0, json_state = -1;
+        size_t matched = 0;
+        bool operator==(const Position&) const = default;
+    } pos;
+
+    NativeToolGrammar(const Tokenizer& t, const StructuredVocabulary& v, const JsonGrammar& g,
+                      const JsonVal& tools, const ChatTemplateOptions& opt, const std::string& family)
+        : object(g), vocab(v), tok(t) {
+        ChatTemplateOptions choice = opt;
+        choice.enable_thinking = false;
+        choice.effort = ThinkEffort::Off;
+        choice.tool_choice_mode = "function";
+        choice.tool_choice_name = "probe";
+        const auto example = tok.chat_tool_choice_prefill(family, choice);
+        if (example.empty()) throw std::invalid_argument("missing native tool template");
+        const bool ds = family == "deepseek_v41" || family == "deepseek_v41_text";
+        const bool muse = family == "muse_glimmer" || family == "muse_glimmer_text";
+        const bool hy = family == "hy_v4_flash";
+        const bool glm = family == "glm5_next" || family == "glm5_next_text";
+        const bool hermes = example.find("{\"name\":") != std::string::npos;
+        header = node(true);
+        int args = node(true);
+        finish = node(true);
+        opener = "<tool_call>";
+        controls = {"</tool_call>"};
+        if (ds || muse) {
+            const std::string tag = ds ? "｜DSML｜ " : "atem:";
+            const std::string group = tag + (ds ? "calls" : "function_calls");
+            opener = "<" + group + ">";
+            path(args, "</" + tag + "invoke>", finish);
+            path(finish, "</" + group + ">", 0);
+            int value = field("</" + tag + "parameter>", args);
+            int attr = node();
+            path(args, "<" + tag + "parameter name=\"", field("\"", attr));
+            if (ds) {
+                path(attr, " string=\"true\">", value);
+                path(attr, " string=\"false\">", value);
+            } else path(attr, ">", value);
+        } else if (glm || hy) {
+            const std::string suffix = hy ? ":opensource>" : ">";
+            if (hy) opener = "<tool_calls:opensource>";
+            const std::string close = "</tool_call" + suffix;
+            path(args, close, hy ? finish : 0);
+            if (hy) path(finish, "</tool_calls:opensource>", 0);
+            int value = node(true);
+            path(args, "<arg_key" + suffix, field("</arg_key" + suffix, value));
+            path(value, "<arg_value" + suffix, field("</arg_value" + suffix, args));
+            controls = {close, "<arg_key" + suffix, "</arg_key" + suffix,
+                        "<arg_value" + suffix, "</arg_value" + suffix};
+            if (hy) controls.insert({"<tool_call:opensource>", "</tool_calls:opensource>"});
+        } else if (family == "gemma4") {
+            const bool legacy = example.starts_with("<|call>");
+            opener = legacy ? "<|call>" : "<|tool_call>";
+            controls = {"<tool_call|>", "<call|>", "<|\"|>"};
+            gemma = true;
+            json = args;
+            path(finish, legacy ? "<call|>" : "<tool_call|>", 0);
+        } else if (hermes) {
+            json = args;
+            int close = node(true);
+            path(finish, "}", close);
+            path(close, "</tool_call>", 0);
+        } else {
+            path(args, "<parameter=", field(">", field("</parameter>", args)));
+            path(args, "</function>", finish);
+            path(finish, "</tool_call>", 0);
+        }
+        for (const auto& tool : tools.arr) {
+            choice.tool_choice_name = tool.at("function").at("name").str;
+            if (opt.tool_choice_mode == "function" && choice.tool_choice_name != opt.tool_choice_name) continue;
+            const auto full = tok.chat_tool_choice_prefill(family, choice);
+            if (!full.starts_with(opener) || choice.tool_choice_name.empty())
+                throw std::invalid_argument("invalid native tool header");
+            auto name = full.substr(opener.size());
+            if (name.starts_with('\n')) name.erase(0, 1);
+            path(header, name, args);
+            if (ds || muse || hy) path(finish, name, args);
+        }
+        if (nodes[header].edges.empty()) throw std::invalid_argument("no allowed tool names");
+        if (!consume(pos, tok.chat_tool_choice_prefill(family, opt)))
+            throw std::invalid_argument("invalid native tool prefill");
+    }
+
+    bool consume(Position& p, std::string_view bytes) const {
+        for (char c : bytes) {
+            const auto& n = nodes[p.n];
+            if (p.n == 0 || !n.delimiter.empty()) {
+                const auto& marker = p.n == 0 ? opener : n.delimiter;
+                p.matched = c == marker[p.matched] ? p.matched + 1 : size_t(c == marker.front());
+                if (p.matched == marker.size()) {
+                    p.n = p.n == 0 ? header : n.after;
+                    p.matched = 0;
+                }
+            } else if (p.n == json) {
+                if (p.json_state < 0) {
+                    p.json_state = object.initial_state();
+                    if (gemma) p.json_state = object.consume(p.json_state, "{");
+                }
+                p.json_state = object.consume(p.json_state, std::string_view(&c, 1));
+                if (p.json_state < 0) return false;
+                if (object.state_flags(p.json_state).accepting) {
+                    p.json_state = -1;
+                    p.n = finish;
+                }
+            } else {
+                auto it = n.edges.find(c);
+                if (it == n.edges.end() && n.terminal >= 0) {
+                    p.n = n.terminal; // a complete GLM name may prefix another name
+                    it = nodes[p.n].edges.find(c);
+                }
+                if (it == nodes[p.n].edges.end()) {
+                    if (nodes[p.n].whitespace && (c == ' ' || c == '\n' || c == '\r' || c == '\t')) continue;
+                    return false;
+                }
+                p.n = it->second;
+                if (nodes[p.n].edges.empty() && nodes[p.n].terminal >= 0) p.n = nodes[p.n].terminal;
+            }
+        }
+        return true;
+    }
+
+    bool token(Position& p, int id) const {
+        if (id < 0 || id >= (int)vocab.raw_tokens.size()) return false;
+        if (!tok.is_special_token(id)) return !vocab.raw_tokens[id].empty() && consume(p, vocab.raw_tokens[id]);
+        const auto bytes = tok.decode_token_raw(id, false);
+        if (!p.n && controls.contains(bytes)) return false;
+        if (p.n && !nodes[p.n].delimiter.empty() && (controls.contains(bytes) || bytes == opener))
+            return bytes == nodes[p.n].delimiter && consume(p, bytes);
+        if (p.n && bytes == opener) return false;
+        if (gemma && p.n == json && controls.contains(bytes) && bytes != gemma_quote) return false;
+        return (!p.n || !bytes.empty()) && consume(p, bytes);
+    }
+
+    // Reuse masks for free text and repeated value positions. Traverse only
+    // viable vocabulary prefixes for names and structural punctuation.
+    std::vector<std::pair<Position, std::vector<uint32_t>>> cache;
+    const std::vector<uint32_t>& base() {
+        for (const auto& entry : cache) if (entry.first == pos) return entry.second;
+        if (cache.size() == 64) cache.erase(cache.begin() + 1);
+        auto& bits = cache.emplace_back(pos, std::vector<uint32_t>((vocab.raw_tokens.size()+31)/32)).second;
+        auto allow = [&](int id) { bits[id >> 5] |= 1u << (id & 31); };
+        auto walk = [&](auto&& self, int i, const Position& at) -> void {
+            for (int id : vocab.nodes[i].tokens) allow(id);
+            for (int e = vocab.nodes[i].edge; e >= 0; e = vocab.edges[e].sibling) {
+                auto next = at;
+                char c = (char)vocab.edges[e].byte;
+                if (consume(next, std::string_view(&c, 1))) self(self, vocab.edges[e].next, next);
+            }
+        };
+        // A free field can only transition on its final delimiter byte,
+        // even after a partial match. accept() still tracks partial matches.
+        const auto& delimiter = nodes[pos.n].delimiter;
+        if (!pos.n || !delimiter.empty()) {
+            const auto& index = delimiter.ends_with('"') ? vocab.attribute_end : vocab.tag_end;
+            bits = index.safe;
+            for (int id : index.candidates) {
+                auto next = pos;
+                if (consume(next, vocab.raw_tokens[id])) allow(id);
+            }
+        } else {
+            walk(walk, 0, pos);
+        }
+        for (int id : vocab.special_ids) {
+            auto next = pos;
+            if (token(next, id)) allow(id);
+        }
+        return bits;
+    }
+};
+
 struct StructuredOutput::State {
+    std::unique_ptr<NativeToolGrammar> native;
     std::shared_ptr<const JsonGrammar> owner;
     const JsonGrammar& grammar;
     const Tokenizer& tok;
@@ -2210,12 +2464,24 @@ StructuredOutput::StructuredOutput(const StructuredConstraintSpec& spec, const T
                                    std::shared_ptr<LiveRepoConstraintRuntime> live_repo)
     : state_(std::make_unique<State>(spec.grammar, tokenizer, std::move(vocab), thinking, thinking_end, thinking_start,
                                      std::move(live_repo))) {}
+StructuredOutput::StructuredOutput(const Tokenizer& tok, std::shared_ptr<const StructuredVocabulary> vocab,
+                                   const JsonVal& tools, const ChatTemplateOptions& options, const std::string& family)
+    : StructuredOutput([&] {
+        if (family != "gemma4") return tool_argument_spec(JsonVal{});
+        static const auto gemma = std::make_shared<const JsonGrammar>(JsonVal{}, true, false, true);
+        return StructuredConstraintSpec{StructuredConstraintSpec::Mode::JsonObject, gemma};
+    }(), tok, std::move(vocab), false) {
+    auto& s = *state_;
+    s.native = std::make_unique<NativeToolGrammar>(tok, *s.vocabulary, s.grammar, tools, options, family);
+}
+
 StructuredOutput::~StructuredOutput() = default;
 
 // The DFA and mask caches only grow or are recomputed, so they stay valid across a restore.
 StructuredOutput::Checkpoint StructuredOutput::save_state() const {
     const auto& s = *state_;
     Checkpoint out{s.thinking, s.thinking_start, s.current, s.pending, s.text, nullptr};
+    if (s.native) out.live_state = std::make_shared<NativeToolGrammar::Position>(s.native->pos);
     if (s.live) out.live_state = std::make_shared<LiveController>(*s.live);
     return out;
 }
@@ -2223,6 +2489,11 @@ StructuredOutput::Checkpoint StructuredOutput::save_state() const {
 void StructuredOutput::restore_state(const Checkpoint& checkpoint) {
     auto& s = *state_;
     s.gpu_base_vocab = -1;
+    if (s.native) {
+        if (!checkpoint.live_state) throw std::invalid_argument("missing tool checkpoint");
+        s.native->pos = *static_cast<const NativeToolGrammar::Position*>(checkpoint.live_state.get());
+        return;
+    }
     s.thinking = checkpoint.thinking;
     s.thinking_start = checkpoint.thinking_start;
     s.current = checkpoint.current;
@@ -2241,8 +2512,13 @@ void StructuredOutput::restore_state(const Checkpoint& checkpoint) {
 }
 
 bool StructuredOutput::complete() const {
+    if (state_->native) return !state_->native->pos.n;
     const auto& s = *state_;
     return !s.thinking && s.grammar.state_flags(s.current).accepting && s.grammar.documents_match(s.text);
+}
+
+bool StructuredOutput::can_try_unmasked_topk() const {
+    return state_->native ? !state_->native->pos.n : state_->thinking;
 }
 
 bool StructuredOutput::is_thinking() const {
@@ -2250,6 +2526,18 @@ bool StructuredOutput::is_thinking() const {
 }
 
 bool StructuredOutput::thinking_topk_unblocked(const float* vals, const int* ids, int k, const std::set<int>& eos) {
+    if (auto& native = state_->native) {
+        if (native->pos.n || k <= 0) return false;
+        for (int j = 0; j < k; ++j) {
+            auto next = native->pos;
+            if (!std::isfinite(vals[j])) return false;
+            const int id = ids[j];
+            if (id < 0 || id >= (int)state_->vocabulary->raw_tokens.size()) return false;
+            if (state_->vocabulary->tag_end.safe[id >> 5] & (1u << (id & 31))) continue;
+            if (!eos.contains(id) && !native->token(next, id)) return false;
+        }
+        return true;
+    }
     auto& s = *state_;
     if (!s.thinking || k <= 0) return false;
     std::string joined;
@@ -2273,6 +2561,10 @@ bool StructuredOutput::thinking_topk_unblocked(const float* vals, const int* ids
 }
 
 bool StructuredOutput::prefix_is_valid(std::string_view bytes) {
+    if (auto& native = state_->native) {
+        auto pos = native->pos;
+        return native->consume(pos, bytes);
+    }
     auto& s = *state_;
     std::string grammar_bytes(bytes);
     std::string full_text = s.text + std::string(bytes);
@@ -2293,7 +2585,7 @@ bool StructuredOutput::prefix_is_valid(std::string_view bytes) {
 void StructuredOutput::mask(float* logits, int size, const std::set<int>& eos) {
     auto& s = *state_;
     constexpr float blocked = -std::numeric_limits<float>::infinity();
-    if (s.live && s.live->active != LiveController::DelegateKind::None) {
+    if (s.native || (s.live && s.live->active != LiveController::DelegateKind::None)) {
         const auto mv = prepare_gpu_bitmask(eos, -1, size);
         if (mv.kind == GrammarGpuMaskView::Kind::Passthrough) return;
         for (int id = 0; id < size; ++id) {
@@ -2430,6 +2722,17 @@ GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(const std::set<int>& eo
         if (allow) dst[id >> 5] |= bit;
         else dst[id >> 5] &= ~bit;
     };
+    if (s.native) {
+        const auto& base = s.native->base();
+        s.gpu_words.assign(words, 0);
+        std::copy_n(base.begin(), std::min(words, base.size()), s.gpu_words.begin());
+        if (V % 32) s.gpu_words.back() &= (1u << (V % 32)) - 1;
+        for (int id : eos) put(s.gpu_words, id, !s.native->pos.n);
+        put(s.gpu_words, suppressed, false);
+        if (std::ranges::none_of(s.gpu_words, [](uint32_t x) { return x != 0; }))
+            throw std::runtime_error("no valid token can continue the native tool call");
+        return {Kind::Bitmask, -1, suppressed, s.gpu_words.data(), (int)words, V};
+    }
     if (s.gpu_base_vocab != V) {
         s.gpu_base_vocab = -1;
         s.gpu_base.assign(words, s.thinking ? ~0u : 0u);
@@ -2516,7 +2819,7 @@ GrammarGpuMaskView StructuredOutput::prepare_gpu_bitmask(const std::set<int>& eo
 }
 
 bool StructuredOutput::can_jump_forward(bool reports_logprobs) const {
-    return !reports_logprobs && !state_->thinking && state_->thinking_start < 0 && !state_->live;
+    return !state_->native && !reports_logprobs && !state_->thinking && state_->thinking_start < 0 && !state_->live;
 }
 
 std::vector<int> StructuredOutput::probe_forced_run(int max_run, const std::set<int>& eos) {
@@ -2551,6 +2854,12 @@ void StructuredOutput::commit_forced_run(std::span<const int> tokens, const std:
 }
 
 void StructuredOutput::accept(int token) {
+    if (auto& native = state_->native) {
+        auto next = native->pos;
+        if (!native->token(next, token)) throw std::logic_error("invalid native tool token");
+        native->pos = std::move(next);
+        return;
+    }
     auto& s = *state_;
     s.gpu_base_vocab = -1;
     const int thinking_start = std::exchange(s.thinking_start, -1);

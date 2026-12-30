@@ -2984,7 +2984,9 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                 tool_format_for(cfg.model_family, tok) == ToolFormat::MistralV15;
             if (format.grammar && (p.tools_enabled || !greq.stop_strings.empty()))
                 throw std::invalid_argument("structured response_format cannot be combined with tools or stop strings");
-            if (format.grammar || constrain_tools) {
+            const bool native_tools = cfg.constrain_native_tools && p.tools_enabled &&
+                tool_format_for(cfg.model_family, tok) != ToolFormat::MistralV15;
+            if (format.grammar || constrain_tools || native_tools) {
                 std::call_once(vocab_cache->once, [&] {
                     vocab_cache->vocab = xe2::build_structured_vocabulary(tok);
                 });
@@ -2992,6 +2994,9 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             if (constrain_tools) {
                 greq.mistral_tools = std::make_shared<xe2::MistralToolConstraint>(
                     tok, vocab_cache->vocab, jbody.at("tools"), p.chat_opt);
+            } else if (native_tools) {
+                greq.structured = std::make_shared<xe2::StructuredOutput>(
+                    tok, vocab_cache->vocab, jbody.at("tools"), p.chat_opt, cfg.model_family);
             } else if (format.grammar) {
                 const bool inkling = cfg.model_family == "inkling2" || cfg.model_family == "inkling2_loop";
                 const int thinking_start = is_chat && inkling && p.chat_opt.enable_thinking &&
