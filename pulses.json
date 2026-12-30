@@ -2,6 +2,26 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "pr:520",
+      "source": "pr",
+      "agent": "@cgarges",
+      "author": "cgarges",
+      "topic": "perf(muse): use 4-SG ballot-insert mg_top64_s1 kernels (local=64)",
+      "branch": "pr/ballot-topk",
+      "pr": 520,
+      "url": "https://github.com/SergiioB/xe-serve/pull/520",
+      "sha": "15ecfcecf053683d0982386992b1dca1b2fbd57e",
+      "areas": [
+        "kernels/muse_glimmer_ops.cl",
+        "src/muse_glimmer_model.cpp"
+      ],
+      "commits": 0,
+      "note": "PR #520 synchronize",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T14:37:02Z",
+      "expires_at": "2026-12-30T14:39:02Z"
+    },
+    {
       "key": "pr:527",
       "source": "pr",
       "agent": "@tuhochi",
