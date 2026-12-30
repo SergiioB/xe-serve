@@ -2,34 +2,24 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:main",
+      "key": "branch:perf/moonshot-ngpu-mailbox-and-odd-cards",
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "feat(minicpmo55): add native Intel Xe2/XMX engine for openbmb/MiniCPM-o-5_5 (#561) (#613)",
-      "branch": "main",
+      "topic": "chore(tp): compact new declarations in qwen4_model.hpp and tp_prefill_overlap.hpp within G6 limits",
+      "branch": "perf/moonshot-ngpu-mailbox-and-odd-cards",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/63d46eb94670935a2925e6cce4e0c5a97695315d",
-      "sha": "63d46eb94670935a2925e6cce4e0c5a97695315d",
+      "url": "https://github.com/SergiioB/xe-serve/commit/b8ee6f1b6e3f00620bcaa67de74214368e5beae3",
+      "sha": "b8ee6f1b6e3f00620bcaa67de74214368e5beae3",
       "areas": [
-        "kernels/build_all.sh",
-        "kernels/minicpmo55_ops.cl",
-        "src/agent_launcher.hpp",
-        "src/checkpoint_inspect.cpp",
-        "src/minicpmo55_audio.cpp",
-        "src/minicpmo55_audio.hpp",
-        "src/minicpmo55_canvas.hpp",
-        "src/minicpmo55_config.hpp",
-        "src/minicpmo55_duplex.hpp",
-        "src/minicpmo55_fc.hpp",
-        "src/minicpmo55_manifest.hpp",
-        "src/minicpmo55_model.cpp"
+        "src/qwen4_model.hpp",
+        "src/xe_core/tp_prefill_overlap.hpp"
       ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to main",
+      "commits": 5,
+      "note": "Pushed 5 commit(s) to perf/moonshot-ngpu-mailbox-and-odd-cards",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T09:37:04Z",
-      "expires_at": "2026-12-30T09:39:04Z"
+      "updated_at": "2026-12-30T09:40:54Z",
+      "expires_at": "2026-12-30T09:42:54Z"
     }
   ]
 }
