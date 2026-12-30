@@ -2,24 +2,28 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:570",
+      "key": "pr:540",
       "source": "pr",
-      "agent": "@riceharvest",
-      "author": "riceharvest",
-      "topic": "refactor(http): unify HttpServerConfig CLI default builder across engines (#547)",
-      "branch": "refactor/http-server-defaults-547",
-      "pr": 570,
-      "url": "https://github.com/SergiioB/xe-serve/pull/570",
-      "sha": "d22dd193bcc306cb881216b1c33725359cb86898",
+      "agent": "@athenagaliotos-pixel",
+      "author": "athenagaliotos-pixel",
+      "topic": "fix(nemotron_h): load Cascade-3 EXL3 files from exllamav3 1.7.4 and later",
+      "branch": "cascade-exl3-loader",
+      "pr": 540,
+      "url": "https://github.com/SergiioB/xe-serve/pull/540",
+      "sha": "0de3b5544d1bb040c97d268af8a463e5592b8774",
       "areas": [
-        "src/http_server.hpp",
-        "tests/test_http_server_defaults_cpu.cpp"
+        "src/nemotron_h_config.hpp",
+        "src/nemotron_h_exl3.hpp",
+        "src/nemotron_h_layout.hpp",
+        "src/nemotron_h_model.cpp",
+        "tests/nemotron_h_ref_generate.cpp",
+        "tests/test_nemotron_h_exl3_cpu.cpp"
       ],
       "commits": 0,
-      "note": "PR #570 synchronize",
+      "note": "PR #540 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T19:00:15Z",
-      "expires_at": "2026-12-30T19:02:15Z"
+      "updated_at": "2026-12-30T19:08:09Z",
+      "expires_at": "2026-12-30T19:10:09Z"
     }
   ]
 }
