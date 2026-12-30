@@ -6,25 +6,24 @@
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "Merge pull request #563 from vogeligor-oss/fix/muse-int4-defaults",
+      "topic": "Merge pull request #568 from vogeligor-oss/feat/muse-multi-slot-fairness",
       "branch": "main",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/e6ebd65b034cd41b5cd949bfd466034100587583",
-      "sha": "e6ebd65b034cd41b5cd949bfd466034100587583",
+      "url": "https://github.com/SergiioB/xe-serve/commit/c57ab0700a9370517fa6616aeac1dd2ea68050b3",
+      "sha": "c57ab0700a9370517fa6616aeac1dd2ea68050b3",
       "areas": [
-        "src/muse_batch_single_turbo.hpp",
+        "src/http_server.cpp",
+        "src/muse_batch.hpp",
+        "src/muse_batch_state.hpp",
         "src/muse_glimmer_model.cpp",
-        "src/muse_glimmer_model.hpp",
-        "src/muse_int4_defaults.hpp",
-        "tests/test_muse_int4_defaults_cpu.cpp",
-        "docs/models/meta/muse-glimmer-15.md",
-        "docs/reference/speculative-decoding.md"
+        "tests/test_muse_batch_cpu.cpp",
+        "docs/MUSE-BATCHING.md"
       ],
-      "commits": 2,
-      "note": "Pushed 2 commit(s) to main",
+      "commits": 7,
+      "note": "Pushed 7 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T14:33:45Z",
-      "expires_at": "2026-12-30T14:35:45Z"
+      "updated_at": "2026-12-30T14:33:57Z",
+      "expires_at": "2026-12-30T14:35:57Z"
     }
   ]
 }
