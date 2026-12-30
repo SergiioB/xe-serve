@@ -2,25 +2,25 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:compute/cmake-isolate-build-commit",
-      "source": "commit",
+      "key": "pr:625",
+      "source": "pr",
       "agent": "@SergiioB",
       "author": "SergiioB",
       "topic": "perf(cmake): isolate XE_SERVE_BUILD_COMMIT into a tiny generated TU",
       "branch": "compute/cmake-isolate-build-commit",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/54007ed3a6ca48ec2b4680d7cc6b118cc4253aeb",
+      "pr": 625,
+      "url": "https://github.com/SergiioB/xe-serve/pull/625",
       "sha": "54007ed3a6ca48ec2b4680d7cc6b118cc4253aeb",
       "areas": [
         "src/http_server.cpp",
         "src/version.hpp",
         "tests/test_version_commit_cpu.cpp"
       ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to compute/cmake-isolate-build-commit",
+      "commits": 0,
+      "note": "PR #625 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:15:05Z",
-      "expires_at": "2026-12-30T17:17:05Z"
+      "updated_at": "2026-12-30T17:15:07Z",
+      "expires_at": "2026-12-30T17:17:07Z"
     },
     {
       "key": "pr:624",
