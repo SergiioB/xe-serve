@@ -2,6 +2,27 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "branch:perf/tool-win-1-audit-static-fast",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "perf(tests): parallelize and cache static PR gates (30x faster audit_static)",
+      "branch": "perf/tool-win-1-audit-static-fast",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/68f418fe32b751120b5ef32962c0521ae98db947",
+      "sha": "68f418fe32b751120b5ef32962c0521ae98db947",
+      "areas": [
+        "tests/test_kernel_manifest.py",
+        "tests/test_ratchet.py",
+        "scripts/check-pr.sh"
+      ],
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to perf/tool-win-1-audit-static-fast",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T17:21:26Z",
+      "expires_at": "2026-12-30T17:23:26Z"
+    },
+    {
       "key": "branch:ci/shard-cpp-suites",
       "source": "commit",
       "agent": "@SergiioB",
@@ -40,25 +61,6 @@
       "ttl_seconds": 120,
       "updated_at": "2026-12-30T17:20:35Z",
       "expires_at": "2026-12-30T17:22:35Z"
-    },
-    {
-      "key": "branch:build/scope-build-commit-define",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "build: scope XE_SERVE_BUILD_COMMIT to the two TUs that print it",
-      "branch": "build/scope-build-commit-define",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/83838917a62187b11835df7802c6d84e49657d43",
-      "sha": "83838917a62187b11835df7802c6d84e49657d43",
-      "areas": [
-        "tests/test_shift_left_gates.py"
-      ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to build/scope-build-commit-define",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:19:09Z",
-      "expires_at": "2026-12-30T17:21:09Z"
     }
   ]
 }
