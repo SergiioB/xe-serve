@@ -2,23 +2,31 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:perf/moonshot-m4-shared-kv-3plane-xmx-attn",
+      "key": "branch:main",
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "chore(qwen4): compact new verify kernel handle declarations within G6 header ceiling",
-      "branch": "perf/moonshot-m4-shared-kv-3plane-xmx-attn",
+      "topic": "perf(qsa): shared-KV verify & 3-plane INT8 XMX attention (1.52x-2.00x verify, -5.8% live DFlash) (#601)",
+      "branch": "main",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/106461b14fb81ff93a1e89f65962428e6d050211",
-      "sha": "106461b14fb81ff93a1e89f65962428e6d050211",
+      "url": "https://github.com/SergiioB/xe-serve/commit/58bf7f9ecb089a6375f9da55fcc83c845600838d",
+      "sha": "58bf7f9ecb089a6375f9da55fcc83c845600838d",
       "areas": [
-        "src/qwen4_model.hpp"
+        "kernels/build_all.sh",
+        "kernels/qwen4_kv_int4.cl",
+        "kernels/qwen4_kv_manifold.cl",
+        "kernels/qwen4_ops.cl",
+        "src/qwen4_model.cpp",
+        "src/qwen4_model.hpp",
+        "src/xe_core/xq_int8_attn.hpp",
+        "tests/bench_qsa_3plane_verify_gpu.cpp",
+        "tests/test_3plane_int8_attn_cpu.cpp"
       ],
-      "commits": 4,
-      "note": "Pushed 4 commit(s) to perf/moonshot-m4-shared-kv-3plane-xmx-attn",
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T08:46:12Z",
-      "expires_at": "2026-12-30T08:48:12Z"
+      "updated_at": "2026-12-30T09:01:14Z",
+      "expires_at": "2026-12-30T09:03:14Z"
     }
   ]
 }
