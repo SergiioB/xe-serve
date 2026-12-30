@@ -5114,8 +5114,10 @@ bool Qwen4Engine::launch_xefitq_moe(const Q4LayerWeights& lw, void* x, int M) {
 
         const bool all_hout_h128 = ((size_t)layer < xf.moe_layer_all_hout_h128.size()) &&
                                    (xf.moe_layer_all_hout_h128[(size_t)layer] != 0u);
+        // Pro B70 silicon measured verify_m16_gusu at 0.41x-0.50x vs grouped XMX M32 (default OFF; opt-in XE_KROQ_VERIFY_GUSU=1).
+        static const bool en_verify_m16_gusu = env_flag_on("XE_KROQ_VERIFY_GUSU");
         const bool use_verify_m16_gusu =
-            !xf.engine.env.no_fuse && M <= 16 && all_hout_h128 && (I == 512 || I == 256) &&
+            en_verify_m16_gusu && !xf.engine.env.no_fuse && M <= 16 && all_hout_h128 && (I == 512 || I == 256) &&
             xf.kernels.has_moe_verify_m16_gusu(eff_k, I) &&
             d_exp_gu_ != nullptr && d_exp_act_ != nullptr;
         if (use_verify_m16_gusu) {
