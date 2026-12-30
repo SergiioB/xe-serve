@@ -1208,13 +1208,19 @@ bool L0Runtime::init_copy_gpu_events(uint32_t n_events) {
     try {
         copy_gpu_events_.reserve(prev_n + bank.events.size());
         copy_gpu_pools_.reserve(copy_gpu_pools_.size() + 1);
-        device_only_events_.add_range(bank.events.begin(), bank.events.end());
+        if (bank.scope == EventScope::DeviceOnly) {
+            device_only_events_.add_range(bank.events.begin(), bank.events.end());
+        }
         copy_gpu_events_.insert(copy_gpu_events_.end(), bank.events.begin(), bank.events.end());
         copy_gpu_pools_.push_back(std::move(bank));
     } catch (...) {
         copy_gpu_events_.resize(prev_n);
         device_only_events_.clear();
-        device_only_events_.add_range(copy_gpu_events_.begin(), copy_gpu_events_.end());
+        for (const auto& p : copy_gpu_pools_) {
+            if (p.scope == EventScope::DeviceOnly) {
+                device_only_events_.add_range(p.events.begin(), p.events.end());
+            }
+        }
         destroy_event_pool(bank);
         throw;
     }

@@ -2405,6 +2405,7 @@ public:
     bool kv_asym() const { return ranks_[0]->kv_asym(); }
     bool mtp_batch_draft_enabled() const { return ranks_[0]->mtp_batch_draft_enabled(); }
     int mtp_batch_host_stride() const { return ranks_[0]->mtp_batch_host_stride(); }
+    int mtp_draft_vocab() const { return (cfg_.has_mtp && !ranks_.empty()) ? ranks_[0]->mtp_draft_vocab() : cfg_.vocab_size; }
     void mtp_forward(const int* tok_ids, const int* positions, int M,
                      bool from_target_h, int* out_next_token,
                      bool compute_lm_head = true, bool compute_topk = true);
@@ -2417,6 +2418,18 @@ public:
     }
     void read_all_logits(float* dst, int rows);
     void read_logits_row(int row, float* dst);
+    // Rank-0 zero-wait GPU sampler surface: direct d_logits_ at TP=1 / full-vocab MTP, or P2P device gather
+    // into a rank-0 staging buffer at TP>1 so 64 B packet sampling never copies the full vocab to the host.
+    void*  d_tp_full_logits_       = nullptr;
+    size_t d_tp_full_logits_bytes_ = 0;
+    bool zero_wait_device_ready() const noexcept {
+        return !ranks_.empty() && ranks_[0] && ranks_[0]->d_logits_ != nullptr &&
+               (tp_size_ == 1 || peer_p2p_);
+    }
+    L0Runtime& zero_wait_l0() { return ranks_[0]->l0_; }
+    ze_module_handle_t zero_wait_mod_ops() const { return ranks_[0]->mod_ops_; }
+    ze_module_handle_t zero_wait_mod_ops_128() const { return ranks_[0]->mod_ops_128_; }
+    const void* zero_wait_device_logits(int rows);
 };
 
 // Two-or-more-stage pipeline parallelism (--pp N): stage s runs layers [bounds_[s], bounds_[s+1]) on its own GPU. The only

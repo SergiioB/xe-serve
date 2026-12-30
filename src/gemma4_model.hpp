@@ -578,6 +578,10 @@ public:
     bool exl3_deferred_softcap() const noexcept {
         return lm_head_exl3_.is_exl3 && cfg_.final_logit_softcapping > 0.0f;
     }
+    void clear_verify_topk_hint() noexcept {
+        verify_topk_hint_.clear();
+        verify_topk_cache_.invalidate();
+    }
 
 private:
     int eval_prefill_rows_ = 0; // rows in d_hidden_ from the latest successful non-verify forward

@@ -13,6 +13,7 @@
 
 #include "../src/gpu_zero_wait_sampling.hpp"
 #include "../src/sampler.hpp"
+#include "../src/xe_core/spec_verify.hpp"
 #include "../src/xe_core/zero_wait_policy.hpp"
 
 #include <algorithm>
@@ -26,6 +27,7 @@
 #include <memory>
 #include <numeric>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -228,6 +230,13 @@ void test_verify_topk_cache_and_hint() {
     CHECK(!hint.want);
     CHECK(!hint.armed_unread);
 
+    // Explicit clear() resets both flags between sessions (MEDIUM-4).
+    hint.on_immediate_read(4, true);
+    hint.on_folded_replay();
+    CHECK(hint.want && hint.armed_unread);
+    hint.clear();
+    CHECK(!hint.want && !hint.armed_unread);
+
     CHECK(gemma4_verify_round_syncs(false) == 2);
     CHECK(gemma4_verify_round_syncs(true) == 1);
 }
@@ -246,8 +255,10 @@ struct MockZeroWaitL0Bookkeeping {
     uint64_t implicit_drains = 0;
     uint64_t imm_appends = 0;
     uint64_t queue_submits = 0;
+    uint64_t gpu_event_resets = 0;
     std::vector<uintptr_t> copy_events;
     std::vector<uintptr_t> copy_gpu_events;
+    std::vector<bool> copy_gpu_signaled;
     core::DeviceOnlyEventSet<uintptr_t> device_only_events;
 
     void configure(core::ImmAppendCaps c, bool opt_in) {
@@ -255,17 +266,34 @@ struct MockZeroWaitL0Bookkeeping {
         recorded_on_imm = core::imm_append_route_enabled(c, opt_in);
     }
 
-    void init_copy_banks(uint32_t host_n, uint32_t gpu_n) {
+    // Mirrors init_copy_gpu_events() scope guard (MEDIUM-2): only DeviceOnly pools register in device_only_events.
+    void init_copy_banks(uint32_t host_n, uint32_t gpu_n, bool device_only_scope = true) {
         for (uint32_t i = 0; i < host_n; ++i) copy_events.push_back(0x10000u + i);
         for (uint32_t i = 0; i < gpu_n; ++i) {
             const uintptr_t h = 0x20000u + i;
             copy_gpu_events.push_back(h);
-            device_only_events.add(h);
+            copy_gpu_signaled.push_back(false);
+            if (device_only_scope) device_only_events.add(h);
         }
     }
 
+    // Mirrors fail-closed L0Runtime::copy_handoff_event() (MEDIUM-5): throws out_of_range on OOB.
     uintptr_t copy_handoff_event(uint32_t i) const {
-        return core::device_only_index_ok(i, copy_gpu_events.size()) ? copy_gpu_events[i] : copy_events.at(i);
+        if (!core::device_only_index_ok(i, copy_gpu_events.size())) {
+            throw std::out_of_range("copy_handoff_event index out of range");
+        }
+        return copy_gpu_events[i];
+    }
+
+    void gpu_signal_copy_handoff(uint32_t i) {
+        (void)copy_handoff_event(i);
+        copy_gpu_signaled[i] = true;
+    }
+
+    void gpu_reset_copy_handoff(uint32_t i) {
+        (void)copy_handoff_event(i);
+        copy_gpu_signaled[i] = false;
+        ++gpu_event_resets;
     }
 
     void event_host_sync(uintptr_t ev) {
@@ -370,13 +398,19 @@ void test_l0_runtime_bookkeeping() {
         CHECK(rt.queue_submits == 1 && rt.imm_appends == 0);
     }
 
-    // Fail-closed device-only copy event bank.
+    // Fail-closed device-only copy event bank + OOB throw + GPU-side reset/reuse.
     {
         MockZeroWaitL0Bookkeeping rt;
-        rt.init_copy_banks(8, 4);
+        rt.init_copy_banks(8, 4, /*device_only_scope=*/true);
         CHECK(rt.copy_handoff_event(0) == 0x20000u);
         CHECK(rt.copy_handoff_event(3) == 0x20003u);
-        CHECK(rt.copy_handoff_event(4) == 0x10004u); // overflow falls back to host-visible bank
+        bool threw_oob = false;
+        try {
+            (void)rt.copy_handoff_event(4);
+        } catch (const std::out_of_range&) {
+            threw_oob = true;
+        }
+        CHECK(threw_oob);
         bool threw_sync = false;
         try {
             rt.event_host_sync(rt.copy_handoff_event(0));
@@ -391,8 +425,29 @@ void test_l0_runtime_bookkeeping() {
             threw_reset = true;
         }
         CHECK(threw_reset);
-        rt.event_host_sync(rt.copy_handoff_event(4));
-        rt.event_host_reset(rt.copy_handoff_event(4));
+        // Multi-round GPU-side signal -> reset -> reuse without host sync/reset.
+        for (int round = 0; round < 4; ++round) {
+            rt.gpu_signal_copy_handoff(0);
+            CHECK(rt.copy_gpu_signaled[0]);
+            rt.gpu_reset_copy_handoff(0);
+            CHECK(!rt.copy_gpu_signaled[0]);
+        }
+        CHECK(rt.gpu_event_resets == 4);
+        CHECK(rt.host_syncs == 0);
+        // Host-visible copy_events bank remains host-waitable.
+        rt.event_host_sync(rt.copy_events[4]);
+        rt.event_host_reset(rt.copy_events[4]);
+        CHECK(rt.host_syncs == 1);
+    }
+
+    // XE_L0_HOST_VISIBLE_EVENTS=1 rollback (MEDIUM-2): host-visible scope does NOT register
+    // copy_gpu_events in device_only_events so host waits/resets succeed.
+    {
+        MockZeroWaitL0Bookkeeping rt;
+        rt.init_copy_banks(4, 4, /*device_only_scope=*/false);
+        CHECK(rt.device_only_events.empty());
+        rt.event_host_sync(rt.copy_handoff_event(0));
+        rt.event_host_reset(rt.copy_handoff_event(0));
         CHECK(rt.host_syncs == 1);
     }
 }
@@ -409,28 +464,32 @@ struct MockZeroWaitSamplerRuntime {
     size_t d2h_bytes = 0;
     bool inject_nan_flag = false;
 
-    std::vector<std::byte> dev_mass_part;
-    std::vector<std::byte> dev_mass_out;
-    std::vector<std::byte> dev_gumbel_val;
-    std::vector<std::byte> dev_gumbel_idx;
-    std::vector<std::byte> dev_packets;
-    std::vector<std::byte> host_packets;
+    struct alignas(64) Aligned64 { std::byte b[64]; };
+    static size_t blocks64(size_t n) { return (n + 63u) / 64u; }
+
+    std::vector<Aligned64> dev_mass_part;
+    std::vector<Aligned64> dev_mass_out;
+    std::vector<Aligned64> dev_gumbel_val;
+    std::vector<Aligned64> dev_gumbel_idx;
+    std::vector<Aligned64> dev_packets;
+    std::vector<Aligned64> host_packets;
 
     int alloc_idx = 0;
 
     Kernel try_get_kernel(int mod, Kernel name) const { return mod == supported_mod ? name : nullptr; }
 
     void* alloc_device(size_t n) {
+        const size_t nb = blocks64(n);
         switch (alloc_idx++) {
-            case 0: dev_mass_part.assign(n, std::byte{0}); return dev_mass_part.data();
-            case 1: dev_mass_out.assign(n, std::byte{0}); return dev_mass_out.data();
-            case 2: dev_gumbel_val.assign(n, std::byte{0}); return dev_gumbel_val.data();
-            case 3: dev_gumbel_idx.assign(n, std::byte{0}); return dev_gumbel_idx.data();
-            default: dev_packets.assign(n, std::byte{0}); return dev_packets.data();
+            case 0: dev_mass_part.assign(nb, Aligned64{}); return dev_mass_part.data();
+            case 1: dev_mass_out.assign(nb, Aligned64{}); return dev_mass_out.data();
+            case 2: dev_gumbel_val.assign(nb, Aligned64{}); return dev_gumbel_val.data();
+            case 3: dev_gumbel_idx.assign(nb, Aligned64{}); return dev_gumbel_idx.data();
+            default: dev_packets.assign(nb, Aligned64{}); return dev_packets.data();
         }
     }
     void* alloc_host(size_t n) {
-        host_packets.assign(n, std::byte{0});
+        host_packets.assign(blocks64(n), Aligned64{});
         return host_packets.data();
     }
     void free_host(void*) {}
@@ -797,6 +856,317 @@ void test_sampling_equivalence_comprehensive() {
     }
 }
 
+// -----------------------------------------------------------------------------
+// 5. HIGH-2: Multi-GPU group (TP/PP/EP) 64 B device zero-wait packet path
+// -----------------------------------------------------------------------------
+struct MockSyncableRuntime : MockZeroWaitSamplerRuntime {
+    int sync_calls = 0;
+    void sync() { ++sync_calls; }
+};
+
+struct MockMultiGpuGroupSyncable {
+    MockSyncableRuntime rt;
+    int mod_256 = 1;
+    int mod_128 = 2;
+    int vocab = 1024;
+    bool ready = true;
+    bool device_logits_available = true;
+    std::vector<float> d_full_logits;
+    int host_read_calls = 0;
+
+    bool zero_wait_device_ready() const noexcept { return ready; }
+    MockSyncableRuntime& zero_wait_l0() noexcept { return rt; }
+    int zero_wait_mod_ops() const noexcept { return mod_256; }
+    int zero_wait_mod_ops_128() const noexcept { return mod_128; }
+    void* zero_wait_device_logits(int /*rows*/) {
+        return device_logits_available ? static_cast<void*>(d_full_logits.data()) : nullptr;
+    }
+    void read_all_logits(float* dst, int rows) {
+        ++host_read_calls;
+        std::memcpy(dst, d_full_logits.data(), static_cast<size_t>(rows) * static_cast<size_t>(vocab) * sizeof(float));
+    }
+};
+
+void test_multi_gpu_group_zero_wait_path() {
+    MockMultiGpuGroupSyncable grp;
+    constexpr int V = 1024;
+    constexpr int R = 5;
+    grp.vocab = V;
+    grp.d_full_logits.resize(static_cast<size_t>(R) * V);
+    std::mt19937 rng(20260404u);
+    std::normal_distribution<float> dist(0.0f, 3.0f);
+    for (float& v : grp.d_full_logits) v = dist(rng);
+
+    CHECK(engine_zero_wait_logits_ok(grp) == true);
+    auto dev = make_engine_zero_wait_sampler<MockSyncableRuntime, int>(grp, R);
+    CHECK(dev != nullptr && dev->available());
+
+    const uint64_t key = zero_wait_gumbel_key(999u);
+    std::vector<float> scratch;
+    ZeroWaitSamplerStats stats{};
+
+    // Single-row 64 B path on multi-GPU group: zero full-vocab host gathers.
+    const int tok0 = engine_zero_wait_sample_last_row(
+        grp, dev.get(), V, 0.8f, key, zero_wait_gen_pos_from_input(12), scratch, &stats);
+    CHECK(tok0 == zero_wait_gumbel_host(grp.d_full_logits.data(), V, 0.8f, key, zero_wait_gen_pos_from_input(12)));
+    CHECK(grp.host_read_calls == 0);
+    CHECK(stats.device_rows == 1);
+    CHECK(stats.d2h_bytes == 64u);
+
+    // Multi-row verify 64 B path on multi-GPU group: zero full-vocab host gathers.
+    std::array<int, R> row_toks{};
+    engine_zero_wait_sample_rows(
+        grp, dev.get(), R, V, 0.8f, key, zero_wait_gen_pos_from_input(20), scratch, row_toks.data(), &stats);
+    CHECK(grp.host_read_calls == 0);
+    CHECK(stats.device_rows == 1u + R);
+    CHECK(stats.d2h_bytes == (1u + R) * 64u);
+    for (int r = 0; r < R; ++r) {
+        const int ref = zero_wait_gumbel_host(
+            grp.d_full_logits.data() + static_cast<size_t>(r) * V, V, 0.8f, key,
+            zero_wait_gen_pos_from_input(20) + static_cast<uint64_t>(r));
+        CHECK(row_toks[static_cast<size_t>(r)] == ref);
+    }
+
+    // Non-P2P fallback (zero_wait_device_logits returns nullptr) falls back cleanly to host Coupled Gumbel-Max
+    // with bit-identical tokens!
+    grp.device_logits_available = false;
+    std::array<int, R> fb_toks{};
+    engine_zero_wait_sample_rows(
+        grp, dev.get(), R, V, 0.8f, key, zero_wait_gen_pos_from_input(20), scratch, fb_toks.data(), &stats);
+    CHECK(grp.host_read_calls == 1);
+    CHECK(stats.host_fallbacks == static_cast<uint64_t>(R));
+    CHECK(fb_toks == row_toks);
+
+    // Not-ready multi-GPU group reports engine_zero_wait_logits_ok == false.
+    grp.ready = false;
+    CHECK(engine_zero_wait_logits_ok(grp) == false);
+    auto dev_unready = make_engine_zero_wait_sampler<MockSyncableRuntime, int>(grp, R);
+    CHECK(dev_unready == nullptr);
+}
+
+// -----------------------------------------------------------------------------
+// 6. BLOCKER-2 + HIGH-1: Single Unified T>0 Sampling Law Regression Test
+//    Proves that `first-token + serial decode` and `first-token + speculative
+//    verify/bonus` (including partial/full/0 accepts, k=0 serial tail, EOS stop,
+//    64 B device path, and host fallback) produce bit-for-bit identical token
+//    streams (ndiff == 0) at T > 0!
+// -----------------------------------------------------------------------------
+void test_unified_law_serial_vs_spec_parity() {
+    constexpr int V = 256;
+    constexpr int kPromptLen = 19;
+    constexpr int kMaxTokens = 32;
+
+    // Canonical position-key alignment check:
+    //   first_tok after n_prompt tokens -> gen_pos = n_prompt
+    //   decode step at input pos = n_prompt -> gen_pos = n_prompt + 1 (no collision!)
+    CHECK(zero_wait_first_token_pos(kPromptLen) == static_cast<uint64_t>(kPromptLen));
+    CHECK(zero_wait_gen_pos_from_input(kPromptLen) == static_cast<uint64_t>(kPromptLen + 1));
+    CHECK(zero_wait_first_token_pos(kPromptLen) != zero_wait_gen_pos_from_input(kPromptLen));
+
+    // Deterministic history-dependent logit oracle: logits at step t depend strictly on the
+    // exact token prefix [0..t-1] (mirrors an exact M-invariant autoregressive Transformer).
+    auto eval_logits = [&](const std::vector<int>& prefix, float* out_row) {
+        uint64_t h = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(prefix.size());
+        for (int tok : prefix) {
+            h ^= static_cast<uint64_t>(static_cast<uint32_t>(tok)) + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+        }
+        for (int v = 0; v < V; ++v) {
+            uint64_t z = h + static_cast<uint64_t>(v) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            z ^= (z >> 31);
+            const float u = static_cast<float>(z & 0xFFFFFFu) / static_cast<float>(0x1000000u);
+            out_row[v] = (u - 0.5f) * 6.0f;
+        }
+        // Create 3 close competing top candidates so T>0 genuinely mixes across draws.
+        const int c0 = static_cast<int>(h % V);
+        const int c1 = static_cast<int>((h / 7u + 13u) % V);
+        const int c2 = static_cast<int>((h / 29u + 71u) % V);
+        out_row[c0] = 6.2f;
+        out_row[c1] = 6.0f;
+        out_row[c2] = 5.9f;
+    };
+
+    const std::vector<int> prompt = {11, 22, 33, 44, 55, 66, 77, 88, 99, 101, 112, 123, 134, 145, 156, 167, 178, 189, 200};
+    CHECK(static_cast<int>(prompt.size()) == kPromptLen);
+
+    struct SimEngine {
+        MockSyncableRuntime l0_;
+        int mod_ops_ = 1;
+        int mod_ops_128_ = 2;
+        int vocab_ = V;
+        std::vector<float> d_logits_buf_;
+        void* d_logits_ = nullptr;
+        int read_all_calls = 0;
+
+        SimEngine() {
+            d_logits_buf_.resize(static_cast<size_t>(16) * V, 0.0f);
+            d_logits_ = d_logits_buf_.data();
+        }
+        void read_all_logits(float* dst, int rows) {
+            ++read_all_calls;
+            std::memcpy(dst, d_logits_buf_.data(), static_cast<size_t>(rows) * V * sizeof(float));
+        }
+    };
+
+    const std::array<uint64_t, 3> seeds{42ULL, 1337ULL, 0xDEADBEEFULL};
+    const std::array<float, 3> temps{0.5f, 0.8f, 1.3f};
+
+    for (uint64_t seed : seeds) {
+        for (float temp : temps) {
+            const uint64_t zw_key = zero_wait_gumbel_key(seed);
+            const std::set<int> eos_ids = {250};
+
+            // --- Path A: First-token + Serial Decode (64 B device path) ---
+            SimEngine eng_ser;
+            auto dev_ser = make_engine_zero_wait_sampler<MockSyncableRuntime, int>(eng_ser, 1);
+            CHECK(dev_ser != nullptr && dev_ser->available());
+            std::vector<float> scratch_ser(V);
+            ZeroWaitSamplerStats stats_ser{};
+
+            std::vector<int> prefix_ser = prompt;
+            eval_logits(prefix_ser, scratch_ser.data());
+            const int first_ser = zero_wait_gumbel_host(
+                scratch_ser.data(), V, temp, zw_key, zero_wait_first_token_pos(kPromptLen));
+            std::vector<int> gen_ser{first_ser};
+            int pos = kPromptLen;
+            int cur_tok = first_ser;
+            while (static_cast<int>(gen_ser.size()) < kMaxTokens && !eos_ids.count(cur_tok)) {
+                prefix_ser.push_back(cur_tok);
+                eval_logits(prefix_ser, eng_ser.d_logits_buf_.data());
+                const int next_tok = engine_zero_wait_sample_last_row(
+                    eng_ser, dev_ser.get(), V, temp, zw_key, zero_wait_gen_pos_from_input(pos),
+                    scratch_ser, &stats_ser);
+                ++pos;
+                gen_ser.push_back(next_tok);
+                cur_tok = next_tok;
+            }
+            CHECK(eng_ser.read_all_calls == 0);
+            CHECK(stats_ser.host_fallbacks == 0);
+
+            // --- Path B: First-token + Speculative Verify/Bonus (mixed 0/partial/full accept + k=0 tail) ---
+            // Run twice: once on the 64 B device path and once with forced host fallback (inject_nan_flag=true).
+            for (int force_fb = 0; force_fb < 2; ++force_fb) {
+                SimEngine eng_spec;
+                eng_spec.l0_.inject_nan_flag = (force_fb != 0);
+                auto dev_spec = make_engine_zero_wait_sampler<MockSyncableRuntime, int>(eng_spec, 8);
+                CHECK(dev_spec != nullptr && dev_spec->available());
+                std::vector<float> scratch_spec(static_cast<size_t>(8) * V);
+                ZeroWaitSamplerStats stats_spec{};
+
+                std::vector<int> prefix_spec = prompt;
+                eval_logits(prefix_spec, scratch_spec.data());
+                const int first_spec = zero_wait_gumbel_host(
+                    scratch_spec.data(), V, temp, zw_key, zero_wait_first_token_pos(kPromptLen));
+                CHECK(first_spec == first_ser);
+                std::vector<int> gen_spec{first_spec};
+                int spos = kPromptLen;
+                int scur = first_spec;
+                int round_idx = 0;
+
+                while (static_cast<int>(gen_spec.size()) < kMaxTokens && !eos_ids.count(scur)) {
+                    const int remaining = kMaxTokens - static_cast<int>(gen_spec.size());
+                    // Cycle through k=0 (serial fallback), k=1, k=4, k=7 to stress every spec batch shape.
+                    static constexpr std::array<int, 4> kPattern{4, 7, 1, 0};
+                    const int k = std::min(kPattern[static_cast<size_t>(round_idx) % kPattern.size()], remaining - 1);
+
+                    if (k <= 0) {
+                        prefix_spec.push_back(scur);
+                        eval_logits(prefix_spec, eng_spec.d_logits_buf_.data());
+                        const int next_tok = engine_zero_wait_sample_last_row(
+                            eng_spec, dev_spec.get(), V, temp, zw_key, zero_wait_gen_pos_from_input(spos),
+                            scratch_spec, &stats_spec);
+                        ++spos;
+                        gen_spec.push_back(next_tok);
+                        scur = next_tok;
+                        ++round_idx;
+                        continue;
+                    }
+
+                    // Construct drafts that intentionally produce 0-accept, partial-accept, and full-accept rounds!
+                    std::vector<int> drafts(static_cast<size_t>(k));
+                    const int match_target = (round_idx % 3 == 0) ? 0
+                                           : (round_idx % 3 == 1) ? std::min(k, 2)
+                                                                  : k;
+                    for (int d = 0; d < k; ++d) {
+                        const size_t ser_idx = gen_spec.size() + static_cast<size_t>(d);
+                        if (d < match_target && ser_idx < gen_ser.size()) {
+                            drafts[static_cast<size_t>(d)] = gen_ser[ser_idx];
+                        } else {
+                            // Deliberate mismatch token.
+                            const int avoid = (ser_idx < gen_ser.size()) ? gen_ser[ser_idx] : 0;
+                            drafts[static_cast<size_t>(d)] = (avoid + 1 + d) % V;
+                        }
+                    }
+
+                    // Populate M_ver = 1 + k target verify rows from exact prefix [prefix_spec, scur, drafts[0..r-1]].
+                    const int m_ver = 1 + k;
+                    std::vector<int> work_prefix = prefix_spec;
+                    work_prefix.push_back(scur);
+                    eval_logits(work_prefix, eng_spec.d_logits_buf_.data());
+                    for (int d = 0; d < k; ++d) {
+                        work_prefix.push_back(drafts[static_cast<size_t>(d)]);
+                        eval_logits(work_prefix, eng_spec.d_logits_buf_.data() + static_cast<size_t>(1 + d) * V);
+                    }
+
+                    std::array<int, 8> zw_toks{};
+                    engine_zero_wait_sample_rows(
+                        eng_spec, dev_spec.get(), m_ver, V, temp, zw_key,
+                        zero_wait_gen_pos_from_input(spos), scratch_spec, zw_toks.data(), &stats_spec);
+                    const auto vr = core::xe_verify_coupled_gumbel_rows(zw_toks.data(), drafts.data(), k);
+
+                    // Commit accepted prefix [scur, drafts[0..n_acc-1]] + emit accepted + bonus (clamping at EOS/max_tokens).
+                    prefix_spec.push_back(scur);
+                    int committed = 1;
+                    bool stopped = false;
+                    for (int d = 0; d < vr.accepted && static_cast<int>(gen_spec.size()) < kMaxTokens; ++d) {
+                        const int tok = drafts[static_cast<size_t>(d)];
+                        gen_spec.push_back(tok);
+                        if (eos_ids.count(tok)) {
+                            scur = tok;
+                            stopped = true;
+                            break;
+                        }
+                        prefix_spec.push_back(tok);
+                        ++committed;
+                    }
+                    if (!stopped && static_cast<int>(gen_spec.size()) < kMaxTokens) {
+                        gen_spec.push_back(vr.bonus);
+                        scur = vr.bonus;
+                    }
+                    spos += committed;
+                    ++round_idx;
+                }
+
+                // Exact bit-for-bit parity (ndiff == 0) between serial and speculative verify/bonus!
+                CHECK(gen_spec.size() == gen_ser.size());
+                int ndiff = 0;
+                for (size_t i = 0; i < std::min(gen_ser.size(), gen_spec.size()); ++i) {
+                    if (gen_spec[i] != gen_ser[i]) ++ndiff;
+                }
+                CHECK(ndiff == 0);
+                if (force_fb == 0) {
+                    CHECK(eng_spec.read_all_calls == 0);
+                    CHECK(stats_spec.host_fallbacks == 0);
+                } else {
+                    CHECK(stats_spec.host_fallbacks > 0);
+                }
+            }
+        }
+    }
+
+    // Rollback check: when XE_ZERO_WAIT_SAMPLER=0 or XE_DISABLE_ZERO_WAIT_SAMPLER=1, zero_wait_sampler_enabled()
+    // is false across the whole request so first-token + serial + spec all use the legacy Sampler law consistently.
+    {
+        ScopedEnv e("XE_ZERO_WAIT_SAMPLER", "0");
+        CHECK(!zero_wait_sampler_enabled());
+    }
+    {
+        ScopedEnv e("XE_DISABLE_ZERO_WAIT_SAMPLER", "1");
+        CHECK(!zero_wait_sampler_enabled());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -808,6 +1178,8 @@ int main() {
     test_zero_wait_eligibility_and_rollback();
     test_zero_wait_gpu_vs_host_parity_and_fallback();
     test_sampling_equivalence_comprehensive();
+    test_multi_gpu_group_zero_wait_path();
+    test_unified_law_serial_vs_spec_parity();
 
     std::printf("test_zero_wait_sampler_cpu: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

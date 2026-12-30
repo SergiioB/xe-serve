@@ -4006,7 +4006,7 @@ void Gemma4Engine::forward_batch(const int* tok_ids, const int* positions, int M
         int b = decode_bucket(pmax);
         // T > 0 GPU top-K verify: fold topk_s1/s2 (K = 64, every row) into the replay so read_topk_logits()
         // is served from pinned memory (one host wait per round instead of two). Top-1 is the argmax token.
-        const bool fold_topk = verify_topk_hint_.want && dump_last_logits == nullptr &&
+        const bool fold_topk = (compute_topk || verify_topk_hint_.want) && dump_last_logits == nullptr &&
                                cfg_.vocab_size <= 128 * 256 * 12 && M <= decode_rows_;
         ze_command_list_handle_t cl =
             fold_topk ? get_or_record_verify_topk_graph(M, b, m_invariant) : get_or_record_verify_graph(M, b, m_invariant);
@@ -4179,8 +4179,7 @@ ze_command_list_handle_t Gemma4Engine::get_or_record_verify_topk_graph(int M, in
         l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)M * (size_t)K * sizeof(int));
         l0_.end_record(cl);
     } catch (...) {
-        l0_.abort_record();
-        try { l0_.destroy_recorded(cl); } catch (...) {}
+        l0_.abort_record(cl);
         throw;
     }
     slot = cl;

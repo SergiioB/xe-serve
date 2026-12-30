@@ -452,9 +452,13 @@ public:
     bool init_copy_gpu_events(uint32_t n_events);
     size_t copy_gpu_event_count() const noexcept { return copy_gpu_events_.size(); }
     ze_event_handle_t copy_gpu_event(uint32_t i) const { return copy_gpu_events_.at(i); }
-    // GPU-only hand-off event for slot `i`: the device-only bank when it holds `i`, else copy_event(i).
+    // GPU-only hand-off event for slot `i`: fails closed if slot `i` was not initialized via init_copy_gpu_events().
     ze_event_handle_t copy_handoff_event(uint32_t i) const {
-        return core::device_only_index_ok(i, copy_gpu_events_.size()) ? copy_gpu_events_[i] : copy_events_.at(i);
+        if (!core::device_only_index_ok(i, copy_gpu_events_.size())) {
+            throw std::out_of_range("L0Runtime::copy_handoff_event index " + std::to_string(i) +
+                                    " out of range (initialized " + std::to_string(copy_gpu_events_.size()) + ")");
+        }
+        return copy_gpu_events_[i];
     }
     bool is_device_only_event(ze_event_handle_t ev) const noexcept { return device_only_events_.contains(ev); }
     // Immediate-append (zeCommandListImmediateAppendCommandListsExp) capability and routing state.

@@ -174,6 +174,10 @@ struct VerifyTopkHint {
         if (armed_unread) want = false;
         armed_unread = false;
     }
+    void clear() noexcept {
+        want = false;
+        armed_unread = false;
+    }
 };
 
 // Blocking host waits of one Gemma-4 verify round at T > 0 with a GPU top-K target (the spec loop's

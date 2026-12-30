@@ -12,13 +12,21 @@
 //   * Distribution: argmax_i(logit_i / T + g_i), g_i = -log(-log(u_i)) is an exact draw from
 //     softmax(logit / T) over the finite logits (the CPU sampler additionally drops weights below
 //     exp(-30) ~ 9.4e-14, below FP32 resolution of the normalised mass).
-//   * Determinism: u_i is keyed by (zero_wait_gumbel_key(seed), abs_pos, token_id) - the same token for
-//     the same seed, prompt and position, independent of batch, slot, chunking or which path ran.
+//   * Single unified law & canonical position key: every unfiltered T > 0 draw in a session —
+//     first generated token after prefill, serial decode steps, AND speculative verify/bonus rows —
+//     uses Coupled Gumbel-Max keyed by (zero_wait_gumbel_key(seed), gen_pos, token_id), where
+//     gen_pos = input_pos + 1 is the generated token's absolute sequence index:
+//       - First token (last prompt token at n_prompt - 1): gen_pos = n_prompt
+//       - Serial decode (cur_tok at pos):                  gen_pos = pos + 1
+//       - Speculative verify row r (input at pos + r):     gen_pos = pos + 1 + r
+//     Therefore first-token + serial decode and first-token + speculative verify/bonus produce
+//     bit-for-bit identical token streams (ndiff = 0) at T > 0 for the same seed and logits.
 //   * Every fallback uses the identical CPU formula on the host row (core::coupled_gumbel_argmax), so a
 //     device that is missing, disabled (XE_GPU_SAMPLE_DRAW=0) or reports a non-finite row never changes
 //     the stream.
 //   * Greedy (T = 0) never enters this path: argmax parity is untouched.
-//   * XE_ZERO_WAIT_SAMPLER=0 restores the legacy mt19937 inverse-CDF draw on the full host row.
+//   * XE_ZERO_WAIT_SAMPLER=0 or XE_DISABLE_ZERO_WAIT_SAMPLER=1 restores the legacy mt19937 inverse-CDF
+//     law across the entire request (first token, serial decode, and speculative verify/bonus).
 
 #include "env_num.hpp"
 #include "gpu_sampler_filter.hpp"
@@ -41,6 +49,15 @@ inline constexpr uint64_t zero_wait_gumbel_key(uint64_t seed) noexcept {
     return core::splitmix64(seed ^ kZeroWaitGumbelSalt);
 }
 
+// Canonical Coupled Gumbel-Max position keys (generated token's absolute sequence index).
+inline constexpr uint64_t zero_wait_first_token_pos(int n_prompt) noexcept {
+    return static_cast<uint64_t>(n_prompt);
+}
+
+inline constexpr uint64_t zero_wait_gen_pos_from_input(int input_pos) noexcept {
+    return static_cast<uint64_t>(input_pos) + 1ULL;
+}
+
 // Default on; XE_ZERO_WAIT_SAMPLER=0 or XE_DISABLE_ZERO_WAIT_SAMPLER=1 is the rollback switch.
 inline bool zero_wait_sampler_enabled() {
     if (env_int("XE_DISABLE_ZERO_WAIT_SAMPLER", 0, 0, 1) != 0) return false;
@@ -56,10 +73,14 @@ inline bool zero_wait_unfiltered_eligible(const SamplingParams& sp, bool structu
            !sp.reports_logprobs() && sp.suppressed_token_id < 0;
 }
 
-// Engine-side shape guard: one device holds the whole fp32 vocabulary row in d_logits_.
+// Engine-side shape guard: either a single device holds the whole fp32 vocabulary row in d_logits_,
+// or a multi-GPU group (Qwen4TPGroup / Qwen4PPGroup / Qwen4EPGroup) exposes a rank-0 / final-stage
+// full-vocab device logits path via zero_wait_device_ready() + zero_wait_device_logits(rows).
 template <class Engine>
 bool engine_zero_wait_logits_ok(const Engine& engine) noexcept {
-    if constexpr (requires { engine.d_logits_; engine.l0_; }) {
+    if constexpr (requires { engine.zero_wait_device_ready(); }) {
+        return engine.zero_wait_device_ready();
+    } else if constexpr (requires { engine.d_logits_; engine.l0_; }) {
         if (!engine.d_logits_) return false;
         if constexpr (requires { engine.tp_size_; }) {
             if (engine.tp_size_ != 1) return false;
@@ -163,40 +184,65 @@ void zero_wait_sample_unfiltered_rows(Dev* dev, const void* d_logits, int rows, 
     }
 }
 
-// Builds the device for an engine that owns xe2_ops (mod_ops_/mod_xe2_ + optional decode128 twin).
-// Returns nullptr when the engine shape cannot use it; the caller then always runs the host formula.
+// Builds the device for an engine (or multi-GPU group) that owns xe2_ops (mod_ops_/mod_xe2_ + optional
+// decode128 twin). Returns nullptr when the engine shape cannot use it; the caller then always runs the
+// identical CPU Coupled Gumbel-Max formula on host logits.
 template <class Runtime, class Module, class Engine>
 std::unique_ptr<GpuZeroWaitSamplerDevice<Runtime, Module>> make_engine_zero_wait_sampler(Engine& engine,
                                                                                          int max_rows = 8) {
     using DevT = GpuZeroWaitSamplerDevice<Runtime, Module>;
     if (!engine_zero_wait_logits_ok(engine)) return nullptr;
-    Module m128{};
-    if constexpr (requires { engine.mod_ops_128_; }) m128 = engine.mod_ops_128_;
-    else if constexpr (requires { engine.mod_xe2_128_; }) m128 = engine.mod_xe2_128_;
     std::unique_ptr<DevT> dev;
-    if constexpr (requires { engine.l0_; engine.mod_ops_; }) {
-        dev = std::make_unique<DevT>(engine.l0_, engine.mod_ops_, m128, max_rows);
-    } else if constexpr (requires { engine.l0_; engine.mod_xe2_; }) {
-        dev = std::make_unique<DevT>(engine.l0_, engine.mod_xe2_, m128, max_rows);
+    if constexpr (requires { engine.zero_wait_l0(); engine.zero_wait_mod_ops(); engine.zero_wait_mod_ops_128(); }) {
+        dev = std::make_unique<DevT>(engine.zero_wait_l0(), engine.zero_wait_mod_ops(),
+                                     engine.zero_wait_mod_ops_128(), max_rows);
+    } else {
+        Module m128{};
+        if constexpr (requires { engine.mod_ops_128_; }) m128 = engine.mod_ops_128_;
+        else if constexpr (requires { engine.mod_xe2_128_; }) m128 = engine.mod_xe2_128_;
+        if constexpr (requires { engine.l0_; engine.mod_ops_; }) {
+            dev = std::make_unique<DevT>(engine.l0_, engine.mod_ops_, m128, max_rows);
+        } else if constexpr (requires { engine.l0_; engine.mod_xe2_; }) {
+            dev = std::make_unique<DevT>(engine.l0_, engine.mod_xe2_, m128, max_rows);
+        }
     }
     if (dev && !dev->available()) dev.reset();
     return dev;
 }
 
-// Serial decode row for any engine with read_all_logits(): the 64 B device packet when `dev` exists and the
-// engine exposes d_logits_ + l0_, else the host formula on the full row. Same token either way (ULP ties aside).
+// Multi-row decode/verify sampler for any engine or multi-GPU group with read_all_logits():
+// runs the 64 B/row GPU packet path when `dev` exists and device logits are available, else the
+// bit-identical host Coupled Gumbel-Max formula at positions base_pos + 0 .. base_pos + rows - 1.
+template <class Dev, class Engine>
+void engine_zero_wait_sample_rows(Engine& engine, Dev* dev, int rows, int vocab, float temperature, uint64_t key,
+                                  uint64_t base_pos, std::vector<float>& host_rows, int* out_tokens,
+                                  ZeroWaitSamplerStats* stats = nullptr) {
+    auto read_rows = [&](std::vector<float>& dst, int r) { engine.read_all_logits(dst.data(), r); };
+    if constexpr (requires { engine.zero_wait_device_logits(rows); engine.zero_wait_l0().sync(); }) {
+        const void* d_lg = (dev && dev->available() && rows <= dev->max_rows())
+                               ? engine.zero_wait_device_logits(rows)
+                               : nullptr;
+        zero_wait_sample_unfiltered_rows(d_lg ? dev : static_cast<Dev*>(nullptr), d_lg, rows, vocab, vocab,
+                                         temperature, key, base_pos, [&] { engine.zero_wait_l0().sync(); },
+                                         read_rows, host_rows, out_tokens, stats);
+    } else if constexpr (requires { engine.d_logits_; engine.l0_.sync(); }) {
+        zero_wait_sample_unfiltered_rows(dev, engine.d_logits_, rows, vocab, vocab, temperature, key, base_pos,
+                                         [&] { engine.l0_.sync(); }, read_rows, host_rows, out_tokens, stats);
+    } else {
+        zero_wait_sample_unfiltered_rows(static_cast<Dev*>(nullptr), nullptr, rows, vocab, vocab, temperature,
+                                         key, base_pos, [] {}, read_rows, host_rows, out_tokens, stats);
+    }
+}
+
+// Serial decode row for any engine or multi-GPU group with read_all_logits(): 64 B GPU packet when
+// available, else the identical host formula. Same token either way.
 template <class Dev, class Engine>
 int engine_zero_wait_sample_last_row(Engine& engine, Dev* dev, int vocab, float temperature, uint64_t key,
                                      uint64_t abs_pos, std::vector<float>& host_row,
                                      ZeroWaitSamplerStats* stats = nullptr) {
-    auto read_row = [&](std::vector<float>& row) { engine.read_all_logits(row.data(), 1); };
-    if constexpr (requires { engine.d_logits_; engine.l0_.sync(); }) {
-        return zero_wait_sample_unfiltered_row(dev, engine.d_logits_, vocab, vocab, temperature, key, abs_pos,
-                                               [&] { engine.l0_.sync(); }, read_row, host_row, stats);
-    } else {
-        return zero_wait_sample_unfiltered_row(static_cast<Dev*>(nullptr), nullptr, vocab, vocab, temperature, key,
-                                               abs_pos, [] {}, read_row, host_row, stats);
-    }
+    int out_tok = 0;
+    engine_zero_wait_sample_rows(engine, dev, 1, vocab, temperature, key, abs_pos, host_row, &out_tok, stats);
+    return out_tok;
 }
 
 } // namespace xe2

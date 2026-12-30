@@ -23406,6 +23406,13 @@ void Qwen4TPGroup::teardown() noexcept {
         }
     }
     clear_overlap_graphs(all_drained);
+    if (d_tp_full_logits_ != nullptr) {
+        if (all_drained && !l0s_.empty() && l0s_[0]) {
+            l0s_[0]->free_device(d_tp_full_logits_, d_tp_full_logits_bytes_);
+        }
+        d_tp_full_logits_ = nullptr;
+        d_tp_full_logits_bytes_ = 0;
+    }
     ranks_.clear();
     for (int r = (int)l0s_.size() - 1; r >= 0; --r) {
         l0s_[r].reset();
@@ -24224,6 +24231,39 @@ void Qwen4TPGroup::read_logits_row(int row, float* dst) {
     }
     for (auto& rk : ranks_) rk->enqueue_logits_row(row, dst + rk->vocab_start_);
     for (auto& rk : ranks_) rk->l0_.sync();
+}
+
+const void* Qwen4TPGroup::zero_wait_device_logits(int rows) {
+    if (!zero_wait_device_ready() || rows < 1 || rows > max_decode_batch_) return nullptr;
+    if (last_was_mtp_) {
+        auto& r0 = *ranks_[0];
+        return (r0.mtp_draft_vocab() == cfg_.vocab_size) ? r0.d_logits_ : nullptr;
+    }
+    if (tp_size_ == 1) return ranks_[0]->d_logits_;
+    if (!peer_p2p_) return nullptr;
+    const int V = cfg_.vocab_size;
+    const size_t need = (size_t)std::max(max_decode_batch_, rows) * (size_t)V * sizeof(float);
+    if (d_tp_full_logits_ == nullptr || d_tp_full_logits_bytes_ < need) {
+        if (d_tp_full_logits_ != nullptr) {
+            ranks_[0]->l0_.free_device(d_tp_full_logits_, d_tp_full_logits_bytes_);
+            d_tp_full_logits_ = nullptr;
+            d_tp_full_logits_bytes_ = 0;
+        }
+        d_tp_full_logits_ = ranks_[0]->l0_.alloc_device(need);
+        d_tp_full_logits_bytes_ = need;
+    }
+    // Every rank already synced at the end of forward_batch; gather each rank's [rows, vocab_local_] shard
+    // into rank-0's contiguous [rows, V] device buffer via P2P D2D on rank-0's in-order immediate list.
+    for (auto& rk : ranks_) {
+        const size_t vl = (size_t)rk->vocab_local_;
+        const size_t vs = (size_t)rk->vocab_start_;
+        for (int m = 0; m < rows; ++m) {
+            ranks_[0]->l0_.d2d(static_cast<float*>(d_tp_full_logits_) + (size_t)m * (size_t)V + vs,
+                               static_cast<const float*>(rk->d_logits_) + (size_t)m * vl,
+                               vl * sizeof(float));
+        }
+    }
+    return d_tp_full_logits_;
 }
 
 
