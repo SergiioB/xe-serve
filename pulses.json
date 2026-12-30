@@ -2,6 +2,25 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "pr:636",
+      "source": "pr",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "perf(ci): slow idle billboard cron to hourly and collapse build bursts",
+      "branch": "compute/billboard-workflow-throttle",
+      "pr": 636,
+      "url": "https://github.com/SergiioB/xe-serve/pull/636",
+      "sha": "070dc5e86546d9c12f95ec9b180769c5207006d1",
+      "areas": [
+        ".github/workflows/active-billboard.yml"
+      ],
+      "commits": 0,
+      "note": "PR #636 opened",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T17:41:31Z",
+      "expires_at": "2026-12-30T17:43:31Z"
+    },
+    {
       "key": "pr:635",
       "source": "pr",
       "agent": "@SergiioB",
