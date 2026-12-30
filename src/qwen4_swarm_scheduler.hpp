@@ -21,6 +21,7 @@
 // The plan is an upper bound: adaptive K may lower a lane's k after propose, never raise it.
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <span>
 
@@ -37,6 +38,29 @@ struct SwarmCaps {
     int max_active_slots = kSwarmMaxSlots;
     int max_verify_rows = kMaxMultiSlotVerifyM;
     int max_draft_k = kSwarmMaxDraftK;
+};
+
+// Inputs for deciding the verify row budget and participant cap of a DFlash swarm round.
+// Default-ON lifts EXL3 batched verify from 16 -> 32 rows (when engine_max_decode_batch >= 32,
+// failing closed to engine_max_decode_batch on smaller arenas) and unlocks confidence-weighted
+// unequal-row allocation across C=9..16 (and priority/deficit participant selection for C>16).
+// Setting disable_adaptive_m32 (XE_DISABLE_ADAPTIVE_SWARM_M32=1) cleanly restores the legacy
+// EXL3 exact16 cap and C>8 fallback behavior.
+struct SwarmVerifyBudgetPolicy {
+    bool is_exl3 = false;
+    int engine_max_decode_batch = kMaxMultiSlotVerifyM;
+    int input_slots = 0;
+    bool swarm_row_alloc_dp = false;
+    bool disable_adaptive_m32 = false;
+    bool force_m32 = false;
+};
+
+struct SwarmVerifyBudgetDecision {
+    bool allow_round = false;
+    int max_verify_rows = 0;
+    int participant_capacity = 0;
+    bool need_participant_selection = false;
+    bool use_conf_rows = false;
 };
 
 // One compact lane offered to the EXL3 DP participant selector.  lane_index is
@@ -110,6 +134,47 @@ inline int swarm_dp_participant_capacity(int slots, int max_verify_rows) noexcep
     return std::min({slots, kSwarmMaxSlots, std::max(1, max_verify_rows / 2)});
 }
 
+inline SwarmVerifyBudgetDecision resolve_swarm_verify_budget(const SwarmVerifyBudgetPolicy& p) noexcept {
+    SwarmVerifyBudgetDecision out{};
+    if (p.input_slots < 1 || p.engine_max_decode_batch < 2) return out;
+
+    const int arena_cap = std::min(p.engine_max_decode_batch, kMaxMultiSlotVerifyM);
+    if (p.disable_adaptive_m32) {
+        if (p.input_slots > kSwarmMaxSlots) return out;
+        const bool exl3_exact16 = p.is_exl3 && p.input_slots >= 2 && !p.force_m32;
+        const int verify_rows = exl3_exact16 ? std::min(arena_cap, 16) : arena_cap;
+        if (exl3_exact16 && p.input_slots > 8) {
+            if (!p.swarm_row_alloc_dp) return out;
+            const int cap = swarm_dp_participant_capacity(p.input_slots, verify_rows);
+            out.allow_round = cap > 0;
+            out.max_verify_rows = verify_rows;
+            out.participant_capacity = cap;
+            out.need_participant_selection = cap < p.input_slots;
+            out.use_conf_rows = false;
+            return out;
+        }
+        if (p.input_slots > verify_rows) return out;
+        out.allow_round = true;
+        out.max_verify_rows = verify_rows;
+        out.participant_capacity = p.input_slots;
+        out.need_participant_selection = false;
+        out.use_conf_rows = false;
+        return out;
+    }
+
+    // Default-ON adaptive M<=32 policy (fail-closed to arena_cap when scratch/arena < 32).
+    const int verify_rows = arena_cap;
+    const int max_participants = std::min(kSwarmMaxSlots, std::max(1, verify_rows / 2));
+    const int cap = std::min(p.input_slots, max_participants);
+    if (cap <= 0 || cap > verify_rows) return out;
+    out.allow_round = true;
+    out.max_verify_rows = verify_rows;
+    out.participant_capacity = cap;
+    out.need_participant_selection = cap < p.input_slots;
+    out.use_conf_rows = !p.swarm_row_alloc_dp && cap >= 2;
+    return out;
+}
+
 // Slot identity is {slot_id, epoch}. The epoch increments every time the slot is recycled, so a completion
 // tagged with an older epoch belongs to a finished request and must be dropped.
 struct SlotLease {
@@ -154,14 +219,14 @@ struct SwarmRoundState {
     uint64_t round_id = 0;   // rounds planned so far
 };
 
-// Opt-in controls for the exact finite-DP row allocator.  The default is the
-// legacy uniform/deficit-round-robin planner, bit-for-bit; setting
-// use_finite_dp selects the hardened allocator and supplies per-lane priority
-// weights and acceptance telemetry.  Invalid telemetry makes the allocator
-// return rows=0 (the same fail-closed planner contract) rather than silently
-// clamping or falling back to a different policy.
+// Opt-in controls for the exact finite-DP row allocator and confidence-weighted
+// unequal-row allocation (`use_conf_rows`).  When both flags are false,
+// `plan_swarm_round` keeps the legacy uniform/deficit-round-robin planner bit-for-bit.
+// Invalid telemetry makes the allocator return rows=0 (fail-closed) rather than
+// silently clamping or falling back to a different policy.
 struct SwarmRoundTuning {
     bool use_finite_dp = false;
+    bool use_conf_rows = false;
     AllocatorConfig allocator_config{};
     std::array<double, kSwarmMaxSlots> priority_weight{};
     std::array<double, kSwarmMaxSlots> acceptance{};
@@ -281,6 +346,95 @@ inline RoundPlan plan_swarm_round_finite_dp(
     return round_plan_from_allocation(alloc, active_mask, round_id);
 }
 
+// Confidence-weighted unequal-row verify allocator (`conf_rows`).
+// Maximizes expected accepted draft tokens sum_i w_i * sum_{j=1..k_i} alpha_i^j
+// under the hard verify row budget min(row_budget, caps.max_verify_rows, kMaxMultiSlotVerifyM).
+// Because alpha_i in [0, 1], marginal gain w_i * alpha_i^(k+1) is concave in k, so greedy
+// marginal-gain allocation is globally exact, strictly monotonic in alpha_i for equal weights,
+// O(budget * C) with zero heap allocations, and fail-closed on invalid telemetry.
+inline RoundPlan plan_swarm_round_conf_rows(const SwarmCaps& caps, int row_budget, uint16_t active_mask,
+                                            const std::array<int8_t, kSwarmMaxSlots>& k_want,
+                                            SwarmRoundState& state, const SwarmRoundTuning& tuning) {
+    RoundPlan plan;
+    plan.k_plan.fill(-1);
+    plan.round_id = state.round_id++;
+    int budget = row_budget < caps.max_verify_rows ? row_budget : caps.max_verify_rows;
+    if (budget > kMaxMultiSlotVerifyM) budget = kMaxMultiSlotVerifyM;
+    const int max_k = caps.max_draft_k < kSwarmMaxDraftK ? caps.max_draft_k : kSwarmMaxDraftK;
+
+    int active = 0, drafting = 0;
+    std::array<int, kSwarmMaxSlots> ceiling{};
+    std::array<double, kSwarmMaxSlots> alpha{};
+    std::array<double, kSwarmMaxSlots> next_gain{};
+    for (int i = 0; i < kSwarmMaxSlots; ++i) {
+        if (!(active_mask >> i & 1u)) continue;
+        ++active;
+        if (k_want[i] < 0) continue;
+        const double w = tuning.priority_weight[(size_t)i];
+        const double a = tuning.acceptance[(size_t)i];
+        if (!std::isfinite(w) || w <= 0.0 || !std::isfinite(a) || a < 0.0 || a > 1.0) {
+            return invalid_round_plan(PlanStatus::InvalidTelemetry, active_mask, plan.round_id);
+        }
+        ++drafting;
+        ceiling[i] = k_want[i] < max_k ? k_want[i] : max_k;
+        plan.k_plan[i] = 0;
+        alpha[i] = a;
+        next_gain[i] = w * a;
+    }
+    if (active == 0 || active > caps.max_active_slots || active > budget) {
+        plan.status = PlanStatus::ZeroCapacity;
+        return plan;
+    }
+
+    int spare = budget - active;
+    while (spare > 0 && drafting > 0) {
+        int best_lane = -1;
+        double best_gain = -1.0;
+        int best_k = kSwarmMaxDraftK + 1;
+        int best_dist = kSwarmMaxSlots + 1;
+        const int cursor = state.rr_cursor % kSwarmMaxSlots;
+        for (int i = 0; i < kSwarmMaxSlots; ++i) {
+            if (!(active_mask >> i & 1u) || k_want[i] < 0 || plan.k_plan[i] >= ceiling[i]) continue;
+            const double g = next_gain[i];
+            const int cur_k = plan.k_plan[i];
+            const int dist = (i - cursor + kSwarmMaxSlots) % kSwarmMaxSlots;
+            bool better = false;
+            if (best_lane < 0 || g > best_gain + 1e-12) {
+                better = true;
+            } else if (std::fabs(g - best_gain) <= 1e-12) {
+                if (cur_k < best_k || (cur_k == best_k && dist < best_dist)) {
+                    better = true;
+                }
+            }
+            if (better) {
+                best_lane = i;
+                best_gain = g;
+                best_k = cur_k;
+                best_dist = dist;
+            }
+        }
+        if (best_lane < 0) break;
+        ++plan.k_plan[best_lane];
+        next_gain[best_lane] *= alpha[best_lane];
+        state.rr_cursor = (uint8_t)((best_lane + 1) % kSwarmMaxSlots);
+        --spare;
+    }
+
+    int row = 0;
+    for (int i = 0; i < kSwarmMaxSlots; ++i) {
+        if (!(active_mask >> i & 1u)) continue;
+        const int n = 1 + (plan.k_plan[i] > 0 ? plan.k_plan[i] : 0);
+        plan.row_base[i] = (uint8_t)row;
+        plan.row_count[i] = (uint8_t)n;
+        row += n;
+    }
+    plan.active_mask = active_mask;
+    plan.drafting_slots = (uint8_t)drafting;
+    plan.rows = (uint8_t)row;
+    plan.status = PlanStatus::Ok;
+    return plan;
+}
+
 // k_want[i]: -1 => lane i has no drafter (anchor only); 0..7 => the lane's own draft ceiling before the
 // row budget (dflash K, drafter max, remaining tokens, sequence room; 0 when drafting is paused).
 // row_budget: the engine's max decode batch. Returns rows == 0 when the active lanes do not fit.
@@ -289,6 +443,9 @@ inline RoundPlan plan_swarm_round(const SwarmCaps& caps, int row_budget, uint16_
                                   const SwarmRoundTuning* tuning = nullptr) {
     if (tuning != nullptr && tuning->use_finite_dp) {
         return plan_swarm_round_finite_dp(caps, row_budget, active_mask, k_want, state, *tuning);
+    }
+    if (tuning != nullptr && tuning->use_conf_rows) {
+        return plan_swarm_round_conf_rows(caps, row_budget, active_mask, k_want, state, *tuning);
     }
     RoundPlan plan;
     plan.k_plan.fill(-1);
