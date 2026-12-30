@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -58,6 +59,14 @@ void test_575_sampling_filters_preserve_model_card() {
     check(opt != nullptr && opt->explicit_bit == xe2::kSamplingFilterMinP, "#575: --min-p option maps to its explicit bit");
     xe2::copy_sampling_filters(cli_minp, model_card, xe2::kSamplingFilterMinP);
     check(model_card.min_p == 0.02f, "#575: explicit --min-p overrides model-card min_p");
+
+    // Explicit --min-p 0.0f must override NemoChonk's model-card 0.005f (the old truthiness heuristic dropped 0).
+    xe2::SamplingParams cli_minp0;
+    cli_minp0.min_p = 0.0f;
+    model_card.min_p = 0.005f;
+    check(opt != nullptr && opt->accepts(0.0), "#575: --min-p accepts the explicit 0.0 boundary");
+    xe2::copy_sampling_filters(cli_minp0, model_card, xe2::kSamplingFilterMinP);
+    check(model_card.min_p == 0.0f, "#575: explicit --min-p 0.0 overrides NemoChonk model-card min_p=0.005");
 
     // Explicit --presence-penalty only touches presence_penalty, not min_p.
     xe2::SamplingParams cli_pen;
@@ -146,8 +155,9 @@ xe2::Q4PrefillScratchShape flashnext_shape(int tp_size, bool has_mtp) {
     s.head_dim = 256;
     s.num_kv_heads = 2;
     s.vocab_size = 248320;
-    s.gdn_num_k_heads = 16 / tp_size;
-    s.gdn_num_v_heads = 48 / tp_size;
+    // Production passes global GDN head counts; q4_prefill_scratch_bytes divides locally by tp_size (#535 M2).
+    s.gdn_num_k_heads = 16;
+    s.gdn_num_v_heads = 48;
     s.gdn_k_head_dim = 128;
     s.gdn_v_head_dim = 128;
     s.num_experts = 512;
@@ -205,7 +215,7 @@ void test_535_tp2_b60_180b_vram_plan() {
     const uint64_t scratch2048 = xe2::q4_prefill_scratch_bytes(shape2048b);
     const uint64_t scratch1024 = xe2::q4_prefill_scratch_bytes(shape1024);
     check(scratch1024 > 0 && scratch2048 > scratch1024, "#535: prefill scratch grows with chunk size");
-    const uint64_t loaded = (uint64_t)(4.55 * kGib) - scratch2048; // 4.55 GiB was dense+scratch at chunk 2048
+    const uint64_t loaded = (uint64_t)(3.78 * kGib); // independent dense+MTP weights constant (#535 M2)
     const int picked = xe2::q4_tp_pick_prefill_chunk(
         2048, total, reserve, loaded, deferred_moe,
         [&](int m) {
@@ -246,6 +256,154 @@ void test_535_tp2_b60_180b_vram_plan() {
           "#535: explicit KV pool budget is clamped to real available headroom");
 }
 
+void test_535_rank_invariant_group_plans() {
+    constexpr double kGib = 1073741824.0;
+    const uint64_t gib = 1ULL << 30;
+    const uint64_t big = (uint64_t)(31.25 * kGib);
+    const uint64_t small = (uint64_t)(23.43 * kGib);
+    const uint64_t reserve = 1ULL * gib;
+    const uint64_t deferred = (uint64_t)(18.06 * kGib);
+    const uint64_t loaded = (uint64_t)(3.78 * kGib);
+    const xe2::Q4PrefillScratchShape base = flashnext_shape(2, true);
+    auto scratch = [&](int m) {
+        xe2::Q4PrefillScratchShape s = base;
+        s.max_batch = m;
+        return xe2::q4_prefill_scratch_bytes(s);
+    };
+
+    const std::vector<uint64_t> same{small, small};
+    const std::vector<uint64_t> hetero{big, small};
+    check(xe2::q4_tp_group_min_vram(same) == small, "#535 B1: identical GPU min VRAM is that rank's VRAM");
+    check(xe2::q4_tp_group_min_vram(hetero) == small, "#535 B1: heterogeneous GPU min VRAM is the smaller rank");
+
+    // B1: both identical and heterogeneous TP2 groups decide the chunk once against min VRAM.
+    check(xe2::q4_tp_group_pick_max_batch(same, 2048, reserve, loaded, deferred, scratch) == 1024,
+          "#535 B1: identical-GPU TP2 group chunk agreed (2048 -> 1024)");
+    check(xe2::q4_tp_group_pick_max_batch(hetero, 2048, reserve, loaded, deferred, scratch) == 1024,
+          "#535 B1: heterogeneous-GPU TP2 group chunk uses min VRAM (2048 -> 1024)");
+    check(xe2::q4_tp_pick_prefill_chunk(2048, big, reserve, loaded, deferred, scratch) == 2048,
+          "#535 B1: rank-local larger GPU would keep 2048 (the B1 mismatch source)");
+
+    // B2: SP-MoE decision uses min VRAM across ranks, never the local rank's leftover chunk.
+    xe2::Q4TpSpMoeBudget b;
+    b.moe_full_bytes = 16ULL * gib;
+    b.non_moe_bytes = (uint64_t)(3.5 * kGib);
+    b.mtp_bytes = (uint64_t)(1.5 * kGib);
+    b.kv_bytes = (uint64_t)(1.5 * kGib);
+    b.scratch_bytes = (uint64_t)(1.0 * kGib);
+    b.driver_reserve_bytes = 1ULL * gib;
+    b.total_vram_bytes = big;
+    check(b.fits(), "#535 B2: SP-MoE budget fits rank 0's larger GPU alone");
+    check(xe2::q4_tp_sp_moe_fits_group(b, {big, big}),
+          "#535 B2: identical big GPUs agree SP-MoE fits");
+    check(!xe2::q4_tp_sp_moe_fits_group(b, hetero),
+          "#535 B2: heterogeneous group SP-MoE decision uses min VRAM (fail-closed)");
+    b.non_moe_bytes = (uint64_t)(2.5 * kGib);
+    b.scratch_bytes = (uint64_t)(0.2 * kGib);
+    check(xe2::q4_tp_sp_moe_fits_group(b, hetero),
+          "#535 B2: heterogeneous group accepts SP-MoE only when the smaller rank fits");
+    check(xe2::q4_tp_rank_arena_matches(1024, 8, 1024, 8), "#535 B1: matching rank arenas accepted");
+    check(!xe2::q4_tp_rank_arena_matches(2048, 8, 1024, 8),
+          "#535 B1: rank max_batch_ mismatch rejected fail-closed");
+    check(!xe2::q4_tp_rank_arena_matches(1024, 8, 1024, 16),
+          "#535 B1: rank max_decode_batch_ mismatch rejected fail-closed");
+
+    // B2 identical-GPU regression: budget evaluated once at requested chunk 2048 (rejects) must stay false
+    // on every rank even though the post-reduction chunk 1024 alone has enough scratch headroom.
+    xe2::Q4TpSpMoeBudget b2;
+    b2.total_vram_bytes = small;
+    b2.moe_full_bytes = 16ULL * gib;
+    b2.non_moe_bytes = (uint64_t)(3.0 * kGib);
+    b2.mtp_bytes = 1ULL * gib;
+    b2.kv_bytes = (uint64_t)(1.5 * kGib);
+    b2.driver_reserve_bytes = 1ULL * gib;
+    b2.scratch_bytes = 1ULL * gib;
+    check(!b2.fits(), "#535 B2: fixture rejects SP-MoE at requested chunk 2048");
+    b2.scratch_bytes = (uint64_t)(0.4 * kGib);
+    check(b2.fits(), "#535 B2: fixture would spuriously accept at reduced chunk 1024 if re-evaluated");
+}
+
+void test_535_unified_kv_floor_and_fail_closed() {
+    constexpr double kGib = 1073741824.0;
+    const uint64_t gib = 1ULL << 30;
+    check(xe2::q4_unified_kv_pool_floor_bytes(0, 0) == (256ULL << 20),
+          "#535 H2: unified KV floor defaults to 256 MiB when one-slot size is unknown");
+    check(xe2::q4_unified_kv_pool_floor_bytes(512ULL << 20, 0) == (256ULL << 20),
+          "#535 H2: unified KV floor is capped at 256 MiB");
+    check(xe2::q4_unified_kv_pool_floor_bytes(64ULL << 20, 0) == (64ULL << 20),
+          "#535 H2: unified KV floor shrinks to one-slot bytes when smaller");
+    check(xe2::q4_unified_kv_pool_floor_bytes(512ULL << 20, 96ULL << 20) == (96ULL << 20),
+          "#535 H2: explicit --kv-pool is the unified KV floor");
+
+    const uint64_t total = (uint64_t)(23.43 * kGib);
+    const uint64_t reserve = 1ULL * gib;
+    const uint64_t deferred = (uint64_t)(18.06 * kGib);
+    const xe2::Q4PrefillScratchShape base = flashnext_shape(2, true);
+    auto scratch = [&](int m) {
+        xe2::Q4PrefillScratchShape s = base;
+        s.max_batch = m;
+        return xe2::q4_prefill_scratch_bytes(s);
+    };
+    const uint64_t s2048 = scratch(2048);
+    const uint64_t s1024 = scratch(1024);
+    // Near-full fixture: chunk 2048 leaves only 16 MiB for KV unless the unified floor is reserved.
+    const uint64_t tight_loaded = total - reserve - deferred - s2048 - (16ULL << 20);
+    check(xe2::q4_tp_pick_prefill_chunk(2048, total, reserve, tight_loaded, deferred, scratch) == 2048,
+          "#535 H2: without a unified KV floor the near-full 2048 chunk is kept");
+    const uint64_t kv_floor = xe2::q4_unified_kv_pool_floor_bytes(512ULL << 20, 0);
+    check(kv_floor == (256ULL << 20), "#535 H2: unified KV floor is 256 MiB");
+    const int picked =
+        xe2::q4_tp_pick_prefill_chunk(2048, total, reserve, tight_loaded, deferred, scratch, kv_floor);
+    check(picked == 1024, "#535 H2: unified-KV floor shrinks near-full 2048 -> 1024 instead of starving KV");
+    check(tight_loaded + deferred + reserve + kv_floor + s1024 <= total,
+          "#535 H2: shrink-to-1024 leaves the 256 MiB KV floor intact");
+
+    // target_pool == 0 fail-closed regression: returns 0 when fixed allocations exhaust VRAM (no 256 MiB grab).
+    check(xe2::q4_kv_pool_target_bytes(total, total, reserve, deferred, 0) == 0,
+          "#535 H2: KV pool target is 0 when weights exceed VRAM");
+    check(xe2::q4_kv_pool_target_bytes(total, total - reserve, reserve, 0, 0) == 0,
+          "#535 H2: KV pool target is 0 when only the driver reserve remains");
+}
+
+void test_535_overflow_and_shape_edges() {
+    const uint64_t umax = std::numeric_limits<uint64_t>::max();
+    check(xe2::q4_sat_add(umax - 4, 10) == umax, "#535 M1: saturating add clamps uint64_t overflow");
+    check(xe2::q4_kv_pool_target_bytes(4000, umax - 4, 100, 100, 0) == 0,
+          "#535 M1: KV pool target is overflow-safe (no wrap to huge avail)");
+    check(xe2::q4_tp_pick_prefill_chunk(2048, 4000, 100, umax - 4, 100,
+                                        [](int) { return uint64_t{64}; }) == 0,
+          "#535 M1: chunk planner fails closed on uint64_t overflow");
+    check(xe2::q4_tp_pick_prefill_chunk(2048, 1024, 2048, 0, 0, [](int) { return uint64_t{0}; }) == 0,
+          "#535 M2: reserved > total fails closed");
+    xe2::Q4PrefillScratchShape bad;
+    bad.max_batch = -16;
+    bad.gdn_num_v_heads = -8;
+    const uint64_t bad_bytes = xe2::q4_prefill_scratch_bytes(bad);
+    check(bad_bytes < (1ULL << 40), "#535 M2: negative shape dimensions clamp instead of wrapping u(int)");
+    xe2::Q4PrefillScratchShape r0 = flashnext_shape(2, true);
+    xe2::Q4PrefillScratchShape r1 = r0;
+    r1.tp_rank = 1;
+    check(xe2::q4_prefill_scratch_bytes(r0) > xe2::q4_prefill_scratch_bytes(r1),
+          "#535 B2: rank 0 worst-case scratch includes MTP buffers used by the rank-invariant budget");
+
+    xe2::Q4PrefillScratchShape s = flashnext_shape(2, true);
+    const uint64_t base = xe2::q4_prefill_scratch_bytes(s);
+    xe2::Q4PrefillScratchShape shadow = s;
+    shadow.has_shadow_lm_head = true;
+    check(xe2::q4_prefill_scratch_bytes(shadow) > base,
+          "#535 M3: shadow lm_head expands the draft logits buffer");
+    xe2::Q4PrefillScratchShape bf16 = s;
+    bf16.gdn_sstate_bf16 = true;
+    check(xe2::q4_prefill_scratch_bytes(bf16) < base,
+          "#535 M3: gdn_sstate bf16 shrinks S_state accounting");
+    xe2::Q4PrefillScratchShape ue = s;
+    ue.ue_device_count = true;
+    check(xe2::q4_prefill_scratch_bytes(ue) > base, "#535 M3: UE bitmap buffer is accounted");
+    xe2::Q4PrefillScratchShape tk = s;
+    tk.top_k = 16;
+    check(xe2::q4_prefill_scratch_bytes(tk) > base, "#535 M3: top_k plumbing buffers are accounted");
+}
+
 } // namespace
 
 int main() {
@@ -253,6 +411,9 @@ int main() {
     test_536_invalidate_live_preserves_checkpoints();
     test_199_glm5_mla_parity_default();
     test_535_tp2_b60_180b_vram_plan();
+    test_535_rank_invariant_group_plans();
+    test_535_unified_kv_floor_and_fail_closed();
+    test_535_overflow_and_shape_edges();
     if (g_fail != 0) {
         std::fprintf(stderr, "test_v021_p0_fixes_cpu: %d FAILED\n", g_fail);
         return 1;

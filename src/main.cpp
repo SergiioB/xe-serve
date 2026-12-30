@@ -1088,10 +1088,18 @@ static int run_llama_session(SerialEngine& engine,
     constexpr bool is_nemotron_h = std::is_same_v<SerialEngine, xe2::NemotronHEngine>;
     struct NhRollback {
         xe2::NemotronHCache* p = nullptr;
-        ~NhRollback() { if (p) p->invalidate_all(); }
+        xe2::NemotronHEngine* engine = nullptr;
+        ~NhRollback() {
+            if (!p) return;
+            // #536: committed checkpoints are immutable host snapshots; only drop the in-flight live
+            // state. Mid-verify aborts can leave recurrent state inconsistent with checkpoints -> wipe all.
+            if (engine && engine->verify_pending()) p->invalidate_all();
+            else p->invalidate_live();
+        }
     } nh_rollback;
     bool nh_pc = false;
     if constexpr (is_nemotron_h) {
+        nh_rollback.engine = &engine;
         nh_pc = nh_cache && nh_cache->enabled();
         nh_rollback.p = nh_pc ? nh_cache : nullptr;
         if (nh_pc) {
@@ -1407,9 +1415,17 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
     PrefixCacheResult pc_res = PrefixCacheResult::Miss;
     struct NhRollback {
         xe2::NemotronHCache* p = nullptr;
-        ~NhRollback() { if (p) p->invalidate_all(); }
+        xe2::NemotronHEngine* engine = nullptr;
+        ~NhRollback() {
+            if (!p) return;
+            // #536: keep committed host checkpoints on client disconnect; fall back to a full wipe only
+            // if the request aborted mid-verify with verify_m_ != 0.
+            if (engine && engine->verify_pending()) p->invalidate_all();
+            else p->invalidate_live();
+        }
     } nh_rollback;
     const bool nh_pc = nh_cache && nh_cache->enabled();
+    nh_rollback.engine = &engine;
     nh_rollback.p = nh_pc ? nh_cache : nullptr;
     if (nh_pc) {  // target and drafter continue together at the matched position (0 on a miss)
         const auto m = xe2::NemotronHPrefixAccess::restore_for_dflash(engine, drafter, *nh_cache, prompt);
@@ -13618,12 +13634,17 @@ static int run_main(int argc, char** original_argv) {
     // serving templates use (forward_batch, slots, prefix snapshots, logits readback).
     auto serve_qwen4_group = [&](auto& tp_engine, int chunk, const char* par_label, int par_size) -> int {
         using GroupT = std::remove_reference_t<decltype(tp_engine)>;
-        if (!tp_engine.ranks_.empty() && tp_engine.ranks_[0]->max_batch_ < chunk) {
-            // Engine construction may auto-reduce the cold prefill chunk to fit deferred TP MoE
-            // weights + scratch + reserve (#535); every scheduler chunk must match the arena.
-            std::fprintf(stderr, "[Qwen4-%s] using prefill chunk %d (auto-reduced from %d to fit VRAM)\n",
-                         par_label, tp_engine.ranks_[0]->max_batch_, chunk);
-            chunk = tp_engine.ranks_[0]->max_batch_;
+        if (!tp_engine.ranks_.empty()) {
+            int min_rank_batch = tp_engine.ranks_[0]->max_batch_;
+            for (size_t r = 1; r < tp_engine.ranks_.size(); ++r)
+                min_rank_batch = std::min(min_rank_batch, tp_engine.ranks_[r]->max_batch_);
+            if (min_rank_batch < chunk) {
+                // Engine construction may auto-reduce the cold prefill chunk to fit deferred TP MoE
+                // weights + scratch + reserve (#535); every scheduler chunk must match the smallest arena.
+                std::fprintf(stderr, "[Qwen4-%s] using prefill chunk %d (auto-reduced from %d to fit VRAM)\n",
+                             par_label, min_rank_batch, chunk);
+                chunk = min_rank_batch;
+            }
         }
         if (!tp_engine.l0s_.empty()) {
             apply_vision_auto_decision(tp_engine.l0s_[0]->total_vram_bytes_);

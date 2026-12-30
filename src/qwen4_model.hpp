@@ -386,6 +386,10 @@ public:
     bool has_shadow_lm_head_ = false;
     int tp_rank_ = 0;
     int tp_size_ = 1;
+    // TP-group planning inputs (#535 B1/B2): -1 = evaluate locally; 0/1 = forced group SP-MoE decision;
+    // plan_total_vram_bytes_ = group min VRAM used for rank-invariant budget/chunk planning (0 = local).
+    int force_sp_moe_ = -1;
+    uint64_t plan_total_vram_bytes_ = 0;
     int gdn_hk_local_ = 16;
     int gdn_hv_local_ = 32;
     int qsa_hq_local_ = 16;
@@ -1585,7 +1589,8 @@ public:
                 bool kv_unified = false, size_t kv_pool_bytes = 0,
                 int max_decode_batch = 8,
                 int ep_rank = 0, int ep_size = 1, Dsv41EpPeer* ep_peer = nullptr,
-                bool defer_tp_moe = false);
+                bool defer_tp_moe = false, int force_sp_moe = -1, uint64_t plan_total_vram_bytes = 0,
+                int fixed_max_batch = 0);
     ~Qwen4Engine();
     Qwen4Engine(const Qwen4Engine&) = delete;
     Qwen4Engine& operator=(const Qwen4Engine&) = delete;

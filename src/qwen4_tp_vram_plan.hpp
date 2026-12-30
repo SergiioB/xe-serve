@@ -20,11 +20,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
+#include <vector>
 
 namespace xe2 {
 
 inline constexpr uint64_t q4_align64k(uint64_t bytes) noexcept {
     return (bytes + 65535ULL) & ~65535ULL;
+}
+
+inline constexpr uint64_t q4_sat_add(uint64_t a, uint64_t b) noexcept {
+    return a > std::numeric_limits<uint64_t>::max() - b ? std::numeric_limits<uint64_t>::max() : a + b;
 }
 
 // Complete accounting of the device allocations made by Qwen4Engine::alloc_scratch_and_kv()
@@ -70,12 +76,15 @@ struct Q4PrefillScratchShape {
     bool has_lora = false;
     int lora_max_rank = 0;
     bool kv_asym_ratio12 = false;
+    bool gdn_sstate_bf16 = false;
+    bool has_shadow_lm_head = false;
+    bool ue_device_count = false;
     // Manifold-KV sink rows, crht2b RMS planes, and any other fixed per-layer device constants.
     uint64_t static_extra_bytes = 0;
 };
 
 inline uint64_t q4_prefill_scratch_bytes(const Q4PrefillScratchShape& s) {
-    const auto u = [](int v) -> uint64_t { return static_cast<uint64_t>(v); };
+    const auto u = [](int v) -> uint64_t { return v > 0 ? static_cast<uint64_t>(v) : 0ULL; };
     const uint64_t M = u(s.max_batch);
     const uint64_t H = u(s.hidden_size);
     const uint64_t hc_dim = u(s.hc_count) * H;
@@ -180,7 +189,8 @@ inline uint64_t q4_prefill_scratch_bytes(const Q4PrefillScratchShape& s) {
     // Fixed non-KV layer states (S_state, conv ring, raw save, indexer ring, MTP).
     const uint64_t save_rows = u(std::min(s.max_decode_batch, 16));
     if (s.num_linear_layers > 0) {
-        const uint64_t state_bytes = hv_local * u(s.gdn_k_head_dim) * u(s.gdn_v_head_dim) * 4;
+        const uint64_t state_bytes = hv_local * u(s.gdn_k_head_dim) * u(s.gdn_v_head_dim) *
+                                     (s.gdn_sstate_bf16 ? 2ULL : 4ULL);
         bytes += u(s.num_linear_layers) *
                  (state_bytes + 16 * gdn_c_qkv * 2 + save_rows * gdn_c_qkv * 2 + save_rows * (2 * hv_local) * 2);
     }
@@ -192,6 +202,18 @@ inline uint64_t q4_prefill_scratch_bytes(const Q4PrefillScratchShape& s) {
     // TP collective receive slab + SP-MoE buffers.
     if (s.tp_size > 1) bytes += 2 * u(s.tp_size) * M * H * 2;
     if (s.sp_moe) bytes += u(s.max_decode_batch) * H * 2 + 2 * ((M + u(tp) - 1) / u(tp)) * H * 2;
+    // Dedicated MoE plumbing held outside the shared phase arena (#535 M3).
+    bytes += P * 4; // d_topk_w_
+    bytes += M * 4; // d_sh_gate_
+    const uint64_t moe_grp_stride16 = (16ULL * u(s.top_k) <= 128) ? 128ULL : 256ULL;
+    bytes += std::max<uint64_t>(4ULL * moe_grp_stride16, 6ULL * 256ULL) * sizeof(int);
+    if (s.num_experts > 0 && s.moe_intermediate_size >= 128) {
+        const uint64_t dec_rows = std::max<uint64_t>(8, u(s.max_decode_batch));
+        const uint64_t n_rows = dec_rows * std::max<uint64_t>(1, u(s.top_k)) + dec_rows + 1u;
+        const uint64_t n_blks = I_moe / 128u;
+        bytes += std::max<uint64_t>(64, n_rows * n_blks * 4u); // d_moe_gu_cnt_
+    }
+    if (s.ue_device_count) bytes += u(s.num_layers) * 16u * 4u + 16u; // d_ue_bitmap_ + d_ue_out_
 
     // Layer input / HC buffers.
     bytes += M * 4 + M * 3 * 4 + M * H * 2 + M * ple_dim * 2;
@@ -241,7 +263,7 @@ inline uint64_t q4_prefill_scratch_bytes(const Q4PrefillScratchShape& s) {
 
     // Fixed decode-batch buffers (LM head, top-k mass, HC helpers).
     bytes += u(s.max_decode_batch) * u(s.vocab_size) * 4;
-    bytes += u(s.max_decode_batch) * u(s.vocab_size) * 2;
+    bytes += (s.has_shadow_lm_head ? u(s.max_decode_batch) : 1ULL) * u(s.vocab_size) * 2;
     const uint64_t max_lm_wg = std::max<uint64_t>((u(s.vocab_size) + 7) / 8, 1);
     bytes += u(s.max_decode_batch) * max_lm_wg * 4 * 2;
     bytes += u(s.max_decode_batch) * 4;
@@ -264,20 +286,31 @@ inline uint64_t q4_prefill_scratch_bytes(const Q4PrefillScratchShape& s) {
 inline uint64_t q4_kv_pool_target_bytes(uint64_t total_vram_bytes, uint64_t used_bytes,
                                         uint64_t safety_bytes, uint64_t pending_weight_bytes,
                                         uint64_t explicit_pool_bytes) {
-    const uint64_t fixed = used_bytes + safety_bytes + pending_weight_bytes;
+    const uint64_t fixed = q4_sat_add(q4_sat_add(used_bytes, safety_bytes), pending_weight_bytes);
     const uint64_t avail = total_vram_bytes > fixed ? total_vram_bytes - fixed : 0ULL;
     if (explicit_pool_bytes > 0) return std::min(explicit_pool_bytes, avail);
     return avail;
 }
 
+// Minimum viable unified-KV pool reserved before picking the prefill chunk (#535 H2): an explicit
+// --kv-pool is honored as-is, otherwise keep up to one slot's static KV bytes (<= 256 MiB).
+inline uint64_t q4_unified_kv_pool_floor_bytes(uint64_t one_slot_kv_bytes, uint64_t explicit_pool_bytes) noexcept {
+    if (explicit_pool_bytes > 0) return explicit_pool_bytes;
+    const uint64_t cap = 256ULL << 20;
+    return one_slot_kv_bytes > 0 ? std::min(one_slot_kv_bytes, cap) : cap;
+}
+
 // Pick the largest halving of the requested prefill chunk whose loaded weights + deferred MoE
-// weights + scratch(M) + reserve fit in VRAM.  Returns 0 when even 8 rows cannot fit.
+// weights + scratch(M) + reserve + unified-KV floor fit in VRAM.  Returns 0 when even 8 rows cannot fit.
 template <typename ScratchFn>
 inline int q4_tp_pick_prefill_chunk(int requested_chunk, uint64_t total_vram_bytes, uint64_t reserve_bytes,
-                                    uint64_t loaded_bytes, uint64_t deferred_moe_bytes, ScratchFn&& scratch_for) {
+                                    uint64_t loaded_bytes, uint64_t deferred_moe_bytes, ScratchFn&& scratch_for,
+                                    uint64_t kv_floor_bytes = 0) {
     int chunk = std::clamp(requested_chunk, 8, 8192);
     for (;;) {
-        const uint64_t need = loaded_bytes + deferred_moe_bytes + reserve_bytes + scratch_for(chunk);
+        const uint64_t base = q4_sat_add(q4_sat_add(loaded_bytes, deferred_moe_bytes),
+                                         q4_sat_add(reserve_bytes, kv_floor_bytes));
+        const uint64_t need = q4_sat_add(base, scratch_for(chunk));
         if (need <= total_vram_bytes) return chunk;
         if (chunk <= 8) return 0;
         chunk = std::max(8, chunk / 2);
@@ -304,5 +337,38 @@ struct Q4TpSpMoeBudget {
 };
 
 inline bool q4_tp_sp_moe_fits(const Q4TpSpMoeBudget& b) noexcept { return b.fits(); }
+
+// Rank-invariant TP-group decisions (#535 B1/B2): every rank is planned against the minimum VRAM
+// across the group using rank 0's worst-case footprint (MTP KV/scratch), and all ranks must agree.
+inline uint64_t q4_tp_group_min_vram(const std::vector<uint64_t>& rank_vrams) noexcept {
+    uint64_t m = std::numeric_limits<uint64_t>::max();
+    for (uint64_t v : rank_vrams) m = std::min(m, v);
+    return m == std::numeric_limits<uint64_t>::max() ? 0ULL : m;
+}
+
+inline uint64_t q4_tp_group_min_vram(std::initializer_list<uint64_t> rank_vrams) noexcept {
+    return q4_tp_group_min_vram(std::vector<uint64_t>(rank_vrams));
+}
+
+inline bool q4_tp_rank_arena_matches(int r0_max_batch, int r0_max_decode_batch,
+                                     int r_max_batch, int r_max_decode_batch) noexcept {
+    return r0_max_batch == r_max_batch && r0_max_decode_batch == r_max_decode_batch;
+}
+
+inline bool q4_tp_sp_moe_fits_group(const Q4TpSpMoeBudget& b,
+                                    const std::vector<uint64_t>& rank_vrams) noexcept {
+    Q4TpSpMoeBudget g = b;
+    g.total_vram_bytes = q4_tp_group_min_vram(rank_vrams);
+    return g.fits();
+}
+
+template <typename ScratchFn>
+inline int q4_tp_group_pick_max_batch(const std::vector<uint64_t>& rank_vrams,
+                                      int requested_chunk, uint64_t reserve_bytes,
+                                      uint64_t loaded_bytes, uint64_t deferred_moe_bytes,
+                                      ScratchFn&& scratch_for, uint64_t kv_floor_bytes = 0) {
+    return q4_tp_pick_prefill_chunk(requested_chunk, q4_tp_group_min_vram(rank_vrams), reserve_bytes,
+                                     loaded_bytes, deferred_moe_bytes, scratch_for, kv_floor_bytes);
+}
 
 } // namespace xe2

@@ -3231,10 +3231,13 @@ struct ScopedSpMoeSlotM1 {
 // models (e.g. 180B) or small-VRAM GPUs where full MoE + non-MoE/MTP/KV/scratch headroom would not
 // fit (#535).
 bool q4_tp_sp_moe_eligible(const L0Runtime& l0, const Qwen4Config& cfg, const SafetensorsStore& st,
-                           int tp_size, int tp_rank, int ep_size, int layer_begin, int layer_end,
+                           const SafetensorsStore& mtp_src, int tp_size, int ep_size,
+                           int layer_begin, int layer_end,
                            bool moe_cache_on, bool is_exl3, bool has_kroq_moe, bool has_exl3_moe,
                            int max_batch, int max_decode_batch, int max_seq, Q4KvLayout kv_layout,
+                           bool gdn_sstate_bf16, bool ue_device_count, bool has_shadow_lm_head,
                            bool has_i8_had128, bool use_int8_bf16_prefill, bool use_crht2b_idx,
+                           uint64_t plan_total_vram_bytes,
                            uint64_t* est_full_moe_bytes_out = nullptr) {
     if (tp_size < 2 || ep_size > 1 || moe_cache_on) return false;
     if (layer_begin != 0 || layer_end != cfg.num_layers) return false;
@@ -3242,17 +3245,13 @@ bool q4_tp_sp_moe_eligible(const L0Runtime& l0, const Qwen4Config& cfg, const Sa
     if (env_flag_on("XE_NO_TP_SP_MOE") || env_flag_on("XE_NO_TP_SP")) return false;
     if (!env_bool_default("XE_TP_SP_MOE", true)) return false;
     if (!(is_exl3 && has_exl3_moe) && !has_kroq_moe) return false;
-    const uint64_t moe_params =
-        (uint64_t)cfg.num_layers *
-        ((uint64_t)cfg.num_experts * 3ULL * (uint64_t)cfg.hidden_size * (uint64_t)cfg.moe_intermediate_size +
-         3ULL * (uint64_t)cfg.hidden_size * (uint64_t)cfg.shared_expert_intermediate_size);
-    // Conservative 5.0 bpw upper bound (covers 4.0-4.5 bpw EXL3/KroQ + scales/headers/padding).
-    const uint64_t est_moe_bytes = (moe_params * 5ULL) / 8ULL;
-    if (est_full_moe_bytes_out) *est_full_moe_bytes_out = est_moe_bytes;
 
     // Exact-checked buckets (#535): full unsharded MoE + non-MoE/MTP resident weights + one-slot
     // KV at max_seq + prefill scratch + driver reserve must fit on every card.  Using a flat
     // 6 GiB headroom silently oversubscribed small (24 GiB) cards by a fraction of a GiB.
+    // The decision is rank-invariant (#535 B2/H1): always budget rank 0's worst-case MTP KV +
+    // scratch, shard TP-sliced dense projections/lm_head by 1/tp_size, and charge routed experts
+    // once from the exact census (shared experts stay in non_moe_bytes, unsharded under SP-MoE).
     std::vector<PPCensusTensor> infos;
     infos.reserve(st.num_tensors());
     for (const auto& kv : st.tensors()) {
@@ -3264,12 +3263,39 @@ bool q4_tp_sp_moe_eligible(const L0Runtime& l0, const Qwen4Config& cfg, const Sa
     const PPCensus census = pp_census_from_tensor_infos(infos, is_exl3,
                                                          /*exl3_dense_i8=*/is_exl3, env_flag_on("XE_BF16_LMH"));
     uint64_t expert_bytes = 0;
-    for (uint64_t b : census.expert_bytes) expert_bytes += b;
+    uint64_t sharded_bytes = 0;
+    for (size_t l = 0; l < census.layer_bytes.size(); ++l) {
+        expert_bytes += census.expert_bytes[l];
+        if (l < census.layer_tp_shardable_bytes.size()) sharded_bytes += census.layer_tp_shardable_bytes[l];
+    }
+    sharded_bytes += census.back_extra; // lm_head is vocabulary-sharded 1/tp_size per rank.
     const uint64_t resident_total = census.resident_total();
-    const uint64_t non_moe_bytes = resident_total > expert_bytes ? resident_total - expert_bytes : 0ULL;
+    const uint64_t non_moe_full = resident_total > expert_bytes ? resident_total - expert_bytes : 0ULL;
+    const uint64_t non_moe_bytes = (sharded_bytes <= non_moe_full)
+        ? (non_moe_full - sharded_bytes + sharded_bytes / (uint64_t)tp_size)
+        : non_moe_full;
+
+    uint64_t est_moe_bytes = expert_bytes;
+    if (est_moe_bytes == 0) {
+        // Fallback only: routed experts at 5.0 bpw (shared experts are NOT routed and stay in non_moe_bytes).
+        const uint64_t routed_params =
+            (uint64_t)cfg.num_layers * (uint64_t)cfg.num_experts * 3ULL *
+            (uint64_t)cfg.hidden_size * (uint64_t)cfg.moe_intermediate_size;
+        est_moe_bytes = (routed_params * 5ULL) / 8ULL;
+    }
+    if (est_full_moe_bytes_out) *est_full_moe_bytes_out = est_moe_bytes;
+
+    // MTP (rank 0 only): caller resolves --no-mtp / --mtp-weights into cfg.has_mtp and mtp_src.
+    // Charge MTP weights on every rank (worst case = rank 0) so the decision cannot depend on rank.
     uint64_t mtp_bytes = 0;
-    for (const auto& kv : st.tensors()) {
-        if (kv.first.rfind("mtp.", 0) == 0) mtp_bytes += kv.second.nbytes;
+    if (cfg.has_mtp) {
+        for (const auto& kv : mtp_src.tensors()) {
+            if (kv.first.rfind("mtp.", 0) != 0) continue;
+            if (pp_census_ends_with(kv.first, ".mul1") || pp_census_ends_with(kv.first, ".s_row") ||
+                pp_census_ends_with(kv.first, ".g_scale") || pp_census_is_kroq_header(kv.first) ||
+                pp_census_is_kroq_zipf_header(kv.first)) continue;
+            mtp_bytes += pp_census_align64(kv.second.nbytes);
+        }
     }
 
     const std::vector<bool>& is_linear = cfg.is_linear;
@@ -3277,7 +3303,7 @@ bool q4_tp_sp_moe_eligible(const L0Runtime& l0, const Qwen4Config& cfg, const Sa
     const Q4KvGeometry geom = q4_kv_geometry(is_linear, n_kv_heads, (uint32_t)cfg.head_dim,
                                              (uint32_t)cfg.indexer_head_dim,
                                              (uint32_t)cfg.indexer_compress_ratio,
-                                             cfg.has_mtp && tp_rank == 0);
+                                             cfg.has_mtp);
     const uint64_t kv_bytes = q4_kv_slot_bytes(geom, kv_layout, (uint64_t)max_seq).total();
 
     Q4PrefillScratchShape shape;
@@ -3306,7 +3332,7 @@ bool q4_tp_sp_moe_eligible(const L0Runtime& l0, const Qwen4Config& cfg, const Sa
     shape.max_decode_batch = max_decode_batch;
     shape.max_splits = 128;
     shape.tp_size = tp_size;
-    shape.tp_rank = tp_rank;
+    shape.tp_rank = 0; // worst-case rank 0 owns MTP scratch buffers
     shape.num_layers = cfg.num_layers;
     shape.num_linear_layers = (int)std::count(is_linear.begin(), is_linear.end(), true);
     shape.num_ple_layers = (cfg.ple_layer_idx >= 0 && cfg.ple_layer_idx < cfg.num_layers) ? 1 : 0;
@@ -3317,9 +3343,12 @@ bool q4_tp_sp_moe_eligible(const L0Runtime& l0, const Qwen4Config& cfg, const Sa
     shape.use_crht2b_idx = use_crht2b_idx;
     shape.is_exl3 = is_exl3;
     shape.kv_asym_ratio12 = kv_layout.asymmetric() && (cfg.num_heads / std::max(1, cfg.num_kv_heads)) == 12;
+    shape.gdn_sstate_bf16 = gdn_sstate_bf16;
+    shape.has_shadow_lm_head = has_shadow_lm_head;
+    shape.ue_device_count = ue_device_count;
 
     Q4TpSpMoeBudget budget;
-    budget.total_vram_bytes = l0.total_vram_bytes_;
+    budget.total_vram_bytes = plan_total_vram_bytes > 0 ? plan_total_vram_bytes : l0.total_vram_bytes_;
     budget.moe_full_bytes = est_moe_bytes;
     budget.non_moe_bytes = non_moe_bytes;
     budget.mtp_bytes = mtp_bytes;
@@ -3363,7 +3392,8 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
                          int tp_rank, int tp_size, const SafetensorsStore* shared_st,
                          const MoeCacheOptions& moe_cache, Q4KvLayout kv_layout, int layer_begin, int layer_end,
                          bool kv_unified, size_t kv_pool_bytes, int max_decode_batch,
-                         int ep_rank, int ep_size, Dsv41EpPeer* ep_peer, bool defer_tp_moe)
+                         int ep_rank, int ep_size, Dsv41EpPeer* ep_peer, bool defer_tp_moe,
+                         int force_sp_moe, uint64_t plan_total_vram_bytes, int fixed_max_batch)
     : l0_(l0), max_seq_(max_seq), max_batch_(max_batch), max_decode_batch_(std::clamp(max_decode_batch, 8, 32)),
       tp_rank_(tp_rank), tp_size_(tp_size), kv_layout_(kv_layout),
       kv_unified_(kv_unified), kv_pool_bytes_(kv_pool_bytes), kernel_dir_(kernel_dir),
@@ -3374,6 +3404,8 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
     ep_size_ = ep_size;
     ep_peer_ = ep_peer;
     defer_tp_moe_ = defer_tp_moe;
+    force_sp_moe_ = force_sp_moe;
+    plan_total_vram_bytes_ = plan_total_vram_bytes;
     if (!q4_ep_size_supported(ep_size_)) {
         throw std::runtime_error("Fail-closed: --ep must be 1, 2, or 4 (got " + std::to_string(ep_size_) + ")");
     }
@@ -3403,6 +3435,12 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
     }
     if (max_batch_ < 8) max_batch_ = 8;
     if (max_batch_ > 8192) max_batch_ = 8192;
+    if (fixed_max_batch > 0) {
+        if (fixed_max_batch < 8 || fixed_max_batch > 8192) {
+            throw std::runtime_error("Fail-closed: invalid fixed TP max_batch " + std::to_string(fixed_max_batch));
+        }
+        max_batch_ = fixed_max_batch;
+    }
     if (max_decode_batch_ > max_batch_) max_decode_batch_ = max_batch_;
     if (moe_opt_.enabled && max_decode_batch_ > 8) max_decode_batch_ = 8;
     if (moe_opt_.enabled && tp_size_ != 1) {
@@ -3458,17 +3496,17 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
         }
     }
     const auto tc3 = prof_ctor ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    if (defer_tp_moe_ && is_exl3_ && cfg_.num_experts > 0 && tp_size_ > 1) {
+    if (defer_tp_moe_ && is_exl3_ && cfg_.num_experts > 0 && tp_size_ == 2) {
         // #535: the dual-rank loader allocates routed MoE weights AFTER scratch/KV sizing.  Reserve
         // their exact bytes now and shrink the cold prefill chunk if the requested arena would push
         // the projected device total past total - driver reserve (e.g. 2x B60 24 GiB was 0.18 GiB over).
         deferred_tp_moe_bytes_ = q4_deferred_exl3_moe_rank_bytes(
             exl3_cfg_, cfg_.num_layers, cfg_.num_experts, cfg_.hidden_size, cfg_.moe_intermediate_size,
             tp_size_, tp_rank_, q4_tp_sp_moe_active(this));
-        const uint64_t total_vram = l0_.total_vram_bytes_;
+        const uint64_t total_vram = plan_total_vram_bytes_ > 0 ? plan_total_vram_bytes_ : l0_.total_vram_bytes_;
         const uint64_t reserve = (uint64_t)vram_reserve_kv_pool_bytes(total_vram);
         const uint64_t loaded = l0_.alloc_device_bytes_.load(std::memory_order_relaxed);
-        if (total_vram > 0 && deferred_tp_moe_bytes_ > 0) {
+        if (total_vram > 0 && deferred_tp_moe_bytes_ > 0 && fixed_max_batch <= 0) {
             Q4PrefillScratchShape shape;
             shape.max_batch = max_batch_;
             shape.hidden_size = cfg_.hidden_size;
@@ -3512,7 +3550,6 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
                     (mtp_layer_.qkv_gate_proj.is_exl3 && mtp_layer_.qkv_gate_proj.exl3_parts.size() > 1) ||
                     (mtp_layer_.sh_gate_up.is_exl3 && mtp_layer_.sh_gate_up.exl3_parts.size() > 1);
             }
-            shape.tp_size = tp_size_;
             shape.has_mtp = cfg_.has_mtp;
             shape.sp_moe = q4_tp_sp_moe_active(this);
             shape.has_i8_had128 = has_i8_had128_;
@@ -3523,6 +3560,9 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
             shape.lora_max_rank = lora_max_rank_;
             shape.kv_asym_ratio12 = kv_layout_.asymmetric() &&
                                     (cfg_.num_heads / std::max(1, cfg_.num_kv_heads)) == 12;
+            shape.gdn_sstate_bf16 = (gdn_state_dtype_ == GdnStateDtype::BF16);
+            shape.has_shadow_lm_head = has_shadow_lm_head_;
+            shape.ue_device_count = ue_device_count_;
             const uint64_t max_groups = (uint64_t)(max_seq_ + cfg_.indexer_compress_ratio - 1) /
                                         (uint64_t)std::max(1, cfg_.indexer_compress_ratio);
             for (int l = layer_begin_; l < layer_end_; ++l) {
@@ -3536,25 +3576,28 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
                 if (kv_layout_.has_v_sink()) shape.static_extra_bytes += 4ULL * cfg_.num_kv_heads * cfg_.head_dim * 2;
                 if (use_crht2b_idx_) shape.static_extra_bytes += max_groups * 2ULL;
             }
-            if (!kv_unified_) {
-                // Static per-slot KV caches allocate inside alloc_scratch_and_kv after the scratch arena.
-                const Q4KvRow krow = q4_kv_row(kv_layout_.k_quant, cfg_.head_dim);
-                const Q4KvRow vrow = q4_kv_row(kv_layout_.v_quant, cfg_.head_dim);
-                const uint64_t idx_pool = max_groups * (use_crht2b_idx_ ? 32ULL : (uint64_t)cfg_.indexer_head_dim * 2ULL);
-                uint64_t qsa_layers = 0;
-                for (int l = layer_begin_; l < layer_end_; ++l) if (!layers_[l].is_linear) ++qsa_layers;
-                const uint64_t local_k = (uint64_t)max_seq_ * (uint64_t)qsa_hkv_local_;
-                shape.static_extra_bytes += qsa_layers *
-                    (local_k * (krow.data + vrow.data) + local_k * (krow.scale + vrow.scale) + idx_pool);
-                if (cfg_.has_mtp && tp_rank_ == 0) {
-                    const uint64_t full_k = (uint64_t)max_seq_ * (uint64_t)cfg_.num_kv_heads;
-                    shape.static_extra_bytes += full_k * (krow.data + vrow.data) +
-                                                full_k * (krow.scale + vrow.scale) + idx_pool;
-                }
+            // Static per-slot KV bytes. Static engines allocate them inside alloc_scratch_and_kv after the
+            // scratch arena; unified-KV engines must reserve a viable pool floor before picking the chunk (#535 H2).
+            const Q4KvRow krow = q4_kv_row(kv_layout_.k_quant, cfg_.head_dim);
+            const Q4KvRow vrow = q4_kv_row(kv_layout_.v_quant, cfg_.head_dim);
+            const uint64_t idx_pool = max_groups * (use_crht2b_idx_ ? 32ULL : (uint64_t)cfg_.indexer_head_dim * 2ULL);
+            uint64_t qsa_layers = 0;
+            for (int l = layer_begin_; l < layer_end_; ++l) if (!layers_[l].is_linear) ++qsa_layers;
+            const uint64_t local_k = (uint64_t)max_seq_ * (uint64_t)qsa_hkv_local_;
+            uint64_t one_slot_kv = qsa_layers *
+                (local_k * (krow.data + vrow.data) + local_k * (krow.scale + vrow.scale) + idx_pool);
+            if (cfg_.has_mtp && tp_rank_ == 0) {
+                const uint64_t full_k = (uint64_t)max_seq_ * (uint64_t)cfg_.num_kv_heads;
+                one_slot_kv += full_k * (krow.data + vrow.data) +
+                               full_k * (krow.scale + vrow.scale) + idx_pool;
             }
+            if (!kv_unified_) shape.static_extra_bytes += one_slot_kv;
+            const uint64_t kv_floor = kv_unified_
+                ? q4_unified_kv_pool_floor_bytes(one_slot_kv, (uint64_t)kv_pool_bytes_)
+                : 0ULL;
             const int picked = q4_tp_pick_prefill_chunk(
                 max_batch_, total_vram, reserve, loaded, deferred_tp_moe_bytes_,
-                [&](int m) { shape.max_batch = m; return q4_prefill_scratch_bytes(shape); });
+                [&](int m) { shape.max_batch = m; return q4_prefill_scratch_bytes(shape); }, kv_floor);
             if (picked <= 0) {
                 throw std::runtime_error(
                     "Fail-closed: deferred TP" + std::to_string(tp_size_) + " EXL3 MoE weights + minimum prefill scratch "
@@ -6990,17 +7033,61 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     }
     const SafetensorsStore& st = shared_st ? *shared_st : (moe_owned_store_ ? *moe_owned_store_ : local_st);
     if (moe_opt_.enabled) moe_store_ = &st;
+
+    // Resolve MTP before the SP-MoE budget (#535 H1): honor XE_NO_MTP=1 and XE_MTP_WEIGHTS sidecars so
+    // cfg_.has_mtp and the charged MTP bytes match what will actually be loaded on rank 0.
+    const bool no_mtp = env_flag_on("XE_NO_MTP");
+    SafetensorsStore mtp_override_st;
+    const SafetensorsStore* mtp_src = &st;
+    const char* mtp_weights_env = std::getenv("XE_MTP_WEIGHTS");
+    const bool mtp_stage_ok = q4_pp_mtp_stage_ok(pp_back(), ep_active(), no_mtp);
+    if (mtp_stage_ok && mtp_weights_env && mtp_weights_env[0] != '\0') {
+        mtp_override_st.open_file(mtp_weights_env);
+        if (mtp_override_st.num_tensors() == 0) {
+            throw std::runtime_error("MTP weights override file is empty: " + std::string(mtp_weights_env));
+        }
+        for (const auto& kv : mtp_override_st.tensors()) {
+            if (kv.first.rfind("mtp.", 0) != 0) {
+                throw std::runtime_error("MTP weights override contains non-MTP tensor '" + kv.first + "'");
+            }
+        }
+        if (!mtp_override_st.has("mtp.pre_fc_norm_embedding.weight")) {
+            throw std::runtime_error("MTP weights override missing mtp.pre_fc_norm_embedding.weight: " + std::string(mtp_weights_env));
+        }
+        mtp_src = &mtp_override_st;
+        if (tp_rank_ == 0) {
+            std::fprintf(stderr, "[Qwen4-MTP] Loaded MTP weights override from %s (%zu tensors)\n",
+                         mtp_weights_env, mtp_override_st.num_tensors());
+        }
+    }
+    if (mtp_stage_ok && mtp_src->has("mtp.pre_fc_norm_embedding.weight")) {
+        const bool mtp_is_exl3_trellis = mtp_src->has("mtp.fc_embedding.trellis") &&
+                                         !mtp_src->has("mtp.fc_embedding.q_pack") &&
+                                         !mtp_src->has("mtp.fc_embedding.weight");
+        if (mtp_is_exl3_trellis && mtp_src == &st && !is_exl3_) {
+            throw std::runtime_error("Fail-closed: embedded trellis MTP weights require an EXL3 checkpoint quantization_config.json");
+        }
+        cfg_.has_mtp = true;
+    }
     {
         const bool has_kroq_moe = cfg_.num_experts > 0 &&
                                   XeFitqV4Linear::has_layer(st, "model.language_model.layers.0.mlp.experts.0.gate_proj");
         const bool has_exl3_moe = cfg_.num_experts > 0 && is_exl3_ &&
                                   st.has("model.language_model.layers.0.mlp.experts.0.gate_proj.trellis");
+        const bool shadow_lm_head_worst_case =
+            q4_pp_mtp_stage_ok(pp_back(), ep_active(), no_mtp) && st.has("lm_head_draft.q_pack");
         uint64_t est_moe_bytes = 0;
-        if (q4_tp_sp_moe_eligible(l0_, cfg_, st, tp_size_, tp_rank_, ep_size_, layer_begin_, layer_end_,
-                                  moe_opt_.enabled, is_exl3_, has_kroq_moe, has_exl3_moe,
-                                  max_batch_, max_decode_batch_, max_seq_, kv_layout_,
-                                  /*has_i8_had128=*/false, use_int8_bf16_prefill_, use_crht2b_idx_,
-                                  &est_moe_bytes)) {
+        const bool enable_sp = (force_sp_moe_ >= 0)
+            ? (force_sp_moe_ != 0)
+            : q4_tp_sp_moe_eligible(l0_, cfg_, st, *mtp_src, tp_size_, ep_size_, layer_begin_, layer_end_,
+                                    moe_opt_.enabled, is_exl3_, has_kroq_moe, has_exl3_moe,
+                                    max_batch_, max_decode_batch_, max_seq_, kv_layout_,
+                                    gdn_state_dtype_ == GdnStateDtype::BF16, ue_device_count_,
+                                    shadow_lm_head_worst_case,
+                                    /*has_i8_had128=*/false, use_int8_bf16_prefill_, use_crht2b_idx_,
+                                    plan_total_vram_bytes_ > 0 ? plan_total_vram_bytes_ : l0_.total_vram_bytes_,
+                                    &est_moe_bytes);
+        if (enable_sp) {
             q4_tp_sp_moe_enable(this);
             if (tp_rank_ == 0) {
                 std::fprintf(stderr,
@@ -7008,7 +7095,8 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
                              "(est %.1f GiB / %.1f GiB VRAM), M/%d token-sharded prefill + %d-slot M=1 decode "
                              "(rollback: XE_NO_TP_SP_MOE=1)\n",
                              tp_size_, est_moe_bytes / (1024.0 * 1024.0 * 1024.0),
-                             l0_.total_vram_bytes_ / (1024.0 * 1024.0 * 1024.0),
+                             (plan_total_vram_bytes_ > 0 ? plan_total_vram_bytes_ : l0_.total_vram_bytes_) /
+                                 (1024.0 * 1024.0 * 1024.0),
                              tp_size_, cfg_.top_k / tp_size_);
             }
         }
@@ -7236,7 +7324,6 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     }
 
     // Lossless Slim XeBit4 shadow draft lm_head (Rank 0 only in TP mode, final stage in PP mode; off under EP=2)
-    const bool no_mtp = env_flag_on("XE_NO_MTP");
     if (q4_pp_mtp_stage_ok(pp_back(), ep_active(), no_mtp) && tp_rank_ == 0 && st.has("lm_head_draft.q_pack")) {
         if (draft_vocab_n_ < cfg_.vocab_size) {
             lm_head_draft_ = load_q4_linear_sliced(l0_, st, "lm_head_draft", cfg_.hidden_size, cfg_.vocab_size, draft_vocab_n_);
@@ -7781,39 +7868,8 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         }
     }
 
-    // Native MTP layer (Rank 0 only in TP mode, final stage in PP mode, both ranks sharded 50/50 in EP=2 mode)
-    SafetensorsStore mtp_override_st;
-    const SafetensorsStore* mtp_src = &st;
-    const char* mtp_weights_env = std::getenv("XE_MTP_WEIGHTS");
-    const bool mtp_stage_ok = q4_pp_mtp_stage_ok(pp_back(), ep_active(), no_mtp);
-    if (mtp_stage_ok && mtp_weights_env && mtp_weights_env[0] != '\0') {
-        mtp_override_st.open_file(mtp_weights_env);
-        if (mtp_override_st.num_tensors() == 0) {
-            throw std::runtime_error("MTP weights override file is empty: " + std::string(mtp_weights_env));
-        }
-        for (const auto& kv : mtp_override_st.tensors()) {
-            if (kv.first.rfind("mtp.", 0) != 0) {
-                throw std::runtime_error("MTP weights override contains non-MTP tensor '" + kv.first + "'");
-            }
-        }
-        if (!mtp_override_st.has("mtp.pre_fc_norm_embedding.weight")) {
-            throw std::runtime_error("MTP weights override missing mtp.pre_fc_norm_embedding.weight: " + std::string(mtp_weights_env));
-        }
-        mtp_src = &mtp_override_st;
-        if (tp_rank_ == 0) {
-            std::fprintf(stderr, "[Qwen4-MTP] Loaded MTP weights override from %s (%zu tensors)\n",
-                         mtp_weights_env, mtp_override_st.num_tensors());
-        }
-    }
-    if (mtp_stage_ok && mtp_src->has("mtp.pre_fc_norm_embedding.weight")) {
-        const bool mtp_is_exl3_trellis = mtp_src->has("mtp.fc_embedding.trellis") &&
-                                         !mtp_src->has("mtp.fc_embedding.q_pack") &&
-                                         !mtp_src->has("mtp.fc_embedding.weight");
-        if (mtp_is_exl3_trellis && mtp_src == &st && !is_exl3_) {
-            throw std::runtime_error("Fail-closed: embedded trellis MTP weights require an EXL3 checkpoint quantization_config.json");
-        }
-        cfg_.has_mtp = true;
-    }
+    // Native MTP layer (Rank 0 only in TP mode, final stage in PP mode, both ranks sharded 50/50 in EP=2 mode).
+    // cfg_.has_mtp / mtp_src were resolved above before the SP-MoE VRAM budget (#535 H1).
     if (cfg_.has_mtp && tp_rank_ == 0) {
         // Final PP stage did not load host embed_tokens at stage 0; load it here (host RAM only) for MTP token lookup.
         if (h_embed_tokens_.empty()) {
@@ -8530,9 +8586,14 @@ void Qwen4Engine::alloc_scratch_and_kv() {
         const size_t safety = (size_t)vram_reserve_kv_pool_bytes(l0_.total_vram_bytes_);
         const size_t used = l0_.alloc_device_bytes_;
         const size_t pending = defer_tp_moe_ ? (size_t)deferred_tp_moe_bytes_ : 0;
-        size_t target_pool = (size_t)q4_kv_pool_target_bytes(l0_.total_vram_bytes_, used, safety, pending, kv_pool_bytes_);
-        if (target_pool == 0) target_pool = 256ULL << 20;
-        if (!l0_.vmem_init(target_pool)) {
+        const uint64_t target_pool = q4_kv_pool_target_bytes(l0_.total_vram_bytes_, used, safety, pending, kv_pool_bytes_);
+        if (target_pool == 0) {
+            throw std::runtime_error(
+                "Fail-closed: unified KV pool target is 0 bytes after weights + deferred MoE weights + driver reserve "
+                "(rank " + std::to_string(tp_rank_) + "/" + std::to_string(tp_size_) +
+                "); reduce --max-seq/--prefill-chunk or use larger GPUs");
+        }
+        if (!l0_.vmem_init((size_t)target_pool)) {
             std::fprintf(stderr, "[Qwen4] WARNING: Level-Zero virtual memory unavailable; falling back to static KV slots\n");
             kv_unified_ = false;
         }
@@ -22649,22 +22710,47 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
                                    Exl3Config::is_exl3_dir(model_dir) &&
                                    shared_st.has("model.language_model.layers.0.mlp.experts.0.gate_proj.trellis");
 
+        // #535 B1/B2: plan once against the minimum VRAM across all ranks (rank 0 worst-case budget),
+        // then pass the decided (sp_moe, max_batch) to every rank and require identical arenas.
+        std::vector<uint64_t> rank_vrams;
+        rank_vrams.reserve((size_t)tp_size_);
+        for (int r = 0; r < tp_size_; ++r) rank_vrams.push_back(l0s_[r]->total_vram_bytes_);
+        const uint64_t plan_vram = q4_tp_group_min_vram(rank_vrams);
+        if (plan_vram == 0) {
+            throw std::runtime_error("Fail-closed: TP group has no positive minimum VRAM across ranks");
+        }
+
         // Construct TP ranks sequentially on the shared L0 context: concurrent zeModuleCreate /
         // zeMemAllocDevice / H2D uploads across two threads sharing one ze_context_handle_t
         // corrupt rank-1 state under cold-cache lockstep timing on Intel Level-Zero (bmg_g31).
         ranks_.resize(tp_size_);
         int rank_max_batch = max_batch;
+        int rank_sp_moe = -1;
         for (int r = 0; r < tp_size_; ++r) {
+            const int force_sp = (r == 0) ? -1 : rank_sp_moe;
+            const int fixed_batch = (r == 0) ? 0 : rank_max_batch;
             ranks_[r] = std::make_unique<Qwen4Engine>(
                 *l0s_[r], kernel_dir, model_dir, ngram_path, max_seq, rank_max_batch, r, tp_size_, &shared_st,
                 xe2::MoeCacheOptions{}, kv_layout, 0, -1, kv_unified, kv_pool_bytes, max_decode_batch_,
-                0, 1, nullptr, want_tp2_dual);
-            if (r == 0) rank_max_batch = ranks_[0]->max_batch_;
+                0, 1, nullptr, want_tp2_dual, force_sp, plan_vram, fixed_batch);
+            if (r == 0) {
+                rank_max_batch = ranks_[0]->max_batch_;
+                rank_sp_moe = q4_tp_sp_moe_active(ranks_[0].get()) ? 1 : 0;
+            }
         }
 
         if (tp_size_ > 1) {
             const bool r0_sp = q4_tp_sp_moe_active(ranks_[0].get());
             for (int r = 1; r < tp_size_; ++r) {
+                if (!q4_tp_rank_arena_matches(ranks_[0]->max_batch_, ranks_[0]->max_decode_batch_,
+                                              ranks_[r]->max_batch_, ranks_[r]->max_decode_batch_)) {
+                    throw std::runtime_error(
+                        "Fail-closed: TP ranks disagreed on arena size (rank 0 max_batch=" +
+                        std::to_string(ranks_[0]->max_batch_) + " max_decode_batch=" +
+                        std::to_string(ranks_[0]->max_decode_batch_) + " vs rank " + std::to_string(r) +
+                        " max_batch=" + std::to_string(ranks_[r]->max_batch_) + " max_decode_batch=" +
+                        std::to_string(ranks_[r]->max_decode_batch_) + ")");
+                }
                 if (q4_tp_sp_moe_active(ranks_[r].get()) != r0_sp) {
                     throw std::runtime_error("Fail-closed: TP ranks disagreed on Sequence-Parallel MoE (heterogeneous VRAM)");
                 }
@@ -23391,7 +23477,9 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
     }
     const Qwen4Engine::PrefillPrefetchHint hint = ranks_[0]->next_prefill_hint_;
     ranks_[0]->next_prefill_hint_ = {};
-    if (M <= 0 || M > ranks_[0]->max_batch_) {
+    int rank_max_batch = ranks_[0]->max_batch_;
+    for (int r = 1; r < tp_size_; ++r) rank_max_batch = std::min(rank_max_batch, ranks_[r]->max_batch_);
+    if (M <= 0 || M > rank_max_batch) {
         throw std::runtime_error("Qwen4TPGroup::forward_batch M out of range");
     }
     // Fail-closed across ALL ranks before writing the shared host staging buffer.
@@ -24129,8 +24217,14 @@ void Qwen4Engine::init_slot_pool(int max_slots) {
         const size_t safety = (size_t)vram_reserve_kv_pool_bytes(l0_.total_vram_bytes_);
         const size_t fixed_used = (l0_.alloc_device_bytes_ >= l0_.vmem_physical_chunks() * chunk)
                                   ? (l0_.alloc_device_bytes_.load(std::memory_order_relaxed) - l0_.vmem_physical_chunks() * chunk) : l0_.alloc_device_bytes_.load(std::memory_order_relaxed);
-        size_t avail = (l0_.total_vram_bytes_ > fixed_used + safety) ? (l0_.total_vram_bytes_ - fixed_used - safety) : (256ULL << 20);
-        size_t target_pool = (kv_pool_bytes_ > 0) ? std::min(kv_pool_bytes_, avail) : avail;
+        if (l0_.total_vram_bytes_ <= fixed_used ||
+            l0_.total_vram_bytes_ - fixed_used <= safety) {
+            throw std::runtime_error(
+                "Fail-closed: unified KV pool has 0 bytes available after fixed allocations + driver reserve "
+                "(rank " + std::to_string(tp_rank_) + "/" + std::to_string(tp_size_) + ")");
+        }
+        const size_t avail = (size_t)(l0_.total_vram_bytes_ - fixed_used - safety);
+        const size_t target_pool = (kv_pool_bytes_ > 0) ? std::min(kv_pool_bytes_, avail) : avail;
         // Never cap higher than what all slots x max_seq could ever map.
         size_t per_slot_max_chunks = 0;
         for (int l = 0; l < L; ++l) {
@@ -24146,8 +24240,14 @@ void Qwen4Engine::init_slot_pool(int max_slots) {
             if (kv_scaled()) per_slot_max_chunks += 2 * ((kv_scale_full + chunk - 1) / chunk);
         }
         const size_t all_slots_chunks = per_slot_max_chunks * (size_t)max_slots;
-        size_t clamped_chunks = std::max(l0_.vmem_physical_chunks(), std::min(target_pool / chunk, all_slots_chunks));
-        l0_.vmem_set_max_chunks(std::max<size_t>(clamped_chunks, 64));
+        const size_t max_chunks_by_pool = target_pool / chunk;
+        if (max_chunks_by_pool == 0) {
+            throw std::runtime_error(
+                "Fail-closed: unified KV pool target (" + std::to_string(target_pool) +
+                " B) is smaller than one " + std::to_string(chunk) + " B VMEM page");
+        }
+        const size_t clamped_chunks = std::max(l0_.vmem_physical_chunks(), std::min(max_chunks_by_pool, all_slots_chunks));
+        l0_.vmem_set_max_chunks(clamped_chunks);
         if (max_slots > 1) {
             std::fprintf(stderr,
                 "[Qwen4] Unified paged KV pool ready: %d slots x max_seq=%d virtual (decode_batch=%d, rank=%d/%d) | "
