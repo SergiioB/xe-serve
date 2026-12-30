@@ -6,38 +6,11 @@
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "perf(tp): N=2..8 P2P collectives, odd-card TpShardPlan, and 2x B70 in-graph AllReduce bench (#610)",
+      "topic": "feat(router): add Design-C multi-process Router Mode (#525) (#615)",
       "branch": "main",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/e3ccd3def3492abe6745c96f643b42022ad23402",
-      "sha": "e3ccd3def3492abe6745c96f643b42022ad23402",
-      "areas": [
-        "kernels/build_all.sh",
-        "kernels/xe_p2p_mailbox.cl",
-        "src/qwen4_model.cpp",
-        "src/qwen4_model.hpp",
-        "src/tp_collective.hpp",
-        "src/xe_core/tp_prefill_overlap.hpp",
-        "tests/bench_p2p_mailbox_vs_bcs_gpu.cpp",
-        "tests/test_ngpu_mailbox_and_uneven_tp_cpu.cpp",
-        "tests/test_tp_collective_cpu.cpp"
-      ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to main",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T09:55:59Z",
-      "expires_at": "2026-12-30T09:57:59Z"
-    },
-    {
-      "key": "branch:feat/router-mode",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "feat(router): add Design-C multi-process Router Mode (#525)",
-      "branch": "feat/router-mode",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/790a14bf6ae531386ac49980a68011aab8025a63",
-      "sha": "790a14bf6ae531386ac49980a68011aab8025a63",
+      "url": "https://github.com/SergiioB/xe-serve/commit/93b516f8af3c83dd6f42f0c12cb7694482c5175a",
+      "sha": "93b516f8af3c83dd6f42f0c12cb7694482c5175a",
       "areas": [
         "src/platform_process.hpp",
         "src/router_config.hpp",
@@ -48,10 +21,10 @@
         "docs/ROUTER.md"
       ],
       "commits": 1,
-      "note": "Pushed 1 commit(s) to feat/router-mode",
+      "note": "Pushed 1 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T09:55:17Z",
-      "expires_at": "2026-12-30T09:57:17Z"
+      "updated_at": "2026-12-30T10:08:07Z",
+      "expires_at": "2026-12-30T10:10:07Z"
     }
   ]
 }
