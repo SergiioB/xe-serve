@@ -2,6 +2,25 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "branch:compute/kernels-shared-worktree-cache",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "perf(kernels): share build cache across worktrees and size jobs by MemAvailable",
+      "branch": "compute/kernels-shared-worktree-cache",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/0fd5afc0cd1d897fe41ce019033d26a7289de65e",
+      "sha": "0fd5afc0cd1d897fe41ce019033d26a7289de65e",
+      "areas": [
+        "kernels/build_all.sh"
+      ],
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to compute/kernels-shared-worktree-cache",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T17:15:42Z",
+      "expires_at": "2026-12-30T17:17:42Z"
+    },
+    {
       "key": "pr:624",
       "source": "pr",
       "agent": "@SergiioB",
