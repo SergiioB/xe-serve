@@ -2,6 +2,25 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "branch:feat/moonshot-m3-m5-sam-tree-and-coupled-gumbel",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "chore(qwen4): compact Qwen4TPGroup declarations within G6 header budget",
+      "branch": "feat/moonshot-m3-m5-sam-tree-and-coupled-gumbel",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/07a88eb2f9f76b60ad5d6dbd09b2e1e9dd1dbb1e",
+      "sha": "07a88eb2f9f76b60ad5d6dbd09b2e1e9dd1dbb1e",
+      "areas": [
+        "src/qwen4_model.hpp"
+      ],
+      "commits": 4,
+      "note": "Pushed 4 commit(s) to feat/moonshot-m3-m5-sam-tree-and-coupled-gumbel",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T08:03:59Z",
+      "expires_at": "2026-12-30T08:05:59Z"
+    },
+    {
       "key": "branch:fix/hypercare-h6-zero-flag-autotune-and-tool-recovery",
       "source": "commit",
       "agent": "@SergiioB",
