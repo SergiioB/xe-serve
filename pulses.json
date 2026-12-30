@@ -6,50 +6,21 @@
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "Merge pull request #527 from tuhochi/feat/nemochonk-tp2-slots-vision-tools",
+      "topic": "Merge pull request #530 from wronglebowsk/fix/uma-lnl-chunk-cap",
       "branch": "main",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/e3970c2a17d8113a286b62df24f9c566a2e0850c",
-      "sha": "e3970c2a17d8113a286b62df24f9c566a2e0850c",
+      "url": "https://github.com/SergiioB/xe-serve/commit/39e1a96ef6e51698a15dc51128b421ef41ae335f",
+      "sha": "39e1a96ef6e51698a15dc51128b421ef41ae335f",
       "areas": [
-        "src/nemochonk_model.cpp",
-        "src/nemochonk_slot_rows.hpp",
-        "src/nemochonk_vision_request.hpp",
-        "src/tokenizer.cpp",
-        "tests/test_nemochonk_slot_rows_cpu.cpp",
-        "tests/test_nemochonk_tokenizer_cpu.cpp",
-        "tests/test_nemochonk_vision_cpu.cpp"
+        "src/qwen4_prefix_cache.hpp",
+        "src/vram_reserve.hpp",
+        "tests/test_vram_reserve_cpu.cpp"
       ],
-      "commits": 4,
-      "note": "Pushed 4 commit(s) to main",
+      "commits": 3,
+      "note": "Pushed 3 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T14:58:30Z",
-      "expires_at": "2026-12-30T15:00:30Z"
-    },
-    {
-      "key": "pr:621",
-      "source": "pr",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "fix(router): harden worker transitions, structured /v1/responses continuity, pre-eviction validation & endpoint parity (#525)",
-      "branch": "fix/router-525-hardening",
-      "pr": 621,
-      "url": "https://github.com/SergiioB/xe-serve/pull/621",
-      "sha": "28a21c170cb5e41b9528848b78dab7dec625a6dc",
-      "areas": [
-        "src/router_config.hpp",
-        "src/router_responses_store.hpp",
-        "src/router_server.cpp",
-        "src/router_server.hpp",
-        "src/web_ui_asset.hpp",
-        "tests/test_router_cpu.cpp",
-        "docs/ROUTER.md"
-      ],
-      "commits": 0,
-      "note": "PR #621 synchronize",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T14:57:56Z",
-      "expires_at": "2026-12-30T14:59:56Z"
+      "updated_at": "2026-12-30T15:06:47Z",
+      "expires_at": "2026-12-30T15:08:47Z"
     }
   ]
 }
