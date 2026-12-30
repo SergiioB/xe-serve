@@ -6,20 +6,19 @@
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "Merge pull request #565 from Lucasmind/feat/qwen4-mtp-depth-gate",
+      "topic": "Merge pull request #552 from Lucasmind/fix/qwen4-restore-stage-alignment",
       "branch": "main",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/f7c1806ca510dd3fc6f1d79607aeccc032fc4efe",
-      "sha": "f7c1806ca510dd3fc6f1d79607aeccc032fc4efe",
+      "url": "https://github.com/SergiioB/xe-serve/commit/a5f41e0acebaeba3993f9a44a88786dfd2073227",
+      "sha": "a5f41e0acebaeba3993f9a44a88786dfd2073227",
       "areas": [
-        "src/mtp_depth_gate.hpp",
-        "tests/test_mtp_depth_gate_cpu.cpp"
+        "src/qwen4_model.cpp"
       ],
-      "commits": 2,
-      "note": "Pushed 2 commit(s) to main",
+      "commits": 3,
+      "note": "Pushed 3 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T14:03:28Z",
-      "expires_at": "2026-12-30T14:05:28Z"
+      "updated_at": "2026-12-30T14:03:51Z",
+      "expires_at": "2026-12-30T14:05:51Z"
     }
   ]
 }
