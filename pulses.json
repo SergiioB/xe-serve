@@ -2,6 +2,27 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "branch:docs/benchmarks-580-and-critical-review-skills",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "docs(benchmarks,skills): record #580 B50 receipt and codify #523/#617/#584/#618 review traps",
+      "branch": "docs/benchmarks-580-and-critical-review-skills",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/126fce8db8d0a16fabda44c1040607e5983800ab",
+      "sha": "126fce8db8d0a16fabda44c1040607e5983800ab",
+      "areas": [
+        "docs/BENCHMARKS.md",
+        "skills/xe-serve-contracts/SKILL.md",
+        "skills/xe-serve-kernel-pr/SKILL.md"
+      ],
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to docs/benchmarks-580-and-critical-review-skills",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T13:51:58Z",
+      "expires_at": "2026-12-30T13:53:58Z"
+    },
+    {
       "key": "branch:main",
       "source": "commit",
       "agent": "@SergiioB",
