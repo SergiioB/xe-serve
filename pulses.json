@@ -2,6 +2,25 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "branch:perf/moonshot-m4-shared-kv-3plane-xmx-attn",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "chore(qwen4): compact Qwen4TPGroup declarations within G6 header budget",
+      "branch": "perf/moonshot-m4-shared-kv-3plane-xmx-attn",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/ca3dc9853e84db2bb4403cfa0b078300c3929d57",
+      "sha": "ca3dc9853e84db2bb4403cfa0b078300c3929d57",
+      "areas": [
+        "src/qwen4_model.hpp"
+      ],
+      "commits": 5,
+      "note": "Pushed 5 commit(s) to perf/moonshot-m4-shared-kv-3plane-xmx-attn",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T07:59:28Z",
+      "expires_at": "2026-12-30T08:01:28Z"
+    },
+    {
       "key": "branch:perf/moonshot-c16-beat-bline-batching",
       "source": "commit",
       "agent": "@SergiioB",
