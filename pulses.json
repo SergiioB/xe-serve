@@ -2,6 +2,30 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "branch:fix/router-525-hardening",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "fix(router): harden worker transitions, structured /v1/responses continuity, pre-eviction validation, and endpoint parity (#525)",
+      "branch": "fix/router-525-hardening",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/1f52de5314966e65518323f88c9529758a604520",
+      "sha": "1f52de5314966e65518323f88c9529758a604520",
+      "areas": [
+        "src/router_config.hpp",
+        "src/router_responses_store.hpp",
+        "src/router_server.cpp",
+        "src/router_server.hpp",
+        "tests/test_router_cpu.cpp",
+        "docs/ROUTER.md"
+      ],
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to fix/router-525-hardening",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T14:23:01Z",
+      "expires_at": "2026-12-30T14:25:01Z"
+    },
+    {
       "key": "pr:563",
       "source": "pr",
       "agent": "@vogeligor-oss",
