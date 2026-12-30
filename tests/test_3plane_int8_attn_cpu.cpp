@@ -755,6 +755,108 @@ static void test_boundary_seq_lens() {
                 inv_diffs, bad_zero, bf16_gt1ulp, max_norm);
 }
 
+// ---- 10. M5: |t| > 2^22 clamping parity with qwen4_qsa_xq_i8_q_digits ----------------------------------------------
+static void test_q_clamp_bounds() {
+    const int lim3 = 1 << 22;
+    const int lim4 = 1 << 30;
+    // Direct out-of-range inputs (|ldexp(x, 22 - e)| > 2^22) must clamp to +-2^22 so d0 stays in [-64, 64].
+    const int pos_over = xq_quant_clamp(1.5f, 0, 3);
+    const int neg_over = xq_quant_clamp(-1.5f, 0, 3);
+    const int huge_pos = xq_quant_clamp(1e20f, 0, 3);
+    const int huge_neg = xq_quant_clamp(-1e20f, 0, 3);
+    const int inf_pos  = xq_quant_clamp(std::numeric_limits<float>::infinity(), 0, 3);
+    const int inf_neg  = xq_quant_clamp(-std::numeric_limits<float>::infinity(), 0, 3);
+    const int nan_val  = xq_quant_clamp(std::numeric_limits<float>::quiet_NaN(), 0, 3);
+    const int pos_over4 = xq_quant_clamp(2.0f, 0, 4);
+    const int neg_over4 = xq_quant_clamp(-2.0f, 0, 4);
+
+    CHECK(pos_over == lim3 && neg_over == -lim3,
+          "3-plane clamp failed for +-1.5 at e=0: got (%d, %d)", pos_over, neg_over);
+    CHECK(huge_pos == lim3 && huge_neg == -lim3,
+          "3-plane clamp failed for +-1e20 at e=0: got (%d, %d)", huge_pos, huge_neg);
+    CHECK(inf_pos == lim3 && inf_neg == -lim3 && nan_val == 0,
+          "3-plane clamp failed for non-finite inputs: got (%d, %d, %d)", inf_pos, inf_neg, nan_val);
+    CHECK(pos_over4 == lim4 && neg_over4 == -lim4,
+          "4-plane clamp failed for +-2.0 at e=0: got (%d, %d)", pos_over4, neg_over4);
+
+    // Every clamped value splits with d0 in [-64, 64] and d1, d2 in [-128, 127].
+    for (int t : {pos_over, neg_over, huge_pos, huge_neg}) {
+        CHECK(split_ok(t, 3), "clamped 3-plane value %d failed digit bounds", t);
+    }
+
+    // End-to-end xq_q_digits on extreme BF16 magnitudes (including +-max finite BF16 and zeros).
+    std::vector<uint16_t> q(D, 0);
+    q[0] = 0x7f7fu;  // +max finite BF16
+    q[1] = 0xff7fu;  // -max finite BF16
+    q[2] = bf16_of(1.9921875f);
+    const XqQPlanes qp = xq_q_digits(q.data(), D, 3);
+    long bad_d0 = 0;
+    for (int d = 0; d < D; ++d) {
+        const int d0 = qp.d[(size_t)d];
+        if (d0 < -64 || d0 > 64) ++bad_d0;
+    }
+    CHECK(bad_d0 == 0, "xq_q_digits produced %ld out-of-range d0 digits on extreme BF16 row", bad_d0);
+    std::printf("[q-clamp]    |t| > 2^22 clamped to +-2^22 (and +-2^30 for 4-plane), d0 in [-64,64]: OK\n");
+}
+
+// ---- 11. H5/B1: shared-KV verify min_m dispatch gate and rollback invariants ---------------------------------------
+static void test_shared_verify_min_m_gate() {
+    using Fmt = QsaSharedVerifyFormat;
+    const Fmt non_xq[] = {Fmt::Bf16, Fmt::Int4, Fmt::Manifold, Fmt::K8V4};
+    const int kMaxBatch = 16;
+
+    // Default gate: M=1 allowed ONLY for Int8Xq; INT4 / Manifold / k8v4 / BF16 require M >= 2.
+    const QsaSharedVerifyGate def_gate{/*shared_kv_enabled=*/true, /*xq_i8_enabled=*/true, /*min_m_override=*/0};
+    CHECK(qsa_shared_verify_min_m(Fmt::Int8Xq, 0) == 1, "Int8Xq default min_m must be 1");
+    CHECK(qsa_shared_verify_allows(Fmt::Int8Xq, 1, kMaxBatch, def_gate), "Int8Xq must allow M=1");
+    CHECK(qsa_shared_verify_allows(Fmt::Int8Xq, 2, kMaxBatch, def_gate), "Int8Xq must allow M=2");
+    CHECK(qsa_shared_verify_allows(Fmt::Int8Xq, 16, kMaxBatch, def_gate), "Int8Xq must allow M=16");
+    CHECK(!qsa_shared_verify_allows(Fmt::Int8Xq, 0, kMaxBatch, def_gate), "M=0 must be rejected");
+    CHECK(!qsa_shared_verify_allows(Fmt::Int8Xq, 17, kMaxBatch, def_gate), "M>max_batch must be rejected");
+
+    for (Fmt f : non_xq) {
+        CHECK(qsa_shared_verify_min_m(f, 0) == 2, "non-XQ format %d default min_m must be 2", (int)f);
+        CHECK(!qsa_shared_verify_allows(f, 1, kMaxBatch, def_gate),
+              "non-XQ format %d must keep M=1 on proven per-row kernel", (int)f);
+        CHECK(qsa_shared_verify_allows(f, 2, kMaxBatch, def_gate),
+              "non-XQ format %d must allow shared-KV verify at M=2", (int)f);
+        CHECK(qsa_shared_verify_allows(f, 8, kMaxBatch, def_gate),
+              "non-XQ format %d must allow shared-KV verify at M=8", (int)f);
+        CHECK(!qsa_shared_verify_allows(f, 17, kMaxBatch, def_gate),
+              "non-XQ format %d must reject M>max_batch", (int)f);
+    }
+
+    // Rollback 1: XE_DISABLE_3PLANE_INT8_ATTN=1 reverts Int8Xq only; other formats still activate at M >= 2.
+    const QsaSharedVerifyGate no_xq{/*shared_kv_enabled=*/true, /*xq_i8_enabled=*/false, /*min_m_override=*/0};
+    for (int m : {1, 2, 4, 8, 16}) {
+        CHECK(!qsa_shared_verify_allows(Fmt::Int8Xq, m, kMaxBatch, no_xq),
+              "XE_DISABLE_3PLANE_INT8_ATTN=1 must disable Int8Xq at M=%d", m);
+    }
+    for (Fmt f : non_xq) {
+        CHECK(!qsa_shared_verify_allows(f, 1, kMaxBatch, no_xq),
+              "XE_DISABLE_3PLANE_INT8_ATTN=1 must keep non-XQ format %d off at M=1", (int)f);
+        CHECK(qsa_shared_verify_allows(f, 2, kMaxBatch, no_xq),
+              "XE_DISABLE_3PLANE_INT8_ATTN=1 must leave non-XQ format %d active at M=2", (int)f);
+    }
+
+    // Rollback 2: XE_DISABLE_SHARED_KV_VERIFY=1 disables EVERY format at every M (restores baseline).
+    const QsaSharedVerifyGate no_shared{/*shared_kv_enabled=*/false, /*xq_i8_enabled=*/true, /*min_m_override=*/0};
+    for (Fmt f : {Fmt::Int8Xq, Fmt::Bf16, Fmt::Int4, Fmt::Manifold, Fmt::K8V4}) {
+        for (int m : {1, 2, 8, 16}) {
+            CHECK(!qsa_shared_verify_allows(f, m, kMaxBatch, no_shared),
+                  "XE_DISABLE_SHARED_KV_VERIFY=1 must disable format %d at M=%d", (int)f, m);
+        }
+    }
+
+    // Explicit XE_QSA_SPARSE_XMX_MIN_M override.
+    const QsaSharedVerifyGate ov4{/*shared_kv_enabled=*/true, /*xq_i8_enabled=*/true, /*min_m_override=*/4};
+    CHECK(!qsa_shared_verify_allows(Fmt::Int8Xq, 3, kMaxBatch, ov4), "override=4 must reject M=3");
+    CHECK(qsa_shared_verify_allows(Fmt::Int8Xq, 4, kMaxBatch, ov4), "override=4 must allow M=4");
+    CHECK(!qsa_shared_verify_allows(Fmt::Bf16, 3, kMaxBatch, ov4), "override=4 must reject BF16 M=3");
+    CHECK(qsa_shared_verify_allows(Fmt::Bf16, 4, kMaxBatch, ov4), "override=4 must allow BF16 M=4");
+    std::printf("[min-m-gate] Int8Xq min_m=1; BF16/Int4/Manifold/k8v4 min_m=2; rollback & override gates: OK\n");
+}
+
 int main() {
     test_digits();
     test_q_exact();
@@ -764,6 +866,8 @@ int main() {
     test_gqa12_two_pass();
     test_tree_verify_mask();
     test_boundary_seq_lens();
+    test_q_clamp_bounds();
+    test_shared_verify_min_m_gate();
     std::printf("%s: pass=%d fail=%d\n", g_fail ? "FAILED" : "OK", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

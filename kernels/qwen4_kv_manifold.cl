@@ -1725,6 +1725,63 @@ kernel void qwen4_qsa_xmx_prefill_v2_m##BITS( \
     } \
 }
 
+// Compact 1 KiB (256-entry) packed-BF16 LUT for verify kernels (4b and 5b): drops SLM from 65,536 B
+// (exact 64 KiB boundary) to 50,176 B (49 KiB) with identical decoded BF16 values.
+inline uint q4mf_dec_k_5b_s_lut256(uint m_byte, uint s_bits, int j, const local uint* lut) {
+    return lut[m_byte] | ((s_bits << (15 - 2 * j)) & 0x8000u) | ((s_bits << (30 - 2 * j)) & 0x80000000u);
+}
+#define Q4MF_VLUT_DECL_2(LUT, LID)    Q4MF_LUT_DECL_2(LUT, LID)
+#define Q4MF_VLUT_DECL_s4d2(LUT, LID) Q4MF_LUT_DECL_s4d2(LUT, LID)
+#define Q4MF_VLUT_DECL_3(LUT, LID)    Q4MF_LUT_DECL_3(LUT, LID)
+#define Q4MF_VLUT_DECL_4(LUT, LID) \
+    local uint LUT[256] __attribute__((aligned(64))); \
+    { \
+        const ushort _cb = f32_to_bf16(kMfCb4[lane]); \
+        const uint _hi = (uint)sub_group_broadcast(_cb, sg) << 16; \
+        (LUT)[sg * 16 + lane] = (uint)_cb | _hi; \
+    } \
+    barrier(CLK_LOCAL_MEM_FENCE);
+#define Q4MF_VLUT_DECL_5(LUT, LID) \
+    local uint LUT[256] __attribute__((aligned(64))); \
+    { \
+        const ushort _cb = f32_to_bf16(kMfCb5[16 + lane]); \
+        const uint _hi = (uint)sub_group_broadcast(_cb, sg) << 16; \
+        (LUT)[sg * 16 + lane] = (uint)_cb | _hi; \
+    } \
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+#define Q4MF_VER_K_STORE_2(KDST, TL_K, LUT)    Q4MF_PRE_K_STORE_2(KDST, TL_K, LUT)
+#define Q4MF_VER_K_STORE_s4d2(KDST, TL_K, LUT) Q4MF_PRE_K_STORE_s4d2(KDST, TL_K, LUT)
+#define Q4MF_VER_K_STORE_3(KDST, TL_K, LUT)    Q4MF_PRE_K_STORE_3(KDST, TL_K, LUT)
+#define Q4MF_VER_K_STORE_4(KDST, TL_K, LUT) Q4MF_PRE_K_STORE_IMPL(KDST, TL_K, ((uint8)( \
+    (LUT)[(kr.s0      ) & 0xFFu], (LUT)[(kr.s0 >>  8) & 0xFFu], (LUT)[(kr.s0 >> 16) & 0xFFu], (LUT)[(kr.s0 >> 24) & 0xFFu], \
+    (LUT)[(kr.s1      ) & 0xFFu], (LUT)[(kr.s1 >>  8) & 0xFFu], (LUT)[(kr.s1 >> 16) & 0xFFu], (LUT)[(kr.s1 >> 24) & 0xFFu])))
+#define Q4MF_VER_K_STORE_5(KDST, TL_K, LUT) Q4MF_PRE_K_STORE_IMPL(KDST, TL_K, ((uint8)( \
+    q4mf_dec_k_5b_s_lut256((kr_m.s0 >>  0) & 255u, kr_s, 0, (LUT)), q4mf_dec_k_5b_s_lut256((kr_m.s0 >>  8) & 255u, kr_s, 1, (LUT)), \
+    q4mf_dec_k_5b_s_lut256((kr_m.s0 >> 16) & 255u, kr_s, 2, (LUT)), q4mf_dec_k_5b_s_lut256((kr_m.s0 >> 24) & 255u, kr_s, 3, (LUT)), \
+    q4mf_dec_k_5b_s_lut256((kr_m.s1 >>  0) & 255u, kr_s, 4, (LUT)), q4mf_dec_k_5b_s_lut256((kr_m.s1 >>  8) & 255u, kr_s, 5, (LUT)), \
+    q4mf_dec_k_5b_s_lut256((kr_m.s1 >> 16) & 255u, kr_s, 6, (LUT)), q4mf_dec_k_5b_s_lut256((kr_m.s1 >> 24) & 255u, kr_s, 7, (LUT)))))
+
+#define Q4MF_VER_V_STORE_2(DST, TA, TB, LUT)    Q4MF_PRE_V_STORE_2(DST, TA, TB, LUT)
+#define Q4MF_VER_V_STORE_s4d2(DST, TA, TB, LUT) Q4MF_PRE_V_STORE_s4d2(DST, TA, TB, LUT)
+#define Q4MF_VER_V_STORE_3(DST, TA, TB, LUT)    Q4MF_PRE_V_STORE_3(DST, TA, TB, LUT)
+#define Q4MF_VER_V_DEC4(V, LUT) ((uint4)((LUT)[(V) & 0xFFu], (LUT)[((V) >> 8) & 0xFFu], (LUT)[((V) >> 16) & 0xFFu], (LUT)[((V) >> 24) & 0xFFu]))
+#define Q4MF_VER_V_STORE_4(DST, TA, TB, LUT) Q4MF_PRE_V_STORE_IMPL(DST, TA, TB, Q4MF_VER_V_DEC4(va, LUT), Q4MF_VER_V_DEC4(vb, LUT))
+#define Q4MF_VER_V_DEC5(M, S, LUT) ((uint4)( \
+    q4mf_dec_k_5b_s_lut256(((M) >>  0) & 255u, S, 0, (LUT)), q4mf_dec_k_5b_s_lut256(((M) >>  8) & 255u, S, 1, (LUT)), \
+    q4mf_dec_k_5b_s_lut256(((M) >> 16) & 255u, S, 2, (LUT)), q4mf_dec_k_5b_s_lut256(((M) >> 24) & 255u, S, 3, (LUT))))
+#define Q4MF_VER_V_STORE_5(DST, TA, TB, LUT) { \
+    const uint _as = vab_s & 0xFFu, _bs = (vab_s >> 8) & 0xFFu; \
+    Q4MF_PRE_V_STORE_IMPL(DST, TA, TB, Q4MF_VER_V_DEC5(va_m, _as, LUT), Q4MF_VER_V_DEC5(vb_m, _bs, LUT)) \
+}
+
+#define Q4MF_VSTORE_K(BITS, B, TL_K) \
+    Q4MF_VER_K_STORE_##BITS(k_slm + (B) * Q4MF_PRE_KT + sg * 128, (TL_K), lut_slm)
+#define Q4MF_VSTORE_V(BITS, B, TA, TB) { \
+    local uint* _vdst = v_slm + (B) * Q4MF_PRE_VT + vh * 1024 + (lane >> 1) * 128 + vp * 16 + (lane & 1) * 8; \
+    Q4MF_VER_V_STORE_##BITS(_vdst, (TA), (TB), lut_slm) \
+}
+
 #define DEFINE_MANIFOLD_SPARSE_VERIFY_KERNEL(BITS, ROWBYTES) \
 __attribute__((intel_reqd_sub_group_size(16))) \
 __attribute__((reqd_work_group_size(256, 1, 1))) \
@@ -1753,7 +1810,7 @@ kernel void qwen4_qsa_sparse_verify_xmx_s1_m##BITS( \
     const int sid    = (int)get_group_id(2); \
     const int sg     = (int)get_sub_group_id(); \
     const int lane   = (int)get_sub_group_local_id(); \
-    Q4MF_LUT_DECL_##BITS(lut_slm, 0) \
+    Q4MF_VLUT_DECL_##BITS(lut_slm, 0) \
     const int gqa_h  = sg >> 1; \
     const int dh     = sg & 1; \
     const int gqa_n  = Hq / Hkv; \
@@ -1819,9 +1876,9 @@ kernel void qwen4_qsa_sparse_verify_xmx_s1_m##BITS( \
         Q4MF_VTILE(j_beg + 2, t2, _am2); \
         Q4MF_VTILE(j_beg + 3, t3, _am3); \
         uint am_q = (_am0 & 0xFFu) | ((_am1 & 0xFFu) << 8) | ((_am2 & 0xFFu) << 16) | ((_am3 & 0xFFu) << 24); \
-        Q4MF_PRE_K_LOAD_##BITS(t0); Q4MF_STORE_K(BITS, 0, t0); \
-        Q4MF_PRE_K_LOAD_##BITS(t1); Q4MF_STORE_K(BITS, 1, t1); \
-        Q4MF_LOAD_V(BITS, t0); Q4MF_STORE_V(BITS, 0, ta_cur, tb_cur); \
+        Q4MF_PRE_K_LOAD_##BITS(t0); Q4MF_VSTORE_K(BITS, 0, t0); \
+        Q4MF_PRE_K_LOAD_##BITS(t1); Q4MF_VSTORE_K(BITS, 1, t1); \
+        Q4MF_LOAD_V(BITS, t0); Q4MF_VSTORE_V(BITS, 0, ta_cur, tb_cur); \
         Q4MF_PRE_K_LOAD_##BITS(t2); \
         Q4MF_LOAD_V(BITS, t1); \
         float ks0 = Q4MF_SCALE(k_scale, t0), ks1 = Q4MF_SCALE(k_scale, t1), ks2 = Q4MF_SCALE(k_scale, t2); \
@@ -1859,9 +1916,9 @@ kernel void qwen4_qsa_sparse_verify_xmx_s1_m##BITS( \
                 intel_sub_group_block_write8(xwp + cur * Q4MF_PRE_XT, as_uint8(sc)); \
             } \
             barrier(CLK_LOCAL_MEM_FENCE); \
-            Q4MF_STORE_K(BITS, cur, t2); \
+            Q4MF_VSTORE_K(BITS, cur, t2); \
             Q4MF_PRE_K_LOAD_##BITS(t3); \
-            Q4MF_STORE_V(BITS, cur ^ 1, ta_cur, tb_cur); \
+            Q4MF_VSTORE_V(BITS, cur ^ 1, ta_cur, tb_cur); \
             Q4MF_LOAD_V(BITS, t2); \
             if (hvalid) { \
                 sc = (sc + as_float8(intel_sub_group_block_read8(xrp + cur * Q4MF_PRE_XT))) * (scale * ks0); \
@@ -3584,7 +3641,7 @@ kernel void qwen4_qsa_sparse_verify_xmx_s1_ki8_vmf4(
     const int sid    = (int)get_group_id(2);
     const int sg     = (int)get_sub_group_id();
     const int lane   = (int)get_sub_group_local_id();
-    Q4MF_LUT_DECL_4(lut_slm, 0)
+    Q4MF_VLUT_DECL_4(lut_slm, 0)
     const int gqa_h  = sg >> 1;
     const int dh     = sg & 1;
     const int gqa_n  = Hq / Hkv;
@@ -3657,7 +3714,7 @@ kernel void qwen4_qsa_sparse_verify_xmx_s1_ki8_vmf4(
         uint am_q = (_am0 & 0xFFu) | ((_am1 & 0xFFu) << 8) | ((_am2 & 0xFFu) << 16) | ((_am3 & 0xFFu) << 24);
         Q4KI8_PRE_K_LOAD(t0); Q4KI8_PRE_K_STORE(0);
         Q4KI8_PRE_K_LOAD(t1); Q4KI8_PRE_K_STORE(1);
-        Q4KI8_LOAD_V(t0); Q4MF_STORE_V(4, 0, ta_cur, tb_cur);
+        Q4KI8_LOAD_V(t0); Q4MF_VSTORE_V(4, 0, ta_cur, tb_cur);
         Q4KI8_PRE_K_LOAD(t2);
         Q4KI8_LOAD_V(t1);
         float ks0 = Q4KI8_SCALE(k_scale, t0), ks1 = Q4KI8_SCALE(k_scale, t1), ks2 = Q4KI8_SCALE(k_scale, t2);
@@ -3697,7 +3754,7 @@ kernel void qwen4_qsa_sparse_verify_xmx_s1_ki8_vmf4(
             barrier(CLK_LOCAL_MEM_FENCE);
             Q4KI8_PRE_K_STORE(cur);
             Q4KI8_PRE_K_LOAD(t3);
-            Q4MF_STORE_V(4, cur ^ 1, ta_cur, tb_cur);
+            Q4MF_VSTORE_V(4, cur ^ 1, ta_cur, tb_cur);
             Q4KI8_LOAD_V(t2);
             if (hvalid) {
                 sc = (sc + as_float8(intel_sub_group_block_read8(xrp + cur * Q4MF_PRE_XT))) * (scale * ks0);

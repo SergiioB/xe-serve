@@ -21,6 +21,7 @@
 #include "xefitq_v4_loader.hpp"
 #include "xefitq_v4_moe_slab.hpp"
 #include "xefitq_v4_multigpu_plan.hpp"
+#include "xe_core/xq_int8_attn.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -6215,13 +6216,14 @@ int q4_sparse_verify_xmx_splits(int num_splits) {
     if (const int v = static_cast<int>(env_int("XE_QSA_SP_SPLITS", 0, 1, 64)); v >= 1) {
         return std::min(num_splits, v);
     }
-    // Keep sp_splits constant across M=1..16 so the split-K reduction tree is invariant between
-    // M=1 serial decode and M=2..16 verify (ndiff=0): 32 WGs for M=1..8, 64 WGs for M=9..16.
+    // Cap sp_splits at 16 (32 WGs for M=1..8, 64 WGs for M=9..16); XQ-I8 int64 P'.V accumulation
+    // is invariant across both M=1..16 and split counts.
     return std::min(num_splits, 16);
 }
 
-int q4_sparse_verify_xmx_min_m() {
-    return static_cast<int>(env_int("XE_QSA_SPARSE_XMX_MIN_M", 1, 1, 64));
+int q4_sparse_verify_xmx_min_m_override() {
+    // 0 (unset) = auto via xe2::core::qsa_shared_verify_min_m (1 for XQ-I8 only, 2 for INT4/Manifold/k8v4/BF16).
+    return static_cast<int>(env_int("XE_QSA_SPARSE_XMX_MIN_M", 0, 1, 64));
 }
 
 struct Q4W10bKernels {
@@ -13416,19 +13418,29 @@ bool Qwen4Engine::launch_qsa_shared_verify(
     void* sel_groups, const int* positions, void* out_ptr,
     int n, int Hq, int Hkv, int num_splits, float scale
 ) {
-    if (!use_shared_kv_verify_ || k_qsa_tile8_union_ == nullptr ||
+    if (k_qsa_tile8_union_ == nullptr ||
         d_qsa_union_g_ == nullptr || d_qsa_union_mask_ == nullptr || d_qsa_union_cnt_ == nullptr) {
         return false;
     }
-    if (n < q4_sparse_verify_xmx_min_m() || n > max_batch_) return false;
+    const xe2::core::QsaSharedVerifyFormat fmt =
+        kv_sym(Q4KvQuant::Int8) ? xe2::core::QsaSharedVerifyFormat::Int8Xq
+      : kv_asym()               ? xe2::core::QsaSharedVerifyFormat::K8V4
+      : kv_is_manifold()        ? xe2::core::QsaSharedVerifyFormat::Manifold
+      : kv_sym(Q4KvQuant::Int4) ? xe2::core::QsaSharedVerifyFormat::Int4
+                                : xe2::core::QsaSharedVerifyFormat::Bf16;
+    const xe2::core::QsaSharedVerifyGate gate{
+        use_shared_kv_verify_,
+        use_3plane_i8_attn_,
+        q4_sparse_verify_xmx_min_m_override(),
+    };
+    if (!xe2::core::qsa_shared_verify_allows(fmt, n, max_batch_, gate)) return false;
     const int gqa = Hq / Hkv;
     const uint32_t n_tiles_q = (uint32_t)((n + 7) / 8);
     const int sp_splits = q4_sparse_verify_xmx_splits(num_splits);
     if (sp_splits < 1) return false;
 
-    if (kv_sym(Q4KvQuant::Int8)) {
-        if (!use_3plane_i8_attn_ ||
-            k_qsa_xq_i8_q_digits_ == nullptr || k_qsa_xq_i8_max_ == nullptr ||
+    if (fmt == xe2::core::QsaSharedVerifyFormat::Int8Xq) {
+        if (k_qsa_xq_i8_q_digits_ == nullptr || k_qsa_xq_i8_max_ == nullptr ||
             k_qsa_xq_i8_attn_ == nullptr || k_qsa_xq_i8_finalize_ == nullptr ||
             d_xq_q_dig_ == nullptr || d_xq_q_exp_ == nullptr ||
             d_xq_stats_ == nullptr || d_xq_lsum_ == nullptr ||

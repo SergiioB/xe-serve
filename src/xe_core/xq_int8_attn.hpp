@@ -79,6 +79,18 @@ inline int xq_frexp_exp(float x) noexcept {
 // rint(x * 2^k) as int (every call site bounds the result by 2^30).
 inline int xq_fixed(float x, int k) noexcept { return (int)std::nearbyint(std::ldexp(x, k)); }
 
+// Quantize a single Q element to a clamped signed fixed-point integer in [-2^F, 2^F], matching
+// kernels/qwen4_ops.cl qwen4_qsa_xq_i8_q_digits: clamp((int)rint(ldexp(x, F - e)), -(1 << F), 1 << F).
+inline int xq_quant_clamp(float x, int e, int planes = kXqQPlanes) noexcept {
+    const int F = xq_fx_bits(planes);
+    const int lim = 1 << F;
+    const float r = std::nearbyint(std::ldexp(x, F - e));
+    if (!std::isfinite(r)) return (r > 0.0f) ? lim : (r < 0.0f ? -lim : 0);
+    if (r <= (float)(-lim)) return -lim;
+    if (r >= (float)lim) return lim;
+    return std::clamp((int)r, -lim, lim);
+}
+
 struct XqQPlanes {
     int planes = kXqQPlanes;
     int e = 0;
@@ -94,7 +106,7 @@ inline XqQPlanes xq_q_digits(const uint16_t* q_bf16, int D, int planes = kXqQPla
     out.e = xq_frexp_exp(amax);
     for (int i = 0; i < D; ++i) {
         int g[kXqMaxPlanes];
-        xq_split(xq_fixed(xq_bf16_to_f32(q_bf16[i]), xq_fx_bits(planes) - out.e), planes, g);
+        xq_split(xq_quant_clamp(xq_bf16_to_f32(q_bf16[i]), out.e, planes), planes, g);
         for (int p = 0; p < planes; ++p) out.d[(size_t)p * D + i] = (int8_t)g[p];
     }
     return out;
@@ -207,6 +219,35 @@ std::vector<uint16_t> xq_attend_row(const XqQPlanes& q, const XqKv& kv, const st
         if (out_f32) (*out_f32)[dd] = o;
     }
     return out;
+}
+
+// Shared-KV verify minimum-row dispatch gate (used by Qwen4Engine::launch_qsa_shared_verify and CPU tests).
+// Only XQ-I8 (int64 P'.V accumulation) is mathematically M-invariant across M=1..16, so only Int8Xq allows
+// M=1 by default; INT4 / Manifold / k8v4 / BF16 require M >= 2 so M=1 stays on proven per-row kernels.
+enum class QsaSharedVerifyFormat : uint8_t {
+    Bf16 = 0,
+    Int8Xq = 1,
+    Int4 = 2,
+    Manifold = 3,
+    K8V4 = 4,
+};
+
+struct QsaSharedVerifyGate {
+    bool shared_kv_enabled = true;  // !XE_DISABLE_SHARED_KV_VERIFY && !XE_NO_QSA_SPARSE_XMX
+    bool xq_i8_enabled = true;      // !XE_DISABLE_3PLANE_INT8_ATTN
+    int min_m_override = 0;         // 0 = auto (1 for Int8Xq, 2 for all others); >= 1 overrides
+};
+
+inline constexpr int qsa_shared_verify_min_m(QsaSharedVerifyFormat fmt, int min_m_override = 0) noexcept {
+    if (min_m_override >= 1) return min_m_override;
+    return (fmt == QsaSharedVerifyFormat::Int8Xq) ? 1 : 2;
+}
+
+inline constexpr bool qsa_shared_verify_allows(QsaSharedVerifyFormat fmt, int n, int max_batch,
+                                               const QsaSharedVerifyGate& gate) noexcept {
+    if (!gate.shared_kv_enabled || n < 1 || n > max_batch) return false;
+    if (fmt == QsaSharedVerifyFormat::Int8Xq && !gate.xq_i8_enabled) return false;
+    return n >= qsa_shared_verify_min_m(fmt, gate.min_m_override);
 }
 
 }  // namespace xe2::core

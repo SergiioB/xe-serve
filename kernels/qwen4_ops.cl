@@ -18556,7 +18556,7 @@ kernel void qwen4_i8_gemm_s8s8_32x32(
 //   qwen4_qsa_xq_i8_finalize  grid (Hq, M)                   local 256  exact split sum -> BF16 attention output
 // Pass 1/2 work-group = 32 SGs = 8 GQA heads (head_base passes when Hq / Hkv > 8, e.g. gqa = 12) x 4. For Q.K an SG
 // owns (16-token sub-tile, D-half); for P'.V it owns a 64-dim D-quarter. One step = 32 tokens = 2 union tiles.
-// SLM 54.5 KiB. Rollback: XE_DISABLE_3PLANE_INT8_ATTN / XE_DISABLE_SHARED_KV_VERIFY (src/qwen4_model.cpp).
+// SLM 55,680 B (.ze_info on bmg_g21/bmg_g31). Rollback: XE_DISABLE_3PLANE_INT8_ATTN / XE_DISABLE_SHARED_KV_VERIFY (src/qwen4_model.cpp).
 // =====================================================================================================================
 #ifndef QWEN4_OPS_DECODE128_ONLY
 #define XQ_FX_BITS 22
