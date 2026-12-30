@@ -2,6 +2,25 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "pr:630",
+      "source": "pr",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "perf(tests): RAM-aware cpu_suites jobs, fast linker, -pipe, and --changed",
+      "branch": "compute/cpu-suites-ram-jobs-shared-obj",
+      "pr": 630,
+      "url": "https://github.com/SergiioB/xe-serve/pull/630",
+      "sha": "4a7c606228d5a67bf4084a15cfaccccf17457e51",
+      "areas": [
+        "tests/test_cpu_suites_runner.py"
+      ],
+      "commits": 0,
+      "note": "PR #630 opened",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T17:31:45Z",
+      "expires_at": "2026-12-30T17:33:45Z"
+    },
+    {
       "key": "branch:compute/ci-cache-and-docs-skip",
       "source": "commit",
       "agent": "@SergiioB",
