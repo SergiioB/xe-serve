@@ -2,55 +2,34 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:perf/moonshot-c16-beat-bline-batching",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "fix(swarm): gate adaptive M32 swarm and adaptive interleave opt-in (default OFF)",
-      "branch": "perf/moonshot-c16-beat-bline-batching",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/43c12d66e297ce8830da029537465e84bb0ef140",
-      "sha": "43c12d66e297ce8830da029537465e84bb0ef140",
-      "areas": [
-        "src/qwen4_interleave_policy.hpp",
-        "src/qwen4_swarm_scheduler.hpp",
-        "tests/test_c16_swarm_batching_cpu.cpp"
-      ],
-      "commits": 3,
-      "note": "Pushed 3 commit(s) to perf/moonshot-c16-beat-bline-batching",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T08:11:43Z",
-      "expires_at": "2026-12-30T08:13:43Z"
-    },
-    {
       "key": "branch:main",
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "perf(l0,sampler): zero-wait L0 events & 64B Coupled Gumbel-Max GPU sampler (124x-341x) (#600)",
+      "topic": "perf(batch): C=16 batching fixes, 8-bank DFlash2 staging, zero-alloc SSE, O(1) reasoning (#605)",
       "branch": "main",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/9b76f623cb0d778b2048e0a38249f15d09d7b9f7",
-      "sha": "9b76f623cb0d778b2048e0a38249f15d09d7b9f7",
+      "url": "https://github.com/SergiioB/xe-serve/commit/461c20b625fbbfa32a49e1d98e041bf0b11685d0",
+      "sha": "461c20b625fbbfa32a49e1d98e041bf0b11685d0",
       "areas": [
-        "src/gemma4_model.cpp",
-        "src/gemma4_model.hpp",
-        "src/gpu_zero_wait_sampling.hpp",
-        "src/hy41_tp.hpp",
-        "src/l0_runtime.cpp",
-        "src/l0_runtime.hpp",
-        "src/muse_glimmer_model.cpp",
-        "src/nemotron_h_model.hpp",
+        "src/batched_spec_draft.hpp",
+        "src/dense_batch_scheduler.hpp",
+        "src/dense_scheduler_prefix_glue.hpp",
+        "src/http_server.cpp",
+        "src/http_sse.hpp",
         "src/qwen4_dflash2.cpp",
         "src/qwen4_dflash2.hpp",
-        "src/qwen4_ep_group.hpp",
-        "src/qwen4_model.cpp"
+        "src/qwen4_interleave_policy.hpp",
+        "src/qwen4_swarm_scheduler.hpp",
+        "src/tokenizer.cpp",
+        "src/tokenizer.hpp",
+        "tests/test_c16_swarm_batching_cpu.cpp"
       ],
       "commits": 1,
       "note": "Pushed 1 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T08:10:51Z",
-      "expires_at": "2026-12-30T08:12:51Z"
+      "updated_at": "2026-12-30T08:24:33Z",
+      "expires_at": "2026-12-30T08:26:33Z"
     }
   ]
 }
