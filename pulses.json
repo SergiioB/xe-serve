@@ -2,15 +2,15 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:fix/e2e-audit-router-minicpm",
+      "key": "branch:main",
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "Harden Router Mode and MiniCPM-o-5.5 after live B70 E2E audit",
-      "branch": "fix/e2e-audit-router-minicpm",
+      "topic": "Harden Router Mode and MiniCPM-o-5.5 after live B70 E2E audit (#616)",
+      "branch": "main",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/c2bfdd86ecca0684654b71c826b175c651f28cad",
-      "sha": "c2bfdd86ecca0684654b71c826b175c651f28cad",
+      "url": "https://github.com/SergiioB/xe-serve/commit/e333ee430efce6c87aaf3f61ad67f4a9335ab298",
+      "sha": "e333ee430efce6c87aaf3f61ad67f4a9335ab298",
       "areas": [
         "src/http_server.cpp",
         "src/minicpmo55_model.cpp",
@@ -23,10 +23,10 @@
         "tests/test_router_cpu.cpp"
       ],
       "commits": 1,
-      "note": "Pushed 1 commit(s) to fix/e2e-audit-router-minicpm",
+      "note": "Pushed 1 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T10:56:39Z",
-      "expires_at": "2026-12-30T10:58:39Z"
+      "updated_at": "2026-12-30T11:16:07Z",
+      "expires_at": "2026-12-30T11:18:07Z"
     }
   ]
 }
