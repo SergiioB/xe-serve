@@ -12,6 +12,8 @@
 6. install.sh derives printed kernel counts dynamically from KERNEL_STEMS (no stale hardcoded counts).
 """
 import ast
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import os
 import re
 import shutil
@@ -90,21 +92,37 @@ if shutil.which("gcc"):
     for _stem, cl_file, opts, *_ in targets:
         defs = tuple(tok for tok in opts.split() if tok.startswith("-D"))
         cl_flags.setdefault(cl_file, set()).add(defs)
-    seen = {}
+    pp_tasks = []
     for cl_path in sorted((ROOT / "kernels").glob("*.cl")):
-        file_kernels = set()
         for defs in sorted(cl_flags.get(cl_path.name, {()})):
-            r = subprocess.run(["gcc", "-E", "-P", "-x", "c", *defs, str(cl_path)], capture_output=True, text=True)
-            if r.returncode != 0:
-                failures.append(f"gcc -E failed for kernels/{cl_path.name}: {r.stderr[-200:]}")
-                continue
-            for m in re.finditer(r"\b(?:__)?kernel\s+void\s+([A-Za-z_]\w*)\s*\(", r.stdout):
-                file_kernels.add(m.group(1))
-        for kn in sorted(file_kernels):
-            if kn in seen and seen[kn] != cl_path.name:
-                failures.append(f"duplicate preprocessed __kernel symbol {kn!r} in {seen[kn]} and {cl_path.name}")
+            pp_tasks.append((cl_path, defs))
+
+    def _run_pp(item):
+        cl_path, defs = item
+        r = subprocess.run(["gcc", "-E", "-P", "-x", "c", *defs, str(cl_path)], capture_output=True, text=True)
+        return cl_path.name, r.returncode, r.stdout, r.stderr
+
+    workers = min(len(pp_tasks), max(1, min(16, os.cpu_count() or 4))) if pp_tasks else 1
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pp_results = list(pool.map(_run_pp, pp_tasks))
+
+    by_file_kernels = {}
+    kern_rx = re.compile(r"\b(?:__)?kernel\s+void\s+([A-Za-z_]\w*)\s*\(")
+    for cl_name, rc, out, err in pp_results:
+        if rc != 0:
+            failures.append(f"gcc -E failed for kernels/{cl_name}: {err[-200:]}")
+            continue
+        kset = by_file_kernels.setdefault(cl_name, set())
+        for m in kern_rx.finditer(out):
+            kset.add(m.group(1))
+
+    seen = {}
+    for cl_name in sorted(by_file_kernels):
+        for kn in sorted(by_file_kernels[cl_name]):
+            if kn in seen and seen[kn] != cl_name:
+                failures.append(f"duplicate preprocessed __kernel symbol {kn!r} in {seen[kn]} and {cl_name}")
             else:
-                seen[kn] = cl_path.name
+                seen[kn] = cl_name
     unique_kernels = len(seen)
 
 # G7c: install.sh must not hardcode stale kernel counts in user-facing progress lines.
@@ -184,9 +202,7 @@ muse = (ROOT / "kernels/muse_glimmer_ops.cl").read_text()
 helpers = muse[muse.index("inline int mgx_tile_slot"):muse.index("inline uint mgx_tile_mask")]
 prefill = muse.split("void mgx_bf16_prefill_attn(", 1)[1]
 geometry = prefill[prefill.index("const int wg_pos_first"):prefill.index("const uint inv_rows")]
-with tempfile.TemporaryDirectory() as tmp:
-    probe = Path(tmp) / "muse_tiles"
-    source = "#include <algorithm>\nusing std::min;\n" + helpers + """
+source = "#include <algorithm>\nusing std::min;\n" + helpers + """
 int main() {
     const int ring_cap = 6144, swa_window = 2048, m_wg = 0, m0 = 0;
     for (int wg_rows : {8, 16}) {
@@ -207,9 +223,34 @@ int main() {
     }
 }
 """
-    subprocess.run(["g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
-                    "-x", "c++", "-", "-o", str(probe)], input=source, text=True, check=True)
-    if subprocess.run([str(probe)]).returncode:
+with tempfile.TemporaryDirectory() as tmp:
+    probe = Path(tmp) / "muse_tiles"
+    cached_probe = None
+    if os.environ.get("XE_AUDIT_NO_CACHE") != "1":
+        cache_base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "xe-serve" / "audit-static-v1" / "muse-tiles"
+        try:
+            cache_base.mkdir(parents=True, exist_ok=True)
+            ver = subprocess.run(["g++", "--version"], capture_output=True, text=True).stdout.strip()
+            key = hashlib.sha256((ver + "\0" + source).encode("utf-8")).hexdigest()[:24]
+            cand = cache_base / f"muse_tiles.{key}"
+            if cand.is_file():
+                cached_probe = cand
+            else:
+                subprocess.run(["g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+                                "-x", "c++", "-", "-o", str(probe)], input=source, text=True, check=True)
+                tmp_dst = cache_base / f"muse_tiles.{key}.{os.getpid()}.tmp"
+                shutil.copy2(probe, tmp_dst)
+                os.replace(tmp_dst, cand)
+                cached_probe = cand
+        except OSError:
+            cached_probe = None
+    if cached_probe is None:
+        subprocess.run(["g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+                        "-x", "c++", "-", "-o", str(probe)], input=source, text=True, check=True)
+        run_probe = probe
+    else:
+        run_probe = cached_probe
+    if subprocess.run([str(run_probe)]).returncode:
         failures.append("Muse SWA changed the first reduction tile or crossed the ring incorrectly")
 
 for f in sorted(set(failures)):

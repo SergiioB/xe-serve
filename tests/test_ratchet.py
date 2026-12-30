@@ -41,6 +41,9 @@ SRC_PATTERNS = {
     "ze_event_host_reset_calls": re.compile(r"\bzeEventHostReset\s*\("),
     "ze_queue_sync_calls": re.compile(r"\bzeCommandQueueSynchronize\s*\("),
 }
+SRC_COMBINED_RE = re.compile(
+    "|".join(f"(?P<{name}>{pat.pattern})" for name, pat in SRC_PATTERNS.items())
+)
 
 
 def strip_comments(text: str) -> str:
@@ -53,15 +56,20 @@ def measure_src_counts(src_dir: Path = SRC_DIR) -> dict[str, int]:
         if path.suffix not in SOURCE_SUFFIXES or not path.is_file():
             continue
         cleaned = strip_comments(path.read_text(encoding="utf-8", errors="ignore"))
-        for name, pat in SRC_PATTERNS.items():
-            counts[name] += len(pat.findall(cleaned))
+        for m in SRC_COMBINED_RE.finditer(cleaned):
+            counts[m.lastgroup] += 1
     return counts
 
 
 def find_unguarded_cl_doubles(kernels_dir: Path = KERNELS_DIR) -> list[str]:
     hits: list[str] = []
     for path in sorted(kernels_dir.glob("*.cl")):
-        cleaned = strip_comments(path.read_text(encoding="utf-8", errors="ignore"))
+        raw = path.read_text(encoding="utf-8", errors="ignore")
+        if "double" not in raw:
+            continue
+        cleaned = strip_comments(raw)
+        if "double" not in cleaned:
+            continue
         stack: list[str] = []
         for lineno, line in enumerate(cleaned.splitlines(), 1):
             stripped = line.strip()
