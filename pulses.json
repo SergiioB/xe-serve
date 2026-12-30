@@ -2,34 +2,28 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:643",
-      "source": "pr",
-      "agent": "@Danmoreng",
-      "author": "Danmoreng",
-      "topic": "MiniCPM-o 5.5 [4/6] Add optional on-device microphone captions with Cohere Nano and Silero",
-      "branch": "feat/minicpmo55-native-transcripts",
-      "pr": 643,
-      "url": "https://github.com/SergiioB/xe-serve/pull/643",
-      "sha": "3ac0c5db9fd299f376305964c6228f301a0dd23a",
+      "key": "branch:main",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "Merge pull request #540 from athenagaliotos-pixel/cascade-exl3-loader",
+      "branch": "main",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/79ca940569f4558d4e1d26c7545ca51d5c9e5b4c",
+      "sha": "79ca940569f4558d4e1d26c7545ca51d5c9e5b4c",
       "areas": [
-        "kernels/build_all.sh",
-        "kernels/minicpmo55_asr.h",
-        "kernels/minicpmo55_ops.cl",
-        "kernels/minicpmo55_voice.h",
-        "src/cohere_asr.cpp",
-        "src/cohere_asr.hpp",
-        "src/cohere_asr_config.hpp",
-        "src/cohere_asr_features.hpp",
-        "src/http_connection.hpp",
-        "src/http_server.cpp",
-        "src/http_server.hpp",
-        "src/microphone_captions.hpp"
+        "src/nemotron_h_config.hpp",
+        "src/nemotron_h_exl3.hpp",
+        "src/nemotron_h_layout.hpp",
+        "src/nemotron_h_model.cpp",
+        "tests/nemotron_h_ref_generate.cpp",
+        "tests/test_nemotron_h_exl3_cpu.cpp"
       ],
-      "commits": 0,
-      "note": "PR #643 synchronize",
+      "commits": 6,
+      "note": "Pushed 6 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T20:16:59Z",
-      "expires_at": "2026-12-30T20:18:59Z"
+      "updated_at": "2026-12-30T20:28:50Z",
+      "expires_at": "2026-12-30T20:30:50Z"
     }
   ]
 }
