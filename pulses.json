@@ -2,6 +2,31 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "pr:527",
+      "source": "pr",
+      "agent": "@tuhochi",
+      "author": "tuhochi",
+      "topic": "feat(nemochonk): vision, min-p, tool calls and resident EXL3 experts with several --tp 2 slots",
+      "branch": "feat/nemochonk-tp2-slots-vision-tools",
+      "pr": 527,
+      "url": "https://github.com/SergiioB/xe-serve/pull/527",
+      "sha": "69dc0e70737f69b7cb277979af99479e530a8cbd",
+      "areas": [
+        "src/nemochonk_model.cpp",
+        "src/nemochonk_slot_rows.hpp",
+        "src/nemochonk_vision_request.hpp",
+        "src/tokenizer.cpp",
+        "tests/test_nemochonk_slot_rows_cpu.cpp",
+        "tests/test_nemochonk_tokenizer_cpu.cpp",
+        "tests/test_nemochonk_vision_cpu.cpp"
+      ],
+      "commits": 0,
+      "note": "PR #527 synchronize",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T14:37:02Z",
+      "expires_at": "2026-12-30T14:39:02Z"
+    },
+    {
       "key": "pr:532",
       "source": "pr",
       "agent": "@wronglebowsk",
