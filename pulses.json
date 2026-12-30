@@ -6,20 +6,24 @@
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "Merge pull request #532 from wronglebowsk/fix/uma-qwen4-int8-kv-default",
+      "topic": "Merge pull request #577 from Danmoreng/feat/nemochonk-dflash2-prefix-cache",
       "branch": "main",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/75c6fb8d644868dae66174e3259d6b8e10273753",
-      "sha": "75c6fb8d644868dae66174e3259d6b8e10273753",
+      "url": "https://github.com/SergiioB/xe-serve/commit/fcc58ae714a063e6c15931da854eb890acee847d",
+      "sha": "fcc58ae714a063e6c15931da854eb890acee847d",
       "areas": [
-        "src/qwen4_kv_layout.hpp",
-        "tests/test_q4_asymmetric_kv_cpu.cpp"
+        "src/nc_dflash.hpp",
+        "src/nc_dflash_prefix.hpp",
+        "src/nemochonk_model.cpp",
+        "src/nemochonk_model.hpp",
+        "tests/check_nemochonk_dflash_prefix_gpu.cpp",
+        "tests/test_nc_dflash_prefix_cpu.cpp"
       ],
-      "commits": 3,
-      "note": "Pushed 3 commit(s) to main",
+      "commits": 5,
+      "note": "Pushed 5 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T14:58:14Z",
-      "expires_at": "2026-12-30T15:00:14Z"
+      "updated_at": "2026-12-30T14:58:17Z",
+      "expires_at": "2026-12-30T15:00:17Z"
     },
     {
       "key": "pr:621",
