@@ -2,34 +2,31 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:644",
-      "source": "pr",
-      "agent": "@Danmoreng",
-      "author": "Danmoreng",
-      "topic": "MiniCPM-o 5.5 [5/6] Pin and relay a resident realtime worker in router mode",
-      "branch": "feat/minicpmo55-router",
-      "pr": 644,
-      "url": "https://github.com/SergiioB/xe-serve/pull/644",
-      "sha": "0d8d5ecd816b4dbf5329ad49349cde82be6839da",
+      "key": "branch:main",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "Merge pull request #441 from antitux/feat/muse-adaptive-k-joint-admission",
+      "branch": "main",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/c15b873ca0e8622d87ba089c640e0e3dabdd963e",
+      "sha": "c15b873ca0e8622d87ba089c640e0e3dabdd963e",
       "areas": [
-        "kernels/build_all.sh",
-        "kernels/minicpmo55_asr.h",
-        "kernels/minicpmo55_ops.cl",
-        "kernels/minicpmo55_voice.h",
-        "src/cohere_asr.cpp",
-        "src/cohere_asr.hpp",
-        "src/cohere_asr_config.hpp",
-        "src/cohere_asr_features.hpp",
-        "src/http_connection.hpp",
-        "src/http_server.cpp",
-        "src/http_server.hpp",
-        "src/microphone_captions.hpp"
+        "src/muse_batch.hpp",
+        "src/muse_batch_state.hpp",
+        "src/muse_glimmer_model.cpp",
+        "src/muse_glimmer_model.hpp",
+        "src/muse_verify_cost.hpp",
+        "src/qwen4_adaptive_k.hpp",
+        "tests/test_muse_adaptive_k_cpu.cpp",
+        "tests/test_xe_release_bench.py",
+        "tools/xe_release_bench.py"
       ],
-      "commits": 0,
-      "note": "PR #644 opened",
+      "commits": 13,
+      "note": "Pushed 13 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T19:12:02Z",
-      "expires_at": "2026-12-30T19:14:02Z"
+      "updated_at": "2026-12-30T19:34:47Z",
+      "expires_at": "2026-12-30T19:36:47Z"
     }
   ]
 }
