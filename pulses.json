@@ -6,19 +6,30 @@
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "fix(billboard): expire stale live pulses using snapshot age",
+      "topic": "fix: v0.21 launch P0 fixes (#575, #536, #199, #535) (#584)",
       "branch": "main",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/6f04ba5ff2d11ad2eebb11d0253baafe6c0b8878",
-      "sha": "6f04ba5ff2d11ad2eebb11d0253baafe6c0b8878",
+      "url": "https://github.com/SergiioB/xe-serve/commit/aaca1f79029bc299f12608d3661c342375baaa44",
+      "sha": "aaca1f79029bc299f12608d3661c342375baaa44",
       "areas": [
-        "site/billboard/app.js"
+        "src/glm5_next_model.hpp",
+        "src/lineage_prefix_cache.hpp",
+        "src/muse_batch.hpp",
+        "src/nemotron_h_model.hpp",
+        "src/qwen4_model.cpp",
+        "src/qwen4_model.hpp",
+        "src/qwen4_pp_split.hpp",
+        "src/qwen4_tp_vram_plan.hpp",
+        "src/sampling_params.hpp",
+        "tests/test_glm5_topk_mla_cpu.cpp",
+        "tests/test_lineage_prefix_cache_cpu.cpp",
+        "tests/test_v021_p0_fixes_cpu.cpp"
       ],
       "commits": 1,
       "note": "Pushed 1 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T07:47:55Z",
-      "expires_at": "2026-12-30T07:49:55Z"
+      "updated_at": "2026-12-30T07:48:15Z",
+      "expires_at": "2026-12-30T07:50:15Z"
     }
   ]
 }
