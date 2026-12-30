@@ -20523,9 +20523,9 @@ void Qwen4Engine::enable_dflash_taps(const std::vector<int>& target_layer_ids) {
     if (dflash_taps_ != nullptr) throw std::runtime_error("DFlash taps are already enabled");
     // Step graphs recorded before this call hold no tap copies: refuse rather than replay them.
     bool recorded = !graph_step_.empty() || !graph_offload_replay_.empty();
-    for (auto& s : graph_m1_) for (auto& b : s) for (auto* cl : b) recorded = recorded || (cl != nullptr);
-    for (auto& s : graph_verify_) for (auto& m : s) for (auto& b : m) for (auto* cl : b) recorded = recorded || (cl != nullptr);
-    for (auto& s : graph_verify_tree_) for (auto& m : s) for (auto& b : m) for (auto* cl : b) recorded = recorded || (cl != nullptr);
+    for (auto& s : graph_m1_) for (auto& b : s) for (auto& t : b) for (ze_command_list_handle_t cl : t) recorded = recorded || (cl != nullptr);
+    for (auto& s : graph_verify_) for (auto& m : s) for (auto& b : m) for (ze_command_list_handle_t cl : b) recorded = recorded || (cl != nullptr);
+    for (auto& s : graph_verify_tree_) for (auto& m : s) for (auto& b : m) for (ze_command_list_handle_t cl : b) recorded = recorded || (cl != nullptr);
     if (recorded) throw std::runtime_error("enable_dflash_taps must run before the first forward (step graphs already recorded)");
     std::vector<int> slot((size_t)cfg_.num_layers, -1);
     for (size_t j = 0; j < target_layer_ids.size(); ++j) {

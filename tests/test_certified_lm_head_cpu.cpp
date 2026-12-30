@@ -708,6 +708,37 @@ int main() {
         }
     }
 
+    // ------------------------------------------------------------------ 8. 4D graph handle array scan
+    {
+        // graph_m1_[kGraphSlots][6][2][65] must be scanned across all four dimensions without
+        // decaying the innermost [65] C array to a non-null pointer.
+        struct GraphHandle {};
+        using Handle = GraphHandle*;
+        constexpr int kSlots = 32;
+        const Handle graph_m1[kSlots][6][2][65]{};
+        auto any_recorded = [](const auto& graph) {
+            bool recorded = false;
+            for (const auto& s : graph)
+                for (const auto& b : s)
+                    for (const auto& t : b)
+                        for (Handle cl : t) recorded = recorded || (cl != nullptr);
+            return recorded;
+        };
+        check(!any_recorded(graph_m1), "4D graph_m1_ scan: zero-initialized array reports not recorded");
+        static GraphHandle leaf{};
+        for (int s : {0, kSlots - 1}) {
+            for (int b : {0, 5}) {
+                for (int t = 0; t < 2; ++t) {
+                    for (int m : {0, 64}) {
+                        Handle graph[kSlots][6][2][65]{};
+                        graph[s][b][t][m] = &leaf;
+                        check(any_recorded(graph), "4D graph_m1_ scan: any non-null leaf reports recorded");
+                    }
+                }
+            }
+        }
+    }
+
     std::printf("test_certified_lm_head_cpu: %s (%d passed, %d failed; noncert steps=%d, fallback steps=%d)\n",
                 g_fail ? "FAILED" : "OK", g_pass, g_fail, tested_noncert, tested_fallback);
     return g_fail ? 1 : 0;
