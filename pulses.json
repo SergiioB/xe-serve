@@ -2,51 +2,23 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:perf/moonshot-m1-m2-zero-wait-sampler",
+      "key": "branch:perf/moonshot-c16-beat-bline-batching",
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
       "topic": "chore(qwen4): compact Qwen4TPGroup declarations within G6 header budget",
-      "branch": "perf/moonshot-m1-m2-zero-wait-sampler",
+      "branch": "perf/moonshot-c16-beat-bline-batching",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/927d0f5d098b9a40f21e570d9baa7f8a48744856",
-      "sha": "927d0f5d098b9a40f21e570d9baa7f8a48744856",
+      "url": "https://github.com/SergiioB/xe-serve/commit/5a3dfbfacca342b110068fcba96779438c95a01f",
+      "sha": "5a3dfbfacca342b110068fcba96779438c95a01f",
       "areas": [
         "src/qwen4_model.hpp"
       ],
       "commits": 4,
-      "note": "Pushed 4 commit(s) to perf/moonshot-m1-m2-zero-wait-sampler",
+      "note": "Pushed 4 commit(s) to perf/moonshot-c16-beat-bline-batching",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T07:55:15Z",
-      "expires_at": "2026-12-30T07:57:15Z"
-    },
-    {
-      "key": "branch:main",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "perf(kroq): M6 fused KroQ RMSNorm+Linear, SiLU-Mul+Linear, and H128Out-safe dispatch (#604)",
-      "branch": "main",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/982cb03d3db02509a06a10c28f56448f73d548a8",
-      "sha": "982cb03d3db02509a06a10c28f56448f73d548a8",
-      "areas": [
-        "kernels/build_all.sh",
-        "kernels/xefitq_v4_decode.cl",
-        "kernels/xefitq_v4_moe.cl",
-        "src/qwen4_model.cpp",
-        "src/xefitq_v4_dispatch.hpp",
-        "src/xefitq_v4_moe_dispatch.hpp",
-        "src/xefitq_v4_prefill_dispatch.hpp",
-        "tests/bench_kroq_m6_gpu.cpp",
-        "tests/test_kroq_m6_cpu.cpp",
-        "tests/test_xefitq_v4_cpu.cpp"
-      ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to main",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T07:54:40Z",
-      "expires_at": "2026-12-30T07:56:40Z"
+      "updated_at": "2026-12-30T07:58:51Z",
+      "expires_at": "2026-12-30T08:00:51Z"
     }
   ]
 }
