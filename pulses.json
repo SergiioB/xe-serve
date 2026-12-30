@@ -2,63 +2,23 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:compute/scripts-xe-exec-and-check-pr",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "fix(scripts): align xe-exec GPU locks, add multi-GPU & disk guard, RAM-aware check-pr jobs",
-      "branch": "compute/scripts-xe-exec-and-check-pr",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/71ef20ca28a4c36dfb5b7f1718d932835b091688",
-      "sha": "71ef20ca28a4c36dfb5b7f1718d932835b091688",
-      "areas": [
-        "tests/test_xe_exec_and_check_pr.py",
-        "scripts/check-pr.sh",
-        "scripts/xe-exec"
-      ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to compute/scripts-xe-exec-and-check-pr",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:32:32Z",
-      "expires_at": "2026-12-30T17:34:32Z"
-    },
-    {
-      "key": "branch:compute/billboard-workflow-throttle",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "perf(ci): slow idle billboard cron to hourly and cancel superseded build bursts",
-      "branch": "compute/billboard-workflow-throttle",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/070dc5e86546d9c12f95ec9b180769c5207006d1",
-      "sha": "070dc5e86546d9c12f95ec9b180769c5207006d1",
-      "areas": [
-        ".github/workflows/active-billboard.yml"
-      ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to compute/billboard-workflow-throttle",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:32:20Z",
-      "expires_at": "2026-12-30T17:34:20Z"
-    },
-    {
-      "key": "pr:630",
+      "key": "pr:631",
       "source": "pr",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "perf(tests): RAM-aware cpu_suites jobs, fast linker, -pipe, and --changed",
-      "branch": "compute/cpu-suites-ram-jobs-shared-obj",
-      "pr": 630,
-      "url": "https://github.com/SergiioB/xe-serve/pull/630",
-      "sha": "4a7c606228d5a67bf4084a15cfaccccf17457e51",
+      "topic": "ci: cache the Windows MSVC build with ccache",
+      "branch": "ci/windows-ccache",
+      "pr": 631,
+      "url": "https://github.com/SergiioB/xe-serve/pull/631",
+      "sha": "9cb456f651f3535756f9b6539188930b4c56155d",
       "areas": [
-        "tests/test_cpu_suites_runner.py"
+        ".github/workflows/ci.yml"
       ],
       "commits": 0,
-      "note": "PR #630 opened",
+      "note": "PR #631 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:31:45Z",
-      "expires_at": "2026-12-30T17:33:45Z"
+      "updated_at": "2026-12-30T17:34:55Z",
+      "expires_at": "2026-12-30T17:36:55Z"
     }
   ]
 }
