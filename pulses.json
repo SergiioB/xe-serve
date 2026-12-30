@@ -2,6 +2,25 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "pr:632",
+      "source": "pr",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "ci: run ASan and TSan as parallel matrix jobs and save Linux ccache on main only",
+      "branch": "ci/split-sanitizers-main-cache",
+      "pr": 632,
+      "url": "https://github.com/SergiioB/xe-serve/pull/632",
+      "sha": "f2a5e771fe67b600f0118586240a5ea97c139288",
+      "areas": [
+        ".github/workflows/ci.yml"
+      ],
+      "commits": 0,
+      "note": "PR #632 opened",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T17:37:22Z",
+      "expires_at": "2026-12-30T17:39:22Z"
+    },
+    {
       "key": "branch:compute/cpu-suites-ram-jobs-shared-obj",
       "source": "commit",
       "agent": "@SergiioB",
@@ -19,25 +38,6 @@
       "ttl_seconds": 120,
       "updated_at": "2026-12-30T17:35:29Z",
       "expires_at": "2026-12-30T17:37:29Z"
-    },
-    {
-      "key": "pr:631",
-      "source": "pr",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "ci: cache the Windows MSVC build with ccache",
-      "branch": "ci/windows-ccache",
-      "pr": 631,
-      "url": "https://github.com/SergiioB/xe-serve/pull/631",
-      "sha": "9cb456f651f3535756f9b6539188930b4c56155d",
-      "areas": [
-        ".github/workflows/ci.yml"
-      ],
-      "commits": 0,
-      "note": "PR #631 opened",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:34:55Z",
-      "expires_at": "2026-12-30T17:36:55Z"
     }
   ]
 }
