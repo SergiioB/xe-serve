@@ -307,6 +307,8 @@ int main() {
     named.accept(close_and_comma);
     feed(named, R"("path":"b"})");
     assert(!named.active() && allowed(named, end));
+    feed(named, "[TOOL_CALLS]edit", true);
+    assert(allowed(named, args) && !allowed(named, byte_base + 'o')); // "editor" is declared but not selected.
 
     // A named choice without a matching declaration cannot start unconstrained.
     opt.tool_choice_name = "missing";

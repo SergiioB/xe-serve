@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <tuple>
 
 static void test_qwen_tool_calls() {
     std::unordered_map<std::string, ToolParamSchema> tools;
@@ -329,6 +330,87 @@ static void test_qwen_nested_quote_and_missing_closer() {
     }
 }
 
+static void test_tool_allowlist() {
+    const std::unordered_map<std::string, ToolParamSchema> tools{{"read", {}}};
+    const std::string dsml(kDsml);
+    const auto frame = [&](ToolFormat format, const std::string& name) -> std::string {
+        switch (format) {
+            case ToolFormat::Qwen: return "<tool_call><function=" + name + "></function></tool_call>";
+            case ToolFormat::Gemma: return "<|tool_call>call:" + name + "{}<tool_call|>";
+            case ToolFormat::GemmaLegacy: return "<|call>call:" + name + "{}<call|>";
+            case ToolFormat::Glm: return "<tool_call>" + name + "</tool_call>";
+            case ToolFormat::Hy41: return "<tool_call:opensource>" + name + "</tool_call:opensource>";
+            case ToolFormat::DeepSeekDsml:
+                return "<" + dsml + " calls><" + dsml + " invoke name=\"" + name + "\"></" +
+                       dsml + " invoke></" + dsml + " calls>";
+            case ToolFormat::MistralV15: return "[TOOL_CALLS]" + name + "[ARGS]{}";
+            case ToolFormat::MuseAtem:
+                return "<atem:function_calls><atem:invoke name=\"" + name + "\"></atem:invoke></atem:function_calls>";
+        }
+        std::abort();
+    };
+    for (auto format : {ToolFormat::Glm, ToolFormat::Hy41, ToolFormat::DeepSeekDsml, ToolFormat::MuseAtem,
+                        ToolFormat::Qwen, ToolFormat::Gemma, ToolFormat::GemmaLegacy, ToolFormat::MistralV15}) {
+        for (const std::string name : {"read", "reader"}) {
+            const auto input = frame(format, name);
+            for (size_t split = 0; split <= input.size(); ++split) {
+                ToolCallStreamParser parser(tools, format);
+                parser.stream_calls(true);
+                int calls = 0;
+                for (auto part : {parser.push(input.substr(0, split)), parser.push(input.substr(split)), parser.finish()}) {
+                    for (const auto& event : part.events)
+                        assert(event.kind == ToolStreamEvent::Text || event.call.name == "read");
+                    for (const auto& call : part.calls) {
+                        assert(call.name == "read" && call.index == calls);
+                        ++calls;
+                    }
+                }
+                assert(calls == (name == "read" ? 1 : 0));
+            }
+        }
+        // A later call cannot switch to another declared tool under a named choice.
+        const std::unordered_map<std::string, ToolParamSchema> both{{"read", {}}, {"reader", {}}};
+        ToolCallStreamParser named(both, format, "read");
+        named.stream_calls(true);
+        const auto first = named.push(frame(format, "read"));
+        assert(first.calls.size() == 1 && first.calls[0].name == "read");
+        for (char ch : frame(format, "reader")) {
+            auto piece = named.push(std::string(1, ch));
+            assert(piece.calls.empty());
+            for (const auto& event : piece.events) assert(event.kind == ToolStreamEvent::Text);
+        }
+        assert(named.finish().calls.empty() && named.invalid_call());
+
+        ToolCallStreamParser siblings(tools, format);
+        const auto mixed = siblings.push(frame(format, "read") + frame(format, "reader") + frame(format, "read"));
+        assert(mixed.calls.size() == 2 && mixed.calls[0].index == 0 && mixed.calls[1].index == 1);
+    }
+    for (const auto& [format, opener, control] : std::vector<std::tuple<ToolFormat, std::string, std::string>>{
+             {ToolFormat::Qwen, "<tool_call>", "</tool_call>"},
+             {ToolFormat::Gemma, "<|tool_call>", "<tool_call|>"},
+             {ToolFormat::GemmaLegacy, "<|call>", "<call|>"},
+             {ToolFormat::Glm, "<tool_call>", "<arg_key>"},
+             {ToolFormat::Hy41, "<tool_call:opensource>", "<arg_value:opensource>"},
+             {ToolFormat::MistralV15, "[TOOL_CALLS]", "[ARGS]"},
+             {ToolFormat::MistralV15, "[TOOL_CALLS]", "[CALL_ID]"}}) {
+        ToolCallStreamParser active(tools, format), idle(tools, format);
+        assert(active.accept_control(opener));
+        assert(active.accept_control(control)); // Stop filter still holds the opener.
+        assert(!idle.accept_control(control));
+        assert(idle.push(control).content == control);
+        ToolCallStreamParser forced(tools, format);
+        forced.push(opener);
+        assert(forced.accept_control(control));
+    }
+    // A final ATEM invoke can also be recovered at EOF without the outer closing tag.
+    ToolCallStreamParser muse(tools, ToolFormat::MuseAtem);
+    muse.push(R"(<atem:function_calls><atem:invoke name="other.read"></atem:invoke>)");
+    assert(muse.finish().calls.empty());
+    ToolCallStreamParser alias(tools, ToolFormat::MuseAtem);
+    const auto normalized = alias.push(frame(ToolFormat::MuseAtem, "functions.read"));
+    assert(normalized.calls.size() == 1 && normalized.calls.front().name == "read");
+}
+
 static void test_mistral_tool_calls() {
     const std::unordered_map<std::string, ToolParamSchema> tools{{"edit", {}}, {"read", {}}};
     const std::string args = R"({"edits":[{"oldText":"a","newText":"\"} [TOOL_CALLS] \\"}],"path":"demo"})";
@@ -367,6 +449,7 @@ int main(int argc, char** argv) {
     test_qwen_nested_control_markup();
     test_qwen_literal_markup_fallback();
     test_qwen_nested_quote_and_missing_closer();
+    test_tool_allowlist();
     test_mistral_tool_calls();
     namespace fs = std::filesystem;
     const auto dir = fs::temp_directory_path() / ("xe-inspect-" + std::to_string(getpid()));

@@ -2100,6 +2100,8 @@ MistralToolConstraint::MistralToolConstraint(const Tokenizer& tok, std::shared_p
     for (const auto& tool : chat_tools.arr) {
         const auto& fn = tool.at("function");
         const auto& name = fn.at("name").str;
+        // A named choice also applies to subsequent calls in the same response.
+        if (opt.tool_choice_mode == "function" && name != opt.tool_choice_name) continue;
         const auto ids = tok.encode(name, false, false);
         if (ids.empty() || tok.decode(ids, true) != name || name.find('[') != std::string::npos)
             throw std::invalid_argument("Mistral tool name cannot be represented unambiguously");
