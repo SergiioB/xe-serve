@@ -6,19 +6,19 @@
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "Merge pull request #632 from SergiioB/ci/split-sanitizers-main-cache",
+      "topic": "Merge pull request #626 from SergiioB/compute/kernels-shared-worktree-cache",
       "branch": "main",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/0d112e02373aae11d08c5fd8156bd48de753ce02",
-      "sha": "0d112e02373aae11d08c5fd8156bd48de753ce02",
+      "url": "https://github.com/SergiioB/xe-serve/commit/231612084f3e37338f8099a7519b553bbc3affd7",
+      "sha": "231612084f3e37338f8099a7519b553bbc3affd7",
       "areas": [
-        ".github/workflows/ci.yml"
+        "kernels/build_all.sh"
       ],
-      "commits": 3,
-      "note": "Pushed 3 commit(s) to main",
+      "commits": 2,
+      "note": "Pushed 2 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:44:39Z",
-      "expires_at": "2026-12-30T17:46:39Z"
+      "updated_at": "2026-12-30T17:44:44Z",
+      "expires_at": "2026-12-30T17:46:44Z"
     },
     {
       "key": "pr:634",
