@@ -2,33 +2,49 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
-// Shared tensor-parallel collective geometry and TP4 readiness guards.
+// Shared tensor-parallel collective geometry, 64B-coalesced mailbox/ring sizing,
+// and arbitrary N = 1..8 odd-GPU / heterogeneous-VRAM partitioning (#436).
 //
-// Every Qwen4 TP rank exchanges its partial through a double-buffered peer recv slab
-// (`2 * tp * slot_stride` elements) and, on the non-P2P path, a write-combined Host-USM
-// recv slab plus per-rank flag lines (64 slots x 128 B). The kernels already sum in exact
-// ascending rank order 0..tp-1 for arbitrary tp; this header owns the one host-side sizing
-// calculation so TP1/TP2 and the TP4 path cannot drift apart, and names the features that
-// still run only on TP1/TP2 so CLI validation can fail closed instead of mis-sharding.
+// Every TP rank exchanges partials either through a double-buffered 64B-aligned
+// posted-P2P / Host-USM mailbox (`kernels/xe_p2p_mailbox.cl`) or legacy recv slab
+// (`2 * tp * slot_stride` elements). The kernels sum in exact ascending rank order
+// 0..tp-1 (or exact-associative INT32 ring) for arbitrary tp in 1..8, guaranteeing
+// 0 ULP parity independent of arrival order.
 //
-// No GPU needed. Tested by tests/test_tp_collective_cpu.cpp.
+// No GPU needed. Tested by tests/test_tp_collective_cpu.cpp and
+// tests/test_ngpu_mailbox_and_uneven_tp_cpu.cpp.
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace xe2 {
 
-// Qwen4 --tp supports exactly these sizes (the same set device_topology.hpp selects).
-inline constexpr bool tp_size_supported(int tp) noexcept { return tp == 1 || tp == 2 || tp == 4; }
+inline constexpr int kMaxTpRanks = 8;
+
+// Tensor-parallel ranks support any N in 1..8 (including odd counts 3, 5, 6, 7).
+inline constexpr bool tp_size_supported(int tp) noexcept { return tp >= 1 && tp <= kMaxTpRanks; }
 
 // Host-USM flag layout shared with qwen4_tp_barrier_host / q4_tp_host_signal_and_wait:
 //   h_flags[((rank * 64) + slot_id) * 32]
 inline constexpr int kTpHFlagsPerRank = 64;
 inline constexpr int kTpHFlagStrideU32 = 32;
 inline constexpr int kTpHFlagBytes = 128; // one cache line per flag slot
+
+// 64B-coalesced posted-P2P / Host-USM mailbox alignment invariants (Issue #107 immune).
+inline constexpr int kTpMailboxCachelineBytes = 64;
+inline constexpr int kTpMailboxVecBytes = 16; // sizeof(uint4)
+inline constexpr int kTpMailboxU4PerCacheline = kTpMailboxCachelineBytes / kTpMailboxVecBytes; // 4
+inline constexpr int kTpMailboxBf16PerCacheline = kTpMailboxCachelineBytes / 2;               // 32
+inline constexpr int kTpMailboxI32PerCacheline = kTpMailboxCachelineBytes / 4;                // 16
+inline constexpr int kTpMailboxFlagStrideU32 = 32;                                            // 128 B isolated line
+inline constexpr int kTpMailboxEpochBytes = 256; // [0]=epoch, [16]=push_cnt, [32]=done_cnt
 
 struct TpCollectiveLayout {
     int tp = 1;
@@ -53,7 +69,7 @@ struct TpCollectiveLayout {
 inline TpCollectiveLayout tp_collective_layout(int tp, int64_t slot_stride_elems, int64_t max_batch,
                                                 int64_t hc_dim_elems) {
     if (!tp_size_supported(tp)) {
-        throw std::invalid_argument("Fail-closed: --tp must be 1, 2 or 4 (got " + std::to_string(tp) + ")");
+        throw std::invalid_argument("Fail-closed: --tp must be in 1..8 (got " + std::to_string(tp) + ")");
     }
     if (slot_stride_elems < 0 || max_batch < 0 || hc_dim_elems < 0) {
         throw std::invalid_argument("Fail-closed: TP collective dimensions must be non-negative");
@@ -81,9 +97,343 @@ inline TpCollectiveLayout tp_collective_layout(int tp, int64_t slot_stride_elems
     return lay;
 }
 
+// 64B-aligned mailbox and INT32 ring buffer geometry matching kernels/xe_p2p_mailbox.cl.
+struct TpMailboxLayout {
+    int tp = 1;
+    int max_batch = 0;
+    int hidden_size = 0;
+    int row_stride_u4 = 0;       // exact multiple of 4 uint4s (64 B)
+    int slot_stride_u4 = 0;      // max_batch * row_stride_u4 (multiple of 4 uint4s)
+    int64_t mailbox_u4 = 0;      // 2 * tp * slot_stride_u4
+    int64_t mailbox_bytes = 0;   // mailbox_u4 * 16
+    int flag_stride_u32 = kTpMailboxFlagStrideU32;
+    int64_t flag_bytes = 0;      // tp * flag_stride_u32 * 4
+    int64_t epoch_bytes = kTpMailboxEpochBytes;
+    int ring_max_chunk_elems = 0;
+    int ring_max_chunk_u4 = 0;   // exact multiple of 4 uint4s (64 B)
+    int64_t ring_mailbox_bytes = 0; // 2 * ring_max_chunk_u4 * 16
+
+    bool valid() const noexcept {
+        return tp_size_supported(tp) && max_batch >= 0 && hidden_size >= 0 &&
+               (row_stride_u4 % kTpMailboxU4PerCacheline == 0) &&
+               (slot_stride_u4 % kTpMailboxU4PerCacheline == 0) &&
+               (ring_max_chunk_u4 % kTpMailboxU4PerCacheline == 0) &&
+               ((mailbox_bytes % kTpMailboxCachelineBytes) == 0) &&
+               ((ring_mailbox_bytes % kTpMailboxCachelineBytes) == 0) &&
+               mailbox_u4 == 2LL * (int64_t)tp * (int64_t)slot_stride_u4 &&
+               mailbox_bytes == mailbox_u4 * kTpMailboxVecBytes &&
+               flag_bytes == (int64_t)tp * (int64_t)flag_stride_u32 * 4LL &&
+               ring_mailbox_bytes == 2LL * (int64_t)ring_max_chunk_u4 * kTpMailboxVecBytes;
+    }
+};
+
+inline TpMailboxLayout tp_mailbox_layout(int tp, int max_batch, int hidden_size,
+                                         int ring_total_i32_elems = 0) {
+    if (!tp_size_supported(tp)) {
+        throw std::invalid_argument("Fail-closed: mailbox --tp must be in 1..8 (got " + std::to_string(tp) + ")");
+    }
+    if (max_batch < 0 || hidden_size < 0 || ring_total_i32_elems < 0) {
+        throw std::invalid_argument("Fail-closed: mailbox dimensions must be non-negative");
+    }
+    TpMailboxLayout lay;
+    lay.tp = tp;
+    lay.max_batch = max_batch;
+    lay.hidden_size = hidden_size;
+    lay.row_stride_u4 = ((hidden_size + kTpMailboxBf16PerCacheline - 1) / kTpMailboxBf16PerCacheline) *
+                        kTpMailboxU4PerCacheline;
+    const int64_t slot_u4_64 = (int64_t)max_batch * (int64_t)lay.row_stride_u4;
+    if (slot_u4_64 > std::numeric_limits<int>::max()) {
+        throw std::invalid_argument("Fail-closed: mailbox slot_stride_u4 exceeds int32");
+    }
+    lay.slot_stride_u4 = (int)slot_u4_64;
+    lay.mailbox_u4 = 2LL * (int64_t)tp * slot_u4_64;
+    lay.mailbox_bytes = lay.mailbox_u4 * kTpMailboxVecBytes;
+    lay.flag_bytes = (int64_t)tp * (int64_t)lay.flag_stride_u32 * 4LL;
+    const int ring_elems = ring_total_i32_elems > 0 ? ring_total_i32_elems : (max_batch * hidden_size);
+    lay.ring_max_chunk_elems = (ring_elems + tp - 1) / tp;
+    lay.ring_max_chunk_u4 =
+        ((lay.ring_max_chunk_elems + kTpMailboxI32PerCacheline - 1) / kTpMailboxI32PerCacheline) *
+        kTpMailboxU4PerCacheline;
+    lay.ring_mailbox_bytes = 2LL * (int64_t)lay.ring_max_chunk_u4 * kTpMailboxVecBytes;
+    return lay;
+}
+
+struct TpPartitionRange {
+    int start = 0;
+    int count = 0;
+    int end() const noexcept { return start + count; }
+};
+
+// Exact balanced partition of `total` items across `n` ranks (base + 1 for first `total % n` ranks).
+// Used for ring chunks, uneven head splits (e.g. 16 -> 6/5/5 on N=3), and homogeneous EP/PP.
+inline std::vector<TpPartitionRange> tp_partition_balanced(int total, int n) {
+    if (n <= 0) throw std::invalid_argument("Fail-closed: partition rank count must be positive");
+    if (total < 0) throw std::invalid_argument("Fail-closed: partition total must be non-negative");
+    std::vector<TpPartitionRange> out((size_t)n);
+    const int base = total / n;
+    const int rem = total % n;
+    int cur = 0;
+    for (int r = 0; r < n; ++r) {
+        const int cnt = base + (r < rem ? 1 : 0);
+        out[(size_t)r] = {cur, cnt};
+        cur += cnt;
+    }
+    return out;
+}
+
+inline TpPartitionRange tp_ring_chunk_range(int total_elems, int tp, int chunk_idx) {
+    if (!tp_size_supported(tp) || chunk_idx < 0 || chunk_idx >= tp || total_elems < 0) {
+        throw std::invalid_argument("Fail-closed: invalid ring chunk parameters");
+    }
+    const int base = total_elems / tp;
+    const int rem = total_elems % tp;
+    const int start = chunk_idx * base + std::min(chunk_idx, rem);
+    const int count = base + (chunk_idx < rem ? 1 : 0);
+    return {start, count};
+}
+
+// Largest-remainder (Hamilton) weighted partition preserving exact sum == total and `align` granularity.
+inline std::vector<TpPartitionRange> tp_partition_weighted(int total, const std::vector<double>& weights,
+                                                           int align = 1) {
+    const int n = (int)weights.size();
+    if (n <= 0) throw std::invalid_argument("Fail-closed: weighted partition requires at least 1 rank");
+    if (total < 0 || align <= 0) throw std::invalid_argument("Fail-closed: invalid total or align");
+    if (total == 0) return std::vector<TpPartitionRange>((size_t)n, {0, 0});
+    const int eff_align = (total % align == 0) ? align : 1;
+    const int units = total / eff_align;
+
+    double sum_w = 0.0;
+    for (double w : weights) {
+        if (!std::isfinite(w) || w < 0.0) {
+            throw std::invalid_argument("Fail-closed: partition weights must be finite and non-negative");
+        }
+        sum_w += w;
+    }
+    if (sum_w <= 0.0) {
+        auto u = tp_partition_balanced(units, n);
+        for (auto& r : u) {
+            r.start *= eff_align;
+            r.count *= eff_align;
+        }
+        return u;
+    }
+
+    std::vector<int> counts((size_t)n, 0);
+    std::vector<double> frac((size_t)n, 0.0);
+    int assigned = 0;
+    for (int i = 0; i < n; ++i) {
+        const double exact = (double)units * (weights[(size_t)i] / sum_w);
+        counts[(size_t)i] = (int)std::floor(exact);
+        frac[(size_t)i] = exact - (double)counts[(size_t)i];
+        assigned += counts[(size_t)i];
+    }
+    int rem = units - assigned;
+    std::vector<int> order((size_t)n);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        if (frac[(size_t)a] != frac[(size_t)b]) return frac[(size_t)a] > frac[(size_t)b];
+        if (weights[(size_t)a] != weights[(size_t)b]) return weights[(size_t)a] > weights[(size_t)b];
+        return a < b;
+    });
+    for (int k = 0; k < rem; ++k) counts[(size_t)order[(size_t)(k % n)]]++;
+
+    // Ensure every positive-weight rank receives at least 1 unit when units >= positive ranks.
+    int n_pos = 0;
+    for (double w : weights) if (w > 0.0) ++n_pos;
+    if (units >= n_pos) {
+        for (int i = 0; i < n; ++i) {
+            if (weights[(size_t)i] > 0.0 && counts[(size_t)i] == 0) {
+                int donor = -1;
+                for (int j = 0; j < n; ++j) {
+                    if (counts[(size_t)j] > 1 && (donor < 0 || counts[(size_t)j] > counts[(size_t)donor])) {
+                        donor = j;
+                    }
+                }
+                if (donor >= 0) {
+                    counts[(size_t)donor]--;
+                    counts[(size_t)i]++;
+                }
+            }
+        }
+    }
+
+    std::vector<TpPartitionRange> out((size_t)n);
+    int cur = 0;
+    for (int i = 0; i < n; ++i) {
+        const int c = counts[(size_t)i] * eff_align;
+        out[(size_t)i] = {cur, c};
+        cur += c;
+    }
+    return out;
+}
+
+struct TpDeviceSpec {
+    int device_index = 0;
+    uint64_t vram_bytes = 0;
+    double bandwidth_gbps = 0.0;
+};
+
+enum class KvShardPolicy : int {
+    Sharded = 0,
+    Replicated = 1,
+};
+
+struct TpModelDims {
+    int n_q_heads = 0;
+    int n_kv_heads = 0;
+    int n_gdn_v_heads = 0;
+    int ffn_intermediate = 0;
+    int ffn_align = 128;
+    int n_experts = 0;
+    int n_layers = 0;
+};
+
+struct TpRankShard {
+    int rank = 0;
+    int device_index = 0;
+    TpPartitionRange q_heads;
+    TpPartitionRange kv_heads;
+    TpPartitionRange gdn_v_heads;
+    TpPartitionRange ffn_cols;
+    TpPartitionRange experts;
+    TpPartitionRange layers;
+};
+
+struct TpShardPlan {
+    int world_size = 1;
+    KvShardPolicy kv_policy = KvShardPolicy::Sharded;
+    bool heterogeneous_vram = false;
+    bool uneven_heads = false;
+    std::vector<TpRankShard> ranks;
+
+    bool valid(const TpModelDims& dims) const noexcept {
+        if (!tp_size_supported(world_size) || (int)ranks.size() != world_size) return false;
+        auto check_contiguous = [&](auto getter, int expected_total) -> bool {
+            int cur = 0;
+            for (int r = 0; r < world_size; ++r) {
+                const TpPartitionRange rg = getter(ranks[(size_t)r]);
+                if (rg.count < 0 || rg.start != cur) return false;
+                cur = rg.end();
+            }
+            return cur == expected_total;
+        };
+        if (!check_contiguous([](const TpRankShard& s) { return s.q_heads; }, dims.n_q_heads)) return false;
+        if (!check_contiguous([](const TpRankShard& s) { return s.gdn_v_heads; }, dims.n_gdn_v_heads)) return false;
+        if (!check_contiguous([](const TpRankShard& s) { return s.ffn_cols; }, dims.ffn_intermediate)) return false;
+        if (!check_contiguous([](const TpRankShard& s) { return s.experts; }, dims.n_experts)) return false;
+        if (!check_contiguous([](const TpRankShard& s) { return s.layers; }, dims.n_layers)) return false;
+        if (kv_policy == KvShardPolicy::Replicated) {
+            for (const auto& s : ranks) {
+                if (s.kv_heads.start != 0 || s.kv_heads.count != dims.n_kv_heads) return false;
+            }
+        } else {
+            if (!check_contiguous([](const TpRankShard& s) { return s.kv_heads; }, dims.n_kv_heads)) return false;
+        }
+        return true;
+    }
+};
+
+// Plan balanced or BW/VRAM-weighted shards for N = 1..8 GPUs (homogeneous, odd-count, or heterogeneous).
+inline TpShardPlan tp_plan_shards(const TpModelDims& dims, const std::vector<TpDeviceSpec>& devices,
+                                  bool allow_weighted_tp = false) {
+    const int n = (int)devices.size();
+    if (!tp_size_supported(n)) {
+        throw std::invalid_argument("Fail-closed: shard plan world_size must be in 1..8 (got " + std::to_string(n) + ")");
+    }
+    if (dims.n_q_heads < 0 || dims.n_kv_heads < 0 || dims.n_gdn_v_heads < 0 ||
+        dims.ffn_intermediate < 0 || dims.n_experts < 0 || dims.n_layers < 0 || dims.ffn_align <= 0) {
+        throw std::invalid_argument("Fail-closed: model dimensions must be non-negative");
+    }
+    if (dims.n_q_heads > 0 && dims.n_q_heads < n) {
+        throw std::invalid_argument("Fail-closed: n_q_heads (" + std::to_string(dims.n_q_heads) +
+                                    ") < world_size (" + std::to_string(n) + ")");
+    }
+
+    uint64_t min_vram = std::numeric_limits<uint64_t>::max();
+    uint64_t max_vram = 0;
+    bool all_vram_known = true;
+    bool all_bw_known = true;
+    double total_vram = 0.0;
+    double total_bw = 0.0;
+    for (const auto& d : devices) {
+        if (d.vram_bytes == 0) all_vram_known = false;
+        if (d.bandwidth_gbps <= 0.0) all_bw_known = false;
+        min_vram = std::min(min_vram, d.vram_bytes);
+        max_vram = std::max(max_vram, d.vram_bytes);
+        total_vram += (double)d.vram_bytes;
+        total_bw += d.bandwidth_gbps;
+    }
+
+    TpShardPlan plan;
+    plan.world_size = n;
+    plan.heterogeneous_vram = all_vram_known && min_vram > 0 && ((double)max_vram > (double)min_vram * 1.15);
+
+    std::vector<double> hw_weights((size_t)n, 1.0);
+    if (all_vram_known && total_vram > 0.0) {
+        for (int i = 0; i < n; ++i) {
+            const double v_frac = (double)devices[(size_t)i].vram_bytes / total_vram;
+            if (all_bw_known && total_bw > 0.0) {
+                const double bw_frac = devices[(size_t)i].bandwidth_gbps / total_bw;
+                hw_weights[(size_t)i] = 0.65 * v_frac + 0.35 * bw_frac;
+            } else {
+                hw_weights[(size_t)i] = v_frac;
+            }
+        }
+    }
+
+    const bool use_weighted_tp = allow_weighted_tp && plan.heterogeneous_vram;
+    const auto q_parts = use_weighted_tp ? tp_partition_weighted(dims.n_q_heads, hw_weights, 1)
+                                         : tp_partition_balanced(dims.n_q_heads, n);
+    const auto gdn_parts = use_weighted_tp ? tp_partition_weighted(dims.n_gdn_v_heads, hw_weights, 1)
+                                           : tp_partition_balanced(dims.n_gdn_v_heads, n);
+    const auto ffn_parts = use_weighted_tp ? tp_partition_weighted(dims.ffn_intermediate, hw_weights, dims.ffn_align)
+                                           : tp_partition_weighted(dims.ffn_intermediate,
+                                                                   std::vector<double>((size_t)n, 1.0), dims.ffn_align);
+    const auto exp_parts = plan.heterogeneous_vram ? tp_partition_weighted(dims.n_experts, hw_weights, 1)
+                                                   : tp_partition_balanced(dims.n_experts, n);
+    const auto layer_parts = plan.heterogeneous_vram ? tp_partition_weighted(dims.n_layers, hw_weights, 1)
+                                                     : tp_partition_balanced(dims.n_layers, n);
+
+    plan.uneven_heads = false;
+    if (n > 1) {
+        for (int r = 1; r < n; ++r) {
+            if (q_parts[(size_t)r].count != q_parts[0].count ||
+                gdn_parts[(size_t)r].count != gdn_parts[0].count) {
+                plan.uneven_heads = true;
+                break;
+            }
+        }
+    }
+
+    // Replicate KV whenever Hkv < N, Hkv % N != 0, or uneven Q heads split a GQA KV group across ranks.
+    const bool can_shard_kv = (dims.n_kv_heads == 0) ||
+                              (dims.n_kv_heads >= n && (dims.n_kv_heads % n == 0) &&
+                               !plan.uneven_heads && !use_weighted_tp &&
+                               (dims.n_q_heads == 0 || (dims.n_q_heads % dims.n_kv_heads == 0)));
+    plan.kv_policy = (dims.n_kv_heads > 0 && !can_shard_kv) ? KvShardPolicy::Replicated : KvShardPolicy::Sharded;
+    const auto kv_parts = (plan.kv_policy == KvShardPolicy::Sharded)
+                              ? tp_partition_balanced(dims.n_kv_heads, n)
+                              : std::vector<TpPartitionRange>((size_t)n, {0, dims.n_kv_heads});
+
+    plan.ranks.resize((size_t)n);
+    for (int r = 0; r < n; ++r) {
+        plan.ranks[(size_t)r] = TpRankShard{
+            r,
+            devices[(size_t)r].device_index,
+            q_parts[(size_t)r],
+            kv_parts[(size_t)r],
+            gdn_parts[(size_t)r],
+            ffn_parts[(size_t)r],
+            exp_parts[(size_t)r],
+            layer_parts[(size_t)r],
+        };
+    }
+    return plan;
+}
+
 // Features whose host/kernel paths are still TP1/TP2-only. The Qwen4 core BF16/INT8
 // checkpoint path (decode, verify, prefill, chunked prefill, multi-slot serve) uses the
-// generic N-rank peer-store / ascending-rank sum kernels and stays available on --tp 4.
+// generic N-rank peer-store / ascending-rank sum kernels and stays available on --tp 3..8.
 enum class TpFeature : int {
     PrefillInt8Collectives,
     OverlappedPrefillPipeline,

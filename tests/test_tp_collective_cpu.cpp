@@ -35,9 +35,11 @@ static bool throws_with(Fn&& fn, const char* needle) {
 int main() {
     using namespace xe2;
 
-    // Supported topology sizes match device_topology.hpp and Qwen4's head-divisibility contract.
-    CHECK(tp_size_supported(1) && tp_size_supported(2) && tp_size_supported(4), "TP1/2/4 supported");
-    CHECK(!tp_size_supported(0) && !tp_size_supported(3) && !tp_size_supported(8), "other TP sizes rejected");
+    // Supported topology sizes cover any N in 1..8 (including odd counts 3, 5, 6, 7).
+    for (int tp = 1; tp <= 8; ++tp) {
+        CHECK(tp_size_supported(tp), "TP%d supported", tp);
+    }
+    CHECK(!tp_size_supported(0) && !tp_size_supported(-1) && !tp_size_supported(9), "out-of-range TP sizes rejected");
 
     // TP2 layout reproduces the historical hand-computed sizes byte for byte (no TP2 regression).
     {
@@ -53,21 +55,23 @@ int main() {
         CHECK(lay.ag_host_bytes == 2LL * 4096 * hc * 2, "TP2 ag host bytes");
     }
 
-    // TP4 scales linearly with rank count and keeps the double-buffer epoch factor.
-    {
+    // Odd TP3 and TP4..TP8 scale linearly with rank count and keep the double-buffer epoch factor.
+    for (int tp : {3, 4, 5, 6, 7, 8}) {
         const int64_t slot = 2048LL * 2048LL;
-        const auto lay = tp_collective_layout(4, slot, 2048, 4LL * 2048LL);
-        CHECK(lay.valid(), "TP4 layout valid");
-        CHECK(lay.recv_elems == 8 * slot, "TP4 recv elems = 2 epochs * 4 ranks * slot");
-        CHECK(lay.recv_host_bytes == 8 * slot * 2, "TP4 recv host bytes");
-        CHECK(lay.device_flag_words == 4, "TP4 device flag words");
-        CHECK(lay.host_flags_bytes == 4LL * 64 * 128, "TP4 host flag bytes");
-        CHECK(lay.ag_host_bytes == 2LL * 2048 * (4 * 2048) * 2, "TP4 ag host bytes");
+        const auto lay = tp_collective_layout(tp, slot, 2048, 4LL * 2048LL);
+        CHECK(lay.valid(), "TP%d layout valid", tp);
+        CHECK(lay.recv_elems == 2LL * tp * slot, "TP%d recv elems = 2 epochs * %d ranks * slot", tp, tp);
+        CHECK(lay.recv_host_bytes == 2LL * tp * slot * 2, "TP%d recv host bytes", tp);
+        CHECK(lay.device_flag_words == tp, "TP%d device flag words", tp);
+        CHECK(lay.host_flags_bytes == (int64_t)tp * 64 * 128, "TP%d host flag bytes", tp);
+        CHECK(lay.ag_host_bytes == 2LL * 2048 * (4 * 2048) * 2, "TP%d ag host bytes", tp);
     }
 
     // Invalid dimensions fail closed; huge sizes report overflow instead of wrapping.
-    CHECK(throws_with([] { (void)tp_collective_layout(3, 1, 1, 1); }, "--tp must be 1, 2 or 4"),
-          "TP3 layout rejected");
+    CHECK(throws_with([] { (void)tp_collective_layout(0, 1, 1, 1); }, "--tp must be in 1..8"),
+          "TP0 layout rejected");
+    CHECK(throws_with([] { (void)tp_collective_layout(9, 1, 1, 1); }, "--tp must be in 1..8"),
+          "TP9 layout rejected");
     CHECK(throws_with([] { (void)tp_collective_layout(2, -1, 1, 1); }, "non-negative"),
           "negative slot rejected");
     CHECK(throws_with([] { (void)tp_collective_layout(2, std::numeric_limits<int64_t>::max(), 1, 1); }, "overflow"),

@@ -1405,28 +1405,15 @@ struct Exl3MoeLoadPipe {
         return std::max(1, (int)std::min(hw ? hw : 4u, 8u));
     }
     explicit Exl3MoeLoadPipe(L0Runtime& rt) : l0(rt), workers(default_threads()) {
-        ze_event_pool_desc_t pd{};
-        pd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
-        pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
-        pd.count = 2;
-        if (zeEventPoolCreate(l0.context_, &pd, 1, &l0.device_, &pool) == ZE_RESULT_SUCCESS) {
-            for (int i = 0; i < 2; ++i) {
-                ze_event_desc_t ed{};
-                ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
-                ed.index = (uint32_t)i;
-                ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
-                ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
-                zeEventCreate(pool, &ed, &banks[i].ev);
-            }
-        }
+        l0.create_host_event_pair(pool, banks[0].ev, banks[1].ev);
     }
     void wait_bank(int idx) {
         Bank& b = banks[idx];
         if (!b.in_flight) return;
         const auto t0 = std::chrono::steady_clock::now();
         if (b.ev) {
-            ze_check(zeEventHostSynchronize(b.ev, UINT64_MAX), "Exl3MoeLoadPipe wait");
-            ze_check(zeEventHostReset(b.ev), "Exl3MoeLoadPipe reset");
+            l0.event_host_sync(b.ev);
+            l0.event_host_reset(b.ev);
         } else {
             l0.sync();
         }
@@ -1485,10 +1472,7 @@ struct Exl3MoeLoadPipe {
         bool drained = true;
         try { drain(); } catch (...) { drained = false; }
         if (drained) { free_bank(banks[0]); free_bank(banks[1]); }
-        for (int i = 0; i < 2; ++i) {
-            if (banks[i].ev) zeEventDestroy(banks[i].ev);
-        }
-        if (pool) zeEventPoolDestroy(pool);
+        l0.destroy_host_event_pair(pool, banks[0].ev, banks[1].ev);
     }
 };
 
@@ -7333,7 +7317,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     step_decode_rows_ = max_decode_batch_;
     if (!tp_size_supported(tp_size_)) {
         throw std::runtime_error("Fail-closed: --tp " + std::to_string(tp_size_) +
-                                 " is unsupported: supported sizes are 1, 2 and 4");
+                                 " is unsupported: supported sizes are 1..8");
     }
     if (tp_size_ < 1 || tp_rank_ < 0 || tp_rank_ >= tp_size_ ||
         (cfg_.gdn_num_k_heads % tp_size_) != 0 || (cfg_.gdn_num_v_heads % tp_size_) != 0 ||
@@ -23439,7 +23423,7 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
     : tp_size_((int)device_indices.size()), max_seq_(max_seq), max_decode_batch_(std::clamp(max_decode_batch, 8, 32)) {
     if (tp_size_ < 1) throw std::runtime_error("Qwen4TPGroup requires >= 1 device");
     if (!tp_size_supported(tp_size_)) {
-        throw std::runtime_error("Fail-closed: Qwen4TPGroup supports --tp 1, 2 or 4 (got " + std::to_string(tp_size_) + ")");
+        throw std::runtime_error("Fail-closed: Qwen4TPGroup supports --tp 1..8 (got " + std::to_string(tp_size_) + ")");
     }
     try {
         l0s_.resize(tp_size_);
@@ -23548,28 +23532,15 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
                 int cur = 0;
                 double wait_ms = 0.0;
                 explicit BankPair(L0Runtime& rt) : l0(rt) {
-                    ze_event_pool_desc_t pd{};
-                    pd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
-                    pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
-                    pd.count = 2;
-                    if (zeEventPoolCreate(l0.context_, &pd, 1, &l0.device_, &pool) == ZE_RESULT_SUCCESS) {
-                        for (int i = 0; i < 2; ++i) {
-                            ze_event_desc_t ed{};
-                            ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
-                            ed.index = (uint32_t)i;
-                            ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
-                            ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
-                            zeEventCreate(pool, &ed, &banks[i].ev);
-                        }
-                    }
+                    l0.create_host_event_pair(pool, banks[0].ev, banks[1].ev);
                 }
                 void wait_bank(int idx) {
                     auto& b = banks[idx];
                     if (!b.in_flight) return;
                     const auto t0 = std::chrono::steady_clock::now();
                     if (b.ev) {
-                        ze_check(zeEventHostSynchronize(b.ev, UINT64_MAX), "tp2_dual wait");
-                        ze_check(zeEventHostReset(b.ev), "tp2_dual reset");
+                        l0.event_host_sync(b.ev);
+                        l0.event_host_reset(b.ev);
                     } else {
                         l0.sync();
                     }
@@ -23607,8 +23578,7 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
                 ~BankPair() noexcept {
                     bool ok = true; try { drain(); } catch (...) { ok = false; }
                     if (ok) { free_bank(banks[0]); free_bank(banks[1]); }
-                    for (int i = 0; i < 2; ++i) if (banks[i].ev) zeEventDestroy(banks[i].ev);
-                    if (pool) zeEventPoolDestroy(pool);
+                    l0.destroy_host_event_pair(pool, banks[0].ev, banks[1].ev);
                 }
             } bp1(*l0s_[1]);
 
