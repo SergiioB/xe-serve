@@ -2,6 +2,25 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "branch:compute/cpu-suites-ram-jobs-shared-obj",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "perf(tests): RAM-aware cpu_suites jobs, -pipe/-fuse-ld=lld, -Wuninitialized .o sharing, and --changed",
+      "branch": "compute/cpu-suites-ram-jobs-shared-obj",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/f5c1518ef0015f02611bfda90d3895b6b2c83915",
+      "sha": "f5c1518ef0015f02611bfda90d3895b6b2c83915",
+      "areas": [
+        "tests/test_cpu_suites_runner.py"
+      ],
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to compute/cpu-suites-ram-jobs-shared-obj",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T17:35:29Z",
+      "expires_at": "2026-12-30T17:37:29Z"
+    },
+    {
       "key": "pr:631",
       "source": "pr",
       "agent": "@SergiioB",
