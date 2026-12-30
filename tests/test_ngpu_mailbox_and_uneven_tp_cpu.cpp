@@ -669,6 +669,49 @@ void test_vector_alignment_and_ring_safety() {
     }
 }
 
+void test_q4_fuse_tp_ar_gate() {
+    using namespace xe2;
+
+    // 4-argument default call: active 64B mailbox must disable fuse_ar so enqueue_tp_allreduce
+    // runs the 64B mailbox on every TP layer; disabling mailbox (XE_DISABLE_P2P_MAILBOX=1)
+    // must restore legacy fuse_ar verbatim.
+    CHECK(!q4_should_fuse_tp_ar(/*p2p=*/true, /*has_hc_i8=*/true, /*no_fused_env=*/false, /*mbox_enabled=*/true),
+          "P2P default with mbox_enabled=true disables fuse_ar so 64B mailbox runs on every layer");
+    CHECK(q4_should_fuse_tp_ar(/*p2p=*/true, /*has_hc_i8=*/true, /*no_fused_env=*/false, /*mbox_enabled=*/false),
+          "P2P rollback with mbox_enabled=false (XE_DISABLE_P2P_MAILBOX=1) restores legacy fuse_ar");
+    CHECK(!q4_should_fuse_tp_ar(/*p2p=*/true, /*has_hc_i8=*/true, /*no_fused_env=*/true, /*mbox_enabled=*/false),
+          "XE_NO_TP_FUSED_AR=1 still disables fuse_ar when mailbox is disabled");
+    CHECK(!q4_should_fuse_tp_ar(/*p2p=*/true, /*has_hc_i8=*/false, /*no_fused_env=*/false, /*mbox_enabled=*/false),
+          "non-INT8 HC disables fuse_ar even when mailbox is disabled");
+
+    // Exhaustive M=1..16 sweep across P2P and Host-USM (single-slot & multi-slot).
+    for (int tp : {2, 4}) {
+        for (int M : {1, 2, 4, 8, 16}) {
+            CHECK(!q4_should_fuse_tp_ar(true, true, false, /*mbox_enabled=*/true, tp, M, 16, true, false, true),
+                  "P2P single-slot M=%d tp=%d: mbox_enabled=true disables fuse_ar", M, tp);
+            CHECK(q4_should_fuse_tp_ar(true, true, false, /*mbox_enabled=*/false, tp, M, 16, true, false, true),
+                  "P2P single-slot M=%d tp=%d: mbox_enabled=false restores fuse_ar", M, tp);
+            CHECK(!q4_should_fuse_tp_ar(true, true, false, /*mbox_enabled=*/true, tp, M, 16, true, false, false),
+                  "P2P multi-slot M=%d tp=%d: mbox_enabled=true disables fuse_ar_ms", M, tp);
+            CHECK(q4_should_fuse_tp_ar(true, true, false, /*mbox_enabled=*/false, tp, M, 16, true, false, false),
+                  "P2P multi-slot M=%d tp=%d: mbox_enabled=false restores fuse_ar_ms", M, tp);
+            CHECK(!q4_should_fuse_tp_ar(false, true, false, /*mbox_enabled=*/true, tp, M, 16, true, false, true),
+                  "Host-USM single-slot M=%d tp=%d: mbox_enabled=true disables fuse_ar", M, tp);
+            CHECK(q4_should_fuse_tp_ar(false, true, false, /*mbox_enabled=*/false, tp, M, 16, true, false, true) == (M >= 2),
+                  "Host-USM single-slot M=%d tp=%d: mbox_enabled=false restores legacy M>=2 fuse_ar", M, tp);
+            CHECK(!q4_should_fuse_tp_ar(false, true, false, /*mbox_enabled=*/true, tp, M, 16, true, true, false),
+                  "Host-USM multi-slot M=%d tp=%d: mbox_enabled=true disables fuse_ar_ms", M, tp);
+            CHECK(q4_should_fuse_tp_ar(false, true, false, /*mbox_enabled=*/false, tp, M, 16, true, true, false),
+                  "Host-USM multi-slot M=%d tp=%d: mbox_enabled=false restores force_host_fused_ms", M, tp);
+        }
+    }
+    // Single-GPU tp_size=1 and out-of-range M > ar_max_m never fuse AR.
+    CHECK(!q4_should_fuse_tp_ar(true, true, false, false, /*tp_size=*/1, 1, 16, true, false, true),
+          "tp_size=1 never fuses AR");
+    CHECK(!q4_should_fuse_tp_ar(true, true, false, false, /*tp_size=*/2, 17, 16, true, false, true),
+          "M=17 > ar_max_m=16 never fuses AR");
+}
+
 }  // namespace
 
 int main() {
@@ -678,6 +721,7 @@ int main() {
     test_bf16_mailbox_0ulp_arrival_invariance();
     test_int32_ring_rs_ag_exactness();
     test_vector_alignment_and_ring_safety();
+    test_q4_fuse_tp_ar_gate();
 
     std::printf("[ngpu-mailbox-uneven-tp] %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

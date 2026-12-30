@@ -2,21 +2,24 @@
 // Copyright 2026 xe-serve contributors
 
 // Receipt-grade apples-to-apples N-GPU (default 2x B70) AllReduce benchmark comparing:
-//   (A) In-graph 64B-coalesced posted-P2P / Host-USM mailbox (`kernels/xe_p2p_mailbox.cl`:
-//       `xe_p2p_push_bf16_64b` + `xe_p2p_poll_reduce_bf16_n`, zero host sync per layer)
-//   (B) Host-barrier BCS / D2D peer copy + full ascending-rank deterministic BF16 reduction
-//       (`xe_p2p_reduce_bf16_n`, single sync_bcs() per rank + host barrier + reduce + sync)
-//   (C) Experimental INT32 Ring Reduce-Scatter + All-Gather (`xe_p2p_ring_rs_i32` +
-//       `xe_p2p_ring_ag_i32`, integer/fixed-point-only; NOT BF16 AllReduce)
+//   (A)        In-graph 64B-coalesced posted-P2P / Host-USM mailbox (`kernels/xe_p2p_mailbox.cl`:
+//              `xe_p2p_push_bf16_64b` + `xe_p2p_poll_reduce_bf16_n`, 48-layer closed graph, zero host sync)
+//   (B_graph)  In-graph `zeCommandListAppendMemoryCopy` + cross-device event + `xe_p2p_reduce_bf16_n`
+//              inside the same 48-layer closed command-list replay (zero per-layer host sync; isolates
+//              pure kernel/sync delta vs Arm A under identical launch-model conditions)
+//   (B_legacy) Host-barrier BCS / D2D peer copy + full ascending-rank deterministic BF16 reduction
+//              (`xe_p2p_reduce_bf16_n`, single sync_bcs() per rank + host barrier + reduce + sync)
+//   (C)        Experimental INT32 Ring Reduce-Scatter + All-Gather (`xe_p2p_ring_rs_i32` +
+//              `xe_p2p_ring_ag_i32`, integer/fixed-point-only; NOT BF16 AllReduce)
 //
 // Methodology:
-//   - Both Arm A and Arm B perform the EXACT same full AllReduce work (peer transfer +
+//   - Arm A, Arm B_graph, and Arm B_legacy perform the EXACT same full AllReduce work (peer transfer +
 //     synchronization + ascending-rank FP32->BF16 RNE reduction) into separate output buffers.
-//   - Discarded warmup on BOTH arms before timed interleaved AB/BA rounds.
+//   - Discarded warmup on ALL THREE arms before timed counterbalanced AB/BA rounds.
 //   - Default shape sweep: H in {2048, 4096, 5120, 8192} x M in {1, 4, 16}
 //     (override single shape with --M <m> and/or --H <h>).
-//   - Strict parity verification on EVERY shape and BOTH arms:
-//       ndiff == 0 AND max_abs_err == 0.0 against CPU golden oracle AND Arm A == Arm B,
+//   - Strict parity verification on EVERY shape and ALL THREE arms:
+//       ndiff == 0 AND max_abs_err == 0.0 against CPU golden oracle AND A == B_graph == B_legacy,
 //       plus d_err == 0 checked on EVERY mailbox round and EVERY ring iteration.
 //
 // Usage (DO NOT RUN while peer GPU jobs occupy /dev/dri/renderD*):
@@ -140,6 +143,7 @@ struct RankBuffers {
     void* d_src = nullptr;
     void* d_dst = nullptr;
     void* d_bcs_dst = nullptr;
+    void* d_bcs_graph_dst = nullptr;
     void* d_mbox = nullptr;
     void* d_flags = nullptr;
     void* d_push_ep = nullptr;
@@ -148,7 +152,7 @@ struct RankBuffers {
     void* d_peer_mboxes = nullptr;
     void* d_peer_flags = nullptr;
 
-    // BCS baseline staging buffer (peer copy destination).
+    // Double-buffered peer copy staging buffer (`2 * tp * max_bf16_bytes`, slot 0 for B_legacy, slots 0/1 for B_graph).
     void* d_bcs_peer = nullptr;
 
     // Experimental INT32 ring buffers.
@@ -169,6 +173,7 @@ struct RankBuffers {
         df(d_src);
         df(d_dst);
         df(d_bcs_dst);
+        df(d_bcs_graph_dst);
         df(d_mbox);
         df(d_flags);
         df(d_push_ep);
@@ -276,16 +281,20 @@ int main(int argc, char** argv) {
     std::printf("[bench-p2p-mailbox] tp=%d path=%s rounds=%d(AB/BA) graph_layers=%d bcs_ops=%d shapes=%zu\n",
                 tp, p2p_ok ? "posted-P2P-VRAM" : "Host-USM-WC", rounds, graph_layers, bcs_ops, shapes.size());
 
+    // Double-buffered cross-device event pool for Arm B_graph (2 slots x tp ranks, shared context).
+    L0Runtime::EventPoolHandle bgraph_events =
+        l0s[0]->create_event_pool(static_cast<uint32_t>(2 * tp), L0Runtime::EventScope::CrossDevice);
+
     void* shared_host_mbox = nullptr;
     void* shared_host_flags = nullptr;
     void* shared_host_bcs = nullptr;
     if (!p2p_ok) {
         shared_host_mbox = l0s[0]->alloc_host_wc(static_cast<size_t>(max_lay.mailbox_bytes), 64);
         shared_host_flags = l0s[0]->alloc_host_uncached(static_cast<size_t>(max_lay.flag_bytes), 64);
-        shared_host_bcs = l0s[0]->alloc_host_wc(static_cast<size_t>(tp) * max_bf16_bytes, 64);
+        shared_host_bcs = l0s[0]->alloc_host_wc(static_cast<size_t>(2 * tp) * max_bf16_bytes, 64);
         std::memset(shared_host_mbox, 0, static_cast<size_t>(max_lay.mailbox_bytes));
         std::memset(shared_host_flags, 0, static_cast<size_t>(max_lay.flag_bytes));
-        std::memset(shared_host_bcs, 0, static_cast<size_t>(tp) * max_bf16_bytes);
+        std::memset(shared_host_bcs, 0, static_cast<size_t>(2 * tp) * max_bf16_bytes);
     }
 
     std::vector<RankBuffers> rb(static_cast<size_t>(tp));
@@ -300,7 +309,8 @@ int main(int argc, char** argv) {
         b.k_rs = l0.get_kernel(b.mod, "xe_p2p_ring_rs_i32");
         b.k_ag = l0.get_kernel(b.mod, "xe_p2p_ring_ag_i32");
         const ze_kernel_indirect_access_flags_t ind =
-            ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE | ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST;
+            ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE | ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST |
+            ZE_KERNEL_INDIRECT_ACCESS_FLAG_SHARED;
         ze_check(zeKernelSetIndirectAccess(b.k_push, ind), "zeKernelSetIndirectAccess(xe_p2p_push_bf16_64b)");
         ze_check(zeKernelSetIndirectAccess(b.k_poll, ind), "zeKernelSetIndirectAccess(xe_p2p_poll_reduce_bf16_n)");
         ze_check(zeKernelSetIndirectAccess(b.k_reduce, ind), "zeKernelSetIndirectAccess(xe_p2p_reduce_bf16_n)");
@@ -308,6 +318,7 @@ int main(int argc, char** argv) {
         b.d_src = l0.alloc_device(max_bf16_bytes, 64);
         b.d_dst = l0.alloc_device(max_bf16_bytes, 64);
         b.d_bcs_dst = l0.alloc_device(max_bf16_bytes, 64);
+        b.d_bcs_graph_dst = l0.alloc_device(max_bf16_bytes, 64);
         b.d_mbox = l0.alloc_device_peer(static_cast<size_t>(max_lay.mailbox_bytes), 64);
         b.d_flags = l0.alloc_device_peer(static_cast<size_t>(max_lay.flag_bytes), 64);
         b.d_push_ep = l0.alloc_device(static_cast<size_t>(max_lay.epoch_bytes), 64);
@@ -315,7 +326,7 @@ int main(int argc, char** argv) {
         b.d_err = l0.alloc_device(64, 64);
         b.d_peer_mboxes = l0.alloc_device(static_cast<size_t>(tp) * sizeof(uint64_t), 64);
         b.d_peer_flags = l0.alloc_device(static_cast<size_t>(tp) * sizeof(uint64_t), 64);
-        b.d_bcs_peer = l0.alloc_device_peer(static_cast<size_t>(tp) * max_bf16_bytes, 64);
+        b.d_bcs_peer = l0.alloc_device_peer(static_cast<size_t>(2 * tp) * max_bf16_bytes, 64);
 
         b.d_i32_in = l0.alloc_device(max_i32_bytes, 64);
         b.d_i32_acc = l0.alloc_device(max_i32_bytes, 64);
@@ -325,7 +336,7 @@ int main(int argc, char** argv) {
         l0.sync();
     }
 
-    // Populate peer pointer tables once.
+    // Populate peer pointer tables and resident peer mailbox/ring slabs & flags (matching production setup_tp_mailbox).
     std::vector<uint64_t> mbox_ptrs(static_cast<size_t>(tp), 0u);
     std::vector<uint64_t> flag_ptrs(static_cast<size_t>(tp), 0u);
     for (int r = 0; r < tp; ++r) {
@@ -335,11 +346,29 @@ int main(int argc, char** argv) {
             reinterpret_cast<uint64_t>(p2p_ok ? rb[static_cast<size_t>(r)].d_flags : shared_host_flags);
     }
     for (int r = 0; r < tp; ++r) {
-        l0s[static_cast<size_t>(r)]->h2d(rb[static_cast<size_t>(r)].d_peer_mboxes, mbox_ptrs.data(),
-                                         mbox_ptrs.size() * sizeof(uint64_t));
-        l0s[static_cast<size_t>(r)]->h2d(rb[static_cast<size_t>(r)].d_peer_flags, flag_ptrs.data(),
-                                         flag_ptrs.size() * sizeof(uint64_t));
-        l0s[static_cast<size_t>(r)]->sync();
+        L0Runtime& l0 = *l0s[static_cast<size_t>(r)];
+        if (p2p_ok) {
+            for (int p = 0; p < tp; ++p) {
+                ze_check(zeContextMakeMemoryResident(l0.context_, l0.device_, rb[static_cast<size_t>(p)].d_mbox,
+                                                     static_cast<size_t>(max_lay.mailbox_bytes)),
+                         "zeContextMakeMemoryResident(tp_mbox)");
+                ze_check(zeContextMakeMemoryResident(l0.context_, l0.device_, rb[static_cast<size_t>(p)].d_flags,
+                                                     static_cast<size_t>(max_lay.flag_bytes)),
+                         "zeContextMakeMemoryResident(tp_mbox_flags)");
+            }
+            const int next_r = (r + 1) % tp;
+            ze_check(zeContextMakeMemoryResident(l0.context_, l0.device_, rb[static_cast<size_t>(next_r)].d_i32_mbox,
+                                                 static_cast<size_t>(max_lay.ring_mailbox_bytes)),
+                     "zeContextMakeMemoryResident(tp_i32_ring_mbox)");
+            ze_check(zeContextMakeMemoryResident(l0.context_, l0.device_, rb[static_cast<size_t>(next_r)].d_i32_flag,
+                                                 128u),
+                     "zeContextMakeMemoryResident(tp_i32_ring_flags)");
+        }
+        l0.h2d(rb[static_cast<size_t>(r)].d_peer_mboxes, mbox_ptrs.data(),
+               mbox_ptrs.size() * sizeof(uint64_t));
+        l0.h2d(rb[static_cast<size_t>(r)].d_peer_flags, flag_ptrs.data(),
+               flag_ptrs.size() * sizeof(uint64_t));
+        l0.sync();
     }
 
     auto read_all_errs = [&]() -> uint32_t {
@@ -352,7 +381,14 @@ int main(int argc, char** argv) {
         return mask;
     };
 
+    auto reset_bgraph_events = [&]() {
+        for (ze_event_handle_t ev : bgraph_events.events) {
+            l0s[0]->event_host_reset(ev);
+        }
+    };
+
     auto reset_sync_state = [&]() {
+        reset_bgraph_events();
         if (!p2p_ok) {
             std::memset(shared_host_flags, 0, static_cast<size_t>(max_lay.flag_bytes));
         }
@@ -380,9 +416,10 @@ int main(int argc, char** argv) {
 
     int total_failures = 0;
 
-    std::printf("\n%-6s %-6s %-9s | %-18s | %-18s | %-8s | %-12s\n",
-                "M", "H", "Bytes", "Mbox AR p50/p95", "BCS+Red p50/p95", "Speedup", "Parity/Err");
-    std::printf("-------------------------------------------------------------------------------------------\n");
+    std::printf("\n%-5s %-5s %-8s | %-17s | %-17s | %-17s | %-8s | %-8s | %-12s\n",
+                "M", "H", "Bytes", "A:Mbox p50/p95", "Bg:Graph p50/p95", "Bl:Legacy p50/p95",
+                "A vs Bg", "A vs Bl", "Parity/Err");
+    std::printf("---------------------------------------------------------------------------------------------------------------------------\n");
 
     for (const auto& sh : shapes) {
         const int M = sh.M;
@@ -405,6 +442,7 @@ int main(int argc, char** argv) {
                                              h_partials[static_cast<size_t>(r)].data(), bf16_bytes);
             l0s[static_cast<size_t>(r)]->memset_zero(rb[static_cast<size_t>(r)].d_dst, bf16_bytes);
             l0s[static_cast<size_t>(r)]->memset_zero(rb[static_cast<size_t>(r)].d_bcs_dst, bf16_bytes);
+            l0s[static_cast<size_t>(r)]->memset_zero(rb[static_cast<size_t>(r)].d_bcs_graph_dst, bf16_bytes);
             l0s[static_cast<size_t>(r)]->sync();
         }
         for (int i = 0; i < elems; ++i) {
@@ -434,6 +472,57 @@ int main(int argc, char** argv) {
             l0.end_record(graphs[static_cast<size_t>(r)]);
         }
 
+        // Record Arm B_graph (48-layer in-graph zeCommandListAppendMemoryCopy + cross-device event +
+        // xe_p2p_reduce_bf16_n inside the same closed command-list replay, zero per-layer host sync).
+        std::vector<ze_command_list_handle_t> b_graphs(static_cast<size_t>(tp), nullptr);
+        for (int r = 0; r < tp; ++r) {
+            L0Runtime& l0 = *l0s[static_cast<size_t>(r)];
+            auto& b = rb[static_cast<size_t>(r)];
+            b_graphs[static_cast<size_t>(r)] = l0.begin_record();
+            ze_command_list_handle_t cl = b_graphs[static_cast<size_t>(r)];
+            std::vector<ze_event_handle_t> peer_evs;
+            peer_evs.reserve(static_cast<size_t>(tp - 1));
+            for (int layer = 0; layer < graph_layers; ++layer) {
+                const int cur = layer & 1;
+                const int prev = cur ^ 1;
+                const size_t slot_off = static_cast<size_t>(cur) * static_cast<size_t>(tp) * bf16_bytes;
+                ze_event_handle_t my_ev = bgraph_events.at(static_cast<size_t>(cur * tp + r));
+                if (p2p_ok) {
+                    int copied = 0;
+                    const int n_peers = tp - 1;
+                    for (int dst = 0; dst < tp; ++dst) {
+                        if (dst == r) continue;
+                        ++copied;
+                        void* dst_ptr = static_cast<uint8_t*>(rb[static_cast<size_t>(dst)].d_bcs_peer) +
+                                        slot_off + static_cast<size_t>(r) * bf16_bytes;
+                        ze_event_handle_t sig = (copied == n_peers) ? my_ev : nullptr;
+                        ze_check(zeCommandListAppendMemoryCopy(cl, dst_ptr, b.d_src, bf16_bytes, sig, 0, nullptr),
+                                 "zeCommandListAppendMemoryCopy(arm_b_graph_p2p)");
+                    }
+                } else {
+                    void* dst_ptr = static_cast<uint8_t*>(shared_host_bcs) +
+                                    slot_off + static_cast<size_t>(r) * bf16_bytes;
+                    ze_check(zeCommandListAppendMemoryCopy(cl, dst_ptr, b.d_src, bf16_bytes, my_ev, 0, nullptr),
+                             "zeCommandListAppendMemoryCopy(arm_b_graph_host)");
+                }
+                peer_evs.clear();
+                for (int p = 0; p < tp; ++p) {
+                    if (p != r) peer_evs.push_back(bgraph_events.at(static_cast<size_t>(cur * tp + p)));
+                }
+                l0.ccs_wait_many(peer_evs.data(), static_cast<uint32_t>(peer_evs.size()));
+                if (layer > 0) {
+                    // In-order command lists guarantee all peers have passed layer-1's wait on prev slot before
+                    // signaling cur slot, so GPU-side event reset on prev slot is race-free.
+                    l0.event_reset_on(cl, bgraph_events.at(static_cast<size_t>(prev * tp + r)));
+                }
+                void* peer_slab = static_cast<uint8_t*>(p2p_ok ? b.d_bcs_peer : shared_host_bcs) + slot_off;
+                const int bcs_read_self = p2p_ok ? 0 : 1;
+                l0.launch(b.k_reduce, static_cast<uint32_t>(M), 1u, 1u, lsz, 1u, 1u,
+                          b.d_bcs_graph_dst, b.d_src, peer_slab, r, tp, H, elems, bcs_read_self);
+            }
+            l0.end_record(cl);
+        }
+
         auto run_arm_a_once = [&]() -> double {
             const auto t0 = std::chrono::steady_clock::now();
             std::vector<std::thread> th;
@@ -449,9 +538,26 @@ int main(int argc, char** argv) {
             return us / static_cast<double>(graph_layers);
         };
 
-        // Arm B: full AllReduce = batched peer BCS/D2D copy (1 sync per rank) + host barrier +
+        auto run_arm_b_graph_once = [&]() -> double {
+            const auto t0 = std::chrono::steady_clock::now();
+            std::vector<std::thread> th;
+            th.reserve(static_cast<size_t>(tp));
+            for (int r = 0; r < tp; ++r) {
+                th.emplace_back([&, r]() {
+                    l0s[static_cast<size_t>(r)]->submit_recorded_async(b_graphs[static_cast<size_t>(r)]);
+                    l0s[static_cast<size_t>(r)]->sync_queue();
+                });
+            }
+            for (auto& t : th) t.join();
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            // Reset the final active event slot outside the timed replay region before the next round.
+            reset_bgraph_events();
+            return us / static_cast<double>(graph_layers);
+        };
+
+        // Arm B_legacy: host-synced BCS/D2D peer copy (1 sync per rank) + host barrier +
         // ascending-rank deterministic BF16 reduction (`xe_p2p_reduce_bf16_n`) + sync.
-        auto run_arm_b_op = [&]() -> double {
+        auto run_arm_b_legacy_op = [&]() -> double {
             HostBarrier barrier(tp);
             const auto t0 = std::chrono::steady_clock::now();
             std::vector<std::thread> th;
@@ -495,31 +601,39 @@ int main(int argc, char** argv) {
             return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
         };
 
-        // Discarded warmups on BOTH arms before timed interleaved AB/BA rounds.
+        // Discarded warmups on ALL THREE arms before timed interleaved AB/BA rounds.
         (void)run_arm_a_once();
         const uint32_t warm_err = read_all_errs();
-        for (int w = 0; w < 3; ++w) (void)run_arm_b_op();
+        (void)run_arm_b_graph_once();
+        for (int w = 0; w < 3; ++w) (void)run_arm_b_legacy_op();
 
-        // Verify numerical parity (ndiff == 0 AND max_abs_err == 0.0) on BOTH arms and Arm A == Arm B.
+        // Verify numerical parity (ndiff == 0 AND max_abs_err == 0.0) on ALL THREE arms and cross-arm equality.
         int shape_diffs = 0;
         double shape_max_err = 0.0;
         for (int r = 0; r < tp; ++r) {
             std::vector<uint16_t> out_a(static_cast<size_t>(elems));
-            std::vector<uint16_t> out_b(static_cast<size_t>(elems));
+            std::vector<uint16_t> out_bg(static_cast<size_t>(elems));
+            std::vector<uint16_t> out_bl(static_cast<size_t>(elems));
             l0s[static_cast<size_t>(r)]->d2h(out_a.data(), rb[static_cast<size_t>(r)].d_dst, bf16_bytes);
-            l0s[static_cast<size_t>(r)]->d2h(out_b.data(), rb[static_cast<size_t>(r)].d_bcs_dst, bf16_bytes);
+            l0s[static_cast<size_t>(r)]->d2h(out_bg.data(), rb[static_cast<size_t>(r)].d_bcs_graph_dst, bf16_bytes);
+            l0s[static_cast<size_t>(r)]->d2h(out_bl.data(), rb[static_cast<size_t>(r)].d_bcs_dst, bf16_bytes);
             const auto pa = compare_bf16(out_a, h_golden);
-            const auto pb = compare_bf16(out_b, h_golden);
-            const auto pab = compare_bf16(out_a, out_b);
-            shape_diffs += pa.ndiff + pb.ndiff + pab.ndiff;
-            shape_max_err = std::max({shape_max_err, pa.max_abs_err, pb.max_abs_err, pab.max_abs_err});
+            const auto pbg = compare_bf16(out_bg, h_golden);
+            const auto pbl = compare_bf16(out_bl, h_golden);
+            const auto pabg = compare_bf16(out_a, out_bg);
+            const auto pabl = compare_bf16(out_a, out_bl);
+            shape_diffs += pa.ndiff + pbg.ndiff + pbl.ndiff + pabg.ndiff + pabl.ndiff;
+            shape_max_err = std::max({shape_max_err, pa.max_abs_err, pbg.max_abs_err, pbl.max_abs_err,
+                                      pabg.max_abs_err, pabl.max_abs_err});
         }
 
-        // Timed interleaved AB/BA rounds with per-round d_err == 0 verification.
+        // Timed counterbalanced interleaved AB/BA rounds with per-round d_err == 0 verification.
         std::vector<double> mbox_us;
-        std::vector<double> bcs_us;
+        std::vector<double> bgraph_us;
+        std::vector<double> blegacy_us;
         mbox_us.reserve(static_cast<size_t>(rounds));
-        bcs_us.reserve(static_cast<size_t>(rounds * bcs_ops));
+        bgraph_us.reserve(static_cast<size_t>(rounds));
+        blegacy_us.reserve(static_cast<size_t>(rounds * bcs_ops));
         uint32_t any_err = warm_err;
 
         for (int rd = 0; rd < rounds; ++rd) {
@@ -527,9 +641,11 @@ int main(int argc, char** argv) {
             if (a_first) {
                 mbox_us.push_back(run_arm_a_once());
                 any_err |= read_all_errs();
-                for (int k = 0; k < bcs_ops; ++k) bcs_us.push_back(run_arm_b_op());
+                bgraph_us.push_back(run_arm_b_graph_once());
+                for (int k = 0; k < bcs_ops; ++k) blegacy_us.push_back(run_arm_b_legacy_op());
             } else {
-                for (int k = 0; k < bcs_ops; ++k) bcs_us.push_back(run_arm_b_op());
+                for (int k = 0; k < bcs_ops; ++k) blegacy_us.push_back(run_arm_b_legacy_op());
+                bgraph_us.push_back(run_arm_b_graph_once());
                 mbox_us.push_back(run_arm_a_once());
                 any_err |= read_all_errs();
             }
@@ -539,18 +655,25 @@ int main(int argc, char** argv) {
             if (graphs[static_cast<size_t>(r)]) {
                 l0s[static_cast<size_t>(r)]->destroy_recorded(graphs[static_cast<size_t>(r)]);
             }
+            if (b_graphs[static_cast<size_t>(r)]) {
+                l0s[static_cast<size_t>(r)]->destroy_recorded(b_graphs[static_cast<size_t>(r)]);
+            }
         }
 
         const double mbox_p50 = percentile(mbox_us, 0.50);
         const double mbox_p95 = percentile(mbox_us, 0.95);
-        const double bcs_p50 = percentile(bcs_us, 0.50);
-        const double bcs_p95 = percentile(bcs_us, 0.95);
-        const double speedup = (mbox_p50 > 0.0) ? (bcs_p50 / mbox_p50) : 0.0;
+        const double bgraph_p50 = percentile(bgraph_us, 0.50);
+        const double bgraph_p95 = percentile(bgraph_us, 0.95);
+        const double blegacy_p50 = percentile(blegacy_us, 0.50);
+        const double blegacy_p95 = percentile(blegacy_us, 0.95);
+        const double speedup_vs_graph = (mbox_p50 > 0.0) ? (bgraph_p50 / mbox_p50) : 0.0;
+        const double speedup_vs_legacy = (mbox_p50 > 0.0) ? (blegacy_p50 / mbox_p50) : 0.0;
         const bool ok = (shape_diffs == 0 && shape_max_err == 0.0 && any_err == 0u);
         if (!ok) ++total_failures;
 
-        std::printf("%-6d %-6d %-9zu | %7.2f / %7.2f | %7.2f / %7.2f | %6.2fx  | %s (nd=%d err=%u max=%.1e)\n",
-                    M, H, bf16_bytes, mbox_p50, mbox_p95, bcs_p50, bcs_p95, speedup,
+        std::printf("%-5d %-5d %-8zu | %6.2f / %6.2f | %6.2f / %6.2f | %6.2f / %6.2f | %6.2fx  | %6.2fx  | %s (nd=%d err=%u max=%.1e)\n",
+                    M, H, bf16_bytes, mbox_p50, mbox_p95, bgraph_p50, bgraph_p95, blegacy_p50, blegacy_p95,
+                    speedup_vs_graph, speedup_vs_legacy,
                     ok ? "PASS" : "FAIL", shape_diffs, any_err, shape_max_err);
     }
 
@@ -637,6 +760,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    l0s[0]->destroy_event_pool(bgraph_events);
     if (shared_host_mbox) l0s[0]->free_host(shared_host_mbox);
     if (shared_host_flags) l0s[0]->free_host(shared_host_flags);
     if (shared_host_bcs) l0s[0]->free_host(shared_host_bcs);

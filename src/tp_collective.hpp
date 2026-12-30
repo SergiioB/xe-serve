@@ -174,6 +174,28 @@ struct TpMailboxRankState {
     void* my_flags   = nullptr; // non-owning: d_flags (P2P) or shared host flags
 };
 
+// Pure TP fused-HC-allreduce decision helper shared by Qwen4Engine single-slot & multi-slot paths.
+// When the 64B-coalesced mailbox is enabled and active for M (default ON; rollback via XE_DISABLE_P2P_MAILBOX=1),
+// fused HC+AR must stay disabled so enqueue_tp_allreduce runs the 64B mailbox on every TP layer.
+// When mbox_enabled is false (e.g. XE_DISABLE_P2P_MAILBOX=1), legacy fused-AR policy is restored verbatim.
+inline constexpr bool q4_should_fuse_tp_ar(bool p2p,
+                                           bool has_hc_i8,
+                                           bool no_fused_env,
+                                           bool mbox_enabled,
+                                           int tp_size = 2,
+                                           int M = 1,
+                                           int ar_max_m = 8,
+                                           bool force_fused_ar_m8 = true,
+                                           bool force_host_fused_ar = false,
+                                           bool allow_host_fused_m2_plus = true) noexcept {
+    if (mbox_enabled || no_fused_env || !has_hc_i8 || tp_size <= 1) return false;
+    if (p2p) {
+        return M == 1 || (force_fused_ar_m8 && M <= ar_max_m);
+    }
+    return (force_host_fused_ar && M <= ar_max_m) ||
+           (allow_host_fused_m2_plus && M >= 2 && M <= ar_max_m);
+}
+
 inline TpMailboxLayout tp_mailbox_layout(int tp, int max_batch, int hidden_size,
                                          int ring_total_i32_elems = 0) {
     if (!tp_plan_world_size_supported(tp)) {

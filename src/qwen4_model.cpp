@@ -6355,10 +6355,23 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     } catch (...) {
         mod_ops_128_ = nullptr;
     }
-    try {
-        mod_p2p_mbox_ = l0_.load_module(kdir, "xe_p2p_mailbox", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
-    } catch (...) {
-        mod_p2p_mbox_ = nullptr;
+    if (tp_size_ > 1 && !env_flag_on("XE_DISABLE_P2P_MAILBOX")) {
+        try {
+            mod_p2p_mbox_ = l0_.load_module(kdir, "xe_p2p_mailbox", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
+        } catch (const std::exception& e) {
+            mod_p2p_mbox_ = nullptr;
+            if (tp_rank_ == 0) {
+                std::fprintf(stderr,
+                             "[xe-serve] WARNING: xe_p2p_mailbox module failed to load (%s); falling back to legacy TP allreduce\n",
+                             e.what());
+            }
+        } catch (...) {
+            mod_p2p_mbox_ = nullptr;
+            if (tp_rank_ == 0) {
+                std::fprintf(stderr,
+                             "[xe-serve] WARNING: xe_p2p_mailbox module failed to load (unknown error); falling back to legacy TP allreduce\n");
+            }
+        }
     }
     if (mod_p2p_mbox_) {
         k_p2p_push_bf16_64b_      = l0_.get_kernel(mod_p2p_mbox_, "xe_p2p_push_bf16_64b");
@@ -20726,9 +20739,11 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
                               hc_m16_single_pass_ok(layers_[layer_begin_].attn_hc) &&
                               hc_m16_single_pass_ok(layers_[layer_begin_].mlp_hc);
     const int  ar_max_m = hc_m16_ar_ok ? kMaxSingleVerifyM : 8;
-    const bool fuse_ar  = !no_fused_ar && i8_hc_ok && tp_size_ > 1 &&
-                          (tp_peer_p2p_ ? (M == 1 || (force_fused_ar_m8 && M <= ar_max_m))
-                                        : ((force_host_fused_ar && M <= ar_max_m) || (!no_host_fused_m8 && M >= 2 && M <= ar_max_m)));
+    const bool mbox_active = tp_mbox_.enabled && M >= 1 && M <= tp_mbox_.max_rows &&
+                             (!tp_peer_p2p_ || !tp_ar_small_1wg_);
+    const bool fuse_ar  = q4_should_fuse_tp_ar(tp_peer_p2p_, i8_hc_ok, no_fused_ar, mbox_active,
+                                               tp_size_, M, ar_max_m, force_fused_ar_m8,
+                                               force_host_fused_ar, !no_host_fused_m8);
     const bool sp       = !no_tp_sp && tp_size_ > 1 && M > step_decode_rows_ && (M / tp_size_) > 8;
     const int  sp_r0    = (M * tp_rank_) / tp_size_;
     const int  sp_rows  = (M * (tp_rank_ + 1)) / tp_size_ - sp_r0;
@@ -22999,6 +23014,9 @@ void Qwen4Engine::setup_tp_mailbox(const std::vector<void*>& mbox_ptrs,
         } else if (disabled) {
             std::fprintf(stderr, "[Qwen4-TP%d] 64B-coalesced mailbox decode AR disabled via XE_DISABLE_P2P_MAILBOX=1 (legacy AR active)\n",
                          tp_size_);
+        } else if (kernels_ready) {
+            std::fprintf(stderr,
+                         "[xe-serve] WARNING: 64B-coalesced mailbox decode AR unavailable (invalid mailbox buffers); falling back to legacy TP allreduce\n");
         }
     }
 }
@@ -25681,9 +25699,11 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                                  hc_m16_single_pass_ok(layers_[layer_begin_].attn_hc) &&
                                  hc_m16_single_pass_ok(layers_[layer_begin_].mlp_hc);
     const int  ar_max_m_ms = hc_m16_ar_ms_ok ? kMaxSingleVerifyM : 8;
-    const bool fuse_ar_ms = !no_fused_ar_ms && i8_hc_ok_ms && tp_size_ > 1 &&
-                            (tp_peer_p2p_ ? (M == 1 || (force_fused_ar_m8_ms && M <= ar_max_m_ms))
-                                          : (force_host_fused_ms && M <= ar_max_m_ms));
+    const bool mbox_active_ms = tp_mbox_.enabled && M >= 1 && M <= tp_mbox_.max_rows &&
+                                (!tp_peer_p2p_ || !tp_ar_small_1wg_);
+    const bool fuse_ar_ms = q4_should_fuse_tp_ar(tp_peer_p2p_, i8_hc_ok_ms, no_fused_ar_ms, mbox_active_ms,
+                                                 tp_size_, M, ar_max_m_ms, force_fused_ar_m8_ms,
+                                                 force_host_fused_ms, /*allow_host_fused_m2_plus=*/false);
     bool pending_ar_ms = false;
 
     auto run_ms_layer = [&](const Q4LayerWeights& lw, int l, int state_l, bool has_prev, bool next_will_flush) {
