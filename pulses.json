@@ -2,31 +2,34 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:main",
+      "key": "branch:fix/minicpmo55-gold-review",
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "Harden Router Mode and MiniCPM-o-5.5 after live B70 E2E audit (#616)",
-      "branch": "main",
+      "topic": "fix(minicpmo55): address line-by-line review findings from #561",
+      "branch": "fix/minicpmo55-gold-review",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/e333ee430efce6c87aaf3f61ad67f4a9335ab298",
-      "sha": "e333ee430efce6c87aaf3f61ad67f4a9335ab298",
+      "url": "https://github.com/SergiioB/xe-serve/commit/a517756dc2aead8bcbd4c780e4926a745b0e6d6d",
+      "sha": "a517756dc2aead8bcbd4c780e4926a745b0e6d6d",
       "areas": [
-        "src/http_server.cpp",
+        "src/checkpoint_inspect.cpp",
+        "src/minicpmo55_audio.cpp",
+        "src/minicpmo55_audio.hpp",
+        "src/minicpmo55_canvas.hpp",
+        "src/minicpmo55_config.hpp",
+        "src/minicpmo55_duplex.hpp",
+        "src/minicpmo55_fc.hpp",
+        "src/minicpmo55_fc_xml.hpp",
+        "src/minicpmo55_manifest.hpp",
         "src/minicpmo55_model.cpp",
-        "src/router_config.hpp",
-        "src/router_server.cpp",
-        "src/router_server.hpp",
-        "src/tokenizer.cpp",
-        "tests/test_engine_parity_matrix.py",
-        "tests/test_minicpmo55_cpu.cpp",
-        "tests/test_router_cpu.cpp"
+        "src/minicpmo55_model.hpp",
+        "src/minicpmo55_talker.cpp"
       ],
       "commits": 1,
-      "note": "Pushed 1 commit(s) to main",
+      "note": "Pushed 1 commit(s) to fix/minicpmo55-gold-review",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T11:16:07Z",
-      "expires_at": "2026-12-30T11:18:07Z"
+      "updated_at": "2026-12-30T12:43:33Z",
+      "expires_at": "2026-12-30T12:45:33Z"
     }
   ]
 }
