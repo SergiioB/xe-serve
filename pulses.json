@@ -2,24 +2,29 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:perf/moonshot-ngpu-mailbox-and-odd-cards",
+      "key": "branch:feat/router-mode",
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "chore(tp): compact new declarations in qwen4_model.hpp and tp_prefill_overlap.hpp within G6 limits",
-      "branch": "perf/moonshot-ngpu-mailbox-and-odd-cards",
+      "topic": "feat(router): add Design-C multi-process Router Mode (#525)",
+      "branch": "feat/router-mode",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/b8ee6f1b6e3f00620bcaa67de74214368e5beae3",
-      "sha": "b8ee6f1b6e3f00620bcaa67de74214368e5beae3",
+      "url": "https://github.com/SergiioB/xe-serve/commit/790a14bf6ae531386ac49980a68011aab8025a63",
+      "sha": "790a14bf6ae531386ac49980a68011aab8025a63",
       "areas": [
-        "src/qwen4_model.hpp",
-        "src/xe_core/tp_prefill_overlap.hpp"
+        "src/platform_process.hpp",
+        "src/router_config.hpp",
+        "src/router_responses_store.hpp",
+        "src/router_server.cpp",
+        "src/router_server.hpp",
+        "tests/test_router_cpu.cpp",
+        "docs/ROUTER.md"
       ],
-      "commits": 5,
-      "note": "Pushed 5 commit(s) to perf/moonshot-ngpu-mailbox-and-odd-cards",
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to feat/router-mode",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T09:40:54Z",
-      "expires_at": "2026-12-30T09:42:54Z"
+      "updated_at": "2026-12-30T09:55:17Z",
+      "expires_at": "2026-12-30T09:57:17Z"
     }
   ]
 }
