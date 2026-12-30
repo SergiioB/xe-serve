@@ -2,15 +2,15 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:fix/minicpmo55-gold-review",
+      "key": "branch:main",
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "fix(minicpmo55): address line-by-line review findings from #561",
-      "branch": "fix/minicpmo55-gold-review",
+      "topic": "fix(minicpmo55): address line-by-line review findings from #561 (#618)",
+      "branch": "main",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/a517756dc2aead8bcbd4c780e4926a745b0e6d6d",
-      "sha": "a517756dc2aead8bcbd4c780e4926a745b0e6d6d",
+      "url": "https://github.com/SergiioB/xe-serve/commit/79546dc70310f1a0115b2e21971638ec950350c7",
+      "sha": "79546dc70310f1a0115b2e21971638ec950350c7",
       "areas": [
         "src/checkpoint_inspect.cpp",
         "src/minicpmo55_audio.cpp",
@@ -26,10 +26,10 @@
         "src/minicpmo55_talker.cpp"
       ],
       "commits": 1,
-      "note": "Pushed 1 commit(s) to fix/minicpmo55-gold-review",
+      "note": "Pushed 1 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T12:43:33Z",
-      "expires_at": "2026-12-30T12:45:33Z"
+      "updated_at": "2026-12-30T12:58:35Z",
+      "expires_at": "2026-12-30T13:00:35Z"
     }
   ]
 }
