@@ -11459,13 +11459,18 @@ MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anc
         policy->propose_copy(cap, drafts);
         res.copied = !drafts.empty();
     }
+    const bool sam_tree_eligible = !force_serial && !has_dflash() && policy != nullptr &&
+                                   (tp_mode_ || stages_.size() == 1) && !stages_.front()->kv_zc_enabled() &&
+                                   tw_cfg > 0 && (greedy || (coupled_gumbel && gpu_topk_exact));
     const int k_eff = force_serial ? 0
                     : res.copied   ? (int)drafts.size()
-                    : has_dflash() ? backoff.choose_k(std::min(k_cap, dflash_max_k())) : 0;
+                    : has_dflash() ? backoff.choose_k(std::min(k_cap, dflash_max_k()))
+                    : sam_tree_eligible ? backoff.choose_k(std::min(k_cap, MuseSpecPolicy::kMaxDraft))
+                                        : 0;
 
     // Cooldown or no drafter -> 1-token serial step (bit-exact!)
     if (k_eff <= 0 || anchor_pos + 2 >= max_seq_len()) {
-        if (has_dflash() && !force_serial) backoff.tick();
+        if ((has_dflash() || sam_tree_eligible) && !force_serial) backoff.tick();
         int next_tok = 0;
         if (greedy) {
             next_tok = decode_step(anchor_tok, anchor_pos, nullptr);
@@ -11517,69 +11522,88 @@ MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anc
         return res;
     }
 
-    // 1. Native DFlash-2 Tree Verification (greedy T=0 OR lossless coupled Gumbel-Max at T>0 with top_k<=64).
-    const bool use_tree = has_dflash() && !res.copied && (tp_mode_ || stages_.size() == 1) &&
+    // 1. Native Tree Verification (DFlash-2 + free SAM donor branches, OR zero-sidecar SAM standalone tree).
+    // Supports greedy (T=0) and lossless Coupled Gumbel-Max (T>0) via xe2::core::TreeVerifyDriver.
+    const bool use_tree = (has_dflash() || sam_tree_eligible) && !res.copied && (tp_mode_ || stages_.size() == 1) &&
                           !stages_.front()->kv_zc_enabled() && tw_cfg > 0 &&
                           (greedy || (coupled_gumbel && gpu_topk_exact));
     if (use_tree) {
-        const int k_depth = std::min(k_eff, dflash_max_k());
+        const int k_depth = has_dflash() ? std::min(k_eff, dflash_max_k()) : std::min(k_eff, MuseSpecPolicy::kMaxDraft);
         const int tw = std::min({tw_cfg, MuseGlimmerModel::kMaxVerify - 1, max_seq_len() - anchor_pos - 2});
         if (tw > 0 && k_depth > 0) {
-            const float tree_temp = (float)env_double("XE_MUSE_TREE_TEMP", 1.0, 0.05, 10.0);
-            const float tree_slope = (float)env_double("XE_MUSE_TREE_SLOPE", 0.0, -1.0, 1.0);
-            const bool use_tree_noise = (env_int("XE_MUSE_TREE_NOISE", 1, 0, 1) != 0);
             MuseTreePlan plan;
-            const int n_nodes = dflash_propose_tree(anchor_tok, anchor_pos, k_depth, tw,
-                                                    sp, tree_temp, use_tree_noise, seed_key, plan, tree_slope);
+            int n_nodes = 0;
+            if (has_dflash()) {
+                const float tree_temp = (float)env_double("XE_MUSE_TREE_TEMP", 1.0, 0.05, 10.0);
+                const float tree_slope = (float)env_double("XE_MUSE_TREE_SLOPE", 0.0, -1.0, 1.0);
+                const bool use_tree_noise = (env_int("XE_MUSE_TREE_NOISE", 1, 0, 1) != 0);
+                n_nodes = dflash_propose_tree(anchor_tok, anchor_pos, k_depth, tw,
+                                              sp, tree_temp, use_tree_noise, seed_key, plan, tree_slope);
+                // Free SAM suffix-automaton branch donation into any remaining verify tree slots.
+                if (policy != nullptr && n_nodes > 0 && n_nodes < tw + 1) {
+                    (void)muse_donate_sam_branches(policy->sam(), plan, tw + 1);
+                    n_nodes = plan.num_nodes;
+                }
+            } else if (policy != nullptr) {
+                xe2::core::XeTreePlan sam_plan;
+                const int sam_nodes = policy->propose_sam_tree(anchor_tok, std::min(tw + 1, 16), sam_plan);
+                if (sam_nodes > 1) {
+                    xe_tree_to_muse_plan(sam_plan, plan);
+                    n_nodes = plan.num_nodes;
+                }
+            }
             if (n_nodes <= 1) {
                 return dflash_spec_step(anchor_tok, anchor_pos, 0, emitted_so_far, max_tokens,
                                         stop_on_eos, eos_ids, sp, sampler, backoff);
             }
 
-            MuseTreeVerifyResult vr;
+            const auto is_eos_fn = [&](int32_t tok_id) -> bool { return eos_ids.count(static_cast<int>(tok_id)) > 0; };
+            xe2::core::TreeVerifyResult tvr{};
             if (greedy) {
                 std::vector<int> t_argmax;
                 forward_argmax_tree(plan, anchor_pos, t_argmax);
-                vr = muse_verify_tree_walk(plan, anchor_pos, [&](int node, int) {
-                    return t_argmax[(size_t)node];
-                });
+                tvr = muse_verify_tree_with_driver(
+                    plan, anchor_pos,
+                    [&](int32_t node, int32_t) noexcept -> int32_t { return static_cast<int32_t>(t_argmax[(size_t)node]); },
+                    emitted_so_far, max_tokens, stop_on_eos, is_eos_fn, [](int32_t) noexcept {});
             } else {
                 std::vector<MuseGlimmerTopKRow> rows;
                 forward_topk_tree(plan, anchor_pos, rows);
-                vr = muse_verify_tree_walk(plan, anchor_pos, [&](int node, int abs_pos) {
-                    const auto& r = rows[(size_t)node];
-                    return muse_sample_coupled_gumbel_topk(r.val, r.idx, r.count, sp, seed_key, abs_pos);
-                });
+                tvr = muse_verify_tree_with_driver(
+                    plan, anchor_pos,
+                    [&](int32_t node, int32_t abs_pos) -> int32_t {
+                        const auto& r = rows[(size_t)node];
+                        return static_cast<int32_t>(muse_sample_coupled_gumbel_topk(r.val, r.idx, r.count, sp, seed_key, abs_pos));
+                    },
+                    emitted_so_far, max_tokens, stop_on_eos, is_eos_fn, [](int32_t) noexcept {});
             }
 
-            const int raw_acc = vr.n_acc;
-            backoff.on_round(k_depth, raw_acc);
-            const int n_commit = clamp_spec_accepted_tokens(vr.accepted_tokens.data(), vr.n_acc, vr.bonus,
-                                                            emitted_so_far, max_tokens, stop_on_eos, eos_ids);
+            backoff.on_round(k_depth, tvr.raw_accepted);
+            const int n_commit = tvr.n_commit;
             rollback_kv(anchor_pos + n_commit);
             if (n_commit > 0) {
-                post_verify_commit(anchor_pos, vr.path.data(), n_commit, vr.needs_compact(n_commit));
-                if (!tp_mode_) {
+                post_verify_commit(anchor_pos, tvr.accepted_node_indices.data(), n_commit, tvr.needs_compact());
+                if (has_dflash() && !tp_mode_) {
                     const int32_t a32 = (int32_t)anchor_tok;
                     stages_.back()->dflash_observe_tokens(&a32, 1);
-                    if (vr.n_acc > 0) {
-                        stages_.back()->dflash_observe_tokens(vr.accepted_tokens.data(), std::min(vr.n_acc, n_commit));
+                    if (tvr.accepted > 0) {
+                        stages_.back()->dflash_observe_tokens(tvr.accepted_tokens.data(), std::min(tvr.accepted, n_commit));
                     }
-                    if (n_commit > vr.n_acc) {
-                        const int32_t b32 = (int32_t)vr.bonus;
+                    if (n_commit > tvr.accepted) {
+                        const int32_t b32 = tvr.bonus_token;
                         stages_.back()->dflash_observe_tokens(&b32, 1);
                     }
                 }
             }
 
             res.drafted = n_nodes - 1;
-            res.accepted = vr.n_acc;
-            res.bonus = vr.bonus;
+            res.accepted = tvr.accepted;
+            res.bonus = tvr.bonus_token;
             res.n_commit = n_commit;
             res.used_draft = true;
             res.emitted.reserve((size_t)n_commit);
-            for (int d = 0; d < vr.n_acc; ++d) res.emitted.push_back(vr.accepted_tokens[(size_t)d]);
-            if (n_commit > vr.n_acc) res.emitted.push_back(vr.bonus);
+            for (int d = 0; d < tvr.accepted; ++d) res.emitted.push_back(tvr.accepted_tokens[(size_t)d]);
+            if (n_commit > tvr.accepted) res.emitted.push_back(tvr.bonus_token);
             return res;
         }
     }

@@ -15,6 +15,9 @@
 
 #include "sampler.hpp"
 #include "spec_adaptive_backoff.hpp"
+#include "xe_core/sam_tree_drafter.hpp"
+#include "xe_core/spec_cost_model.hpp"
+#include "xe_core/tree_verify_driver.hpp"
 
 #include <algorithm>
 #include <array>
@@ -505,6 +508,123 @@ private:
     int32_t carry_anchor_ = -1;
     Q4SoloSpecStats stats_{};
     SpecAdaptiveBackoff backoff_;
+};
+
+// Zero-sidecar SAM multi-branch tree + SpecCostModel + TreeVerifyDriver session for Qwen4.
+// Supports both linear/arbitrary M<=16 verification trees and Qwen4's native 1-fork dense-QSA
+// tree layout (M = 4..8, pos_max < first_sparse_pos) with lossless greedy & Coupled Gumbel-Max.
+class Qwen4SamTreeSession {
+public:
+    struct OneForkProposal {
+        bool has_fork = false;
+        int32_t m_ver = 1;       // total nodes (4..8 when has_fork == true)
+        int32_t fork_idx = -1;   // m_ver - 2 when has_fork == true
+        int32_t d0_r2 = -1;      // alternative rank-2 token at depth 1
+        int32_t d1_cond = -1;    // continuation after d0_r2 at depth 2
+        xe2::core::XeTreePlan plan{};
+    };
+
+    explicit Qwen4SamTreeSession(xe2::core::SamTreeConfig sam_cfg = {},
+                                 xe2::core::SpecCostConfig cost_cfg = default_qwen4_cost_config())
+        : sam_(sam_cfg), cost_(cost_cfg) {}
+
+    static xe2::core::SpecCostConfig default_qwen4_cost_config() noexcept {
+        xe2::core::SpecCostConfig cfg{};
+        cfg.is_moe = true;
+        cfg.num_experts = 256;
+        cfg.moe_top_k = 8;
+        cfg.moe_ref_ms = 14.1;
+        cfg.base_decode_ms = 8.3;
+        cfg.draft_fixed_ms = 0.02;  // < 20 us zero-sidecar SAM proposal
+        cfg.per_row_compute_ms = 0.85;
+        return cfg;
+    }
+
+    void reset() noexcept { sam_.reset(); }
+    void ingest_prompt(const int32_t* tokens, int n) noexcept { sam_.ingest_prompt(tokens, n); }
+    void observe_token(int32_t tok) noexcept { sam_.append(tok); }
+    void observe_tokens(const int32_t* toks, int n) noexcept { sam_.observe_tokens(toks, n); }
+
+    int32_t propose_tree(int32_t anchor_tok, int32_t max_nodes, xe2::core::XeTreePlan& out_plan,
+                         int32_t min_match_override = -1) const noexcept {
+        out_plan = sam_.propose_tree(anchor_tok, max_nodes, min_match_override);
+        return out_plan.num_nodes;
+    }
+
+    // Build a Qwen4 1-fork dense-QSA tree (M in [4..8]) directly from SAM top-2 branches at root.
+    // Falls back to a linear SAM chain if fewer than 2 root branches exist.
+    OneForkProposal propose_one_fork(int32_t anchor_tok, int32_t max_m = 8) const noexcept {
+        OneForkProposal out{};
+        const int32_t cap_m = std::clamp(max_m, 2, 8);
+        const xe2::core::XeTreePlan raw = sam_.propose_tree(anchor_tok, cap_m);
+        if (raw.num_nodes <= 1) {
+            out.plan.init_root(anchor_tok);
+            out.m_ver = 1;
+            return out;
+        }
+        // Identify primary spine child (first child of root) and secondary fork child (second child of root).
+        int32_t c0 = -1, c1 = -1;
+        for (int32_t i = 1; i < raw.num_nodes; ++i) {
+            if (raw.parent_idx[static_cast<size_t>(i)] == 0) {
+                if (c0 < 0) c0 = i;
+                else if (c1 < 0) { c1 = i; break; }
+            }
+        }
+        if (cap_m >= 4 && c0 >= 0 && c1 >= 0) {
+            // Find continuation of c1 (if none in raw, still emit linear fallback).
+            int32_t c1_next = -1;
+            for (int32_t i = c1 + 1; i < raw.num_nodes; ++i) {
+                if (raw.parent_idx[static_cast<size_t>(i)] == c1) { c1_next = i; break; }
+            }
+            // Collect primary spine tokens starting at c0 (up to cap_m - 3 tokens).
+            int32_t spine[6];
+            int32_t spine_len = 0;
+            int32_t cur = c0;
+            while (cur >= 0 && spine_len < cap_m - 3) {
+                spine[spine_len++] = raw.tokens[static_cast<size_t>(cur)];
+                int32_t nxt = -1;
+                for (int32_t i = cur + 1; i < raw.num_nodes; ++i) {
+                    if (raw.parent_idx[static_cast<size_t>(i)] == cur) { nxt = i; break; }
+                }
+                cur = nxt;
+            }
+            if (spine_len >= 1 && c1_next >= 0) {
+                out.plan.init_root(anchor_tok, raw.root_match_len);
+                int32_t p = 0;
+                for (int32_t d = 0; d < spine_len; ++d) {
+                    p = out.plan.add_child(p, spine[d], 1.0f, xe2::core::XeTreeNodeSource::SamStandalone);
+                }
+                out.fork_idx = out.plan.num_nodes;
+                out.d0_r2 = raw.tokens[static_cast<size_t>(c1)];
+                out.d1_cond = raw.tokens[static_cast<size_t>(c1_next)];
+                const int32_t f0 = out.plan.add_child(0, out.d0_r2, 0.5f, xe2::core::XeTreeNodeSource::SamDonor);
+                out.plan.add_child(f0, out.d1_cond, 0.25f, xe2::core::XeTreeNodeSource::SamDonor);
+                out.m_ver = out.plan.num_nodes;
+                out.has_fork = (out.m_ver >= 4 && out.m_ver <= 8);
+                return out;
+            }
+        }
+        out.plan = raw;
+        out.m_ver = raw.num_nodes;
+        out.has_fork = false;
+        return out;
+    }
+
+    int32_t optimal_k(int32_t concurrency, int32_t max_k_cap = kQ4SoloSpecMaxDraft) noexcept {
+        return static_cast<int32_t>(cost_.optimal_k(concurrency, max_k_cap));
+    }
+    int32_t optimal_k_stateless(int32_t concurrency, int32_t max_k_cap = kQ4SoloSpecMaxDraft) const noexcept {
+        return static_cast<int32_t>(cost_.optimal_k_stateless(concurrency, max_k_cap));
+    }
+
+    const xe2::core::SAMTreeDrafter& sam() const noexcept { return sam_; }
+    xe2::core::SAMTreeDrafter& sam() noexcept { return sam_; }
+    const xe2::core::SpecCostModel& cost_model() const noexcept { return cost_; }
+    xe2::core::SpecCostModel& cost_model() noexcept { return cost_; }
+
+private:
+    xe2::core::SAMTreeDrafter sam_;
+    xe2::core::SpecCostModel cost_;
 };
 
 } // namespace xe2

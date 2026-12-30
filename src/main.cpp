@@ -8389,24 +8389,26 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         } else if (!do_sample) {
             if (use_tree_step) {
                 const int spine_k = fork_idx - 1;
-                if (next_toks[0] == draft_toks[0]) {
-                    while (n_acc < spine_k && next_toks[n_acc] == draft_toks[n_acc]) ++n_acc;
-                    bonus = next_toks[n_acc];
-                } else if (next_toks[0] == df.tree_d0_r2_) {
-                    draft_toks[0] = df.tree_d0_r2_;
-                    v_toks[1] = df.tree_d0_r2_;
-                    n_acc = 1;
-                    bonus = next_toks[fork_idx];
-                    if (next_toks[fork_idx] == df.tree_d1_cond_) {
-                        draft_toks[1] = df.tree_d1_cond_;
-                        v_toks[2] = df.tree_d1_cond_;
-                        n_acc = 2;
-                        bonus = next_toks[fork_idx + 1];
+                xe2::core::XeTreePlan q4_tree;
+                q4_tree.init_root(static_cast<int32_t>(cur_tok));
+                int32_t p_node = 0;
+                for (int d = 0; d < spine_k; ++d) {
+                    p_node = q4_tree.add_child(p_node, static_cast<int32_t>(draft_toks[d]));
+                }
+                const int32_t f0 = q4_tree.add_child(0, static_cast<int32_t>(df.tree_d0_r2_));
+                q4_tree.add_child(f0, static_cast<int32_t>(df.tree_d1_cond_));
+                const auto tvr = xe2::core::TreeVerifyDriver::verify_greedy(
+                    q4_tree, static_cast<int32_t>(pos), next_toks.data(),
+                    static_cast<int32_t>(gen.size()), static_cast<int32_t>(max_tokens),
+                    stop_on_eos, [&](int32_t tid) { return eos_ids.count(static_cast<int>(tid)) > 0; });
+                n_acc = tvr.accepted;
+                bonus = tvr.bonus_token;
+                if (n_acc > 0 && tvr.accepted_node_indices[1] == fork_idx) {
+                    for (int d = 0; d < n_acc; ++d) {
+                        draft_toks[(size_t)d] = tvr.accepted_tokens[(size_t)d];
+                        v_toks[(size_t)(1 + d)] = tvr.accepted_tokens[(size_t)d];
                     }
                     engine.promote_tree_fork(pos, fork_idx, n_acc);
-                } else {
-                    n_acc = 0;
-                    bonus = next_toks[0];
                 }
             } else {
                 while (n_acc < k && next_toks[n_acc] == draft_toks[n_acc]) ++n_acc;
