@@ -6,19 +6,19 @@
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "Merge pull request #552 from Lucasmind/fix/qwen4-restore-stage-alignment",
+      "topic": "Merge pull request #581 from johnchesser/fix/muse-vision-webp",
       "branch": "main",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/a5f41e0acebaeba3993f9a44a88786dfd2073227",
-      "sha": "a5f41e0acebaeba3993f9a44a88786dfd2073227",
+      "url": "https://github.com/SergiioB/xe-serve/commit/febd14c452f33cb8b6503817c6cb37b259c32c25",
+      "sha": "febd14c452f33cb8b6503817c6cb37b259c32c25",
       "areas": [
-        "src/qwen4_model.cpp"
+        "src/muse_glimmer_vision.cpp"
       ],
-      "commits": 3,
-      "note": "Pushed 3 commit(s) to main",
+      "commits": 2,
+      "note": "Pushed 2 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T14:03:51Z",
-      "expires_at": "2026-12-30T14:05:51Z"
+      "updated_at": "2026-12-30T14:11:42Z",
+      "expires_at": "2026-12-30T14:13:42Z"
     }
   ]
 }
