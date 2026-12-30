@@ -18186,6 +18186,7 @@ void Qwen4Engine::kv_resident_invalidate_cache() {
         if (d_kv_gpu_map_ && kv_gpu_qsa_ > 0 && kv_gpu_map_stride_ > 0) {
             std::vector<int> map_init((size_t)kv_gpu_qsa_ * (size_t)kv_gpu_map_stride_, -1);
             l0_.h2d(d_kv_gpu_map_, map_init.data(), map_init.size() * sizeof(int));
+            l0_.sync();
         }
         if (d_kv_gpu_hand_) {
             const int zero = 0;
