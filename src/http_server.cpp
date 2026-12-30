@@ -1616,6 +1616,28 @@ private:
         return pos;
     }
 
+    // Plain-text Mistral opener scan starting at a JSON argument payload: ignore literal
+    // "[TOOL_CALLS]" sequences inside JSON string values while streaming so split chunks
+    // never abort a valid call mid-string (control-token mode is already unambiguous).
+    size_t peek_mistral_opener_in_json(size_t json_start, size_t max_pos = std::string::npos) const {
+        if (open_id_ >= 0) return peek_mistral_opener(json_start, max_pos);
+        const size_t limit = max_pos == std::string::npos ? hold_.size() : std::min(hold_.size(), max_pos);
+        bool in_str = false;
+        bool esc = false;
+        for (size_t i = json_start; i < limit; ++i) {
+            const char c = hold_[i];
+            if (in_str) {
+                if (esc) esc = false;
+                else if (c == '\\') esc = true;
+                else if (c == '"') in_str = false;
+                continue;
+            }
+            if (c == '"') { in_str = true; continue; }
+            if (i + open_.size() <= limit && hold_.compare(i, open_.size(), open_) == 0) return i;
+        }
+        return std::string::npos;
+    }
+
     void record_invalid_mistral(size_t raw_len) {
         if (raw_len == std::string::npos || raw_len > hold_.size()) raw_len = hold_.size();
         invalid_call_text_ += open_ + hold_.substr(0, raw_len);
@@ -1679,14 +1701,14 @@ private:
             size_t json_start = args_pos + kArgs.size();
             size_t json_end = find_complete_json_object_end(hold_, json_start);
             if (json_end == std::string::npos) {
-                const size_t next_open = peek_mistral_opener(json_start);
+                const size_t next_open = peek_mistral_opener_in_json(json_start);
                 if (next_open != std::string::npos) {
                     if (!resume_mistral_call_at(next_open)) return;
                     continue;
                 }
                 break;
             }
-            const size_t inside_open = peek_mistral_opener(json_start, json_end);
+            const size_t inside_open = peek_mistral_opener_in_json(json_start, json_end);
             std::string name_raw = ascii_trim(hold_.substr(0, args_pos));
             // A second opener cannot supply a missing [ARGS] for the first call, even
             // if it would otherwise be consumed as part of an optional call ID.
@@ -1733,6 +1755,12 @@ private:
         const bool cut_opener = next_control_ < control_ends_.size() &&
                                 control_ends_[next_control_] > received_bytes_ &&
                                 control_ends_[next_control_] - received_bytes_ < open_.size();
+        while (in_call_ && next_index_ > 0) {
+            const size_t next_open = peek_mistral_opener(0);
+            if (next_open == std::string::npos) break;
+            if (!resume_mistral_call_at(next_open)) break;
+            push_mistral_v15(out);
+        }
         if (in_call_) {
             // Once the control token opens a call, its body is never assistant prose.
             record_invalid_mistral(hold_.size());
