@@ -2,6 +2,25 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "branch:main",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "Merge pull request #636 from SergiioB/compute/billboard-workflow-throttle",
+      "branch": "main",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/17a1e7b1643b3756dee41bca00151f3c7840d67e",
+      "sha": "17a1e7b1643b3756dee41bca00151f3c7840d67e",
+      "areas": [
+        ".github/workflows/active-billboard.yml"
+      ],
+      "commits": 2,
+      "note": "Pushed 2 commit(s) to main",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T17:51:52Z",
+      "expires_at": "2026-12-30T17:53:52Z"
+    },
+    {
       "key": "pr:630",
       "source": "pr",
       "agent": "@SergiioB",
@@ -19,25 +38,6 @@
       "ttl_seconds": 120,
       "updated_at": "2026-12-30T17:49:55Z",
       "expires_at": "2026-12-30T17:51:55Z"
-    },
-    {
-      "key": "branch:main",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "Merge pull request #635 from SergiioB/compute/manifest-parallel-gcc-e",
-      "branch": "main",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/1e828d015832a66edc05c284526672120e9ad002",
-      "sha": "1e828d015832a66edc05c284526672120e9ad002",
-      "areas": [
-        "tests/test_kernel_manifest.py"
-      ],
-      "commits": 2,
-      "note": "Pushed 2 commit(s) to main",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:48:25Z",
-      "expires_at": "2026-12-30T17:50:25Z"
     }
   ]
 }
