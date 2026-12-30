@@ -2,50 +2,34 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:534",
+      "key": "pr:622",
       "source": "pr",
-      "agent": "@wronglebowsk",
-      "author": "wronglebowsk",
-      "topic": "fix(gemma4): clamp default EXL3 dense prefill chunk for VRAM headroom",
-      "branch": "fix/gemma4-exl3-vram-chunk-clamp",
-      "pr": 534,
-      "url": "https://github.com/SergiioB/xe-serve/pull/534",
-      "sha": "3c51a9066be6fc9e560e3e83f81c5b6a931b4bc2",
+      "agent": "@Lucasmind",
+      "author": "Lucasmind",
+      "topic": "fix(uma): count the reclaimable GPU page pool as available host RAM",
+      "branch": "fix/host-mem-gpu-reclaim",
+      "pr": 622,
+      "url": "https://github.com/SergiioB/xe-serve/pull/622",
+      "sha": "add0d1b114f4f634285b5a177879e3094205c143",
       "areas": [
-        "src/gemma4_model.cpp",
-        "src/gemma4_xmx_policy.hpp",
-        "tests/test_gemma4_dense_cpu.cpp"
+        "src/hardware_doctor.hpp",
+        "src/hardware_policy.hpp",
+        "src/host_util.hpp",
+        "src/hy41_engram.cpp",
+        "src/inkling2_prefix_cache.hpp",
+        "src/llama_prefix_cache.hpp",
+        "src/mem_summary.hpp",
+        "src/qwen4_ngram.hpp",
+        "src/qwen4_prefix_cache.hpp",
+        "tests/test_hardware_policy_cpu.cpp",
+        "tests/test_host_mem_available_cpu.cpp",
+        "docs/LAPTOP-IGPU-GUIDE.md"
       ],
       "commits": 0,
-      "note": "PR #534 synchronize",
+      "note": "PR #622 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T15:25:28Z",
-      "expires_at": "2026-12-30T15:27:28Z"
-    },
-    {
-      "key": "branch:main",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "Merge pull request #621 from SergiioB/fix/router-525-hardening",
-      "branch": "main",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/577e721381694a6c62346d7df6994afbee3c0e7f",
-      "sha": "577e721381694a6c62346d7df6994afbee3c0e7f",
-      "areas": [
-        "src/router_config.hpp",
-        "src/router_responses_store.hpp",
-        "src/router_server.cpp",
-        "src/router_server.hpp",
-        "src/web_ui_asset.hpp",
-        "tests/test_router_cpu.cpp",
-        "docs/ROUTER.md"
-      ],
-      "commits": 4,
-      "note": "Pushed 4 commit(s) to main",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T15:25:00Z",
-      "expires_at": "2026-12-30T15:27:00Z"
+      "updated_at": "2026-12-30T15:31:42Z",
+      "expires_at": "2026-12-30T15:33:42Z"
     }
   ]
 }
