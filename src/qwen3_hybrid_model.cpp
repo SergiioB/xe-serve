@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "qwen3_hybrid_model.hpp"
+#include "qwen4_vision.hpp"
 #include "host_util.hpp"
 #include "loader_common.hpp"
 #include "vram_reserve.hpp"
@@ -2653,7 +2654,7 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
 
     d_dummy_     = l0_.alloc_device(64, 64);
     d_tok_ids_   = l0_.alloc_device(M * sizeof(int), 64);
-    d_positions_ = l0_.alloc_device(M * sizeof(int), 64);
+    d_positions_ = l0_.alloc_device(4 * M * sizeof(int), 64);   // absolute positions, then (t, h, w) per row for images
     d_hidden_    = shard_.size > 1 ? l0_.alloc_device_peer(M * per.hidden, 64) : l0_.alloc_device(M * per.hidden, 64);
     d_norm_      = shard_.size > 1 ? l0_.alloc_device_peer(M * per.norm, 64) : l0_.alloc_device(M * per.norm, 64);
     d_qkvz_      = l0_.alloc_device(M * per.proj, 64);
@@ -2761,10 +2762,10 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
     }
 
     h_tok_ids_   = static_cast<int*>(l0_.alloc_host((size_t)max_batch_ * 256 * sizeof(int), 64));
-    h_positions_ = static_cast<int*>(l0_.alloc_host((size_t)max_batch_ * 256 * sizeof(int), 64));
+    h_positions_ = static_cast<int*>(l0_.alloc_host((size_t)max_batch_ * 256 * 4 * sizeof(int), 64));
     h_out_tok_   = static_cast<int*>(l0_.alloc_host(rows_cap * sizeof(int), 64));
     h_graph_tok_ = static_cast<int*>(l0_.alloc_host(rows_cap * sizeof(int), 64));
-    h_graph_pos_ = static_cast<int*>(l0_.alloc_host(rows_cap * sizeof(int), 64));
+    h_graph_pos_ = static_cast<int*>(l0_.alloc_host(rows_cap * 4 * sizeof(int), 64));
     h_graph_out_ = static_cast<int*>(l0_.alloc_host(rows_cap * sizeof(int), 64));
     h_topk_val_  = static_cast<float*>(l0_.alloc_host(rows_cap * 64 * sizeof(float), 64));
     h_topk_idx_  = static_cast<int*>(l0_.alloc_host(rows_cap * 64 * sizeof(int), 64));
@@ -3588,6 +3589,18 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
     l0_.launch(k_embed_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
                embed_tokens_, d_tok_ids_, d_hidden_, H, emb_scale);
 
+    // The caller keeps the embeddings alive until the session has drained. A prefill chunk may hold part of an image.
+    if (vision_ctx_) {
+        for (const auto& span : vision_ctx_->spans) {
+            const int a = std::max(vision_start_, span.prompt_pos);
+            const int b = std::min(vision_start_ + M, span.prompt_pos + span.num_tokens);
+            if (a >= b) continue;
+            if (!span.embeds_bf16 || H != 4096) throw std::runtime_error("Fail-closed: bad Qwen3.5 image span");
+            l0_.h2d(static_cast<uint16_t*>(d_hidden_) + size_t(a - vision_start_) * H,
+                    span.embeds_bf16 + size_t(a - span.prompt_pos) * H, size_t(b - a) * H * sizeof(uint16_t));
+        }
+    }
+
     int commit_flag = is_verify ? 0 : 1;
     const bool chunked_gdn = !is_verify && wy_sub_ > 0 && M >= 64;
     const bool sp = tp_.active_sp;
@@ -3748,6 +3761,11 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                 l0_.launch(k_qkv_gate_rope_i8_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
                            d_qkv_gate_, d_positions_, d_inv_freq_, lw.q_norm, lw.k_norm,
                            d_q_, d_gate_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale,
+                           Hq, Hkv, cfg_.rms_norm_eps);
+            } else if (k_image_rope_) {
+                l0_.launch(k_image_rope_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
+                           d_qkv_gate_, d_positions_, static_cast<int*>(d_positions_) + M, d_inv_freq_,
+                           lw.q_norm, lw.k_norm, d_q_, d_gate_, lw.k_cache, lw.v_cache,
                            Hq, Hkv, cfg_.rms_norm_eps);
             } else {
                 l0_.launch(k_qkv_gate_rope_, (uint32_t)(M >= 16 ? (Hq + Hkv + 7) / 8 : Hq + Hkv), (uint32_t)M, 1, M >= 16 ? 128 : 16, 1, 1,
@@ -4110,7 +4128,7 @@ ze_command_list_handle_t Qwen3HybridEngine::record_step(int M, int bucket, bool 
                                                         const int* h_tok, const int* h_pos) {
     auto cl = l0_.begin_record();
     l0_.h2d(d_tok_ids_,   h_tok, (size_t)M * sizeof(int));
-    l0_.h2d(d_positions_, h_pos, (size_t)M * sizeof(int));
+    l0_.h2d(d_positions_, h_pos, (size_t)M * (k_image_rope_ ? 4 : 1) * sizeof(int));
     // Split-attention work grows with the position: one recorded graph per bucket.
     enqueue_step_body(M, q3_bucket_splits(kv_quant_, bucket), compute_lm_head, is_verify);
     if (compute_lm_head && shard_.size == 1) {
@@ -4134,7 +4152,7 @@ ze_command_list_handle_t Qwen3HybridEngine::get_or_record_m1_topk_graph(int buck
     if (cl != nullptr) return cl;
     auto list = l0_.begin_record();
     l0_.h2d(d_tok_ids_,   h_graph_tok_, sizeof(int));
-    l0_.h2d(d_positions_, h_graph_pos_, sizeof(int));
+    l0_.h2d(d_positions_, h_graph_pos_, (k_image_rope_ ? 4 : 1) * sizeof(int));
     enqueue_step_body(1, q3_bucket_splits(kv_quant_, bucket), true, false, /*out_mode=*/1, 0.0f);
     l0_.d2h(h_topk_val_, d_topk_val_, (size_t)GpuTop64Mass::K * sizeof(float));
     l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)GpuTop64Mass::K * sizeof(int));
@@ -4153,7 +4171,7 @@ ze_command_list_handle_t Qwen3HybridEngine::get_or_record_m1_mass_graph(int buck
     if (cl != nullptr) return cl;
     auto list = l0_.begin_record();
     l0_.h2d(d_tok_ids_,   h_graph_tok_, sizeof(int));
-    l0_.h2d(d_positions_, h_graph_pos_, sizeof(int));
+    l0_.h2d(d_positions_, h_graph_pos_, (k_image_rope_ ? 4 : 1) * sizeof(int));
     enqueue_step_body(1, q3_bucket_splits(kv_quant_, bucket), true, false, /*out_mode=*/2, temperature);
     l0_.d2h(h_topk_val_, d_topk_val_, (size_t)GpuTop64Mass::K * sizeof(float));
     l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)GpuTop64Mass::K * sizeof(int));
@@ -4177,8 +4195,26 @@ void Qwen3HybridEngine::destroy_m1_sample_graphs() {
     m1_mass_graph_temp_ = 0.0f;
 }
 
+void Qwen3HybridEngine::enable_images(const std::string& kernel_dir) {
+    if (kv_quant_ != Q3KvQuant::Bf16 || shard_.size != 1 || num_slots_ != 1) {
+        throw std::runtime_error("Fail-closed: Qwen3.5 images need BF16 KV, one GPU and one slot");
+    }
+    ze_module_handle_t mod_vision = l0_.load_module(kernel_dir, "qwen4_vision");
+    k_image_rope_ = l0_.get_kernel(mod_vision, "qwen4_qkv_gate_norm_mrope_store_bf16");
+}
+
+Qwen3HybridEngine::ImageScope::~ImageScope() {
+    if (engine.vision_ctx_ == nullptr) return;
+    engine.vision_ctx_ = nullptr;
+    try {
+        engine.l0_.sync();
+    } catch (const std::exception& e) { // a lost device also fails the next request's first step
+        std::fprintf(stderr, "[qwen3_hybrid] drain after an image request failed: %s\n", e.what());
+    }
+}
+
 void Qwen3HybridEngine::invalidate_step_graphs() {
-    const int mode = int(use_dpas_m1_) + 2 * int(verify_w4a8_);
+    const int mode = int(use_dpas_m1_) + 2 * int(verify_w4a8_) + 4 * int(k_image_rope_ != nullptr);
     if (mode == graph_mode_) return;
     if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
     for (auto& verify : graph_step_)
@@ -4264,7 +4300,7 @@ void Qwen3HybridEngine::commit_gdn_state(int pos0, int n_commit, bool defer) {
     for (Qwen3HybridEngine* e : ranks) {
         int rslot = (e->host_ring_idx_++ & 255) * e->max_batch_;
         if (e->host_ring_idx_ % 256 == 0) e->l0_.sync();
-        int* hp = e->h_positions_ + rslot;
+        int* hp = e->h_positions_ + (e->k_image_rope_ ? 4 : 1) * rslot;
         hp[0] = pos0;
         if (e->l0_.ts_enabled_) { e->l0_.sync(); e->l0_.ts_begin(); }
         const auto t0 = std::chrono::steady_clock::now();
@@ -4312,10 +4348,22 @@ void Qwen3HybridEngine::forward_batch(const int* tok_ids, const int* positions, 
     last_slots_serial_ = false;
     slots_topk_ready_ = false;
     const int bucket = q3_split_bucket(positions[M - 1]);
-    const bool replay = use_graph_replay_ && compute_lm_head && !l0_.ts_enabled_ &&
+    // Recurrent state, masks and KV rows use the absolute positions; the (t, h, w) of each row follow them in one upload.
+    const auto pack_rotary = [&](int* pos) {
+        if (!k_image_rope_) return;
+        for (int i = 0; i < M; ++i) {
+            const int p = positions[i];
+            const auto v = vision_ctx_ ? vision_ctx_->rotary_position(p) : std::array<int, 3>{p, p, p};
+            std::copy(v.begin(), v.end(), pos + M + 3 * i);
+        }
+    };
+    vision_start_ = positions[0];
+    const bool in_image_prompt = vision_ctx_ && positions[0] < (int)vision_ctx_->pos_t.size();
+    const bool replay = !in_image_prompt && use_graph_replay_ && compute_lm_head && !l0_.ts_enabled_ &&
                         active_slot_ == 0 && !slot_prefill_call_;
     const bool replay_m1 = replay && M == 1 && !is_verify;
     const bool replay_verify = replay && is_verify && M <= max_decode_batch_;
+    if (replay_m1 || replay_verify) pack_rotary(h_graph_pos_);
     if (replay_m1 && dump_last_logits == nullptr && shard_.size == 1 && peers_.empty() &&
         cfg_.vocab_size <= 128 * 256 * 12) {
         int mode = 0;
@@ -4367,7 +4415,8 @@ void Qwen3HybridEngine::forward_batch(const int* tok_ids, const int* positions, 
     int rslot = (host_ring_idx_++ & 255) * max_batch_;
     if (host_ring_idx_ % 256 == 0) l0_.sync();
     int* ht = h_tok_ids_ + rslot;
-    int* hp = h_positions_ + rslot;
+    int* hp = h_positions_ + (k_image_rope_ ? 4 : 1) * rslot;
+    pack_rotary(hp);
     for (int i = 0; i < M; ++i) {
         ht[i] = tok_ids[i];
         hp[i] = positions[i];
@@ -4385,7 +4434,7 @@ void Qwen3HybridEngine::forward_batch(const int* tok_ids, const int* positions, 
     };
 
     l0_.h2d(d_tok_ids_,   ht, (size_t)M * sizeof(int));
-    l0_.h2d(d_positions_, hp, (size_t)M * sizeof(int));
+    l0_.h2d(d_positions_, hp, (size_t)M * (k_image_rope_ ? 4 : 1) * sizeof(int));
 
     int lm_M = (M <= max_decode_batch_) ? M : 1;
 

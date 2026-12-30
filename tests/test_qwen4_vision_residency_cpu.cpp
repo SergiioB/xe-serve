@@ -211,10 +211,12 @@ void test_geometry_gate() {
               label + " (transient VRAM)");
     }
     xe2::Qwen4VisionConfig wide;
-    wide.out_hidden_size = 2560; // Qwen3.8-Flash-Next vision head
-    bool wide_ok = true;
-    try { (void)xe2::vision::plan_host_weights(wide); } catch (...) { wide_ok = false; }
-    check(wide_ok, "geometry: out_hidden_size 2560 is supported");
+    for (const int out : {2560, 4096}) { // Qwen3.8-Flash-Next and Qwen3.5-9B vision heads
+        wide.out_hidden_size = out;
+        bool wide_ok = true;
+        try { (void)xe2::vision::plan_host_weights(wide); } catch (...) { wide_ok = false; }
+        check(wide_ok, "geometry: out_hidden_size " + std::to_string(out) + " is supported");
+    }
 }
 
 void test_host_layout() {

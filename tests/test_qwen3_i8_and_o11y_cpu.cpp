@@ -87,6 +87,26 @@ Tokenizer make_qwen_tokenizer(bool with_o11y_marker, const std::string* template
     return tok;
 }
 
+void test_qwen35_image_parts() {
+    const Tokenizer tok = make_qwen_tokenizer(false);
+    ChatMessage user{"user", "What is this?Answer briefly."};
+    ChatContentPart text, image, more;
+    text.text = "What is this?";
+    image.kind = ChatContentPart::Kind::Image;
+    image.num_image_tokens = 3;
+    more.text = "Answer briefly.";
+    user.parts = {text, image, more};
+    const std::vector<ChatMessage> msgs = {{"system", "Be exact."}, {"user", "Hi"}, {"assistant", "Hello"}, user};
+    ChatTemplateOptions opt;
+    opt.enable_thinking = false;
+    opt.effort = ThinkEffort::Off;
+    const std::string r = tok.apply_chat_template("qwen3_5", msgs, opt);
+    check(r.find("<|im_start|>user\nWhat is this?<|vision_start|><|image_pad|><|image_pad|><|image_pad|><|vision_end|>"
+                 "Answer briefly.<|im_end|>\n") != std::string::npos,
+          "a Qwen3.5 image keeps its place between the text parts");
+    check(tok.chat_image_message_order("qwen3_5", msgs, opt) == std::vector<size_t>{3}, "the image belongs to the last message");
+}
+
 void test_o11y_flash_template() {
     Tokenizer generic_tok = make_qwen_tokenizer(false);
     Tokenizer o11y_tok = make_qwen_tokenizer(true);
@@ -858,6 +878,7 @@ void test_qwen38_capabilities_and_fail_closed() {
 }
 
 int main() {
+    test_qwen35_image_parts();
     test_o11y_flash_template();
     test_o11y_token_spans();
     test_o11y_argument_branches();

@@ -138,7 +138,7 @@ void load_vision_config_from_dir(const std::string& dir, Qwen4VisionConfig& cfg)
 inline void check_supported_geometry(const Qwen4VisionConfig& cfg) {
     if (cfg.hidden_size != 1152 || cfg.num_heads != 16 || cfg.head_dim != 72 ||
         cfg.patch_size != 16 || cfg.spatial_merge_size != 2 || cfg.temporal_patch_size != 2 ||
-        (cfg.out_hidden_size != 2048 && cfg.out_hidden_size != 2560) ||
+        (cfg.out_hidden_size != 2048 && cfg.out_hidden_size != 2560 && cfg.out_hidden_size != 4096) ||
         cfg.pos_grid_side * cfg.pos_grid_side != cfg.num_position_embeddings) {
         throw std::runtime_error("Fail-closed: unsupported Qwen4 vision_config geometry");
     }

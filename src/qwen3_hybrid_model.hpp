@@ -20,6 +20,7 @@
 namespace xe2 {
 
 struct GpuTop64Mass;
+struct Qwen4VisionContext;
 
 struct Qwen3HybridConfig {
     std::string model_type = "qwen3_5";
@@ -140,6 +141,19 @@ public:
         return xe2::gdn_sstate_layer_bytes(gdn_state_dtype_, local_.Hv, 128, 128);
     }
     int max_splits_ = 128;
+    // Images (serve --vision, one slot): every step uses the M-RoPE kernel, text requests included.
+    ze_kernel_handle_t k_image_rope_ = nullptr;
+    const Qwen4VisionContext* vision_ctx_ = nullptr;   // the running request's images, null for text
+    int vision_start_ = 0;                             // absolute position of row 0 of the current step
+    void enable_images(const std::string& kernel_dir);
+    // Holds a request's image context for one session. Uploads may still read the embeddings, so it drains before it lets go.
+    struct ImageScope {
+        Qwen3HybridEngine& engine;
+        ImageScope(Qwen3HybridEngine& e, const Qwen4VisionContext* ctx) : engine(e) { engine.vision_ctx_ = ctx; }
+        ~ImageScope();
+        ImageScope(const ImageScope&) = delete;
+        ImageScope& operator=(const ImageScope&) = delete;
+    };
     bool use_graph_replay_ = true;
     bool imm_dirty_ = false;
 

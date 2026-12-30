@@ -319,6 +319,10 @@ void test_templates(const Tokenizer& tok) {
             if (std::string(role) == "tool" && (std::string(fam) == "inkling2")) continue; // no tool calling at all
             std::string err;
             try { (void)tok.encode_chat(fam, msgs, opt); } catch (const std::invalid_argument& ex) { err = ex.what(); }
+            if (std::string(role) == "user" && std::string(fam).starts_with("qwen3_5")) {
+                check(err.empty(), std::string("case 6c: ") + fam + " renders images in 'user' messages only");
+                continue;
+            }
             check(err.find("image content is not supported in '" + std::string(role) + "' messages for model family '" +
                            fam + "'") != std::string::npos,
                   std::string("case 6c: ") + fam + " fails closed on an image in a '" + role + "' message");
@@ -330,6 +334,12 @@ void test_templates(const Tokenizer& tok) {
     } catch (const std::invalid_argument& ex) { err = ex.what(); }
     check(err == "messages[1]: image content is not supported in 'assistant' messages for model family 'qwen4_moe'",
           "case 6c: qwen4_moe fails closed on an assistant image with the message index");
+    err.clear();
+    try {
+        (void)tok.encode_chat("qwen3_5", {{"user", "hi"}, image_msg("assistant", 2)}, opt);
+    } catch (const std::invalid_argument& ex) { err = ex.what(); }
+    check(err == "messages[1]: image content is not supported in 'assistant' messages for model family 'qwen3_5'",
+          "case 6c: qwen3_5 fails closed on an assistant image");
 }
 
 } // namespace

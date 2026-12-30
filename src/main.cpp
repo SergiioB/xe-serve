@@ -13070,6 +13070,13 @@ static int run_main(int argc, char** original_argv) {
     xe2::q4_check_kv_zerocopy_prefix_supported(xe2::env_flag_on("XE_KV_ZEROCOPY_PREFIX"), qwen4_full_type,
                                                want_dflash || !dflash_dir.empty(), mtp_k, max_concurrent);
     const bool qwen3_hybrid_type = (model_type == "qwen3_5" || model_type == "qwen3_5_text");
+    // Qwen3.5 images: one serial session on one GPU, with the ViT inside the checkpoint.
+    const bool q35_vision = qwen3_hybrid_type && want_vision;
+    if (q35_vision && (!serve_mode || tp_size != 1 || max_concurrent != 1 || mtp_k > 0 || !dflash2_dir.empty() ||
+                       !vision_path.empty() || !cli_image_paths.empty())) {
+        throw std::runtime_error("Qwen3.5 --vision needs serve on one GPU with --max-concurrent 1, the vision weights inside "
+                                 "--model, and no --mtp-k / --dflash2");
+    }
     const bool llama_dense_type = (model_type == "llama" || model_type == "qwen3");
     if (nvme_prefix_cli.enabled) {
         const bool muse_ram_nvme_ok = (model_type == "muse_glimmer" || model_type == "muse_glimmer_text") &&
@@ -15065,7 +15072,27 @@ static int run_main(int argc, char** original_argv) {
         }
         if (serve_mode) {
             auto hcfg = http_cfg(engine.max_seq_);
-            Qwen3LineageCache q3_pc(prefix_cache_enabled && prefix_cache_mb != 0, q3_pc_budget);
+            std::unique_ptr<xe2::Qwen4VisionEncoder> q35_encoder;
+            if (q35_vision) {
+                if (engine.cfg_.hidden_size != 4096 || engine.cfg_.head_dim != 256 || engine.cfg_.rotary_dim != 64 ||
+                    q3_kv_quant != xe2::Q3KvQuant::Bf16) {
+                    throw std::runtime_error("Qwen3.5 --vision supports the 9B model with --kv-quant bf16 only");
+                }
+                q35_encoder = std::make_unique<xe2::Qwen4VisionEncoder>(engine.l0_, kernel_dir, model_dir, model_dir,
+                                                                       xe2::VisionWeightResidency::Device, vision_image_cache_bytes);
+                auto* vp = q35_encoder.get();
+                if (vp->cfg_.out_hidden_size != engine.cfg_.hidden_size || vp->cfg_.image_token_id != tok.token_to_id("<|image_pad|>")) {
+                    throw std::runtime_error("Fail-closed: the vision tower does not match the Qwen3.5 text model");
+                }
+                engine.enable_images(kernel_dir);
+                hcfg.vision = true;
+                hcfg.vision_image_cache_stats = [vp] { return vp->image_cache_stats(); };
+                hcfg.vision_probe = [vp](const uint8_t* b, size_t n, int& gh, int& gw, int& nt, std::string& e) {
+                    return vp->probe_image_tokens(b, n, gh, gw, nt, e);
+                };
+            }
+            // The lineage cache is keyed by tokens, and two images of one size have the same tokens.
+            Qwen3LineageCache q3_pc(!q35_vision && prefix_cache_enabled && prefix_cache_mb != 0, q3_pc_budget);
             hcfg.prefix_cache = q3_pc.enabled();
             hcfg.prefix_cache_bytes = [&q3_pc] { return q3_pc.cur_bytes(); };
             hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
@@ -15076,10 +15103,14 @@ static int run_main(int argc, char** original_argv) {
             std::printf("[prefix-cache] %s (%s)\n", q3_pc.enabled() ? "enabled" : "disabled",
                         q3_pc.enabled() ? ("Tier-2 GDN lineage snapshots, budget=" +
                                            std::to_string(q3_pc.max_bytes() >> 20) + " MiB").c_str()
-                                        : "--no-prefix-cache");
+                                        : q35_vision ? "--vision" : "--no-prefix-cache");
             return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
                 SessionIO io = make_server_io(req, std::move(cb), st);
+                Qwen4PromptVision vision(q35_encoder.get(), req.prompt_ids, req.images);
+                vision.encode_suffix(0);
+                vision.apply_timing(&st);
+                xe2::Qwen3HybridEngine::ImageScope images(engine, req.images.empty() ? nullptr : &vision.context);
                 run_qwen3_hybrid_session(engine, req.prompt_ids, chunk, req.max_tokens,
                                          suffix_k, req.stop_on_eos, eos_ids, req.sampling, "", io, live_ptr, mtp_k,
                                          q3_pc.enabled() ? &q3_pc : nullptr, req.system_prefix_tokens, q3_think_open);

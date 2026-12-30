@@ -3991,7 +3991,8 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                 continue;
             }
             sp("<|im_start|>" + m.role + "\n");
-            dt(m.content);
+            if (m.role == "user" && model_family != "qwen3_next") emit_qwen4_content(m);
+            else dt(m.content);   // images fail closed: other roles, and Qwen3-Next has no vision encoder
             if (m.role == "assistant" && !m.tool_calls.empty()) emit_chatml_assistant_calls(m);
             sp("<|im_end|>\n");
         }
