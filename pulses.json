@@ -2,6 +2,27 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "branch:compute/scripts-xe-exec-and-check-pr",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "fix(scripts): align xe-exec GPU locks, add multi-GPU & disk guard, RAM-aware check-pr jobs",
+      "branch": "compute/scripts-xe-exec-and-check-pr",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/71ef20ca28a4c36dfb5b7f1718d932835b091688",
+      "sha": "71ef20ca28a4c36dfb5b7f1718d932835b091688",
+      "areas": [
+        "tests/test_xe_exec_and_check_pr.py",
+        "scripts/check-pr.sh",
+        "scripts/xe-exec"
+      ],
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to compute/scripts-xe-exec-and-check-pr",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T17:32:32Z",
+      "expires_at": "2026-12-30T17:34:32Z"
+    },
+    {
       "key": "branch:compute/billboard-workflow-throttle",
       "source": "commit",
       "agent": "@SergiioB",
@@ -38,25 +59,6 @@
       "ttl_seconds": 120,
       "updated_at": "2026-12-30T17:31:45Z",
       "expires_at": "2026-12-30T17:33:45Z"
-    },
-    {
-      "key": "branch:compute/ci-cache-and-docs-skip",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "perf(ci): add BuildKit GHA cache, pip wheel cache, and Level Zero SDK cache",
-      "branch": "compute/ci-cache-and-docs-skip",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/2a5124ca656d96f870c27ead80f78bd92209e9c0",
-      "sha": "2a5124ca656d96f870c27ead80f78bd92209e9c0",
-      "areas": [
-        ".github/workflows/ci.yml"
-      ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to compute/ci-cache-and-docs-skip",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:30:25Z",
-      "expires_at": "2026-12-30T17:32:25Z"
     }
   ]
 }
