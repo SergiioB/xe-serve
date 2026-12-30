@@ -2,25 +2,25 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:620",
-      "source": "pr",
+      "key": "branch:main",
+      "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "docs(benchmarks,skills): record #580 B50 receipt and codify critical PR review traps",
-      "branch": "docs/benchmarks-580-and-critical-review-skills",
-      "pr": 620,
-      "url": "https://github.com/SergiioB/xe-serve/pull/620",
-      "sha": "126fce8db8d0a16fabda44c1040607e5983800ab",
+      "topic": "Merge pull request #620 from SergiioB/docs/benchmarks-580-and-critical-review-skills",
+      "branch": "main",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/67bf8037e75bfa41c4f6c99f789b67e7dc522c3e",
+      "sha": "67bf8037e75bfa41c4f6c99f789b67e7dc522c3e",
       "areas": [
         "docs/BENCHMARKS.md",
         "skills/xe-serve-contracts/SKILL.md",
         "skills/xe-serve-kernel-pr/SKILL.md"
       ],
-      "commits": 0,
-      "note": "PR #620 opened",
+      "commits": 2,
+      "note": "Pushed 2 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T13:53:22Z",
-      "expires_at": "2026-12-30T13:55:22Z"
+      "updated_at": "2026-12-30T14:03:15Z",
+      "expires_at": "2026-12-30T14:05:15Z"
     }
   ]
 }
