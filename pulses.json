@@ -6,23 +6,25 @@
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "Merge pull request #576 from vogeligor-oss/fix/muse-vision-vram-budget",
+      "topic": "Merge pull request #544 from Danmoreng/perf/nemochonk-batched-decode",
       "branch": "main",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/878f1334c5cc933134c6056efbcd93ed64bd4482",
-      "sha": "878f1334c5cc933134c6056efbcd93ed64bd4482",
+      "url": "https://github.com/SergiioB/xe-serve/commit/085f066fd202c6936c26e12a0e7a3056ddfcb4b4",
+      "sha": "085f066fd202c6936c26e12a0e7a3056ddfcb4b4",
       "areas": [
-        "src/l0_runtime.cpp",
-        "src/l0_runtime.hpp",
-        "src/muse_batch.hpp",
-        "tests/test_muse_batch_cpu.cpp",
-        "docs/MUSE-BATCHING.md"
+        "kernels/build_all.sh",
+        "kernels/nemochonk_ops.cl",
+        "kernels/qwen4_exl3.cl",
+        "src/nemochonk_model.cpp",
+        "tests/test_nemochonk_exl3_plan_gpu.cpp",
+        "tests/test_nemochonk_rowinv_ocl_cpu.cpp",
+        "tests/test_nemochonk_slots_ocl_cpu.cpp"
       ],
-      "commits": 2,
-      "note": "Pushed 2 commit(s) to main",
+      "commits": 9,
+      "note": "Pushed 9 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T13:46:56Z",
-      "expires_at": "2026-12-30T13:48:56Z"
+      "updated_at": "2026-12-30T13:47:35Z",
+      "expires_at": "2026-12-30T13:49:35Z"
     }
   ]
 }
