@@ -2,29 +2,31 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:main",
+      "key": "branch:fix/e2e-audit-router-minicpm",
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "feat(router): add Design-C multi-process Router Mode (#525) (#615)",
-      "branch": "main",
+      "topic": "Harden Router Mode and MiniCPM-o-5.5 after live B70 E2E audit",
+      "branch": "fix/e2e-audit-router-minicpm",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/93b516f8af3c83dd6f42f0c12cb7694482c5175a",
-      "sha": "93b516f8af3c83dd6f42f0c12cb7694482c5175a",
+      "url": "https://github.com/SergiioB/xe-serve/commit/c2bfdd86ecca0684654b71c826b175c651f28cad",
+      "sha": "c2bfdd86ecca0684654b71c826b175c651f28cad",
       "areas": [
-        "src/platform_process.hpp",
+        "src/http_server.cpp",
+        "src/minicpmo55_model.cpp",
         "src/router_config.hpp",
-        "src/router_responses_store.hpp",
         "src/router_server.cpp",
         "src/router_server.hpp",
-        "tests/test_router_cpu.cpp",
-        "docs/ROUTER.md"
+        "src/tokenizer.cpp",
+        "tests/test_engine_parity_matrix.py",
+        "tests/test_minicpmo55_cpu.cpp",
+        "tests/test_router_cpu.cpp"
       ],
       "commits": 1,
-      "note": "Pushed 1 commit(s) to main",
+      "note": "Pushed 1 commit(s) to fix/e2e-audit-router-minicpm",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T10:08:07Z",
-      "expires_at": "2026-12-30T10:10:07Z"
+      "updated_at": "2026-12-30T10:56:39Z",
+      "expires_at": "2026-12-30T10:58:39Z"
     }
   ]
 }
