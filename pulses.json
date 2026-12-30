@@ -2,21 +2,29 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:fix/router-525-hardening",
-      "source": "commit",
+      "key": "pr:621",
+      "source": "pr",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "docs(changelog): document Router Mode #525 hardening and /ui multi-model switcher",
+      "topic": "fix(router): harden worker transitions, structured /v1/responses continuity, pre-eviction validation & endpoint parity (#525)",
       "branch": "fix/router-525-hardening",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/28a21c170cb5e41b9528848b78dab7dec625a6dc",
+      "pr": 621,
+      "url": "https://github.com/SergiioB/xe-serve/pull/621",
       "sha": "28a21c170cb5e41b9528848b78dab7dec625a6dc",
-      "areas": [],
-      "commits": 2,
-      "note": "Pushed 2 commit(s) to fix/router-525-hardening",
+      "areas": [
+        "src/router_config.hpp",
+        "src/router_responses_store.hpp",
+        "src/router_server.cpp",
+        "src/router_server.hpp",
+        "src/web_ui_asset.hpp",
+        "tests/test_router_cpu.cpp",
+        "docs/ROUTER.md"
+      ],
+      "commits": 0,
+      "note": "PR #621 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T14:57:53Z",
-      "expires_at": "2026-12-30T14:59:53Z"
+      "updated_at": "2026-12-30T14:57:56Z",
+      "expires_at": "2026-12-30T14:59:56Z"
     }
   ]
 }
