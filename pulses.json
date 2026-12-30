@@ -6,21 +6,19 @@
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "Merge pull request #634 from SergiioB/compute/scripts-xe-exec-and-check-pr",
+      "topic": "Merge pull request #633 from SergiioB/compute/ci-cache-and-docs-skip",
       "branch": "main",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/dfa3b985dc088aafa868c64018299e66312598f6",
-      "sha": "dfa3b985dc088aafa868c64018299e66312598f6",
+      "url": "https://github.com/SergiioB/xe-serve/commit/88196ca677010b0be1b64bf1048eba199327e3bb",
+      "sha": "88196ca677010b0be1b64bf1048eba199327e3bb",
       "areas": [
-        "tests/test_xe_exec_and_check_pr.py",
-        "scripts/check-pr.sh",
-        "scripts/xe-exec"
+        ".github/workflows/ci.yml"
       ],
       "commits": 2,
       "note": "Pushed 2 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:56:16Z",
-      "expires_at": "2026-12-30T17:58:16Z"
+      "updated_at": "2026-12-30T18:03:07Z",
+      "expires_at": "2026-12-30T18:05:07Z"
     }
   ]
 }
