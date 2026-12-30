@@ -2,34 +2,23 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:622",
-      "source": "pr",
-      "agent": "@Lucasmind",
-      "author": "Lucasmind",
-      "topic": "fix(uma): count the reclaimable GPU page pool as available host RAM",
-      "branch": "fix/host-mem-gpu-reclaim",
-      "pr": 622,
-      "url": "https://github.com/SergiioB/xe-serve/pull/622",
-      "sha": "add0d1b114f4f634285b5a177879e3094205c143",
+      "key": "branch:compute/audit-cpp-parallel-cache",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "perf(audit): parallelize C++ warning check and share gcc -E cache",
+      "branch": "compute/audit-cpp-parallel-cache",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/2d2bdd652d235fd66b13b2a96125ca2da6ec1715",
+      "sha": "2d2bdd652d235fd66b13b2a96125ca2da6ec1715",
       "areas": [
-        "src/hardware_doctor.hpp",
-        "src/hardware_policy.hpp",
-        "src/host_util.hpp",
-        "src/hy41_engram.cpp",
-        "src/inkling2_prefix_cache.hpp",
-        "src/llama_prefix_cache.hpp",
-        "src/mem_summary.hpp",
-        "src/qwen4_ngram.hpp",
-        "src/qwen4_prefix_cache.hpp",
-        "tests/test_hardware_policy_cpu.cpp",
-        "tests/test_host_mem_available_cpu.cpp",
-        "docs/LAPTOP-IGPU-GUIDE.md"
+        "tests/test_audit_static_parallel.py"
       ],
-      "commits": 0,
-      "note": "PR #622 synchronize",
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to compute/audit-cpp-parallel-cache",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T15:31:42Z",
-      "expires_at": "2026-12-30T15:33:42Z"
+      "updated_at": "2026-12-30T17:11:59Z",
+      "expires_at": "2026-12-30T17:13:59Z"
     }
   ]
 }
