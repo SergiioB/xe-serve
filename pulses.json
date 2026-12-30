@@ -2,15 +2,15 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:645",
+      "key": "pr:643",
       "source": "pr",
       "agent": "@Danmoreng",
       "author": "Danmoreng",
-      "topic": "MiniCPM-o 5.5 [6/6] Stream validated client tool calls during duplex conversations",
-      "branch": "feat/minicpmo55-live-tools",
-      "pr": 645,
-      "url": "https://github.com/SergiioB/xe-serve/pull/645",
-      "sha": "6129efe240be5b4f5541e792cbf63ab9b1b88f4c",
+      "topic": "MiniCPM-o 5.5 [4/6] Add optional on-device microphone captions with Cohere Nano and Silero",
+      "branch": "feat/minicpmo55-native-transcripts",
+      "pr": 643,
+      "url": "https://github.com/SergiioB/xe-serve/pull/643",
+      "sha": "3ac0c5db9fd299f376305964c6228f301a0dd23a",
       "areas": [
         "kernels/build_all.sh",
         "kernels/minicpmo55_asr.h",
@@ -23,13 +23,13 @@
         "src/http_connection.hpp",
         "src/http_server.cpp",
         "src/http_server.hpp",
-        "src/json_mini.hpp"
+        "src/microphone_captions.hpp"
       ],
       "commits": 0,
-      "note": "PR #645 synchronize",
+      "note": "PR #643 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T20:02:51Z",
-      "expires_at": "2026-12-30T20:04:51Z"
+      "updated_at": "2026-12-30T20:16:59Z",
+      "expires_at": "2026-12-30T20:18:59Z"
     }
   ]
 }
