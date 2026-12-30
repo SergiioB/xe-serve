@@ -1,24 +1,4 @@
 {
   "schema": 1,
-  "pulses": [
-    {
-      "key": "pr:619",
-      "source": "pr",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "smoke: billboard PR presence test (do not merge)",
-      "branch": "smoke/billboard-pr-pulse",
-      "pr": 619,
-      "url": "https://github.com/SergiioB/xe-serve/pull/619",
-      "sha": "90e19014768f98239e1da727b49666475c452d0f",
-      "areas": [
-        "docs/BILLBOARD-SMOKE-TEST.md"
-      ],
-      "commits": 0,
-      "note": "PR #619 synchronize",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T13:44:03Z",
-      "expires_at": "2026-12-30T13:46:03Z"
-    }
-  ]
+  "pulses": []
 }
