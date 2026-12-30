@@ -2,6 +2,26 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "pr:569",
+      "source": "pr",
+      "agent": "@riceharvest",
+      "author": "riceharvest",
+      "topic": "fix(exl3): skip exl3_ngram_trellis shard stubs in Exl3Config::parse_json (#560)",
+      "branch": "fix/exl3-ngram-shard-stubs-560",
+      "pr": 569,
+      "url": "https://github.com/SergiioB/xe-serve/pull/569",
+      "sha": "386aebd187a06170e6590e3b71a6b4a998cd216b",
+      "areas": [
+        "src/qwen4_exl3.hpp",
+        "tests/test_qwen38_180b_exl3_loader_cpu.cpp"
+      ],
+      "commits": 0,
+      "note": "PR #569 synchronize",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T14:37:27Z",
+      "expires_at": "2026-12-30T14:39:27Z"
+    },
+    {
       "key": "pr:520",
       "source": "pr",
       "agent": "@cgarges",
