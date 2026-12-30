@@ -329,10 +329,15 @@ struct Q4TpSpMoeBudget {
     uint64_t driver_reserve_bytes = 0;
 
     bool fits() const noexcept {
-        const unsigned __int128 need =
-            (unsigned __int128)moe_full_bytes + non_moe_bytes + mtp_bytes + kv_bytes + scratch_bytes +
-            driver_reserve_bytes;
-        return total_vram_bytes > 0 && need <= (unsigned __int128)total_vram_bytes;
+        if (total_vram_bytes == 0) return false;
+        uint64_t rem = total_vram_bytes;
+        const uint64_t parts[6] = {moe_full_bytes, non_moe_bytes, mtp_bytes,
+                                   kv_bytes, scratch_bytes, driver_reserve_bytes};
+        for (uint64_t part : parts) {
+            if (part > rem) return false;
+            rem -= part;
+        }
+        return true;
     }
 };
 
