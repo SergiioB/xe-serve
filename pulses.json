@@ -2,31 +2,24 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:main",
+      "key": "branch:feat/moonshot-m3-m5-sam-tree-and-coupled-gumbel",
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "perf(qsa): shared-KV verify & 3-plane INT8 XMX attention (1.52x-2.00x verify, -5.8% live DFlash) (#601)",
-      "branch": "main",
+      "topic": "fix(sam): gate experimental 1-fork tree verify behind XE_SAM_ENABLE_1FORK=1 (default OFF) and require FP32 GDN state",
+      "branch": "feat/moonshot-m3-m5-sam-tree-and-coupled-gumbel",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/58bf7f9ecb089a6375f9da55fcc83c845600838d",
-      "sha": "58bf7f9ecb089a6375f9da55fcc83c845600838d",
+      "url": "https://github.com/SergiioB/xe-serve/commit/a187cc782fca0a229e13a10c97d25b36ce4ec171",
+      "sha": "a187cc782fca0a229e13a10c97d25b36ce4ec171",
       "areas": [
-        "kernels/build_all.sh",
-        "kernels/qwen4_kv_int4.cl",
-        "kernels/qwen4_kv_manifold.cl",
-        "kernels/qwen4_ops.cl",
         "src/qwen4_model.cpp",
-        "src/qwen4_model.hpp",
-        "src/xe_core/xq_int8_attn.hpp",
-        "tests/bench_qsa_3plane_verify_gpu.cpp",
-        "tests/test_3plane_int8_attn_cpu.cpp"
+        "src/qwen4_model.hpp"
       ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to main",
+      "commits": 3,
+      "note": "Pushed 3 commit(s) to feat/moonshot-m3-m5-sam-tree-and-coupled-gumbel",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T09:01:14Z",
-      "expires_at": "2026-12-30T09:03:14Z"
+      "updated_at": "2026-12-30T09:04:06Z",
+      "expires_at": "2026-12-30T09:06:06Z"
     }
   ]
 }
