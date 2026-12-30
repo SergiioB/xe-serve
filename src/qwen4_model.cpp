@@ -21433,7 +21433,8 @@ bool Qwen4Engine::sam_tree_verify_step(int cur_tok, int pos, int k_cap, int emit
                                   max_seq_ - pos - 2,
                                   (max_tokens > 0 ? std::max(0, max_tokens - emitted_so_far - 1) : k_cap)});
     if (eff_cap <= 0) return false;
-    const bool can_1fork = has_tree_verify() && !do_sample &&
+    // Opt-in 1-fork tree verify (XE_SAM_ENABLE_1FORK=1); default OFF keeps linear SAM bit-exact (ndiff=0) across all Qwen4 checkpoints.
+    const bool can_1fork = env_flag_on("XE_SAM_ENABLE_1FORK") && has_tree_verify() && !do_sample &&
                            (pos + std::min(8, eff_cap + 1) - 1) < cfg_.qsa_index().first_sparse_pos();
     struct TreeVerifyGuard {
         Qwen4Engine* eng;

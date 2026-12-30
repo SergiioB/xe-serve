@@ -1726,7 +1726,7 @@ public:
     bool has_tree_verify() const {
         return k_tree_ple_conv_ != nullptr && k_tree_gdn_conv_ != nullptr &&
                k_tree_gdn_step_ != nullptr && k_tree_qkv_rope_ != nullptr &&
-               k_tree_attn_s1_ != nullptr && !mrope_step_active_ && kv_sym(Q4KvQuant::Bf16);
+               k_tree_attn_s1_ != nullptr && !mrope_step_active_ && kv_sym(Q4KvQuant::Bf16) && gdn_state_dtype_ == GdnStateDtype::F32;
     }
     void set_tree_verify(bool on) { tree_verify_active_ = on && has_tree_verify(); }
     void promote_tree_fork(int pos0, int fork_idx, int n_fork_acc);
