@@ -2,64 +2,24 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:main",
+      "key": "branch:perf/moonshot-ngpu-mailbox-and-odd-cards",
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "feat(spec): zero-sidecar SAMTreeDrafter, SpecCostModel, and TreeVerifyDriver (M3/M5) (#606)",
-      "branch": "main",
+      "topic": "chore(tp): compact new declarations in qwen4_model.hpp and tp_prefill_overlap.hpp within G6 limits",
+      "branch": "perf/moonshot-ngpu-mailbox-and-odd-cards",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/d2c95896783beeab0d94ee26ce67ce86227a7673",
-      "sha": "d2c95896783beeab0d94ee26ce67ce86227a7673",
+      "url": "https://github.com/SergiioB/xe-serve/commit/634faffafcf1885f109be5f17bc8ecd87e9acd31",
+      "sha": "634faffafcf1885f109be5f17bc8ecd87e9acd31",
       "areas": [
-        "src/muse_glimmer_model.cpp",
-        "src/muse_glimmer_model.hpp",
-        "src/muse_spec_policy.hpp",
-        "src/muse_tree_spec.hpp",
-        "src/qwen4_adaptive_k.hpp",
-        "src/qwen4_model.cpp",
         "src/qwen4_model.hpp",
-        "src/qwen4_solospec.hpp",
-        "src/xe_core/sam_tree_drafter.hpp",
-        "src/xe_core/spec_cost_model.hpp",
-        "src/xe_core/tree_verify_driver.hpp",
-        "tests/test_sam_tree_and_cost_model_cpu.cpp"
+        "src/xe_core/tp_prefill_overlap.hpp"
       ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to main",
+      "commits": 5,
+      "note": "Pushed 5 commit(s) to perf/moonshot-ngpu-mailbox-and-odd-cards",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T09:21:20Z",
-      "expires_at": "2026-12-30T09:23:20Z"
-    },
-    {
-      "key": "branch:feat/minicpmo55",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "feat(minicpmo55): add native Intel Xe2/XMX engine for openbmb/MiniCPM-o-5_5 (#561)",
-      "branch": "feat/minicpmo55",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/0171ea179b975ba0d54c3b26a10a97af250edf5e",
-      "sha": "0171ea179b975ba0d54c3b26a10a97af250edf5e",
-      "areas": [
-        "kernels/build_all.sh",
-        "kernels/minicpmo55_ops.cl",
-        "src/agent_launcher.hpp",
-        "src/checkpoint_inspect.cpp",
-        "src/minicpmo55_audio.cpp",
-        "src/minicpmo55_audio.hpp",
-        "src/minicpmo55_canvas.hpp",
-        "src/minicpmo55_config.hpp",
-        "src/minicpmo55_duplex.hpp",
-        "src/minicpmo55_fc.hpp",
-        "src/minicpmo55_manifest.hpp",
-        "src/minicpmo55_model.cpp"
-      ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to feat/minicpmo55",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T09:19:31Z",
-      "expires_at": "2026-12-30T09:21:31Z"
+      "updated_at": "2026-12-30T09:26:56Z",
+      "expires_at": "2026-12-30T09:28:56Z"
     }
   ]
 }
