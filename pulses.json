@@ -2,6 +2,27 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "branch:perf/moonshot-c16-beat-bline-batching",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "fix(swarm): gate adaptive M32 swarm and adaptive interleave opt-in (default OFF)",
+      "branch": "perf/moonshot-c16-beat-bline-batching",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/43c12d66e297ce8830da029537465e84bb0ef140",
+      "sha": "43c12d66e297ce8830da029537465e84bb0ef140",
+      "areas": [
+        "src/qwen4_interleave_policy.hpp",
+        "src/qwen4_swarm_scheduler.hpp",
+        "tests/test_c16_swarm_batching_cpu.cpp"
+      ],
+      "commits": 3,
+      "note": "Pushed 3 commit(s) to perf/moonshot-c16-beat-bline-batching",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T08:11:43Z",
+      "expires_at": "2026-12-30T08:13:43Z"
+    },
+    {
       "key": "branch:main",
       "source": "commit",
       "agent": "@SergiioB",
@@ -30,25 +51,6 @@
       "ttl_seconds": 120,
       "updated_at": "2026-12-30T08:10:51Z",
       "expires_at": "2026-12-30T08:12:51Z"
-    },
-    {
-      "key": "branch:perf/moonshot-ngpu-mailbox-and-odd-cards",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "chore(qwen4): compact Qwen4TPGroup declarations within G6 header budget",
-      "branch": "perf/moonshot-ngpu-mailbox-and-odd-cards",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/9f2f0bca015ee4c74a616c8e765505325e46345e",
-      "sha": "9f2f0bca015ee4c74a616c8e765505325e46345e",
-      "areas": [
-        "src/qwen4_model.hpp"
-      ],
-      "commits": 5,
-      "note": "Pushed 5 commit(s) to perf/moonshot-ngpu-mailbox-and-odd-cards",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T08:08:57Z",
-      "expires_at": "2026-12-30T08:10:57Z"
     }
   ]
 }
