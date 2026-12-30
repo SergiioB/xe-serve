@@ -2870,6 +2870,13 @@ void render_glm_tool_call(const ChatToolCall& tc, Sp&& sp, Dt&& dt) {
     sp("</tool_call>");
 }
 
+// Start of a named tool's JSON call, as far as the request already decides it.
+static std::string json_call_open(const ChatTemplateOptions& opt) {
+    const std::string key = xe2::forced_enum_key(opt);
+    return "{\"name\": " + json_escape(opt.tool_choice_name) + ", \"arguments\": " +
+           (key.empty() ? std::string() : "{" + json_escape(key) + ": \"");
+}
+
 void Tokenizer::render_chat_spans(const std::string& model_family, const std::vector<ChatMessage>& messages,
                                   const ChatTemplateOptions& opt, std::vector<ChatSpan>& spans,
                                   std::vector<const ChatMessage*>& image_msgs) const {
@@ -4002,7 +4009,7 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                 const bool has_tc_tok = (token_to_id("<tool_call>") >= 0 && token_to_id("</tool_call>") >= 0);
                 if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
                     if (has_tc_tok) sp("<tool_call>\n"); else dt("<tool_call>\n");
-                    dt("{\"name\": " + json_escape(opt.tool_choice_name) + ", \"arguments\": ");
+                    dt(json_call_open(opt));
                 } else if (opt.tool_choice_mode == "required") {
                     if (has_tc_tok) sp("<tool_call>\n"); else dt("<tool_call>\n");
                 }
@@ -4666,7 +4673,7 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                 const bool has_tc_tok = (token_to_id("<tool_call>") >= 0 && token_to_id("</tool_call>") >= 0);
                 if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
                     if (has_tc_tok) sp("<tool_call>\n"); else dt("<tool_call>\n");
-                    dt("{\"name\": " + json_escape(opt.tool_choice_name) + ", \"arguments\": ");
+                    dt(json_call_open(opt));
                 } else if (opt.tool_choice_mode == "required") {
                     if (has_tc_tok) sp("<tool_call>\n"); else dt("<tool_call>\n");
                 }
@@ -4828,7 +4835,10 @@ std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family,
         if (opt.enable_thinking && opt.effort != ThinkEffort::Off) return "";
         const bool legacy = token_to_id("<|tool_call>") < 0 && token_to_id("<|call>") >= 0;
         std::string prefix = legacy ? "<|call>call:" : "<|tool_call>call:";
-        if (opt.tool_choice_mode == "function") prefix += opt.tool_choice_name + "{";
+        if (opt.tool_choice_mode == "function") {
+            prefix += opt.tool_choice_name + "{";
+            if (const std::string arg = xe2::gemma_forced_enum(opt); !arg.empty()) prefix += arg + std::string(xe2::gemma_quote);
+        }
         return prefix;
     }
     if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" || model_family == "qwen4" ||
@@ -4845,7 +4855,7 @@ std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family,
     if (model_family == "qwen3_5" || model_family == "qwen3_5_text" || model_family == "qwen3_next" ||
         token_to_id("<|im_start|>") >= 0) {
         if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
-            return "<tool_call>\n{\"name\": " + json_escape(opt.tool_choice_name) + ", \"arguments\": ";
+            return "<tool_call>\n" + json_call_open(opt);
         }
         if (opt.tool_choice_mode == "required") {
             return "<tool_call>\n";

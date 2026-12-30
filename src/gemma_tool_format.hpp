@@ -4,6 +4,7 @@
 #pragma once
 
 #include "json_mini.hpp"
+#include "tool_enum_prefill.hpp"
 
 #include <algorithm>
 #include <string_view>
@@ -65,6 +66,13 @@ void gemma_value(const JsonVal& value, const Control& control, const Data& data,
         }
         control("}");
     } else data(json_stringify(value));
+}
+
+// "key:" of a call whose argument is one forced enum (tool_enum_prefill.hpp), or "". The opening quote follows it.
+template <class Options>
+std::string gemma_forced_enum(const Options& opt) {
+    const std::string key = forced_enum_key(opt);
+    return gemma_bare_name(key) ? key + ":" : std::string();
 }
 
 template <class Messages, class Options, class Control, class Data>
@@ -169,6 +177,10 @@ void render_gemma_chat(const Messages& messages, const Options& opt, const Gemma
             if (opt.tool_choice_mode == "function") {
                 dt(opt.tool_choice_name);
                 sp("{");
+                if (const std::string arg = gemma_forced_enum(opt); !arg.empty()) {
+                    dt(arg);
+                    sp(std::string(gemma_quote));
+                }
             }
         }
     }
