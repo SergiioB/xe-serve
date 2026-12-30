@@ -2,23 +2,23 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:compute/audit-cpp-parallel-cache",
-      "source": "commit",
+      "key": "pr:623",
+      "source": "pr",
       "agent": "@SergiioB",
       "author": "SergiioB",
       "topic": "perf(audit): parallelize C++ warning check and share gcc -E cache",
       "branch": "compute/audit-cpp-parallel-cache",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/2d2bdd652d235fd66b13b2a96125ca2da6ec1715",
+      "pr": 623,
+      "url": "https://github.com/SergiioB/xe-serve/pull/623",
       "sha": "2d2bdd652d235fd66b13b2a96125ca2da6ec1715",
       "areas": [
         "tests/test_audit_static_parallel.py"
       ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to compute/audit-cpp-parallel-cache",
+      "commits": 0,
+      "note": "PR #623 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:11:59Z",
-      "expires_at": "2026-12-30T17:13:59Z"
+      "updated_at": "2026-12-30T17:12:17Z",
+      "expires_at": "2026-12-30T17:14:17Z"
     }
   ]
 }
