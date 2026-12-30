@@ -950,9 +950,10 @@ public:
     void *d_cert_lmh_packed_ = nullptr, *d_cert_lmh_scales_ = nullptr, *d_cert_lmh_eps_ = nullptr;
     void *d_cert_lmh_lb_ = nullptr, *d_cert_lmh_ub_ = nullptr, *d_cert_lmh_ids_ = nullptr, *d_cert_lmh_count_ = nullptr;
     size_t cert_lmh_max_survivors_ = 0;
-    bool cert_lmh_active_ = false, cert_lmh_last_m1_ = false;
+    bool cert_lmh_active_ = false, certified_sparse_logits_active_ = false, cert_lmh_force_full_ = true;
+    int cert_lmh_tau_k_ = 0; // 0 = disabled/full BF16; 1..64 = certified K threshold
     void init_certified_lm_head(const SafetensorsStore& st);
-    void ensure_full_logits_if_certified_m1();
+    int cert_lmh_graph_mode() const noexcept;
     void* lm_head_i8_w_  = nullptr;
     void* lm_head_i8_sc_ = nullptr;
     bool use_int8_hc_    = true;
@@ -1338,7 +1339,7 @@ public:
     // Recorded Level-Zero graphs (6 depth buckets: <128, <2051 dense; <8K, <32K, <64K, >=64K sparse)
     // [slot][M][bucket][compute_topk]: greedy steps replay a graph without the top-64 pass.
     static constexpr int kMaxSingleVerifyM = kQ4ExactVerifyRows;
-    ze_command_list_handle_t graph_m1_[kGraphSlots][6][2]{};
+    ze_command_list_handle_t graph_m1_[kGraphSlots][6][2][65]{};
     ze_command_list_handle_t graph_verify_[kGraphSlots][kMaxSingleVerifyM + 1][6][2]{};
     ze_command_list_handle_t graph_verify_tree_[kGraphSlots][kMaxSingleVerifyM + 1][6][2]{};
     ze_command_list_handle_t graph_commit_[kGraphSlots][32][kMaxSingleVerifyM + 1]{}; // slot, first verify row (0..31), committed rows (1..16)
@@ -1839,6 +1840,9 @@ public:
         l0_.d2h(dst, d_logits_, (size_t)rows * cfg_.vocab_size * sizeof(float));
         l0_.sync();
     }
+    void ensure_full_logits_if_certified_m1();
+    void set_certified_lm_head_sampling_params(const SamplingParams& sp, bool has_grammar, bool coupled_gumbel = false) noexcept;
+    void set_certified_lm_head_full_distribution(bool full) noexcept;
     // Scores rows [row0, row0 + rows) of the most recent non-verify prefill forward through the final
     // Hyper-Connection mixer and LM head. rows <= max_decode_batch_; the device logits buffer is decode-sized.
     void read_prefill_logits_rows(int row0, int rows, float* dst);

@@ -6,9 +6,14 @@
 // Stage 1 (xe_lmhead_int6_bounds_bf16):
 //   SIMD16 coarse INT6-g128 matvec over every vocab row.  The packed layout matches
 //   src/xe_core/certified_lm_head.hpp: per 128-weight group, lane l owns 8 weights
-//   packed as 3 coalesced ushort words [word=0..2][lane=0..15], six-bit biased values
-//   (u = q + 32), one BF16 group scale, one certified FP32 row radius eps_row[v].
-//   Outputs shat +/- norm(x) * eps_row * margin and initializes logits_out[v] = -INFINITY.
+//   packed as 3 coalesced ushort words [word=0..2][lane=0..15], symmetric six-bit
+//   values q in -31..31 biased as u = q + 32 in 1..63 (u == 0 never written), one BF16
+//   group scale, one certified FP32 row radius eps_row[v] (which already includes the
+//   analytic Higham gamma_H accumulation and ||x|| sqrt rounding margins for both dots).
+//   Outputs directly-rounded [shat - bound, shat + bound] (nextafter outward) and
+//   initializes logits_out[v] = -INFINITY.  Non-finite x / zero norm / non-finite bound
+//   fails closed by emitting [-INFINITY, +INFINITY] so every row survives and the
+//   >12% compact cap sends stage 2 to the full BF16 head.
 //
 // Compaction (xe_lmhead_compact_survivors_bf16):
 //   Appends every row with ub[v] >= tau_lb (the K-th largest lower bound) to a compact
@@ -127,10 +132,17 @@ kernel void xe_lmhead_int6_bounds_bf16(
     const float nx2  = sub_group_reduce_add(lane_nx2);
     const float normx = sqrt(nx2);
     const float eps = eps_row[v];
-    const float bound = fma(normx * eps, 1.001f, 1e-5f);
+    const float prod = normx * eps;
+    const float bound = isfinite(prod) ? nextafter(prod, INFINITY) : INFINITY;
+    float lb = -INFINITY;
+    float ub = INFINITY;
+    if (isfinite(shat) && isfinite(normx) && normx != 0.0f && isfinite(eps) && isfinite(bound)) {
+        lb = nextafter(shat - bound, -INFINITY);
+        ub = nextafter(shat + bound, INFINITY);
+    }
     if (lane == 0) {
-        lb_out[v] = shat - bound;
-        ub_out[v] = shat + bound;
+        lb_out[v] = lb;
+        ub_out[v] = ub;
         logits_out[v] = -INFINITY;
     }
 }

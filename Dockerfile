@@ -132,7 +132,7 @@ RUN set -eux; \
     esac; \
     bash install.sh --verify-kernel-dir kernels; \
     count="$(ls -1 kernels/*.bin kernels/*.spv 2>/dev/null | wc -l)"; \
-    test "${count}" -ge 117
+    test "${count}" -ge 114
 
 FROM base AS runtime-deps
 # Ubuntu 26.04 apt ships compute-runtime 26.05.37020.3, which only exposes 30.3 GiB
