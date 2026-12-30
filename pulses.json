@@ -6,19 +6,21 @@
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "Merge pull request #631 from SergiioB/ci/windows-ccache",
+      "topic": "Merge pull request #625 from SergiioB/compute/cmake-isolate-build-commit",
       "branch": "main",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/6b746af4339d349e5fe55c7e558eba63ad3388f6",
-      "sha": "6b746af4339d349e5fe55c7e558eba63ad3388f6",
+      "url": "https://github.com/SergiioB/xe-serve/commit/9c74d006ed035ee0d4a2140c4adb7dc7f4d261d6",
+      "sha": "9c74d006ed035ee0d4a2140c4adb7dc7f4d261d6",
       "areas": [
-        ".github/workflows/ci.yml"
+        "src/http_server.cpp",
+        "src/version.hpp",
+        "tests/test_version_commit_cpu.cpp"
       ],
-      "commits": 3,
-      "note": "Pushed 3 commit(s) to main",
+      "commits": 2,
+      "note": "Pushed 2 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:44:26Z",
-      "expires_at": "2026-12-30T17:46:26Z"
+      "updated_at": "2026-12-30T17:44:35Z",
+      "expires_at": "2026-12-30T17:46:35Z"
     },
     {
       "key": "pr:634",
