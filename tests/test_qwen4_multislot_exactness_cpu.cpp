@@ -168,6 +168,10 @@ void test_build_tables_gather() {
         for (int m = 0; m < M; ++m) {
             sid[m >> 3] |= static_cast<uint64_t>(perm[m] & 0xFF) << ((m & 7) * 8);
         }
+        // qwen4_ms_build_tables_meta: the same gather from {slot_id, pos0, n_commit, verify_row} rows. Rows >= M keep
+        // the slot of an earlier, larger step and must not reach the table.
+        std::vector<int> meta(static_cast<size_t>(kMsRows) * 4, S - 1);
+        for (int m = 0; m < M; ++m) meta[static_cast<size_t>(m) * 4] = perm[m];
         std::vector<uint64_t> tbl(static_cast<size_t>(8) * L * kMsRows, 0xDEADBEEFULL);
         for (int i = 0; i < 8 * L * kMsRows; ++i) {
             const int m = i & (kMsRows - 1);
@@ -175,6 +179,9 @@ void test_build_tables_gather() {
             const int col = (i >> 5) / L;
             const int s = ms_slot_of_row_ref(m, sid[0], sid[1], sid[2], sid[3]);
             tbl[i] = (m < M && s < S) ? reg[(static_cast<size_t>(col) * L + lay) * S + s] : 0ULL;
+            const int sm = (m < M) ? meta[static_cast<size_t>(m) * 4] : S;
+            const uint64_t from_meta = (m < M && sm >= 0 && sm < S) ? reg[(static_cast<size_t>(col) * L + lay) * S + sm] : 0ULL;
+            require(from_meta == tbl[i], "qwen4_ms_build_tables_meta differs from qwen4_ms_build_tables");
         }
         for (int col = 0; col < 8; ++col) {
             for (int lay = 0; lay < L; ++lay) {
@@ -463,6 +470,13 @@ void test_kernel_source_and_build_invariants() {
             "qwen4_ms_attn_gqa_xmx_d256_s1 must preserve exact XMX DPAS ((N) << 7) addressing");
     require(ms.find("if (sc > m_max)") != std::string::npos,
             "qwen4_multislot.cl sparse attention must use exact if (sc > m_max) branch");
+    // Qwen3.5 records one batched step per row count and position bucket. Slot ids must reach it as data: baked into the
+    // recording, every other set of active slots records a list of its own.
+    const std::string q3 = read_all(root / "src" / "qwen3_hybrid_model.cpp");
+    require(q3.find("try_get_kernel(mod_ms_, \"qwen4_ms_build_tables_meta\")") != std::string::npos,
+            "Qwen3.5 multi-slot steps must take slot ids from the metadata buffer");
+    require(q3.find("key.push_back((char)(unsigned char)slot_ids[i])") == std::string::npos,
+            "Qwen3.5 multi-slot graph key must not contain slot ids");
     auto require_all_zero_spill_gate = [&](const char* mod_name, int min_kernels) {
         const std::string needle = std::string("(\"") + mod_name + "\",";
         const size_t pos = bld.find(needle);

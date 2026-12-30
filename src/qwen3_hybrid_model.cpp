@@ -1330,7 +1330,7 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
         // Batched multi-slot pointer-table kernels (shared with Qwen4). One launch per layer for every active slot.
         mod_ms_ = l0_.load_module(kernel_dir, "qwen4_multislot",
                                   "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
-        k_ms_build_        = l0_.try_get_kernel(mod_ms_, "qwen4_ms_build_tables");
+        k_ms_build_        = l0_.try_get_kernel(mod_ms_, "qwen4_ms_build_tables_meta");
         k_ms_gdn_core_     = l0_.try_get_kernel(mod_ms_, gdn_state_dtype_ == GdnStateDtype::BF16
                                                              ? "qwen4_ms_gdn_decode_core_m1_bf16s"
                                                              : "qwen4_ms_gdn_decode_core_m1");
@@ -1341,7 +1341,7 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
         k_ms_qkv_rope_i8_  = l0_.try_get_kernel(mod_ms_, "qwen4_ms_qkv_gate_rope_store_i8");
         const bool kv_i8 = (kv_quant_ == Q3KvQuant::Int8);
         std::vector<const char*> missing;
-        if (!k_ms_build_) missing.push_back("qwen4_ms_build_tables");
+        if (!k_ms_build_) missing.push_back("qwen4_ms_build_tables_meta");
         if (!k_ms_gdn_core_) missing.push_back(gdn_state_dtype_ == GdnStateDtype::BF16
                                                    ? "qwen4_ms_gdn_decode_core_m1_bf16s"
                                                    : "qwen4_ms_gdn_decode_core_m1");
@@ -2645,6 +2645,9 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
         l0_.h2d(d_ms_reg_, reg.data(), reg.size() * sizeof(uint64_t));
         l0_.sync();
         d_ms_tbl_ = l0_.alloc_device((size_t)10 * L * 32 * sizeof(uint64_t), 64);
+        d_ms_meta_ = l0_.alloc_device(32 * 4 * sizeof(int), 64);
+        h_ms_meta_ = static_cast<int*>(l0_.alloc_host(32 * 4 * sizeof(int), 64));
+        std::fill(h_ms_meta_, h_ms_meta_ + 32 * 4, 0);
     }
 
     const size_t M = std::max<size_t>((size_t)max_batch_, slots);
@@ -4502,7 +4505,8 @@ void Qwen3HybridEngine::prefill_slot(int slot, const int* tok_ids, const int* po
     if (out_next_tokens && want_head) out_next_tokens[0] = tmp_out[(size_t)M - 1];
 }
 
-void Qwen3HybridEngine::enqueue_slots_body(int M, const int* slot_ids, int bucket) {
+// The slot of each row is read from h_ms_meta_ when the step runs, not when it is recorded.
+void Qwen3HybridEngine::enqueue_slots_body(int M, int bucket) {
     const int H = local_.H, Hq = local_.Hq, Hkv = local_.Hkv, D = local_.D, I = local_.I;
     const int Hk = local_.Hk, Hv = local_.Hv, hv_d = local_.hv_d();
     const int gqa = Hq / Hkv;
@@ -4513,10 +4517,9 @@ void Qwen3HybridEngine::enqueue_slots_body(int M, const int* slot_ids, int bucke
     const bool kv_int8 = (kv_quant_ == Q3KvQuant::Int8);
     const int num_splits = q3_bucket_splits(kv_quant_, bucket);
 
-    uint64_t sid[4] = {0u, 0u, 0u, 0u};
-    for (int m = 0; m < M; ++m) sid[m >> 3] |= (uint64_t)(slot_ids[m] & 0xFF) << ((m & 7) * 8);
+    l0_.h2d(d_ms_meta_, h_ms_meta_, (size_t)M * 4 * sizeof(int));
     l0_.launch(k_ms_build_, (uint32_t)((10 * L * 32 + 255) / 256), 1u, 1u, 256, 1, 1,
-               d_ms_reg_, d_ms_tbl_, M, L, S, sid[0], sid[1], sid[2], sid[3]);
+               d_ms_reg_, d_ms_tbl_, d_ms_meta_, M, L, S);
     auto col = [&](int c, int lay) -> void* {
         return static_cast<uint8_t*>(d_ms_tbl_) + ((size_t)c * (size_t)L + (size_t)lay) * 32ULL * sizeof(uint64_t);
     };
@@ -4646,13 +4649,13 @@ void Qwen3HybridEngine::decode_slots(int num_active, const int* slot_ids, const 
     for (int i = 0; i < num_active; ++i) {
         h_graph_tok_[i] = tok_ids[i];
         h_graph_pos_[i] = positions[i];
+        h_ms_meta_[4 * i] = slot_ids[i];
     }
     const int bucket = q3_split_bucket(max_pos);
     std::string key;
-    key.reserve((size_t)num_active + 2);
+    key.reserve(2);
     key.push_back((char)(unsigned char)num_active);
     key.push_back((char)(unsigned char)bucket);
-    for (int i = 0; i < num_active; ++i) key.push_back((char)(unsigned char)slot_ids[i]);
 
     ze_command_list_handle_t cl = nullptr;
     if (use_graph_replay_ && !l0_.ts_enabled_) {
@@ -4663,7 +4666,7 @@ void Qwen3HybridEngine::decode_slots(int num_active, const int* slot_ids, const 
             auto list = l0_.begin_record();
             l0_.h2d(d_tok_ids_, h_graph_tok_, (size_t)num_active * sizeof(int));
             l0_.h2d(d_positions_, h_graph_pos_, (size_t)num_active * sizeof(int));
-            enqueue_slots_body(num_active, slot_ids, bucket);
+            enqueue_slots_body(num_active, bucket);
             l0_.d2h(h_graph_out_, d_out_tok_, (size_t)num_active * sizeof(int));
             l0_.d2h(h_topk_val_, d_topk_val_, (size_t)num_active * 64u * sizeof(float));
             l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)num_active * 64u * sizeof(int));
@@ -4677,7 +4680,7 @@ void Qwen3HybridEngine::decode_slots(int num_active, const int* slot_ids, const 
     } else {
         l0_.h2d(d_tok_ids_, h_graph_tok_, (size_t)num_active * sizeof(int));
         l0_.h2d(d_positions_, h_graph_pos_, (size_t)num_active * sizeof(int));
-        enqueue_slots_body(num_active, slot_ids, bucket);
+        enqueue_slots_body(num_active, bucket);
         l0_.d2h(h_graph_out_, d_out_tok_, (size_t)num_active * sizeof(int));
         l0_.d2h(h_topk_val_, d_topk_val_, (size_t)num_active * 64u * sizeof(float));
         l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)num_active * 64u * sizeof(int));

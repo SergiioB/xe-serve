@@ -434,6 +434,8 @@ public:
     float* h_mass_ = nullptr;     // pinned [rows_cap * 2]
     void* d_ms_reg_ = nullptr;    // ulong [10][num_layers][num_slots_]
     void* d_ms_tbl_ = nullptr;    // ulong [10][num_layers][32]
+    void* d_ms_meta_ = nullptr;   // int4 [32] {slot_id, -, -, -} per row
+    int* h_ms_meta_ = nullptr;    // host side of d_ms_meta_, copied at the start of every batched step
     int last_slots_rows_ = 0;     // rows of the latest decode_slots call
     bool last_slots_serial_ = false; // true when decode_slots(n=1, slot 0) ran the serial path
     bool slots_topk_ready_ = false;  // h_topk_val_/h_topk_idx_ hold the latest decode_slots top-64 rows
@@ -569,7 +571,7 @@ private:
     void invalidate_step_graphs();
     void enqueue_step_body(int M, int num_splits, bool compute_lm_head, bool is_verify,
                            int out_mode = 0, float mass_temp = 0.0f);
-    void enqueue_slots_body(int M, const int* slot_ids, int bucket);
+    void enqueue_slots_body(int M, int bucket);
     void launch_slot_linear(const Q3PackedLinear& lin, void* x, void* out, int M);
     void enqueue_mtp_body(int M, int num_splits, bool from_target_h, bool compute_lm_head, bool compute_topk);
 };
