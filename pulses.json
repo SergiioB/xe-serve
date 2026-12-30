@@ -2,6 +2,25 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "branch:ci/shard-cpp-suites",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "ci: save shard ccache on main only",
+      "branch": "ci/shard-cpp-suites",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/9e0b04342c9b1d9fc3064af9566ecaaf52cb82c8",
+      "sha": "9e0b04342c9b1d9fc3064af9566ecaaf52cb82c8",
+      "areas": [
+        ".github/workflows/ci.yml"
+      ],
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to ci/shard-cpp-suites",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T17:21:07Z",
+      "expires_at": "2026-12-30T17:23:07Z"
+    },
+    {
       "key": "branch:compute/scripts-xe-exec-and-check-pr",
       "source": "commit",
       "agent": "@SergiioB",
@@ -40,44 +59,6 @@
       "ttl_seconds": 120,
       "updated_at": "2026-12-30T17:19:09Z",
       "expires_at": "2026-12-30T17:21:09Z"
-    },
-    {
-      "key": "branch:compute/cpu-suites-ram-jobs-shared-obj",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "perf(tests): RAM-aware cpu_suites jobs, -pipe/-fuse-ld=lld, -Wuninitialized .o sharing, and --changed",
-      "branch": "compute/cpu-suites-ram-jobs-shared-obj",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/4a7c606228d5a67bf4084a15cfaccccf17457e51",
-      "sha": "4a7c606228d5a67bf4084a15cfaccccf17457e51",
-      "areas": [
-        "tests/test_cpu_suites_runner.py"
-      ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to compute/cpu-suites-ram-jobs-shared-obj",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:19:07Z",
-      "expires_at": "2026-12-30T17:21:07Z"
-    },
-    {
-      "key": "branch:ci/windows-ccache",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "ci: cache the Windows MSVC build with ccache",
-      "branch": "ci/windows-ccache",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/9cb456f651f3535756f9b6539188930b4c56155d",
-      "sha": "9cb456f651f3535756f9b6539188930b4c56155d",
-      "areas": [
-        ".github/workflows/ci.yml"
-      ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to ci/windows-ccache",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:18:43Z",
-      "expires_at": "2026-12-30T17:20:43Z"
     }
   ]
 }
