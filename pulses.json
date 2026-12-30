@@ -2,31 +2,23 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:639",
-      "source": "pr",
-      "agent": "@vogeligor-oss",
-      "author": "vogeligor-oss",
-      "topic": "perf(muse): keep INT4 scales next to the weights in prefill strips and tiles",
-      "branch": "perf/muse-q4-inline-scales",
-      "pr": 639,
-      "url": "https://github.com/SergiioB/xe-serve/pull/639",
-      "sha": "87c95719539782667ba52c5b7f9cc1b8e9d63987",
+      "key": "branch:main",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "Merge pull request #637 from SergiioB/cursor/add-t3-json-850a",
+      "branch": "main",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/d70adcfd16ef667980dc304d130a39965af1ff33",
+      "sha": "d70adcfd16ef667980dc304d130a39965af1ff33",
       "areas": [
-        "kernels/build_all.sh",
-        "kernels/muse_glimmer_ops.cl",
-        "src/muse_glimmer_model.cpp",
-        "src/muse_int4_defaults.hpp",
-        "src/muse_q4_strip.hpp",
-        "tests/test_muse_q4_strip_cpu.cpp",
-        "tests/test_muse_q4_t16_gpu.cpp",
-        "docs/reference/xe2-xmx-kroq-playbooks.md",
-        "skills/xe-serve-xe2-xmx-playbooks/SKILL.md"
+        "t3.json"
       ],
-      "commits": 0,
-      "note": "PR #639 opened",
+      "commits": 2,
+      "note": "Pushed 2 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T18:36:46Z",
-      "expires_at": "2026-12-30T18:38:46Z"
+      "updated_at": "2026-12-30T18:44:52Z",
+      "expires_at": "2026-12-30T18:46:52Z"
     }
   ]
 }
