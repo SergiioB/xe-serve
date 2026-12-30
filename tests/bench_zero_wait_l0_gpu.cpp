@@ -307,39 +307,45 @@ int main(int argc, char** argv) {
         }
 
         // Interleaved AB/BA CCS->BCS->CCS hand-off benchmark:
-        //   A = host-visible copy_event(0/1) vs B = device-only copy_handoff_event(0/1).
-        ze_event_handle_t hv_ev0 = rt.copy_event(0);
-        ze_event_handle_t hv_ev1 = rt.copy_event(1);
-        auto run_handoff = [&](ze_event_handle_t e0, ze_event_handle_t e1, int n) {
+        //   A = host-visible copy_event(0..3) vs B = device-only copy_handoff_event(0..3).
+        // Double-buffered ping-pong (e0[i&1], e1[i&1]) prevents BCS i+1 from consuming a stale
+        // e0 before CCS i resets it across asynchronous CCS/BCS immediate lists.
+        ze_event_handle_t hv_e0[2]  = {rt.copy_event(0), rt.copy_event(2)};
+        ze_event_handle_t hv_e1[2]  = {rt.copy_event(1), rt.copy_event(3)};
+        ze_event_handle_t gpu_e0[2] = {rt.copy_handoff_event(0), rt.copy_handoff_event(2)};
+        ze_event_handle_t gpu_e1[2] = {rt.copy_handoff_event(1), rt.copy_handoff_event(3)};
+        auto run_handoff = [&](ze_event_handle_t e0[2], ze_event_handle_t e1[2], int n) {
             for (int i = 0; i < n; ++i) {
+                ze_event_handle_t a = e0[i & 1];
+                ze_event_handle_t b = e1[i & 1];
                 rt.d2d(d_a, d_b, 4096);
-                rt.ccs_barrier_signal(e0);
-                rt.copy_bcs(d_b, d_a, kHandoffBytes, e1, 1u, &e0);
-                rt.ccs_wait(e1);
-                rt.ccs_reset_event(e0);
-                rt.ccs_reset_event(e1);
+                rt.ccs_barrier_signal(a);
+                rt.copy_bcs(d_b, d_a, kHandoffBytes, b, 1u, &a);
+                rt.ccs_wait(b);
+                rt.ccs_reset_event(a);
+                rt.ccs_reset_event(b);
             }
             rt.sync();
         };
 
-        run_handoff(hv_ev0, hv_ev1, warmup);
-        run_handoff(gpu_ev0, gpu_ev1, warmup);
+        run_handoff(hv_e0, hv_e1, warmup);
+        run_handoff(gpu_e0, gpu_e1, warmup);
 
         std::vector<double> ms_hv_rounds, ms_dev_rounds;
         for (int r = 0; r < rounds; ++r) {
             if ((r & 1) == 0) {
                 auto t0 = std::chrono::steady_clock::now();
-                run_handoff(hv_ev0, hv_ev1, iters);
+                run_handoff(hv_e0, hv_e1, iters);
                 ms_hv_rounds.push_back(ms_since(t0));
                 auto t1 = std::chrono::steady_clock::now();
-                run_handoff(gpu_ev0, gpu_ev1, iters);
+                run_handoff(gpu_e0, gpu_e1, iters);
                 ms_dev_rounds.push_back(ms_since(t1));
             } else {
                 auto t1 = std::chrono::steady_clock::now();
-                run_handoff(gpu_ev0, gpu_ev1, iters);
+                run_handoff(gpu_e0, gpu_e1, iters);
                 ms_dev_rounds.push_back(ms_since(t1));
                 auto t0 = std::chrono::steady_clock::now();
-                run_handoff(hv_ev0, hv_ev1, iters);
+                run_handoff(hv_e0, hv_e1, iters);
                 ms_hv_rounds.push_back(ms_since(t0));
             }
         }
