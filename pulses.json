@@ -2,15 +2,15 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:511",
-      "source": "pr",
-      "agent": "@hotschmoe",
-      "author": "hotschmoe",
-      "topic": "feat(spec): host-RAM hybrid n-gram pool, lossless tree branch fusion, and wave-capped C=8 copy",
-      "branch": "pr-wave3-ram-ngram-tree-fusion",
-      "pr": 511,
-      "url": "https://github.com/SergiioB/xe-serve/pull/511",
-      "sha": "072d6a6c2e05ce43d3ea8071e5317b8bb04eb5e8",
+      "key": "branch:main",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "Merge pull request #511 from hotschmoe/pr-wave3-ram-ngram-tree-fusion",
+      "branch": "main",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/4d4e52486bd24781316e0b466c746527ec6413ac",
+      "sha": "4d4e52486bd24781316e0b466c746527ec6413ac",
       "areas": [
         "src/muse_batch.hpp",
         "src/muse_batch_single_turbo.hpp",
@@ -21,11 +21,11 @@
         "src/xe_ram_ngram.hpp",
         "tests/test_xe_ram_ngram_cpu.cpp"
       ],
-      "commits": 0,
-      "note": "PR #511 synchronize",
+      "commits": 6,
+      "note": "Pushed 6 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T21:02:23Z",
-      "expires_at": "2026-12-30T21:04:23Z"
+      "updated_at": "2026-12-30T21:11:45Z",
+      "expires_at": "2026-12-30T21:13:45Z"
     }
   ]
 }
