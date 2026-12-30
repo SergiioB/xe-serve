@@ -29,6 +29,7 @@ Attribute with `XE_SERVE_TS_PROFILE=1 XE_SERVE_TS_MBU_GBPS=<bw>` (`src/ts_mbu.hp
 | Xe-core & BW | `8` XVEs/core. `bmg_g31` B70: `32` Xe-cores, `608 GB/s` pin (`~593` STREAM). `bmg_g21` B60/B580: `20` Xe-cores, `456 GB/s` |
 | Hardware threads | **`64` per Xe-core at 128-GRF, `32` at 256-GRF** (B70 total: `2,048` / `1,024`) |
 | Work-group limit at SIMD16 | `1,024` work-items at 128-GRF, **`512` at 256-GRF**. `ocloc` compiles a larger 256-GRF group with `0 B` spill, then `zeKernelCreate` fails with `0x78000013` |
+| WG SLM limit | `<= 65,536 B` on `bmg_g21`/`bmg_g31` (prefer `< 61,440 B`); exact `65,536 B` needs dual-SKU `zeKernelCreate` + launch receipt |
 | Work-group slots per wave | `Xe-cores x threads per Xe-core / subgroups per group` |
 | Integer budget at the pin rate | `XVEs x 16 x clock / (weights/s)`: `4.72` ops per weight at 2 bpw on B70, `3.37` on B60. Double it at 4 bpw |
 | Low-bit float DPAS | None. FP8 and MXFP4 weights are decoded in registers first |
