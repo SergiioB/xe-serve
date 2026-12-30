@@ -2,6 +2,25 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "pr:631",
+      "source": "pr",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "ci: cache the Windows MSVC build with ccache",
+      "branch": "ci/windows-ccache",
+      "pr": 631,
+      "url": "https://github.com/SergiioB/xe-serve/pull/631",
+      "sha": "88085830fa0f3b5de8beb3b1d762fbc221b064eb",
+      "areas": [
+        ".github/workflows/ci.yml"
+      ],
+      "commits": 0,
+      "note": "PR #631 synchronize",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T17:41:13Z",
+      "expires_at": "2026-12-30T17:43:13Z"
+    },
+    {
       "key": "pr:632",
       "source": "pr",
       "agent": "@SergiioB",
