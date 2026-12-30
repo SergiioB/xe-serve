@@ -2,23 +2,34 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:637",
-      "source": "pr",
+      "key": "branch:t3/e29a4754",
+      "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "chore: add t3.json project scripts",
-      "branch": "cursor/add-t3-json-850a",
-      "pr": 637,
-      "url": "https://github.com/SergiioB/xe-serve/pull/637",
-      "sha": "e6cca899e42952f4a53739d4a5375245373a7d23",
+      "topic": "test: purge junk and flaky suites, parallelize static CI gates",
+      "branch": "t3/e29a4754",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/db4dedadd8cd56fbd36faf92d994e694013abf3c",
+      "sha": "db4dedadd8cd56fbd36faf92d994e694013abf3c",
       "areas": [
-        "t3.json"
+        "tests/muse_glimmer_template_dump.cpp",
+        "tests/test_async_prefix_snapshot_protocol.py",
+        "tests/test_c16_swarm_batching_cpu.cpp",
+        "tests/test_cancel_prefix_hygiene.py",
+        "tests/test_dense_batch_scheduler_cpu.cpp",
+        "tests/test_dense_verify_exact_cpu.cpp",
+        "tests/test_dflash_ext_cpu.cpp",
+        "tests/test_dflash_w4_cpu.cpp",
+        "tests/test_digit_combine_exact_cpu.cpp",
+        "tests/test_dspine_b16_cpu.cpp",
+        "tests/test_dsv41_cache_cpu.cpp",
+        "tests/test_dsv41_decode_wait_cpu.cpp"
       ],
-      "commits": 0,
-      "note": "PR #637 opened",
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to t3/e29a4754",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T18:09:13Z",
-      "expires_at": "2026-12-30T18:11:13Z"
+      "updated_at": "2026-12-30T18:13:43Z",
+      "expires_at": "2026-12-30T18:15:43Z"
     }
   ]
 }
