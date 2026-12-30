@@ -2,6 +2,26 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "pr:627",
+      "source": "pr",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "ci: split static gates and shard C++ CPU suites across 4 runners",
+      "branch": "ci/shard-cpp-suites",
+      "pr": 627,
+      "url": "https://github.com/SergiioB/xe-serve/pull/627",
+      "sha": "4c5e2a60d501690738460d9711f810cba4354213",
+      "areas": [
+        "tests/test_shift_left_gates.py",
+        ".github/workflows/ci.yml"
+      ],
+      "commits": 0,
+      "note": "PR #627 opened",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T17:16:38Z",
+      "expires_at": "2026-12-30T17:18:38Z"
+    },
+    {
       "key": "pr:626",
       "source": "pr",
       "agent": "@SergiioB",
@@ -19,26 +39,6 @@
       "ttl_seconds": 120,
       "updated_at": "2026-12-30T17:16:21Z",
       "expires_at": "2026-12-30T17:18:21Z"
-    },
-    {
-      "key": "branch:ci/shard-cpp-suites",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "ci: split static gates and shard C++ CPU suites across 4 runners",
-      "branch": "ci/shard-cpp-suites",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/4c5e2a60d501690738460d9711f810cba4354213",
-      "sha": "4c5e2a60d501690738460d9711f810cba4354213",
-      "areas": [
-        "tests/test_shift_left_gates.py",
-        ".github/workflows/ci.yml"
-      ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to ci/shard-cpp-suites",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:15:57Z",
-      "expires_at": "2026-12-30T17:17:57Z"
     },
     {
       "key": "pr:624",
