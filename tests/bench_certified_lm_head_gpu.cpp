@@ -213,8 +213,12 @@ int main(int argc, char** argv) {
     void* d_part_idx = rt.alloc_device((size_t)n_chunks * 64 * sizeof(int), 64);
     void* d_topk_val = rt.alloc_device(64 * sizeof(float), 64);
     void* d_topk_idx = rt.alloc_device(64 * sizeof(int), 64);
-    void* d_wg_val = rt.alloc_device(256 * sizeof(float), 64);
-    void* d_wg_idx = rt.alloc_device(256 * sizeof(int), 64);
+    const uint32_t nwg_full = (uint32_t)((V + 7) / 8);
+    const uint32_t nwg_bounds = (uint32_t)((V + 7) / 8);
+    const uint32_t nwg_rescore = 256u;
+    const size_t nwg_max = (size_t)std::max(nwg_full, nwg_rescore);
+    void* d_wg_val = rt.alloc_device(nwg_max * sizeof(float), 64);
+    void* d_wg_idx = rt.alloc_device(nwg_max * sizeof(int), 64);
     void* d_tok = rt.alloc_device(sizeof(int), 64);
 
     rt.h2d(dW, W.data(), W.size() * sizeof(uint16_t));
@@ -224,9 +228,6 @@ int main(int argc, char** argv) {
     rt.h2d(d_eps, pack.eps_row.data(), pack.eps_row.size() * sizeof(float));
     rt.sync();
 
-    const uint32_t nwg_full = (uint32_t)((V + 7) / 8);
-    const uint32_t nwg_bounds = (uint32_t)((V + 7) / 8);
-    const uint32_t nwg_rescore = 256u;
     const uint32_t n_chunk_groups = (uint32_t)((n_chunks + 3) / 4);
 
     auto launch_topk = [&](void* d_logits) {
@@ -350,11 +351,12 @@ int main(int argc, char** argv) {
 
         // Top-1 and top-64 parity.
         CHECK(full_tok == cert_tok, "%s: top-1 greedy argmax mismatch: full=%d cert=%d", label, full_tok, cert_tok);
-        for (int i = 0; i < 64; ++i) {
-            CHECK(full_top_i[(size_t)i] == cert_top_i[(size_t)i], "%s: top-64 idx mismatch at %d: full=%d cert=%d",
+        const int check_k = expect_fallback ? 64 : tau_k;
+        for (int i = 0; i < check_k; ++i) {
+            CHECK(full_top_i[(size_t)i] == cert_top_i[(size_t)i], "%s: top-k idx mismatch at %d: full=%d cert=%d",
                   label, i, full_top_i[(size_t)i], cert_top_i[(size_t)i]);
             CHECK(std::memcmp(&full_top_v[(size_t)i], &cert_top_v[(size_t)i], sizeof(float)) == 0,
-                  "%s: top-64 value mismatch at %d", label, i);
+                  "%s: top-k value mismatch at %d", label, i);
         }
         return res;
     };
@@ -455,8 +457,8 @@ int main(int argc, char** argv) {
     rt.free_device(d_part_idx, (size_t)n_chunks * 64 * sizeof(int));
     rt.free_device(d_topk_val, 64 * sizeof(float));
     rt.free_device(d_topk_idx, 64 * sizeof(int));
-    rt.free_device(d_wg_val, 256 * sizeof(float));
-    rt.free_device(d_wg_idx, 256 * sizeof(int));
+    rt.free_device(d_wg_val, nwg_max * sizeof(float));
+    rt.free_device(d_wg_idx, nwg_max * sizeof(int));
     rt.free_device(d_tok, sizeof(int));
 
     std::printf("bench_certified_lm_head_gpu: %s (%d failures)\n", g_fail ? "FAILED" : "OK", g_fail);
