@@ -2,34 +2,24 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:638",
+      "key": "pr:570",
       "source": "pr",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "test: purge junk/flaky suites and protect proven-good tests",
-      "branch": "t3/e29a4754",
-      "pr": 638,
-      "url": "https://github.com/SergiioB/xe-serve/pull/638",
-      "sha": "e1c6f54cbc768231d90fb6a01669ed25ede2c1c9",
+      "agent": "@riceharvest",
+      "author": "riceharvest",
+      "topic": "refactor(http): unify HttpServerConfig CLI default builder across engines (#547)",
+      "branch": "refactor/http-server-defaults-547",
+      "pr": 570,
+      "url": "https://github.com/SergiioB/xe-serve/pull/570",
+      "sha": "d22dd193bcc306cb881216b1c33725359cb86898",
       "areas": [
-        "tests/muse_glimmer_template_dump.cpp",
-        "tests/test_async_prefix_snapshot_protocol.py",
-        "tests/test_c16_swarm_batching_cpu.cpp",
-        "tests/test_cancel_prefix_hygiene.py",
-        "tests/test_dense_batch_scheduler_cpu.cpp",
-        "tests/test_dense_verify_exact_cpu.cpp",
-        "tests/test_dflash_ext_cpu.cpp",
-        "tests/test_dflash_w4_cpu.cpp",
-        "tests/test_digit_combine_exact_cpu.cpp",
-        "tests/test_dspine_b16_cpu.cpp",
-        "tests/test_dsv41_cache_cpu.cpp",
-        "tests/test_dsv41_decode_wait_cpu.cpp"
+        "src/http_server.hpp",
+        "tests/test_http_server_defaults_cpu.cpp"
       ],
       "commits": 0,
-      "note": "PR #638 synchronize",
+      "note": "PR #570 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T18:50:36Z",
-      "expires_at": "2026-12-30T18:52:36Z"
+      "updated_at": "2026-12-30T19:00:15Z",
+      "expires_at": "2026-12-30T19:02:15Z"
     }
   ]
 }
