@@ -2,25 +2,34 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:main",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "Merge pull request #530 from wronglebowsk/fix/uma-lnl-chunk-cap",
-      "branch": "main",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/39e1a96ef6e51698a15dc51128b421ef41ae335f",
-      "sha": "39e1a96ef6e51698a15dc51128b421ef41ae335f",
+      "key": "pr:622",
+      "source": "pr",
+      "agent": "@Lucasmind",
+      "author": "Lucasmind",
+      "topic": "fix(uma): count the reclaimable GPU page pool as available host RAM",
+      "branch": "fix/host-mem-gpu-reclaim",
+      "pr": 622,
+      "url": "https://github.com/SergiioB/xe-serve/pull/622",
+      "sha": "a60d3373328b36c36b77570248be3e1f49404b12",
       "areas": [
+        "src/hardware_doctor.hpp",
+        "src/hardware_policy.hpp",
+        "src/host_util.hpp",
+        "src/hy41_engram.cpp",
+        "src/inkling2_prefix_cache.hpp",
+        "src/llama_prefix_cache.hpp",
+        "src/mem_summary.hpp",
+        "src/qwen4_ngram.hpp",
         "src/qwen4_prefix_cache.hpp",
-        "src/vram_reserve.hpp",
-        "tests/test_vram_reserve_cpu.cpp"
+        "tests/test_hardware_policy_cpu.cpp",
+        "tests/test_host_mem_available_cpu.cpp",
+        "docs/LAPTOP-IGPU-GUIDE.md"
       ],
-      "commits": 3,
-      "note": "Pushed 3 commit(s) to main",
+      "commits": 0,
+      "note": "PR #622 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T15:06:47Z",
-      "expires_at": "2026-12-30T15:08:47Z"
+      "updated_at": "2026-12-30T15:17:30Z",
+      "expires_at": "2026-12-30T15:19:30Z"
     }
   ]
 }
