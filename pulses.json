@@ -2,39 +2,15 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:621",
-      "source": "pr",
+      "key": "branch:main",
+      "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "fix(router): harden worker transitions, structured /v1/responses continuity, pre-eviction validation & endpoint parity (#525)",
-      "branch": "fix/router-525-hardening",
-      "pr": 621,
-      "url": "https://github.com/SergiioB/xe-serve/pull/621",
-      "sha": "1f52de5314966e65518323f88c9529758a604520",
-      "areas": [
-        "src/router_config.hpp",
-        "src/router_responses_store.hpp",
-        "src/router_server.cpp",
-        "src/router_server.hpp",
-        "tests/test_router_cpu.cpp",
-        "docs/ROUTER.md"
-      ],
-      "commits": 0,
-      "note": "PR #621 opened",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T14:23:28Z",
-      "expires_at": "2026-12-30T14:25:28Z"
-    },
-    {
-      "key": "pr:563",
-      "source": "pr",
-      "agent": "@vogeligor-oss",
-      "author": "vogeligor-oss",
-      "topic": "fix(muse): pick prefill chunk and tree width that suit INT4 on one card",
-      "branch": "fix/muse-int4-defaults",
-      "pr": 563,
-      "url": "https://github.com/SergiioB/xe-serve/pull/563",
-      "sha": "9de5e3981148e1ce9322ee4701fd856540cf2325",
+      "topic": "Merge pull request #563 from vogeligor-oss/fix/muse-int4-defaults",
+      "branch": "main",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/e6ebd65b034cd41b5cd949bfd466034100587583",
+      "sha": "e6ebd65b034cd41b5cd949bfd466034100587583",
       "areas": [
         "src/muse_batch_single_turbo.hpp",
         "src/muse_glimmer_model.cpp",
@@ -44,11 +20,11 @@
         "docs/models/meta/muse-glimmer-15.md",
         "docs/reference/speculative-decoding.md"
       ],
-      "commits": 0,
-      "note": "PR #563 synchronize",
+      "commits": 2,
+      "note": "Pushed 2 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T14:21:33Z",
-      "expires_at": "2026-12-30T14:23:33Z"
+      "updated_at": "2026-12-30T14:33:45Z",
+      "expires_at": "2026-12-30T14:35:45Z"
     }
   ]
 }
