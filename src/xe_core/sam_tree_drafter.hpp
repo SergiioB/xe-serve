@@ -651,14 +651,18 @@ private:
         const size_t start = ring_len_ - retain;
         for (size_t i = 0; i < retain; ++i) {
             const int32_t tok = ring_[(start + i) & ring_mask_];
-            if (tok >= 0) extend_token_no_compact(tok);
+            if (tok >= 0 && !extend_token_no_compact(tok)) {
+                // Fail closed on unexpected rebuild overflow rather than leaving a partial automaton.
+                init_empty_automaton();
+                return;
+            }
         }
     }
 
     bool extend_token_no_compact(int32_t tok) noexcept {
         if (need_compact(4)) return false;
         const uint32_t cur_stamp = ++stamp_;
-        const int32_t cur_pos = static_cast<int32_t>(ring_len_ > 0 ? (ring_len_ - 1u) : 0u);
+        const int32_t cur_pos = static_cast<int32_t>((ring_len_ > 0 ? (ring_len_ - 1u) : 0u) & ring_mask_);
         const int32_t cur = alloc_state(states_[static_cast<size_t>(last_)].len + 1, cur_pos);
         int32_t p = last_;
 

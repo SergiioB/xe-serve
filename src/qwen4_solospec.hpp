@@ -13,6 +13,7 @@
 //     matching under sampled verification when target verify logits are M-invariant).
 //   - Ready for src/main.cpp --solospec / --solospec-k integration on Qwen4 & Qwen3.8-Flash-Next.
 
+#include "env_flag.hpp"
 #include "sampler.hpp"
 #include "spec_adaptive_backoff.hpp"
 #include "xe_core/sam_tree_drafter.hpp"
@@ -21,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -536,7 +538,8 @@ public:
         cfg.moe_ref_ms = 14.1;
         cfg.base_decode_ms = 8.3;
         cfg.draft_fixed_ms = 0.02;  // < 20 us zero-sidecar SAM proposal
-        cfg.per_row_compute_ms = 0.85;
+        cfg.per_row_compute_ms = 0.22;  // non-MoE residual (~33% of 0.85 ms/row; MoE share is in moe_ref_ms)
+        cfg.init_alpha = 0.68;      // matched-suffix SAM prior (adapts online via observe_acceptance)
         return cfg;
     }
 
@@ -556,7 +559,9 @@ public:
     OneForkProposal propose_one_fork(int32_t anchor_tok, int32_t max_m = 8) const noexcept {
         OneForkProposal out{};
         const int32_t cap_m = std::clamp(max_m, 2, 8);
-        const xe2::core::XeTreePlan raw = sam_.propose_tree(anchor_tok, cap_m);
+        // Query up to 16 nodes so both root children AND c1's continuation are visible even when cap_m == 4..5,
+        // then trim the emitted 1-fork tree strictly to <= cap_m nodes.
+        const xe2::core::XeTreePlan raw = sam_.propose_tree(anchor_tok, xe2::core::kMaxTreeNodes);
         if (raw.num_nodes <= 1) {
             out.plan.init_root(anchor_tok);
             out.m_ver = 1;
@@ -604,10 +609,26 @@ public:
                 return out;
             }
         }
-        out.plan = raw;
-        out.m_ver = raw.num_nodes;
+        out.plan = (raw.num_nodes <= cap_m) ? raw : sam_.propose_tree(anchor_tok, cap_m);
+        out.m_ver = out.plan.num_nodes;
         out.has_fork = false;
         return out;
+    }
+
+    struct VerifyStepResult {
+        bool handled = false;
+        bool used_fork = false;
+        int32_t drafted = 0;
+        int32_t accepted = 0;
+        int32_t bonus = 0;
+        int32_t n_commit = 0;
+        std::array<int32_t, kQ4SoloSpecMaxDraft> accepted_tokens{};
+        std::array<int32_t, kQ4SoloSpecMaxDraft + 1> committed_input_tokens{};
+    };
+
+    // Default ON lossless zero-VRAM SAM tree; rollback via XE_DISABLE_SAM_TREE=1.
+    static bool env_enabled() {
+        return !env_flag_on("XE_DISABLE_SAM_TREE");
     }
 
     int32_t optimal_k(int32_t concurrency, int32_t max_k_cap = kQ4SoloSpecMaxDraft) noexcept {
@@ -615,6 +636,133 @@ public:
     }
     int32_t optimal_k_stateless(int32_t concurrency, int32_t max_k_cap = kQ4SoloSpecMaxDraft) const noexcept {
         return static_cast<int32_t>(cost_.optimal_k_stateless(concurrency, max_k_cap));
+    }
+
+    void observe_serial(int32_t cur_tok, double step_ms, int32_t concurrency = 1) noexcept {
+        sam_.append(cur_tok);
+        if (step_ms > 0.0) cost_.observe_decode(concurrency, step_ms);
+    }
+
+    // Execute one complete zero-sidecar SAM verify step with the strict pending-anchor contract:
+    //   1. Proposes BEFORE observing `cur_tok` (1-fork dense-QSA tree when `can_1fork_tree && !do_sample`,
+    //      else linear SAM chain up to SpecCostModel::optimal_k(concurrency, k_cap)).
+    //   2. Verifies via `TreeVerifyDriver::verify_greedy` (or `verify_walk` for sampled mode) with
+    //      immediate EOS / max_tokens clamping (`clamp_spec_accepted_tokens` semantics).
+    //   3. Promotes winning fork if the 1-fork branch won, commits accepted KV/GDN/PLE rows,
+    //      records timing & acceptance into `SpecCostModel`, and appends `cur_tok` + accepted tokens
+    //      (NEVER `bonus`, which becomes next round's pending anchor).
+    template <class ForwardFn, class PromoteForkFn, class CommitFn, class SampleRowFn>
+    VerifyStepResult execute_verify_step(int32_t cur_tok, int32_t pos, int32_t k_cap,
+                                         int32_t emitted_so_far, int32_t max_tokens,
+                                         bool stop_on_eos, const std::set<int>& eos_ids,
+                                         bool do_sample, bool can_1fork_tree, int32_t concurrency,
+                                         ForwardFn&& forward_fn, PromoteForkFn&& promote_fork_fn,
+                                         CommitFn&& commit_fn, SampleRowFn&& sample_row_fn) {
+        VerifyStepResult out{};
+        if (k_cap <= 0 || !env_enabled()) return out;
+
+        const int32_t k_opt = std::min(k_cap, optimal_k(concurrency, k_cap));
+        if (k_opt <= 0) return out;
+
+        const auto t_draft0 = std::chrono::steady_clock::now();
+        xe2::core::XeTreePlan plan{};
+        bool use_fork = false;
+        int32_t fork_idx = -1;
+        int32_t m_ver = 1;
+        int v_toks[kQ4SoloSpecMaxDraft + 1]{};
+        int v_pos[kQ4SoloSpecMaxDraft + 1]{};
+
+        if (can_1fork_tree && !do_sample && k_opt >= 3) {
+            const OneForkProposal fp = propose_one_fork(cur_tok, std::min<int32_t>(8, k_opt + 1));
+            if (fp.has_fork && fp.m_ver >= 4 && fp.m_ver <= 8) {
+                plan = fp.plan;
+                use_fork = true;
+                fork_idx = fp.fork_idx;
+                m_ver = fp.m_ver;
+                v_toks[0] = static_cast<int>(cur_tok);
+                v_pos[0] = static_cast<int>(pos);
+                for (int32_t d = 1; d < fork_idx; ++d) {
+                    v_toks[d] = static_cast<int>(plan.tokens[static_cast<size_t>(d)]);
+                    v_pos[d] = static_cast<int>(pos + d);
+                }
+                v_toks[fork_idx] = static_cast<int>(fp.d0_r2);
+                v_pos[fork_idx] = static_cast<int>(pos + 1);
+                v_toks[fork_idx + 1] = static_cast<int>(fp.d1_cond);
+                v_pos[fork_idx + 1] = static_cast<int>(pos + 2);
+            }
+        }
+        if (!use_fork) {
+            int32_t chain[kQ4SoloSpecMaxDraft]{};
+            const int32_t chain_n = sam_.propose_chain(cur_tok, chain, std::min(k_opt, kQ4SoloSpecMaxDraft));
+            if (chain_n <= 0) return out;
+            plan.init_root(cur_tok);
+            int32_t p_node = 0;
+            v_toks[0] = static_cast<int>(cur_tok);
+            v_pos[0] = static_cast<int>(pos);
+            for (int32_t d = 0; d < chain_n; ++d) {
+                p_node = plan.add_child(p_node, chain[d], 1.0f, xe2::core::XeTreeNodeSource::SamStandalone);
+                v_toks[1 + d] = static_cast<int>(chain[d]);
+                v_pos[1 + d] = static_cast<int>(pos + 1 + d);
+            }
+            m_ver = plan.num_nodes;
+        }
+        if (m_ver <= 1) return out;
+
+        const auto t_ver0 = std::chrono::steady_clock::now();
+        int next_toks_i[kQ4SoloSpecMaxDraft + 1]{};
+        forward_fn(v_toks, v_pos, m_ver, use_fork, next_toks_i);
+
+        const auto is_eos_fn = [&](int32_t tid) -> bool { return eos_ids.count(static_cast<int>(tid)) > 0; };
+        xe2::core::TreeVerifyResult tvr{};
+        if (!do_sample) {
+            std::array<int32_t, kQ4SoloSpecMaxDraft + 1> next_toks32{};
+            for (int32_t i = 0; i < m_ver; ++i) next_toks32[static_cast<size_t>(i)] = static_cast<int32_t>(next_toks_i[i]);
+            tvr = xe2::core::TreeVerifyDriver::verify_greedy(
+                plan, pos, next_toks32.data(), emitted_so_far, max_tokens, stop_on_eos, is_eos_fn);
+        } else {
+            tvr = xe2::core::TreeVerifyDriver::verify_walk(
+                plan, pos,
+                [&](int32_t node, int32_t) -> int32_t { return static_cast<int32_t>(sample_row_fn(node, m_ver)); },
+                emitted_so_far, max_tokens, stop_on_eos, is_eos_fn, [](int32_t) noexcept {});
+        }
+
+        if (use_fork && tvr.accepted > 0 && tvr.accepted_node_indices[1] == fork_idx) {
+            for (int32_t d = 0; d < tvr.accepted; ++d) {
+                v_toks[1 + d] = static_cast<int>(tvr.accepted_tokens[static_cast<size_t>(d)]);
+            }
+            promote_fork_fn(static_cast<int>(pos), static_cast<int>(fork_idx), static_cast<int>(tvr.accepted));
+        }
+
+        const int32_t n_commit = tvr.n_commit;
+        if (n_commit > 0) {
+            commit_fn(v_toks, static_cast<int>(pos), static_cast<int>(n_commit));
+        }
+        const auto t_end = std::chrono::steady_clock::now();
+        const double draft_ms = std::chrono::duration<double, std::milli>(t_ver0 - t_draft0).count();
+        const double ver_ms = std::chrono::duration<double, std::milli>(t_end - t_ver0).count();
+        const int32_t drafted = m_ver - 1;
+        cost_.observe_verify(concurrency, drafted, ver_ms, draft_ms);
+        cost_.observe_acceptance(drafted, tvr.accepted);
+
+        // Strict pending-anchor contract: ingest anchor + accepted drafts ONLY (never bonus!).
+        sam_.append(cur_tok);
+        for (int32_t d = 0; d < tvr.accepted; ++d) {
+            sam_.append(tvr.accepted_tokens[static_cast<size_t>(d)]);
+        }
+
+        out.handled = true;
+        out.used_fork = use_fork;
+        out.drafted = drafted;
+        out.accepted = tvr.accepted;
+        out.bonus = tvr.bonus_token;
+        out.n_commit = n_commit;
+        for (int32_t d = 0; d < tvr.accepted; ++d) {
+            out.accepted_tokens[static_cast<size_t>(d)] = tvr.accepted_tokens[static_cast<size_t>(d)];
+        }
+        for (int32_t c = 0; c < n_commit; ++c) {
+            out.committed_input_tokens[static_cast<size_t>(c)] = static_cast<int32_t>(v_toks[c]);
+        }
+        return out;
     }
 
     const xe2::core::SAMTreeDrafter& sam() const noexcept { return sam_; }

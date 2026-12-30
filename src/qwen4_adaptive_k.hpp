@@ -778,7 +778,8 @@ inline xe2::core::SpecCostModel qwen4_make_spec_cost_model(const Qwen4VerifyCost
     cfg.base_decode_ms = std::max(0.5, vc.ver_ms(2) - 0.5 * std::max(0.0, vc.ver_ms(4) - vc.ver_ms(2)));
     cfg.draft_fixed_ms = vc.fixed_ms();
     cfg.moe_ref_ms = vc.moe_ms(Qwen4VerifyCost::kMaxM);
-    cfg.per_row_compute_ms = std::max(0.05, (vc.ver_ms(8) - vc.ver_ms(2)) / 6.0);
+    const double non_moe_delta = (vc.ver_ms(8) - vc.ver_ms(2)) - (vc.moe_ms(8) - vc.moe_ms(2));
+    cfg.per_row_compute_ms = std::max(0.05, non_moe_delta / 6.0);
     xe2::core::SpecCostModel model(cfg);
     // Transfer any bins that already have >= 3 real measurements on C = 1.
     for (int m = Qwen4VerifyCost::kMinM; m <= Qwen4VerifyCost::kMaxM; ++m) {

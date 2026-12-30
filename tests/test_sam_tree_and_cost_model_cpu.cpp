@@ -461,13 +461,14 @@ void test_sam_tree_drafter_unit_and_zero_alloc() {
     check(post_cmp.validate() && post_cmp.find_child(0, 9005) >= 0,
           "post-compaction SAM must retain recent suffix continuations exactly");
 
-    // Integration bridge checks: MuseSpecPolicy + muse_donate_sam_branches + Qwen4SamTreeSession.
+    // Integration bridge checks: MuseSpecPolicy (live observe-anchor contract) + muse_donate_sam_branches + Qwen4SamTreeSession.
     xe2::MuseSpecPolicy mpol(7);
     std::vector<int> prompt_i(prompt.begin(), prompt.end());
     mpol.observe(prompt_i.data(), prompt_i.size());
     mpol.observe(10);
     mpol.observe(20);
     mpol.observe(30);
+    mpol.observe(40);  // Live Muse contract: anchor is observed into policy before propose/donate.
     xe2::MuseTreePlan mplan;
     mplan.init_root(40);
     mplan.add_child(0, 50);
@@ -492,6 +493,7 @@ void test_sam_tree_drafter_unit_and_zero_alloc() {
 // -----------------------------------------------------------------------------
 // Test 3: SAMTreeDrafter microbenchmark (< 20 us for M=16) & realistic C++/JSON/
 //         agent-edit acceptance rate + lossless decode speedup simulation
+//         using the EXACT live MuseSpecPolicy observe/propose loop order
 // -----------------------------------------------------------------------------
 struct TraceBenchResult {
     const char* name = "";
@@ -505,18 +507,30 @@ struct TraceBenchResult {
 
 TraceBenchResult run_sam_trace_benchmark(const char* name, const std::vector<int32_t>& prompt,
                                          const std::vector<int32_t>& generated) {
-    SAMTreeDrafter sam;
+    xe2::MuseSpecPolicy policy(xe2::MuseSpecPolicy::kMaxDraft);
+    std::vector<int> prompt_i(prompt.begin(), prompt.end());
     const auto t_ing0 = std::chrono::steady_clock::now();
-    sam.ingest_prompt(prompt.data(), static_cast<int>(prompt.size()));
+    policy.observe(prompt_i.data(), prompt_i.size());
     const auto t_ing1 = std::chrono::steady_clock::now();
     const double append_us =
         std::chrono::duration<double, std::micro>(t_ing1 - t_ing0).count() / std::max<size_t>(1u, prompt.size());
 
+    if (generated.empty()) {
+        return TraceBenchResult{name, 0.0, 0.0, append_us, 0.0, 1.0, 1.0};
+    }
+
+    // Exact live Muse loop contract (src/main.cpp run_muse_glimmer_session):
+    // prefill emits generated[0] (first_tok), policy observes prompt then first_tok,
+    // and each round proposes from prev_tok then observes step.emitted.
+    int32_t cur_tok = generated[0];
+    policy.observe(static_cast<int>(cur_tok));
+
     std::vector<double> propose_lat_us;
     propose_lat_us.reserve(generated.size());
+    std::vector<int> emitted_buf;
+    emitted_buf.reserve(16);
 
-    size_t idx = 0;
-    int32_t cur_tok = prompt.back();
+    size_t idx = 1;
     int64_t total_acc = 0;
     int64_t total_rounds = 0;
     int64_t total_emitted = 0;
@@ -524,18 +538,21 @@ TraceBenchResult run_sam_trace_benchmark(const char* name, const std::vector<int
     constexpr double kSerialStepMs = 10.0;  // normalized 10 ms/step reference
 
     while (idx < generated.size()) {
+        XeTreePlan plan;
         const auto tp0 = std::chrono::steady_clock::now();
-        const XeTreePlan plan = sam.propose_tree(cur_tok, 16);
+        (void)policy.propose_sam_tree(static_cast<int>(cur_tok), 16, plan);
         const auto tp1 = std::chrono::steady_clock::now();
         propose_lat_us.push_back(std::chrono::duration<double, std::micro>(tp1 - tp0).count());
 
         // Exact lossless greedy verification against the true generated token stream!
         int32_t cur = 0;
         int32_t acc = 0;
+        emitted_buf.clear();
         while (idx + static_cast<size_t>(acc) < generated.size()) {
             const int32_t target_next = generated[idx + static_cast<size_t>(acc)];
             const int32_t child = plan.find_child(cur, target_next);
             if (child >= 0) {
+                emitted_buf.push_back(static_cast<int>(target_next));
                 cur = child;
                 ++acc;
             } else {
@@ -543,15 +560,15 @@ TraceBenchResult run_sam_trace_benchmark(const char* name, const std::vector<int
             }
         }
         // Emit `acc` accepted tokens + 1 bonus token (if stream remains).
-        const int32_t emitted = (idx + static_cast<size_t>(acc) < generated.size()) ? (acc + 1) : acc;
-        // Commit cur_tok + accepted tokens to SAM (the bonus becomes next round's anchor).
-        sam.append(cur_tok);
-        for (int32_t d = 0; d < acc; ++d) {
-            sam.append(generated[idx + static_cast<size_t>(d)]);
-        }
         if (idx + static_cast<size_t>(acc) < generated.size()) {
-            cur_tok = generated[idx + static_cast<size_t>(acc)];
+            emitted_buf.push_back(static_cast<int>(generated[idx + static_cast<size_t>(acc)]));
         }
+        // Live Muse observe order: feed step.emitted into policy after verify.
+        policy.observe(emitted_buf.data(), emitted_buf.size());
+        if (!emitted_buf.empty()) {
+            cur_tok = static_cast<int32_t>(emitted_buf.back());
+        }
+        const int32_t emitted = static_cast<int32_t>(emitted_buf.size());
         idx += static_cast<size_t>(emitted);
         total_acc += acc;
         total_emitted += emitted;
@@ -815,6 +832,276 @@ void test_spec_cost_model() {
     }
 }
 
+// -----------------------------------------------------------------------------
+// Test 5: Live Muse loop observe/propose regression (Grok 4.7 falsifier)
+//         Replicates exact main.cpp:10085-10099 sequence:
+//           observe(prompt) -> observe(first_tok) -> propose_sam_tree(anchor)
+//           + muse_donate_sam_branches(...) -> verify -> observe(step.emitted)
+// -----------------------------------------------------------------------------
+void test_live_muse_loop_observe_propose_regression() {
+    // Prompt mirrors Grok 4.7's exact falsifier: 3 branching continuations after [10, 20, 30, 40],
+    // ending with suffix [10, 20, 30], while prefill emits first_tok = 40.
+    const std::vector<int> prompt = {
+        10, 20, 30, 40, 50, 60, 70, 80,
+        99,
+        10, 20, 30, 40, 51, 61, 71, 81,
+        98,
+        10, 20, 30, 40, 50, 60, 70, 82,
+        97,
+        10, 20, 30, 40, 52, 62, 72,
+        96,
+        10, 20, 30,
+    };
+    const int first_tok = 40;
+
+    xe2::MuseSpecPolicy policy(xe2::MuseSpecPolicy::kMaxDraft);
+    policy.observe(prompt.data(), prompt.size());
+    policy.observe(first_tok);
+    check(policy.sam_pending_token() == first_tok,
+          "MuseSpecPolicy must keep current verify anchor pending for SAM");
+
+    // Round 1: propose_sam_tree(40) MUST find multi-node branching tree (NOT nodes=1 / match=1!).
+    XeTreePlan sam_plan;
+    const int n_nodes = policy.propose_sam_tree(first_tok, 12, sam_plan);
+    check(n_nodes > 1 && sam_plan.validate(),
+          "live Muse order propose_sam_tree(anchor) must produce multi-node tree (nodes > 1)");
+    check(sam_plan.root_match_len == 4,
+          "live Muse order propose_sam_tree(anchor) must match full 4-token suffix [10,20,30,40]");
+    check(sam_plan.find_child(0, 50) >= 0 && sam_plan.find_child(0, 51) >= 0 && sam_plan.find_child(0, 52) >= 0,
+          "live Muse order propose_sam_tree(anchor) must branch to all {50, 51, 52} continuations");
+
+    // DFlash-2 SAM donor with min_match_len=3 MUST donate novel branches into spare verify slots.
+    xe2::MuseTreePlan mplan;
+    mplan.init_root(first_tok);
+    mplan.add_child(0, 50);
+    const int donated = xe2::muse_donate_sam_branches(policy.sam(), mplan, 12, /*min_match_len=*/3, /*max_depth=*/6);
+    check(donated > 0 && mplan.num_nodes > 2,
+          "live Muse order muse_donate_sam_branches(min_match=3) must donate >0 branches");
+
+    // Simulate Round 1 verify accepting [50, 60] + bonus 70 -> emitted = {50, 60, 70}.
+    const std::vector<int> round1_emitted = {50, 60, 70};
+    policy.observe(round1_emitted.data(), round1_emitted.size());
+    check(policy.sam_pending_token() == 70,
+          "after observing step.emitted, bonus token 70 becomes next pending anchor");
+
+    // MuseContextCopy must see the latest observed token 70 immediately (7-token suffix -> bin 1 -> proposes 82),
+    // while SAM keeps 70 pending so both contracts hold simultaneously!
+    std::vector<int32_t> copy_draft;
+    policy.propose_copy(6, copy_draft);
+    check(!copy_draft.empty() && copy_draft[0] == 82,
+          "MuseContextCopy must still observe latest anchor immediately while SAM lags anchor by 1 token");
+
+    // Round 2: propose_sam_tree(70) MUST match 7-token suffix [10,20,30,40,50,60,70] and branch to {80, 82}!
+    XeTreePlan sam_plan2;
+    const int n_nodes2 = policy.propose_sam_tree(70, 12, sam_plan2);
+    check(n_nodes2 > 1 && sam_plan2.validate(),
+          "Round 2 live Muse propose_sam_tree(70) must produce multi-node tree");
+    check(sam_plan2.root_match_len == 7,
+          "Round 2 live Muse propose_sam_tree(70) must match full 7-token suffix");
+    check(sam_plan2.find_child(0, 80) >= 0 && sam_plan2.find_child(0, 82) >= 0,
+          "Round 2 live Muse propose_sam_tree(70) must propose both continuations {80, 82}");
+
+    // Edge case: consecutive repeated token [..., 40] + first_tok=40 MUST NOT drop the first 40!
+    const std::vector<int> rep_prompt = {10, 20, 30, 40, 40, 55, 66, 99, 10, 20, 30, 40};
+    xe2::MuseSpecPolicy rep_pol(xe2::MuseSpecPolicy::kMaxDraft);
+    rep_pol.observe(rep_prompt.data(), rep_prompt.size());
+    rep_pol.observe(40);
+    XeTreePlan rep_plan;
+    const int rep_nodes = rep_pol.propose_sam_tree(40, 8, rep_plan);
+    check(rep_nodes >= 3 && rep_plan.root_match_len == 5 && rep_plan.find_child(0, 55) >= 0,
+          "live Muse 1-token SAM lag must handle repeated consecutive anchor tokens cleanly");
+
+    // Rollback env var check: XE_DISABLE_SAM_TREE=1 disables SAM cleanly.
+    const char* prev_env = std::getenv("XE_DISABLE_SAM_TREE");
+    const std::string saved_env = prev_env ? std::string(prev_env) : std::string();
+    const bool had_env = (prev_env != nullptr);
+    setenv("XE_DISABLE_SAM_TREE", "1", 1);
+    check(!xe2::MuseSpecPolicy::sam_tree_enabled(),
+          "XE_DISABLE_SAM_TREE=1 must disable MuseSpecPolicy::sam_tree_enabled()");
+    unsetenv("XE_DISABLE_SAM_TREE");
+    check(xe2::MuseSpecPolicy::sam_tree_enabled(),
+          "default (unset XE_DISABLE_SAM_TREE) must enable MuseSpecPolicy::sam_tree_enabled()");
+    if (had_env) setenv("XE_DISABLE_SAM_TREE", saved_env.c_str(), 1);
+
+    std::printf("[ok] Live Muse loop regression: r1_nodes=%d (match=%d), donated=%d, r2_nodes=%d (match=%d), rep_nodes=%d\n",
+                n_nodes, sam_plan.root_match_len, donated, n_nodes2, sam_plan2.root_match_len, rep_nodes);
+}
+
+// -----------------------------------------------------------------------------
+// Test 6: Qwen4SamTreeSession + SpecCostModel end-to-end wiring regression
+//         (1-fork dense-QSA promotion, linear chain, sampled mode, EOS clamp,
+//          serial observation, and XE_DISABLE_SAM_TREE rollback)
+// -----------------------------------------------------------------------------
+void test_qwen4_sam_tree_session_wiring() {
+    const std::vector<int32_t> prompt = {
+        10, 20, 30, 40, 50, 60, 70, 80,
+        99,
+        10, 20, 30, 40, 51, 61, 71, 81,
+        98,
+        10, 20, 30, 40, 50, 60, 70, 82,
+        97,
+        10, 20, 30,
+    };
+    const std::set<int> eos_ids = {2};
+
+    xe2::Qwen4SamTreeSession sess;
+    sess.ingest_prompt(prompt.data(), static_cast<int>(prompt.size()));
+
+    // 6a. Greedy 1-fork dense-QSA verify where target chooses secondary fork branch (d0_r2 = 51 -> 61 -> bonus 71).
+    bool saw_fork_forward = false;
+    bool saw_promote = false;
+    int promoted_fork_idx = -1;
+    int promoted_acc = -1;
+    std::vector<int> committed_toks;
+    const auto r1 = sess.execute_verify_step(
+        /*cur_tok=*/40, /*pos=*/static_cast<int32_t>(prompt.size()), /*k_cap=*/7,
+        /*emitted_so_far=*/1, /*max_tokens=*/64, /*stop_on_eos=*/true, eos_ids,
+        /*do_sample=*/false, /*can_1fork_tree=*/true, /*concurrency=*/1,
+        [&](const int* v_toks, const int*, int m_ver, bool use_fork, int* out_argmax) {
+            saw_fork_forward = use_fork;
+            check(use_fork && m_ver >= 4 && m_ver <= 8,
+                  "Qwen4SamTreeSession must build a 1-fork M=4..8 verify batch when 2 root branches exist");
+            const int fidx = m_ver - 2;
+            // Target rejects spine[0] (50) and selects fork[0] (v_toks[fidx]), then matches fork[1] (v_toks[fidx+1]),
+            // then emits bonus 71.
+            out_argmax[0] = v_toks[fidx];
+            for (int i = 1; i < fidx; ++i) out_argmax[i] = 999;
+            out_argmax[fidx] = v_toks[fidx + 1];
+            out_argmax[fidx + 1] = 71;
+        },
+        [&](int pos0, int fork_idx, int n_acc) {
+            (void)pos0;
+            saw_promote = true;
+            promoted_fork_idx = fork_idx;
+            promoted_acc = n_acc;
+        },
+        [&](const int* v_toks, int pos0, int n_commit) {
+            (void)pos0;
+            committed_toks.assign(v_toks, v_toks + n_commit);
+        },
+        [](int, int) { return 0; });
+
+    check(r1.handled && r1.used_fork && saw_fork_forward,
+          "Qwen4SamTreeSession execute_verify_step must dispatch 1-fork verify");
+    check(saw_promote && promoted_fork_idx >= 2 && promoted_acc == 2,
+          "Qwen4SamTreeSession must promote winning secondary fork branch");
+    check(r1.accepted == 2 && r1.bonus == 71 && r1.n_commit == 3,
+          "Qwen4SamTreeSession 1-fork verify must accept 2 fork tokens + bonus 71");
+    check(committed_toks.size() == 3u && committed_toks[0] == 40 &&
+              committed_toks[1] == r1.accepted_tokens[0] && committed_toks[2] == r1.accepted_tokens[1],
+          "Qwen4SamTreeSession must commit rewritten promoted tokens [anchor, fork0, fork1]");
+    check(sess.cost_model().snapshot().verify_obs == 1u,
+          "Qwen4SamTreeSession must record verify telemetry into SpecCostModel");
+
+    // 6b. Round 2 immediately follows with pending anchor bonus=71 -> must match [10,20,30,40,51,61,71] -> predict 81!
+    const auto r2 = sess.execute_verify_step(
+        /*cur_tok=*/71, /*pos=*/static_cast<int32_t>(prompt.size()) + r1.n_commit, /*k_cap=*/7,
+        /*emitted_so_far=*/4, /*max_tokens=*/64, /*stop_on_eos=*/true, eos_ids,
+        /*do_sample=*/false, /*can_1fork_tree=*/false, /*concurrency=*/1,
+        [&](const int* v_toks, const int*, int m_ver, bool use_fork, int* out_argmax) {
+            check(!use_fork && m_ver >= 2 && v_toks[1] == 81,
+                  "Round 2 Qwen4SamTreeSession must maintain pending-anchor lockstep and propose 81 after 71");
+            out_argmax[0] = 81;
+            out_argmax[1] = 2;  // EOS as bonus
+        },
+        [](int, int, int) { check(false, "linear chain must not call promote_fork"); },
+        [](const int*, int, int) {},
+        [](int, int) { return 0; });
+    check(r2.handled && !r2.used_fork && r2.accepted == 1 && r2.accepted_tokens[0] == 81 && r2.bonus == 2,
+          "Round 2 linear Qwen4 SAM verify must accept 81 and return EOS bonus 2");
+
+    // 6c. Sampled mode + EOS clamping on accepted token (must not commit past EOS or draw extra rows).
+    xe2::Qwen4SamTreeSession sess_samp;
+    const std::vector<int32_t> eos_prompt = {100, 101, 2, 102, 103, 99, 100};
+    sess_samp.ingest_prompt(eos_prompt.data(), static_cast<int>(eos_prompt.size()));
+    int sample_calls = 0;
+    int committed_n = -1;
+    const auto rs = sess_samp.execute_verify_step(
+        /*cur_tok=*/101, /*pos=*/7, /*k_cap=*/4,
+        /*emitted_so_far=*/1, /*max_tokens=*/16, /*stop_on_eos=*/true, eos_ids,
+        /*do_sample=*/true, /*can_1fork_tree=*/true, /*concurrency=*/1,
+        [&](const int*, const int*, int m_ver, bool use_fork, int*) {
+            check(!use_fork && m_ver >= 2, "sampled mode must use linear chain (not greedy 1-fork)");
+        },
+        [](int, int, int) {},
+        [&](const int*, int, int n_commit) { committed_n = n_commit; },
+        [&](int row, int) -> int {
+            ++sample_calls;
+            return (row == 0) ? 2 : 102;  // row 0 draws EOS=2 matching draft[0]=2 -> must stop immediately!
+        });
+    check(rs.handled && rs.accepted == 0 && rs.bonus == 2 && sample_calls == 1 && committed_n == 1 && rs.n_commit == 1,
+          "sampled Qwen4 SAM verify must clamp EOS immediately (1 sample draw, bonus=EOS, n_commit=1)");
+
+    // 6d. Serial observation + XE_DISABLE_SAM_TREE=1 rollback.
+    sess_samp.observe_serial(555, 11.5, 1);
+    check(sess_samp.cost_model().snapshot().decode_obs == 1u,
+          "Qwen4SamTreeSession::observe_serial must update SpecCostModel decode telemetry");
+
+    const char* prev_env = std::getenv("XE_DISABLE_SAM_TREE");
+    const std::string saved_env = prev_env ? std::string(prev_env) : std::string();
+    const bool had_env = (prev_env != nullptr);
+    setenv("XE_DISABLE_SAM_TREE", "1", 1);
+    check(!xe2::Qwen4SamTreeSession::env_enabled(),
+          "XE_DISABLE_SAM_TREE=1 must disable Qwen4SamTreeSession::env_enabled()");
+    bool cb_called = false;
+    const auto r_off = sess.execute_verify_step(
+        40, 32, 7, 1, 64, true, eos_ids, false, true, 1,
+        [&](const int*, const int*, int, bool, int*) { cb_called = true; },
+        [&](int, int, int) { cb_called = true; },
+        [&](const int*, int, int) { cb_called = true; },
+        [&](int, int) { cb_called = true; return 0; });
+    check(!r_off.handled && !cb_called,
+          "XE_DISABLE_SAM_TREE=1 must make Qwen4SamTreeSession::execute_verify_step return handled=false cleanly");
+    if (had_env) setenv("XE_DISABLE_SAM_TREE", saved_env.c_str(), 1);
+    else unsetenv("XE_DISABLE_SAM_TREE");
+
+    std::printf("[ok] Qwen4SamTreeSession wiring: 1-fork promoted (acc=%d), linear r2 (acc=%d), sampled EOS clamp (draws=%d), rollback=ok\n",
+                r1.accepted, r2.accepted, sample_calls);
+}
+
+// -----------------------------------------------------------------------------
+// Test 7: KvRemapPlan strictly-ascending alias-safety fail-closed invariant
+// -----------------------------------------------------------------------------
+void test_kv_remap_plan_ascending_invariant() {
+    // Valid strictly ascending non-contiguous path: {0, 2, 5, 7} -> dst {0, 1, 2, 3} with src > dst.
+    const int32_t good_path[4] = {0, 2, 5, 7};
+    const KvRemapPlan good = xe2::core::build_kv_remap_plan(/*pos0=*/100, good_path, 4);
+    check(good.valid && good.is_ascending_alias_safe() && good.needs_compact &&
+              good.n_commit == 4 && good.rollback_pos == 104 && good.num_copies == 3,
+          "build_kv_remap_plan must accept strictly ascending path_nodes");
+
+    // Valid contiguous identity path: {0, 1, 2} -> no copies needed, still valid & alias-safe.
+    const int32_t contig_path[3] = {0, 1, 2};
+    const KvRemapPlan contig = xe2::core::build_kv_remap_plan(/*pos0=*/50, contig_path, 3);
+    check(contig.valid && contig.is_ascending_alias_safe() && !contig.needs_compact &&
+              contig.n_commit == 3 && contig.rollback_pos == 53 && contig.num_copies == 0,
+          "build_kv_remap_plan must treat contiguous identity path as zero-copy valid");
+
+    // Invalid cases that MUST fail closed (valid == false, num_copies == 0, n_commit == 0):
+    const int32_t rev_path[3] = {0, 3, 2};
+    const KvRemapPlan bad_rev = xe2::core::build_kv_remap_plan(100, rev_path, 3);
+    check(!bad_rev.valid && !bad_rev.needs_compact && bad_rev.num_copies == 0 && bad_rev.n_commit == 0 &&
+              bad_rev.rollback_pos == 100,
+          "build_kv_remap_plan must fail closed on non-ascending/reverse path_nodes");
+
+    const int32_t dup_path[3] = {0, 2, 2};
+    const KvRemapPlan bad_dup = xe2::core::build_kv_remap_plan(100, dup_path, 3);
+    check(!bad_dup.valid && !bad_dup.needs_compact && bad_dup.num_copies == 0 && bad_dup.n_commit == 0,
+          "build_kv_remap_plan must fail closed on duplicate path_nodes");
+
+    const int32_t neg_path[2] = {0, -1};
+    const KvRemapPlan bad_neg = xe2::core::build_kv_remap_plan(100, neg_path, 2);
+    check(!bad_neg.valid && !bad_neg.needs_compact && bad_neg.num_copies == 0,
+          "build_kv_remap_plan must fail closed on negative path_nodes");
+
+    const int32_t oob_path[2] = {0, kMaxTreeNodes};
+    const KvRemapPlan bad_oob = xe2::core::build_kv_remap_plan(100, oob_path, 2);
+    check(!bad_oob.valid && !bad_oob.needs_compact && bad_oob.num_copies == 0,
+          "build_kv_remap_plan must fail closed on out-of-bounds path_nodes");
+
+    std::printf("[ok] KvRemapPlan ascending fail-closed invariant: 2 valid + 4 invalid cases verified\n");
+}
+
 }  // namespace
 
 int main() {
@@ -822,6 +1109,9 @@ int main() {
     test_sam_tree_drafter_unit_and_zero_alloc();
     test_sam_tree_microbenchmark_and_speedup();
     test_spec_cost_model();
+    test_live_muse_loop_observe_propose_regression();
+    test_qwen4_sam_tree_session_wiring();
+    test_kv_remap_plan_ascending_invariant();
 
     std::printf("test_sam_tree_and_cost_model_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

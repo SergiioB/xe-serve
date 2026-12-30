@@ -246,8 +246,9 @@ private:
 };
 
 // One in-place, alias-safe KV cache compaction copy: copy slot `src_pos` -> `dst_pos`.
-// Because winning-path node indices are strictly increasing (0 = p[0] < p[1] < ...),
-// executing ops in ascending order satisfies src_node >= dst_offset and never clobbers unread slots.
+// Ascending path order ONLY: winning-path node indices must be strictly increasing
+// (`0 <= p[0] < p[1] < ... < kMaxTreeNodes` with `p[d] >= d`) so executing ops in ascending
+// order satisfies `src_node > dst_offset` and never clobbers unread slots.
 struct KvRemapOp {
     int32_t src_node = 0;
     int32_t dst_offset = 0;
@@ -261,7 +262,26 @@ struct KvRemapPlan {
     int32_t rollback_pos = 0;
     int32_t num_copies = 0;
     bool needs_compact = false;
+    bool valid = true;
     std::array<KvRemapOp, kMaxTreeNodes> ops{};
+
+    // Verify ascending-order alias-safety invariant across all emitted copy operations.
+    bool is_ascending_alias_safe() const noexcept {
+        if (!valid || num_copies < 0 || num_copies > kMaxTreeNodes) return false;
+        int32_t prev_dst = -1;
+        int32_t prev_src = -1;
+        for (int32_t i = 0; i < num_copies; ++i) {
+            const KvRemapOp& op = ops[static_cast<size_t>(i)];
+            if (op.dst_offset <= prev_dst || op.src_node <= prev_src ||
+                op.src_node <= op.dst_offset || op.src_node >= kMaxTreeNodes ||
+                op.src_pos != pos0 + op.src_node || op.dst_pos != pos0 + op.dst_offset) {
+                return false;
+            }
+            prev_dst = op.dst_offset;
+            prev_src = op.src_node;
+        }
+        return true;
+    }
 };
 
 struct TreeVerifyResult {
@@ -275,19 +295,42 @@ struct TreeVerifyResult {
     std::array<int32_t, kMaxTreeNodes> accepted_tokens{};        // [0 .. accepted - 1]
     KvRemapPlan kv_remap_plan{};
 
-    bool needs_compact() const noexcept { return kv_remap_plan.needs_compact; }
+    bool needs_compact() const noexcept { return kv_remap_plan.valid && kv_remap_plan.needs_compact; }
 };
 
 // Build an exact alias-safe KV remap plan from winning path node indices [0 .. n_commit - 1].
+// Fails closed (`valid = false`, `num_copies = 0`, `needs_compact = false`) if `path_nodes` is
+// non-ascending or out of range so in-place compaction can never alias/clobber unread KV slots.
 inline KvRemapPlan build_kv_remap_plan(int32_t pos0, const int32_t* path_nodes, int32_t n_commit) noexcept {
     KvRemapPlan plan{};
     plan.pos0 = pos0;
-    plan.n_commit = std::clamp(n_commit, 0, static_cast<int32_t>(kMaxTreeNodes));
+    if (n_commit < 0 || n_commit > static_cast<int32_t>(kMaxTreeNodes)) {
+        plan.valid = false;
+        plan.rollback_pos = pos0;
+        return plan;
+    }
+    plan.n_commit = n_commit;
     plan.rollback_pos = pos0 + plan.n_commit;
-    if (!path_nodes || plan.n_commit <= 0) return plan;
+    if (plan.n_commit == 0) return plan;
+    if (!path_nodes) {
+        plan.valid = false;
+        plan.n_commit = 0;
+        plan.rollback_pos = pos0;
+        return plan;
+    }
 
+    int32_t prev_src = -1;
     for (int32_t d = 0; d < plan.n_commit; ++d) {
         const int32_t src_node = path_nodes[d];
+        if (src_node < d || src_node >= static_cast<int32_t>(kMaxTreeNodes) || (d > 0 && src_node <= prev_src)) {
+            plan.valid = false;
+            plan.n_commit = 0;
+            plan.rollback_pos = pos0;
+            plan.num_copies = 0;
+            plan.needs_compact = false;
+            return plan;
+        }
+        prev_src = src_node;
         if (src_node != d) {
             plan.ops[static_cast<size_t>(plan.num_copies++)] = KvRemapOp{
                 src_node,

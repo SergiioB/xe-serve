@@ -97,6 +97,11 @@ public:
         return v == nullptr || v[0] == '\0' || env_flag_on("XE_MUSE_SPEC_POLICY");
     }
 
+    // Default ON lossless zero-VRAM SAM tree (standalone + DFlash-2 donor); rollback via XE_DISABLE_SAM_TREE=1.
+    static bool sam_tree_enabled() {
+        return env_enabled() && !env_flag_on("XE_DISABLE_SAM_TREE");
+    }
+
     static xe2::core::SamTreeConfig default_sam_config() noexcept {
         xe2::core::SamTreeConfig cfg{};
         // Compact ~1.8 MiB per-request arena (well within <= 8 MiB budget) with fast reset & O(1) append.
@@ -134,16 +139,20 @@ public:
         copy_len_ = kCopyPrior;
     }
 
+    // Observe tokens up through the current verify anchor (as required by MuseContextCopy::find()).
+    // Internally lags `sam_` by 1 token (`sam_pending_tok_`) so `sam_` always holds observed[0..N-2],
+    // the exact suffix state immediately preceding the current verify anchor (`observed[N-1]`).
     void observe(const int* t, size_t n) {
         ctx_.append(t, n);
         if (t != nullptr && n > 0) {
-            for (size_t i = 0; i < n; ++i) sam_.append(static_cast<int32_t>(t[i]));
+            for (size_t i = 0; i < n; ++i) observe_sam_delayed(t[i]);
         }
     }
     void observe(int t) {
         ctx_.append(t);
-        sam_.append(static_cast<int32_t>(t));
+        observe_sam_delayed(t);
     }
+    int32_t sam_pending_token() const noexcept { return sam_pending_tok_; }
 
     // Context copy for this round, or an empty `out` when a DFlash-2 round is expected to emit tokens faster.
     void propose_copy(int cap, std::vector<int32_t>& out) {
@@ -242,9 +251,16 @@ private:
     static int bin_of(int m) { return m >= 32 ? 4 : m >= 16 ? 3 : m >= 8 ? 2 : m >= 5 ? 1 : 0; }
     static int conf_bin(float c) { return std::clamp((int)(c * (float)kConfBins), 0, kConfBins - 1); }
 
+    void observe_sam_delayed(int t) noexcept {
+        if (t < 0) return;
+        if (sam_pending_tok_ >= 0) sam_.append(sam_pending_tok_);
+        sam_pending_tok_ = static_cast<int32_t>(t);
+    }
+
     int k_draft_;
     MuseContextCopy ctx_;
     xe2::core::SAMTreeDrafter sam_;
+    int32_t sam_pending_tok_ = -1;
     xe2::core::SpecCostModel cost_model_;
     std::array<double, kConfBins> conf_ok_{}, conf_n_{};
     std::array<double, 5> copy_len_{};
