@@ -944,6 +944,15 @@ public:
     std::unordered_map<int, void*> signs_by_k_;
     std::unordered_map<int, std::vector<int8_t>> host_signs_by_k_;
     void* lm_head_bf16_ = nullptr;   // [V, 2048] BF16 (exact target!)
+    // Certified BF16 lm_head (kernels/xe_certified_lm_head.cl); rollback XE_DISABLE_CERTIFIED_LM_HEAD=1.
+    ze_module_handle_t mod_cert_lmh_ = nullptr;
+    ze_kernel_handle_t k_cert_lmh_bounds_ = nullptr, k_cert_lmh_compact_ = nullptr, k_cert_lmh_rescore_ = nullptr;
+    void *d_cert_lmh_packed_ = nullptr, *d_cert_lmh_scales_ = nullptr, *d_cert_lmh_eps_ = nullptr;
+    void *d_cert_lmh_lb_ = nullptr, *d_cert_lmh_ub_ = nullptr, *d_cert_lmh_ids_ = nullptr, *d_cert_lmh_count_ = nullptr;
+    size_t cert_lmh_max_survivors_ = 0;
+    bool cert_lmh_active_ = false, cert_lmh_last_m1_ = false;
+    void init_certified_lm_head(const SafetensorsStore& st);
+    void ensure_full_logits_if_certified_m1();
     void* lm_head_i8_w_  = nullptr;
     void* lm_head_i8_sc_ = nullptr;
     bool use_int8_hc_    = true;
@@ -1826,6 +1835,7 @@ public:
         return n;
     }
     void read_all_logits(float* dst, int rows) {
+        ensure_full_logits_if_certified_m1();
         l0_.d2h(dst, d_logits_, (size_t)rows * cfg_.vocab_size * sizeof(float));
         l0_.sync();
     }
@@ -2153,7 +2163,8 @@ private:
     }
     void launch_qsa_output(const Q4LayerWeights& lw, void* out, int M, int width, bool fuse_had, bool exact_m1 = false);
     void launch_gdn_output(const Q4LayerWeights& lw, int M, int z_off, int in_stride, int Hv, bool fuse_had, void* out_buf = nullptr, bool exact_m1 = false);
-    void enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk);
+    void enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk,
+                         bool allow_certified = false);
     // lm_head LoRA: logits += scale * B @ (A @ h) in FP32, then a fresh argmax over the corrected logits.
     void launch_lora_lm_head_delta(const void* h_final, int M, int eff_V);
     void launch_loop_entry(int pass_idx, void* A, void* S_prev, void* out_bf16, int rows);

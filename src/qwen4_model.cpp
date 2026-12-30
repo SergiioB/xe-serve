@@ -10,6 +10,7 @@
 #include "argmax_geometry.hpp"
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
+#include "xe_core/certified_lm_head.hpp"
 #include "qwen4_i8_tiers.hpp"
 #include "qwen4_lora.hpp"
 #include "qwen4_adaptive_k.hpp"
@@ -7774,6 +7775,10 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         note_lin(final_mixer_.down_proj); note_lin(final_mixer_.up_proj);
         note_lin(lm_head_draft_);
     }
+
+    // Provably lossless two-stage certified BF16 lm_head: default ON for BF16 heads.
+    // Loaded after LoRA/MTP so the packed auxiliary head is skipped when LoRA rewrites logits.
+    init_certified_lm_head(st);
 
     auto t1 = std::chrono::steady_clock::now();
     double dt = std::chrono::duration<double>(t1 - t0).count();
@@ -18558,15 +18563,71 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
 }
 
 
-void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk) {
+void Qwen4Engine::init_certified_lm_head(const SafetensorsStore& st) {
+    if (!lm_head_bf16_ || cert_lmh_active_) return;
+    if (!st.has("lm_head.weight")) return;
+    if (env_flag_on("XE_DISABLE_CERTIFIED_LM_HEAD")) return;
+    if (tp_size_ != 1 || pp_stage() || ep_active()) return;
+    const int V = vocab_local_;
+    const int H = cfg_.hidden_size;
+    if (V < 2048 || vocab_local_ != cfg_.vocab_size) return;
+    if (!core::certified_lm_head_supported(H)) return;
+    if ((V + 2047) / 2048 > 128) return;
+    if (lm_lora_rank_ > 0) return;
+    const auto& tv = st.get("lm_head.weight");
+    if (tv.dtype != "BF16") return;
+    if (tv.nbytes < (size_t)cfg_.vocab_size * (size_t)H * 2u) return;
+    const uint16_t* base = reinterpret_cast<const uint16_t*>(tv.data) + (size_t)vocab_start_ * (size_t)H;
+    const core::CertifiedLmHeadPack pack = core::pack_certified_lm_head(base, V, H);
+    if (pack.vocab != V || pack.packed_w.empty()) return;
+
+    mod_cert_lmh_ = l0_.load_module(kernel_dir_, "xe_certified_lm_head",
+                                    "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+    k_cert_lmh_bounds_ = l0_.get_kernel(mod_cert_lmh_, "xe_lmhead_int6_bounds_bf16");
+    k_cert_lmh_compact_ = l0_.get_kernel(mod_cert_lmh_, "xe_lmhead_compact_survivors_bf16");
+    k_cert_lmh_rescore_ = l0_.get_kernel(mod_cert_lmh_, "xe_lmhead_rescore_bf16_sparse");
+
+    d_cert_lmh_packed_ = l0_.alloc_device(pack.packed_w.size() * sizeof(uint16_t), 64);
+    d_cert_lmh_scales_ = l0_.alloc_device(pack.scales.size() * sizeof(uint16_t), 64);
+    d_cert_lmh_eps_ = l0_.alloc_device(pack.eps_row.size() * sizeof(float), 64);
+    l0_.h2d(d_cert_lmh_packed_, pack.packed_w.data(), pack.packed_w.size() * sizeof(uint16_t));
+    l0_.h2d(d_cert_lmh_scales_, pack.scales.data(), pack.scales.size() * sizeof(uint16_t));
+    l0_.h2d(d_cert_lmh_eps_, pack.eps_row.data(), pack.eps_row.size() * sizeof(float));
+    l0_.sync();
+
+    d_cert_lmh_lb_ = l0_.alloc_device((size_t)V * sizeof(float), 64);
+    d_cert_lmh_ub_ = l0_.alloc_device((size_t)V * sizeof(float), 64);
+    cert_lmh_max_survivors_ = std::max<size_t>(64, (size_t)((double)V * (double)core::kCertLmHeadMaxSurvivorFraction));
+    d_cert_lmh_ids_ = l0_.alloc_device(cert_lmh_max_survivors_ * sizeof(int), 64);
+    d_cert_lmh_count_ = l0_.alloc_device(sizeof(int), 64);
+    l0_.memset_zero(d_cert_lmh_count_, sizeof(int));
+    l0_.sync();
+    cert_lmh_active_ = true;
+}
+
+void Qwen4Engine::ensure_full_logits_if_certified_m1() {
+    if (!cert_lmh_last_m1_) return;
+    cert_lmh_last_m1_ = false;
+    if (!lm_head_bf16_ || !k_lm_head_gemv_) return;
+    const int eff_V = vocab_local_;
+    const uint32_t nwg = (uint32_t)((eff_V + 7) / 8);
+    l0_.launch(k_lm_head_gemv_, nwg, 1, 1, 128, 1, 1,
+               d_mixed_, lm_head_bf16_, d_logits_, d_wg_max_val_, d_wg_max_idx_,
+               1, eff_V, cfg_.hidden_size, 0.0f);
+}
+
+void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, bool compute_topk,
+                                  bool allow_certified) {
     if (M < 1 || M > max_decode_batch_) {
         throw std::runtime_error("Fail-closed: enqueue_lm_head M=" + std::to_string(M) +
                                  " outside 1.." + std::to_string(max_decode_batch_));
     }
+    cert_lmh_last_m1_ = false;
     const bool shadow_draft_ok = use_shadow_draft && has_shadow_lm_head_ && M >= 1 && M <= kQ4ExactVerifyRows;
     int eff_V = shadow_draft_ok ? lm_head_draft_.N : vocab_local_;
     if (tp_size_ > 1 && !use_shadow_draft) compute_topk = true;
     const size_t head_begin = l0_.ts_cursor_;
+    bool certified_used = false;
     if (shadow_draft_ok) {
         eff_V = lm_head_draft_.N; // Slim 65,536 (or full 248,320) lossless XeBit4 shadow draft head!
         launch_linear(lm_head_draft_, h_final, d_draft_logits_bf16_, M, nullptr, M > 8);
@@ -18626,6 +18687,48 @@ void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, b
         }
         l0_.launch(k_argmax_s2_, (uint32_t)M, 1, 1, 256, 1, 1,
                    d_wg_max_val_, d_wg_max_idx_, d_out_tok_, (int)nwg);
+    } else if (cert_lmh_active_ && allow_certified && M == 1 && lm_head_bf16_ != nullptr &&
+               !lm_head_exl3_.is_exl3 && !use_int8_lmh_ && lm_lora_rank_ == 0) {
+        // Provably lossless two-stage certified BF16 lm_head:
+        //   stage 1: INT6-g128 bounds (lb, ub) + -inf logits init
+        //   tau: K-th largest lower bound (K=1 greedy, K=64 top-K decode) via qwen4_topk64 over lb
+        //   compact: survivor_ids = {v : ub[v] >= tau} (device atomic counter, fail-closed cap)
+        //   stage 2: exact BF16 rescore over survivors only; >cap => device-side full BF16 fallback
+        //   argmax over stage-2 work-group partials, then optional exact top-64 over survivor logits
+        const int V = eff_V;
+        const int H = cfg_.hidden_size;
+        const int tau_k = compute_topk ? 64 : 1;
+        const int n_chunks = (V + 2047) / 2048;
+        const uint32_t nwg_bounds = (uint32_t)((V + 7) / 8);
+        const uint32_t n_chunk_groups = (uint32_t)((n_chunks + 3) / 4);
+        l0_.launch(k_cert_lmh_bounds_, nwg_bounds, 1, 1, 128, 1, 1,
+                   h_final, d_cert_lmh_packed_, d_cert_lmh_scales_, d_cert_lmh_eps_,
+                   d_cert_lmh_lb_, d_cert_lmh_ub_, d_logits_, V, H);
+        if (topk_fast_ && k_topk64_s1_fast_ && k_topk64_s2_fast_) {
+            l0_.launch(k_topk64_s1_fast_, n_chunk_groups, 1u, 1u, 64, 1, 1,
+                       d_cert_lmh_lb_, d_topk_part_val_, d_topk_part_idx_, d_topk_wit_val_,
+                       d_topk_wit_idx_, V, n_chunks);
+            l0_.launch(k_topk64_s2_fast_, 1u, 1u, 1u, 256, 1, 1,
+                       d_topk_part_val_, d_topk_part_idx_, d_topk_wit_val_, d_topk_wit_idx_,
+                       d_cert_lmh_lb_, d_topk_val_, d_topk_idx_, V, n_chunks, 64);
+        } else {
+            l0_.launch(k_topk64_s1_, n_chunk_groups, 1u, 1u, 64, 1, 1,
+                       d_cert_lmh_lb_, d_topk_part_val_, d_topk_part_idx_, V, n_chunks);
+            l0_.launch(k_topk64_s2_, 1u, 1u, 1u, 256, 1, 1,
+                       d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_, n_chunks, 64);
+        }
+        l0_.memset_zero(d_cert_lmh_count_, sizeof(int));
+        l0_.launch(k_cert_lmh_compact_, 128u, 1u, 1u, 256, 1, 1,
+                   d_cert_lmh_ub_, static_cast<float*>(d_topk_val_) + (tau_k - 1),
+                   d_cert_lmh_ids_, d_cert_lmh_count_, V, (int)cert_lmh_max_survivors_);
+        l0_.launch(k_cert_lmh_rescore_, 256u, 1u, 1u, 128, 1, 1,
+                   h_final, lm_head_bf16_, d_cert_lmh_ids_, d_cert_lmh_count_,
+                   d_logits_, d_wg_max_val_, d_wg_max_idx_, V, H,
+                   (int)cert_lmh_max_survivors_, 0.0f, 1);
+        l0_.launch(k_argmax_s2_, 1u, 1u, 1u, 256, 1, 1,
+                   d_wg_max_val_, d_wg_max_idx_, d_out_tok_, 256u);
+        certified_used = true;
+        cert_lmh_last_m1_ = true;
     } else if (M <= 8) {
         float softcap = 0.0f;
         uint32_t nwg = (uint32_t)((eff_V + 7) / 8);
@@ -18650,10 +18753,17 @@ void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, b
     // range inside launch_exl3_lm_head_logits (also used directly by the DFlash-2 drafter).
     if (!(lm_head_exl3_.is_exl3 && !shadow_draft_ok) && !shadow_draft_ok) {
         if (M == 1 && l0_.ts_mbu_active()) {
-            const size_t bytes = use_int8_lmh_
-                ? size_t(eff_V) * (size_t(cfg_.hidden_size) + sizeof(float))
-                : size_t(eff_V) * (size_t)cfg_.hidden_size * 2;
-            l0_.ts_mbu_.push_back({head_begin, l0_.ts_cursor_, use_int8_lmh_ ? "lm_head.int8" : "lm_head.bf16", bytes});
+            const size_t Hh = (size_t)cfg_.hidden_size;
+            const size_t cert_bytes = size_t(eff_V) * (Hh * 3u / 4u + 2u * (Hh / 128u) + sizeof(float));
+            const size_t bytes = certified_used
+                ? cert_bytes
+                : use_int8_lmh_
+                    ? size_t(eff_V) * (size_t(cfg_.hidden_size) + sizeof(float))
+                    : size_t(eff_V) * (size_t)cfg_.hidden_size * 2;
+            l0_.ts_mbu_.push_back({head_begin, l0_.ts_cursor_,
+                                   certified_used ? "lm_head.certified"
+                                                  : (use_int8_lmh_ ? "lm_head.int8" : "lm_head.bf16"),
+                                   bytes});
         }
     } else if (shadow_draft_ok && M == 1 && l0_.ts_mbu_active()) {
         l0_.ts_mbu_.push_back({head_begin, l0_.ts_cursor_, "lm_head_draft",
@@ -20322,7 +20432,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
     launch_hc(final_mixer_, src_hc, nullptr, nullptr, false, d_mixed_, nullptr, lm_M, false, nullptr, nullptr, exact_m1);
 
     // Target lm_head (per-row INT8 by default; exact BF16 with --bf16-head / XE_BF16_LMH=1)
-    enqueue_lm_head(d_mixed_, lm_M, /*use_shadow_draft=*/false, compute_topk);
+    enqueue_lm_head(d_mixed_, lm_M, /*use_shadow_draft=*/false, compute_topk, /*allow_certified=*/!is_verify);
     l0_.d2h(h_out_tok_, d_out_tok_, (size_t)lm_M * sizeof(int));
     if (oh) oh->end_tail();
     if (!full) prof_mark(t_lmh_ms, tp);
@@ -20570,6 +20680,7 @@ bool Qwen4Engine::execute_offload_replay_step(int M, int bucket, bool is_verify,
     l0_.submit_recorded(entry.tail_cl);
     entry.last_submission = l0_.submit_seq_;
     l0_.sync_queue();
+    cert_lmh_last_m1_ = (cert_lmh_active_ && !is_verify && M == 1);
     return true;
 }
 
@@ -20758,8 +20869,10 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
             }
             ue_finish_forward(M, is_verify);
             topk_ready_ = topk;
+            cert_lmh_last_m1_ = cert_lmh_active_;
             if (out_next_tokens) out_next_tokens[0] = h_out_tok_[0];
             if (dump_last_logits != nullptr) {
+                ensure_full_logits_if_certified_m1();
                 l0_.d2h(ensure_logits_d2h_stage((size_t)cfg_.vocab_size), d_logits_, (size_t)cfg_.vocab_size * sizeof(float));
                 l0_.sync();
                 std::memcpy(dump_last_logits, logits_d2h_stage_.get(), (size_t)cfg_.vocab_size * sizeof(float));
@@ -20782,11 +20895,13 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
             }
             ue_finish_forward(M, is_verify);
             topk_ready_ = topk;
+            cert_lmh_last_m1_ = false;
             if (out_next_tokens) {
                 for (int i = 0; i < M; ++i) out_next_tokens[i] = h_out_tok_[i];
             }
             if (dump_last_logits != nullptr) {
                 void* last_lg = static_cast<float*>(d_logits_) + (size_t)(M - 1) * cfg_.vocab_size;
+                ensure_full_logits_if_certified_m1();
                 l0_.d2h(ensure_logits_d2h_stage((size_t)cfg_.vocab_size), last_lg, (size_t)cfg_.vocab_size * sizeof(float));
                 l0_.sync();
                 std::memcpy(dump_last_logits, logits_d2h_stage_.get(), (size_t)cfg_.vocab_size * sizeof(float));
@@ -20815,6 +20930,7 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
         if (compute_lm_head && dump_last_logits != nullptr) {
             int lm_M = is_verify ? M : 1;
             void* last_lg = static_cast<float*>(d_logits_) + (size_t)(lm_M - 1) * cfg_.vocab_size;
+            ensure_full_logits_if_certified_m1();
             l0_.d2h(ensure_logits_d2h_stage((size_t)cfg_.vocab_size), last_lg, (size_t)cfg_.vocab_size * sizeof(float));
         }
         // Overlap CPU embed + PLE n-gram gather of the next prefill chunk into the idle host staging bank
@@ -20872,6 +20988,7 @@ void Qwen4Engine::read_prefill_logits_rows(int row0, int rows, float* dst) {
     launch_hc(final_mixer_, src_hc, nullptr, nullptr, false, d_mixed_, nullptr, rows,
               false, nullptr, nullptr, false);
     enqueue_lm_head(d_mixed_, rows, /*use_shadow_draft=*/false, /*compute_topk=*/false);
+    ensure_full_logits_if_certified_m1();
     l0_.d2h(dst, d_logits_, (size_t)rows * cfg_.vocab_size * sizeof(float));
     l0_.sync();
     imm_dirty_ = false;
@@ -20939,6 +21056,7 @@ void Qwen4Engine::prefill_chunk_layer_slice(const int* tok_ids, const int* posit
                               topk, /*replayable=*/false, layer_start, layer_stop);
         }
         if (is_last_slice && compute_lm_head && dump_last_logits != nullptr) {
+            ensure_full_logits_if_certified_m1();
             l0_.d2h(ensure_logits_d2h_stage((size_t)cfg_.vocab_size), d_logits_, (size_t)cfg_.vocab_size * sizeof(float));
         }
         l0_.sync();
@@ -21241,6 +21359,7 @@ ze_command_list_handle_t Qwen4Engine::get_or_record_mtp0_graph(int M, int bucket
 void Qwen4Engine::mtp_forward(const int* tok_ids, const int* positions, int M, bool from_target_h,
                               int* out_next_tok, bool compute_lm_head, bool compute_topk) {
     check_not_poisoned();
+    cert_lmh_last_m1_ = false;
     if (!cfg_.has_mtp || M < 1 || M > max_batch_) {
         throw std::runtime_error("mtp_forward invalid state/M");
     }
@@ -21639,6 +21758,7 @@ void Qwen4Engine::enqueue_mtp_slots_body(const MtpSlotRequest* reqs, int num_slo
 void Qwen4Engine::mtp_forward_slots(const MtpSlotRequest* reqs, int num_slots, bool from_target_h,
                                     int* out_next_tokens, bool compute_topk) {
     check_not_poisoned();
+    cert_lmh_last_m1_ = false;
     if (!cfg_.has_mtp || tp_rank_ != 0 || reqs == nullptr || num_slots < 1 || num_slots > kQ4ExactVerifyRows) {
         throw std::runtime_error("Fail-closed: mtp_forward_slots invalid state or num_slots");
     }
@@ -21794,6 +21914,7 @@ void Qwen4Engine::read_topk_logits(int rows, int K, float* out_val, int* out_idx
         std::memcpy(out_idx, h_topk_idx_, (size_t)rows * 64 * sizeof(int));
         return;
     }
+    ensure_full_logits_if_certified_m1();
     int nwg = 128, n_cand = nwg * K;
     l0_.launch(k_topk_s1_, (uint32_t)nwg, (uint32_t)rows, 1, 256, 1, 1,
                d_logits_, d_topk_part_val_, d_topk_part_idx_, cfg_.vocab_size, K, nwg);
@@ -21806,6 +21927,8 @@ void Qwen4Engine::read_topk_logits(int rows, int K, float* out_val, int* out_idx
 
 void Qwen4Engine::read_top64_and_mass(float temperature, GpuTop64Mass& out) {
     if (tp_size_ != 1) throw std::runtime_error("read_top64_and_mass: the logits are split over TP ranks");
+    // Tail-mass sampling needs the full distribution: fail closed back to the exact full BF16 head.
+    ensure_full_logits_if_certified_m1();
     constexpr int K = GpuTop64Mass::K, num_wg = GpuTop64Mass::kMassWorkGroups;
     // Single sync: copy the already-computed top-64, else launch the top-K pair together with the mass kernels and
     // wait for every D2H at once (previously read_topk_logits synced before the mass kernels even launched).
@@ -21841,6 +21964,7 @@ void Qwen4Engine::enqueue_logits_row(int row, float* dst) {
         throw std::runtime_error("read_logits_row: row out of range");
     if (vocab_local_ <= 0)
         throw std::runtime_error("read_logits_row: rank has an empty vocab shard");
+    ensure_full_logits_if_certified_m1();
     const float* src = static_cast<const float*>(d_logits_) + (size_t)row * (size_t)vocab_local_;
     l0_.d2h(dst, src, (size_t)vocab_local_ * sizeof(float));
 }
@@ -22180,6 +22304,7 @@ template <class Map> void Qwen4Engine::make_room_for_graph(Map& cache, size_t ca
 void Qwen4Engine::prepare_forward_batch_cl(int M, int bucket, bool compute_lm_head, bool is_verify,
                                            bool replayable_overlap) {
     check_not_poisoned();
+    cert_lmh_last_m1_ = false;
     ue_reset_forward();
     try {
     pending_cl_ = nullptr;
@@ -22214,6 +22339,7 @@ void Qwen4Engine::prepare_forward_batch_cl(int M, int bucket, bool compute_lm_he
         } else {
             pending_cl_ = get_or_record_m1_graph(bucket, /*compute_topk=*/true);
         }
+        cert_lmh_last_m1_ = cert_lmh_active_;
         last_used_recorded_ = true;
         return;
     }
@@ -22319,6 +22445,7 @@ void Qwen4Engine::finish_forward_batch_sync(int M, bool compute_lm_head, bool is
     if (compute_lm_head && dump_last_logits != nullptr) {
         int lm_M = is_verify ? M : 1;
         void* last_lg = static_cast<float*>(d_logits_) + (size_t)(lm_M - 1) * vocab_local_;
+        ensure_full_logits_if_certified_m1();
         l0_.d2h(ensure_logits_d2h_stage((size_t)vocab_local_), last_lg, (size_t)vocab_local_ * sizeof(float));
         l0_.sync();
         std::memcpy(dump_last_logits + vocab_start_, logits_d2h_stage_.get(), (size_t)vocab_local_ * sizeof(float));
@@ -25037,6 +25164,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
 
 void Qwen4Engine::prepare_multi_slot_cl(const int* slot_ids, const int* positions, int M, bool compute_topk, bool verify) {
     check_not_poisoned();
+    cert_lmh_last_m1_ = false;
     ue_reset_forward();
     pending_cl_ = nullptr;
     pending_graph_ = nullptr;
@@ -25162,6 +25290,7 @@ void Qwen4Engine::finish_multi_slot_sync(int M, int* out_next_tokens) {
 void Qwen4Engine::forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
                                       int* out_next_tokens, bool compute_topk, bool verify) {
     check_not_poisoned();
+    cert_lmh_last_m1_ = false;
     if (M <= 0 || M > max_decode_batch_)
         throw std::runtime_error("forward_slots_batch M must be in 1.." + std::to_string(max_decode_batch_));
     static const bool batch_stats = (std::getenv("XE_Q4_BATCH_STATS") != nullptr &&
