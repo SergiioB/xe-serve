@@ -1120,6 +1120,7 @@ public:
     void use_control_token_ids(int32_t open_id, int32_t close_id) { open_id_ = open_id; close_id_ = close_id; }
 
     bool invalid_call() const { return invalid_call_; }
+    const std::string& invalid_call_text() const { return invalid_call_text_; }
 
     // Report Qwen XML calls while they decode, as ToolParseOut::events: Start once <function=NAME> names a known tool,
     // an Args piece each time a parameter is delimited, End at </tool_call>. Other formats, and Qwen calls with a Hermes
@@ -1642,6 +1643,10 @@ private:
                 tc.arguments_json = json_stringify_ordered(parsed);
                 out.calls.push_back(std::move(tc));
             } else {
+                if (invalid_call_text_.empty()) {
+                    const size_t raw_len = json_end == std::string::npos ? hold_.size() : std::min(hold_.size(), json_end);
+                    invalid_call_text_ = std::string(kCalls) + hold_.substr(0, raw_len);
+                }
                 invalid_call_ = true;
                 hold_.clear();
                 in_call_ = false;
@@ -1660,6 +1665,7 @@ private:
                                 control_ends_[next_control_] - received_bytes_ < open_.size();
         if (in_call_ || cut_opener) {
             // Once the control token opens a call, its body is never assistant prose.
+            if (invalid_call_text_.empty()) invalid_call_text_ = open_ + hold_;
             invalid_call_ = true;
         } else if (!hold_.empty() && !(next_index_ > 0 && is_all_ascii_ws(hold_))) {
             out.content += hold_;
@@ -1712,6 +1718,7 @@ private:
     bool in_call_ = false;
     bool literal_call_ = false; // control mode: the open call was framed by literal <tool_call> text, not a control token
     bool invalid_call_ = false;
+    std::string invalid_call_text_; // raw malformed call fragment, surfaced only when valid siblings exist
     std::string hold_;
     size_t qwen_close_scan_ = 0; // Qwen control mode: marks below this offset in hold_ were consumed
     size_t pending_end_ = 0;     // Qwen control mode: byte past the last parseable, uncommitted close
@@ -3007,7 +3014,6 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     // it is whole, so a call the guard refuses never reaches the client, as when calls arrive whole.
     std::vector<ToolStreamEvent> held;
     auto emit_tool_out = [&](const ToolParseOut& out) -> bool {
-        if (tool_parser.invalid_call()) return false;
         if (!tool_parser.streams_calls()) {
             if (!mistral_following_text.empty()) mistral_following_text.back() += out.content;
             else if (!out.content.empty() && !emit_delta(ReasoningDelta{"", out.content})) return false;
@@ -3203,7 +3209,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     }
     if (tool_loop_triggered) r.stats.finish_reason = "tool_loop";
     if (stop_filter.stopped()) r.matched_stop = stop_filter.matched();
-    if (tool_parser.invalid_call()) {
+    if (tool_parser.invalid_call() && r.tool_calls.empty()) {
         r.tool_calls.clear();
         r.tool_call_cut = true;
         // Preserve actual output limits and user stop sequences. A natural stop with a broken
@@ -3214,6 +3220,15 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
             r.error = "Model produced a malformed or incomplete tool call.";
         }
     } else if (!r.client_disconnected) {
+        if (tool_parser.invalid_call()) {
+            // A malformed sibling call never wipes already-parsed valid calls: surface its raw
+            // text in assistant content instead of failing the whole turn closed.
+            if (tool_format == ToolFormat::MistralV15 && !mistral_following_text.empty()) {
+                mistral_following_text.back() += tool_parser.invalid_call_text();
+            } else if (!tool_parser.invalid_call_text().empty()) {
+                emit_delta(ReasoningDelta{"", tool_parser.invalid_call_text()});
+            }
+        }
         for (size_t i = 0; i < mistral_following_text.size(); ++i) {
             if (sink.on_tool_call && !sink.on_tool_call(r.tool_calls[i])) {
                 r.client_disconnected = true;

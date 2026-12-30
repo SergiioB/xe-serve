@@ -9,6 +9,7 @@
 
 #include "hardware_doctor.hpp"
 #include "hardware_policy.hpp"
+#include "platform_compat.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -287,7 +288,14 @@ inline Sidecars discover_sidecars(const std::string& model_dir) {
 
 inline std::string expand_tilde(const std::string& path, const char* home_env = nullptr) {
     if (path.size() >= 2 && path[0] == '~' && path[1] == '/') {
-        const char* home = home_env ? home_env : std::getenv("HOME");
+        const char* home = home_env;
+        if (!home || home[0] == '\0') {
+#if defined(_WIN32)
+            home = xe_env_first({"USERPROFILE", "HOME"});
+#else
+            home = xe_env_first({"HOME"});
+#endif
+        }
         if (home && home[0] != '\0') return std::string(home) + path.substr(1);
         return {};
     }

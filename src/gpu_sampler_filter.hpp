@@ -167,6 +167,7 @@ class GpuLogitFilterDevice {
     size_t slot_bytes_ = 0;
     size_t alloc_bytes_ = 0;
     std::array<bool, 2> pending_{false, false};
+    int next_upload_slot_ = 0;
 
     std::byte* host_slot(int slot) const noexcept { return host_ + static_cast<size_t>(slot & 1) * slot_bytes_; }
     std::byte* device_slot(int slot) const noexcept { return device_ + static_cast<size_t>(slot & 1) * slot_bytes_; }
@@ -222,6 +223,20 @@ public:
     bool available() const { return device_ != nullptr; }
     size_t slot_stride_bytes() const noexcept { return slot_bytes_; }
     bool slot_pending(int slot) const noexcept { return pending_[static_cast<size_t>(slot & 1)]; }
+
+    // Ping-pong upload slot: returns a non-pending slot and advances the preference, or -1 when both
+    // slots still have an in-flight upload.
+    int pick_upload_slot() noexcept {
+        if (!available()) return -1;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const int s = (next_upload_slot_ + attempt) & 1;
+            if (!pending_[static_cast<size_t>(s)]) {
+                next_upload_slot_ = s ^ 1;
+                return s;
+            }
+        }
+        return -1;
+    }
 
     // Only after the caller's normal immediate-list sync, e.g. for top-k readback.
     void after_sync() { pending_[0] = false; }
@@ -526,7 +541,16 @@ bool engine_can_gpu_filter_logits(const Engine& engine, const SamplingParams& sp
     if constexpr (requires { engine.d_logits_; engine.l0_; }) {
         if (!engine.d_logits_) return false;
         if constexpr (requires { engine.tp_size_; }) {
-            if (engine.tp_size_ != 1) return false;
+            if (engine.tp_size_ != 1) {
+                // Rank 0 owns the full-vocab logits when vocab_local_ matches the model vocabulary;
+                // sharded ranks still fall back to the host path.
+                if constexpr (requires { engine.tp_rank_; }) {
+                    if (engine.tp_rank_ != 0) return false;
+                }
+                if constexpr (requires { engine.vocab_local_; engine.cfg_.vocab_size; }) {
+                    if (engine.vocab_local_ != engine.cfg_.vocab_size) return false;
+                }
+            }
         }
         if constexpr (requires { engine.shard_.size; }) {
             if (engine.shard_.size != 1) return false;
@@ -592,7 +616,28 @@ bool try_sample_gpu_filtered_row(Engine& engine, FilterDev* filter, GpuLogitFilt
         engine.m1_topk_ready_ = false;
         engine.m1_mass_ready_ = false;
     }
-    if (!filter->apply(engine.d_logits_, vocab_size, 0, plan, mask)) return false;
+    // Use the double-buffered prepare/launch path so filtering works in both immediate and recorded
+    // command lists and alternates slots across decode steps. Fall back to legacy apply() for mocks.
+    int slot_used = 0;
+    if constexpr (requires { typename FilterDev::PreparedSlot; }) {
+        const int slot = filter->pick_upload_slot();
+        if (slot < 0) return false;
+        typename FilterDev::PreparedSlot ps{};
+        if (!filter->prepare_upload_slot(slot, plan, mask, ps) ||
+            !filter->launch_slot(engine.d_logits_, vocab_size, 0, ps)) {
+            return false;
+        }
+        slot_used = slot;
+    } else {
+        if (!filter->apply(engine.d_logits_, vocab_size, 0, plan, mask)) return false;
+    }
+    auto release_filter_slot = [&]() {
+        if constexpr (requires { filter->after_sync_slot(0); }) {
+            filter->after_sync_slot(slot_used);
+        } else {
+            filter->after_sync();
+        }
+    };
 
     auto check_logit_bias_finite = [&](const float* row) {
         if (!sp.logit_bias.empty() &&
@@ -606,7 +651,7 @@ bool try_sample_gpu_filtered_row(Engine& engine, FilterDev* filter, GpuLogitFilt
         float tk_v[64];
         int tk_i[64];
         engine.read_topk_logits(1, 64, tk_v, tk_i);
-        filter->after_sync();
+        release_filter_slot();
         if (!std::isfinite(tk_v[0])) {
             if ((int)logits_host.size() < vocab_size) logits_host.resize((size_t)vocab_size);
             engine.read_all_logits(logits_host.data(), 1);
@@ -622,7 +667,7 @@ bool try_sample_gpu_filtered_row(Engine& engine, FilterDev* filter, GpuLogitFilt
         if constexpr (requires(GpuTop64Mass& g) { engine.read_top64_and_mass(1.0f, g); }) {
             GpuTop64Mass g{};
             engine.read_top64_and_mass(clean.temperature, g);
-            filter->after_sync();
+            release_filter_slot();
             if (!sampler.sample_nucleus_from_topk(g, vocab_size, clean, picked)) {
                 if ((int)logits_host.size() < vocab_size) logits_host.resize((size_t)vocab_size);
                 engine.read_all_logits(logits_host.data(), 1);
