@@ -6355,7 +6355,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     } catch (...) {
         mod_ops_128_ = nullptr;
     }
-    if (tp_size_ > 1 && !env_flag_on("XE_DISABLE_P2P_MAILBOX")) {
+    if (tp_size_ > 1 && env_flag_on("XE_ENABLE_P2P_MAILBOX")) {
         try {
             mod_p2p_mbox_ = l0_.load_module(kdir, "xe_p2p_mailbox", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
         } catch (const std::exception& e) {
@@ -22980,7 +22980,7 @@ void Qwen4Engine::setup_tp_mailbox(const std::vector<void*>& mbox_ptrs,
                                    bool is_p2p) {
     tp_mbox_.my_buf   = my_mbox;
     tp_mbox_.my_flags = my_flags;
-    const bool disabled = env_flag_on("XE_DISABLE_P2P_MAILBOX");
+    const bool disabled = !env_flag_on("XE_ENABLE_P2P_MAILBOX");
     const bool kernels_ready = (k_p2p_push_bf16_64b_ != nullptr && k_p2p_poll_reduce_bf16_n_ != nullptr);
     tp_mbox_.enabled = !disabled && kernels_ready && my_mbox != nullptr && my_flags != nullptr &&
                        (int)mbox_ptrs.size() == tp_size_ && (int)flag_ptrs.size() == tp_size_;
@@ -23009,11 +23009,10 @@ void Qwen4Engine::setup_tp_mailbox(const std::vector<void*>& mbox_ptrs,
     if (tp_rank_ == 0) {
         if (tp_mbox_.enabled) {
             std::fprintf(stderr,
-                         "[Qwen4-TP%d] 64B-coalesced %s mailbox decode AR enabled for M=1..%d (rollback: XE_DISABLE_P2P_MAILBOX=1)\n",
+                         "[Qwen4-TP%d] 64B-coalesced %s mailbox decode AR enabled via XE_ENABLE_P2P_MAILBOX=1 for M=1..%d\n",
                          tp_size_, is_p2p ? "posted-P2P" : "Host-USM", tp_mbox_.max_rows);
         } else if (disabled) {
-            std::fprintf(stderr, "[Qwen4-TP%d] 64B-coalesced mailbox decode AR disabled via XE_DISABLE_P2P_MAILBOX=1 (legacy AR active)\n",
-                         tp_size_);
+            (void)disabled;
         } else if (kernels_ready) {
             std::fprintf(stderr,
                          "[xe-serve] WARNING: 64B-coalesced mailbox decode AR unavailable (invalid mailbox buffers); falling back to legacy TP allreduce\n");
@@ -23188,7 +23187,7 @@ void Qwen4Engine::enqueue_tp_allreduce(void* buf, int M) {
     // Small-payload decode allreduce (M = 1..16): 64B-coalesced SLM-packed posted-P2P / Host-USM mailbox.
     // Push is always paired immediately with poll on this rank's in-order queue so double-buffered slots
     // (ep & 1) never race; ascending-rank FP32->BF16 RNE reduction preserves 0 ULP (ndiff = 0).
-    // Rollback: XE_DISABLE_P2P_MAILBOX=1 (or XE_TP_AR_SMALL_1WG=1 on P2P).
+    // Opt-in: XE_ENABLE_P2P_MAILBOX=1 (default OFF; production in-graph AR active by default).
     if (tp_mbox_.enabled && M >= 1 && M <= tp_mbox_.max_rows &&
         (!tp_peer_p2p_ || !tp_ar_small_1wg_)) {
         const uint32_t lsz = 128u;
