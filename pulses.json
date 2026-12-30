@@ -2,6 +2,25 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "branch:perf/moonshot-m1-m2-zero-wait-sampler",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "chore(qwen4): compact Qwen4TPGroup declarations within G6 header budget",
+      "branch": "perf/moonshot-m1-m2-zero-wait-sampler",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/927d0f5d098b9a40f21e570d9baa7f8a48744856",
+      "sha": "927d0f5d098b9a40f21e570d9baa7f8a48744856",
+      "areas": [
+        "src/qwen4_model.hpp"
+      ],
+      "commits": 4,
+      "note": "Pushed 4 commit(s) to perf/moonshot-m1-m2-zero-wait-sampler",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T07:55:15Z",
+      "expires_at": "2026-12-30T07:57:15Z"
+    },
+    {
       "key": "branch:main",
       "source": "commit",
       "agent": "@SergiioB",
