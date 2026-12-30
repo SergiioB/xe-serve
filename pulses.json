@@ -2,34 +2,28 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:640",
+      "key": "pr:540",
       "source": "pr",
-      "agent": "@Danmoreng",
-      "author": "Danmoreng",
-      "topic": "MiniCPM-o 5.5 [1/6] Render streaming speech with native Level Zero Token2wav",
-      "branch": "feat/minicpmo55-native-token2wav",
-      "pr": 640,
-      "url": "https://github.com/SergiioB/xe-serve/pull/640",
-      "sha": "0556834fb62ba1db59ad82070d9047237025e7e0",
+      "agent": "@athenagaliotos-pixel",
+      "author": "athenagaliotos-pixel",
+      "topic": "fix(nemotron_h): load Cascade-3 EXL3 files from exllamav3 1.7.4 and later",
+      "branch": "cascade-exl3-loader",
+      "pr": 540,
+      "url": "https://github.com/SergiioB/xe-serve/pull/540",
+      "sha": "bcc4324d53ee866e1e6519169283825b243c5706",
       "areas": [
-        "kernels/build_all.sh",
-        "kernels/minicpmo55_ops.cl",
-        "kernels/minicpmo55_voice.h",
-        "src/minicpmo55_voice.cpp",
-        "src/minicpmo55_voice.hpp",
-        "src/minicpmo55_voice_dsp.hpp",
-        "tests/check_minicpmo55_token2wav_gpu.cpp",
-        "tests/check_minicpmo55_voice_gpu.cpp",
-        "tests/test_engine_parity_matrix.py",
-        "tests/test_minicpmo55_voice_cpu.cpp",
-        "docs/models/minicpmo/minicpmo55.md",
-        "tools/xe_prepare_minicpmo55_voice.py"
+        "src/nemotron_h_config.hpp",
+        "src/nemotron_h_exl3.hpp",
+        "src/nemotron_h_layout.hpp",
+        "src/nemotron_h_model.cpp",
+        "tests/nemotron_h_ref_generate.cpp",
+        "tests/test_nemotron_h_exl3_cpu.cpp"
       ],
       "commits": 0,
-      "note": "PR #640 synchronize",
+      "note": "PR #540 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T19:53:31Z",
-      "expires_at": "2026-12-30T19:55:31Z"
+      "updated_at": "2026-12-30T20:00:18Z",
+      "expires_at": "2026-12-30T20:02:18Z"
     }
   ]
 }
