@@ -715,10 +715,13 @@ void test_tp_slicing_and_routing() {
     check(!xefitq_prefill_uses_int8(Exl3PrefillDtype::Auto, true), "Gemma-4 12B Auto -> exact FP16");
     check(xefitq_prefill_uses_int8(Exl3PrefillDtype::Auto, false), "Non-Gemma-4-12B Auto -> INT8");
     check(select_xefitq_v4_route(1, h, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::DecodeM1, "M=1 -> DecodeM1");
-    check(select_xefitq_v4_route(8, h, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::DirectRegBatchXmx,
-          "M=8 with H128Out -> DirectRegBatchXmx");
+    check(select_xefitq_v4_route(8, h, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::VerifyXmxM2_16,
+          "M=8 with H128Out k4 (M6 default-ON) -> VerifyXmxM2_16");
     check(select_xefitq_v4_route(24, h, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::DirectRegBatchXmx,
           "M=24 with H128Out -> DirectRegBatchXmx");
+    XeFitqV4EnvFlags env_nofuse{}; env_nofuse.no_fuse = true;
+    check(select_xefitq_v4_route(8, h, Exl3PrefillDtype::Auto, false, env_nofuse) == XeFitqV4Route::DirectRegBatchXmx,
+          "XE_KROQ_NO_FUSE=1 rolls back M=8 H128Out k4 -> DirectRegBatchXmx");
     for (int m_test : {2, 4, 8, 12, 16, 17, 24, 32}) {
         for (uint32_t n16_t : {28u, 32u, 42u, 48u, 56u, 64u, 72u, 80u}) {
             XeFitqV4Header hf = h;
@@ -728,9 +731,13 @@ void test_tp_slicing_and_routing() {
             hf.mask16 = xefitq_v4_bresenham_mask16(hf.p_extra);
             hf.words_per_tile = n16_t;
             hf.flags = kXeFitqV4FlagUseH128Out;
+            const bool expect_verify = (m_test <= 16) && (n16_t == 32u || n16_t == 48u || n16_t == 64u);
             check(select_xefitq_v4_route(m_test, hf, Exl3PrefillDtype::Auto, false, env) ==
+                  (expect_verify ? XeFitqV4Route::VerifyXmxM2_16 : XeFitqV4Route::DirectRegBatchXmx),
+                  "M=2..32 with H128Out routes k2/k3/k4 M<=16 to VerifyXmxM2_16 and others to DirectRegBatchXmx");
+            check(select_xefitq_v4_route(m_test, hf, Exl3PrefillDtype::Auto, false, env_nofuse) ==
                   XeFitqV4Route::DirectRegBatchXmx,
-                  "M=2..32 with H128Out and n16 in [24..80] -> DirectRegBatchXmx");
+                  "XE_KROQ_NO_FUSE=1 routes all H128Out M=2..32 to DirectRegBatchXmx");
         }
     }
     XeFitqV4Header h_high = h;
@@ -749,6 +756,12 @@ void test_tp_slicing_and_routing() {
           "M=8 without H128Out -> VerifyXmxM2_16");
     check(select_xefitq_v4_route(24, h_no_h128, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::DirectRegBatchXmx,
           "M=24 without H128Out -> DirectRegBatchXmx");
+    XeFitqV4Header h_k3_no_h128 = h_no_h128;
+    h_k3_no_h128.n16 = 48u; h_k3_no_h128.ka = 3u; h_k3_no_h128.p_extra = 0u; h_k3_no_h128.mask16 = 0u; h_k3_no_h128.words_per_tile = 48u;
+    check(select_xefitq_v4_route(8, h_k3_no_h128, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::VerifyXmxM2_16,
+          "M=8 k3 without H128Out (M6 default-ON) -> VerifyXmxM2_16");
+    check(select_xefitq_v4_route(8, h_k3_no_h128, Exl3PrefillDtype::Auto, false, env_nofuse) == XeFitqV4Route::DirectRegBatchXmx,
+          "XE_KROQ_NO_FUSE=1 rolls back M=8 k3 without H128Out -> DirectRegBatchXmx");
     XeFitqV4Header h_padded = h_no_h128;
     h_padded.n_out = 32u;
     check(select_xefitq_v4_route(8, h_padded, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::DirectRegBatchXmx,
@@ -761,8 +774,10 @@ void test_tp_slicing_and_routing() {
     check(select_xefitq_v4_route(128, h, Exl3PrefillDtype::Auto, false, env_fp16) == XeFitqV4Route::ExactFp16,
           "XE_XEFITQ_PREFILL_FP16=1 -> ExactFp16");
     XeFitqV4EnvFlags env_nob{}; env_nob.no_batch_xmx = true;
-    check(select_xefitq_v4_route(8, h, Exl3PrefillDtype::Auto, false, env_nob) == XeFitqV4Route::L2StripS8S8,
-          "XE_XEFITQ_NO_BATCH_XMX=1 bypasses DirectRegBatchXmx (H128Out -> L2StripS8S8)");
+    check(select_xefitq_v4_route(8, h, Exl3PrefillDtype::Auto, false, env_nob) == XeFitqV4Route::VerifyXmxM2_16,
+          "XE_XEFITQ_NO_BATCH_XMX=1 still routes M=8 H128Out k4 to VerifyXmxM2_16");
+    check(select_xefitq_v4_route(24, h, Exl3PrefillDtype::Auto, false, env_nob) == XeFitqV4Route::L2StripS8S8,
+          "XE_XEFITQ_NO_BATCH_XMX=1 bypasses DirectRegBatchXmx (M=24 H128Out -> L2StripS8S8)");
     check(select_xefitq_v4_route(24, h_no_h128, Exl3PrefillDtype::Auto, false, env_nob) == XeFitqV4Route::DirectRegM16_32,
           "XE_XEFITQ_NO_BATCH_XMX=1 M=24 without H128Out -> DirectRegM16_32");
     check(select_xefitq_v4_route(8, h_padded, Exl3PrefillDtype::Auto, false, env_nob) == XeFitqV4Route::L2StripS8S8,
@@ -773,6 +788,8 @@ void test_tp_slicing_and_routing() {
     XeFitqV4EnvFlags env_nov_only{}; env_nov_only.no_verify_xmx = true;
     check(select_xefitq_v4_route(8, h_no_h128, Exl3PrefillDtype::Auto, false, env_nov_only) == XeFitqV4Route::DirectRegBatchXmx,
           "XE_XEFITQ_NO_VERIFY_XMX=1 routes to DirectRegBatchXmx");
+    check(select_xefitq_v4_route(8, h, Exl3PrefillDtype::Auto, false, env_nov_only) == XeFitqV4Route::DirectRegBatchXmx,
+          "XE_XEFITQ_NO_VERIFY_XMX=1 routes H128Out M=8 to DirectRegBatchXmx");
 }
 
 void test_kroq_canonical_krq1_krz1_and_env_aliases() {
