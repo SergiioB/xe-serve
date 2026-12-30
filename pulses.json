@@ -2,54 +2,25 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:511",
+      "key": "pr:647",
       "source": "pr",
-      "agent": "@hotschmoe",
-      "author": "hotschmoe",
-      "topic": "feat(spec): host-RAM hybrid n-gram pool, lossless tree branch fusion, and wave-capped C=8 copy",
-      "branch": "pr-wave3-ram-ngram-tree-fusion",
-      "pr": 511,
-      "url": "https://github.com/SergiioB/xe-serve/pull/511",
-      "sha": "93c2cb3e186bde0ea0b94922a600b221853f3246",
+      "agent": "@brentmakesapps",
+      "author": "brentmakesapps",
+      "topic": "feat(nemochonk): extend TP2 multi-slot Pixtral vision to 16 slots",
+      "branch": "feat/nemochonk-vision-tp16",
+      "pr": 647,
+      "url": "https://github.com/SergiioB/xe-serve/pull/647",
+      "sha": "050737346258923e25173c77011703e171613378",
       "areas": [
-        "src/muse_batch.hpp",
-        "src/muse_batch_single_turbo.hpp",
-        "src/muse_batch_state.hpp",
-        "src/muse_glimmer_model.cpp",
-        "src/muse_spec_policy.hpp",
-        "src/muse_tree_spec.hpp",
-        "src/xe_ram_ngram.hpp",
-        "tests/test_xe_ram_ngram_cpu.cpp"
+        "src/nemochonk_vision_request.hpp",
+        "tests/test_nemochonk_vision_cpu.cpp",
+        "docs/models/mistral/nemochonk.md"
       ],
       "commits": 0,
-      "note": "PR #511 synchronize",
+      "note": "PR #647 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T20:29:23Z",
-      "expires_at": "2026-12-30T20:31:23Z"
-    },
-    {
-      "key": "branch:main",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "Merge pull request #540 from athenagaliotos-pixel/cascade-exl3-loader",
-      "branch": "main",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/79ca940569f4558d4e1d26c7545ca51d5c9e5b4c",
-      "sha": "79ca940569f4558d4e1d26c7545ca51d5c9e5b4c",
-      "areas": [
-        "src/nemotron_h_config.hpp",
-        "src/nemotron_h_exl3.hpp",
-        "src/nemotron_h_layout.hpp",
-        "src/nemotron_h_model.cpp",
-        "tests/nemotron_h_ref_generate.cpp",
-        "tests/test_nemotron_h_exl3_cpu.cpp"
-      ],
-      "commits": 6,
-      "note": "Pushed 6 commit(s) to main",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T20:28:50Z",
-      "expires_at": "2026-12-30T20:30:50Z"
+      "updated_at": "2026-12-30T20:47:55Z",
+      "expires_at": "2026-12-30T20:49:55Z"
     }
   ]
 }
