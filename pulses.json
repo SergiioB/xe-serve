@@ -2,23 +2,23 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:623",
+      "key": "pr:624",
       "source": "pr",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "perf(audit): parallelize C++ warning check and share gcc -E cache",
-      "branch": "compute/audit-cpp-parallel-cache",
-      "pr": 623,
-      "url": "https://github.com/SergiioB/xe-serve/pull/623",
-      "sha": "2d2bdd652d235fd66b13b2a96125ca2da6ec1715",
+      "topic": "ci: parallelize the slow static gates in audit_static.py",
+      "branch": "ci/parallel-static-gates",
+      "pr": 624,
+      "url": "https://github.com/SergiioB/xe-serve/pull/624",
+      "sha": "cb9c474293004a576642c4d09c9540536316c710",
       "areas": [
-        "tests/test_audit_static_parallel.py"
+        "tests/test_shift_left_gates.py"
       ],
       "commits": 0,
-      "note": "PR #623 opened",
+      "note": "PR #624 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:12:17Z",
-      "expires_at": "2026-12-30T17:14:17Z"
+      "updated_at": "2026-12-30T17:15:05Z",
+      "expires_at": "2026-12-30T17:17:05Z"
     }
   ]
 }
