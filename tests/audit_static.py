@@ -28,7 +28,11 @@ Catches:
 21. Raw zeMemFree / zeMemAllocDevice gate across src/** (must route through L0Runtime so kernel_dispatch_cache_ is always invalidated).
 """
 import ast
+import bisect
+from concurrent.futures import ThreadPoolExecutor
 import glob
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -40,15 +44,60 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 import add_spdx_headers  # noqa: E402
 
+_CL_PP_CACHE = {}
+_CL_KERNEL_CACHE = None
+
+
+def _preprocess_cl_batch(tasks):
+    """Run `gcc -E -P -x c` in parallel for any uncached (cl_path, defs_tuple) pairs."""
+    missing = [t for t in tasks if t not in _CL_PP_CACHE]
+    if not missing:
+        return
+
+    def _run_one(item):
+        path, defs = item
+        r = subprocess.run(["gcc", "-E", "-P", "-x", "c", *defs, path], capture_output=True, text=True)
+        return item, r
+
+    workers = min(len(missing), max(1, min(16, os.cpu_count() or 4)))
+    if workers == 1:
+        results = [_run_one(t) for t in missing]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_run_one, missing))
+    for item, r in results:
+        if r.returncode != 0:
+            path, defs = item
+            raise AssertionError(f"gcc preprocessing failed for {os.path.basename(path)} ({defs}): {r.stderr[-500:]}")
+        _CL_PP_CACHE[item] = r.stdout
+
+
+def _ensure_all_cl_preprocessed():
+    """Preprocess every kernels/*.cl for () and every TARGETS -D flag set once in parallel."""
+    cl_flags = {}
+    for _stem, cl_file, opts, *_ in _parse_build_all_targets():
+        defs = tuple(tok for tok in opts.split() if tok.startswith("-D"))
+        cl_flags.setdefault(cl_file, set()).add(defs)
+    tasks = []
+    for path in sorted(glob.glob(f"{ROOT}/kernels/*.cl")):
+        bn = os.path.basename(path)
+        flag_sets = set(cl_flags.get(bn, set()))
+        flag_sets.add(())
+        for defs in sorted(flag_sets):
+            tasks.append((path, defs))
+    _preprocess_cl_batch(tasks)
+    return cl_flags
+
 
 def check_macro_self_shadowing():
+    _ensure_all_cl_preprocessed()
+    rx = re.compile(
+        r"\b(?:const\s+)?(?:int|uint|long|ulong|float|ushort|short|char|uchar|half|bool)\s+([A-Za-z_]\w*)\s*=\s*\(?\s*\1\s*\)?\s*[;,]"
+    )
     bad = []
     for path in sorted(glob.glob(f"{ROOT}/kernels/*.cl")):
-        r = subprocess.run(["gcc", "-E", "-P", "-x", "c", path], capture_output=True, text=True)
-        hits = re.findall(
-            r"\b(?:const\s+)?(?:int|uint|long|ulong|float|ushort|short|char|uchar|half|bool)\s+([A-Za-z_]\w*)\s*=\s*\(?\s*\1\s*\)?\s*[;,]",
-            r.stdout,
-        )
+        out = _CL_PP_CACHE[(path, ())]
+        hits = rx.findall(out)
         if hits:
             bad.append((os.path.basename(path), hits))
     if bad:
@@ -56,28 +105,21 @@ def check_macro_self_shadowing():
     print("[PASS] OpenCL preprocessed macro self-shadowing check (0 issues across all kernels/*.cl)")
 
 
-_CL_KERNEL_CACHE = None
-
-
 def _collect_cl_kernels():
     """Preprocess all kernels/*.cl across every TARGETS -D flag set (cached per process)."""
     global _CL_KERNEL_CACHE
     if _CL_KERNEL_CACHE is not None:
         return _CL_KERNEL_CACHE
+    cl_flags = _ensure_all_cl_preprocessed()
     k_sigs = {}
     by_file = {}
-    cl_flags = {}
-    for _stem, cl_file, opts, *_ in _parse_build_all_targets():
-        defs = [tok for tok in opts.split() if tok.startswith("-D")]
-        cl_flags.setdefault(cl_file, set()).add(tuple(defs))
+    kern_rx = re.compile(r"\b(?:__)?kernel\s+void\s+([A-Za-z_]\w*)\s*\(([^)]*)\)")
     for path in sorted(glob.glob(f"{ROOT}/kernels/*.cl")):
         bn = os.path.basename(path)
         file_kernels = set()
         for defs in sorted(cl_flags.get(bn, {()})):
-            r = subprocess.run(["gcc", "-E", "-P", "-x", "c", *defs, path], capture_output=True, text=True)
-            if r.returncode != 0:
-                raise AssertionError(f"gcc preprocessing failed for {bn} ({defs}): {r.stderr[-500:]}")
-            for m in re.finditer(r"\b(?:__)?kernel\s+void\s+([A-Za-z_]\w*)\s*\(([^)]*)\)", r.stdout):
+            out = _CL_PP_CACHE[(path, defs)]
+            for m in kern_rx.finditer(out):
                 args = [a.strip() for a in m.group(2).split(",") if a.strip()]
                 k_sigs[m.group(1)] = (bn, len(args))
                 file_kernels.add(m.group(1))
@@ -261,67 +303,95 @@ def check_kernel_abi():
             direct = {k for k in k_sigs if k.startswith(pref) and "_" not in k[len(pref):]}
             return direct if direct else {k for k in k_sigs if k.startswith(pref)}
 
-        # Pattern 1: direct or zero_spill-wrapped get_kernel(..., "exact")
-        for m in re.finditer(
-            lhs_pat + r'\s*=\s*(?:(?:assert_)?zero_spill\s*\(\s*)?' + rt_pat
-            + r'(?:try_)?get_kernel\s*\([^,;]+,\s*"([A-Za-z0-9_]+)"\s*\)',
-            nc,
-        ):
-            reg(m.group(1), {m.group(2)})
-
-        # Pattern 2: direct or zero_spill-wrapped get_kernel(..., "prefix" + ...)
-        for m in re.finditer(
-            lhs_pat + r'\s*=\s*(?:(?:assert_)?zero_spill\s*\(\s*)?' + rt_pat
-            + r'(?:try_)?get_kernel\s*\([^,;]+,\s*(?:std::string\s*\(\s*)?"([A-Za-z0-9_]+)"\s*\)?\s*\+',
-            nc,
-        ):
-            reg(m.group(1), match_prefix(m.group(2)))
-
-        # Pattern 3: direct or zero_spill-wrapped get_kernel(..., str_var)
-        if str_exact_defs or str_prefix_defs:
-            for m in re.finditer(
+        # Patterns 1-3: anchor around literal `get_kernel(` occurrences instead of backtracking `lhs_pat` over every identifier.
+        if "get_kernel" in nc:
+            p1_rx = re.compile(
+                lhs_pat + r'\s*=\s*(?:(?:assert_)?zero_spill\s*\(\s*)?' + rt_pat
+                + r'(?:try_)?get_kernel\s*\([^,;]+,\s*"([A-Za-z0-9_]+)"\s*\)'
+            )
+            p2_rx = re.compile(
+                lhs_pat + r'\s*=\s*(?:(?:assert_)?zero_spill\s*\(\s*)?' + rt_pat
+                + r'(?:try_)?get_kernel\s*\([^,;]+,\s*(?:std::string\s*\(\s*)?"([A-Za-z0-9_]+)"\s*\)?\s*\+'
+            )
+            p3_rx = re.compile(
                 lhs_pat + r"\s*=\s*(?:(?:assert_)?zero_spill\s*\(\s*)?" + rt_pat
-                + r"(?:try_)?get_kernel\s*\([^,;]+,\s*(?:std::string\s*\(\s*)?([A-Za-z_]\w*)\s*\)?\s*\)",
-                nc,
-            ):
-                vn = m.group(2)
-                ex = nearest_str(str_exact_defs, vn, m.start())
-                if ex:
-                    reg(m.group(1), {ex})
-                else:
-                    pref = nearest_str(str_prefix_defs, vn, m.start(), max_dist=1200)
-                    if pref:
-                        reg(m.group(1), match_prefix(pref))
+                + r"(?:try_)?get_kernel\s*\([^,;]+,\s*(?:std::string\s*\(\s*)?([A-Za-z_]\w*)\s*\)?\s*\)"
+            )
+            has_strs = bool(str_exact_defs or str_prefix_defs)
+            for gm in re.finditer(r"get_kernel\s*\(", nc):
+                ws = max(0, gm.start() - 256)
+                we = min(len(nc), gm.end() + 256)
+                rel_g = gm.start() - ws
+                chunk = nc[ws:we]
+                matched = False
+                for m in p1_rx.finditer(chunk):
+                    if m.start() <= rel_g < m.end():
+                        reg(m.group(1), {m.group(2)})
+                        matched = True
+                        break
+                if matched:
+                    continue
+                for m in p2_rx.finditer(chunk):
+                    if m.start() <= rel_g < m.end():
+                        reg(m.group(1), match_prefix(m.group(2)))
+                        matched = True
+                        break
+                if matched or not has_strs:
+                    continue
+                for m in p3_rx.finditer(chunk):
+                    if m.start() <= rel_g < m.end():
+                        vn = m.group(2)
+                        abs_start = ws + m.start()
+                        ex = nearest_str(str_exact_defs, vn, abs_start)
+                        if ex:
+                            reg(m.group(1), {ex})
+                        else:
+                            pref = nearest_str(str_prefix_defs, vn, abs_start, max_dist=1200)
+                            if pref:
+                                reg(m.group(1), match_prefix(pref))
+                        break
 
         # Pattern 4: 1-arg lambda wrappers: lhs = kg("name") or lhs = kd128_try(kVar)
         if wrappers_1arg:
             wpat = "|".join(re.escape(w) for w in sorted(wrappers_1arg))
-            for m in re.finditer(
-                lhs_pat + r'\s*=\s*(?:' + wpat + r')\s*\(\s*(?:"([A-Za-z0-9_]+)"|([A-Za-z_]\w*))\s*\)',
-                nc,
-            ):
-                kn = m.group(2) or (nearest_str(str_exact_defs, m.group(3), m.start()) if m.group(3) else None)
-                if kn:
-                    reg(m.group(1), {kn})
-            for m in re.finditer(
-                lhs_pat + r'\s*=\s*(?:' + wpat + r')\s*\(\s*(?:std::string\s*\(\s*)?"([A-Za-z0-9_]+)"\s*\)?\s*\+',
-                nc,
-            ):
-                reg(m.group(1), match_prefix(m.group(2)))
+            w4_call = re.compile(r"\b(?:" + wpat + r")\s*\(")
+            p4a_rx = re.compile(lhs_pat + r'\s*=\s*(?:' + wpat + r')\s*\(\s*(?:"([A-Za-z0-9_]+)"|([A-Za-z_]\w*))\s*\)')
+            p4b_rx = re.compile(lhs_pat + r'\s*=\s*(?:' + wpat + r')\s*\(\s*(?:std::string\s*\(\s*)?"([A-Za-z0-9_]+)"\s*\)?\s*\+')
+            for wm in w4_call.finditer(nc):
+                ws = max(0, wm.start() - 160)
+                we = min(len(nc), wm.end() + 200)
+                rel_w = wm.start() - ws
+                chunk = nc[ws:we]
+                for m in p4a_rx.finditer(chunk):
+                    if m.start() <= rel_w < m.end():
+                        kn = m.group(2) or (nearest_str(str_exact_defs, m.group(3), ws + m.start()) if m.group(3) else None)
+                        if kn:
+                            reg(m.group(1), {kn})
+                        break
+                for m in p4b_rx.finditer(chunk):
+                    if m.start() <= rel_w < m.end():
+                        reg(m.group(1), match_prefix(m.group(2)))
+                        break
 
         # Pattern 5: 2-arg lambda wrappers: lhs = zero_spill(mod, "name") or zero_spill(mod, "prefix" + ...)
         if wrappers_2arg:
             wpat = "|".join(re.escape(w) for w in sorted(wrappers_2arg))
-            for m in re.finditer(
-                lhs_pat + r'\s*=\s*(?:' + wpat + r')\s*\([^,;]+,\s*"([A-Za-z0-9_]+)"\s*\)',
-                nc,
-            ):
-                reg(m.group(1), {m.group(2)})
-            for m in re.finditer(
-                lhs_pat + r'\s*=\s*(?:' + wpat + r')\s*\([^,;]+,\s*(?:std::string\s*\(\s*)?"([A-Za-z0-9_]+)"\s*\)?\s*\+',
-                nc,
-            ):
-                reg(m.group(1), match_prefix(m.group(2)))
+            w5_call = re.compile(r"\b(?:" + wpat + r")\s*\(")
+            p5a_rx = re.compile(lhs_pat + r'\s*=\s*(?:' + wpat + r')\s*\([^,;]+,\s*"([A-Za-z0-9_]+)"\s*\)')
+            p5b_rx = re.compile(lhs_pat + r'\s*=\s*(?:' + wpat + r')\s*\([^,;]+,\s*(?:std::string\s*\(\s*)?"([A-Za-z0-9_]+)"\s*\)?\s*\+')
+            for wm in w5_call.finditer(nc):
+                ws = max(0, wm.start() - 160)
+                we = min(len(nc), wm.end() + 200)
+                rel_w = wm.start() - ws
+                chunk = nc[ws:we]
+                for m in p5a_rx.finditer(chunk):
+                    if m.start() <= rel_w < m.end():
+                        reg(m.group(1), {m.group(2)})
+                        break
+                for m in p5b_rx.finditer(chunk):
+                    if m.start() <= rel_w < m.end():
+                        reg(m.group(1), match_prefix(m.group(2)))
+                        break
 
         # Pattern 6: field propagation for known kernel structs (e.g. kp.gemm = k_dp_gemm_grp_; or kp.actq = exk.moe_actq;)
         for obj, st in var_struct_type.items():
@@ -494,15 +564,23 @@ def check_kernel_abi():
                     return res
         return set()
 
+    rt_prefix_rx = re.compile(rt_pat + r"$")
+    launch_call_rx = re.compile(r"\blaunch\s*\(")
+    kstruct_rx = re.compile(r"\b([A-Z]\w*Kernels)\s*(?:const\s*)?[&*]?\s*(\w+)\b")
+    local_decl_rx = re.compile(r"\b(?:const\s+)?(?:ze_kernel_handle_t|auto)\s+(\w+)\s*=\s*([^;]+);")
+
     for bn, nc in texts.items():
+        if "launch" not in nc:
+            continue
         var_struct_type = {}
-        for m in re.finditer(r"\b([A-Z]\w*Kernels)\s*(?:const\s*)?[&*]?\s*(\w+)\b", nc):
+        for m in kstruct_rx.finditer(nc):
             var_struct_type[m.group(2)] = m.group(1)
-        local_decls = list(
-            re.finditer(r"\b(?:const\s+)?(?:ze_kernel_handle_t|auto)\s+(\w+)\s*=\s*([^;]+);", nc)
-        )
-        for m in re.finditer(rt_pat + r"launch\s*\(", nc):
-            pos, depth, cur, args = m.end(), 1, [], []
+        local_decls = list(local_decl_rx.finditer(nc))
+        local_decl_starts = [dm.start() for dm in local_decls]
+        for lm in launch_call_rx.finditer(nc):
+            if not rt_prefix_rx.search(nc, max(0, lm.start() - 64), lm.start()):
+                continue
+            pos, depth, cur, args = lm.end(), 1, [], []
             while pos < len(nc) and depth > 0:
                 ch = nc[pos]
                 if ch in "([{":
@@ -525,18 +603,20 @@ def check_kernel_abi():
                 kh = args[0].strip()
                 n_kargs = len(args) - 7
                 local_aliases = {}
-                for dm in local_decls:
-                    if m.start() - 8000 <= dm.start() < m.start():
-                        res = resolve_expr(bn, dm.group(2).strip(), local_aliases, var_struct_type)
-                        if res:
-                            local_aliases[dm.group(1)] = res
+                lo = bisect.bisect_left(local_decl_starts, lm.start() - 8000)
+                hi = bisect.bisect_left(local_decl_starts, lm.start())
+                for idx in range(lo, hi):
+                    dm = local_decls[idx]
+                    res = resolve_expr(bn, dm.group(2).strip(), local_aliases, var_struct_type)
+                    if res:
+                        local_aliases[dm.group(1)] = res
                 knames = resolve_expr(bn, kh, local_aliases, var_struct_type)
                 valid_knames = {kn for kn in knames if kn in k_sigs}
                 if valid_knames:
                     checked += 1
                     exp_counts = {k_sigs[kn][1] for kn in valid_knames}
                     if any(c != n_kargs for c in exp_counts):
-                        ln = nc[: m.start()].count("\n") + 1
+                        ln = nc[: lm.start()].count("\n") + 1
                         sample_kn = sorted(valid_knames)[0]
                         kfn, exp_n = k_sigs[sample_kn]
                         mismatches.append((bn, ln, kh, sample_kn, kfn, n_kargs, sorted(exp_counts)))
@@ -582,10 +662,10 @@ def _parse_build_all_targets():
 
 
 def _preprocessed_kernel_names(cl_path):
-    r = subprocess.run(["gcc", "-E", "-P", "-x", "c", cl_path], capture_output=True, text=True)
-    if r.returncode != 0:
-        raise AssertionError(f"gcc preprocessing failed for {cl_path}: {r.stderr[-500:]}")
-    return sorted(set(re.findall(r"\b(?:__)?kernel\s+void\s+([A-Za-z_]\w*)\s*\(", r.stdout)))
+    key = (os.path.abspath(cl_path), ())
+    if key not in _CL_PP_CACHE:
+        _preprocess_cl_batch([key])
+    return sorted(set(re.findall(r"\b(?:__)?kernel\s+void\s+([A-Za-z_]\w*)\s*\(", _CL_PP_CACHE[key])))
 
 
 def check_decode128_spill_coverage():
@@ -618,14 +698,21 @@ def check_decode128_spill_coverage():
 
     # Parse every get_kernel(mod_var, "kname") whose mod_var was loaded from a *_decode128 stem
     dispatched_checked = 0
+    load_rx = re.compile(r'(\w+)\s*=\s*[^;\n]*load_module\s*\([^;\n]*"([A-Za-z0-9_]+_decode128)"')
+    getk_rx = re.compile(r'get_kernel\s*\(\s*(\w+)\s*,\s*"([A-Za-z0-9_]+)"')
     for cpp in sorted(glob.glob(os.path.join(ROOT, "src", "*.cpp"))):
         txt = open(cpp).read()
+        if "_decode128" not in txt:
+            continue
         mod_to_stem = {}
-        for m in re.finditer(r'(\w+)\s*=\s*[^;\n]*load_module\s*\([^;\n]*"([A-Za-z0-9_]+_decode128)"', txt):
-            mod_to_stem[m.group(1)] = m.group(2)
+        for line in txt.splitlines():
+            if "_decode128" not in line or "load_module" not in line:
+                continue
+            for m in load_rx.finditer(line):
+                mod_to_stem[m.group(1)] = m.group(2)
         if not mod_to_stem:
             continue
-        for m in re.finditer(r'get_kernel\s*\(\s*(\w+)\s*,\s*"([A-Za-z0-9_]+)"', txt):
+        for m in getk_rx.finditer(txt):
             mod_var, kname = m.group(1), m.group(2)
             stem = mod_to_stem.get(mod_var)
             if not stem or stem not in prefixes_by_stem:
@@ -641,16 +728,198 @@ def check_decode128_spill_coverage():
     print(f"[PASS] VER-019 _decode128 spill-coverage gate ({len(prefixes_by_stem)} filtered builds, {dispatched_checked} dispatched _decode128 lookups covered)")
 
 
+_COMPILER_ID_CACHE = {}
+_FILE_SHA_MEMO = {}
+
+
+def _audit_cache_dir(subdir):
+    if os.environ.get("XE_AUDIT_NO_CACHE") == "1":
+        return None
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    path = os.path.join(base, "xe-serve", "audit-static-v1", subdir)
+    try:
+        os.makedirs(path, exist_ok=True)
+        return path
+    except OSError:
+        return None
+
+
+def _compiler_identity(cxx):
+    if cxx in _COMPILER_ID_CACHE:
+        return _COMPILER_ID_CACHE[cxx]
+    resolved = shutil.which(cxx) or cxx
+    try:
+        real = os.path.realpath(resolved)
+        st = os.stat(real)
+        bin_sig = f"{real}:{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        bin_sig = resolved
+    r = subprocess.run([cxx, "--version"], capture_output=True, text=True)
+    ver = (r.stdout or r.stderr or "").strip()
+    ident = hashlib.sha256(f"{bin_sig}\n{ver}".encode("utf-8", errors="ignore")).hexdigest()
+    _COMPILER_ID_CACHE[cxx] = ident
+    return ident
+
+
+def _hash_file_memo(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = (path, st.st_mtime_ns, st.st_size)
+    hit = _FILE_SHA_MEMO.get(key)
+    if hit is not None:
+        return hit
+    try:
+        with open(path, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+    _FILE_SHA_MEMO[key] = digest
+    return digest
+
+
+def _parse_depfile(dep_text):
+    """Parse a GNU Make -MMD depfile into a sorted list of unique dependency paths."""
+    joined = dep_text.replace("\\\r\n", " ").replace("\\\n", " ")
+    if ":" not in joined:
+        return []
+    rhs = joined.split(":", 1)[1]
+    deps = []
+    cur = []
+    i = 0
+    n = len(rhs)
+    while i < n:
+        ch = rhs[i]
+        if ch == "\\" and i + 1 < n and rhs[i + 1] in (" ", "\t", "#"):
+            cur.append(rhs[i + 1])
+            i += 2
+            continue
+        if ch in (" ", "\t", "\r", "\n"):
+            if cur:
+                deps.append("".join(cur))
+                cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    if cur:
+        deps.append("".join(cur))
+    return sorted(set(deps))
+
+
+def _dep_to_key_path(dep, base_dir):
+    abs_dep = os.path.normpath(dep if os.path.isabs(dep) else os.path.join(base_dir, dep))
+    try:
+        rel = os.path.relpath(abs_dep, ROOT)
+        if not rel.startswith(".."):
+            return rel
+    except ValueError:
+        pass
+    return abs_dep
+
+
+def _verify_deps_match(deps_list):
+    if not deps_list:
+        return False
+    for dep_key, expected_sha in deps_list:
+        full = dep_key if os.path.isabs(dep_key) else os.path.join(ROOT, dep_key)
+        if _hash_file_memo(full) != expected_sha:
+            return False
+    return True
+
+
 def check_cpp_warnings():
-    r = subprocess.run(
-        [os.environ.get("CXX") or "g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Wuninitialized",
-         "-Wno-unused-parameter", "-Isrc", "-fsyntax-only", *sorted(glob.glob(f"{ROOT}/src/*.cpp"))],
-        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-    )
-    bad = [l for l in r.stdout.splitlines() if "warning:" in l or "error:" in l]
-    if r.returncode != 0 or bad:
+    cxx = os.environ.get("CXX") or "g++"
+    flags = ["-std=c++20", "-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Wno-unused-parameter", "-Isrc", "-fsyntax-only"]
+    cpps = sorted(glob.glob(f"{ROOT}/src/*.cpp"))
+    cache_dir = _audit_cache_dir("cpp-warnings")
+    compiler_id = _compiler_identity(cxx) if cache_dir else ""
+    flags_str = " ".join(flags)
+
+    misses = []
+    cached_hits = 0
+    for cpp in cpps:
+        rel = os.path.relpath(cpp, ROOT)
+        src_sha = _hash_file_memo(cpp) if cache_dir else None
+        meta_path = None
+        if cache_dir and src_sha:
+            key_hash = hashlib.sha256(f"{compiler_id}\0{flags_str}\0{rel}\0{src_sha}".encode("utf-8")).hexdigest()[:24]
+            meta_path = os.path.join(cache_dir, f"{os.path.basename(cpp)}.{key_hash}.json")
+            if os.path.isfile(meta_path):
+                try:
+                    with open(meta_path, "r", encoding="utf-8") as f:
+                        meta = json.load(f)
+                    if (
+                        meta.get("ok") is True
+                        and meta.get("compiler_id") == compiler_id
+                        and meta.get("flags") == flags_str
+                        and meta.get("rel") == rel
+                        and meta.get("src_sha") == src_sha
+                        and _verify_deps_match(meta.get("deps"))
+                    ):
+                        cached_hits += 1
+                        continue
+                except (OSError, ValueError, TypeError):
+                    pass
+        misses.append((cpp, rel, src_sha, meta_path))
+
+    # Schedule largest TUs first so the critical path starts at t=0 on parallel cold runs.
+    misses.sort(key=lambda item: -os.path.getsize(item[0]))
+
+    def _compile_one(item):
+        cpp, rel, src_sha, meta_path = item
+        with tempfile.TemporaryDirectory(prefix="xe_warn_") as tmp:
+            dep_file = os.path.join(tmp, "tu.d")
+            cmd = [cxx, *flags, "-MMD", "-MF", dep_file, "-MT", "tu", rel]
+            r = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            bad_lines = [l for l in r.stdout.splitlines() if "warning:" in l or "error:" in l]
+            if r.returncode == 0 and not bad_lines and meta_path and src_sha and os.path.isfile(dep_file):
+                try:
+                    raw_deps = _parse_depfile(open(dep_file, encoding="utf-8", errors="ignore").read())
+                    dep_entries = []
+                    all_ok = bool(raw_deps)
+                    for d in raw_deps:
+                        dkey = _dep_to_key_path(d, ROOT)
+                        dfull = dkey if os.path.isabs(dkey) else os.path.join(ROOT, dkey)
+                        dsha = _hash_file_memo(dfull)
+                        if dsha is None:
+                            all_ok = False
+                            break
+                        dep_entries.append([dkey, dsha])
+                    if all_ok:
+                        tmp_meta = f"{meta_path}.{os.getpid()}.{id(item)}.tmp"
+                        with open(tmp_meta, "w", encoding="utf-8") as f:
+                            json.dump(
+                                {
+                                    "ok": True,
+                                    "compiler_id": compiler_id,
+                                    "flags": flags_str,
+                                    "rel": rel,
+                                    "src_sha": src_sha,
+                                    "deps": dep_entries,
+                                },
+                                f,
+                            )
+                        os.replace(tmp_meta, meta_path)
+                except OSError:
+                    pass
+            return rel, r.returncode, bad_lines
+
+    bad = []
+    if misses:
+        workers = min(len(misses), max(1, os.cpu_count() or 4))
+        if workers == 1:
+            results = [_compile_one(item) for item in misses]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                results = list(pool.map(_compile_one, misses))
+        for rel, rc, bad_lines in results:
+            if rc != 0 or bad_lines:
+                bad.extend(bad_lines or [f"{rel}: compiler exited with status {rc}"])
+    if bad:
         raise AssertionError("C++ warnings/errors:\n" + "\n".join(bad[:30]))
-    print("[PASS] C++ -Wall -Wextra -Wuninitialized check (0 warnings)")
+    suffix = f" ({cached_hits}/{len(cpps)} cached)" if cached_hits else f" ({len(cpps)} TUs)"
+    print(f"[PASS] C++ -Wall -Wextra -Wuninitialized check (0 warnings){suffix}")
 
 
 def check_install_sh():
@@ -683,6 +952,8 @@ def check_privacy():
         ("coding-agent attribution", agent_attribution),
         ("internal host wording", internal_host_phrase),
     )
+    # Fast ASCII-lowercase substring prefilter avoids lookbehind backtracking across clean files.
+    fast_ip_rx = re.compile(r"(?:192\.168|10|172\.(?:1[6-9]|2\d|3[01])|100)\.\d{1,3}\.\d{1,3}\.")
     binary_exts = {
         ".bin", ".spv", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".safetensors", ".gguf",
         ".woff", ".woff2", ".zip", ".tar", ".gz",
@@ -717,6 +988,18 @@ def check_privacy():
         except UnicodeDecodeError:
             continue
         scanned += 1
+        low = text.lower()
+        maybe_priv = bool(fast_ip_rx.search(text)) or ("samsung980" in low) or ("/data/sata" in low)
+        maybe_agent = any(w in low for w in ("opus", "sonnet", "swe", "gemini", "devin", "t3"))
+        maybe_host = "host" in low
+        if not (maybe_priv or maybe_agent or maybe_host):
+            continue
+        if not (
+            (maybe_priv and private_leak.search(text))
+            or (maybe_agent and agent_attribution.search(text))
+            or (maybe_host and internal_host_phrase.search(text))
+        ):
+            continue
         for lineno, line in enumerate(text.splitlines(), 1):
             for label, rx in checks:
                 scan_line = line
@@ -1192,15 +1475,79 @@ def check_xe_core_contract():
             bad.append(f"xe_core/{bn}: engine identifier '{ident.group(0)}' in xe-core")
     # Compile (-Werror, no optimisation so every vtable stays visible) and run the CPU suite, then
     # prove the only xe-core type with a vtable is IDraftPipeline.
+    cxx = os.environ.get("CXX") or "g++"
+    flags = ["-std=c++20", "-O0", "-Wall", "-Wextra", "-Werror", "-Isrc"]
+    src_rel = "tests/test_xe_core_cpu.cpp"
+    src_path = os.path.join(ROOT, src_rel)
+    cache_dir = _audit_cache_dir("xe-core-bin")
+    cached_exe = None
+    meta_path = None
+    compiler_id = _compiler_identity(cxx) if cache_dir else ""
+    src_sha = _hash_file_memo(src_path) if cache_dir else None
+    flags_str = " ".join(flags)
+    if cache_dir and src_sha:
+        key_hash = hashlib.sha256(f"{compiler_id}\0{flags_str}\0{src_rel}\0{src_sha}".encode("utf-8")).hexdigest()[:24]
+        cand_exe = os.path.join(cache_dir, f"test_xe_core_cpu.{key_hash}")
+        meta_path = f"{cand_exe}.json"
+        if os.path.isfile(cand_exe) and os.path.isfile(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                if (
+                    meta.get("compiler_id") == compiler_id
+                    and meta.get("flags") == flags_str
+                    and meta.get("src_sha") == src_sha
+                    and _verify_deps_match(meta.get("deps"))
+                ):
+                    cached_exe = cand_exe
+            except (OSError, ValueError, TypeError):
+                cached_exe = None
+
     with tempfile.TemporaryDirectory(prefix="xe_core_gate_") as tmp:
-        exe = os.path.join(tmp, "test_xe_core_cpu")
-        r = subprocess.run(
-            [os.environ.get("CXX") or "g++", "-std=c++20", "-O0", "-Wall", "-Wextra", "-Werror", f"-I{ROOT}/src",
-             f"{ROOT}/tests/test_xe_core_cpu.cpp", "-o", exe],
-            capture_output=True, text=True,
-        )
-        if r.returncode != 0:
-            raise AssertionError("tests/test_xe_core_cpu.cpp failed to compile:\n" + (r.stderr or r.stdout)[-1500:])
+        if cached_exe:
+            exe = cached_exe
+        else:
+            exe = os.path.join(tmp, "test_xe_core_cpu")
+            dep_file = os.path.join(tmp, "test_xe_core_cpu.d")
+            r = subprocess.run(
+                [cxx, *flags, "-MMD", "-MF", dep_file, "-MT", "exe", src_rel, "-o", exe],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+            if r.returncode != 0:
+                raise AssertionError("tests/test_xe_core_cpu.cpp failed to compile:\n" + (r.stderr or r.stdout)[-1500:])
+            if cache_dir and meta_path and src_sha and os.path.isfile(dep_file):
+                try:
+                    raw_deps = _parse_depfile(open(dep_file, encoding="utf-8", errors="ignore").read())
+                    dep_entries = []
+                    all_ok = bool(raw_deps)
+                    for d in raw_deps:
+                        dkey = _dep_to_key_path(d, ROOT)
+                        dfull = dkey if os.path.isabs(dkey) else os.path.join(ROOT, dkey)
+                        dsha = _hash_file_memo(dfull)
+                        if dsha is None:
+                            all_ok = False
+                            break
+                        dep_entries.append([dkey, dsha])
+                    if all_ok:
+                        cand_exe = meta_path[:-5]
+                        tmp_bin = f"{cand_exe}.{os.getpid()}.tmp"
+                        shutil.copy2(exe, tmp_bin)
+                        os.replace(tmp_bin, cand_exe)
+                        tmp_meta = f"{meta_path}.{os.getpid()}.tmp"
+                        with open(tmp_meta, "w", encoding="utf-8") as f:
+                            json.dump(
+                                {
+                                    "compiler_id": compiler_id,
+                                    "flags": flags_str,
+                                    "src_sha": src_sha,
+                                    "deps": dep_entries,
+                                },
+                                f,
+                            )
+                        os.replace(tmp_meta, meta_path)
+                        exe = cand_exe
+                except OSError:
+                    pass
         run = subprocess.run([exe], capture_output=True, text=True, timeout=120)
         if run.returncode != 0:
             bad.append("tests/test_xe_core_cpu failed:\n" + (run.stdout + run.stderr)[-1500:])

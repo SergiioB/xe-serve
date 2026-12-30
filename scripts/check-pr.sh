@@ -29,13 +29,37 @@ echo "==> [1/4] Static gates (audit_static.py)..."
 python3 tests/audit_static.py
 
 echo "==> [2/4] Kernel manifest, parity matrix, spill & pack-pin gates..."
-python3 tests/test_kernel_manifest.py
-python3 tests/test_async_prefix_snapshot_protocol.py
-python3 tests/test_kernel_spill_gate.py
-python3 tests/test_install_pack_pin.py
-python3 tests/test_engine_parity_matrix.py
-python3 tests/test_ratchet.py
-python3 scripts/perf/scorecard.py --validate
+_gate_dir="$(mktemp -d)"
+trap 'rm -rf "$_gate_dir"' EXIT
+_gate_cmds=(
+  "python3 tests/test_kernel_manifest.py"
+  "python3 tests/test_async_prefix_snapshot_protocol.py"
+  "python3 tests/test_kernel_spill_gate.py"
+  "python3 tests/test_install_pack_pin.py"
+  "python3 tests/test_engine_parity_matrix.py"
+  "python3 tests/test_ratchet.py"
+  "python3 scripts/perf/scorecard.py --validate"
+)
+_gate_pids=()
+for _i in "${!_gate_cmds[@]}"; do
+  bash -c "${_gate_cmds[$_i]}" >"$_gate_dir/$_i.log" 2>&1 &
+  _gate_pids+=("$!")
+done
+_gate_fail=0
+for _i in "${!_gate_pids[@]}"; do
+  _rc=0
+  wait "${_gate_pids[$_i]}" || _rc=$?
+  cat "$_gate_dir/$_i.log"
+  if [ "$_rc" -ne 0 ]; then
+    echo "FAILED (${_rc}): ${_gate_cmds[$_i]}" >&2
+    _gate_fail=1
+  fi
+done
+rm -rf "$_gate_dir"
+trap - EXIT
+if [ "$_gate_fail" -ne 0 ]; then
+  exit 1
+fi
 
 if [ "$FAST" -eq 1 ]; then
   echo ""
