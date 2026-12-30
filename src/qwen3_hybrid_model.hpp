@@ -50,6 +50,16 @@ struct Qwen3HybridConfig {
     int mtp_pos_shift = 0; // default 0 per Qwen3_5MTP (position_ids + mtp_pos_shift)
 };
 
+// One runtime LoRA pair on the output columns [col, col + N) of a (fused) linear: out += scale * (x A^T) B^T.
+struct Q3LoraPart {
+    void* a = nullptr;  // FP32 [rank, K]
+    void* bt = nullptr; // FP32 [rank, N], B transposed
+    int rank = 0;
+    int col = 0;
+    int N = 0;
+    float scale = 0;
+};
+
 struct Q3PackedLinear {
     void* q_pack = nullptr;
     void* u_pack = nullptr;
@@ -63,6 +73,7 @@ struct Q3PackedLinear {
     // Native EXL3 (mul1): one part per HF linear, each writing its column range of the fused output (bits == 0).
     std::vector<Q4Exl3Part> exl3_parts;
     bool is_exl3() const { return !exl3_parts.empty(); }
+    std::vector<Q3LoraPart> lora; // --lora: added after the base projection, reads its BF16 input (no fused activation quantizing)
     int xefitq_id = -1; // Index into Qwen3HybridEngine::XeFitqState::linears (bits == 0)
     bool is_xefitq() const { return xefitq_id >= 0; }
 };
@@ -140,6 +151,13 @@ public:
         return xe2::gdn_sstate_layer_bytes(gdn_state_dtype_, local_.Hv, 128, 128);
     }
     int max_splits_ = 128;
+    // --lora / XE_LORA: a PEFT adapter on top of the quantized weights, fixed for the life of the engine.
+    void attach_lora();
+    void launch_dense_linear_base(const Q3PackedLinear& lin, void* x, void* out, int M);
+    ze_kernel_handle_t k_lora_a_ = nullptr;
+    ze_kernel_handle_t k_lora_b_ = nullptr;
+    void* d_lora_h_ = nullptr; // FP32 [M, rank]
+    int lora_rank_ = 0;
     bool use_graph_replay_ = true;
     bool imm_dirty_ = false;
 

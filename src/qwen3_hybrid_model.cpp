@@ -2,6 +2,8 @@
 // Copyright 2026 xe-serve contributors
 
 #include "qwen3_hybrid_model.hpp"
+#include "qwen3_lora.hpp"
+#include "env_num.hpp"
 #include "host_util.hpp"
 #include "loader_common.hpp"
 #include "vram_reserve.hpp"
@@ -1091,6 +1093,7 @@ Qwen3HybridEngine::Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_di
     }
     load_kernels(kernel_dir);
     load_config_and_weights(model_dir, kernel_dir);
+    attach_lora();
     alloc_scratch_and_kv(prefill_chunk, auto_vram_bytes);
     reset_state();
     if (cfg_.has_mtp && shard_.rank == 0) ensure_lm_head_i8();
@@ -2756,6 +2759,7 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
     }
     d_sx_         = l0_.alloc_device(xi8_rows * sizeof(float), 64);
     d_ci32_dummy_ = l0_.alloc_device(64, 64);
+    if (lora_rank_ > 0) d_lora_h_ = l0_.alloc_device(M * (size_t)lora_rank_ * sizeof(float), 64);
     if (has_i8_tiers_) {
         d_i8_x_rot_ = l0_.alloc_device(M * per.xi8 * sizeof(uint16_t), 64);
     }
@@ -3021,9 +3025,70 @@ void Qwen3HybridEngine::launch_xefitq_linear(const Q3PackedLinear& lin, void* x,
     xefitq_->launch_entry(l0_, lin.xefitq_id, x, out, M);
 }
 
+// Reads a PEFT adapter and hangs its pairs on the fused linears. Runs before the scratch is allocated and the steps are recorded.
+void Qwen3HybridEngine::attach_lora() {
+    const char* dir = env_str("XE_LORA");
+    if (dir == nullptr) return;
+    if (shard_.size != 1 || is_exl3_ || xefitq_) {
+        throw std::runtime_error("Fail-closed: --lora on Qwen3.5 needs one GPU and an XeBit checkpoint (not EXL3, KroQ or XeFITQ)");
+    }
+    const float user = (float)env_double("XE_LORA_SCALE", 1.0, -1e6, 1e6);
+    const Q3LoraAdapter ad = load_q3_lora_adapter(dir, global_, cfg_.is_linear, user);
+    if (ad.scale == 0.0f) {
+        std::printf("[qwen3_lora] %s: scale 0, not used\n", dir);
+        return;
+    }
+    k_lora_a_ = l0_.get_kernel(mod_q4_, "q4_lora_a_proj_m8_bf16_f32");
+    k_lora_b_ = l0_.get_kernel(mod_q4_, "q4_lora_b_add_bt_m8_f32_bf16");
+    size_t params = 0;
+    for (const auto& p : ad.projections) params += p.a.size() + p.b.size();
+    l0_.check_vram_budget(params * sizeof(float), "Qwen3Hybrid LoRA");
+    const auto upload = [&](const std::vector<float>& v) {
+        void* d = l0_.alloc_device(v.size() * sizeof(float), 64);
+        l0_.h2d(d, v.data(), v.size() * sizeof(float));
+        l0_.sync();
+        return d;
+    };
+    const int cq = global_.c_qkv(), hv_d = global_.hv_d(), Hv = global_.Hv, q = global_.Hq * 2 * global_.D, kv = global_.Hkv * global_.D;
+    for (const auto& p : ad.projections) {
+        Q3LayerWeights& lw = layers_[(size_t)p.layer];
+        Q3PackedLinear* lin = nullptr;
+        int col = 0;
+        switch (p.module) {
+            case Q3LoraModule::InQKV:  lin = &lw.in_proj_qkvz; break;
+            case Q3LoraModule::InZ:    lin = &lw.in_proj_qkvz; col = cq; break;
+            case Q3LoraModule::InA:    lin = lw.ab_fused ? &lw.in_proj_qkvz : &lw.in_proj_ab; col = lw.ab_fused ? cq + hv_d : 0; break;
+            case Q3LoraModule::InB:    lin = lw.ab_fused ? &lw.in_proj_qkvz : &lw.in_proj_ab; col = (lw.ab_fused ? cq + hv_d : 0) + Hv; break;
+            case Q3LoraModule::GdnOut: lin = &lw.gdn_out_proj; break;
+            case Q3LoraModule::Q:      lin = &lw.qkv_gate_proj; break;
+            case Q3LoraModule::K:      lin = &lw.qkv_gate_proj; col = q; break;
+            case Q3LoraModule::V:      lin = &lw.qkv_gate_proj; col = q + kv; break;
+            case Q3LoraModule::O:      lin = &lw.attn_o_proj; break;
+            case Q3LoraModule::Gate:   lin = &lw.mlp_gate_up; break;
+            case Q3LoraModule::Up:     lin = &lw.mlp_gate_up; col = global_.I; break;
+            case Q3LoraModule::Down:   lin = &lw.mlp_down; break;
+            case Q3LoraModule::Count:  break;
+        }
+        if (lin == nullptr || lin->K != p.in || col + p.out > lin->N) throw std::runtime_error("Fail-closed: LoRA does not fit the loaded weights");
+        lin->lora.push_back({upload(p.a), upload(qwen4_lora_transpose_b(p.b, p.out, ad.rank)), ad.rank, col, p.out, ad.scale});
+    }
+    lora_rank_ = ad.rank;
+    std::printf("[qwen3_lora] %s: r=%d alpha=%g scale=%g, %zu projections, %.1f MiB\n", dir, ad.rank, ad.alpha, (double)ad.scale,
+                ad.projections.size(), params * sizeof(float) / 1048576.0);
+}
+
+void Qwen3HybridEngine::launch_dense_linear(const Q3PackedLinear& lin, void* x, void* out, int M) {
+    launch_dense_linear_base(lin, x, out, M);
+    for (const Q3LoraPart& p : lin.lora) { // the command list is in order: A reads x, then B adds to what the base projection wrote
+        l0_.launch(k_lora_a_, (uint32_t)p.rank, (uint32_t)((M + 7) / 8), 1, 64, 1, 1, x, p.a, d_lora_h_, M, lin.K, p.rank);
+        l0_.launch(k_lora_b_, (uint32_t)((p.N + 255) / 256), (uint32_t)((M + 7) / 8), 1, 256, 1, 1,
+                   out, p.bt, d_lora_h_, M, lin.N, p.col, p.N, p.rank, p.scale);
+    }
+}
+
 // One projection. q3_plan_linear picks the path; a verify batch of any M up to 16 is one activation-quantize launch
 // plus one XMX launch that reads the weights once.
-void Qwen3HybridEngine::launch_dense_linear(const Q3PackedLinear& lin, void* x, void* out, int M) {
+void Qwen3HybridEngine::launch_dense_linear_base(const Q3PackedLinear& lin, void* x, void* out, int M) {
     if (lin.is_xefitq()) {
         launch_xefitq_linear(lin, x, out, M);
         return;
@@ -3599,6 +3664,7 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
     const bool can_fuse_pre = !disable_fused_actq && (M > max_decode_batch_);
     static const bool force_i8_bf16_pre = env_flag_on("XE_I8_PREFILL_BF16");
     auto dpas_safe_lin = [](const Q3PackedLinear& lin) {
+        if (!lin.lora.empty()) return false; // the LoRA pair reads the BF16 input that the fused activation quantizing skips
         if (lin.bits == 8 && (force_i8_bf16_pre || (lin.N % 32) != 0)) return false;
         const int64_t bound = (lin.bits == 3) ? 8192LL : 16384LL;
         return (int64_t)lin.K * bound <= (int64_t)INT32_MAX;
@@ -3674,7 +3740,7 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
             const bool can_fuse_gdn_m1 = (k_gdn_core_m1 != nullptr) && (M == 1) && !is_verify && !chunked_gdn && !fuse_gdn &&
                                          (cfg_.gdn_k_head_dim == 128) && (cfg_.gdn_v_head_dim == 128) &&
                                          (Hk > 0) && (Hv > 0) && ((Hv % Hk) == 0);
-            const bool fuse_vnni_ab = can_fuse_gdn_m1 && !lw.ab_fused && !lw.in_proj_ab.is_exl3() && !lw.in_proj_ab.is_xefitq() &&
+            const bool fuse_vnni_ab = can_fuse_gdn_m1 && !lw.ab_fused && !lw.in_proj_ab.is_exl3() && !lw.in_proj_ab.is_xefitq() && lw.in_proj_ab.lora.empty() &&
                                       (q3_i8_kind(lw.in_proj_ab.bits, lw.in_proj_ab.had_block) == Q3I8Kind::Vnni) &&
                                       (lw.in_proj_ab.K == H) && (lw.in_proj_ab.N == 2 * Hv) &&
                                       (H <= 8192) && ((H % 128) == 0) && (((2 * Hv) % 16) == 0);

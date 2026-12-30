@@ -84,7 +84,7 @@ Estimate: `0.6 GB/s` of packed expert bytes per physical core (AVX2 path; the sh
 | `--frame-socket <path>` | off | Optional local `AF_UNIX` binary (`XEF1`) frame pre-ingestion socket for raw RGB24/RGBX32/BGRX32 CUA frames (`xe-frame://<id>`) |
 | `--vision-sidecar` | off | Runs image decode/resize/RGB+BF16-patch extraction in a respawning out-of-process worker (pipes + POSIX shared memory, bounded timeout, fail-closed errors) for Qwen4/Muse/Nemo vision paths |
 | `--image <path>` | repeatable | Image for CLI `--chat` |
-| `--lora <dir>`, `--lora-scale <f>` | off, `1.0` | Qwen4 MoE FP32 PEFT LoRA, single GPU (`13` modules incl. `mlp.moe_out` & `linear_attn.in_proj_{a,b}`, rank `1..128`, bit-exact `--lora-scale 0`) |
+| `--lora <dir>`, `--lora-scale <f>` | off, `1.0` | Qwen4 MoE FP32 PEFT LoRA, single GPU (`13` modules incl. `mlp.moe_out` & `linear_attn.in_proj_{a,b}`, rank `1..128`, bit-exact `--lora-scale 0`). Also Muse Glimmer, and Qwen3.5 hybrid with XeBit weights (`linear_attn.*`, `self_attn.*` and `mlp.*` projections, rank `1..128`, one or several slots; EXL3 / KroQ weights, DoRA, and adapters on `lm_head` or the vision tower are refused) |
 | `--loop [dir]`, `--loop-depth <1\|2\|3>` | off | Experimental Looped-Qwen4 add-on |
 | `--force-spirv` | off | Portable SPIR-V JIT instead of AOT pack |
 
