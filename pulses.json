@@ -2,83 +2,23 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:627",
-      "source": "pr",
+      "key": "branch:ci/windows-ccache",
+      "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "ci: split static gates and shard C++ CPU suites across 4 runners",
-      "branch": "ci/shard-cpp-suites",
-      "pr": 627,
-      "url": "https://github.com/SergiioB/xe-serve/pull/627",
-      "sha": "4c5e2a60d501690738460d9711f810cba4354213",
+      "topic": "ci: cache the Windows MSVC build with ccache",
+      "branch": "ci/windows-ccache",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/9cb456f651f3535756f9b6539188930b4c56155d",
+      "sha": "9cb456f651f3535756f9b6539188930b4c56155d",
       "areas": [
-        "tests/test_shift_left_gates.py",
         ".github/workflows/ci.yml"
       ],
-      "commits": 0,
-      "note": "PR #627 opened",
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to ci/windows-ccache",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:16:38Z",
-      "expires_at": "2026-12-30T17:18:38Z"
-    },
-    {
-      "key": "pr:626",
-      "source": "pr",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "perf(kernels): share build cache across worktrees and size jobs by MemAvailable",
-      "branch": "compute/kernels-shared-worktree-cache",
-      "pr": 626,
-      "url": "https://github.com/SergiioB/xe-serve/pull/626",
-      "sha": "0fd5afc0cd1d897fe41ce019033d26a7289de65e",
-      "areas": [
-        "kernels/build_all.sh"
-      ],
-      "commits": 0,
-      "note": "PR #626 opened",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:16:21Z",
-      "expires_at": "2026-12-30T17:18:21Z"
-    },
-    {
-      "key": "pr:624",
-      "source": "pr",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "ci: parallelize the slow static gates in audit_static.py",
-      "branch": "ci/parallel-static-gates",
-      "pr": 624,
-      "url": "https://github.com/SergiioB/xe-serve/pull/624",
-      "sha": "cb9c474293004a576642c4d09c9540536316c710",
-      "areas": [
-        "tests/test_shift_left_gates.py"
-      ],
-      "commits": 0,
-      "note": "PR #624 opened",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:15:10Z",
-      "expires_at": "2026-12-30T17:17:10Z"
-    },
-    {
-      "key": "pr:625",
-      "source": "pr",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "perf(cmake): isolate XE_SERVE_BUILD_COMMIT into a tiny generated TU",
-      "branch": "compute/cmake-isolate-build-commit",
-      "pr": 625,
-      "url": "https://github.com/SergiioB/xe-serve/pull/625",
-      "sha": "54007ed3a6ca48ec2b4680d7cc6b118cc4253aeb",
-      "areas": [
-        "src/http_server.cpp",
-        "src/version.hpp",
-        "tests/test_version_commit_cpu.cpp"
-      ],
-      "commits": 0,
-      "note": "PR #625 opened",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:15:07Z",
-      "expires_at": "2026-12-30T17:17:07Z"
+      "updated_at": "2026-12-30T17:18:43Z",
+      "expires_at": "2026-12-30T17:20:43Z"
     }
   ]
 }
