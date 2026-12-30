@@ -6,6 +6,7 @@
 #include "host_util.hpp"
 #include "host_pin_budget.hpp"
 #include "vram_reserve.hpp"
+#include "qwen4_tp_vram_plan.hpp"
 #include "qwen4_topk_merge.hpp"
 #include "argmax_geometry.hpp"
 #include "hadamard_signs.hpp"
@@ -3227,10 +3228,13 @@ struct ScopedSpMoeSlotM1 {
 // Eliminates MoE All-Gather + Reduce-Scatter on prefill (halving total collectives 80 -> 40) and
 // scales Router/Bucket/ActQ/GEMM/Shared/Reduce linearly 1/N across tp_size = 2, 4, 8, while M=1
 // decode uses top_k/N slot-sharding (100% balanced 1/N expert bandwidth). Auto-disables on large
-// models (e.g. 180B) or small-VRAM GPUs where full MoE + KV headroom would not fit.
-bool q4_tp_sp_moe_eligible(const L0Runtime& l0, const Qwen4Config& cfg,
-                           int tp_size, int ep_size, int layer_begin, int layer_end,
+// models (e.g. 180B) or small-VRAM GPUs where full MoE + non-MoE/MTP/KV/scratch headroom would not
+// fit (#535).
+bool q4_tp_sp_moe_eligible(const L0Runtime& l0, const Qwen4Config& cfg, const SafetensorsStore& st,
+                           int tp_size, int tp_rank, int ep_size, int layer_begin, int layer_end,
                            bool moe_cache_on, bool is_exl3, bool has_kroq_moe, bool has_exl3_moe,
+                           int max_batch, int max_decode_batch, int max_seq, Q4KvLayout kv_layout,
+                           bool has_i8_had128, bool use_int8_bf16_prefill, bool use_crht2b_idx,
                            uint64_t* est_full_moe_bytes_out = nullptr) {
     if (tp_size < 2 || ep_size > 1 || moe_cache_on) return false;
     if (layer_begin != 0 || layer_end != cfg.num_layers) return false;
@@ -3245,12 +3249,111 @@ bool q4_tp_sp_moe_eligible(const L0Runtime& l0, const Qwen4Config& cfg,
     // Conservative 5.0 bpw upper bound (covers 4.0-4.5 bpw EXL3/KroQ + scales/headers/padding).
     const uint64_t est_moe_bytes = (moe_params * 5ULL) / 8ULL;
     if (est_full_moe_bytes_out) *est_full_moe_bytes_out = est_moe_bytes;
-    // Require >= 6 GiB remaining for TP-sharded attention/embed/lm_head + scratch + KV cache + driver reserve.
-    constexpr uint64_t kHeadroomBytes = 6ULL << 30;
-    if (l0.total_vram_bytes_ <= kHeadroomBytes || est_moe_bytes > (l0.total_vram_bytes_ - kHeadroomBytes)) {
-        return false;
+
+    // Exact-checked buckets (#535): full unsharded MoE + non-MoE/MTP resident weights + one-slot
+    // KV at max_seq + prefill scratch + driver reserve must fit on every card.  Using a flat
+    // 6 GiB headroom silently oversubscribed small (24 GiB) cards by a fraction of a GiB.
+    std::vector<PPCensusTensor> infos;
+    infos.reserve(st.num_tensors());
+    for (const auto& kv : st.tensors()) {
+        std::vector<uint64_t> shape;
+        shape.reserve(kv.second.shape.size());
+        for (int64_t d : kv.second.shape) shape.push_back((uint64_t)d);
+        infos.push_back({kv.first, kv.second.nbytes, std::move(shape)});
     }
-    return true;
+    const PPCensus census = pp_census_from_tensor_infos(infos, is_exl3,
+                                                         /*exl3_dense_i8=*/is_exl3, env_flag_on("XE_BF16_LMH"));
+    uint64_t expert_bytes = 0;
+    for (uint64_t b : census.expert_bytes) expert_bytes += b;
+    const uint64_t resident_total = census.resident_total();
+    const uint64_t non_moe_bytes = resident_total > expert_bytes ? resident_total - expert_bytes : 0ULL;
+    uint64_t mtp_bytes = 0;
+    for (const auto& kv : st.tensors()) {
+        if (kv.first.rfind("mtp.", 0) == 0) mtp_bytes += kv.second.nbytes;
+    }
+
+    const std::vector<bool>& is_linear = cfg.is_linear;
+    const uint32_t n_kv_heads = (uint32_t)std::max(1, cfg.num_kv_heads / tp_size);
+    const Q4KvGeometry geom = q4_kv_geometry(is_linear, n_kv_heads, (uint32_t)cfg.head_dim,
+                                             (uint32_t)cfg.indexer_head_dim,
+                                             (uint32_t)cfg.indexer_compress_ratio,
+                                             cfg.has_mtp && tp_rank == 0);
+    const uint64_t kv_bytes = q4_kv_slot_bytes(geom, kv_layout, (uint64_t)max_seq).total();
+
+    Q4PrefillScratchShape shape;
+    shape.max_batch = max_batch;
+    shape.hidden_size = cfg.hidden_size;
+    shape.hc_count = cfg.hc_count;
+    shape.hc_lowrank = cfg.hc_lowrank;
+    shape.ple_embed_dim = cfg.ple_embed_dim;
+    shape.num_heads = cfg.num_heads;
+    shape.head_dim = cfg.head_dim;
+    shape.num_kv_heads = cfg.num_kv_heads;
+    shape.vocab_size = cfg.vocab_size;
+    shape.gdn_num_k_heads = cfg.gdn_num_k_heads;
+    shape.gdn_num_v_heads = cfg.gdn_num_v_heads;
+    shape.gdn_k_head_dim = cfg.gdn_k_head_dim;
+    shape.gdn_v_head_dim = cfg.gdn_v_head_dim;
+    shape.num_experts = cfg.num_experts;
+    shape.top_k = cfg.top_k;
+    shape.moe_intermediate_size = cfg.moe_intermediate_size;
+    shape.shared_expert_intermediate_size = cfg.shared_expert_intermediate_size;
+    shape.indexer_n_heads = cfg.indexer_n_heads;
+    shape.indexer_head_dim = cfg.indexer_head_dim;
+    shape.indexer_compress_ratio = cfg.indexer_compress_ratio;
+    shape.indexer_budget = cfg.indexer_budget;
+    shape.max_seq = max_seq;
+    shape.max_decode_batch = max_decode_batch;
+    shape.max_splits = 128;
+    shape.tp_size = tp_size;
+    shape.tp_rank = tp_rank;
+    shape.num_layers = cfg.num_layers;
+    shape.num_linear_layers = (int)std::count(is_linear.begin(), is_linear.end(), true);
+    shape.num_ple_layers = (cfg.ple_layer_idx >= 0 && cfg.ple_layer_idx < cfg.num_layers) ? 1 : 0;
+    shape.has_mtp = cfg.has_mtp;
+    shape.sp_moe = true;
+    shape.has_i8_had128 = has_i8_had128;
+    shape.use_int8_bf16_prefill = use_int8_bf16_prefill;
+    shape.use_crht2b_idx = use_crht2b_idx;
+    shape.is_exl3 = is_exl3;
+    shape.kv_asym_ratio12 = kv_layout.asymmetric() && (cfg.num_heads / std::max(1, cfg.num_kv_heads)) == 12;
+
+    Q4TpSpMoeBudget budget;
+    budget.total_vram_bytes = l0.total_vram_bytes_;
+    budget.moe_full_bytes = est_moe_bytes;
+    budget.non_moe_bytes = non_moe_bytes;
+    budget.mtp_bytes = mtp_bytes;
+    budget.kv_bytes = kv_bytes;
+    budget.scratch_bytes = q4_prefill_scratch_bytes(shape);
+    budget.driver_reserve_bytes = vram_reserve_bytes();
+    return q4_tp_sp_moe_fits(budget);
+}
+
+// Deferred TP2 EXL3 MoE weight bytes for one rank (exact match to the dual-rank loader's
+// Q4MoE q_pack + suh + svh allocations in Qwen4TPGroup::Qwen4TPGroup).
+uint64_t q4_deferred_exl3_moe_rank_bytes(const Exl3Config& ecfg, int num_layers, int E, int H, int I_moe,
+                                         int tp_size, int tp_rank, bool sp_moe) {
+    uint64_t total = 0;
+    for (int l = 0; l < num_layers; ++l) {
+        const std::string lp = "model.language_model.layers." + std::to_string(l);
+        const struct { const char* name; int full_k; int full_n; bool col; } projs[3] = {
+            {"gate_proj", H, I_moe, true},
+            {"up_proj", H, I_moe, true},
+            {"down_proj", I_moe, H, false},
+        };
+        for (const auto& p : projs) {
+            const int bits2 = ecfg.validate_uniform_moe_layer(lp, p.name, E);
+            int k = p.full_k;
+            int n = p.full_n;
+            if (!sp_moe) {
+                const auto sl = q4_mlp_slice(p.col ? p.full_n : p.full_k, tp_rank, tp_size, l);
+                if (p.col) n = sl.width;
+                else k = sl.width;
+            }
+            total += (uint64_t)E * exl3_weight_bytes(k, n, bits2);
+        }
+    }
+    return total;
 }
 
 } // namespace
@@ -3355,6 +3458,120 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
         }
     }
     const auto tc3 = prof_ctor ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (defer_tp_moe_ && is_exl3_ && cfg_.num_experts > 0 && tp_size_ > 1) {
+        // #535: the dual-rank loader allocates routed MoE weights AFTER scratch/KV sizing.  Reserve
+        // their exact bytes now and shrink the cold prefill chunk if the requested arena would push
+        // the projected device total past total - driver reserve (e.g. 2x B60 24 GiB was 0.18 GiB over).
+        deferred_tp_moe_bytes_ = q4_deferred_exl3_moe_rank_bytes(
+            exl3_cfg_, cfg_.num_layers, cfg_.num_experts, cfg_.hidden_size, cfg_.moe_intermediate_size,
+            tp_size_, tp_rank_, q4_tp_sp_moe_active(this));
+        const uint64_t total_vram = l0_.total_vram_bytes_;
+        const uint64_t reserve = (uint64_t)vram_reserve_kv_pool_bytes(total_vram);
+        const uint64_t loaded = l0_.alloc_device_bytes_.load(std::memory_order_relaxed);
+        if (total_vram > 0 && deferred_tp_moe_bytes_ > 0) {
+            Q4PrefillScratchShape shape;
+            shape.max_batch = max_batch_;
+            shape.hidden_size = cfg_.hidden_size;
+            shape.hc_count = cfg_.hc_count;
+            shape.hc_lowrank = cfg_.hc_lowrank;
+            shape.ple_embed_dim = cfg_.ple_embed_dim;
+            shape.num_heads = cfg_.num_heads;
+            shape.head_dim = cfg_.head_dim;
+            shape.num_kv_heads = cfg_.num_kv_heads;
+            shape.vocab_size = cfg_.vocab_size;
+            shape.gdn_num_k_heads = cfg_.gdn_num_k_heads;
+            shape.gdn_num_v_heads = cfg_.gdn_num_v_heads;
+            shape.gdn_k_head_dim = cfg_.gdn_k_head_dim;
+            shape.gdn_v_head_dim = cfg_.gdn_v_head_dim;
+            shape.num_experts = cfg_.num_experts;
+            shape.top_k = cfg_.top_k;
+            shape.moe_intermediate_size = cfg_.moe_intermediate_size;
+            shape.shared_expert_intermediate_size = cfg_.shared_expert_intermediate_size;
+            shape.indexer_n_heads = cfg_.indexer_n_heads;
+            shape.indexer_head_dim = cfg_.indexer_head_dim;
+            shape.indexer_compress_ratio = cfg_.indexer_compress_ratio;
+            shape.indexer_budget = cfg_.indexer_budget;
+            shape.max_seq = max_seq_;
+            shape.max_decode_batch = max_decode_batch_;
+            shape.max_splits = max_splits_;
+            shape.tp_size = tp_size_;
+            shape.tp_rank = tp_rank_;
+            shape.num_layers = cfg_.num_layers;
+            for (int l = layer_begin_; l < layer_end_; ++l) {
+                if (layers_[l].is_linear) ++shape.num_linear_layers;
+                if (layers_[l].has_ple) ++shape.num_ple_layers;
+                if (!shape.any_multi_part_exl3 &&
+                    ((layers_[l].in_proj_qkvz.is_exl3 && layers_[l].in_proj_qkvz.exl3_parts.size() > 1) ||
+                     (layers_[l].qkv_gate_proj.is_exl3 && layers_[l].qkv_gate_proj.exl3_parts.size() > 1) ||
+                     (layers_[l].sh_gate_up.is_exl3 && layers_[l].sh_gate_up.exl3_parts.size() > 1))) {
+                    shape.any_multi_part_exl3 = true;
+                }
+            }
+            if (!shape.any_multi_part_exl3 && cfg_.has_mtp) {
+                shape.any_multi_part_exl3 =
+                    (mtp_layer_.qkv_gate_proj.is_exl3 && mtp_layer_.qkv_gate_proj.exl3_parts.size() > 1) ||
+                    (mtp_layer_.sh_gate_up.is_exl3 && mtp_layer_.sh_gate_up.exl3_parts.size() > 1);
+            }
+            shape.tp_size = tp_size_;
+            shape.has_mtp = cfg_.has_mtp;
+            shape.sp_moe = q4_tp_sp_moe_active(this);
+            shape.has_i8_had128 = has_i8_had128_;
+            shape.use_int8_bf16_prefill = use_int8_bf16_prefill_;
+            shape.use_crht2b_idx = use_crht2b_idx_;
+            shape.is_exl3 = is_exl3_;
+            shape.has_lora = has_lora_;
+            shape.lora_max_rank = lora_max_rank_;
+            shape.kv_asym_ratio12 = kv_layout_.asymmetric() &&
+                                    (cfg_.num_heads / std::max(1, cfg_.num_kv_heads)) == 12;
+            const uint64_t max_groups = (uint64_t)(max_seq_ + cfg_.indexer_compress_ratio - 1) /
+                                        (uint64_t)std::max(1, cfg_.indexer_compress_ratio);
+            for (int l = layer_begin_; l < layer_end_; ++l) {
+                if (layers_[l].is_linear) continue;
+                if (kv_layout_.has_k_sink()) shape.static_extra_bytes += 4ULL * qsa_hkv_local_ * cfg_.head_dim * 2;
+                if (kv_layout_.has_v_sink()) shape.static_extra_bytes += 4ULL * qsa_hkv_local_ * cfg_.head_dim * 2;
+                if (use_crht2b_idx_) shape.static_extra_bytes += max_groups * 2ULL;
+            }
+            if (cfg_.has_mtp && tp_rank_ == 0) {
+                if (kv_layout_.has_k_sink()) shape.static_extra_bytes += 4ULL * cfg_.num_kv_heads * cfg_.head_dim * 2;
+                if (kv_layout_.has_v_sink()) shape.static_extra_bytes += 4ULL * cfg_.num_kv_heads * cfg_.head_dim * 2;
+                if (use_crht2b_idx_) shape.static_extra_bytes += max_groups * 2ULL;
+            }
+            if (!kv_unified_) {
+                // Static per-slot KV caches allocate inside alloc_scratch_and_kv after the scratch arena.
+                const Q4KvRow krow = q4_kv_row(kv_layout_.k_quant, cfg_.head_dim);
+                const Q4KvRow vrow = q4_kv_row(kv_layout_.v_quant, cfg_.head_dim);
+                const uint64_t idx_pool = max_groups * (use_crht2b_idx_ ? 32ULL : (uint64_t)cfg_.indexer_head_dim * 2ULL);
+                uint64_t qsa_layers = 0;
+                for (int l = layer_begin_; l < layer_end_; ++l) if (!layers_[l].is_linear) ++qsa_layers;
+                const uint64_t local_k = (uint64_t)max_seq_ * (uint64_t)qsa_hkv_local_;
+                shape.static_extra_bytes += qsa_layers *
+                    (local_k * (krow.data + vrow.data) + local_k * (krow.scale + vrow.scale) + idx_pool);
+                if (cfg_.has_mtp && tp_rank_ == 0) {
+                    const uint64_t full_k = (uint64_t)max_seq_ * (uint64_t)cfg_.num_kv_heads;
+                    shape.static_extra_bytes += full_k * (krow.data + vrow.data) +
+                                                full_k * (krow.scale + vrow.scale) + idx_pool;
+                }
+            }
+            const int picked = q4_tp_pick_prefill_chunk(
+                max_batch_, total_vram, reserve, loaded, deferred_tp_moe_bytes_,
+                [&](int m) { shape.max_batch = m; return q4_prefill_scratch_bytes(shape); });
+            if (picked <= 0) {
+                throw std::runtime_error(
+                    "Fail-closed: deferred TP" + std::to_string(tp_size_) + " EXL3 MoE weights + minimum prefill scratch "
+                    "exceed VRAM after the driver reserve; use --tp 2 on larger cards, --moe-cache-slots auto, or --no-mtp");
+            }
+            if (picked != max_batch_) {
+                if (tp_rank_ == 0) {
+                    std::fprintf(stderr,
+                                 "[Qwen4-TP%d] prefill chunk auto-reduced %d -> %d to fit deferred EXL3 MoE weights "
+                                 "(%.2f GiB) + scratch + %.2f GiB reserve\n",
+                                 tp_size_, max_batch_, picked, deferred_tp_moe_bytes_ / 1073741824.0, reserve / 1073741824.0);
+                }
+                max_batch_ = picked;
+                if (max_decode_batch_ > max_batch_) max_decode_batch_ = max_batch_;
+            }
+        }
+    }
     alloc_scratch_and_kv();
     const auto tc4 = prof_ctor ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     init_moe_cache();
@@ -6779,8 +6996,11 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         const bool has_exl3_moe = cfg_.num_experts > 0 && is_exl3_ &&
                                   st.has("model.language_model.layers.0.mlp.experts.0.gate_proj.trellis");
         uint64_t est_moe_bytes = 0;
-        if (q4_tp_sp_moe_eligible(l0_, cfg_, tp_size_, ep_size_, layer_begin_, layer_end_,
-                                  moe_opt_.enabled, is_exl3_, has_kroq_moe, has_exl3_moe, &est_moe_bytes)) {
+        if (q4_tp_sp_moe_eligible(l0_, cfg_, st, tp_size_, tp_rank_, ep_size_, layer_begin_, layer_end_,
+                                  moe_opt_.enabled, is_exl3_, has_kroq_moe, has_exl3_moe,
+                                  max_batch_, max_decode_batch_, max_seq_, kv_layout_,
+                                  /*has_i8_had128=*/false, use_int8_bf16_prefill_, use_crht2b_idx_,
+                                  &est_moe_bytes)) {
             q4_tp_sp_moe_enable(this);
             if (tp_rank_ == 0) {
                 std::fprintf(stderr,
@@ -7751,7 +7971,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     }
 
     async_emb.join();
-    if (is_exl3_ && defer_tp_moe_ && tp_rank_ == 0) exl3_cfg_ = std::move(exl3_cfg);
+    if (is_exl3_ && defer_tp_moe_) exl3_cfg_ = std::move(exl3_cfg);
     // W8A16 INT8 tier kernels load after this function (constructor) and only if a tensor above needed them.
     {
         const auto note_lin = [this](const Q4Linear& l) {
@@ -8309,8 +8529,9 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     if (kv_unified_) {
         const size_t safety = (size_t)vram_reserve_kv_pool_bytes(l0_.total_vram_bytes_);
         const size_t used = l0_.alloc_device_bytes_;
-        size_t avail = (l0_.total_vram_bytes_ > used + safety) ? (l0_.total_vram_bytes_ - used - safety) : (256ULL << 20);
-        size_t target_pool = (kv_pool_bytes_ > 0) ? kv_pool_bytes_ : avail;
+        const size_t pending = defer_tp_moe_ ? (size_t)deferred_tp_moe_bytes_ : 0;
+        size_t target_pool = (size_t)q4_kv_pool_target_bytes(l0_.total_vram_bytes_, used, safety, pending, kv_pool_bytes_);
+        if (target_pool == 0) target_pool = 256ULL << 20;
         if (!l0_.vmem_init(target_pool)) {
             std::fprintf(stderr, "[Qwen4] WARNING: Level-Zero virtual memory unavailable; falling back to static KV slots\n");
             kv_unified_ = false;
@@ -22432,11 +22653,13 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
         // zeMemAllocDevice / H2D uploads across two threads sharing one ze_context_handle_t
         // corrupt rank-1 state under cold-cache lockstep timing on Intel Level-Zero (bmg_g31).
         ranks_.resize(tp_size_);
+        int rank_max_batch = max_batch;
         for (int r = 0; r < tp_size_; ++r) {
             ranks_[r] = std::make_unique<Qwen4Engine>(
-                *l0s_[r], kernel_dir, model_dir, ngram_path, max_seq, max_batch, r, tp_size_, &shared_st,
+                *l0s_[r], kernel_dir, model_dir, ngram_path, max_seq, rank_max_batch, r, tp_size_, &shared_st,
                 xe2::MoeCacheOptions{}, kv_layout, 0, -1, kv_unified, kv_pool_bytes, max_decode_batch_,
                 0, 1, nullptr, want_tp2_dual);
+            if (r == 0) rank_max_batch = ranks_[0]->max_batch_;
         }
 
         if (tp_size_ > 1) {
@@ -22702,6 +22925,7 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
             r0.vram_weights_bytes_ += (b0_after >= b0_before) ? (b0_after - b0_before) : 0ULL;
             r1.vram_weights_bytes_ += (b1_after >= b1_before) ? (b1_after - b1_before) : 0ULL;
             r0.exl3_cfg_.tensors.clear();
+            r1.exl3_cfg_.tensors.clear();
             const double tot_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
             std::fprintf(stderr, "[Qwen4-TP2] Dual-rank 1-pass EXL3 MoE load (%dL%s, pinned=%d/%d, prefetch=%d) in %.2fs%s\n",
                          L, sp_moe_dual ? ", SP-MoE" : "",

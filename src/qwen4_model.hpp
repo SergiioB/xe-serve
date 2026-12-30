@@ -1466,6 +1466,7 @@ public:
     bool lm_route_async_disabled_ = false;
     uint64_t moe_pinned_bytes_ = 0, moe_slot_vram_bytes_ = 0;
     uint64_t vram_weights_bytes_ = 0, vram_static_kv_bytes_ = 0;
+    uint64_t deferred_tp_moe_bytes_ = 0;  // TP2 deferred EXL3 MoE device bytes reserved before scratch/KV sizing (#535)
     void* d_slot_ids_ = nullptr;          // [P_max] I32: slot id per routed pair (replaces d_topk_ids_ for the routed kernels)
     int*  h_topk_ids_ = nullptr;          // pinned [P_max] router ids, read back after the router
     int*  h_ue_ids_ = nullptr;            // opt-in [num_layers * max_decode_batch * top_k] per-layer router snapshots (XE_LOG_UNIQUE_EXPERTS=1)
