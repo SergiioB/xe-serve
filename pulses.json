@@ -2,6 +2,25 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "branch:compute/manifest-parallel-gcc-e",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "perf(tests): parallelize gcc -E preprocessing in test_kernel_manifest.py",
+      "branch": "compute/manifest-parallel-gcc-e",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/33ae06dac46d54a7746ec7c73052d58683fb964e",
+      "sha": "33ae06dac46d54a7746ec7c73052d58683fb964e",
+      "areas": [
+        "tests/test_kernel_manifest.py"
+      ],
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to compute/manifest-parallel-gcc-e",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T17:26:47Z",
+      "expires_at": "2026-12-30T17:28:47Z"
+    },
+    {
       "key": "pr:627",
       "source": "pr",
       "agent": "@SergiioB",
@@ -39,44 +58,6 @@
       "ttl_seconds": 120,
       "updated_at": "2026-12-30T17:24:58Z",
       "expires_at": "2026-12-30T17:26:58Z"
-    },
-    {
-      "key": "pr:628",
-      "source": "pr",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "build: scope XE_SERVE_BUILD_COMMIT to the two TUs that print it",
-      "branch": "build/scope-build-commit-define",
-      "pr": 628,
-      "url": "https://github.com/SergiioB/xe-serve/pull/628",
-      "sha": "83838917a62187b11835df7802c6d84e49657d43",
-      "areas": [
-        "tests/test_shift_left_gates.py"
-      ],
-      "commits": 0,
-      "note": "PR #628 opened",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:24:21Z",
-      "expires_at": "2026-12-30T17:26:21Z"
-    },
-    {
-      "key": "branch:ci/windows-ccache",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "ci: skip cache save when the main cache key already exists",
-      "branch": "ci/windows-ccache",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/88085830fa0f3b5de8beb3b1d762fbc221b064eb",
-      "sha": "88085830fa0f3b5de8beb3b1d762fbc221b064eb",
-      "areas": [
-        ".github/workflows/ci.yml"
-      ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to ci/windows-ccache",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:24:15Z",
-      "expires_at": "2026-12-30T17:26:15Z"
     }
   ]
 }
