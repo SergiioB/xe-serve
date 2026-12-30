@@ -2,28 +2,24 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:main",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "Merge pull request #568 from vogeligor-oss/feat/muse-multi-slot-fairness",
-      "branch": "main",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/c57ab0700a9370517fa6616aeac1dd2ea68050b3",
-      "sha": "c57ab0700a9370517fa6616aeac1dd2ea68050b3",
+      "key": "pr:532",
+      "source": "pr",
+      "agent": "@wronglebowsk",
+      "author": "wronglebowsk",
+      "topic": "fix(uma): default Qwen4 MoE KV cache to int8 on integrated GPUs",
+      "branch": "fix/uma-qwen4-int8-kv-default",
+      "pr": 532,
+      "url": "https://github.com/SergiioB/xe-serve/pull/532",
+      "sha": "812bd90756eed06f972da639ae9f65b38c8be7fc",
       "areas": [
-        "src/http_server.cpp",
-        "src/muse_batch.hpp",
-        "src/muse_batch_state.hpp",
-        "src/muse_glimmer_model.cpp",
-        "tests/test_muse_batch_cpu.cpp",
-        "docs/MUSE-BATCHING.md"
+        "src/qwen4_kv_layout.hpp",
+        "tests/test_q4_asymmetric_kv_cpu.cpp"
       ],
-      "commits": 7,
-      "note": "Pushed 7 commit(s) to main",
+      "commits": 0,
+      "note": "PR #532 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T14:33:57Z",
-      "expires_at": "2026-12-30T14:35:57Z"
+      "updated_at": "2026-12-30T14:36:58Z",
+      "expires_at": "2026-12-30T14:38:58Z"
     }
   ]
 }
