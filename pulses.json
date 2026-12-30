@@ -2,42 +2,23 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:perf/moonshot-m4-shared-kv-3plane-xmx-attn",
+      "key": "branch:fix/hypercare-h6-zero-flag-autotune-and-tool-recovery",
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
       "topic": "chore(qwen4): compact Qwen4TPGroup declarations within G6 header budget",
-      "branch": "perf/moonshot-m4-shared-kv-3plane-xmx-attn",
+      "branch": "fix/hypercare-h6-zero-flag-autotune-and-tool-recovery",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/ca3dc9853e84db2bb4403cfa0b078300c3929d57",
-      "sha": "ca3dc9853e84db2bb4403cfa0b078300c3929d57",
+      "url": "https://github.com/SergiioB/xe-serve/commit/213b0fb8ed7b4c6b5f31350b1c4e75af1e5f9b96",
+      "sha": "213b0fb8ed7b4c6b5f31350b1c4e75af1e5f9b96",
       "areas": [
         "src/qwen4_model.hpp"
       ],
       "commits": 5,
-      "note": "Pushed 5 commit(s) to perf/moonshot-m4-shared-kv-3plane-xmx-attn",
+      "note": "Pushed 5 commit(s) to fix/hypercare-h6-zero-flag-autotune-and-tool-recovery",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T07:59:28Z",
-      "expires_at": "2026-12-30T08:01:28Z"
-    },
-    {
-      "key": "branch:perf/moonshot-c16-beat-bline-batching",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "chore(qwen4): compact Qwen4TPGroup declarations within G6 header budget",
-      "branch": "perf/moonshot-c16-beat-bline-batching",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/5a3dfbfacca342b110068fcba96779438c95a01f",
-      "sha": "5a3dfbfacca342b110068fcba96779438c95a01f",
-      "areas": [
-        "src/qwen4_model.hpp"
-      ],
-      "commits": 4,
-      "note": "Pushed 4 commit(s) to perf/moonshot-c16-beat-bline-batching",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T07:58:51Z",
-      "expires_at": "2026-12-30T08:00:51Z"
+      "updated_at": "2026-12-30T08:02:02Z",
+      "expires_at": "2026-12-30T08:04:02Z"
     }
   ]
 }
