@@ -2,34 +2,23 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:main",
+      "key": "branch:fix/hypercare-h6-zero-flag-autotune-and-tool-recovery",
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "perf(batch): C=16 batching fixes, 8-bank DFlash2 staging, zero-alloc SSE, O(1) reasoning (#605)",
-      "branch": "main",
+      "topic": "fix(tools): ignore literal [TOOL_CALLS] inside JSON strings during plain-text Mistral streaming",
+      "branch": "fix/hypercare-h6-zero-flag-autotune-and-tool-recovery",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/461c20b625fbbfa32a49e1d98e041bf0b11685d0",
-      "sha": "461c20b625fbbfa32a49e1d98e041bf0b11685d0",
+      "url": "https://github.com/SergiioB/xe-serve/commit/e6f5b0a46cbf84c6da9248706853dcd7c73cfce1",
+      "sha": "e6f5b0a46cbf84c6da9248706853dcd7c73cfce1",
       "areas": [
-        "src/batched_spec_draft.hpp",
-        "src/dense_batch_scheduler.hpp",
-        "src/dense_scheduler_prefix_glue.hpp",
-        "src/http_server.cpp",
-        "src/http_sse.hpp",
-        "src/qwen4_dflash2.cpp",
-        "src/qwen4_dflash2.hpp",
-        "src/qwen4_interleave_policy.hpp",
-        "src/qwen4_swarm_scheduler.hpp",
-        "src/tokenizer.cpp",
-        "src/tokenizer.hpp",
-        "tests/test_c16_swarm_batching_cpu.cpp"
+        "src/http_server.cpp"
       ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to main",
+      "commits": 4,
+      "note": "Pushed 4 commit(s) to fix/hypercare-h6-zero-flag-autotune-and-tool-recovery",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T08:24:33Z",
-      "expires_at": "2026-12-30T08:26:33Z"
+      "updated_at": "2026-12-30T08:27:31Z",
+      "expires_at": "2026-12-30T08:29:31Z"
     }
   ]
 }
