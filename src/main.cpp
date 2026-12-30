@@ -6397,6 +6397,10 @@ private:
                     if (!active_slice_.in_flight()) {
                         // Keep DFlash full-chunk & vision 512-cap shapes stable; adapt text prefill chunking to T*.
                         eff_chunk = interleave_.effective_prefill_chunk(prefill_chunk_, has_decoding, has_dflash, is_vision);
+                        if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+                            // --kv-resident QSA logits depend on the solo prefill chunk; do not shrink it beside decode.
+                            if (engine_.kv_host_stream_) eff_chunk = prefill_chunk_;
+                        }
                         ch = (j->tier2.system_len > 0)
                             ? j->tier2.clamp_chunk_end(j->prefill_pos, std::min(eff_chunk, n_prompt - j->prefill_pos))
                             : checkpoint.chunk_size(j->prefill_pos, eff_chunk);
@@ -6439,6 +6443,10 @@ private:
                 } else {
                     // Keep DFlash full-chunk & vision 512-cap shapes stable; adapt text prefill chunking to T*.
                     eff_chunk = interleave_.effective_prefill_chunk(prefill_chunk_, has_decoding, has_dflash, is_vision);
+                    if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+                        // --kv-resident QSA logits depend on the solo prefill chunk; do not shrink it beside decode.
+                        if (engine_.kv_host_stream_) eff_chunk = prefill_chunk_;
+                    }
                     ch = (j->tier2.system_len > 0)
                         ? j->tier2.clamp_chunk_end(j->prefill_pos, std::min(eff_chunk, n_prompt - j->prefill_pos))
                         : checkpoint.chunk_size(j->prefill_pos, eff_chunk);

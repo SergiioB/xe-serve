@@ -9073,7 +9073,17 @@ Qwen4Engine::MoeMetrics Qwen4Engine::moe_metrics_snapshot() const noexcept {
 }
 
 void Qwen4Engine::reset_state() {
-    kv_resident_clear_cache();
+    // The CLOCK decode cache is shared. Clearing it when one concurrent slot finishes
+    // frees the buffer while the other slots are still decoding past the resident window.
+    bool other_slot_live = false;
+    if (kv_host_stream_ && zc_ && zc_->pool) {
+        for (int s = 0; s < (int)slots_.size(); ++s) {
+            if (s == active_slot_) continue;
+            if (zc_->pool->slot_num_blocks(s) > 0) { other_slot_live = true; break; }
+        }
+    }
+    if (other_slot_live) kv_resident_invalidate_cache();
+    else kv_resident_clear_cache();
     invalidate_prefill_prefetch();
     if (slice_in_flight_ && slice_slot_ == active_slot_) abort_prefill_layer_slice();
     flush_async_prefix_entry();
@@ -18164,6 +18174,27 @@ void Qwen4Engine::kv_resident_release_sparse() {
     kv_sparse_desc_cap_ = 0;
 }
 
+void Qwen4Engine::kv_resident_invalidate_cache() {
+    kv_resident_restore_attn_tbl();
+    kv_resident_wait_tbl();
+    for (auto& e : kv_res_meta_) e = KvResCacheSlot{};
+    kv_res_hand_ = 0;
+    if (d_kv_gpu_used_ && kv_gpu_slots_ > 0) {
+        l0_.memset_zero(d_kv_gpu_used_, (size_t)kv_gpu_slots_ * sizeof(uint8_t));
+        l0_.memset_zero(d_kv_gpu_ref_, (size_t)kv_gpu_slots_ * sizeof(uint8_t));
+        l0_.memset_zero(d_kv_gpu_groups_, (size_t)kv_gpu_slots_ * 4 * sizeof(uint64_t));
+        if (d_kv_gpu_map_ && kv_gpu_qsa_ > 0 && kv_gpu_map_stride_ > 0) {
+            std::vector<int> map_init((size_t)kv_gpu_qsa_ * (size_t)kv_gpu_map_stride_, -1);
+            l0_.h2d(d_kv_gpu_map_, map_init.data(), map_init.size() * sizeof(int));
+        }
+        if (d_kv_gpu_hand_) {
+            const int zero = 0;
+            l0_.h2d(d_kv_gpu_hand_, &zero, sizeof(int));
+        }
+        l0_.sync();
+    }
+}
+
 void Qwen4Engine::kv_resident_clear_cache() {
     kv_resident_restore_attn_tbl();
     kv_resident_release_sparse();
@@ -18284,7 +18315,14 @@ void Qwen4Engine::kv_resident_resolve_selected(int ql, int M) {
             std::fprintf(stderr, "[KV-Stage] decode CLOCK cache ON (%d slots, %.1f MiB)\n",
                          slots, (double)slots * (double)slot_bytes_gpu / 1048576.0);
         }
-        if (kv_res_slots_ > 0 && d_kv_res_cache_ && kv_resident_sparse_gpu(ql, M)) return;
+        // GPU CLOCK resolve keys the shared map by (layer, block) only. A second live slot can
+        // leave that map pointing at the other request's cached slice after interleaved prefill.
+        // The host sparse copy rebuilds the table from this slot's own blocks.
+        bool other_slot_live = false;
+        for (int s = 0; s < (int)slots_.size(); ++s) {
+            if (s != active_slot_ && zc_->pool->slot_num_blocks(s) > 0) { other_slot_live = true; break; }
+        }
+        if (!other_slot_live && kv_res_slots_ > 0 && d_kv_res_cache_ && kv_resident_sparse_gpu(ql, M)) return;
     }
 
     const int sel_n = cfg_.idx_sel_groups();
@@ -25745,6 +25783,18 @@ void Qwen4Engine::init_slot_pool(int max_slots) {
                     // Main QSA KV lives in Q4KvBlockPool (zero per-slot static allocation!).
                     if (k_sink_local) st.k_sink[l] = l0_.alloc_device(k_sink_local, 64);
                     if (v_sink_local) st.v_sink[l] = l0_.alloc_device(v_sink_local, 64);
+                    // --kv-resident scores the compact indexer from a contiguous VRAM pool, and
+                    // select_slot() swaps lw.idx_k_pool from this table. Slot 0 wraps the load-time
+                    // buffer; slots 1+ stayed null and the first concurrent prefill faulted.
+                    if (kv_host_stream_) {
+                        st.idx_k_pool[l] = l0_.alloc_device(kpool_bytes, 64);
+                        l0_.memset_zero(st.idx_k_pool[l], kpool_bytes);
+                        const size_t kpool_rms_bytes = kpool_max_groups * idx_pool_rms_bytes_per_group();
+                        if (kpool_rms_bytes) {
+                            st.idx_k_rms[l] = l0_.alloc_device(kpool_rms_bytes, 64);
+                            l0_.memset_zero(st.idx_k_rms[l], kpool_rms_bytes);
+                        }
+                    }
                 } else {
                     const uint64_t kv_before = l0_.alloc_device_bytes_.load(std::memory_order_relaxed);
                     st.k_cache[l]        = l0_.alloc_device(k_per_qsa_local, 64);
@@ -25859,6 +25909,9 @@ void Qwen4Engine::select_slot(int slot_id) {
     if (slot_id < 0 || slot_id >= (int)slots_.size())
         throw std::runtime_error("select_slot out of range");
     if (slot_id == active_slot_) return;
+    // Restore the outgoing slot table before active_slot_ changes, or the staged
+    // row is written back onto the slot that is about to run.
+    if (kv_host_stream_) kv_resident_restore_attn_tbl();
     invalidate_prefill_prefetch();
     // Save active slot's host token history
     slots_[active_slot_].token_history = std::move(token_history_);
@@ -27075,6 +27128,32 @@ void Qwen4Engine::forward_slots_batch(const int* slot_ids, const int* tok_ids, c
     certified_sparse_logits_active_ = false;
     if (M <= 0 || M > max_decode_batch_)
         throw std::runtime_error("forward_slots_batch M must be in 1.." + std::to_string(max_decode_batch_));
+    // Packed multi-slot INT8 under --kv-resident still scores the paged indexer plane, while prefill
+    // writes the compact VRAM pool. Multi-slot MTP verify is also fail-closed on that paged path.
+    // Run each slot span through the single-slot resident path, then restore the batched logit rows.
+    if (kv_host_stream_) {
+        const int V = cfg_.vocab_size;
+        std::vector<float> logits((size_t)M * (size_t)V);
+        std::vector<int> next((size_t)M, 0);
+        for (int m = 0; m < M;) {
+            int n = 1;
+            while (m + n < M && slot_ids[m + n] == slot_ids[m]) ++n;
+            if (slot_ids[m] < 0 || slot_ids[m] >= (int)slots_.size())
+                throw std::runtime_error("forward_slots_batch slot out of range");
+            select_slot(slot_ids[m]);
+            forward_batch(tok_ids + m, positions + m, n, next.data() + m, true, nullptr, verify, compute_topk);
+            l0_.d2h(logits.data() + (size_t)m * (size_t)V, d_logits_, (size_t)n * (size_t)V * sizeof(float));
+            m += n;
+        }
+        l0_.h2d(d_logits_, logits.data(), logits.size() * sizeof(float));
+        l0_.sync();
+        topk_ready_ = false;
+        imm_dirty_ = false;
+        if (out_next_tokens) {
+            for (int m = 0; m < M; ++m) out_next_tokens[m] = next[(size_t)m];
+        }
+        return;
+    }
     static const bool batch_stats = (std::getenv("XE_Q4_BATCH_STATS") != nullptr &&
                                      std::string(std::getenv("XE_Q4_BATCH_STATS")) == "1");
     if (batch_stats) {

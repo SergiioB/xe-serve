@@ -1767,6 +1767,7 @@ public:
     bool can_layer_major_prefill() const;
     void kv_resident_release_stage();
     void kv_resident_clear_cache();
+    void kv_resident_invalidate_cache();
     void kv_resident_restore_attn_tbl();
     void kv_resident_wait_tbl();
     void kv_resident_flush_tbl();
