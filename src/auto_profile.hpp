@@ -315,6 +315,7 @@ inline AutoPlan plan_from_recommendation(const hwpolicy::Recommendation& rec,
 
     const std::set<std::string> user_flags = collect_cli_flags(user_args);
     const bool user_set_topology = has_any_flag(user_flags, {"--tp", "--pp", "--ep", "--device", "--devices"});
+    const bool user_set_topology_mode = has_any_flag(user_flags, {"--tp", "--pp", "--ep"});
     const bool user_set_drafter = has_any_flag(user_flags, {"--dflash", "--dflash-model", "--dflash-k", "--mtp-k", "--mtp-model", "--mtp-weights", "--no-mtp", "--dspark", "--solospec"});
     const bool user_set_kv = has_any_flag(user_flags, {"--kv-quant", "--kv-dtype"});
     const bool user_set_vision = has_any_flag(user_flags, {"--vision", "--no-vision"});
@@ -371,9 +372,13 @@ inline AutoPlan plan_from_recommendation(const hwpolicy::Recommendation& rec,
             continue;
         }
 
-        // Explicit user flags always win.
-        if ((f == "--tp" || f == "--pp" || f == "--ep" || f == "--device" || f == "--devices" ||
-             f == "--tp-collective-dtype") && user_set_topology) {
+        // Explicit user topology selection wins over the recommendation. A bare --device/--devices
+        // only selects cards; the recommended parallel mode (--tp/--ep/--pp) still applies to them.
+        if ((f == "--tp" || f == "--pp" || f == "--ep" || f == "--tp-collective-dtype") && user_set_topology_mode) {
+            i += step;
+            continue;
+        }
+        if ((f == "--device" || f == "--devices") && user_set_topology) {
             i += step;
             continue;
         }

@@ -11,13 +11,16 @@
 #include "../src/auto_profile.hpp"
 #include "../src/gpu_sampler_filter.hpp"
 #include "../src/http_server.cpp"
+#include "../src/platform_process.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unistd.h>
 
@@ -142,7 +145,8 @@ void test_zero_flag_recommendations() {
     const std::vector<Family> families = {
         {"qwen4", "qwen4-dense-default", {"--max-seq"}},
         {"qwen3_5", "qwen3-hybrid-default", {"--kv-quant", "--max-seq"}},
-        {"qwen3_next", "qwen3-hybrid-default", {"--kv-quant", "--max-seq"}},
+        {"qwen3_next", "qwen3-hybrid-default", {"--max-seq"}},
+        {"qwen3_next_text", "qwen3-hybrid-default", {"--max-seq"}},
         {"llama", "llama-dense-default", {"--kv-quant", "--max-seq"}},
         {"qwen3", "llama-dense-default", {"--kv-quant", "--max-seq"}},
         {"gemma4", "gemma4-default", {"--max-seq"}},
@@ -187,6 +191,9 @@ void test_zero_flag_recommendations() {
             r.profile == "hy41-default" || r.profile == "inkling2-default") {
             check(!has_token(tok, "--kv-quant"), std::string(f.model_type) + " omits --kv-quant (engine accepts BF16 only)");
         }
+        if (std::string(f.model_type).rfind("qwen3_next", 0) == 0) {
+            check(!has_token(tok, "--kv-quant"), std::string(f.model_type) + " omits --kv-quant int8 (main.cpp rejects it)");
+        }
         // The autoprofile plan must preserve the same safe flags (minus placeholders).
         const auto plan = xe2::autoprofile::plan_from_recommendation(r, {"xe-serve", "serve", "--model", "/models/x"});
         const std::vector<std::string> defaults = {"--max-seq", "131072", "65536", "32768", "--kv-quant", "int8"};
@@ -222,6 +229,7 @@ void test_zero_flag_recommendations() {
     {
         ModelProfile m = make_profile("deepseek_v41");
         m.moe = true;
+        m.embedded_mtp = false;
         const Recommendation r = recommend(t2, m, resolve_cpu_cold(CpuColdRequest::Off, t2, m));
         const auto tok = split_ws(r.command);
         check(r.profile == "giant-moe-deepseek-v41", "DeepSeek profile unchanged");
@@ -231,6 +239,11 @@ void test_zero_flag_recommendations() {
               "DeepSeek omits Qwen4-only incompatible flags");
         check(has_token(tok, "--moe-host-gb") && has_token_value(tok, "--max-seq", "131072"),
               "DeepSeek keeps validated host/max-seq flags");
+        check(!has_token(tok, "--dspark"), "DeepSeek without embedded_mtp omits --dspark");
+        m.embedded_mtp = true;
+        const Recommendation r_mtp = recommend(t2, m, resolve_cpu_cold(CpuColdRequest::Off, t2, m));
+        check(has_token_value(split_ws(r_mtp.command), "--dspark", "5"),
+              "DeepSeek with embedded_mtp keeps --dspark 5");
     }
     {
         ModelProfile m = make_profile("glm5_next");
@@ -238,10 +251,18 @@ void test_zero_flag_recommendations() {
         const Recommendation r = recommend(t2, m, resolve_cpu_cold(CpuColdRequest::Off, t2, m));
         const auto tok = split_ws(r.command);
         check(r.profile == "giant-moe-glm-flash", "GLM profile unchanged");
+        check(has_token(tok, "--moe-host-gb"), "glm5_next keeps --moe-host-gb");
         check(!has_token(tok, "--kv-quant") && !has_token(tok, "--max-concurrent") &&
                   !has_token(tok, "--mtp-k") && !has_token(tok, "--prefill-layer-slice") &&
                   !has_token(tok, "--moe-cache-slots") && !has_token(tok, "--dflash"),
               "GLM omits Qwen4-only incompatible flags");
+    }
+    {
+        ModelProfile m = make_profile("glm4");
+        m.moe = true;
+        const Recommendation r = recommend(t2, m, resolve_cpu_cold(CpuColdRequest::Off, t2, m));
+        check(r.profile == "generic-failsafe", "non-glm5_next glm* falls back to generic-failsafe");
+        check(!has_token(split_ws(r.command), "--moe-host-gb"), "glm4 never emits rejected --moe-host-gb");
     }
 
     // Unknown model_type: conservative fail-safe, zero injected flags.
@@ -252,6 +273,351 @@ void test_zero_flag_recommendations() {
         check(r.command == "xe-serve serve --model <model-dir>",
               "unknown model_type command injects zero flags (got " + r.command + ")");
         check(!r.notes.empty(), "unknown model_type explains the fail-safe default");
+    }
+}
+
+// ---- main.cpp launch-flag contract sweep -----------------------------------------------------------
+
+struct EmittedFlag {
+    std::string name;
+    std::string value;
+    bool has_value = false;
+    bool placeholder = false;
+};
+
+bool is_placeholder_token(const std::string& v) {
+    return v.size() >= 2 && v.front() == '<' && v.back() == '>';
+}
+
+bool parse_emitted_flags(const std::vector<std::string>& tokens, size_t start,
+                         std::vector<EmittedFlag>& out, std::string& err) {
+    static const std::set<std::string> no_value = {"--no-vision"};
+    static const std::set<std::string> optional_value = {"--dflash"};
+    auto is_flag = [](const std::string& s) {
+        return s.size() >= 2 && s[0] == '-' && s[1] == '-';
+    };
+    for (size_t i = start; i < tokens.size();) {
+        const std::string& f = tokens[i];
+        if (!is_flag(f)) { err = "stray non-flag token '" + f + "'"; return false; }
+        EmittedFlag ef;
+        ef.name = f;
+        if (no_value.count(f)) {
+            out.push_back(std::move(ef));
+            ++i;
+            continue;
+        }
+        if (optional_value.count(f)) {
+            if (i + 1 < tokens.size() && !is_flag(tokens[i + 1])) {
+                ef.has_value = true;
+                ef.value = tokens[i + 1];
+                ef.placeholder = is_placeholder_token(ef.value);
+                i += 2;
+            } else {
+                ++i;
+            }
+            out.push_back(std::move(ef));
+            continue;
+        }
+        if (i + 1 >= tokens.size() || is_flag(tokens[i + 1])) {
+            err = "flag '" + f + "' is missing its value";
+            return false;
+        }
+        ef.has_value = true;
+        ef.value = tokens[i + 1];
+        ef.placeholder = is_placeholder_token(ef.value);
+        out.push_back(std::move(ef));
+        i += 2;
+    }
+    return true;
+}
+
+// Mirrors the per-family validation in src/main.cpp for flags emitted by recommend().
+std::string main_flag_rejection(const ModelProfile& m, const std::vector<std::string>& tokens, size_t start = 0) {
+    const std::string mt = canonical_model_family(m.model_type);
+    std::vector<EmittedFlag> flags;
+    std::string perr;
+    if (!parse_emitted_flags(tokens, start, flags, perr)) return perr;
+    auto get = [&](const char* name) -> const EmittedFlag* {
+        for (const auto& f : flags) if (f.name == name) return &f;
+        return nullptr;
+    };
+    auto has = [&](const char* name) { return get(name) != nullptr; };
+    auto parse_int_val = [](const std::string& v, long long& out) {
+        if (v.empty()) return false;
+        char* end = nullptr;
+        errno = 0;
+        const long long x = std::strtoll(v.c_str(), &end, 10);
+        if (errno != 0 || !end || *end != '\0') return false;
+        out = x;
+        return true;
+    };
+
+    const bool qwen4_dense_type = (mt == "qwen4" || mt == "qwen4_text");
+    const bool qwen4_moe_type = (mt == "qwen4_moe" || mt == "qwen4_moe_text" || mt == "qwen4_exp" ||
+                                 mt == "qwen4_exp_text" || qwen4_dense_type);
+    const bool qwen4_full_type = (mt == "qwen4_moe" || mt == "qwen4_moe_text" || mt == "qwen4" ||
+                                  mt == "qwen4_exp" || mt == "qwen4_exp_text");
+    const bool dsv41_type = (mt == "deepseek_v41" || mt == "deepseek_v41_text");
+    const bool glm5_type = (mt == "glm5_next" || mt == "glm5_next_text");
+    const bool nemochonk_type = (mt == "nemochonk");
+    const bool muse_glimmer_type = (mt == "muse_glimmer" || mt == "muse_glimmer_text");
+    const bool hy41_type = (mt == "hy_v4_flash" || mt == "hy_v4_flash_text");
+    const bool qwen3_hybrid_type = (mt == "qwen3_5" || mt == "qwen3_5_text");
+    const bool llama_dense_type = (mt == "llama" || mt == "qwen3");
+    const bool gemma4_type = (mt == "gemma4" || mt == "gemma4_text");
+    const bool dense_batch_model = (mt == "llama" || mt == "qwen3" || mt == "qwen3_5" ||
+                                    mt == "qwen3_5_text" || mt == "inkling2_loop" || mt == "gemma4");
+
+    long long tp = 1, pp = 1, ep = 1, max_concurrent = 1, mtp_k = 0, dflash_k = 0, dspark_k = 0;
+    long long max_seq = 0;
+    bool pp_auto = false;
+    auto read_num = [&](const char* name, long long& out) -> bool {
+        const EmittedFlag* f = get(name);
+        if (!f) return true;
+        if (f->placeholder) return true;
+        return parse_int_val(f->value, out);
+    };
+    if (!read_num("--tp", tp)) return "--tp is not an integer";
+    if (!read_num("--ep", ep)) return "--ep is not an integer";
+    if (!read_num("--max-concurrent", max_concurrent)) return "--max-concurrent is not an integer";
+    if (!read_num("--mtp-k", mtp_k)) return "--mtp-k is not an integer";
+    if (!read_num("--dflash-k", dflash_k)) return "--dflash-k is not an integer";
+    if (!read_num("--dspark", dspark_k)) return "--dspark is not an integer";
+    if (const EmittedFlag* ppf = get("--pp")) {
+        if (!ppf->placeholder && ppf->value == "auto") pp_auto = true;
+        else if (!ppf->placeholder && !parse_int_val(ppf->value, pp)) return "--pp is neither N nor auto";
+    }
+    if (const EmittedFlag* ms = get("--max-seq")) {
+        if (!ms->placeholder && !parse_int_val(ms->value, max_seq)) return "--max-seq is not an integer";
+    }
+
+    if (const EmittedFlag* kv = get("--kv-quant")) {
+        if (!kv->placeholder) {
+            const std::string& v = kv->value;
+            if (qwen3_hybrid_type) {
+                if (v != "int8" && v != "bf16") return "--kv-quant " + v + " rejected on Qwen3 hybrid";
+            } else if (llama_dense_type) {
+                if (v != "int8" && v != "bf16") return "--kv-quant " + v + " rejected on Llama/Qwen3 dense";
+            } else if (muse_glimmer_type) {
+                if (v != "int4" && v != "bf16") return "--kv-quant " + v + " rejected on Muse Glimmer";
+            } else if (v != "bf16" && !qwen4_moe_type) {
+                return "--kv-quant " + v + " rejected on model_type=" + mt;
+            }
+        }
+    }
+    if (has("--max-seq")) {
+        if (max_seq <= 0) return "--max-seq must be > 0";
+        if (mt == "lfm3" && max_seq > 262144) return "LFM3 --max-seq must be <= 262144";
+        if ((mt == "nemotron_h" || mt == "nemotron_h_cascade3") && m.max_position_embeddings > 0 &&
+            max_seq > m.max_position_embeddings)
+            return "nemotron_h --max-seq exceeds max_position_embeddings";
+    }
+    if (const EmittedFlag* hg = get("--moe-host-gb")) {
+        if (!hg->placeholder) {
+            const bool allowed = (qwen4_moe_type && mt != "gemma4") || dsv41_type || glm5_type ||
+                                 nemochonk_type || hy41_type;
+            if (!allowed) return "--moe-host-gb rejected on model_type=" + mt;
+            if (qwen4_moe_type) {
+                const EmittedFlag* slots = get("--moe-cache-slots");
+                if (!slots || (!slots->placeholder && slots->value == "off"))
+                    return "Qwen4 --moe-host-gb needs --moe-cache-slots";
+            }
+        }
+    }
+    if (has("--moe-cache-slots")) {
+        if (!qwen4_moe_type) return "--moe-cache-slots rejected on model_type=" + mt;
+        if (tp > 1) return "--moe-cache-slots supports --tp 1 only";
+    }
+    if (const EmittedFlag* cc = get("--moe-cpu-cold")) {
+        if (!cc->placeholder && cc->value != "auto" && cc->value != "on" && cc->value != "off")
+            return "--moe-cpu-cold must be auto|on|off";
+    }
+    if (tp > 1) {
+        const bool allowed = qwen4_moe_type || muse_glimmer_type || nemochonk_type || qwen3_hybrid_type;
+        if (!allowed) return "--tp > 1 rejected on model_type=" + mt;
+        if ((muse_glimmer_type || nemochonk_type) && tp > 2) return "--tp > 2 rejected on " + mt;
+    }
+    if (has("--tp-collective-dtype")) {
+        if (!qwen4_full_type) return "--tp-collective-dtype is Qwen4 only";
+        if (tp <= 1) return "--tp-collective-dtype needs --tp > 1";
+    }
+    if (ep > 1) {
+        const bool allowed = (qwen4_moe_type && !qwen4_dense_type) || dsv41_type || glm5_type || nemochonk_type;
+        if (!allowed) return "--ep > 1 rejected on model_type=" + mt;
+        if (qwen4_moe_type && max_concurrent > 1) return "Qwen4 --ep 2 supports --max-concurrent 1 only";
+        if (qwen4_moe_type && has("--moe-cache-slots")) return "Qwen4 --ep 2 excludes --moe-cache-slots";
+        if (tp > 1) return "--ep cannot combine with --tp > 1";
+        if (pp_auto || pp > 1) return "--ep cannot combine with --pp";
+    }
+    if (pp_auto && tp > 1) return "--pp auto cannot combine with --tp > 1";
+    if (pp > 1 && tp > 1) return "--pp > 1 cannot combine with --tp > 1";
+    if (pp_auto && ep > 1) return "--pp auto cannot combine with --ep > 1";
+    if (max_concurrent > 1) {
+        const bool allowed = qwen4_full_type || dense_batch_model || muse_glimmer_type ||
+                             nemochonk_type || dsv41_type || mt == "nemotron_h";
+        if (!allowed) return "--max-concurrent > 1 rejected on model_type=" + mt;
+        if (max_concurrent > 32) return "--max-concurrent must be <= 32";
+        if (muse_glimmer_type && (pp_auto || pp > 1)) return "Muse batching cannot combine with --pp";
+        if (dsv41_type && (pp > 1 || pp_auto || ep > 1 || (has("--dspark") && dspark_k > 0)))
+            return "deepseek_v41 --max-concurrent > 1 requires single GPU and no --dspark";
+        if (max_concurrent > 8 && has("--moe-cache-slots"))
+            return "--max-concurrent > 8 cannot combine with --moe-cache-slots";
+    }
+    if (const EmittedFlag* slice = get("--prefill-layer-slice")) {
+        long long n = 0;
+        if (!slice->placeholder && !parse_int_val(slice->value, n)) return "--prefill-layer-slice is not an integer";
+        if (n != 0) {
+            if (!qwen4_full_type) return "--prefill-layer-slice is Qwen4 only";
+            if (pp > 1 || pp_auto) return "--prefill-layer-slice cannot combine with --pp";
+            if (tp > 1) return "--prefill-layer-slice requires --tp 1";
+        }
+    }
+    if (const EmittedFlag* chunk = get("--prefill-chunk")) {
+        long long n = 0;
+        if (!chunk->placeholder && !parse_int_val(chunk->value, n)) return "--prefill-chunk is not an integer";
+        if (n > 8192 && !(dsv41_type || glm5_type || nemochonk_type))
+            return "--prefill-chunk > 8192 rejected on model_type=" + mt;
+    }
+    if (has("--dflash")) {
+        const bool allowed = qwen4_full_type || gemma4_type || muse_glimmer_type ||
+                             mt == "nemotron_h" || mt == "lfm3";
+        if (!allowed) return "--dflash rejected on model_type=" + mt;
+    }
+    if (has("--dflash-k")) {
+        if (!has("--dflash")) return "--dflash-k needs --dflash";
+        if (dflash_k < 1 || dflash_k > 15) return "--dflash-k must be in 1..15";
+    }
+    if (has("--mtp-k")) {
+        if (mtp_k < 0 || mtp_k > 7) return "--mtp-k must be in 0..7";
+        if (mtp_k > 0) {
+            const bool allowed = qwen4_full_type || nemochonk_type || glm5_type || qwen3_hybrid_type || dsv41_type;
+            if (!allowed) return "--mtp-k rejected on model_type=" + mt;
+            if (muse_glimmer_type) return "Muse Glimmer rejects --mtp-k";
+        }
+    }
+    if (has("--dspark")) {
+        if (dspark_k < 0) return "--dspark must be >= 0";
+        const bool allowed = dsv41_type || mt == "inkling2_loop";
+        if (!allowed) return "--dspark is DeepSeek-V4.1 / Inkling-2-Mini only";
+        if (dsv41_type) {
+            if (dspark_k > 15) return "--dspark must be <= 15 on DeepSeek-V4.1";
+            if (dspark_k > 0 && !m.embedded_mtp) return "deepseek_v41 --dspark requires mtp.* DSpark weights";
+            if (dspark_k > 0 && max_concurrent > 1) return "deepseek_v41 --dspark cannot combine with --max-concurrent > 1";
+        } else if (dspark_k > 7) {
+            return "--dspark must be <= 7 on Inkling-2-Mini";
+        }
+    }
+    if (has("--mtp-weights")) {
+        if (!qwen4_moe_type && !qwen3_hybrid_type && !glm5_type)
+            return "--mtp-weights rejected on model_type=" + mt;
+    }
+    if (has("--moe-hot-profile")) {
+        if (!qwen4_moe_type && !dsv41_type && !glm5_type && !nemochonk_type && !hy41_type)
+            return "--moe-hot-profile rejected on model_type=" + mt;
+    }
+    if (const EmittedFlag* ng = get("--ngram-residency")) {
+        if (!ng->placeholder && ng->value != "auto" && ng->value != "ram" && ng->value != "nvme" && ng->value != "mmap")
+            return "--ngram-residency must be auto|ram|nvme|mmap";
+    }
+    if (has("--ngram-table")) {
+        if (!qwen4_moe_type) return "--ngram-table rejected on model_type=" + mt;
+    }
+    if (const EmittedFlag* ct = get("--compact-threshold")) {
+        if (!ct->placeholder) {
+            char* end = nullptr;
+            const double v = std::strtod(ct->value.c_str(), &end);
+            if (!end || *end != '\0' || !(v >= 0.0 && v <= 1.0))
+                return "--compact-threshold must be in [0, 1]";
+        }
+    }
+    if (const EmittedFlag* en = get("--engram-dir")) {
+        (void)en;
+        if (!dsv41_type && !glm5_type && !nemochonk_type && !hy41_type)
+            return "--engram-dir rejected on model_type=" + mt;
+    }
+    if (has("--prefix-cache-mb")) {
+        const EmittedFlag* pc = get("--prefix-cache-mb");
+        long long n = 0;
+        if (!pc->placeholder && (!parse_int_val(pc->value, n) || n < 0))
+            return "--prefix-cache-mb must be a non-negative integer";
+    }
+    return {};
+}
+
+void test_main_flag_contract_sweep() {
+    const std::vector<std::string> all_model_types = {
+        "qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text",
+        "qwen3_5", "qwen3_5_text", "qwen3_next", "qwen3_next_text",
+        "deepseek_v41", "deepseek_v41_text", "glm5_next", "glm5_next_text", "glm4", "glm5",
+        "nemochonk", "nemochonk_text", "mistral5", "mistral_large5",
+        "muse_glimmer", "muse_glimmer_text",
+        "gemma4", "gemma4_text", "gemma4_unified", "gemma4_unified_text",
+        "nemotron_h", "nemotron_h_cascade3", "lfm3", "hy_v4_flash", "hy_v4_flash_text",
+        "llama", "qwen3", "inkling2", "inkling2_loop", "unknown_new_arch",
+    };
+    const std::vector<std::pair<int, uint64_t>> rigs = {{1, 32}, {2, 32}, {2, 12}};
+    for (const auto& mt : all_model_types) {
+        for (const auto& [gpus, vram] : rigs) {
+            for (bool mtp : {false, true}) {
+                const Topology t = make_topology(gpus, vram, 64);
+                ModelProfile m = make_profile(mt);
+                m.moe = true;
+                m.embedded_mtp = mtp;
+                if (mt == "nemotron_h" || mt == "nemotron_h_cascade3") m.max_position_embeddings = 32768;
+                const Recommendation r = recommend(t, m, resolve_cpu_cold(CpuColdRequest::Off, t, m));
+                const auto tok = split_ws(r.command);
+                const bool base_ok = tok.size() >= 4 && tok[0] == "xe-serve" && tok[1] == "serve" &&
+                                     tok[2] == "--model" && tok[3] == "<model-dir>";
+                check(base_ok, mt + " sweep command prefix");
+                if (!base_ok) continue;
+                const std::string why = main_flag_rejection(m, tok, 4);
+                check(why.empty(), mt + " @" + std::to_string(gpus) + "x" + std::to_string(vram) +
+                                       " emits only main.cpp-valid flags: " + why + " :: " + r.command);
+                const auto plan = xe2::autoprofile::plan_from_recommendation(
+                    r, {"xe-serve", "serve", "--model", "/models/x"});
+                for (const auto& a : plan.applied_args) {
+                    check(!is_placeholder_token(a), mt + " autoprofile skips placeholder token " + a);
+                }
+                const std::string plan_why = main_flag_rejection(m, plan.applied_args, 0);
+                check(plan_why.empty(), mt + " @" + std::to_string(gpus) + "x" + std::to_string(vram) +
+                                            " autoprofile emits only main.cpp-valid flags: " + plan_why);
+            }
+        }
+    }
+
+    // Explicit review regressions:
+    {
+        const Topology t = make_topology(1, 32, 64);
+        for (const char* mt : {"qwen3_next", "qwen3_next_text"}) {
+            ModelProfile m = make_profile(mt);
+            const auto r = recommend(t, m, resolve_cpu_cold(CpuColdRequest::Off, t, m));
+            check(!has_token(split_ws(r.command), "--kv-quant"),
+                  std::string(mt) + " does not emit rejected --kv-quant int8");
+        }
+        ModelProfile m = make_profile("qwen4_moe_text");
+        const auto r = recommend(t, m, resolve_cpu_cold(CpuColdRequest::Off, t, m));
+        const auto tok = split_ws(r.command);
+        check(r.profile == "qwen4-32gb" && has_token_value(tok, "--max-concurrent", "4") &&
+                  has_token_value(tok, "--prefill-layer-slice", "2"),
+              "qwen4_moe_text keeps its tuned Qwen4 flags");
+        check(main_flag_rejection(m, tok, 4).empty(), "qwen4_moe_text flags are accepted by main.cpp");
+    }
+    {
+        const Topology t12 = make_topology(2, 12, 64);
+        ModelProfile m = make_profile("nemotron_h");
+        m.max_position_embeddings = 32768;
+        const auto r = recommend(t12, m, resolve_cpu_cold(CpuColdRequest::Off, t12, m));
+        const auto tok = split_ws(r.command);
+        check(has_token_value(tok, "--max-seq", "32768"),
+              "nemotron_h on 2x12 GB clamps --max-seq to max_position_embeddings (got " + r.command + ")");
+        check(main_flag_rejection(m, tok, 4).empty(), "nemotron_h clamped command is accepted");
+    }
+    {
+        const Topology t = make_topology(2, 32, 128);
+        ModelProfile m = make_profile("liam_fake");
+        const auto r = recommend(t, m, resolve_cpu_cold(CpuColdRequest::Off, t, m));
+        check(r.profile == "generic-failsafe" && r.command == "xe-serve serve --model <model-dir>",
+              "unknown sweep model_type stays generic-failsafe");
     }
 }
 
@@ -334,8 +700,10 @@ void test_malformed_sibling_preserves_valid_calls() {
                   "preserved tool call keeps its name/arguments");
         }
         check(contains(r.full_content, "before"), "content before the valid call is preserved");
-        check(contains(r.full_content, "[TOOL_CALLS]edit[ARGS]{\"path\":\"b.txt\""),
+        check(contains(r.full_content, "{\"path\":\"b.txt\""),
               "malformed sibling text is surfaced in content: " + r.full_content);
+        check(!contains(r.full_content, "[TOOL_CALLS]") && !contains(r.full_content, "[ARGS]"),
+              "malformed sibling content leaks no raw control tokens: " + r.full_content);
     }
     // Malformed closed JSON sibling after a valid call.
     {
@@ -344,6 +712,38 @@ void test_malformed_sibling_preserves_valid_calls() {
         const GenResult r = run_nemochonk_tool_turn(tok, output);
         check(!r.failed && r.tool_calls.size() == 1, "malformed closed sibling preserves the valid call");
         check(contains(r.full_content, "\"x\":}"), "malformed closed sibling text is surfaced: " + r.full_content);
+        check(!contains(r.full_content, "[TOOL_CALLS]") && !contains(r.full_content, "[ARGS]"),
+              "closed malformed sibling content leaks no raw control tokens: " + r.full_content);
+    }
+    // [valid1, bad, valid2] keeps BOTH valid siblings across closed and truncated malformed calls.
+    {
+        const std::string output =
+            "[TOOL_CALLS]edit[ARGS]{\"path\":\"a.txt\"}"
+            "[TOOL_CALLS]edit[ARGS]{\"path\":\"b.txt\",\"x\":}"
+            "[TOOL_CALLS]edit[ARGS]{\"path\":\"c.txt\"}";
+        const GenResult r = run_nemochonk_tool_turn(tok, output);
+        check(!r.failed && r.error_code.empty(), "triple with closed malformed middle recovers");
+        check(r.tool_calls.size() == 2, "triple preserves BOTH valid siblings (got " +
+                                              std::to_string(r.tool_calls.size()) + ")");
+        if (r.tool_calls.size() == 2) {
+            check(contains(r.tool_calls[0].arguments_json, "a.txt") &&
+                      contains(r.tool_calls[1].arguments_json, "c.txt"),
+                  "triple preserves valid1 and valid2 arguments");
+        }
+    }
+    {
+        const std::string output =
+            "[TOOL_CALLS]edit[ARGS]{\"path\":\"a.txt\"}"
+            "[TOOL_CALLS]edit[ARGS]{\"path\":\"b.txt\""
+            "[TOOL_CALLS]edit[ARGS]{\"path\":\"c.txt\"}";
+        const GenResult r = run_nemochonk_tool_turn(tok, output);
+        check(!r.failed && r.error_code.empty(), "triple with truncated malformed middle recovers");
+        check(r.tool_calls.size() == 2, "truncated-middle triple preserves BOTH valid siblings");
+        if (r.tool_calls.size() == 2) {
+            check(contains(r.tool_calls[0].arguments_json, "a.txt") &&
+                      contains(r.tool_calls[1].arguments_json, "c.txt"),
+                  "truncated-middle triple preserves valid1 and valid2 arguments");
+        }
     }
     // Zero valid calls + unrecoverable corruption stays fail-closed (no body leak).
     {
@@ -369,6 +769,45 @@ void test_malformed_sibling_preserves_valid_calls() {
               "parser keeps malformed call text for recovery");
         check(out.calls.size() == 1 && out.calls[0].name == "edit" && contains(out.calls[0].arguments_json, "a.txt"),
               "parser keeps the valid sibling call");
+        check(contains(parser.invalid_call_text(), "b.txt"),
+              "parser retains the malformed sibling body for recovery");
+    }
+    // Parser-level [valid1, closed-bad, valid2] keeps both valid calls.
+    {
+        const std::unordered_map<std::string, ToolParamSchema> schemas{{"edit", {}}};
+        ToolCallStreamParser parser(schemas, ToolFormat::MistralV15);
+        const std::string input =
+            "[TOOL_CALLS]edit[ARGS]{\"path\":\"a.txt\"}"
+            "[TOOL_CALLS]edit[ARGS]{\"path\":\"b.txt\",\"x\":}"
+            "[TOOL_CALLS]edit[ARGS]{\"path\":\"c.txt\"}";
+        auto out = parser.push(input);
+        auto tail = parser.finish();
+        out.calls.insert(out.calls.end(), tail.calls.begin(), tail.calls.end());
+        check(parser.invalid_call() && out.calls.size() == 2,
+              "parser preserves both valid siblings around malformed middle");
+    }
+    // Partial opener cut by a stop sequence must not duplicate [TOOL_CALLS] or leak raw tokens.
+    {
+        const std::unordered_map<std::string, ToolParamSchema> schemas{{"edit", {}}};
+        ToolCallStreamParser parser(schemas, ToolFormat::MistralV15);
+        const int open_id = 42;
+        parser.use_control_token_ids(open_id, -1);
+        const std::string body = "edit[ARGS]{\"path\":\"a.txt\"}";
+        const std::string full = "[TOOL_CALLS]" + body;
+        parser.note_visible_token(open_id, "[TOOL_CALLS]");
+        parser.note_visible_token(-1, body);
+        auto first = parser.push(full);
+        check(first.calls.size() == 1, "partial-opener fixture parses the first valid call");
+        // Stop sequence cuts the next control opener after "[TOOL_".
+        parser.note_visible_token(open_id, "[TOOL_CALLS]");
+        auto partial = parser.push("[TOOL_");
+        check(partial.content.empty() && partial.calls.empty(), "cut opener prefix is held, not emitted");
+        auto fin = parser.finish();
+        check(fin.content.empty(), "stop-cut partial opener is not surfaced as content: " + fin.content);
+        check(parser.invalid_call_text().empty() && !parser.invalid_call(),
+              "stop-cut partial opener does not latch an invalid call");
+        check(!contains(parser.invalid_call_text(), "[TOOL_CALLS][TOOL_"),
+              "stop-cut opener prefix is never duplicated with [TOOL_CALLS]");
     }
 }
 
@@ -390,7 +829,7 @@ struct CapEngine {
 
 struct PingPongRt {
     using Kernel = const char*;
-    int active_cl_ = 2; // graph recording: legacy apply() must refuse this state
+    int active_cl_ = 1; // immediate command list; recording (active_cl_ != cmdlist_) must be refused
     int cmdlist_ = 1;
     int launches = 0;
     int alloc_count = 0;
@@ -423,13 +862,57 @@ struct FilterEngine {
     struct { int size = 1; } shard_;
     std::vector<void*> peers_;
     bool softcap = false;
+    bool throw_read = false;
     bool exl3_deferred_softcap() const noexcept { return softcap; }
     void read_topk_logits(int, int K, float* out_v, int* out_i) {
+        if (throw_read) throw std::runtime_error("injected readback failure");
         for (int k = 0; k < K; ++k) { out_v[k] = -std::numeric_limits<float>::infinity(); out_i[k] = 0; }
         out_v[0] = 42.0f;
         out_i[0] = 3;
     }
     void read_all_logits(float* dst, int) { std::memcpy(dst, logits, sizeof(logits)); }
+};
+
+// Minimal engine that exposes tp_size_ > 1 without the required TP membership fields.
+struct MissingTpMembersEngine {
+    int l0_ = 0;
+    float logits[8]{1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f};
+    void* d_logits_ = logits;
+    int tp_size_ = 2;
+};
+
+// Filter mock whose launch_slot() fails after prepare_upload_slot() marks the slot pending.
+struct FailingLaunchFilter {
+    struct PreparedSlot { int slot = 0; };
+    bool pending[2] = {false, false};
+    bool fail_launch = true;
+    int prepares = 0;
+    int launches = 0;
+    int releases = 0;
+    bool available() const noexcept { return true; }
+    int pick_upload_slot() noexcept {
+        if (!pending[0]) return 0;
+        if (!pending[1]) return 1;
+        return -1;
+    }
+    bool prepare_upload_slot(int slot, const GpuLogitFilterPlan&, GrammarGpuMaskView, PreparedSlot& out) {
+        const int s = slot & 1;
+        if (pending[s]) return false;
+        pending[s] = true;
+        out.slot = s;
+        ++prepares;
+        return true;
+    }
+    bool launch_slot(void*, int, int, const PreparedSlot&) {
+        ++launches;
+        return !fail_launch;
+    }
+    void after_sync_slot(int slot) {
+        if (pending[slot & 1]) {
+            pending[slot & 1] = false;
+            ++releases;
+        }
+    }
 };
 
 void test_gpu_filter_capability_and_double_buffer() {
@@ -464,7 +947,14 @@ void test_gpu_filter_capability_and_double_buffer() {
     eng.vocab_local_ = 8;
     eng.tp_size_ = 1;
 
-    // Double-buffer bookkeeping and try_sample using the prepare/launch path during graph recording.
+    // TP > 1 fails closed unless tp_rank_, vocab_local_ and cfg_.vocab_size are all provable.
+    {
+        MissingTpMembersEngine bad;
+        check(!engine_can_gpu_filter_logits(bad, sp, true),
+              "tp>1 without tp_rank_/vocab_local_/cfg_ fails closed");
+    }
+
+    // Double-buffer bookkeeping and try_sample on an immediate command list.
     {
         FilterEngine e;
         GpuLogitFilterDevice<PingPongRt, int> dev(e.l0_, 1, 2, 8);
@@ -477,7 +967,7 @@ void test_gpu_filter_capability_and_double_buffer() {
         std::vector<float> host;
         int fb = 0, tok = -1;
         check(try_sample_gpu_filtered_row(e, &dev, plan, 8, sp, sampler, nullptr, eos, host, fb, tok),
-              "try_sample works through the double-buffered path under graph recording");
+              "try_sample works through the double-buffered path on the immediate command list");
         check(tok == 3, "try_sample returned the engine top token");
         check(!dev.slot_pending(0) && !dev.slot_pending(1), "slot cleared after readback");
         check(e.l0_.h2d_dsts.size() == 1 && e.l0_.h2d_dsts[0] == e.l0_.device_allocs[0],
@@ -487,6 +977,32 @@ void test_gpu_filter_capability_and_double_buffer() {
         check(e.l0_.h2d_dsts.size() == 2 && e.l0_.h2d_dsts[1] == static_cast<std::byte*>(e.l0_.device_allocs[0]) + stride,
               "second upload ping-ponged to slot 1");
         check(!dev.slot_pending(0) && !dev.slot_pending(1), "second slot cleared after readback");
+
+        // Recorded command-list mode must be rejected before uploading host staging slots.
+        e.l0_.active_cl_ = 2; // != cmdlist_ (graph recording)
+        const size_t h2d_before = e.l0_.h2d_dsts.size();
+        tok = -1;
+        check(!try_sample_gpu_filtered_row(e, &dev, plan, 8, sp, sampler, nullptr, eos, host, fb, tok),
+              "try_sample refuses active_cl_ != cmdlist_ (recorded command list)");
+        check(e.l0_.h2d_dsts.size() == h2d_before && !dev.slot_pending(0) && !dev.slot_pending(1),
+              "rejected recorded-list call does not upload or leak slots");
+        e.l0_.active_cl_ = e.l0_.cmdlist_;
+
+        // Readback exception must release the pending slot via the RAII guard.
+        e.throw_read = true;
+        bool threw = false;
+        try {
+            try_sample_gpu_filtered_row(e, &dev, plan, 8, sp, sampler, nullptr, eos, host, fb, tok);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, "readback exception propagates");
+        check(!dev.slot_pending(0) && !dev.slot_pending(1),
+              "readback exception releases the pending upload slot");
+        e.throw_read = false;
+        check(try_sample_gpu_filtered_row(e, &dev, plan, 8, sp, sampler, nullptr, eos, host, fb, tok) && tok == 3,
+              "subsequent sample succeeds after a readback exception");
+
         // Direct slot bookkeeping: slot 0 and 1 can both be pending, duplicate slot 0 refused.
         GpuLogitFilterDevice<PingPongRt, int>::PreparedSlot ps0{}, ps1{};
         check(dev.prepare_upload_slot(0, plan, {}, ps0) && dev.slot_pending(0), "prepare slot 0");
@@ -499,6 +1015,91 @@ void test_gpu_filter_capability_and_double_buffer() {
         dev.after_sync_all();
         check(!dev.slot_pending(0) && !dev.slot_pending(1), "after_sync_all clears both slots");
     }
+
+    // launch_slot() failure after prepare_upload_slot() must release pending_[slot].
+    {
+        FilterEngine e;
+        GpuLogitFilterPlan plan(sp, 8);
+        Sampler sampler(sp, {});
+        std::set<int> eos;
+        std::vector<float> host;
+        int fb = 0, tok = -1;
+        FailingLaunchFilter filter;
+        check(!try_sample_gpu_filtered_row(e, &filter, plan, 8, sp, sampler, nullptr, eos, host, fb, tok),
+              "launch_slot failure falls back");
+        check(filter.releases == 1 && !filter.pending[0] && !filter.pending[1],
+              "launch_slot failure releases the pending slot");
+        filter.fail_launch = false;
+        check(try_sample_gpu_filtered_row(e, &filter, plan, 8, sp, sampler, nullptr, eos, host, fb, tok) && tok == 3,
+              "subsequent call succeeds after launch_slot failure released the slot");
+        check(!filter.pending[0] && !filter.pending[1],
+              "successful call also releases its slot");
+    }
+}
+
+// ---- Windows URL allowlist and env-block helpers ----------------------------------------------------
+
+void test_platform_process_helpers() {
+    check(xe_is_safe_http_url("http://example.com"), "http URL allowed");
+    check(xe_is_safe_http_url("https://example.com/path?q=1#frag"), "https URL allowed");
+    check(xe_is_safe_http_url("http://localhost:8000/"), "localhost URL allowed");
+    check(!xe_is_safe_http_url(""), "empty URL rejected");
+    check(!xe_is_safe_http_url("http://"), "scheme without host rejected");
+    check(!xe_is_safe_http_url("https://"), "https scheme without host rejected");
+    check(!xe_is_safe_http_url("file:///etc/passwd"), "file:// rejected");
+    check(!xe_is_safe_http_url("ms-msdt:/id"), "ms-msdt: rejected");
+    check(!xe_is_safe_http_url("javascript:alert(1)"), "javascript: rejected");
+    check(!xe_is_safe_http_url("ftp://example.com"), "ftp rejected");
+    check(!xe_is_safe_http_url("HTTP://example.com"), "uppercase scheme rejected");
+    check(!xe_is_safe_http_url("http://example.com/a b"), "whitespace rejected");
+    check(!xe_is_safe_http_url("http://example.com/\nX"), "newline rejected");
+    check(!xe_is_safe_http_url("http://example.com/\x01"), "control char rejected");
+    check(!xe_is_safe_http_url("http://example.com/\x7f"), "DEL rejected");
+    check(!xe_is_safe_http_url("http://example.com/\"x"), "double quote rejected");
+    check(!xe_is_safe_http_url("http://example.com/'x"), "single quote rejected");
+    check(!xe_is_safe_http_url("http://example.com\\evil"), "backslash rejected");
+    check(!xe_is_safe_http_url("http:///path"), "empty authority rejected");
+    check(!xe_open_url("file:///etc/passwd"), "xe_open_url rejects file://");
+    check(!xe_open_url("ms-msdt:/id"), "xe_open_url rejects ms-msdt:");
+
+    {
+        const std::vector<std::pair<std::string, std::string>> base = {
+            {"Path", "C:\\old"}, {"HOME", "/h"}, {"Zed", "1"}};
+        const std::vector<std::pair<std::string, std::string>> over = {
+            {"PATH", "C:\\new"}, {"XE_SERVE_API_KEY", "secret"}, {"home", "/new"}};
+        const std::string block = xe_win_merge_env_block(base, over);
+        check(block.size() >= 2 && block[block.size() - 1] == '\0' && block[block.size() - 2] == '\0',
+              "env block is double-null terminated");
+        std::vector<std::string> entries;
+        for (size_t pos = 0; pos < block.size();) {
+            const size_t end = block.find('\0', pos);
+            if (end == std::string::npos || end == pos) break;
+            entries.push_back(block.substr(pos, end - pos));
+            pos = end + 1;
+        }
+        check(entries.size() == 4, "env block deduplicated case-insensitive keys (got " +
+                                      std::to_string(entries.size()) + ")");
+        if (entries.size() == 4) {
+            check(entries[0] == "HOME=/new", "env block sorted first HOME override");
+            check(entries[1] == "Path=C:\\new", "env block Path override deduplicated case-insensitively");
+            check(entries[2] == "XE_SERVE_API_KEY=secret", "env block sorted XE_SERVE_API_KEY");
+            check(entries[3] == "Zed=1", "env block sorted last");
+        }
+    }
+    {
+        const std::string empty = xe_win_merge_env_block({}, {});
+        check(empty.size() == 2 && empty[0] == '\0' && empty[1] == '\0',
+              "empty env block is double-null terminated");
+        const std::string dup = xe_win_merge_env_block({{"Foo", "1"}, {"FOO", "2"}}, {});
+        std::vector<std::string> entries;
+        for (size_t pos = 0; pos < dup.size();) {
+            const size_t end = dup.find('\0', pos);
+            if (end == std::string::npos || end == pos) break;
+            entries.push_back(dup.substr(pos, end - pos));
+            pos = end + 1;
+        }
+        check(entries.size() == 1 && entries[0] == "Foo=2", "duplicate base env keys collapse case-insensitively");
+    }
 }
 
 }  // namespace
@@ -506,8 +1107,10 @@ void test_gpu_filter_capability_and_double_buffer() {
 int main() {
     test_family_engine_mapping();
     test_zero_flag_recommendations();
+    test_main_flag_contract_sweep();
     test_malformed_sibling_preserves_valid_calls();
     test_gpu_filter_capability_and_double_buffer();
+    test_platform_process_helpers();
     std::printf("test_zero_flag_autotune_and_tools_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -5,6 +5,7 @@
 // Engine-family-aware zero-flag launch recommendations (included by hardware_policy.hpp).
 
 #include "hardware_policy.hpp"
+#include "tokenizer.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -138,8 +139,23 @@ inline Recommendation recommend(const Topology& t, const ModelProfile& m, const 
     const uint64_t vram = is_igpu ? ram_gib : gib(t.gpu.vram_bytes);
     const int gpus = is_igpu ? 1 : std::max(1, t.gpu.count);
     const Engine eng = engine_from_model_type(m.model_type);
+    const std::string canon_type = canonical_model_family(m.model_type);
+    const std::string fmt_label = m.format == ModelFormat::Unknown ? std::string("checkpoint format")
+                                                                    : std::string(model_format_name(m.format));
     std::string cc;
     if (cold.requested != CpuColdRequest::Off && cold.enabled) cc = " --moe-cpu-cold on";
+
+    // Generic glm* aliases are not the GLM-5.3-Flash engine that main.cpp validates; never
+    // auto-inject family flags for an unrecognized GLM variant.
+    if (eng == Engine::GlmFlash && canon_type != "glm5_next") {
+        r.profile = "generic-failsafe";
+        r.model = m.model_type.empty() ? std::string("unknown model_type") : m.model_type;
+        r.quant = fmt_label;
+        r.command = "xe-serve serve --model <model-dir>";
+        r.notes.push_back("Unrecognized GLM model_type '" + (m.model_type.empty() ? std::string("<empty>") : m.model_type) +
+                          "': no auto-tuned flags are injected; pass engine flags explicitly.");
+        return r;
+    }
 
     if (eng == Engine::MuseGlimmer) {
         const uint64_t total_vram = vram * static_cast<uint64_t>(gpus);
@@ -261,7 +277,11 @@ inline Recommendation recommend(const Topology& t, const ModelProfile& m, const 
         if (eng == Engine::DeepSeekV41) cmd += " --engram-dir <engram-dir>";
         if (gpus > 1) cmd += " --pp auto --devices all";
         cmd += " --moe-host-gb " + host_cache_gb(t.mem);
-        if (eng == Engine::DeepSeekV41) cmd += std::string(" --max-seq ") + (gpus > 1 ? "131072" : "65536") + " --dspark 5 --compact-threshold 0.85";
+        if (eng == Engine::DeepSeekV41) {
+            cmd += std::string(" --max-seq ") + (gpus > 1 ? "131072" : "65536");
+            if (m.embedded_mtp) cmd += " --dspark 5";
+            cmd += " --compact-threshold 0.85";
+        }
         r.command = cmd;
         if (t.storage.kind == StorageKind::Nvme && t.storage.nvme_gen == 3) r.notes.push_back("NVMe Gen3 reads about 2.4 GB/s; Gen4 reads about 6.5 GB/s. Keep more experts in RAM or move the models to a Gen4 drive.");
         if (t.storage.kind == StorageKind::Ssd || t.storage.kind == StorageKind::Hdd) r.notes.push_back("Cold experts stream from the models directory; SATA and HDD are several times slower than NVMe.");
@@ -269,15 +289,20 @@ inline Recommendation recommend(const Topology& t, const ModelProfile& m, const 
         return r;
     }
 
-    const auto conservative_max_seq = [&]() -> int {
-        const uint64_t total_vram = vram * static_cast<uint64_t>(gpus);
-        if (total_vram >= 24) return 131072;
-        if (total_vram >= 12) return 65536;
+    const auto conservative_max_seq = [](uint64_t vram_budget_gib) -> int {
+        if (vram_budget_gib >= 24) return 131072;
+        if (vram_budget_gib >= 12) return 65536;
         return 32768;
     };
-    const std::string fmt_label = m.format == ModelFormat::Unknown ? std::string("checkpoint format")
-                                                                    : std::string(model_format_name(m.format));
-    const std::string max_seq_flag = " --max-seq " + std::to_string(conservative_max_seq());
+    const auto clamp_max_seq = [&](int seq) -> int {
+        if (m.max_position_embeddings > 0 && seq > m.max_position_embeddings) return m.max_position_embeddings;
+        return seq;
+    };
+    const std::string max_seq_flag =
+        " --max-seq " + std::to_string(clamp_max_seq(conservative_max_seq(vram * static_cast<uint64_t>(gpus))));
+    // NemotronH / LFM3 / Hy4.1 run on a single GPU: size their context from one card's VRAM.
+    const std::string single_gpu_max_seq_flag =
+        " --max-seq " + std::to_string(clamp_max_seq(conservative_max_seq(vram)));
 
     // Families without a tuned VRAM matrix still get safe, engine-compatible zero-flag defaults:
     // only flags the target engine's fail-closed validator accepts for that family.
@@ -293,8 +318,13 @@ inline Recommendation recommend(const Topology& t, const ModelProfile& m, const 
         r.profile = "qwen3-hybrid-default";
         r.model = "Qwen3.5/3.8 Hybrid";
         r.quant = fmt_label;
-        r.command = "xe-serve serve --model <model-dir> --kv-quant int8" + max_seq_flag;
-        r.notes.push_back("Qwen3.5/3.8 hybrid accepts BF16 or INT8 KV only; no --mtp-k, --prefill-layer-slice, --moe-cache-slots or --dflash flags are injected.");
+        const bool kv_int8_ok = (canon_type == "qwen3_5" || canon_type == "qwen3_5_text");
+        r.command = std::string("xe-serve serve --model <model-dir>") +
+                    (kv_int8_ok ? " --kv-quant int8" : "") + max_seq_flag;
+        if (kv_int8_ok)
+            r.notes.push_back("Qwen3.5/3.8 hybrid accepts BF16 or INT8 KV only; no --mtp-k, --prefill-layer-slice, --moe-cache-slots or --dflash flags are injected.");
+        else
+            r.notes.push_back("This hybrid alias is not mapped to the Qwen3.5/3.8 KV-int8 validator; BF16 KV stays the safe default and no engine-specific flags are injected.");
         return r;
     }
     if (eng == Engine::LlamaDense) {
@@ -317,7 +347,7 @@ inline Recommendation recommend(const Topology& t, const ModelProfile& m, const 
         r.profile = "nemotron-h-default";
         r.model = "NemotronH";
         r.quant = fmt_label;
-        r.command = "xe-serve serve --model <model-dir>" + max_seq_flag;
+        r.command = "xe-serve serve --model <model-dir>" + single_gpu_max_seq_flag;
         r.notes.push_back("NemotronH uses BF16 KV on one GPU; no --kv-quant, --tp, --pp, --mtp-k, --max-concurrent or --prefill-layer-slice flags are injected.");
         return r;
     }
@@ -325,7 +355,7 @@ inline Recommendation recommend(const Topology& t, const ModelProfile& m, const 
         r.profile = "lfm3-single-gpu";
         r.model = "LFM3";
         r.quant = fmt_label;
-        r.command = "xe-serve serve --model <model-dir>" + max_seq_flag;
+        r.command = "xe-serve serve --model <model-dir>" + single_gpu_max_seq_flag;
         r.notes.push_back("LFM3 is a single-GPU C1 BF16 engine: no --kv-quant, --max-concurrent, --mtp-k, --prefill-layer-slice, --tp or --pp flags are injected.");
         return r;
     }
@@ -333,7 +363,7 @@ inline Recommendation recommend(const Topology& t, const ModelProfile& m, const 
         r.profile = "hy41-default";
         r.model = "Hy4.1-Flash";
         r.quant = fmt_label;
-        r.command = "xe-serve serve --model <model-dir>" + max_seq_flag;
+        r.command = "xe-serve serve --model <model-dir>" + single_gpu_max_seq_flag;
         r.notes.push_back("Hy4.1-flash uses BF16 KV with batch 1: no --kv-quant, --max-concurrent, --mtp-k or --prefill-layer-slice flags are injected.");
         return r;
     }

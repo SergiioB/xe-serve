@@ -1144,7 +1144,9 @@ public:
 
     ToolParseOut push(const std::string& text) {
         ToolParseOut out;
-        if (text.empty() || invalid_call_) return out;
+        // A leading malformed Mistral call stays fail-closed; once a valid call has been parsed,
+        // malformed siblings are recovered instead of latching and dropping later calls.
+        if (text.empty() || (invalid_call_ && next_index_ == 0)) return out;
         if (format_ == ToolFormat::MuseAtem) {
             auto mo = muse_parser_->push(text);
             out.content = std::move(mo.content);
@@ -1590,6 +1592,52 @@ private:
         return std::string::npos;
     }
 
+    // Non-consuming lookahead for the next opener inside the current hold buffer.
+    size_t peek_mistral_opener(size_t min_pos, size_t max_pos = std::string::npos) const {
+        if (open_id_ >= 0) {
+            const size_t base = received_bytes_ - hold_.size();
+            const std::string_view text(hold_);
+            for (size_t i = next_control_; i < control_ends_.size(); ++i) {
+                const size_t end = control_ends_[i];
+                if (end > received_bytes_) break;
+                if (end < base + open_.size()) continue;
+                if (text.substr(0, end - base).ends_with(open_)) {
+                    const size_t pos = end - base - open_.size();
+                    if (pos < min_pos) continue;
+                    if (max_pos != std::string::npos && pos >= max_pos) break;
+                    return pos;
+                }
+            }
+            return std::string::npos;
+        }
+        const size_t pos = hold_.find(open_, min_pos);
+        if (pos == std::string::npos) return pos;
+        if (max_pos != std::string::npos && pos >= max_pos) return std::string::npos;
+        return pos;
+    }
+
+    void record_invalid_mistral(size_t raw_len) {
+        if (raw_len == std::string::npos || raw_len > hold_.size()) raw_len = hold_.size();
+        invalid_call_text_ += open_ + hold_.substr(0, raw_len);
+        invalid_call_ = true;
+    }
+
+    // Discard the malformed in-flight call before NEXT_POS and start a fresh call at the
+    // next opener so a later valid sibling is never swallowed. Returns false when the
+    // malformed call leads the turn (fail-closed, no valid sibling to preserve).
+    bool resume_mistral_call_at(size_t next_pos) {
+        record_invalid_mistral(next_pos);
+        if (next_index_ == 0) {
+            hold_.clear();
+            in_call_ = false;
+            return false;
+        }
+        if (open_id_ >= 0) (void)find_control(open_, next_pos);
+        hold_.erase(0, next_pos + open_.size());
+        in_call_ = true;
+        return true;
+    }
+
     void push_mistral_v15(ToolParseOut& out) {
         const std::string_view kCalls = open_;
         static constexpr std::string_view kArgs = "[ARGS]";
@@ -1615,10 +1663,30 @@ private:
                 break;
             }
             size_t args_pos = hold_.find(kArgs);
-            if (args_pos == std::string::npos) break;
+            if (args_pos == std::string::npos) {
+                const size_t next_open = peek_mistral_opener(0);
+                if (next_open != std::string::npos) {
+                    if (!resume_mistral_call_at(next_open)) return;
+                    continue;
+                }
+                break;
+            }
+            const size_t early_open = peek_mistral_opener(0, args_pos);
+            if (early_open != std::string::npos) {
+                if (!resume_mistral_call_at(early_open)) return;
+                continue;
+            }
             size_t json_start = args_pos + kArgs.size();
             size_t json_end = find_complete_json_object_end(hold_, json_start);
-            if (json_end == std::string::npos) break;
+            if (json_end == std::string::npos) {
+                const size_t next_open = peek_mistral_opener(json_start);
+                if (next_open != std::string::npos) {
+                    if (!resume_mistral_call_at(next_open)) return;
+                    continue;
+                }
+                break;
+            }
+            const size_t inside_open = peek_mistral_opener(json_start, json_end);
             std::string name_raw = ascii_trim(hold_.substr(0, args_pos));
             // A second opener cannot supply a missing [ARGS] for the first call, even
             // if it would otherwise be consumed as part of an optional call ID.
@@ -1642,18 +1710,20 @@ private:
                 tc.name = std::move(name_raw);
                 tc.arguments_json = json_stringify_ordered(parsed);
                 out.calls.push_back(std::move(tc));
-            } else {
-                if (invalid_call_text_.empty()) {
-                    const size_t raw_len = json_end == std::string::npos ? hold_.size() : std::min(hold_.size(), json_end);
-                    invalid_call_text_ = std::string(kCalls) + hold_.substr(0, raw_len);
-                }
-                invalid_call_ = true;
-                hold_.clear();
+                hold_.erase(0, json_end);
                 in_call_ = false;
-                return;
+                continue;
             }
+            if (inside_open != std::string::npos) {
+                // The candidate merged a truncated call with the next valid call. Resync there.
+                if (!resume_mistral_call_at(inside_open)) return;
+                continue;
+            }
+            record_invalid_mistral(json_end);
             hold_.erase(0, json_end);
             in_call_ = false;
+            if (next_index_ == 0) { hold_.clear(); return; }
+            continue;
         }
     }
 
@@ -1663,10 +1733,12 @@ private:
         const bool cut_opener = next_control_ < control_ends_.size() &&
                                 control_ends_[next_control_] > received_bytes_ &&
                                 control_ends_[next_control_] - received_bytes_ < open_.size();
-        if (in_call_ || cut_opener) {
+        if (in_call_) {
             // Once the control token opens a call, its body is never assistant prose.
-            if (invalid_call_text_.empty()) invalid_call_text_ = open_ + hold_;
-            invalid_call_ = true;
+            record_invalid_mistral(hold_.size());
+        } else if (cut_opener) {
+            // A stop sequence cut the next opener mid-control-token: drop the partial prefix
+            // instead of surfacing raw [TOOL_CALLS]/[ARGS] control tokens or duplicating open_.
         } else if (!hold_.empty() && !(next_index_ > 0 && is_all_ascii_ws(hold_))) {
             out.content += hold_;
         }
@@ -3220,14 +3292,15 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
             r.error = "Model produced a malformed or incomplete tool call.";
         }
     } else if (!r.client_disconnected) {
-        if (tool_parser.invalid_call()) {
-            // A malformed sibling call never wipes already-parsed valid calls: surface its raw
-            // text in assistant content instead of failing the whole turn closed.
-            if (tool_format == ToolFormat::MistralV15 && !mistral_following_text.empty()) {
-                mistral_following_text.back() += tool_parser.invalid_call_text();
-            } else if (!tool_parser.invalid_call_text().empty()) {
-                emit_delta(ReasoningDelta{"", tool_parser.invalid_call_text()});
+        if (tool_parser.invalid_call() && !mistral_following_text.empty()) {
+            // A malformed Mistral sibling never wipes already-parsed valid calls. Surface its
+            // fragment in assistant content without raw [TOOL_CALLS]/[ARGS]/[CALL_ID] control tags.
+            std::string recovered = tool_parser.invalid_call_text();
+            for (const char* tag : {"[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"}) {
+                const size_t tlen = std::strlen(tag);
+                for (size_t p; (p = recovered.find(tag)) != std::string::npos;) recovered.erase(p, tlen);
             }
+            mistral_following_text.back() += recovered;
         }
         for (size_t i = 0; i < mistral_following_text.size(); ++i) {
             if (sink.on_tool_call && !sink.on_tool_call(r.tool_calls[i])) {

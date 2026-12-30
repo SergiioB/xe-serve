@@ -363,6 +363,7 @@ struct ModelProfile {
     uint64_t routed_expert_bytes = 0; // exact raw routed-expert checkpoint bytes, 0 = unknown
     uint64_t ngram_sidecar_bytes = 0; // auto-discovered PLE table sidecar bytes, 0 = none/unknown
     bool embedded_mtp = false;       // checkpoint config carries an embedded MTP block
+    int max_position_embeddings = 0; // checkpoint context ceiling when known, 0 = unknown
     int exl3_expert_bits2 = 0;       // uniform expert bits2 when known, 0 = unknown / per layer
     int cpu_cold_rows_per_expert = 1;  // rows sharing one cold expert stream; multi-row rates start at 4
 };

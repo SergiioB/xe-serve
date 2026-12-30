@@ -6,10 +6,12 @@
 
 #include "platform_compat.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <initializer_list>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -52,6 +54,81 @@ inline std::string xe_runtime_base_dir() {
 #endif
 }
 
+// Strict browser-URL allowlist: only http:// and https:// URLs with no control characters,
+// whitespace, shell/protocol-handler punctuation or quotes reach ShellExecuteA / xdg-open.
+inline bool xe_is_safe_http_url(std::string_view url) {
+    size_t prefix = 0;
+    if (url.starts_with("http://")) prefix = 7;
+    else if (url.starts_with("https://")) prefix = 8;
+    else return false;
+    if (url.size() <= prefix) return false;
+    const char first = url[prefix];
+    if (first == '/' || first == '\\' || first == ':') return false;
+    for (char ch : url) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (c <= 0x20u || c == 0x7Fu) return false;
+        switch (ch) {
+            case '"': case '\'': case '`': case '\\':
+            case '<': case '>': case '|': case '^':
+                return false;
+            default:
+                break;
+        }
+    }
+    return true;
+}
+
+// Case-insensitive ASCII comparison helpers for Windows environment blocks.
+inline char xe_ascii_lower_char(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+inline int xe_ascii_icompare(std::string_view a, std::string_view b) noexcept {
+    const size_t n = std::min(a.size(), b.size());
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char ca = static_cast<unsigned char>(xe_ascii_lower_char(a[i]));
+        const unsigned char cb = static_cast<unsigned char>(xe_ascii_lower_char(b[i]));
+        if (ca != cb) return ca < cb ? -1 : 1;
+    }
+    if (a.size() != b.size()) return a.size() < b.size() ? -1 : 1;
+    return 0;
+}
+
+inline bool xe_ascii_iequals(std::string_view a, std::string_view b) noexcept {
+    return a.size() == b.size() && xe_ascii_icompare(a, b) == 0;
+}
+
+// Merge override variables over a base environment with case-insensitive key replacement,
+// then serialize a sorted, null-terminated environment block for CreateProcessA.
+inline std::string xe_win_merge_env_block(const std::vector<std::pair<std::string, std::string>>& base_env,
+                                          const std::vector<std::pair<std::string, std::string>>& overrides) {
+    std::vector<std::pair<std::string, std::string>> vars;
+    auto put = [&](const std::string& key, const std::string& value) {
+        if (key.empty()) return;
+        for (auto& e : vars) {
+            if (xe_ascii_iequals(e.first, key)) { e.second = value; return; }
+        }
+        vars.emplace_back(key, value);
+    };
+    for (const auto& kv : base_env) put(kv.first, kv.second);
+    for (const auto& kv : overrides) put(kv.first, kv.second);
+    std::sort(vars.begin(), vars.end(), [](const auto& a, const auto& b) {
+        const int c = xe_ascii_icompare(a.first, b.first);
+        if (c != 0) return c < 0;
+        return a.first < b.first;
+    });
+    std::string block;
+    if (vars.empty()) block.push_back('\0');
+    for (const auto& kv : vars) {
+        block += kv.first;
+        block.push_back('=');
+        block += kv.second;
+        block.push_back('\0');
+    }
+    block.push_back('\0');
+    return block;
+}
+
 #if defined(_WIN32)
 
 inline std::string xe_win_quote_arg(const std::string& a) {
@@ -85,33 +162,18 @@ inline std::string xe_win_cmdline(const std::string& exe, const std::vector<std:
 }
 
 inline std::string xe_win_build_env(const std::vector<std::pair<std::string, std::string>>& env_vars) {
-    std::vector<std::pair<std::string, std::string>> vars;
+    std::vector<std::pair<std::string, std::string>> base;
     LPCH env = GetEnvironmentStringsA();
     if (env) {
         for (LPCH p = env; *p;) {
-            std::string s(p);
-            const size_t eq = s.find('=');
-            if (eq != std::string::npos) vars.emplace_back(s.substr(0, eq), s.substr(eq + 1));
+            const std::string s(p);
+            const size_t eq = s.find('=', s[0] == '=' ? 1 : 0);
+            if (eq != std::string::npos) base.emplace_back(s.substr(0, eq), s.substr(eq + 1));
             p += s.size() + 1;
         }
         FreeEnvironmentStringsA(env);
     }
-    for (const auto& kv : env_vars) {
-        bool replaced = false;
-        for (auto& e : vars) {
-            if (e.first == kv.first) { e.second = kv.second; replaced = true; break; }
-        }
-        if (!replaced) vars.push_back(kv);
-    }
-    std::string block;
-    for (const auto& kv : vars) {
-        block += kv.first;
-        block.push_back('=');
-        block += kv.second;
-        block.push_back('\0');
-    }
-    block.push_back('\0');
-    return block;
+    return xe_win_merge_env_block(base, env_vars);
 }
 
 #endif // _WIN32
@@ -210,8 +272,9 @@ inline pid_t xe_spawn_captured(const std::string& path, const std::vector<std::s
 #endif
 }
 
-// Spawn a detached child (new session / no window) with stdin=/dev/null and stdout+stderr appended
-// to `log_path`, applying `env_vars` only to the child. Returns child pid or -1 with `error` set.
+// Spawn a detached child (new session / no window) with stdin=/dev/null and stdout+stderr written to
+// `log_path` (truncated on both platforms), applying `env_vars` only to the child. Returns child pid
+// or -1 with `error` set.
 inline pid_t xe_spawn_detached(const std::string& exe, const std::vector<std::string>& argv,
                                const std::string& log_path,
                                const std::vector<std::pair<std::string, std::string>>& env_vars,
@@ -286,8 +349,9 @@ inline pid_t xe_spawn_detached(const std::string& exe, const std::vector<std::st
 }
 
 // Replace the current process with argv (POSIX execvp). Returns -1 with errno set on POSIX failure.
-// Windows cannot exec in place: it spawns argv with inherited console handles, waits, and returns its
-// exit code (>= 0), or -1 with errno set if the process could not be started.
+// Windows cannot exec in place: it spawns argv with inherited console handles, waits, and returns a
+// non-negative exit code (NTSTATUS crash codes are normalized to stay >= 0), or -1 with errno set if
+// the process could not be started.
 inline int xe_exec_interactive(const std::vector<std::string>& argv) {
     if (argv.empty()) {
         errno = EINVAL;
@@ -301,14 +365,25 @@ inline int xe_exec_interactive(const std::vector<std::string>& argv) {
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
     if (!CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
-        errno = ENOENT;
+        const DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) errno = ENOENT;
+        else if (err == ERROR_ACCESS_DENIED) errno = EACCES;
+        else errno = EINVAL;
         return -1;
     }
-    WaitForSingleObject(pi.hProcess, INFINITE);
+    const DWORD waited = WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 0;
-    GetExitCodeProcess(pi.hProcess, &code);
+    const BOOL got_code = GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    if (waited != WAIT_OBJECT_0 || !got_code) {
+        errno = EIO;
+        return -1;
+    }
+    if (code >= 0x80000000u) {
+        const int normalized = static_cast<int>(code & 0x7FFFFFFFu);
+        return normalized != 0 ? normalized : 1;
+    }
     return static_cast<int>(code);
 #else
     std::vector<char*> cargv;
@@ -346,11 +421,11 @@ inline int xe_kill_child_tree(pid_t pid, bool force) {
 
 // Open a URL in the platform default browser without a shell string.
 inline bool xe_open_url(const std::string& url) {
+    if (!xe_is_safe_http_url(url)) return false;
 #if defined(_WIN32)
     const HINSTANCE r = ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     return reinterpret_cast<intptr_t>(r) > 32;
 #else
-    (void)url;
     return false;
 #endif
 }

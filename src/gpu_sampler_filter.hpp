@@ -543,12 +543,12 @@ bool engine_can_gpu_filter_logits(const Engine& engine, const SamplingParams& sp
         if constexpr (requires { engine.tp_size_; }) {
             if (engine.tp_size_ != 1) {
                 // Rank 0 owns the full-vocab logits when vocab_local_ matches the model vocabulary;
-                // sharded ranks still fall back to the host path.
-                if constexpr (requires { engine.tp_rank_; }) {
+                // sharded ranks and engines that cannot prove the full vocabulary fail closed.
+                if constexpr (requires { engine.tp_rank_; engine.vocab_local_; engine.cfg_.vocab_size; }) {
                     if (engine.tp_rank_ != 0) return false;
-                }
-                if constexpr (requires { engine.vocab_local_; engine.cfg_.vocab_size; }) {
                     if (engine.vocab_local_ != engine.cfg_.vocab_size) return false;
+                } else {
+                    return false;
                 }
             }
         }
@@ -587,6 +587,13 @@ bool try_sample_gpu_filtered_row(Engine& engine, FilterDev* filter, GpuLogitFilt
     GrammarGpuMaskView mask{};
     if (so != nullptr) mask = so->prepare_gpu_bitmask(eos_ids, sp.suppressed_token_id, vocab_size);
     if (!gpu_filter_compatible(plan, vocab_size, mask)) return false;
+    // Host staging slots are uploaded through the active immediate command list and released after
+    // the readback sync. Recording a graph command list must use the legacy immediate path instead.
+    if constexpr (requires { engine.l0_.active_cl_; engine.l0_.cmdlist_; }) {
+        if (engine.l0_.active_cl_ != engine.l0_.cmdlist_) return false;
+    } else {
+        return false;
+    }
 
     if (mask.kind == GrammarGpuMaskView::Kind::ForcedSingle) {
         const int forced = mask.forced_token_id;
@@ -616,28 +623,37 @@ bool try_sample_gpu_filtered_row(Engine& engine, FilterDev* filter, GpuLogitFilt
         engine.m1_topk_ready_ = false;
         engine.m1_mass_ready_ = false;
     }
-    // Use the double-buffered prepare/launch path so filtering works in both immediate and recorded
-    // command lists and alternates slots across decode steps. Fall back to legacy apply() for mocks.
+    // The double-buffered prepare/launch path alternates slots across decode steps. Fall back to
+    // legacy apply() for mocks.
     int slot_used = 0;
-    if constexpr (requires { typename FilterDev::PreparedSlot; }) {
-        const int slot = filter->pick_upload_slot();
-        if (slot < 0) return false;
-        typename FilterDev::PreparedSlot ps{};
-        if (!filter->prepare_upload_slot(slot, plan, mask, ps) ||
-            !filter->launch_slot(engine.d_logits_, vocab_size, 0, ps)) {
-            return false;
-        }
-        slot_used = slot;
-    } else {
-        if (!filter->apply(engine.d_logits_, vocab_size, 0, plan, mask)) return false;
-    }
+    bool slot_prepared = false;
     auto release_filter_slot = [&]() {
+        if (!slot_prepared) return;
+        slot_prepared = false;
         if constexpr (requires { filter->after_sync_slot(0); }) {
             filter->after_sync_slot(slot_used);
         } else {
             filter->after_sync();
         }
     };
+    struct FilterSlotGuard {
+        decltype(release_filter_slot)& release;
+        ~FilterSlotGuard() noexcept {
+            try { release(); } catch (...) {}
+        }
+    } slot_guard{release_filter_slot};
+    if constexpr (requires { typename FilterDev::PreparedSlot; }) {
+        const int slot = filter->pick_upload_slot();
+        if (slot < 0) return false;
+        typename FilterDev::PreparedSlot ps{};
+        if (!filter->prepare_upload_slot(slot, plan, mask, ps)) return false;
+        slot_used = slot;
+        slot_prepared = true;
+        if (!filter->launch_slot(engine.d_logits_, vocab_size, 0, ps)) return false;
+    } else {
+        if (!filter->apply(engine.d_logits_, vocab_size, 0, plan, mask)) return false;
+        slot_prepared = true;
+    }
 
     auto check_logit_bias_finite = [&](const float* row) {
         if (!sp.logit_bias.empty() &&
