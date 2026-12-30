@@ -436,6 +436,12 @@ public:
     bool  m1_topk_consumed_ = false;
     ze_command_list_handle_t graph_verify_[9][6] = {};
     ze_command_list_handle_t graph_verify_inv_[9][6] = {}; // m_invariant verify graphs
+    // Verify graphs that also run topk_s1/s2 (K = 64) on every row and copy the sorted rows to h_topk_val_/idx_:
+    // read_topk_logits(rows > 1) after such a replay is a memcpy, not an immediate launch + host sync.
+    ze_command_list_handle_t graph_verify_topk_[9][6] = {};
+    ze_command_list_handle_t graph_verify_topk_inv_[9][6] = {};
+    core::VerifyTopkCache verify_topk_cache_{};
+    core::VerifyTopkHint verify_topk_hint_{};
     std::map<std::vector<int>, ze_command_list_handle_t> slot_graphs_; // slot-exact multi-slot decode graphs (key = bucket, n, slot ids)
     int* h_graph_tok_ = nullptr;
     int* h_graph_pos_ = nullptr;
@@ -605,11 +611,14 @@ private:
     void enqueue_step_body(int M, int ns_sliding, int ns_full, bool compute_lm_head, void* logits_ptr, bool force_w4a8 = false,
                            bool m_inv = false, int out_mode = 0, float mass_temp = 0.0f, int slot = 0);
     void enqueue_slots_body(int n, const int* slot_ids, int ns_sliding, int ns_full, bool full_logits);
+    ze_command_list_handle_t get_or_record_verify_topk_graph(int M, int bucket, bool m_inv);
     void invalidate_m1_sample_cache() noexcept {
         if (m1_topk_ready_ && !m1_topk_consumed_) m1_sample_hint_ = 0;
         m1_topk_ready_ = false;
         m1_mass_ready_ = false;
         m1_topk_consumed_ = false;
+        verify_topk_hint_.on_invalidate();
+        verify_topk_cache_.invalidate();
     }
 };
 

@@ -21213,7 +21213,7 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
     if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_ && compute_lm_head && M == 1 && !is_verify &&
         qwen4_xefitq_moe_graph_ok(xefitq_.get(), 1)) {
         try {
-            if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
+            l0_.sync_before_recorded_replay(imm_dirty_);
             if (CachedGraph* cg = sub_bucket_graph(1, /*verify_flag=*/false)) {
                 l0_.execute_recorded(cg->commands);
                 cg->last_submission = l0_.submit_seq_;
@@ -21239,7 +21239,7 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
     if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_ && compute_lm_head && is_verify && M >= 1 && M <= std::min(max_decode_batch_, kMaxSingleVerifyM) &&
         qwen4_xefitq_moe_graph_ok(xefitq_.get(), M)) {
         try {
-            if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
+            l0_.sync_before_recorded_replay(imm_dirty_);
             if (CachedGraph* cg = sub_bucket_graph(M, /*verify_flag=*/true)) {
                 l0_.execute_recorded(cg->commands);
                 cg->last_submission = l0_.submit_seq_;
