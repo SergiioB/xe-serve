@@ -2,6 +2,25 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "pr:633",
+      "source": "pr",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "perf(ci): cache Docker BuildKit layers, pip wheels, and Windows L0 SDK",
+      "branch": "compute/ci-cache-and-docs-skip",
+      "pr": 633,
+      "url": "https://github.com/SergiioB/xe-serve/pull/633",
+      "sha": "26a965113b139038b6edf12b832baad2c17b0131",
+      "areas": [
+        ".github/workflows/ci.yml"
+      ],
+      "commits": 0,
+      "note": "PR #633 synchronize",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T17:45:21Z",
+      "expires_at": "2026-12-30T17:47:21Z"
+    },
+    {
       "key": "branch:main",
       "source": "commit",
       "agent": "@SergiioB",
@@ -59,25 +78,6 @@
       "ttl_seconds": 120,
       "updated_at": "2026-12-30T17:44:03Z",
       "expires_at": "2026-12-30T17:46:03Z"
-    },
-    {
-      "key": "branch:compute/ci-cache-and-docs-skip",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "perf(ci): add BuildKit GHA cache, pip wheel cache, and Level Zero SDK cache",
-      "branch": "compute/ci-cache-and-docs-skip",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/26a965113b139038b6edf12b832baad2c17b0131",
-      "sha": "26a965113b139038b6edf12b832baad2c17b0131",
-      "areas": [
-        ".github/workflows/ci.yml"
-      ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to compute/ci-cache-and-docs-skip",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T17:43:35Z",
-      "expires_at": "2026-12-30T17:45:35Z"
     }
   ]
 }
