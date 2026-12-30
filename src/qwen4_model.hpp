@@ -1765,20 +1765,6 @@ public:
                d_slice_dflash_taps_stash_bytes_;
     }
     bool can_layer_major_prefill() const;
-    void kv_resident_release_stage();
-    void kv_resident_clear_cache();
-    void kv_resident_invalidate_cache();
-    void kv_resident_restore_attn_tbl();
-    void kv_resident_wait_tbl();
-    void kv_resident_flush_tbl();
-    bool kv_resident_stage_layer(int ql);
-    void kv_resident_resolve_selected(int ql, int M);
-    void kv_resident_release_sparse();
-    void kv_resident_sparse_copy(int ql, int M, const int* sel, const int* pos, int sel_n, int ratio);
-    void kv_resident_release_gpu();
-    void kv_resident_ensure_gpu();
-    bool kv_resident_sparse_gpu(int ql, int M);
-    uint64_t kv_resident_free_bytes() const;
     // Hint the next prefill chunk so forward_batch can overlap CPU embed + PLE gather into the alternate staging bank
     // while the GPU executes the current chunk. Consumed by the next forward_batch call.
     void set_next_prefill_hint(const int* full_prompt, int full_prompt_len, int next_pos0, int next_M) {

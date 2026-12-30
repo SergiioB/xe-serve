@@ -72,3 +72,17 @@
     int kv_gpu_qsa_ = 0;
     std::vector<char> kv_gpu_meta_ready_;
     std::vector<KvResCacheSlot> kv_res_meta_;
+    void kv_resident_release_stage();
+    void kv_resident_clear_cache();
+    void kv_resident_invalidate_cache();
+    void kv_resident_restore_attn_tbl();
+    void kv_resident_wait_tbl();
+    void kv_resident_flush_tbl();
+    bool kv_resident_stage_layer(int ql);
+    void kv_resident_resolve_selected(int ql, int M);
+    void kv_resident_release_sparse();
+    void kv_resident_sparse_copy(int ql, int M, const int* sel, const int* pos, int sel_n, int ratio);
+    void kv_resident_release_gpu();
+    void kv_resident_ensure_gpu();
+    bool kv_resident_sparse_gpu(int ql, int M);
+    uint64_t kv_resident_free_bytes() const;
