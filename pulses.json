@@ -2,14 +2,14 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:t3/e29a4754",
-      "source": "commit",
+      "key": "pr:638",
+      "source": "pr",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "test: purge junk and flaky suites, parallelize static CI gates",
+      "topic": "test: purge junk/flaky suites and parallelize static CI gates",
       "branch": "t3/e29a4754",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/db4dedadd8cd56fbd36faf92d994e694013abf3c",
+      "pr": 638,
+      "url": "https://github.com/SergiioB/xe-serve/pull/638",
       "sha": "db4dedadd8cd56fbd36faf92d994e694013abf3c",
       "areas": [
         "tests/muse_glimmer_template_dump.cpp",
@@ -25,11 +25,11 @@
         "tests/test_dsv41_cache_cpu.cpp",
         "tests/test_dsv41_decode_wait_cpu.cpp"
       ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to t3/e29a4754",
+      "commits": 0,
+      "note": "PR #638 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T18:13:43Z",
-      "expires_at": "2026-12-30T18:15:43Z"
+      "updated_at": "2026-12-30T18:18:53Z",
+      "expires_at": "2026-12-30T18:20:53Z"
     }
   ]
 }
