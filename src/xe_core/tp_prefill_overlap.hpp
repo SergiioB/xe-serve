@@ -873,7 +873,7 @@ public:
     }
 };
 
-// Pre-allocated GPU-only event ring for overlapped prefill phases (zero zeEventHostReset).
+// Pre-allocated GPU-only event ring helper for overlapped prefill phases (zero zeEventHostReset).
 template <uint32_t Capacity = 64>
 struct TpOverlapEventRing {
     static_assert(Capacity >= 2 && (Capacity & (Capacity - 1u)) == 0u, "Capacity must be power-of-two >= 2");
@@ -890,9 +890,12 @@ struct TpOverlapEventRing {
     constexpr uint32_t size() const noexcept { return count_; }
     constexpr XeEventHandle acquire() noexcept {
         if (count_ == 0u) return nullptr;
-        const uint32_t idx = head_ % count_;
-        head_ = (head_ + 1u) % count_;
-        return slots_[idx];
+        for (uint32_t tries = 0u; tries < count_; ++tries) {
+            const uint32_t idx = head_ % count_;
+            head_ = (head_ + 1u) % count_;
+            if (slots_[idx] != nullptr) return slots_[idx];
+        }
+        return nullptr;
     }
     template <XeTpBcsRuntimeLike Runtime>
     void recycle_all_on_ccs(Runtime& rt) noexcept {

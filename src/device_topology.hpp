@@ -145,8 +145,8 @@ inline std::vector<int> select_devices(const std::vector<TopologyGpu>& pool, con
     if (pool.empty()) throw std::runtime_error("Fail-closed: GPU topology selection found an empty device pool");
     if (count < 0) throw std::runtime_error("Fail-closed: topology device count must not be negative");
     if (tp && count <= 0) throw std::runtime_error("Fail-closed: --tp count must be positive");
-    if (tp && (count < 1 || count > 8))
-        throw std::runtime_error("Fail-closed: --tp topology supports 1..8 GPUs (got " + std::to_string(count) + ")");
+    if (tp && count != 1 && count != 2 && count != 4)
+        throw std::runtime_error("Fail-closed: --tp topology supports exactly 1, 2 or 4 GPUs (got " + std::to_string(count) + ")");
 
     if (!explicit_ids.empty()) {
         for (size_t i = 0; i < explicit_ids.size(); ++i) {

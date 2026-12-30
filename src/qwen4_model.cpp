@@ -6355,6 +6355,15 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     } catch (...) {
         mod_ops_128_ = nullptr;
     }
+    try {
+        mod_p2p_mbox_ = l0_.load_module(kdir, "xe_p2p_mailbox", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
+    } catch (...) {
+        mod_p2p_mbox_ = nullptr;
+    }
+    if (mod_p2p_mbox_) {
+        k_p2p_push_bf16_64b_      = l0_.get_kernel(mod_p2p_mbox_, "xe_p2p_push_bf16_64b");
+        k_p2p_poll_reduce_bf16_n_ = l0_.get_kernel(mod_p2p_mbox_, "xe_p2p_poll_reduce_bf16_n");
+    }
     mod_gdn_    = l0_.load_module(kdir, "qwen3_gdn", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
     mod_q4_     = l0_.load_module(kdir, "qwen4_ops", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
     mod_q4_128_ = l0_.load_module(kdir, "qwen4_ops_decode128", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
@@ -7317,7 +7326,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     step_decode_rows_ = max_decode_batch_;
     if (!tp_size_supported(tp_size_)) {
         throw std::runtime_error("Fail-closed: --tp " + std::to_string(tp_size_) +
-                                 " is unsupported: supported sizes are 1..8");
+                                 " is unsupported: supported sizes are 1, 2 and 4");
     }
     if (tp_size_ < 1 || tp_rank_ < 0 || tp_rank_ >= tp_size_ ||
         (cfg_.gdn_num_k_heads % tp_size_) != 0 || (cfg_.gdn_num_v_heads % tp_size_) != 0 ||
@@ -8483,6 +8492,18 @@ void Qwen4Engine::alloc_scratch_and_kv() {
         l0_.memset_zero(d_tp_flags_, (size_t)tp_lay.device_flag_words * sizeof(uint32_t));
         l0_.memset_zero(d_tp_epoch_, kTpEpochBytes);
         std::memset(d_tp_err_, 0, 64);
+        tp_mbox_.max_rows     = std::min(std::max(1, max_decode_batch_), kTpMailboxDecodeMaxRows);
+        tp_mbox_.lay          = tp_mailbox_layout(tp_size_, tp_mbox_.max_rows, H);
+        tp_mbox_.d_mbox       = l0_.alloc_device_peer((size_t)tp_mbox_.lay.mailbox_bytes, 64);
+        tp_mbox_.d_flags      = l0_.alloc_device_peer((size_t)tp_mbox_.lay.flag_bytes, 64);
+        tp_mbox_.d_push_ep    = l0_.alloc_device((size_t)tp_mbox_.lay.epoch_bytes, 64);
+        tp_mbox_.d_poll_ep    = l0_.alloc_device((size_t)tp_mbox_.lay.epoch_bytes, 64);
+        tp_mbox_.d_peer_bufs  = l0_.alloc_device((size_t)tp_size_ * sizeof(uint64_t), 64);
+        tp_mbox_.d_peer_flags = l0_.alloc_device((size_t)tp_size_ * sizeof(uint64_t), 64);
+        l0_.memset_zero(tp_mbox_.d_mbox, (size_t)tp_mbox_.lay.mailbox_bytes);
+        l0_.memset_zero(tp_mbox_.d_flags, (size_t)tp_mbox_.lay.flag_bytes);
+        l0_.memset_zero(tp_mbox_.d_push_ep, (size_t)tp_mbox_.lay.epoch_bytes);
+        l0_.memset_zero(tp_mbox_.d_poll_ep, (size_t)tp_mbox_.lay.epoch_bytes);
         if (Q4TpSpMoeState* sp_st = q4_tp_sp_moe_get(this)) {
             const size_t zero_sh_bytes = (size_t)max_decode_batch_ * (size_t)H * sizeof(uint16_t);
             const size_t sp_rows_max = (size_t)((M + tp_size_ - 1) / tp_size_);
@@ -22937,6 +22958,51 @@ void Qwen4Engine::setup_tp_host(void* h_recv, void* h_flags, void* h_ag, int ag_
     l0_.sync();
 }
 
+void Qwen4Engine::setup_tp_mailbox(const std::vector<void*>& mbox_ptrs,
+                                   const std::vector<void*>& flag_ptrs,
+                                   void* my_mbox,
+                                   void* my_flags,
+                                   bool is_p2p) {
+    tp_mbox_.my_buf   = my_mbox;
+    tp_mbox_.my_flags = my_flags;
+    const bool disabled = env_flag_on("XE_DISABLE_P2P_MAILBOX");
+    const bool kernels_ready = (k_p2p_push_bf16_64b_ != nullptr && k_p2p_poll_reduce_bf16_n_ != nullptr);
+    tp_mbox_.enabled = !disabled && kernels_ready && my_mbox != nullptr && my_flags != nullptr &&
+                       (int)mbox_ptrs.size() == tp_size_ && (int)flag_ptrs.size() == tp_size_;
+    if (kernels_ready) {
+        ze_kernel_indirect_access_flags_t ind =
+            ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE | ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST | ZE_KERNEL_INDIRECT_ACCESS_FLAG_SHARED;
+        ze_check(zeKernelSetIndirectAccess(k_p2p_push_bf16_64b_, ind), "zeKernelSetIndirectAccess(xe_p2p_push_bf16_64b)");
+        ze_check(zeKernelSetIndirectAccess(k_p2p_poll_reduce_bf16_n_, ind), "zeKernelSetIndirectAccess(xe_p2p_poll_reduce_bf16_n)");
+    }
+    if (tp_mbox_.enabled) {
+        std::vector<uint64_t> mb(tp_size_), fb(tp_size_);
+        for (int r = 0; r < tp_size_; ++r) {
+            mb[r] = reinterpret_cast<uint64_t>(mbox_ptrs[r]);
+            fb[r] = reinterpret_cast<uint64_t>(flag_ptrs[r]);
+            if (is_p2p) {
+                ze_check(zeContextMakeMemoryResident(l0_.context_, l0_.device_, mbox_ptrs[r], (size_t)tp_mbox_.lay.mailbox_bytes),
+                         "zeContextMakeMemoryResident(tp_mbox)");
+                ze_check(zeContextMakeMemoryResident(l0_.context_, l0_.device_, flag_ptrs[r], (size_t)tp_mbox_.lay.flag_bytes),
+                         "zeContextMakeMemoryResident(tp_mbox_flags)");
+            }
+        }
+        l0_.h2d(tp_mbox_.d_peer_bufs, mb.data(), (size_t)tp_size_ * sizeof(uint64_t));
+        l0_.h2d(tp_mbox_.d_peer_flags, fb.data(), (size_t)tp_size_ * sizeof(uint64_t));
+        l0_.sync();
+    }
+    if (tp_rank_ == 0) {
+        if (tp_mbox_.enabled) {
+            std::fprintf(stderr,
+                         "[Qwen4-TP%d] 64B-coalesced %s mailbox decode AR enabled for M=1..%d (rollback: XE_DISABLE_P2P_MAILBOX=1)\n",
+                         tp_size_, is_p2p ? "posted-P2P" : "Host-USM", tp_mbox_.max_rows);
+        } else if (disabled) {
+            std::fprintf(stderr, "[Qwen4-TP%d] 64B-coalesced mailbox decode AR disabled via XE_DISABLE_P2P_MAILBOX=1 (legacy AR active)\n",
+                         tp_size_);
+        }
+    }
+}
+
 void Qwen4Engine::tp_reduce_scatter_rows(void* buf, int M) {
     const int H = cfg_.hidden_size;
     if (q4_tp_use_int8(tp_prefill_int8_, M)) {
@@ -23101,6 +23167,29 @@ void Qwen4Engine::set_tp_prefill_int8(bool on) {
 void Qwen4Engine::enqueue_tp_allreduce(void* buf, int M) {
     if (tp_size_ <= 1) return;
     int n_elems = M * cfg_.hidden_size;
+    // Small-payload decode allreduce (M = 1..16): 64B-coalesced SLM-packed posted-P2P / Host-USM mailbox.
+    // Push is always paired immediately with poll on this rank's in-order queue so double-buffered slots
+    // (ep & 1) never race; ascending-rank FP32->BF16 RNE reduction preserves 0 ULP (ndiff = 0).
+    // Rollback: XE_DISABLE_P2P_MAILBOX=1 (or XE_TP_AR_SMALL_1WG=1 on P2P).
+    if (tp_mbox_.enabled && M >= 1 && M <= tp_mbox_.max_rows &&
+        (!tp_peer_p2p_ || !tp_ar_small_1wg_)) {
+        const uint32_t lsz = 128u;
+        const int posted_flag = tp_peer_p2p_ ? tp_p2p_posted_flag_ : 0;
+        const int push_self   = tp_peer_p2p_ ? 0 : 1;
+        const int read_self   = tp_peer_p2p_ ? 0 : 1;
+        const int poll_mode   = tp_peer_p2p_ ? 0 : 1;
+        l0_.launch(k_p2p_push_bf16_64b_, static_cast<uint32_t>(M), 1u, 1u, lsz, 1u, 1u,
+                   buf, tp_mbox_.d_peer_bufs, tp_mbox_.d_peer_flags, tp_mbox_.d_push_ep,
+                   tp_rank_, tp_size_, cfg_.hidden_size,
+                   tp_mbox_.lay.slot_stride_u4, tp_mbox_.lay.row_stride_u4, tp_mbox_.lay.flag_stride_u32,
+                   posted_flag, push_self);
+        l0_.launch(k_p2p_poll_reduce_bf16_n_, static_cast<uint32_t>(M), 1u, 1u, lsz, 1u, 1u,
+                   buf, buf, tp_mbox_.my_buf, tp_mbox_.my_flags, tp_mbox_.d_poll_ep, d_tp_err_,
+                   tp_rank_, tp_size_, cfg_.hidden_size,
+                   tp_mbox_.lay.slot_stride_u4, tp_mbox_.lay.row_stride_u4, tp_mbox_.lay.flag_stride_u32,
+                   read_self, poll_mode);
+        return;
+    }
     // Issue #107: never run k_tp_quant_i8_ over direct P2P (4-byte scale CCS P2P stores are not
     // L3-coherent across qwen4_tp_barrier_peer). In normal SP mode, only layer 0 attention calls
     // enqueue_tp_allreduce (1/80 collectives), so keeping non-SP AR exact BF16 under normal SP
@@ -23398,6 +23487,9 @@ void Qwen4Engine::reset_tp_sync_state() {
     imm_dirty_ = false;
     if (d_tp_flags_) l0_.memset_zero(d_tp_flags_, (size_t)tp_size_ * sizeof(uint32_t));
     if (d_tp_epoch_) l0_.memset_zero(d_tp_epoch_, kTpEpochBytes);
+    if (tp_mbox_.d_flags && tp_mbox_.lay.flag_bytes > 0) l0_.memset_zero(tp_mbox_.d_flags, (size_t)tp_mbox_.lay.flag_bytes);
+    if (tp_mbox_.d_push_ep && tp_mbox_.lay.epoch_bytes > 0) l0_.memset_zero(tp_mbox_.d_push_ep, (size_t)tp_mbox_.lay.epoch_bytes);
+    if (tp_mbox_.d_poll_ep && tp_mbox_.lay.epoch_bytes > 0) l0_.memset_zero(tp_mbox_.d_poll_ep, (size_t)tp_mbox_.lay.epoch_bytes);
     if (d_hc_cnt_)   l0_.memset_zero(d_hc_cnt_, ((size_t)cfg_.hc_lowrank / 16 + (size_t)cfg_.hidden_size / 128) * sizeof(uint32_t));
     if (d_router_cnt_) l0_.memset_zero(d_router_cnt_, 64);
     if (d_moe_gu_cnt_) l0_.memset_zero(d_moe_gu_cnt_, d_moe_gu_cnt_bytes_);
@@ -23423,7 +23515,7 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
     : tp_size_((int)device_indices.size()), max_seq_(max_seq), max_decode_batch_(std::clamp(max_decode_batch, 8, 32)) {
     if (tp_size_ < 1) throw std::runtime_error("Qwen4TPGroup requires >= 1 device");
     if (!tp_size_supported(tp_size_)) {
-        throw std::runtime_error("Fail-closed: Qwen4TPGroup supports --tp 1..8 (got " + std::to_string(tp_size_) + ")");
+        throw std::runtime_error("Fail-closed: Qwen4TPGroup supports --tp 1, 2 or 4 (got " + std::to_string(tp_size_) + ")");
     }
     try {
         l0s_.resize(tp_size_);
@@ -23783,14 +23875,18 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
         if (tp_size_ > 1) {
             if (peer_p2p_) {
                 std::vector<void*> rbufs(tp_size_), fbufs(tp_size_), mbufs(tp_size_), sbufs(tp_size_);
+                std::vector<void*> mbox_bufs(tp_size_), mbox_flags(tp_size_);
                 for (int r = 0; r < tp_size_; ++r) {
                     rbufs[r] = ranks_[r]->d_tp_recv_;
                     fbufs[r] = ranks_[r]->d_tp_flags_;
                     mbufs[r] = ranks_[r]->d_mixed_;
                     sbufs[r] = ranks_[r]->d_hc_state_;
+                    mbox_bufs[r] = ranks_[r]->tp_mbox_.d_mbox;
+                    mbox_flags[r] = ranks_[r]->tp_mbox_.d_flags;
                 }
                 for (int r = 0; r < tp_size_; ++r) {
                     ranks_[r]->setup_tp_peers(rbufs, fbufs, mbufs, sbufs, true);
+                    ranks_[r]->setup_tp_mailbox(mbox_bufs, mbox_flags, ranks_[r]->tp_mbox_.d_mbox, ranks_[r]->tp_mbox_.d_flags, true);
                 }
             } else {
                 const auto tp_lay = tp_collective_layout(tp_size_, ranks_[0]->tp_slot_stride_, ranks_[0]->max_batch_, cfg_.hc_dim());
@@ -23802,10 +23898,19 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
                 h_tp_flags_ = l0s_[0]->alloc_host_wc(h_tp_flags_bytes_, 64);
                 h_tp_ag_    = l0s_[0]->alloc_host_wc(ag_bytes, 64);
                 std::memset(h_tp_flags_, 0, h_tp_flags_bytes_);
+                const auto& mbox_lay = ranks_[0]->tp_mbox_.lay;
+                h_tp_mbox_flags_bytes_ = (size_t)mbox_lay.flag_bytes;
+                h_tp_mbox_       = l0s_[0]->alloc_host_wc((size_t)mbox_lay.mailbox_bytes, 64);
+                h_tp_mbox_flags_ = l0s_[0]->alloc_host_uncached(h_tp_mbox_flags_bytes_, 64);
+                std::memset(h_tp_mbox_, 0, (size_t)mbox_lay.mailbox_bytes);
+                std::memset(h_tp_mbox_flags_, 0, h_tp_mbox_flags_bytes_);
+                std::vector<void*> host_mboxes((size_t)tp_size_, h_tp_mbox_);
+                std::vector<void*> host_mflags((size_t)tp_size_, h_tp_mbox_flags_);
                 std::fprintf(stderr, "[Qwen4-TP%d] Allocated shared Host USM WC buffers: recv=%.1f MiB, ag=%.1f MiB, flags=%zu KiB\n",
                              tp_size_, recv_bytes / 1048576.0, ag_bytes / 1048576.0, h_tp_flags_bytes_ / 1024u);
                 for (int r = 0; r < tp_size_; ++r) {
                     ranks_[r]->setup_tp_host(h_tp_recv_, h_tp_flags_, h_tp_ag_, tp_ag_stride_);
+                    ranks_[r]->setup_tp_mailbox(host_mboxes, host_mflags, h_tp_mbox_, h_tp_mbox_flags_, false);
                 }
             }
         }
@@ -24044,8 +24149,9 @@ void Qwen4TPGroup::check_tp_errors() {
     if (bad_rank >= 0) {
         for (int r = 0; r < tp_size_; ++r) ranks_[r]->reset_tp_sync_state();
         if (h_tp_flags_ && h_tp_flags_bytes_ > 0) std::memset(h_tp_flags_, 0, h_tp_flags_bytes_);
+        if (h_tp_mbox_flags_ && h_tp_mbox_flags_bytes_ > 0) std::memset(h_tp_mbox_flags_, 0, h_tp_mbox_flags_bytes_);
         const char* what = bad_code == kQ4TpErrInt8NonFinite ? "non-finite INT8 prefill collective input"
-                                                             : "TP peer barrier timeout";
+                                                             : "TP peer barrier timeout / poisoned mailbox epoch";
         throw std::runtime_error(std::string("Fail-closed: ") + what + " on rank " +
                                  std::to_string(bad_rank) + " (err=" + std::to_string(bad_code) +
                                  "); TP sync state reset");

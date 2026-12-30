@@ -225,7 +225,21 @@ void test_uneven_and_heterogeneous_shards() {
               plan.ranks[0].experts.count, plan.ranks[1].experts.count, plan.ranks[2].experts.count);
     }
 
-    // 5. device_topology.hpp select_devices supports odd & N=3..8 TP counts.
+    // 5. M2 fail-closed: unaligned FFN intermediate dimension must fail closed instead of silently dropping alignment.
+    {
+        TpModelDims bad_ffn = qwen4_dims;
+        bad_ffn.ffn_intermediate = 2050; // not divisible by ffn_align=128
+        const std::vector<TpDeviceSpec> pair = {{0, 32 * GiB, 512.0}, {1, 32 * GiB, 512.0}};
+        bool threw_unaligned = false;
+        try {
+            (void)tp_plan_shards(bad_ffn, pair);
+        } catch (const std::invalid_argument&) {
+            threw_unaligned = true;
+        }
+        CHECK(threw_unaligned, "tp_plan_shards fails closed on unaligned ffn_intermediate=2050 (align=128)");
+    }
+
+    // 6. B2 fail-closed: device_topology.hpp select_devices accepts live-supported {1, 2, 4} and rejects {3, 5..9}.
     {
         std::vector<TopologyGpu> pool;
         for (int i = 0; i < 8; ++i) {
@@ -239,17 +253,19 @@ void test_uneven_and_heterogeneous_shards() {
             }
             pool.push_back(g);
         }
-        for (int tp : {2, 3, 4, 5, 6, 7, 8}) {
+        for (int tp : {1, 2, 4}) {
             const auto picked = select_devices(pool, {}, tp, /*tp=*/true);
             CHECK((int)picked.size() == tp, "select_devices picks %d GPUs for --tp %d", tp, tp);
         }
-        bool rejected_9 = false;
-        try {
-            (void)select_devices(pool, {}, 9, /*tp=*/true);
-        } catch (const std::exception&) {
-            rejected_9 = true;
+        for (int tp : {3, 5, 6, 7, 8, 9}) {
+            bool rejected = false;
+            try {
+                (void)select_devices(pool, {}, tp, /*tp=*/true);
+            } catch (const std::exception&) {
+                rejected = true;
+            }
+            CHECK(rejected, "select_devices fails closed for unsupported live --tp %d", tp);
         }
-        CHECK(rejected_9, "select_devices fails closed for --tp 9");
     }
 }
 
@@ -316,6 +332,16 @@ void test_lifted_overlap_cliff_and_event_ring() {
     ring.recycle_all_on_ccs(rt);
     CHECK(rt.total_ccs_resets == 8, "recycle_all_on_ccs resets all 8 slots on GPU CCS");
     CHECK(rt.total_bcs_resets == 0, "zero BCS resets");
+
+    // L3: sparse binding (e.g. slots 2 and 5 only) skips unbound null slots and never returns nullptr.
+    TpOverlapEventRing<16> sparse;
+    sparse.bind(2u, rt.copy_event(2u));
+    sparse.bind(5u, rt.copy_event(5u));
+    for (int k = 0; k < 6; ++k) {
+        const auto ev = sparse.acquire();
+        CHECK(ev == rt.copy_event(2u) || ev == rt.copy_event(5u),
+              "sparse ring acquire skips null slots (iter %d)", k);
+    }
 }
 
 // Bit-exact CPU oracle of xe_p2p_push_bf16_64b + xe_p2p_poll_reduce_bf16_n.
@@ -540,6 +566,109 @@ void test_int32_ring_rs_ag_exactness() {
     }
 }
 
+// B1 + H2: verify 16B vector alignment guards reject unaligned odd rows/chunks (falling back to scalar I/O),
+// ring launch co-residency cap rejects oversized grids, and sticky poison prevents silent epoch desync.
+void test_vector_alignment_and_ring_safety() {
+    using namespace xe2;
+
+    // B1 (BF16): H = 37 -> row 0 starts at byte 0 (aligned), row 1 starts at byte 37*2 = 74 (NOT 16B aligned).
+    {
+        constexpr uintptr_t kAlignedBase = 0x10000u;
+        constexpr int H = 37;
+        // Row 0, v=0 (elem 0..7): aligned & in-bounds -> vector fast-path safe.
+        CHECK(tp_mailbox_bf16_vec8_aligned(kAlignedBase, 0, H), "H=37 row 0 elem 0 is 16B-aligned");
+        // Row 0, v=4 (elem 32..39): past row_end=37 -> must take scalar tail.
+        CHECK(!tp_mailbox_bf16_vec8_aligned(kAlignedBase, 32, H), "H=37 row 0 tail takes scalar fallback");
+        // Row 1, v=0 (elem 37..44): byte offset 74 (% 16 == 10) -> must take scalar fallback!
+        CHECK(!tp_mailbox_bf16_vec8_aligned(kAlignedBase, H, 2 * H),
+              "H=37 row 1 elem 37 (byte 74) triggers scalar fallback (never unaligned vload8/vstore8)");
+        // Row 8, v=0 (elem 296): byte offset 592 (% 16 == 0) -> aligned again.
+        CHECK(tp_mailbox_bf16_vec8_aligned(kAlignedBase, 8 * H, 9 * H), "H=37 row 8 elem 296 is 16B-aligned");
+    }
+
+    // B1 (INT32 ring): tp = 3, total = 2048 -> chunk 0 = [0, 683), chunk 1 = [683, 1366), chunk 2 = [1366, 2048).
+    {
+        constexpr uintptr_t kAlignedBase = 0x20000u;
+        const auto c0 = tp_ring_chunk_range(2048, 3, 0);
+        const auto c1 = tp_ring_chunk_range(2048, 3, 1);
+        const auto c2 = tp_ring_chunk_range(2048, 3, 2);
+        CHECK(c0.start == 0 && c0.count == 683, "tp=3 total=2048 chunk 0 is [0,683)");
+        CHECK(c1.start == 683 && c1.count == 683, "tp=3 total=2048 chunk 1 is [683,1366)");
+        CHECK(c2.start == 1366 && c2.count == 682, "tp=3 total=2048 chunk 2 is [1366,2048)");
+        CHECK(tp_mailbox_i32_vec4_aligned(kAlignedBase, c0.start, c0.end()), "chunk 0 start 0 is 16B-aligned");
+        CHECK(!tp_mailbox_i32_vec4_aligned(kAlignedBase, c1.start, c1.end()),
+              "chunk 1 start 683 (byte 2732) triggers scalar fallback (never unaligned vload4/vstore4)");
+        CHECK(!tp_mailbox_i32_vec4_aligned(kAlignedBase, c2.start, c2.end()),
+              "chunk 2 start 1366 (byte 5464) triggers scalar fallback (never unaligned vload4/vstore4)");
+    }
+
+    // H2: ring launch co-residency cap (nwg in 1..16, local_size multiple of 16 in 16..256, tp in 2..8).
+    {
+        bool ok = true;
+        try {
+            tp_ring_validate_launch(2, 1, 16);
+            tp_ring_validate_launch(3, kTpRingMaxCoResidentWgs, 128);
+            tp_ring_validate_launch(8, 4, 256);
+        } catch (...) {
+            ok = false;
+        }
+        CHECK(ok, "tp_ring_validate_launch accepts valid co-resident grids");
+
+        auto rejects = [](int tp, int nwg, int lsz) {
+            try {
+                tp_ring_validate_launch(tp, nwg, lsz);
+            } catch (const std::invalid_argument&) {
+                return true;
+            }
+            return false;
+        };
+        CHECK(rejects(1, 4, 128), "ring rejects tp=1");
+        CHECK(rejects(9, 4, 128), "ring rejects tp=9");
+        CHECK(rejects(2, 0, 128), "ring rejects nwg=0");
+        CHECK(rejects(2, kTpRingMaxCoResidentWgs + 1, 128), "ring rejects nwg > 16 (co-residency deadlock guard)");
+        CHECK(rejects(2, 4, 24), "ring rejects non-SIMD16 local_size=24");
+        CHECK(rejects(2, 4, 512), "ring rejects local_size=512");
+    }
+
+    // H2: sticky-poison epoch model ([0]=epoch, [16]=cnt, [48]=poison):
+    // timeout sets poison + err=kTpMailboxErrTimeout without advancing epoch;
+    // subsequent launches refuse with kTpMailboxErrPoisoned until host zeroes the 256B epoch buffer.
+    {
+        std::array<uint32_t, 64> epoch_buf{};
+        uint32_t err_bits = 0u;
+        auto run_consumer = [&](bool simulate_timeout) {
+            if (epoch_buf[48] != 0u) {
+                err_bits |= kTpMailboxErrPoisoned;
+                return;
+            }
+            const uint32_t next_ep = epoch_buf[0] + 1u;
+            if (simulate_timeout) {
+                err_bits |= kTpMailboxErrTimeout;
+                epoch_buf[48] = 1u;
+            }
+            // All WGs arrive and clear done counter; epoch only advances if unpoisoned.
+            epoch_buf[16] = 0u;
+            if (epoch_buf[48] == 0u) {
+                epoch_buf[0] = next_ep;
+            }
+        };
+        run_consumer(false);
+        CHECK(epoch_buf[0] == 1u && err_bits == 0u, "healthy step advances epoch to 1");
+        run_consumer(true);
+        CHECK(epoch_buf[0] == 1u && epoch_buf[48] == 1u && (err_bits & kTpMailboxErrTimeout) != 0u,
+              "timeout poisons epoch buffer without advancing epoch");
+        run_consumer(false);
+        CHECK(epoch_buf[0] == 1u && (err_bits & kTpMailboxErrPoisoned) != 0u,
+              "subsequent launch fails closed with kTpMailboxErrPoisoned");
+        // Host recovery zeroes 256 B epoch buffer and error word.
+        epoch_buf.fill(0u);
+        err_bits = 0u;
+        run_consumer(false);
+        CHECK(epoch_buf[0] == 1u && epoch_buf[48] == 0u && err_bits == 0u,
+              "host zero-reset cleanly recovers epoch state");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -548,6 +677,7 @@ int main() {
     test_lifted_overlap_cliff_and_event_ring();
     test_bf16_mailbox_0ulp_arrival_invariance();
     test_int32_ring_rs_ag_exactness();
+    test_vector_alignment_and_ring_safety();
 
     std::printf("[ngpu-mailbox-uneven-tp] %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

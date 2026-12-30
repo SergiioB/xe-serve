@@ -28,8 +28,11 @@ namespace xe2 {
 
 inline constexpr int kMaxTpRanks = 8;
 
-// Tensor-parallel ranks support any N in 1..8 (including odd counts 3, 5, 6, 7).
-inline constexpr bool tp_size_supported(int tp) noexcept { return tp >= 1 && tp <= kMaxTpRanks; }
+// Public live-engine TP admission stays fail-closed on {1, 2, 4} until engines consume TpShardPlan.
+inline constexpr bool tp_size_supported(int tp) noexcept { return tp == 1 || tp == 2 || tp == 4; }
+
+// Arbitrary N = 1..8 world-size predicate for TpShardPlan, 64B mailbox, and ring collective planners.
+inline constexpr bool tp_plan_world_size_supported(int n) noexcept { return n >= 1 && n <= kMaxTpRanks; }
 
 // Host-USM flag layout shared with qwen4_tp_barrier_host / q4_tp_host_signal_and_wait:
 //   h_flags[((rank * 64) + slot_id) * 32]
@@ -44,7 +47,36 @@ inline constexpr int kTpMailboxU4PerCacheline = kTpMailboxCachelineBytes / kTpMa
 inline constexpr int kTpMailboxBf16PerCacheline = kTpMailboxCachelineBytes / 2;               // 32
 inline constexpr int kTpMailboxI32PerCacheline = kTpMailboxCachelineBytes / 4;                // 16
 inline constexpr int kTpMailboxFlagStrideU32 = 32;                                            // 128 B isolated line
-inline constexpr int kTpMailboxEpochBytes = 256; // [0]=epoch, [16]=push_cnt, [32]=done_cnt
+inline constexpr int kTpMailboxEpochBytes = 256; // [0]=epoch, [16]=push/done_cnt, [32]=ring_done_cnt, [48]=poison
+inline constexpr int kTpMailboxDecodeMaxRows = 16; // M = 1..16 small-payload decode mailbox AR
+inline constexpr int kTpRingMaxCoResidentWgs = 16; // matches XE_MBOX_RING_MAX_CO_RESIDENT_WGS
+inline constexpr uint32_t kTpMailboxErrTimeout = 1u;
+inline constexpr uint32_t kTpMailboxErrPoisoned = 2u;
+inline constexpr uint32_t kTpMailboxErrGridCap = 4u;
+
+// Exact host-side mirror of kernels/xe_p2p_mailbox.cl vector alignment guards.
+inline constexpr bool tp_mailbox_bf16_vec8_aligned(uintptr_t base_addr, int64_t elem_index, int64_t row_end) noexcept {
+    return (elem_index + 8 <= row_end) && (((base_addr + static_cast<uintptr_t>(elem_index) * 2u) & 15u) == 0u);
+}
+
+inline constexpr bool tp_mailbox_i32_vec4_aligned(uintptr_t base_addr, int64_t elem_index, int64_t seg_end) noexcept {
+    return (elem_index + 4 <= seg_end) && (((base_addr + static_cast<uintptr_t>(elem_index) * 4u) & 15u) == 0u);
+}
+
+// Fail-closed host launch guard for experimental INT32 ring kernels (prevents non-co-resident deadlock).
+inline void tp_ring_validate_launch(int tp, int nwg, int local_size) {
+    if (!tp_plan_world_size_supported(tp) || tp < 2) {
+        throw std::invalid_argument("Fail-closed: ring collective requires tp in 2..8 (got " + std::to_string(tp) + ")");
+    }
+    if (nwg < 1 || nwg > kTpRingMaxCoResidentWgs) {
+        throw std::invalid_argument("Fail-closed: ring nwg (" + std::to_string(nwg) +
+                                    ") must be in 1.." + std::to_string(kTpRingMaxCoResidentWgs) + " for co-residency");
+    }
+    if (local_size <= 0 || (local_size % 16) != 0 || local_size > 256) {
+        throw std::invalid_argument("Fail-closed: ring local_size (" + std::to_string(local_size) +
+                                    ") must be a multiple of 16 in 16..256");
+    }
+}
 
 struct TpCollectiveLayout {
     int tp = 1;
@@ -69,7 +101,7 @@ struct TpCollectiveLayout {
 inline TpCollectiveLayout tp_collective_layout(int tp, int64_t slot_stride_elems, int64_t max_batch,
                                                 int64_t hc_dim_elems) {
     if (!tp_size_supported(tp)) {
-        throw std::invalid_argument("Fail-closed: --tp must be in 1..8 (got " + std::to_string(tp) + ")");
+        throw std::invalid_argument("Fail-closed: --tp must be 1, 2 or 4 (got " + std::to_string(tp) + ")");
     }
     if (slot_stride_elems < 0 || max_batch < 0 || hc_dim_elems < 0) {
         throw std::invalid_argument("Fail-closed: TP collective dimensions must be non-negative");
@@ -97,7 +129,7 @@ inline TpCollectiveLayout tp_collective_layout(int tp, int64_t slot_stride_elems
     return lay;
 }
 
-// 64B-aligned mailbox and INT32 ring buffer geometry matching kernels/xe_p2p_mailbox.cl.
+// 64B-aligned mailbox and experimental INT32 ring buffer geometry matching kernels/xe_p2p_mailbox.cl.
 struct TpMailboxLayout {
     int tp = 1;
     int max_batch = 0;
@@ -114,7 +146,7 @@ struct TpMailboxLayout {
     int64_t ring_mailbox_bytes = 0; // 2 * ring_max_chunk_u4 * 16
 
     bool valid() const noexcept {
-        return tp_size_supported(tp) && max_batch >= 0 && hidden_size >= 0 &&
+        return tp_plan_world_size_supported(tp) && max_batch >= 0 && hidden_size >= 0 &&
                (row_stride_u4 % kTpMailboxU4PerCacheline == 0) &&
                (slot_stride_u4 % kTpMailboxU4PerCacheline == 0) &&
                (ring_max_chunk_u4 % kTpMailboxU4PerCacheline == 0) &&
@@ -127,10 +159,25 @@ struct TpMailboxLayout {
     }
 };
 
+// Reusable per-rank device/host state for the 64B-coalesced decode AllReduce mailbox.
+struct TpMailboxRankState {
+    bool  enabled    = false;
+    TpMailboxLayout lay{};
+    int   max_rows   = 0;
+    void* d_mbox     = nullptr; // [2 * tp * slot_stride_u4] uint4
+    void* d_flags    = nullptr; // [tp * 32] uint32 (128B-isolated lines)
+    void* d_push_ep  = nullptr; // [256 B] producer epoch + arrival + poison
+    void* d_poll_ep  = nullptr; // [256 B] consumer epoch + arrival + poison
+    void* d_peer_bufs  = nullptr; // [tp] uint64_t peer/host mailbox ptrs
+    void* d_peer_flags = nullptr; // [tp] uint64_t peer/host flag ptrs
+    void* my_buf     = nullptr; // non-owning: d_mbox (P2P) or shared host slab
+    void* my_flags   = nullptr; // non-owning: d_flags (P2P) or shared host flags
+};
+
 inline TpMailboxLayout tp_mailbox_layout(int tp, int max_batch, int hidden_size,
                                          int ring_total_i32_elems = 0) {
-    if (!tp_size_supported(tp)) {
-        throw std::invalid_argument("Fail-closed: mailbox --tp must be in 1..8 (got " + std::to_string(tp) + ")");
+    if (!tp_plan_world_size_supported(tp)) {
+        throw std::invalid_argument("Fail-closed: mailbox world_size must be in 1..8 (got " + std::to_string(tp) + ")");
     }
     if (max_batch < 0 || hidden_size < 0 || ring_total_i32_elems < 0) {
         throw std::invalid_argument("Fail-closed: mailbox dimensions must be non-negative");
@@ -182,7 +229,7 @@ inline std::vector<TpPartitionRange> tp_partition_balanced(int total, int n) {
 }
 
 inline TpPartitionRange tp_ring_chunk_range(int total_elems, int tp, int chunk_idx) {
-    if (!tp_size_supported(tp) || chunk_idx < 0 || chunk_idx >= tp || total_elems < 0) {
+    if (!tp_plan_world_size_supported(tp) || chunk_idx < 0 || chunk_idx >= tp || total_elems < 0) {
         throw std::invalid_argument("Fail-closed: invalid ring chunk parameters");
     }
     const int base = total_elems / tp;
@@ -193,12 +240,17 @@ inline TpPartitionRange tp_ring_chunk_range(int total_elems, int tp, int chunk_i
 }
 
 // Largest-remainder (Hamilton) weighted partition preserving exact sum == total and `align` granularity.
+// Fails closed if strict_align is true and `total % align != 0` (never silently drops 128-row alignment).
 inline std::vector<TpPartitionRange> tp_partition_weighted(int total, const std::vector<double>& weights,
-                                                           int align = 1) {
+                                                           int align = 1, bool strict_align = true) {
     const int n = (int)weights.size();
     if (n <= 0) throw std::invalid_argument("Fail-closed: weighted partition requires at least 1 rank");
     if (total < 0 || align <= 0) throw std::invalid_argument("Fail-closed: invalid total or align");
     if (total == 0) return std::vector<TpPartitionRange>((size_t)n, {0, 0});
+    if (strict_align && align > 1 && (total % align) != 0) {
+        throw std::invalid_argument("Fail-closed: partition total (" + std::to_string(total) +
+                                    ") must be a multiple of align (" + std::to_string(align) + ")");
+    }
     const int eff_align = (total % align == 0) ? align : 1;
     const int units = total / eff_align;
 
@@ -307,7 +359,7 @@ struct TpShardPlan {
     std::vector<TpRankShard> ranks;
 
     bool valid(const TpModelDims& dims) const noexcept {
-        if (!tp_size_supported(world_size) || (int)ranks.size() != world_size) return false;
+        if (!tp_plan_world_size_supported(world_size) || (int)ranks.size() != world_size) return false;
         auto check_contiguous = [&](auto getter, int expected_total) -> bool {
             int cur = 0;
             for (int r = 0; r < world_size; ++r) {
@@ -320,6 +372,11 @@ struct TpShardPlan {
         if (!check_contiguous([](const TpRankShard& s) { return s.q_heads; }, dims.n_q_heads)) return false;
         if (!check_contiguous([](const TpRankShard& s) { return s.gdn_v_heads; }, dims.n_gdn_v_heads)) return false;
         if (!check_contiguous([](const TpRankShard& s) { return s.ffn_cols; }, dims.ffn_intermediate)) return false;
+        if (dims.ffn_align > 1) {
+            for (const auto& s : ranks) {
+                if ((s.ffn_cols.start % dims.ffn_align) != 0 || (s.ffn_cols.count % dims.ffn_align) != 0) return false;
+            }
+        }
         if (!check_contiguous([](const TpRankShard& s) { return s.experts; }, dims.n_experts)) return false;
         if (!check_contiguous([](const TpRankShard& s) { return s.layers; }, dims.n_layers)) return false;
         if (kv_policy == KvShardPolicy::Replicated) {
@@ -337,7 +394,7 @@ struct TpShardPlan {
 inline TpShardPlan tp_plan_shards(const TpModelDims& dims, const std::vector<TpDeviceSpec>& devices,
                                   bool allow_weighted_tp = false) {
     const int n = (int)devices.size();
-    if (!tp_size_supported(n)) {
+    if (!tp_plan_world_size_supported(n)) {
         throw std::invalid_argument("Fail-closed: shard plan world_size must be in 1..8 (got " + std::to_string(n) + ")");
     }
     if (dims.n_q_heads < 0 || dims.n_kv_heads < 0 || dims.n_gdn_v_heads < 0 ||
