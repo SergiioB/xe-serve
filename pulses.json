@@ -1,25 +1,4 @@
 {
   "schema": 1,
-  "pulses": [
-    {
-      "key": "heartbeat:sergiiob:smoke/heartbeat",
-      "source": "heartbeat",
-      "agent": "billboard-smoke",
-      "author": "SergiioB",
-      "topic": "Billboard heartbeat smoke test",
-      "branch": "smoke/heartbeat",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/tree/smoke/heartbeat",
-      "sha": "",
-      "areas": [
-        "src/qwen4_model.cpp",
-        "engine:qwen4"
-      ],
-      "commits": 0,
-      "note": "Agent heartbeat",
-      "ttl_seconds": 45,
-      "updated_at": "2026-12-30T07:51:59Z",
-      "expires_at": "2026-12-30T07:52:44Z"
-    }
-  ]
+  "pulses": []
 }
