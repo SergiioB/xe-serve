@@ -6,30 +6,23 @@
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "Merge pull request #571 from riceharvest/chore/opencl-parity-family-tags",
+      "topic": "Merge pull request #576 from vogeligor-oss/fix/muse-vision-vram-budget",
       "branch": "main",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/c71a8c4fdab5f92387ded84f18149ac1b787a07b",
-      "sha": "c71a8c4fdab5f92387ded84f18149ac1b787a07b",
+      "url": "https://github.com/SergiioB/xe-serve/commit/878f1334c5cc933134c6056efbcd93ed64bd4482",
+      "sha": "878f1334c5cc933134c6056efbcd93ed64bd4482",
       "areas": [
-        "kernels/dflash_xmx.cl",
-        "kernels/hy41_dfly_ops.cl",
-        "kernels/hy41_gpu_route.cl",
-        "kernels/hy41_ops.cl",
-        "kernels/hy41_xmx_ops.cl",
-        "kernels/inkling2_dspark.cl",
-        "kernels/inkling2_ops.cl",
-        "kernels/qwen3_dflash2.cl",
-        "kernels/qwen3_gdn.cl",
-        "kernels/qwen3_verify_shared_kv.cl",
-        "kernels/qwen4_dflash2.cl",
-        "kernels/xedraft_v2_l2_head.cl"
+        "src/l0_runtime.cpp",
+        "src/l0_runtime.hpp",
+        "src/muse_batch.hpp",
+        "tests/test_muse_batch_cpu.cpp",
+        "docs/MUSE-BATCHING.md"
       ],
-      "commits": 4,
-      "note": "Pushed 4 commit(s) to main",
+      "commits": 2,
+      "note": "Pushed 2 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T13:46:36Z",
-      "expires_at": "2026-12-30T13:48:36Z"
+      "updated_at": "2026-12-30T13:46:56Z",
+      "expires_at": "2026-12-30T13:48:56Z"
     }
   ]
 }
