@@ -2,24 +2,34 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:main",
-      "source": "commit",
+      "key": "pr:638",
+      "source": "pr",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "Merge pull request #520 from cgarges/pr/ballot-topk",
-      "branch": "main",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/e829072b4a409e688b6f8cc0f5cfe9d70303eb15",
-      "sha": "e829072b4a409e688b6f8cc0f5cfe9d70303eb15",
+      "topic": "test: purge junk/flaky suites and protect proven-good tests",
+      "branch": "t3/e29a4754",
+      "pr": 638,
+      "url": "https://github.com/SergiioB/xe-serve/pull/638",
+      "sha": "e1c6f54cbc768231d90fb6a01669ed25ede2c1c9",
       "areas": [
-        "kernels/muse_glimmer_ops.cl",
-        "src/muse_glimmer_model.cpp"
+        "tests/muse_glimmer_template_dump.cpp",
+        "tests/test_async_prefix_snapshot_protocol.py",
+        "tests/test_c16_swarm_batching_cpu.cpp",
+        "tests/test_cancel_prefix_hygiene.py",
+        "tests/test_dense_batch_scheduler_cpu.cpp",
+        "tests/test_dense_verify_exact_cpu.cpp",
+        "tests/test_dflash_ext_cpu.cpp",
+        "tests/test_dflash_w4_cpu.cpp",
+        "tests/test_digit_combine_exact_cpu.cpp",
+        "tests/test_dspine_b16_cpu.cpp",
+        "tests/test_dsv41_cache_cpu.cpp",
+        "tests/test_dsv41_decode_wait_cpu.cpp"
       ],
-      "commits": 3,
-      "note": "Pushed 3 commit(s) to main",
+      "commits": 0,
+      "note": "PR #638 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T18:47:14Z",
-      "expires_at": "2026-12-30T18:49:14Z"
+      "updated_at": "2026-12-30T18:50:36Z",
+      "expires_at": "2026-12-30T18:52:36Z"
     }
   ]
 }
