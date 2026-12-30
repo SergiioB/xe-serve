@@ -2,34 +2,31 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:638",
+      "key": "pr:639",
       "source": "pr",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "test: purge junk/flaky suites and parallelize static CI gates",
-      "branch": "t3/e29a4754",
-      "pr": 638,
-      "url": "https://github.com/SergiioB/xe-serve/pull/638",
-      "sha": "6359473f7a2b098ee74f5da23d8fbcc6ad46ebfd",
+      "agent": "@vogeligor-oss",
+      "author": "vogeligor-oss",
+      "topic": "perf(muse): keep INT4 scales next to the weights in prefill strips and tiles",
+      "branch": "perf/muse-q4-inline-scales",
+      "pr": 639,
+      "url": "https://github.com/SergiioB/xe-serve/pull/639",
+      "sha": "87c95719539782667ba52c5b7f9cc1b8e9d63987",
       "areas": [
-        "tests/muse_glimmer_template_dump.cpp",
-        "tests/test_async_prefix_snapshot_protocol.py",
-        "tests/test_c16_swarm_batching_cpu.cpp",
-        "tests/test_cancel_prefix_hygiene.py",
-        "tests/test_dense_batch_scheduler_cpu.cpp",
-        "tests/test_dense_verify_exact_cpu.cpp",
-        "tests/test_dflash_ext_cpu.cpp",
-        "tests/test_dflash_w4_cpu.cpp",
-        "tests/test_digit_combine_exact_cpu.cpp",
-        "tests/test_dspine_b16_cpu.cpp",
-        "tests/test_dsv41_cache_cpu.cpp",
-        "tests/test_dsv41_decode_wait_cpu.cpp"
+        "kernels/build_all.sh",
+        "kernels/muse_glimmer_ops.cl",
+        "src/muse_glimmer_model.cpp",
+        "src/muse_int4_defaults.hpp",
+        "src/muse_q4_strip.hpp",
+        "tests/test_muse_q4_strip_cpu.cpp",
+        "tests/test_muse_q4_t16_gpu.cpp",
+        "docs/reference/xe2-xmx-kroq-playbooks.md",
+        "skills/xe-serve-xe2-xmx-playbooks/SKILL.md"
       ],
       "commits": 0,
-      "note": "PR #638 synchronize",
+      "note": "PR #639 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T18:23:51Z",
-      "expires_at": "2026-12-30T18:25:51Z"
+      "updated_at": "2026-12-30T18:36:46Z",
+      "expires_at": "2026-12-30T18:38:46Z"
     }
   ]
 }
