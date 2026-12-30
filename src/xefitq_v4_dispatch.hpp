@@ -55,7 +55,10 @@ inline XeFitqV4Route select_xefitq_v4_route(int m_rows, const XeFitqV4Header& hd
     const bool no_h128_or_tail = (!hdr.use_h128_out() && hdr.n_out == hdr.n_pad);
     const bool h128_aligned = (!hdr.use_h128_out() || (hdr.n_pad & 127u) == 0u);
     const bool verify_legacy_ok = !hdr.use_h128_out() && (is_k4_b16 || is_k2_b16);
-    const bool verify_m6_ok = !env.no_fuse && h128_aligned && (is_k4_b16 || is_k3_b16 || is_k2_b16);
+    // Pro B70 silicon: DirectRegBatchXmx outperforms VerifyXmxM2_16 on H128Out for M=2..16
+    // (+15.2% on live Qwen4-KroQ --suffix-draft 4), so keep H128Out on DirectRegBatchXmx unless no_batch_xmx.
+    const bool verify_m6_ok = !env.no_fuse && h128_aligned && (is_k4_b16 || is_k3_b16 || is_k2_b16) &&
+                              (!hdr.use_h128_out() || env.no_batch_xmx);
     if (m_rows <= 16 && !env.no_verify_xmx && hdr.n_out == hdr.n_pad &&
         (verify_legacy_ok || verify_m6_ok)) {
         return XeFitqV4Route::VerifyXmxM2_16;

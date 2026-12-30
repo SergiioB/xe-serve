@@ -1145,8 +1145,11 @@ void test_m6_route_selection_and_rollback() {
         check(select_xefitq_v4_route(1, h_h128, Exl3PrefillDtype::Int8, false, def_env) == XeFitqV4Route::DecodeM1,
               "C++ routing: M=1 always selects DecodeM1");
         for (int m : {2, 3, 5, 7, 13, 16}) {
-            check(select_xefitq_v4_route(m, h_h128, Exl3PrefillDtype::Int8, false, def_env) == XeFitqV4Route::VerifyXmxM2_16,
-                  "C++ routing: default-ON H128 k4/k3/k2 M in [2,16] selects VerifyXmxM2_16");
+            XeFitqV4EnvFlags nob_env{}; nob_env.no_batch_xmx = true;
+            check(select_xefitq_v4_route(m, h_h128, Exl3PrefillDtype::Int8, false, def_env) == XeFitqV4Route::DirectRegBatchXmx,
+                  "C++ routing: default H128 k4/k3/k2 M in [2,16] stays on fast DirectRegBatchXmx");
+            check(select_xefitq_v4_route(m, h_h128, Exl3PrefillDtype::Int8, false, nob_env) == XeFitqV4Route::VerifyXmxM2_16,
+                  "C++ routing: no_batch_xmx H128 k4/k3/k2 M in [2,16] selects VerifyXmxM2_16");
             check(select_xefitq_v4_route(m, h_plain, Exl3PrefillDtype::Int8, false, def_env) == XeFitqV4Route::VerifyXmxM2_16,
                   "C++ routing: default-ON plain k4/k3/k2 M in [2,16] selects VerifyXmxM2_16");
             // XE_KROQ_NO_FUSE=1 disables M6 verify extensions (H_128 k4/k3/k2 and plain k3), falling back to DirectRegBatchXmx.

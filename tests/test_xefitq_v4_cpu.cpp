@@ -715,8 +715,8 @@ void test_tp_slicing_and_routing() {
     check(!xefitq_prefill_uses_int8(Exl3PrefillDtype::Auto, true), "Gemma-4 12B Auto -> exact FP16");
     check(xefitq_prefill_uses_int8(Exl3PrefillDtype::Auto, false), "Non-Gemma-4-12B Auto -> INT8");
     check(select_xefitq_v4_route(1, h, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::DecodeM1, "M=1 -> DecodeM1");
-    check(select_xefitq_v4_route(8, h, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::VerifyXmxM2_16,
-          "M=8 with H128Out k4 (M6 default-ON) -> VerifyXmxM2_16");
+    check(select_xefitq_v4_route(8, h, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::DirectRegBatchXmx,
+          "M=8 with H128Out k4 (default) -> fast DirectRegBatchXmx");
     check(select_xefitq_v4_route(24, h, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::DirectRegBatchXmx,
           "M=24 with H128Out -> DirectRegBatchXmx");
     XeFitqV4EnvFlags env_nofuse{}; env_nofuse.no_fuse = true;
@@ -731,10 +731,9 @@ void test_tp_slicing_and_routing() {
             hf.mask16 = xefitq_v4_bresenham_mask16(hf.p_extra);
             hf.words_per_tile = n16_t;
             hf.flags = kXeFitqV4FlagUseH128Out;
-            const bool expect_verify = (m_test <= 16) && (n16_t == 32u || n16_t == 48u || n16_t == 64u);
             check(select_xefitq_v4_route(m_test, hf, Exl3PrefillDtype::Auto, false, env) ==
-                  (expect_verify ? XeFitqV4Route::VerifyXmxM2_16 : XeFitqV4Route::DirectRegBatchXmx),
-                  "M=2..32 with H128Out routes k2/k3/k4 M<=16 to VerifyXmxM2_16 and others to DirectRegBatchXmx");
+                  XeFitqV4Route::DirectRegBatchXmx,
+                  "M=2..32 with H128Out routes default to fast DirectRegBatchXmx");
             check(select_xefitq_v4_route(m_test, hf, Exl3PrefillDtype::Auto, false, env_nofuse) ==
                   XeFitqV4Route::DirectRegBatchXmx,
                   "XE_KROQ_NO_FUSE=1 routes all H128Out M=2..32 to DirectRegBatchXmx");
