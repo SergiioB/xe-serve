@@ -239,9 +239,12 @@ if(NOT XE_SERVE_BUILD_COMMIT)
     endif()
 endif()
 if(XE_SERVE_BUILD_COMMIT MATCHES "^[0-9a-f]+$")
-    foreach(_xe_tgt xe-serve xe_serve_cli_os xe_serve_http_o2)
-        target_compile_definitions(${_xe_tgt} PRIVATE XE_SERVE_BUILD_COMMIT="${XE_SERVE_BUILD_COMMIT}")
-    endforeach()
+    # Only the two TUs that print the build commit (--version and /v1/capabilities) need the
+    # volatile SHA. Keeping it out of the target-wide compile definitions keeps the ccache key
+    # of the other 40+ objects (and the shared PCH) stable across commits instead of rebuilding
+    # the whole binary on every push.
+    set_source_files_properties(src/main.cpp src/http_server.cpp PROPERTIES
+        COMPILE_DEFINITIONS "XE_SERVE_BUILD_COMMIT=\"${XE_SERVE_BUILD_COMMIT}\"")
 endif()
 
 option(XE_SERVE_FAULT_INJECT "Test-only fault injection hooks (never for release builds)" OFF)

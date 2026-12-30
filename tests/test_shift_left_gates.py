@@ -120,6 +120,17 @@ def test_scorecard_and_perf_demon_fault_injection() -> None:
     assert demon["alarms"][0]["status"] == "RED"
 
 
+def test_build_commit_define_is_scoped_for_ccache() -> None:
+    cmake = (ROOT / "CMakeLists.txt").read_text()
+    assert "set_source_files_properties(src/main.cpp src/http_server.cpp" in cmake, (
+        "XE_SERVE_BUILD_COMMIT must stay scoped to main.cpp/http_server.cpp so ccache keys "
+        "of every other object do not change on every commit"
+    )
+    assert 'target_compile_definitions(${_xe_tgt} PRIVATE XE_SERVE_BUILD_COMMIT' not in cmake, (
+        "per-commit XE_SERVE_BUILD_COMMIT must not be a target-wide compile definition"
+    )
+
+
 def test_xe_exec_guard_and_eval_self_test() -> None:
     xe_exec = ROOT / "scripts/xe-exec"
     # 1. --cpu-only must block GPU binary invocations with rc=3
@@ -153,6 +164,7 @@ def main() -> int:
     test_math_family_fault_injection()
     test_skill_budget_fault_injection()
     test_scorecard_and_perf_demon_fault_injection()
+    test_build_commit_define_is_scoped_for_ccache()
     test_xe_exec_guard_and_eval_self_test()
     print("[PASS] test_shift_left_gates (math-family, skill-budget, scorecard/PerfDemon, xe-exec, eval_skills_ab)")
     return 0
