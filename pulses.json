@@ -2,6 +2,27 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "pr:534",
+      "source": "pr",
+      "agent": "@wronglebowsk",
+      "author": "wronglebowsk",
+      "topic": "fix(gemma4): clamp default EXL3 dense prefill chunk for VRAM headroom",
+      "branch": "fix/gemma4-exl3-vram-chunk-clamp",
+      "pr": 534,
+      "url": "https://github.com/SergiioB/xe-serve/pull/534",
+      "sha": "3c51a9066be6fc9e560e3e83f81c5b6a931b4bc2",
+      "areas": [
+        "src/gemma4_model.cpp",
+        "src/gemma4_xmx_policy.hpp",
+        "tests/test_gemma4_dense_cpu.cpp"
+      ],
+      "commits": 0,
+      "note": "PR #534 synchronize",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T15:25:28Z",
+      "expires_at": "2026-12-30T15:27:28Z"
+    },
+    {
       "key": "branch:main",
       "source": "commit",
       "agent": "@SergiioB",
