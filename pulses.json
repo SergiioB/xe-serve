@@ -1,4 +1,31 @@
 {
   "schema": 1,
-  "pulses": []
+  "pulses": [
+    {
+      "key": "pr:651",
+      "source": "pr",
+      "agent": "@riceharvest",
+      "author": "riceharvest",
+      "topic": "feat(manifold-kv): ManifoldKV v4/v5 (manifold_4b_s4d2b, S4D-2b++, online c_b*, erasure-zeroing)",
+      "branch": "feat/manifoldkv-v5",
+      "pr": 651,
+      "url": "https://github.com/SergiioB/xe-serve/pull/651",
+      "sha": "1b012d4fe1a719197093528e43fd41579884352c",
+      "areas": [
+        "kernels/build_all.sh",
+        "kernels/qwen4_kv_manifold.cl",
+        "src/launcher_catalog.hpp",
+        "src/qwen4_kv_layout.hpp",
+        "src/qwen4_model.cpp",
+        "src/qwen4_model.hpp",
+        "tests/test_manifold_kv_cpu.cpp",
+        "tests/test_q4_asymmetric_kv_cpu.cpp"
+      ],
+      "commits": 0,
+      "note": "PR #651 opened",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-30T23:28:57Z",
+      "expires_at": "2026-12-30T23:30:57Z"
+    }
+  ]
 }
