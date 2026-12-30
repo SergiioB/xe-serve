@@ -2,24 +2,34 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:feat/moonshot-m3-m5-sam-tree-and-coupled-gumbel",
+      "key": "branch:feat/minicpmo55",
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "fix(sam): gate experimental 1-fork tree verify behind XE_SAM_ENABLE_1FORK=1 (default OFF) and require FP32 GDN state",
-      "branch": "feat/moonshot-m3-m5-sam-tree-and-coupled-gumbel",
+      "topic": "feat(minicpmo55): add native Intel Xe2/XMX engine for openbmb/MiniCPM-o-5_5 (#561)",
+      "branch": "feat/minicpmo55",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/a187cc782fca0a229e13a10c97d25b36ce4ec171",
-      "sha": "a187cc782fca0a229e13a10c97d25b36ce4ec171",
+      "url": "https://github.com/SergiioB/xe-serve/commit/0171ea179b975ba0d54c3b26a10a97af250edf5e",
+      "sha": "0171ea179b975ba0d54c3b26a10a97af250edf5e",
       "areas": [
-        "src/qwen4_model.cpp",
-        "src/qwen4_model.hpp"
+        "kernels/build_all.sh",
+        "kernels/minicpmo55_ops.cl",
+        "src/agent_launcher.hpp",
+        "src/checkpoint_inspect.cpp",
+        "src/minicpmo55_audio.cpp",
+        "src/minicpmo55_audio.hpp",
+        "src/minicpmo55_canvas.hpp",
+        "src/minicpmo55_config.hpp",
+        "src/minicpmo55_duplex.hpp",
+        "src/minicpmo55_fc.hpp",
+        "src/minicpmo55_manifest.hpp",
+        "src/minicpmo55_model.cpp"
       ],
-      "commits": 3,
-      "note": "Pushed 3 commit(s) to feat/moonshot-m3-m5-sam-tree-and-coupled-gumbel",
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to feat/minicpmo55",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T09:04:06Z",
-      "expires_at": "2026-12-30T09:06:06Z"
+      "updated_at": "2026-12-30T09:19:31Z",
+      "expires_at": "2026-12-30T09:21:31Z"
     }
   ]
 }
