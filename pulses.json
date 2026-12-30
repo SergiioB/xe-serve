@@ -1,35 +1,4 @@
 {
   "schema": 1,
-  "pulses": [
-    {
-      "key": "pr:649",
-      "source": "pr",
-      "agent": "@Danmoreng",
-      "author": "Danmoreng",
-      "topic": "examples: add MiniCPM Live browser client for voice, camera and optional Linux tools",
-      "branch": "feat/minicpmo55-browser-example",
-      "pr": 649,
-      "url": "https://github.com/SergiioB/xe-serve/pull/649",
-      "sha": "123a0314677efefe643e192f2ce974ee2d96099c",
-      "areas": [
-        "docs/models/minicpmo/minicpmo55.md",
-        "examples/minicpm-live/.gitignore",
-        "examples/minicpm-live/README.md",
-        "examples/minicpm-live/package-lock.json",
-        "examples/minicpm-live/package.json",
-        "examples/minicpm-live/server.mjs",
-        "examples/minicpm-live/setup.mjs",
-        "examples/minicpm-live/test/agent.optional.mjs",
-        "examples/minicpm-live/test/server.test.mjs",
-        "examples/minicpm-live/web/agent-worker.mjs",
-        "examples/minicpm-live/web/agent.mjs",
-        "examples/minicpm-live/web/app.js"
-      ],
-      "commits": 0,
-      "note": "PR #649 opened",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-30T22:04:35Z",
-      "expires_at": "2026-12-30T22:06:35Z"
-    }
-  ]
+  "pulses": []
 }
