@@ -6,24 +6,22 @@
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "Merge pull request #538 from athenagaliotos-pixel/cascade-xmx-attention",
+      "topic": "Merge pull request #539 from athenagaliotos-pixel/cascade-dflash2",
       "branch": "main",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/d680df3cd5c05c3f6cb80d027e4c368ef83d56b9",
-      "sha": "d680df3cd5c05c3f6cb80d027e4c368ef83d56b9",
+      "url": "https://github.com/SergiioB/xe-serve/commit/7cfa395cb0d0c8751f89e788c46ea1018b9451f4",
+      "sha": "7cfa395cb0d0c8751f89e788c46ea1018b9451f4",
       "areas": [
-        "kernels/build_all.sh",
-        "kernels/qwen4_dflash2.cl",
-        "src/nemotron_h_model.cpp",
-        "src/nemotron_h_model.hpp",
-        "src/nemotron_h_verify.cpp",
-        "tests/test_nemotron_h_xmx_attn_gpu.cpp"
+        "src/nemotron_h_dflash.cpp",
+        "src/nemotron_h_dflash.hpp",
+        "src/nemotron_h_dflash_config.hpp",
+        "tests/test_nemotron_h_dflash_cpu.cpp"
       ],
-      "commits": 7,
-      "note": "Pushed 7 commit(s) to main",
+      "commits": 5,
+      "note": "Pushed 5 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T08:33:23Z",
-      "expires_at": "2026-12-31T08:35:23Z"
+      "updated_at": "2026-12-31T08:34:16Z",
+      "expires_at": "2026-12-31T08:36:16Z"
     }
   ]
 }
