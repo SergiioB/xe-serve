@@ -142,14 +142,16 @@ use single-slot serve for video requests.
 
 Video support requires an FFmpeg build linked at compile time. `XE_FFMPEG`
 defaults to `ON`; CMake probes `libavformat`/`libavcodec`/`libswscale`/
-`libavutil` via pkg-config in `XE_FFMPEG_ROOT` (default: `~/ffmpeg-xpu-webm`
-if present, else `~/ffmpeg-xpu`; the WebM-enabled build is preferred because
-the H.264-only `~/ffmpeg-xpu` build cannot decode WebM). If the probe fails
-the build still succeeds with a stub and `video_url` requests fail closed with
-an error instead of decoding. Point at another prefix with
+`libavutil` via pkg-config in `XE_FFMPEG_ROOT` (default: `<repo>/sdk/ffmpeg`
+if present, else `~/ffmpeg-xpu-webm` if present, else `~/ffmpeg-xpu`; the
+WebM-enabled build is preferred because the H.264-only `~/ffmpeg-xpu` build
+cannot decode WebM). `install.sh` builds the pinned, WebM-capable FFmpeg
+8.0.4 from source into `sdk/ffmpeg` (git-ignored) when no usable prefix is
+found; pass `--no-ffmpeg` to skip that. If the probe fails the build still
+succeeds with a stub and `video_url` requests fail closed with an error
+instead of decoding. Point at another prefix with
 `-DXE_FFMPEG_ROOT=<prefix>`; use `-DXE_FFMPEG=OFF` to build without video
-support at all. `install.sh` builds with the default probe, so a missing
-FFmpeg prefix only disables video, never the rest of the server.
+support at all.
 
 ## Memory and cache
 

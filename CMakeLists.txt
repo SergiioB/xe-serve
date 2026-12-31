@@ -11,16 +11,19 @@ option(XE_SERVE_USE_CCACHE "Use ccache or sccache compiler launcher when availab
 option(XE_SERVE_USE_FAST_LINKER "Use mold or lld linker when available" ON)
 option(XE_SERVE_LTO "Enable interprocedural optimization (LTO) for release builds" OFF)
 option(XE_FFMPEG "Enable Muse Glimmer video support (CPU MP4/H.264 via FFmpeg)" ON)
-# Prefer a WebM-enabled (matroska + VP8/VP9/AV1) FFmpeg when present; the
-# H.264-only build in ~/ffmpeg-xpu (muse-inference recipe) cannot decode WebM.
-if(EXISTS "$ENV{HOME}/ffmpeg-xpu-webm/lib/pkgconfig/libavformat.pc")
+# Prefer the in-repo sdk/ffmpeg prefix built by install.sh; then a WebM-enabled
+# (matroska + VP8/VP9/AV1) FFmpeg; the H.264-only build in ~/ffmpeg-xpu
+# (muse-inference recipe) cannot decode WebM.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/sdk/ffmpeg/lib/pkgconfig/libavformat.pc")
+    set(XE_FFMPEG_ROOT_DEFAULT "${CMAKE_CURRENT_SOURCE_DIR}/sdk/ffmpeg")
+elseif(EXISTS "$ENV{HOME}/ffmpeg-xpu-webm/lib/pkgconfig/libavformat.pc")
     set(XE_FFMPEG_ROOT_DEFAULT "$ENV{HOME}/ffmpeg-xpu-webm")
 elseif(EXISTS "$ENV{HOME}/ffmpeg-xpu/lib/pkgconfig/libavformat.pc")
     set(XE_FFMPEG_ROOT_DEFAULT "$ENV{HOME}/ffmpeg-xpu")
 else()
     set(XE_FFMPEG_ROOT_DEFAULT "")
 endif()
-set(XE_FFMPEG_ROOT "${XE_FFMPEG_ROOT_DEFAULT}" CACHE PATH "FFmpeg install prefix (default: ~/ffmpeg-xpu-webm if present, else ~/ffmpeg-xpu)")
+set(XE_FFMPEG_ROOT "${XE_FFMPEG_ROOT_DEFAULT}" CACHE PATH "FFmpeg install prefix (default: <repo>/sdk/ffmpeg if present, else ~/ffmpeg-xpu-webm if present, else ~/ffmpeg-xpu)")
 
 set(XE_SERVE_PCH_ENABLED OFF)
 if(XE_USE_PCH AND XE_SERVE_USE_PCH)
