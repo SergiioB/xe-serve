@@ -2,30 +2,29 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:main",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "Merge pull request #668 from SergiioB/perf/deepseek-v41-flash-igc-zeinfo-optimizer",
-      "branch": "main",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/349c0491bcca3652d12f2b5afab10a877bcfef48",
-      "sha": "349c0491bcca3652d12f2b5afab10a877bcfef48",
+      "key": "pr:653",
+      "source": "pr",
+      "agent": "@TimurY91",
+      "author": "TimurY91",
+      "topic": "perf(qwen4): stage and sparsely cache --kv-resident blocks when experts are fully resident",
+      "branch": "pr/kv-resident-stage",
+      "pr": 653,
+      "url": "https://github.com/SergiioB/xe-serve/pull/653",
+      "sha": "3e84e29916c425a087aa69658659f73a955338e0",
       "areas": [
-        "kernels/hy41_ops.cl",
-        "kernels/inkling2_ops.cl",
-        "kernels/muse_glimmer_ops.cl",
-        "kernels/qwen4_kv_int4.cl",
-        "kernels/qwen4_kv_manifold.cl",
-        "kernels/qwen4_ops.cl",
-        "kernels/xe2_ops.cl",
-        "tools/analyze_ze_info_fleet.py"
+        "kernels/build_all.sh",
+        "kernels/qwen4_paged_kv.cl",
+        "src/qwen4_kv_resident.hpp",
+        "src/qwen4_kv_stage_cpu.hpp",
+        "src/qwen4_model.cpp",
+        "src/qwen4_model.hpp",
+        "tests/test_qwen4_kv_stage_cpu.cpp"
       ],
-      "commits": 2,
-      "note": "Pushed 2 commit(s) to main",
+      "commits": 0,
+      "note": "PR #653 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T12:31:14Z",
-      "expires_at": "2026-12-31T12:33:14Z"
+      "updated_at": "2026-12-31T12:54:28Z",
+      "expires_at": "2026-12-31T12:56:28Z"
     }
   ]
 }
