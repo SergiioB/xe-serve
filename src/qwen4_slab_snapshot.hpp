@@ -15,6 +15,7 @@
 // stays out of scope.
 
 #include "crc32c.hpp"
+#include "platform_compat.hpp"
 #include "qwen4_gdn_state.hpp"
 #include "qwen4_kv_layout.hpp"
 #include "qwen4_prefix_cache.hpp"

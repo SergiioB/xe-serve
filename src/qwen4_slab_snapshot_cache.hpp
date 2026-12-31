@@ -19,6 +19,7 @@
 //     existing M=1 live/suffix path.
 
 #include "env_num.hpp"
+#include "platform_compat.hpp"
 #include "qwen4_slab_live_suffix.hpp"
 #include "qwen4_slab_snapshot.hpp"
 #include "sha256.hpp"
@@ -33,7 +34,6 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
-#include <dirent.h>
 #include <exception>
 #include <fcntl.h>
 #include <filesystem>
@@ -3168,96 +3168,99 @@ private:
         if (!std::filesystem::is_directory(cfg_.dir, ec) || ec) {
             throw std::runtime_error("Fail-closed: slab snapshot cache dir is not a directory: '" + cfg_.dir + "'");
         }
-        DIR* dirp = ::opendir(cfg_.dir.c_str());
-        if (dirp == nullptr) {
+        std::error_code scan_ec;
+        std::filesystem::directory_iterator it(cfg_.dir, scan_ec);
+        if (scan_ec) {
             throw std::runtime_error("Fail-closed: slab snapshot cache cannot scan dir '" + cfg_.dir +
-                                     "': " + std::strerror(errno));
+                                     "': " + scan_ec.message());
         }
         struct Scanned {
             std::string key;
             std::string filename;
             slab_snapshot_cache_detail::DiskMeta meta;
-            int64_t mtime_sec = 0;
-            int64_t mtime_nsec = 0;
+            std::filesystem::file_time_type mtime{};
         };
         std::vector<Scanned> scanned;
-        try {
-            while (struct dirent* ent = ::readdir(dirp)) {
-                const std::string name = ent->d_name;
-                if (name == "." || name == "..") continue;
-                const bool q4sl_tmp = name.find(".q4sl.tmp.") != std::string::npos;
-                const bool q4sld_tmp = cfg_.delta_enabled &&
-                                       name.find(".q4sld.tmp.") != std::string::npos;
-                const bool q4sv_tmp = cfg_.vision_cache &&
-                                      name.find(".q4sv.tmp.") != std::string::npos;
-                const bool q4svd_tmp = cfg_.vision_cache && cfg_.delta_enabled &&
-                                       name.find(".q4svd.tmp.") != std::string::npos;
-                if (q4sl_tmp || q4sld_tmp || q4sv_tmp || q4svd_tmp) {
-                    const std::string tmp_path = slab_snapshot_cache_detail::disk_path(cfg_.dir, name);
-                    if (::unlink(tmp_path.c_str()) != 0 && errno != ENOENT) {
-                        throw std::runtime_error("Fail-closed: slab snapshot cache cannot remove temp file '" +
-                                                 tmp_path + "': " + std::strerror(errno));
-                    }
-                    continue;
+        const std::filesystem::directory_iterator end;
+        for (; !scan_ec && it != end; it.increment(scan_ec)) {
+            const std::string name = it->path().filename().string();
+            const bool q4sl_tmp = name.find(".q4sl.tmp.") != std::string::npos;
+            const bool q4sld_tmp = cfg_.delta_enabled &&
+                                   name.find(".q4sld.tmp.") != std::string::npos;
+            const bool q4sv_tmp = cfg_.vision_cache &&
+                                  name.find(".q4sv.tmp.") != std::string::npos;
+            const bool q4svd_tmp = cfg_.vision_cache && cfg_.delta_enabled &&
+                                   name.find(".q4svd.tmp.") != std::string::npos;
+            if (q4sl_tmp || q4sld_tmp || q4sv_tmp || q4svd_tmp) {
+                const std::string tmp_path = slab_snapshot_cache_detail::disk_path(cfg_.dir, name);
+                if (::unlink(tmp_path.c_str()) != 0 && errno != ENOENT) {
+                    throw std::runtime_error("Fail-closed: slab snapshot cache cannot remove temp file '" +
+                                             tmp_path + "': " + std::strerror(errno));
                 }
-                const bool ends_q4sl = name.size() >= 5 && name.compare(name.size() - 5, 5, ".q4sl") == 0;
-                const bool ends_q4sld = cfg_.delta_enabled && name.size() >= 6 &&
-                                        name.compare(name.size() - 6, 6, ".q4sld") == 0;
-                const bool ends_q4sv = cfg_.vision_cache && name.size() >= 5 &&
-                                       name.compare(name.size() - 5, 5, ".q4sv") == 0;
-                const bool ends_q4svd = cfg_.vision_cache && cfg_.delta_enabled && name.size() >= 6 &&
-                                        name.compare(name.size() - 6, 6, ".q4svd") == 0;
-                if (!ends_q4sl && !ends_q4sld && !ends_q4sv && !ends_q4svd) continue;
-                std::string key;
-                if (ends_q4sl) {
-                    if (!slab_snapshot_cache_detail::parse_cache_filename(name, &key)) {
-                        throw std::runtime_error("Fail-closed: slab snapshot cache invalid cache filename '" + name + "'");
-                    }
-                } else if (ends_q4sv) {
-                    if (!slab_snapshot_cache_detail::parse_vision_cache_filename(name, &key)) {
-                        throw std::runtime_error("Fail-closed: slab snapshot cache invalid vision cache filename '" + name + "'");
-                    }
-                } else if (ends_q4svd) {
-                    if (!slab_snapshot_cache_detail::parse_vision_delta_cache_filename(name, &key)) {
-                        throw std::runtime_error(
-                            "Fail-closed: slab snapshot cache invalid vision delta cache filename '" + name + "'");
-                    }
-                } else {
-                    if (!slab_snapshot_cache_detail::parse_delta_cache_filename(name, &key)) {
-                        throw std::runtime_error("Fail-closed: slab snapshot cache invalid delta cache filename '" + name + "'");
-                    }
-                }
-                const std::string path = slab_snapshot_cache_detail::disk_path(cfg_.dir, name);
-                struct stat st{};
-                if (::stat(path.c_str(), &st) != 0) {
-                    throw std::runtime_error("Fail-closed: slab snapshot cache cannot stat '" + path +
-                                             "': " + std::strerror(errno));
-                }
-                if (!S_ISREG(st.st_mode)) {
-                    throw std::runtime_error("Fail-closed: slab snapshot cache entry is not a regular file: '" + path + "'");
-                }
-                Scanned sc;
-                sc.key = key;
-                sc.filename = name;
-                sc.meta = ends_q4sl
-                              ? slab_snapshot_cache_detail::read_disk_meta(path, key)
-                              : (ends_q4sv
-                                     ? slab_snapshot_cache_detail::read_disk_vision_meta(path, key)
-                                     : (ends_q4svd
-                                            ? slab_snapshot_cache_detail::read_disk_vision_delta_meta(path, key)
-                                            : slab_snapshot_cache_detail::read_disk_delta_meta(path, key)));
-                sc.mtime_sec = (int64_t)st.st_mtim.tv_sec;
-                sc.mtime_nsec = (int64_t)st.st_mtim.tv_nsec;
-                scanned.push_back(std::move(sc));
+                continue;
             }
-        } catch (...) {
-            ::closedir(dirp);
-            throw;
+            const bool ends_q4sl = name.size() >= 5 && name.compare(name.size() - 5, 5, ".q4sl") == 0;
+            const bool ends_q4sld = cfg_.delta_enabled && name.size() >= 6 &&
+                                    name.compare(name.size() - 6, 6, ".q4sld") == 0;
+            const bool ends_q4sv = cfg_.vision_cache && name.size() >= 5 &&
+                                   name.compare(name.size() - 5, 5, ".q4sv") == 0;
+            const bool ends_q4svd = cfg_.vision_cache && cfg_.delta_enabled && name.size() >= 6 &&
+                                    name.compare(name.size() - 6, 6, ".q4svd") == 0;
+            if (!ends_q4sl && !ends_q4sld && !ends_q4sv && !ends_q4svd) continue;
+            std::string key;
+            if (ends_q4sl) {
+                if (!slab_snapshot_cache_detail::parse_cache_filename(name, &key)) {
+                    throw std::runtime_error("Fail-closed: slab snapshot cache invalid cache filename '" + name + "'");
+                }
+            } else if (ends_q4sv) {
+                if (!slab_snapshot_cache_detail::parse_vision_cache_filename(name, &key)) {
+                    throw std::runtime_error("Fail-closed: slab snapshot cache invalid vision cache filename '" + name + "'");
+                }
+            } else if (ends_q4svd) {
+                if (!slab_snapshot_cache_detail::parse_vision_delta_cache_filename(name, &key)) {
+                    throw std::runtime_error(
+                        "Fail-closed: slab snapshot cache invalid vision delta cache filename '" + name + "'");
+                }
+            } else {
+                if (!slab_snapshot_cache_detail::parse_delta_cache_filename(name, &key)) {
+                    throw std::runtime_error("Fail-closed: slab snapshot cache invalid delta cache filename '" + name + "'");
+                }
+            }
+            const std::string path = slab_snapshot_cache_detail::disk_path(cfg_.dir, name);
+            std::error_code stat_ec;
+            const std::filesystem::file_status st = it->status(stat_ec);
+            if (stat_ec) {
+                throw std::runtime_error("Fail-closed: slab snapshot cache cannot stat '" + path +
+                                         "': " + stat_ec.message());
+            }
+            if (!std::filesystem::is_regular_file(st)) {
+                throw std::runtime_error("Fail-closed: slab snapshot cache entry is not a regular file: '" + path + "'");
+            }
+            std::error_code mtime_ec;
+            const std::filesystem::file_time_type mtime = it->last_write_time(mtime_ec);
+            if (mtime_ec) {
+                throw std::runtime_error("Fail-closed: slab snapshot cache cannot stat '" + path +
+                                         "': " + mtime_ec.message());
+            }
+            Scanned sc;
+            sc.key = key;
+            sc.filename = name;
+            sc.meta = ends_q4sl
+                          ? slab_snapshot_cache_detail::read_disk_meta(path, key)
+                          : (ends_q4sv
+                                 ? slab_snapshot_cache_detail::read_disk_vision_meta(path, key)
+                                 : (ends_q4svd
+                                        ? slab_snapshot_cache_detail::read_disk_vision_delta_meta(path, key)
+                                        : slab_snapshot_cache_detail::read_disk_delta_meta(path, key)));
+            sc.mtime = mtime;
+            scanned.push_back(std::move(sc));
         }
-        ::closedir(dirp);
+        if (scan_ec) {
+            throw std::runtime_error("Fail-closed: slab snapshot cache cannot scan dir '" + cfg_.dir +
+                                     "': " + scan_ec.message());
+        }
         std::sort(scanned.begin(), scanned.end(), [](const Scanned& a, const Scanned& b) {
-            if (a.mtime_sec != b.mtime_sec) return a.mtime_sec < b.mtime_sec;
-            if (a.mtime_nsec != b.mtime_nsec) return a.mtime_nsec < b.mtime_nsec;
+            if (a.mtime != b.mtime) return a.mtime < b.mtime;
             return a.key < b.key;
         });
         for (auto& sc : scanned) {
