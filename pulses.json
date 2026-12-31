@@ -2,24 +2,34 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:659",
+      "key": "pr:648",
       "source": "pr",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "Fix Muse Glimmer serve abort on unset XE_RAM_NGRAM_PERSIST",
-      "branch": "cursor/muse-ngram-env-null-03ea",
-      "pr": 659,
-      "url": "https://github.com/SergiioB/xe-serve/pull/659",
-      "sha": "e063591b6d8bf4f7222021e4dea9e0b506ff9faf",
+      "agent": "@tuhochi",
+      "author": "tuhochi",
+      "topic": "fix(serving): enforce declared tool names and reject orphan controls across native tool formats",
+      "branch": "fix/nemochonk-orphan-args",
+      "pr": 648,
+      "url": "https://github.com/SergiioB/xe-serve/pull/648",
+      "sha": "108a5db696844a2bbe77ff708979d540d26b2760",
       "areas": [
-        "src/env_num.hpp",
-        "tests/test_env_num_cpu.cpp"
+        "src/http_server.cpp",
+        "src/http_server.hpp",
+        "src/mistral_tool_constraint.hpp",
+        "src/nemochonk_model.cpp",
+        "src/nemochonk_slot_rows.hpp",
+        "src/sampler.hpp",
+        "src/sampling_params.hpp",
+        "src/structured_output.cpp",
+        "src/structured_output.hpp",
+        "tests/test_glm53_tools_cpu.cpp",
+        "tests/test_http_boundary_cpu.cpp",
+        "tests/test_inspect_and_templates.cpp"
       ],
       "commits": 0,
-      "note": "PR #659 opened",
+      "note": "PR #648 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T09:56:41Z",
-      "expires_at": "2026-12-31T09:58:41Z"
+      "updated_at": "2026-12-31T10:17:55Z",
+      "expires_at": "2026-12-31T10:19:55Z"
     }
   ]
 }
