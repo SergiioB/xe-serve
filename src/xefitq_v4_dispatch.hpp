@@ -47,7 +47,10 @@ inline XeFitqV4Route select_xefitq_v4_route(int m_rows, const XeFitqV4Header& hd
                                             Exl3PrefillDtype policy, bool is_gemma4_12b,
                                             const XeFitqV4EnvFlags& env) noexcept {
     if (m_rows <= 1) return XeFitqV4Route::DecodeM1;
-    const bool allow_i8 = !env.prefill_fp16 && xefitq_prefill_uses_int8(policy, is_gemma4_12b);
+    // KroQ v3 dense spine tensors with FLAG_ZEROSLM_3600=0 use exact FP16 Horner cubic02
+    // (never clip them through the 8-bit 0x3600 LUT in s8x8 prefill/batch kernels).
+    const bool allow_i8 = !env.prefill_fp16 && hdr.zeroslm_3600() &&
+                          xefitq_prefill_uses_int8(policy, is_gemma4_12b);
     if (!allow_i8) return XeFitqV4Route::ExactFp16;
     const bool is_k4_b16 = (hdr.state_bits == 16u && hdr.n16 == 64u && hdr.mask16 == 0u);
     const bool is_k3_b16 = (hdr.state_bits == 16u && hdr.n16 == 48u && hdr.mask16 == 0u);

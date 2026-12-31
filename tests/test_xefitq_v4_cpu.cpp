@@ -691,10 +691,11 @@ void test_fail_closed_safetensors_detector() {
 
 void test_tp_slicing_and_routing() {
     XeFitqV4Header h{};
+    h.magic = kKroqMagicKrq1;
     h.wire_ver_raw = 41u; h.wire_ver_u32 = 41u;
     h.n_out = 256u; h.k_in = 512u; h.n_pad = 256u; h.k_pad = 512u;
     h.state_bits = 16u; h.n16 = 64u; h.words_per_tile = 64u; h.n_tiles = 512u;
-    h.flags = kXeFitqV4FlagUseH128Out;
+    h.flags = kXeFitqV4FlagUseH128Out | kXeFitqV4FlagZeroSlm3600V1;
 
     XeFitqV4SlicePlan row_r0{}, row_r1{}, col_r0{}, col_r1{};
     check(plan_xefitq_v4_shard_slice(h, {XeFitqV4ShardAxis::RowN, 0, 2}, row_r0), "plan RowN rank 0");
@@ -734,7 +735,7 @@ void test_tp_slicing_and_routing() {
             hf.p_extra = n16_t & 15u;
             hf.mask16 = xefitq_v4_bresenham_mask16(hf.p_extra);
             hf.words_per_tile = n16_t;
-            hf.flags = kXeFitqV4FlagUseH128Out;
+            hf.flags = kXeFitqV4FlagUseH128Out | kXeFitqV4FlagZeroSlm3600V1;
             check(select_xefitq_v4_route(m_test, hf, Exl3PrefillDtype::Auto, false, env) ==
                   XeFitqV4Route::DirectRegBatchXmx,
                   "M=2..32 with H128Out routes default to fast DirectRegBatchXmx");
@@ -742,6 +743,16 @@ void test_tp_slicing_and_routing() {
                   XeFitqV4Route::DirectRegBatchXmx,
                   "XE_KROQ_NO_FUSE=1 routes all H128Out M=2..32 to DirectRegBatchXmx");
         }
+    }
+    // KroQ v3 analytical FP16 cubic02 tensors (FLAG_ZEROSLM_3600=0) MUST route M>1 to ExactFp16.
+    XeFitqV4Header h_f16_cubic = h;
+    h_f16_cubic.flags = kXeFitqV4FlagUseH128Out;
+    check(select_xefitq_v4_route(1, h_f16_cubic, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::DecodeM1,
+          "KRQ1 zeroslm_3600=0 M=1 -> DecodeM1");
+    for (int m_f16 : {8, 24, 128}) {
+        check(select_xefitq_v4_route(m_f16, h_f16_cubic, Exl3PrefillDtype::Auto, false, env) ==
+              XeFitqV4Route::ExactFp16,
+              "KRQ1 zeroslm_3600=0 M>1 -> ExactFp16 (never s8 0x3600 LUT)");
     }
     for (uint32_t n16_hi : {82u, 88u, 96u}) {
         XeFitqV4Header h_hi = h;
@@ -769,7 +780,7 @@ void test_tp_slicing_and_routing() {
           "state_bits=18 falls back to L2StripS8S8");
 
     XeFitqV4Header h_no_h128 = h;
-    h_no_h128.flags = 0u;
+    h_no_h128.flags = kXeFitqV4FlagZeroSlm3600V1;
     check(select_xefitq_v4_route(8, h_no_h128, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::VerifyXmxM2_16,
           "M=8 without H128Out -> VerifyXmxM2_16");
     check(select_xefitq_v4_route(24, h_no_h128, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::DirectRegBatchXmx,
