@@ -2,14 +2,14 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:perf/moonshot-wait-hunter-100x",
-      "source": "commit",
+      "key": "pr:663",
+      "source": "pr",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "perf(wait-hunter): eliminate 22 host stalls, polling loops, and redundant GPU syncs across engines & schedulers",
+      "topic": "perf(runtime): eliminate 22 host stalls, polling loops, and redundant GPU syncs across engines and schedulers",
       "branch": "perf/moonshot-wait-hunter-100x",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/de59a9dd8c6a6e89a2af5c50769e74a809b5e9b1",
+      "pr": 663,
+      "url": "https://github.com/SergiioB/xe-serve/pull/663",
       "sha": "de59a9dd8c6a6e89a2af5c50769e74a809b5e9b1",
       "areas": [
         "src/dense_batch_scheduler.hpp",
@@ -25,11 +25,11 @@
         "src/llama_model.cpp",
         "src/muse_batch.hpp"
       ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to perf/moonshot-wait-hunter-100x",
+      "commits": 0,
+      "note": "PR #663 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T11:46:29Z",
-      "expires_at": "2026-12-31T11:48:29Z"
+      "updated_at": "2026-12-31T11:46:46Z",
+      "expires_at": "2026-12-31T11:48:46Z"
     },
     {
       "key": "pr:662",
