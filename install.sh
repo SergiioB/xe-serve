@@ -20,6 +20,7 @@ PREBUILT_BUNDLE=""
 PREBUILT_SHA256_ARG=""
 PREBUILT_PREFIX="${HOME}/.local/share/xe-serve"
 PREBUILT_BIN_DIR="${HOME}/.local/bin"
+INSTALL_DG2_KERNELS=0
 
 # Every module kernels/build_all.sh builds (tests/test_kernel_manifest.py keeps the two lists equal).
 KERNEL_STEMS="xe2_ops inkling2_ops inkling2_ops_decode128 qwen3_gdn qwen3_dflash2 qwen4_dflash2 qwen4_dflash2_decode128 dflash_xmx inkling2_dspark xebit3_kernels xebit3_kernels_decode128 hf_int4_kernels hf_int4_kernels_decode128 qwen4_ops qwen4_ops_decode128 qwen4_kv_int4 qwen4_kv_int4_decode128 qwen4_kv_manifold qwen4_kv_manifold_decode128 qwen4_loop qwen4_vision qwen4_moe_kernels qwen4_moe_kernels_decode128 qwen4_i8_tiers qwen4_i8_tiers_decode128 qwen4_multislot qwen4_exl3 qwen4_exl3_decode128 exl3_dense_prefill_l2 glm5_next_ops glm5_next_ops_decode128 deepseek_v41_ops deepseek_v41_ops_decode128 nemochonk_ops nemochonk_ops_decode128 nemochonk_exl3_ops muse_glimmer_ops muse_glimmer_ops_decode128"
@@ -84,6 +85,12 @@ report_gpu_detection() {
     echo "       Optional native AOT build: KERNEL_DEVS=lnl_m,ptl bash kernels/build_all.sh (requires ocloc with lnl_m/ptl support)."
   elif printf '%s\n' "$dev_out" | grep -qE 'arch=bmg_g(21|31)\b'; then
     echo "[Info] Detected discrete Intel Arc Battlemage GPU (native AOT kernels ready)."
+  elif printf '%s\n' "$dev_out" | grep -qE 'arch=acm_g10\b'; then
+    local pack_ver="${KERNEL_PACK_VERSION:-${XE_SERVE_VERSION:-v0.20.0}}"
+    echo "[Info] Detected Intel Arc Alchemist / DG2 GPU (arch=acm_g10). DG2 kernels are distributed separately from the Battlemage pack."
+    echo "       Optional prebuilt DG2 pack: ./install.sh --dg2-kernels (xe-serve-kernels-dg2-${pack_ver}.tar.gz)."
+    echo "       Or build locally: KERNEL_DEVS=acm_g10 KERNEL_GATE_FREE_DEVS=acm_g10 ALLOW_MISSING_KERNELS=1 bash kernels/build_all.sh"
+    echo "       When serving on DG2 set XE_ALLOW_KERNEL_SPILLS=1 (see docs/DG2.md)."
   fi
 }
 
@@ -94,6 +101,7 @@ while [ $# -gt 0 ]; do
     --update) UPDATE_MODE=1; INSTALL_BIN=1; shift ;;
     --check) UPDATE_CHECK_ONLY=1; shift ;;
     --pre) UPDATE_INCLUDE_PRE=1; shift ;;
+    --dg2-kernels) INSTALL_DG2_KERNELS=1; shift ;;
     --bundle)
       [ $# -ge 2 ] || { echo "Error: missing value for --bundle" >&2; exit 1; }
       PREBUILT=1; INSTALL_BIN=1; PREBUILT_BUNDLE="$2"; shift 2 ;;
@@ -118,6 +126,7 @@ while [ $# -gt 0 ]; do
       echo "  --bundle-sha256 HEX Expected SHA-256 hex digest for the prebuilt tarball."
       echo "  --prefix <dir>      Install directory for --prebuilt (default: ~/.local/share/xe-serve)."
       echo "  --bin-dir <dir>     Symlink directory for --prebuilt (default: ~/.local/bin)."
+      echo "  --dg2-kernels       Source install: also download the optional SHA-256-verified DG2/acm_g10 kernel pack into kernels/."
       exit 0
       ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
@@ -472,6 +481,58 @@ download_kernels() {
   trap - RETURN
 }
 
+download_dg2_kernels() {
+  local pack_ver="${KERNEL_PACK_VERSION:-${XE_SERVE_VERSION}}"
+  local tarball="xe-serve-kernels-dg2-${pack_ver}.tar.gz"
+  local base_url="https://github.com/SergiioB/xe-serve/releases/download/${pack_ver}"
+  local url="${base_url}/${tarball}"
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "Error: curl required to download optional DG2 kernel pack ${url}." >&2
+    exit 1
+  fi
+  local tmp_tar tmp_dir tmp_sha expected got_sha
+  tmp_tar="$(mktemp)"
+  tmp_sha="$(mktemp)"
+  tmp_dir="$(mktemp -d)"
+  trap 'rm -rf "$tmp_tar" "$tmp_sha" "$tmp_dir"' RETURN
+  echo "==> Downloading optional SHA-256-verified DG2 kernel pack (${tarball})..."
+  if ! curl -fsSL "${base_url}/${tarball}.sha256" -o "$tmp_sha" \
+     || ! curl -fL "$url" -o "$tmp_tar"; then
+    echo "Error: failed to download ${tarball} or its .sha256 checksum." >&2
+    echo "Build DG2 kernels locally instead: KERNEL_DEVS=acm_g10 KERNEL_GATE_FREE_DEVS=acm_g10 ALLOW_MISSING_KERNELS=1 bash kernels/build_all.sh" >&2
+    exit 1
+  fi
+  expected="$(awk 'NF {print $1; exit}' "$tmp_sha")"
+  if ! printf '%s' "$expected" | grep -qE '^[0-9a-f]{64}$'; then
+    echo "Error: invalid SHA-256 in ${tarball}.sha256" >&2
+    exit 1
+  fi
+  got_sha="$(sha256sum "$tmp_tar" | awk '{print $1}')"
+  if [ "$got_sha" != "$expected" ]; then
+    echo "Error: SHA-256 mismatch for ${tarball} (got ${got_sha}, expected ${expected})" >&2
+    exit 1
+  fi
+  tar -xzf "$tmp_tar" -C "$tmp_dir"
+  if [ ! -s "${tmp_dir}/qwen4_dg2_sg8_acm_g10.bin" ] || [ ! -s "${tmp_dir}/qwen4_dg2_sg8_acm_g10.spv" ]; then
+    echo "Error: DG2 kernel pack ${pack_ver} is missing qwen4_dg2_sg8_acm_g10 binaries." >&2
+    exit 1
+  fi
+  local file base copied=0
+  for file in "$tmp_dir"/*_acm_g10.bin "$tmp_dir"/*_acm_g10.spv; do
+    [ -f "$file" ] || continue
+    base="${file##*/}"
+    cp -f "$file" "kernels/${base}"
+    copied=$((copied + 1))
+  done
+  if [ "$copied" -eq 0 ]; then
+    echo "Error: DG2 kernel pack ${pack_ver} contains no acm_g10 artifacts." >&2
+    exit 1
+  fi
+  echo "    Installed ${copied} optional DG2/acm_g10 kernel files into kernels/."
+  rm -rf "$tmp_tar" "$tmp_sha" "$tmp_dir"
+  trap - RETURN
+}
+
 if [ "$need_kernels" -eq 1 ]; then
   if command -v ocloc >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
     echo "==> Building all ${KERNEL_STEM_COUNT} required Xe2 kernel modules locally with ocloc (0-spill verified)..."
@@ -493,6 +554,10 @@ if [ "$need_kernels" -eq 1 ]; then
   fi
 else
   echo "    Found all ${KERNEL_STEM_COUNT} compiled kernel modules (bmg_g21 + bmg_g31 + SPIR-V) in kernels/."
+fi
+
+if [ "$INSTALL_DG2_KERNELS" -eq 1 ]; then
+  download_dg2_kernels
 fi
 
 # Older verified packs may omit Pixtral. build_all.sh writes beside itself,

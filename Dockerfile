@@ -90,6 +90,7 @@ ARG BUILD_KERNELS="auto"
 ARG KERNEL_DEVS="bmg_g21,bmg_g31"
 ARG KERNEL_GATE_FREE_DEVS=""
 ARG ALLOW_MISSING_KERNELS=""
+ARG VERIFY_KERNEL_DIR="1"
 
 RUN --mount=type=cache,id=xe-serve-kernel-apt,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=xe-serve-kernel-lists,target=/var/lib/apt/lists,sharing=locked \
@@ -131,7 +132,7 @@ RUN set -eux; \
             echo local > /kernel-source.txt ;; \
         *) echo "Use BUILD_KERNELS=auto, pack or local" >&2; exit 1 ;; \
     esac; \
-    bash install.sh --verify-kernel-dir kernels; \
+    if [ "${VERIFY_KERNEL_DIR}" = 1 ]; then bash install.sh --verify-kernel-dir kernels; fi; \
     count="$(ls -1 kernels/*.bin kernels/*.spv 2>/dev/null | wc -l)"; \
     test "${count}" -ge 114
 
