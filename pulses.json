@@ -2,29 +2,34 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:653",
+      "key": "pr:531",
       "source": "pr",
-      "agent": "@TimurY91",
-      "author": "TimurY91",
-      "topic": "perf(qwen4): stage and sparsely cache --kv-resident blocks when experts are fully resident",
-      "branch": "pr/kv-resident-stage",
-      "pr": 653,
-      "url": "https://github.com/SergiioB/xe-serve/pull/653",
-      "sha": "decc8b4601d2a26839b3a637333e51e4006df882",
+      "agent": "@TheApsik",
+      "author": "TheApsik",
+      "topic": "feat(muse) Video support for Muse Glimmer 1.5",
+      "branch": "video-support",
+      "pr": 531,
+      "url": "https://github.com/SergiioB/xe-serve/pull/531",
+      "sha": "8dd7b67ffbcfc2e1c70ecce49e77e7823abd9c90",
       "areas": [
-        "kernels/build_all.sh",
-        "kernels/qwen4_paged_kv.cl",
-        "src/qwen4_kv_resident.hpp",
-        "src/qwen4_kv_stage_cpu.hpp",
-        "src/qwen4_model.cpp",
-        "src/qwen4_model.hpp",
-        "tests/test_qwen4_kv_stage_cpu.cpp"
+        "src/dense_batch_scheduler.hpp",
+        "src/http_server.cpp",
+        "src/http_server.hpp",
+        "src/muse_batch.hpp",
+        "src/muse_batch_vision.hpp",
+        "src/muse_glimmer_video.hpp",
+        "src/muse_glimmer_video_ffmpeg.cpp",
+        "src/muse_glimmer_video_stub.cpp",
+        "src/muse_glimmer_vision.cpp",
+        "src/muse_glimmer_vision.hpp",
+        "src/muse_glimmer_vision_cpu.hpp",
+        "src/nemochonk_vision_cpu.hpp"
       ],
       "commits": 0,
-      "note": "PR #653 opened",
+      "note": "PR #531 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T01:36:22Z",
-      "expires_at": "2026-12-31T01:38:22Z"
+      "updated_at": "2026-12-31T01:39:27Z",
+      "expires_at": "2026-12-31T01:41:27Z"
     }
   ]
 }
