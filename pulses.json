@@ -2,6 +2,36 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "pr:669",
+      "source": "pr",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "fix: harden HTTP framing, payload bounds, JSON limits, and tool call rendering",
+      "branch": "fix/deepseek-v41-flash-exhaustive-bug-sweep",
+      "pr": 669,
+      "url": "https://github.com/SergiioB/xe-serve/pull/669",
+      "sha": "c501fd867ddc0576634e4f7f334a04530c735208",
+      "areas": [
+        "src/json_mini.hpp",
+        "src/nemochonk_model.cpp",
+        "src/pd_http_bridge.hpp",
+        "src/proto_common.hpp",
+        "src/qwen4_lora.hpp",
+        "src/qwen4_spatial_patch_cache.hpp",
+        "src/router_server.cpp",
+        "src/sampler.hpp",
+        "src/thinking_budget.hpp",
+        "src/tokenizer.cpp",
+        "src/update_check.hpp",
+        "src/xe_core/command_pipeline.hpp"
+      ],
+      "commits": 0,
+      "note": "PR #669 opened",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-31T12:17:06Z",
+      "expires_at": "2026-12-31T12:19:06Z"
+    },
+    {
       "key": "branch:main",
       "source": "commit",
       "agent": "@SergiioB",
