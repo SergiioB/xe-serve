@@ -81,6 +81,7 @@
 #include "nemochonk_vision_request.hpp"
 #include "muse_glimmer_model.hpp"
 #include "muse_batch.hpp"
+#include "muse_glimmer_video.hpp"
 #include "muse_glimmer_vision.hpp"
 #include "minicpmo55_model.hpp"
 #include "minicpmo55_realtime.hpp"
@@ -2959,7 +2960,7 @@ static uint64_t mcpo_fnv1a_bytes(const uint8_t* data, size_t n) noexcept {
 static std::vector<MiniCPMO55ImageSig> locate_minicpmo55_image_sigs(
     int img_start_id, int unk_id, int img_end_id,
     const std::vector<int>& prompt,
-    const std::vector<RequestImage>& images) {
+    const std::vector<RequestMedia>& images) {
     std::vector<MiniCPMO55ImageSig> sigs;
     if (images.empty()) return sigs;
     if (img_start_id < 0 || unk_id < 0 || img_end_id < 0) {
@@ -4012,7 +4013,7 @@ static constexpr std::chrono::milliseconds kAbortProbeInterval{250};
 // Prepare image identity and rotary coordinates before cache lookup, then encode only the suffix.
 class Qwen4PromptVision {
     xe2::Qwen4VisionEncoder* encoder_ = nullptr;
-    const std::vector<RequestImage>* images_ = nullptr;
+    const std::vector<RequestMedia>* media_ = nullptr;
     std::vector<xe2::Qwen4ImageCache::Embeddings> embeds_;
 
 public:
@@ -4023,15 +4024,15 @@ public:
     Qwen4PromptVision() = default;
 
     Qwen4PromptVision(xe2::Qwen4VisionEncoder* encoder, const std::vector<int32_t>& prompt,
-                      const std::vector<RequestImage>& images) : encoder_(encoder), images_(&images) {
-        if (images.empty()) return;
+                      const std::vector<RequestMedia>& media) : encoder_(encoder), media_(&media) {
+        if (media.empty()) return;
         const int32_t img_tok = encoder_ ? encoder_->cfg_.image_token_id : 248056;
         const int merge_size = encoder_ ? encoder_->cfg_.spatial_merge_size : 2;
         std::vector<std::pair<int, int>> grids;
         std::vector<std::vector<int32_t>> sparse_tiles;
-        grids.reserve(images.size());
-        sparse_tiles.reserve(images.size());
-        for (const auto& image : images) {
+        grids.reserve(media.size());
+        sparse_tiles.reserve(media.size());
+        for (const auto& image : media) {
             if (image.precomputed_embeds) {
                 grids.emplace_back(image.grid_h, image.grid_w);
                 sparse_tiles.push_back(image.sparse_tile_ids);
@@ -4080,7 +4081,7 @@ public:
         for (size_t i = 0; i < keys.size(); ++i) {
             const auto& key = keys[i];
             if (key.prompt_pos + key.num_tokens <= cached_tokens) continue;
-            const auto& image = (*images_)[i];
+            const auto& image = (*media_)[i];
             if (image.precomputed_embeds) {
                 embeds_[i] = image.precomputed_embeds;
                 xe2::Qwen4VisionTiming item_tm{};
@@ -4162,7 +4163,7 @@ struct Qwen4FrameIngestRuntime {
             [this](const std::string& sid) { spatial_cache.drop_session(sid); });
 
         xe2::FrameIngestStore* st = store.get();
-        hcfg.frame_resolve = [st](std::string_view fid, RequestImage& out_img, std::string& err) -> bool {
+        hcfg.frame_resolve = [st](std::string_view fid, RequestMedia& out_img, std::string& err) -> bool {
             xe2::IngestedFrame f;
             if (!st->resolve(fid, f, err)) return false;
             out_img.grid_h = f.grid_h;
@@ -6058,8 +6059,8 @@ private:
                     }
                     const bool pc_on = prefix_cache_ && prefix_cache_->enabled();
                     try {
-                        if (!vision_encoder_ && !job->req.images.empty() && lazy_vision_) vision_encoder_ = lazy_vision_();
-                        job->vision = Qwen4PromptVision(vision_encoder_, job->req.prompt_ids, job->req.images);
+                        if (!vision_encoder_ && !job->req.media.empty() && lazy_vision_) vision_encoder_ = lazy_vision_();
+                        job->vision = Qwen4PromptVision(vision_encoder_, job->req.prompt_ids, job->req.media);
                     } catch (...) {
                         job->wait_reason = held_reason(*job);
                         if (auto l = job_end_line(*job, "error", "none"); !l.empty()) deferred_log.push_back(std::move(l));
@@ -6145,7 +6146,7 @@ private:
                             // Text without a draft: restore from GDDR6 radix blocks, or upload on a background worker.
                             xe2::q4_restore_cached_prefix(
                                 *prefix_cache_, engine_, snap,
-                                (!want_mtp && !want_dflash && job->req.images.empty()) ? &job->upload : nullptr);
+                                (!want_mtp && !want_dflash && job->req.media.empty()) ? &job->upload : nullptr);
                             job->prefill_pos = snap_len;
                             job->cached_tokens = snap_len;
                             job->prefix_result = PrefixCacheResult::Snapshot;
@@ -10718,20 +10719,85 @@ static xe2::MuseGlimmerVisionContext align_muse_glimmer_vision_spans(
     return vctx;
 }
 
+// Expand a video_url placeholder (< |video|>, one token from the chat template)
+// into the upstream video prompt layout: < |vid_start|>, then per frame pair
+// "Time: X.Xs" + < |vid_patch|> x num_tokens, pairs separated by
+// < |vid_frame_separator|>, and < |vid_end|>. Encoded pairs are appended to
+// `encoded_storage` in prompt order; the caller aligns spans against the
+// expanded prompt with the vid_patch id.
+static std::vector<int> expand_muse_glimmer_video_prompt(
+    xe2::MuseGlimmerVisionEncoder* encoder, const Tokenizer& tok, const std::vector<int>& prompt,
+    const std::vector<RequestMedia>& videos, std::vector<xe2::MuseGlimmerImageInput>& encoded_storage) {
+    const size_t hidden = (size_t)encoder->out_hidden_size();
+    const int video_id = encoder->video_patch_token_id();
+    const int start_id = encoder->video_start_token_id();
+    const int end_id = encoder->video_end_token_id();
+    const int sep_id = encoder->video_frame_sep_token_id();
+    std::vector<int> out;
+    out.reserve(prompt.size());
+    size_t vid_idx = 0;
+    for (int token : prompt) {
+        if (token != video_id) {
+            out.push_back(token);
+            continue;
+        }
+        if (vid_idx >= videos.size()) {
+            throw std::runtime_error("Muse Glimmer video alignment failed: more < |video|> placeholders than videos (" +
+                                     std::to_string(videos.size()) + ")");
+        }
+        const auto& vid = videos[vid_idx++];
+        if (!xe2::muse_glimmer_video_available() || !encoder->video_supported()) {
+            throw std::runtime_error("Muse Glimmer video requires FFmpeg support (build with XE_FFMPEG)");
+        }
+        xe2::MuseGlimmerVideoLimits limits;
+        std::vector<xe2::MuseGlimmerVideoFramePair> pairs;
+        try {
+            pairs = xe2::decode_muse_glimmer_video(vid.bytes.data(), vid.bytes.size(), limits,
+                                                   encoder->patch_size(), encoder->merge_size(),
+                                                   encoder->max_video_tokens_per_pair());
+        } catch (const std::exception& e) {
+            throw std::runtime_error(std::string("Muse Glimmer video decode failed for video ") +
+                                     std::to_string(vid_idx - 1) + ": " + e.what());
+        }
+        out.push_back(start_id);
+        for (size_t pi = 0; pi < pairs.size(); ++pi) {
+            const auto& pair = pairs[pi];
+            if (pi != 0) out.push_back(sep_id);
+            char ts[32];
+            std::snprintf(ts, sizeof(ts), "Time: %.1fs", pair.timestamp);
+            std::vector<int> stamp = tok.encode(ts);
+            out.insert(out.end(), stamp.begin(), stamp.end());
+            auto enc = encoder->encode_frame_pair(pair.rgb_first.data(), pair.rgb_second.data(), pair.target_h,
+                                                  pair.target_w);
+            if (enc.num_tokens != pair.num_tokens || enc.embeds_bf16.size() != (size_t)enc.num_tokens * hidden) {
+                throw std::runtime_error("Muse Glimmer video frame-pair embedding shape mismatch");
+            }
+            out.insert(out.end(), static_cast<size_t>(enc.num_tokens), video_id);
+            encoded_storage.push_back(std::move(enc));
+        }
+        out.push_back(end_id);
+    }
+    if (vid_idx != videos.size()) {
+        throw std::runtime_error("Muse Glimmer video alignment failed: prompt has " + std::to_string(vid_idx) +
+                                 " < |video|> placeholders for " + std::to_string(videos.size()) + " videos");
+    }
+    return out;
+}
+
 static xe2::MuseGlimmerVisionContext build_muse_glimmer_vision_context(
     xe2::MuseGlimmerVisionEncoder* encoder,
     const std::vector<int>& prompt,
-    const std::vector<RequestImage>& images,
+    const std::vector<RequestMedia>& media,
     std::vector<xe2::MuseGlimmerImageInput>& encoded_storage) {
     encoded_storage.clear();
-    if (images.empty()) return {};
+    if (media.empty()) return {};
     if (!encoder) {
         throw std::runtime_error("Multimodal request received but Muse Glimmer vision encoder is not loaded");
     }
-    encoded_storage.reserve(images.size());
+    encoded_storage.reserve(media.size());
     const size_t hidden = (size_t)encoder->out_hidden_size();
-    for (size_t i = 0; i < images.size(); ++i) {
-        auto enc = encoder->encode_image(images[i].bytes.data(), images[i].bytes.size());
+    for (size_t i = 0; i < media.size(); ++i) {
+        auto enc = encoder->encode_image(media[i].bytes.data(), media[i].bytes.size());
         if (enc.num_tokens <= 0 || enc.embeds_bf16.size() != (size_t)enc.num_tokens * hidden) {
             throw std::runtime_error("Muse Glimmer vision encode produced invalid embedding shape for image " +
                                      std::to_string(i));
@@ -14243,7 +14309,7 @@ static int run_main(int argc, char** original_argv) {
     }
 
     std::vector<int> prompt;
-    std::vector<RequestImage> cli_images;
+    std::vector<RequestMedia> cli_media;
     if (!serve_mode) {
         if (!chat_text.empty()) {
             std::vector<ChatMessage> msgs;
@@ -14256,7 +14322,7 @@ static int run_main(int argc, char** original_argv) {
                 for (const auto& ipath : cli_image_paths) {
                     std::ifstream ifs(ipath, std::ios::binary);
                     if (!ifs) throw std::runtime_error("Cannot open --image file: " + ipath);
-                    RequestImage rimg;
+                    RequestMedia rimg;
                     rimg.bytes.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
                     int src_w = 0, src_h = 0;
                     std::vector<uint8_t> rgb_tmp;
@@ -14267,7 +14333,7 @@ static int run_main(int argc, char** original_argv) {
                     const int cols = xe2::ncv::request_grid(src_w, src_h, ncfg, rimg.grid_h, rimg.grid_w, rimg.num_tokens);
                     rimg.content_hash = xe2::vision::hash_bytes_fnv1a64(rimg.bytes.data(), rimg.bytes.size());
                     umsg.parts.push_back({ChatContentPart::Kind::Image, "", rimg.num_tokens, cols});
-                    cli_images.push_back(std::move(rimg));
+                    cli_media.push_back(std::move(rimg));
                 }
                 umsg.parts.push_back({ChatContentPart::Kind::Text, chat_text, 0});
             } else if (!cli_image_paths.empty() && !muse_glimmer_type && !minicpmo_type) {
@@ -14276,7 +14342,7 @@ static int run_main(int argc, char** original_argv) {
                 for (const auto& ipath : cli_image_paths) {
                     std::ifstream ifs(ipath, std::ios::binary);
                     if (!ifs) throw std::runtime_error("Cannot open --image file: " + ipath);
-                    RequestImage rimg;
+                    RequestMedia rimg;
                     rimg.bytes.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
                     int src_w = 0, src_h = 0, dst_h = 0, dst_w = 0;
                     std::vector<uint8_t> rgb_tmp;
@@ -14291,7 +14357,7 @@ static int run_main(int argc, char** original_argv) {
                     rimg.num_tokens = (rimg.grid_h / vcfg.spatial_merge_size) * (rimg.grid_w / vcfg.spatial_merge_size);
                     rimg.content_hash = xe2::vision::hash_bytes_fnv1a64(rimg.bytes.data(), rimg.bytes.size());
                     umsg.parts.push_back({ChatContentPart::Kind::Image, "", rimg.num_tokens});
-                    cli_images.push_back(std::move(rimg));
+                    cli_media.push_back(std::move(rimg));
                 }
                 umsg.parts.push_back({ChatContentPart::Kind::Text, chat_text, 0});
             }
@@ -14638,8 +14704,8 @@ static int run_main(int argc, char** original_argv) {
     };
     auto vision_encoder_for = [](std::unique_ptr<xe2::Qwen4VisionEncoder>& owner,
                                  const std::function<xe2::Qwen4VisionEncoder*()>& lazy,
-                                 const std::vector<RequestImage>& images) -> xe2::Qwen4VisionEncoder* {
-        return xe2::lazy_on_demand<xe2::Qwen4VisionEncoder>(owner.get(), !images.empty(), [&]() -> xe2::Qwen4VisionEncoder* {
+                                 const std::vector<RequestMedia>& media) -> xe2::Qwen4VisionEncoder* {
+        return xe2::lazy_on_demand<xe2::Qwen4VisionEncoder>(owner.get(), !media.empty(), [&]() -> xe2::Qwen4VisionEncoder* {
             return lazy ? lazy() : nullptr;
         });
     };
@@ -14962,8 +15028,8 @@ static int run_main(int argc, char** original_argv) {
             return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
                 SessionIO io = make_server_io(req, std::move(cb), st);
-                xe2::Qwen4VisionEncoder* venc = vision_encoder_for(vision_enc, lazy_vision, req.images);
-                Qwen4PromptVision vision(venc, req.prompt_ids, req.images);
+                xe2::Qwen4VisionEncoder* venc = vision_encoder_for(vision_enc, lazy_vision, req.media);
+                Qwen4PromptVision vision(venc, req.prompt_ids, req.media);
                 run_qwen4_any(tp_engine, dflash.get(), dflash_k, suffix_k, req.prompt_ids, chunk, req.max_tokens,
                               mtp_k, req.stop_on_eos, eos_ids, req.sampling, "", io, &prefix_cache, &live_state,
                               &vision, req.system_prefix_tokens, 0, 0, q4_solospec_k);
@@ -14973,8 +15039,8 @@ static int run_main(int argc, char** original_argv) {
         emit_group_mem_summary(0ULL, 0ULL);
         Tokenizer::StreamDecoder* dec = nullptr;
         SessionIO io = make_cli_io(dec);
-        xe2::Qwen4VisionEncoder* venc = vision_encoder_for(vision_enc, lazy_vision, cli_images);
-        Qwen4PromptVision vision(venc, prompt, cli_images);
+        xe2::Qwen4VisionEncoder* venc = vision_encoder_for(vision_enc, lazy_vision, cli_media);
+        Qwen4PromptVision vision(venc, prompt, cli_media);
         int rc = run_qwen4_any(tp_engine, dflash.get(), dflash_k, suffix_k, prompt, chunk, max_tokens,
                                mtp_k, stop_on_eos, eos_ids, sp, dump_logits_path, io,
                                nullptr, nullptr, &vision, 0, 0, 0, q4_solospec_k);
@@ -15055,19 +15121,29 @@ static int run_main(int argc, char** original_argv) {
                 std::vector<MiniCPMO55ImageSig> img_sigs;
                 std::vector<xe2::MiniCPMO55EncodedImage> enc_imgs;
                 std::vector<xe2::MiniCPMO55MediaRowSpan> media_spans;
-                if (!req.images.empty()) {
+                // MiniCPM-o 5.5 is image-only: filter req.media to images and
+                // fail closed on video (the helper indexes images 1:1 with
+                // < image> blocks).
+                std::vector<RequestMedia> req_images;
+                for (const auto& m : req.media) {
+                    if (m.kind == RequestMedia::Kind::Video) {
+                        throw std::runtime_error("Fail-closed: video request received on MiniCPM-o 5.5 (image-only model)");
+                    }
+                    req_images.push_back(m);
+                }
+                if (!req_images.empty()) {
                     if (!engine.has_vision()) {
                         throw std::runtime_error("Fail-closed: image request received on MiniCPM-o 5.5 with vision disabled");
                     }
-                    img_sigs = locate_minicpmo55_image_sigs(mcpo_img_s, mcpo_unk, mcpo_img_e, req.prompt_ids, req.images);
+                    img_sigs = locate_minicpmo55_image_sigs(mcpo_img_s, mcpo_unk, mcpo_img_e, req.prompt_ids, req_images);
                     const int cached_len = mcpo_pc.peek_match_len(req.prompt_ids, img_sigs);
-                    enc_imgs.reserve(req.images.size());
+                    enc_imgs.reserve(req_images.size());
                     const int max_px = engine.config().vision.scale_resolution * engine.config().vision.scale_resolution;
-                    for (size_t i = 0; i < req.images.size(); ++i) {
+                    for (size_t i = 0; i < req_images.size(); ++i) {
                         // Skip SigLIP encoding for images completely covered by the prefix cache hit.
                         if (img_sigs[i].end_index + 1 <= cached_len) continue;
                         auto enc = engine.vision()->encode_image_bytes(
-                            req.images[i].bytes.data(), req.images[i].bytes.size(), max_px);
+                            req_images[i].bytes.data(), req_images[i].bytes.size(), max_px);
                         if (enc.num_tokens != img_sigs[i].num_tokens) {
                             throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 vision placeholder mismatch (got " +
                                                      std::to_string(img_sigs[i].num_tokens) + " <unk> tokens, expected " +
@@ -15363,7 +15439,7 @@ static int run_main(int argc, char** original_argv) {
                 return serve_or_repl(hc, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     GenerateStats st;
                     SessionIO io = make_server_io(req, std::move(cb), st);
-                    NcVisionRequest vision(req.prompt_ids, req.images, nc_vision.get(), nc_image_ids);
+                    NcVisionRequest vision(req.prompt_ids, req.media, nc_vision.get(), nc_image_ids);
                     NemoChonkSlotPool::Turn turn(slot_pool, vision.key(req.prompt_ids), req.max_tokens, req.system_prefix_tokens,
                                                  [&io] { return io.should_abort(); });
                     if (turn.cancelled() || io.should_abort()) return st;
@@ -15384,7 +15460,7 @@ static int run_main(int argc, char** original_argv) {
             return serve_or_repl(hc, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
                 SessionIO io = make_server_io(req, std::move(cb), st);
-                NcVisionRequest vision(req.prompt_ids, req.images, nc_vision.get(), nc_image_ids);
+                NcVisionRequest vision(req.prompt_ids, req.media, nc_vision.get(), nc_image_ids);
                 run_nemochonk_session(pipe, req.prompt_ids, vision, req.max_tokens, eff_mtp_k, prefill_chunk,
                                       req.stop_on_eos, eos_ids, req.sampling, "", io,
                                       nc_pc.enabled() ? &nc_pc : nullptr, req.system_prefix_tokens, nc_think_open,
@@ -15394,7 +15470,7 @@ static int run_main(int argc, char** original_argv) {
         }
         Tokenizer::StreamDecoder* dec = nullptr;
         SessionIO io = make_cli_io(dec);
-        NcVisionRequest vision(prompt, cli_images, nc_vision.get(), nc_image_ids);
+        NcVisionRequest vision(prompt, cli_media, nc_vision.get(), nc_image_ids);
         int rc = run_nemochonk_session(pipe, prompt, vision, max_tokens, eff_mtp_k, prefill_chunk, stop_on_eos, eos_ids, sp,
                                        dump_logits_path, io);
         finish_cli_io(dec);
@@ -15645,20 +15721,56 @@ static int run_main(int argc, char** original_argv) {
                 SessionIO io = make_server_io(req, std::move(cb), st);
                 std::vector<xe2::MuseGlimmerImageInput> req_mg_encoded;
                 xe2::MuseGlimmerVisionContext req_vctx;
-                if (!req.images.empty()) {
-                    req_vctx = build_muse_glimmer_vision_context(
-                        mg_vision.get(), req.prompt_ids, req.images, req_mg_encoded);
+                std::vector<int> session_prompt = req.prompt_ids;
+                if (!req.media.empty()) {
+                    // Split images and videos: images keep the single < |patch|> runs;
+                    // videos are expanded (vid_start / Time: / vid_patch runs) before
+                    // alignment so spans land on the expanded prompt.
+                    std::vector<RequestMedia> plain_media;
+                    std::vector<RequestMedia> videos;
+                    for (const auto& img : req.media) {
+                        (img.kind == RequestMedia::Kind::Video ? videos : plain_media).push_back(img);
+                    }
+                    if (!videos.empty()) {
+                        if (!mg_vision) {
+                            throw std::runtime_error("Multimodal request received but Muse Glimmer vision encoder is not loaded");
+                        }
+                        // Expand videos first (decodes MP4 -> frame pairs, encodes
+                        // them) and align their spans against the expanded prompt;
+                        // then encode plain images against the same expanded prompt.
+                        std::vector<xe2::MuseGlimmerImageInput> video_encoded;
+                        session_prompt = expand_muse_glimmer_video_prompt(
+                            mg_vision.get(), tok, session_prompt, videos, video_encoded);
+                        req_vctx = align_muse_glimmer_vision_spans(
+                            mg_vision->video_patch_token_id(), session_prompt, video_encoded);
+                        req_mg_encoded.insert(req_mg_encoded.end(),
+                                              std::make_move_iterator(video_encoded.begin()),
+                                              std::make_move_iterator(video_encoded.end()));
+                        std::vector<xe2::MuseGlimmerImageInput> image_encoded;
+                        auto image_ctx = build_muse_glimmer_vision_context(
+                            mg_vision.get(), session_prompt, plain_media, image_encoded);
+                        req_vctx.spans.insert(req_vctx.spans.end(), image_ctx.spans.begin(), image_ctx.spans.end());
+                        req_mg_encoded.insert(req_mg_encoded.end(),
+                                              std::make_move_iterator(image_encoded.begin()),
+                                              std::make_move_iterator(image_encoded.end()));
+                    } else {
+                        req_vctx = build_muse_glimmer_vision_context(
+                            mg_vision.get(), session_prompt, plain_media, req_mg_encoded);
+                    }
                 }
                 const bool has_vis = req_vctx.active();
                 // Key the prefix cache by each image's SHA-256 so multi-turn image chats stay cached.
+                // Videos always invalidate: their expansion shifts every position.
                 std::vector<int> req_cache_key;
-                if (has_vis && mg_pc.enabled() && req_vctx.spans.size() == req.images.size()) {
+                bool has_video = false;
+                for (const auto& img : req.media) has_video = has_video || img.kind == RequestMedia::Kind::Video;
+                if (has_vis && !has_video && mg_pc.enabled() && req_vctx.spans.size() == req.media.size()) {
                     std::vector<std::pair<int, int>> key_spans;
                     std::vector<uint64_t> key_digests;
                     key_spans.reserve(req_vctx.spans.size());
                     key_digests.reserve(req_vctx.spans.size());
                     for (size_t i = 0; i < req_vctx.spans.size(); ++i) {
-                        const auto& bytes = req.images[i].bytes;
+                        const auto& bytes = req.media[i].bytes;
                         const xe2::Sha256Digest d =
                             xe2::sha256_bytes(std::span<const uint8_t>(bytes.data(), bytes.size()));
                         uint64_t h = 0;
@@ -15666,12 +15778,12 @@ static int run_main(int argc, char** original_argv) {
                         key_spans.emplace_back(req_vctx.spans[i].prompt_pos, req_vctx.spans[i].num_tokens);
                         key_digests.push_back(h);
                     }
-                    req_cache_key = xe2::muse_vision::cache_key_prompt(req.prompt_ids, key_spans, key_digests);
+                    req_cache_key = xe2::muse_vision::cache_key_prompt(session_prompt, key_spans, key_digests);
                 } else if (has_vis && mg_pc.enabled()) {
                     mg_pc.invalidate_all();
                 }
                 const bool keyed = !req_cache_key.empty();
-                run_muse_glimmer_session(pipe, req.prompt_ids, req.max_tokens, eff_dflash_k, prefill_chunk,
+                run_muse_glimmer_session(pipe, session_prompt, req.max_tokens, eff_dflash_k, prefill_chunk,
                                          req.stop_on_eos, eos_ids, req.sampling, "", io,
                                          ((!has_vis || keyed) && mg_pc.enabled()) ? &mg_pc : nullptr,
                                          req.system_prefix_tokens, mg_think_open,
@@ -16642,8 +16754,8 @@ static int run_main(int argc, char** original_argv) {
                 if (pd_server) glk.lock();
                 GenerateStats st;
                 SessionIO io = make_server_io(req, std::move(cb), st);
-                xe2::Qwen4VisionEncoder* venc = vision_encoder_for(vision_enc, lazy_vision, req.images);
-                Qwen4PromptVision vision(venc, req.prompt_ids, req.images);
+                xe2::Qwen4VisionEncoder* venc = vision_encoder_for(vision_enc, lazy_vision, req.media);
+                Qwen4PromptVision vision(venc, req.prompt_ids, req.media);
                 run_qwen4_any(engine, dflash.get(), dflash_k, suffix_k, req.prompt_ids, chunk, req.max_tokens,
                               mtp_k, req.stop_on_eos, eos_ids, req.sampling, "", io, &prefix_cache, &live_state,
                               &vision, req.system_prefix_tokens, prefill_layer_slice, dflash_k_full,
@@ -16654,8 +16766,8 @@ static int run_main(int argc, char** original_argv) {
         emit_single_mem_summary(0ULL, 0ULL, 0ULL);
         Tokenizer::StreamDecoder* dec = nullptr;
         SessionIO io = make_cli_io(dec);
-        xe2::Qwen4VisionEncoder* venc = vision_encoder_for(vision_enc, lazy_vision, cli_images);
-        Qwen4PromptVision vision(venc, prompt, cli_images);
+        xe2::Qwen4VisionEncoder* venc = vision_encoder_for(vision_enc, lazy_vision, cli_media);
+        Qwen4PromptVision vision(venc, prompt, cli_media);
         int rc = run_qwen4_any(engine, dflash.get(), dflash_k, suffix_k, prompt, chunk, max_tokens,
                                mtp_k, stop_on_eos, eos_ids, sp, dump_logits_path, io,
                                nullptr, nullptr, &vision, 0, prefill_layer_slice, dflash_k_full, q4_solospec_k,

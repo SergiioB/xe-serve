@@ -2175,7 +2175,7 @@ std::string format_tool_call_json(const ParsedToolCall& tc, bool include_index) 
 bool extract_message_content(const JsonVal& content_val, bool vision_enabled,
                              const HttpServerConfig::VisionProbeFn& vision_probe,
                              const HttpServerConfig::FrameResolveFn& frame_resolve,
-                             ChatMessage& msg, std::vector<RequestImage>& images, std::string& err) {
+                             ChatMessage& msg, std::vector<RequestMedia>& media, std::string& err) {
     if (content_val.type == JsonVal::String) {
         msg.content = content_val.str;
         return true;
@@ -2218,7 +2218,7 @@ bool extract_message_content(const JsonVal& content_val, bool vision_enabled,
                             err = "image_url content part requires a non-empty 'image_url.url' string";
                             return false;
                         }
-                        RequestImage img;
+                        RequestMedia img;
                         constexpr std::string_view kFramePrefix = "xe-frame://";
                         if (url.size() > kFramePrefix.size() && url.substr(0, kFramePrefix.size()) == kFramePrefix) {
                             if (!frame_resolve) {
@@ -2234,9 +2234,37 @@ bool extract_message_content(const JsonVal& content_val, bool vision_enabled,
                             }
                             img.content_hash = xe2::vision::hash_bytes_fnv1a64(img.bytes.data(), img.bytes.size());
                         }
-                        images.push_back(std::move(img));
-                        parts.push_back(ChatContentPart{ChatContentPart::Kind::Image, "", images.back().num_tokens,
-                                                        images.back().grid_w / 2});
+                        media.push_back(std::move(img));
+                        parts.push_back(ChatContentPart{ChatContentPart::Kind::Image, "", media.back().num_tokens,
+                                                        media.back().grid_w / 2});
+                        has_image = true;
+                        continue;
+                    }
+                    if (ty == "video_url") {
+                        if (!vision_enabled || !vision_probe) {
+                            err = "Chat content part type 'video_url' is not supported (this server is text only)";
+                            return false;
+                        }
+                        std::string_view url;
+                        if (part.has("video_url")) {
+                            const auto& vu = part.at("video_url");
+                            if (vu.type == JsonVal::String) url = vu.str;
+                            else if (vu.type == JsonVal::Object && vu.has("url") && vu.at("url").type == JsonVal::String) {
+                                url = vu.at("url").str;
+                            }
+                        }
+                        if (url.empty()) {
+                            err = "video_url content part requires a non-empty 'video_url.url' string";
+                            return false;
+                        }
+                        RequestMedia vid;
+                        vid.kind = RequestMedia::Kind::Video;
+                        // Raw MP4 bytes only: decoding happens in the Muse Glimmer
+                        // session (FFmpeg, CPU), not in the generic vision probe.
+                        if (!xe2::vision::parse_video_data_uri(url, vid.bytes, err)) return false;
+                        vid.content_hash = xe2::vision::hash_bytes_fnv1a64(vid.bytes.data(), vid.bytes.size());
+                        media.push_back(std::move(vid));
+                        parts.push_back(ChatContentPart{ChatContentPart::Kind::Video, "", 0, 0});
                         has_image = true;
                         continue;
                     }
@@ -2814,7 +2842,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             return false;
         }
         std::vector<ChatMessage> msgs;
-        std::vector<std::pair<size_t, size_t>> msg_images; // per message: [first, count) into greq.images
+        std::vector<std::pair<size_t, size_t>> msg_media; // per message: [first, count) into greq.media
         const auto& jmsgs = jbody.at("messages");
         for (size_t mi = 0; mi < jmsgs.arr.size(); ++mi) {
             const auto& jm = jmsgs.arr[mi];
@@ -2831,16 +2859,16 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                             "]: expected system, user, assistant, tool or developer";
                 return false;
             }
-            const size_t first_image = greq.images.size();
+            const size_t first_media = greq.media.size();
             if (jm.has("content")) {
                 std::string cerr;
                 if (!extract_message_content(jm.at("content"), cfg.vision, cfg.vision_probe, cfg.frame_resolve,
-                                             m, greq.images, cerr)) {
+                                             m, greq.media, cerr)) {
                     e.message = "messages[" + std::to_string(mi) + "]." + cerr;
                     return false;
                 }
             }
-            msg_images.emplace_back(first_image, greq.images.size() - first_image);
+            msg_media.emplace_back(first_media, greq.media.size() - first_media);
             if (m.role == "assistant") {
                 // Prior-turn reasoning is rendered back into the template; `reasoning` wins
                 // over the deprecated `reasoning_content` spelling.
@@ -2917,16 +2945,16 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             e.message = ex.what();
             return false;
         }
-        if (!greq.images.empty()) {
-            // The vision encoder pairs images with <|image_pad|> runs by position, so images follow the
+        if (!greq.media.empty()) {
+            // The vision encoder pairs media with <|image_pad|> runs by position, so images follow the
             // rendered order (tool turns may be reordered to match assistant.tool_calls[].id).
-            std::vector<RequestImage> rendered;
-            rendered.reserve(greq.images.size());
+            std::vector<RequestMedia> rendered;
+            rendered.reserve(greq.media.size());
             for (size_t mi : tok.chat_image_message_order(cfg.model_family, msgs, p.chat_opt)) {
-                const auto [first, count] = msg_images[mi];
-                for (size_t k = 0; k < count; ++k) rendered.push_back(std::move(greq.images[first + k]));
+                const auto [first, count] = msg_media[mi];
+                for (size_t k = 0; k < count; ++k) rendered.push_back(std::move(greq.media[first + k]));
             }
-            greq.images = std::move(rendered);
+            greq.media = std::move(rendered);
         }
     } else {
         if (!xe2::parse_completion_prompt(tok, jbody, allow_prompt_ids, greq.prompt_ids, e.message)) {
@@ -3057,7 +3085,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                         "repetition_penalty below 1, logit bias, structured output or logprobs";
             return false;
         }
-        if (!greq.images.empty()) {
+        if (!greq.media.empty()) {
             if (!cfg.vision || !cfg.prepare_muse_vision) {
                 e.message = "Muse Vision is disabled";
                 return false;

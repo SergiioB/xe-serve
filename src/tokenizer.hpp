@@ -25,7 +25,7 @@ struct ChatToolCall {
 };
 
 struct ChatContentPart {
-    enum class Kind { Text, Image };
+    enum class Kind { Text, Image, Video };
     Kind kind = Kind::Text;
     std::string text;
     int num_image_tokens = 0; // for Kind::Image: (grid_h / 2) * (grid_w / 2)

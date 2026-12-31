@@ -734,6 +734,11 @@ def check_decode128_spill_coverage():
 
 
 def _check_single_cpp_warnings(cpp_path):
+    # muse_glimmer_video_ffmpeg.cpp needs the FFmpeg headers (CMake adds them
+    # via pkg-config when XE_FFMPEG is on); syntax-checking it here would fail
+    # on hosts without the FFmpeg prefix installed.
+    if os.path.basename(cpp_path) == "muse_glimmer_video_ffmpeg.cpp":
+        return cpp_path, 0, []
     cxx = os.environ.get("CXX") or "g++"
     r = subprocess.run(
         [cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Wuninitialized",

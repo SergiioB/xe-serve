@@ -76,6 +76,19 @@ public:
     Qwen4ImageCache::Stats image_cache_stats() const;
     MuseGlimmerImageInput encode_image(const uint8_t* bytes, size_t len);
     MuseGlimmerImageInput encode_image_file(const std::string& path);
+    // Encode one video frame pair (two RGB24 frames already resized to the
+    // same target grid) into one temporal-patch embedding set. Video-only:
+    // requires patch_temporal == 2.
+    MuseGlimmerImageInput encode_frame_pair(const uint8_t* rgb_first, const uint8_t* rgb_second, int target_h,
+                                             int target_w);
+    bool video_supported() const;
+    int video_patch_token_id() const;
+    int video_start_token_id() const;
+    int video_end_token_id() const;
+    int video_frame_sep_token_id() const;
+    int max_video_tokens_per_pair() const;
+    int patch_size() const;
+    int merge_size() const;
 
     size_t weight_vram_bytes() const;
     size_t weight_host_bytes() const; // pinned host RAM (residency ram)

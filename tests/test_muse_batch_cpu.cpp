@@ -193,10 +193,10 @@ void test_decode_window() {
 
 GenerateRequest image_request(int n) {
     auto req = request(n);
-    req.images.resize(2);
+    req.media.resize(2);
     req.prompt_ids.assign(128, 42);
     req.prompt_ids[1] = req.prompt_ids[65] = 77;
-    for (auto& im : req.images) im.num_tokens = 1;
+    for (auto& im : req.media) im.num_tokens = 1;
     auto v = std::make_shared<xe2::muse_batch::Vision>();
     v->hidden = 1;
     v->align(req, 77);
@@ -269,7 +269,7 @@ void test_short_decoder() {
         entered.wait();
         auto r = image_request(8);
         r.prompt_ids.resize(32);
-        r.images.resize(1);
+        r.media.resize(1);
         r.muse_vision->inputs.resize(1);
         r.muse_vision->context.spans.resize(1);
         bool queued = false;
@@ -822,9 +822,9 @@ void test_vision() {
     using namespace xe2::muse_batch;
     GenerateRequest r = request(12);
     r.prompt_ids.assign(134, 42);
-    r.images.resize(2);
+    r.media.resize(2);
     for (int i : {63, 127}) r.prompt_ids[i] = r.prompt_ids[i + 1] = 77;
-    for (auto& im : r.images) im.num_tokens = 2;
+    for (auto& im : r.media) im.num_tokens = 2;
     for (int i : {0, 63, 127}) {
         auto bad = r;
         bad.prompt_ids[i] = i ? 42 : 77;
@@ -933,7 +933,7 @@ void test_deferred_vision_history() {
         // 4096 + 4096 + 1 image tokens, with a text-only chunk before the
         // first patch and room to retire one image before the next arrives.
         for (int i = 1; i <= count; ++i) {
-            auto& im = req.images.emplace_back();
+            auto& im = req.media.emplace_back();
             im.grid_h = im.grid_w = i <= 2 ? 128 : 2;
             im.num_tokens = i <= 2 ? 4096 : 1;
             im.bytes.push_back((i == count && last) ? last : uint8_t(i));
@@ -1162,10 +1162,10 @@ void test_vision_prefix_cache() {
         GenerateRequest req;
         req.prompt_ids = prompt;
         req.max_tokens = max_toks;
-        req.images.resize(patch_positions.size());
+        req.media.resize(patch_positions.size());
         for (size_t i = 0; i < patch_positions.size(); ++i) {
             req.prompt_ids[(size_t)patch_positions[i]] = 77;
-            req.images[i].num_tokens = 1;
+            req.media[i].num_tokens = 1;
         }
         auto v = std::make_shared<xe2::muse_batch::Vision>();
         v->hidden = 1;

@@ -21,6 +21,14 @@ PREBUILT_SHA256_ARG=""
 PREBUILT_PREFIX="${HOME}/.local/share/xe-serve"
 PREBUILT_BIN_DIR="${HOME}/.local/bin"
 
+# Muse Glimmer video decoder: pinned FFmpeg (WebM-capable: mov + H.264, matroska + VP8/VP9/AV1),
+# built from source into sdk/ffmpeg by install_ffmpeg() when no usable prefix is found. The
+# source archive is SHA-256-verified.
+FFMPEG_VERSION="8.0.4"
+FFMPEG_SHA256="4ac09a40b68b0d5328c195b264ed92021d821bfc26dfba80c3be25c47aec2e3a"
+FFMPEG_BUILD=1
+FFMPEG_JOBS="${FFMPEG_JOBS:-$(nproc 2>/dev/null || echo 4)}"
+
 # Every module kernels/build_all.sh builds (tests/test_kernel_manifest.py keeps the two lists equal).
 KERNEL_STEMS="xe2_ops inkling2_ops inkling2_ops_decode128 qwen3_gdn qwen3_dflash2 qwen4_dflash2 qwen4_dflash2_decode128 dflash_xmx inkling2_dspark xebit3_kernels xebit3_kernels_decode128 hf_int4_kernels hf_int4_kernels_decode128 qwen4_ops qwen4_ops_decode128 qwen4_kv_int4 qwen4_kv_int4_decode128 qwen4_kv_manifold qwen4_kv_manifold_decode128 qwen4_loop qwen4_vision qwen4_moe_kernels qwen4_moe_kernels_decode128 qwen4_i8_tiers qwen4_i8_tiers_decode128 qwen4_multislot qwen4_exl3 qwen4_exl3_decode128 exl3_dense_prefill_l2 glm5_next_ops glm5_next_ops_decode128 deepseek_v41_ops deepseek_v41_ops_decode128 nemochonk_ops nemochonk_ops_decode128 nemochonk_exl3_ops muse_glimmer_ops muse_glimmer_ops_decode128"
 OPTIONAL_KERNEL_STEMS="qwen3_verify_shared_kv xe2_ops_decode128 qwen4_tree nemochonk_vision qwen4_qsa_crht2b qwen4_paged_kv muse_paged_kv xedraft_v2_l2_head lfm3_ops hy41_ops hy41_ops_decode128 hy41_xmx_ops hy41_xmx_ops_decode128 hy41_dfly_ops hy41_gpu_route hy41_exl3_ops xefitq_v4_decode xefitq_v4_prefill xefitq_v4_batch_xmx xefitq_v4_moe xefitq_v4_moe_decode128 xe_certified_lm_head minicpmo55_ops minicpmo55_ops_decode128 xe_p2p_mailbox"
@@ -106,6 +114,7 @@ while [ $# -gt 0 ]; do
     --bin-dir)
       [ $# -ge 2 ] || { echo "Error: missing value for --bin-dir" >&2; exit 1; }
       PREBUILT_BIN_DIR="$2"; shift 2 ;;
+    --no-ffmpeg) FFMPEG_BUILD=0; shift ;;
     -h|--help)
       echo "Usage: ./install.sh [--install-bin] | [--update [--check] [--prebuilt] [--pre]] | [--prebuilt [--bundle <tar.gz>] [--bundle-sha256 <hex>] [--prefix <dir>] [--bin-dir <dir>]]"
       echo "  Default: builds build/xe-serve from source, ensures Xe2/Xe3 AOT + portable SPIR-V kernels are present, and verifies Intel GPU detection."
@@ -118,6 +127,7 @@ while [ $# -gt 0 ]; do
       echo "  --bundle-sha256 HEX Expected SHA-256 hex digest for the prebuilt tarball."
       echo "  --prefix <dir>      Install directory for --prebuilt (default: ~/.local/share/xe-serve)."
       echo "  --bin-dir <dir>     Symlink directory for --prebuilt (default: ~/.local/bin)."
+      echo "  --no-ffmpeg         Skip building the Muse Glimmer video decoder (FFmpeg) into sdk/ffmpeg; use CMake's default probe instead."
       exit 0
       ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
@@ -526,6 +536,84 @@ if command -v ocloc >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 && ! b
   echo "[Notice] Optional NemoChonk vision kernel build failed." >&2
 fi
 
+# Muse Glimmer video: build the pinned, WebM-capable FFmpeg into sdk/ffmpeg when
+# no usable prefix exists. Video is optional, so any failure only disables
+# video_url (CMake falls back to the stub decoder); never the rest of the server.
+ffmpeg_prefix_ok() {
+  local dir="$1"
+  [ -n "$dir" ] && [ -f "$dir/lib/pkgconfig/libavformat.pc" ] && [ -f "$dir/lib/pkgconfig/libavcodec.pc" ] \
+    && [ -f "$dir/lib/pkgconfig/libswscale.pc" ] && [ -f "$dir/lib/pkgconfig/libavutil.pc" ]
+}
+
+install_ffmpeg() {
+  local prefix="${XE_FFMPEG_ROOT:-}"
+  if [ -z "$prefix" ]; then
+    for cand in "$(pwd)/sdk/ffmpeg" "${HOME}/ffmpeg-xpu-webm" "${HOME}/ffmpeg-xpu"; do
+      if ffmpeg_prefix_ok "$cand"; then prefix="$cand"; break; fi
+    done
+  fi
+  if [ -n "$prefix" ] && ffmpeg_prefix_ok "$prefix"; then
+    echo "    Found FFmpeg prefix: $prefix"
+    return 0
+  fi
+  if [ "$FFMPEG_BUILD" -ne 1 ]; then
+    echo "    --no-ffmpeg: skipping FFmpeg build (CMake default probe applies)."
+    return 0
+  fi
+  if ! command -v make >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1; then
+    echo "[Notice] make/curl/tar missing; skipping FFmpeg build (video_url will be disabled)." >&2
+    return 0
+  fi
+  echo "==> Building FFmpeg ${FFMPEG_VERSION} (WebM-capable, SHA-256-verified) into sdk/ffmpeg..."
+  local dest="$(pwd)/sdk/ffmpeg"
+  local tmp_dir; tmp_dir="$(mktemp -d)"
+  local tarball="ffmpeg-${FFMPEG_VERSION}.tar.xz"
+  local url="https://ffmpeg.org/releases/${tarball}"
+  local src_dir="$tmp_dir/ffmpeg-${FFMPEG_VERSION}"
+  if [ -n "${FFMPEG_ARCHIVE:-}" ] && [ -f "$FFMPEG_ARCHIVE" ]; then
+    cp -f "$FFMPEG_ARCHIVE" "$tmp_dir/$tarball"
+  elif ! curl -fL "$url" -o "$tmp_dir/$tarball"; then
+    echo "[Notice] FFmpeg download failed (${url}); skipping FFmpeg build (video_url will be disabled)." >&2
+    rm -rf "$tmp_dir"
+    return 0
+  fi
+  local got_sha; got_sha="$(sha256sum "$tmp_dir/$tarball" | awk '{print $1}')"
+  if [ "$got_sha" != "$FFMPEG_SHA256" ]; then
+    echo "[Notice] FFmpeg archive SHA-256 mismatch (got ${got_sha}, expected ${FFMPEG_SHA256}); skipping FFmpeg build (video_url will be disabled)." >&2
+    rm -rf "$tmp_dir"
+    return 0
+  fi
+  if ! tar -xf "$tmp_dir/$tarball" -C "$tmp_dir" \
+     || ! (cd "$src_dir" && ./configure --prefix="$dest" \
+          --disable-autodetect --disable-everything --disable-programs --disable-doc \
+          --disable-network --disable-x86asm --disable-avdevice --disable-avfilter \
+          --disable-swresample --disable-static --enable-shared \
+          --enable-demuxer=mov --enable-demuxer=matroska \
+          --enable-decoder=h264 --enable-decoder=vp8 --enable-decoder=vp9 --enable-decoder=av1 \
+          --enable-parser=h264 --enable-parser=vp8 --enable-parser=vp9 --enable-parser=av1 \
+          --enable-decoder=png --enable-decoder=mjpeg \
+          --enable-encoder=rawvideo --enable-muxer=null) \
+     || ! (cd "$src_dir" && make -j "$FFMPEG_JOBS") \
+     || ! (cd "$src_dir" && make install); then
+    echo "[Notice] FFmpeg build failed; skipping FFmpeg build (video_url will be disabled)." >&2
+    rm -rf "$tmp_dir"
+    return 0
+  fi
+  rm -rf "$tmp_dir"
+  if ffmpeg_prefix_ok "$dest"; then
+    echo "    FFmpeg ${FFMPEG_VERSION} installed into $dest"
+  else
+    echo "[Notice] FFmpeg install incomplete (missing pkg-config files); video_url will be disabled." >&2
+  fi
+}
+
+if [ "${XE_FFMPEG+x}" = "x" ] || [ "${XE_FFMPEG_ROOT+x}" = "x" ]; then
+  # Explicit -DXE_FFMPEG / -DXE_FFMPEG_ROOT on the environment: leave the probe to CMake.
+  echo "    XE_FFMPEG/XE_FFMPEG_ROOT set in environment; leaving FFmpeg selection to CMake."
+else
+  install_ffmpeg
+fi
+
 echo "==> Building xe-serve (Release)..."
 if command -v ccache >/dev/null 2>&1; then
   export CCACHE_SLOPPINESS="${CCACHE_SLOPPINESS:-pch_defines,time_macros}"
@@ -534,7 +622,7 @@ elif command -v sccache >/dev/null 2>&1; then
   echo "    Using sccache compiler cache (set XE_SERVE_USE_CCACHE=OFF to disable)."
 fi
 cmake_gen_args=()
-for xe_cmake_opt in XE_USE_PCH XE_SERVE_USE_PCH XE_SERVE_USE_CCACHE XE_SERVE_USE_FAST_LINKER XE_SERVE_LTO; do
+for xe_cmake_opt in XE_USE_PCH XE_SERVE_USE_PCH XE_SERVE_USE_CCACHE XE_SERVE_USE_FAST_LINKER XE_SERVE_LTO XE_FFMPEG XE_FFMPEG_ROOT; do
   if [ -n "${!xe_cmake_opt+x}" ]; then
     cmake_gen_args+=("-D${xe_cmake_opt}=${!xe_cmake_opt}")
   fi

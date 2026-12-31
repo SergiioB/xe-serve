@@ -4022,6 +4022,7 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
         const int32_t img_start_id = token_to_id("<|image_start|>");
         const int32_t img_end_id = token_to_id("<|image_end|>");
         const int32_t patch_id = token_to_id("<|patch|>");
+        const int32_t video_id = token_to_id("<|video|>");
         auto emit_muse_content = [&](const ChatMessage& msg, bool apply_effort_replace) -> bool {
             if (msg.parts.empty()) {
                 std::string s = muse_esc(msg.content);
@@ -4040,7 +4041,16 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
             image_msgs.push_back(&msg);
             bool any = false;
             for (const auto& part : msg.parts) {
-                if (part.kind == ChatContentPart::Kind::Image) {
+                if (part.kind == ChatContentPart::Kind::Video) {
+                    // One placeholder per video; the session expands it into
+                    // vid_start / Time: / vid_patch runs / vid_end.
+                    if (video_id >= 0) {
+                        spans.push_back({"<|video|>", true, video_id, 1});
+                    } else {
+                        sp("<|video|>");
+                    }
+                    any = true;
+                } else if (part.kind == ChatContentPart::Kind::Image) {
                     if (part.num_image_tokens > 0 && img_start_id >= 0 && img_end_id >= 0) {
                         spans.push_back({"<|image_start|>", true, img_start_id, 1});
                         if (patch_id >= 0) {
@@ -4088,6 +4098,7 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
             std::string out;
             for (const auto& part : msg.parts) {
                 if (part.kind == ChatContentPart::Kind::Image) out += "<|patch|>";
+                else if (part.kind == ChatContentPart::Kind::Video) out += "< |video|>";
                 else if (part.kind == ChatContentPart::Kind::Text) out += muse_esc(part.text);
             }
             return out;
@@ -5051,7 +5062,9 @@ std::vector<size_t> Tokenizer::chat_image_message_order(const std::string& model
     render_chat_spans(model_family, messages, opt, spans, image_msgs);
     std::vector<size_t> order;
     for (const ChatMessage* m : image_msgs) {
-        if (std::ranges::any_of(m->parts, [](const ChatContentPart& p) { return p.kind == ChatContentPart::Kind::Image; })) {
+        if (std::ranges::any_of(m->parts, [](const ChatContentPart& p) {
+                return p.kind == ChatContentPart::Kind::Image || p.kind == ChatContentPart::Kind::Video;
+            })) {
             order.push_back((size_t)(m - messages.data()));
         }
     }
