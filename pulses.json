@@ -6,30 +6,26 @@
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "perf(wait-hunter): eliminate 22 host stalls, polling loops, and redundant GPU syncs across engines & schedulers (#663)",
+      "topic": "Merge pull request #668 from SergiioB/perf/deepseek-v41-flash-igc-zeinfo-optimizer",
       "branch": "main",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/3ab570c545dfe3a82a25a926faf65926d6718063",
-      "sha": "3ab570c545dfe3a82a25a926faf65926d6718063",
+      "url": "https://github.com/SergiioB/xe-serve/commit/349c0491bcca3652d12f2b5afab10a877bcfef48",
+      "sha": "349c0491bcca3652d12f2b5afab10a877bcfef48",
       "areas": [
-        "src/dense_batch_scheduler.hpp",
-        "src/dsv41_async_expert_prefetch.hpp",
-        "src/dsv41_engram_coalesce.hpp",
-        "src/dsv41_slot_pool.hpp",
-        "src/host_prefix_nvme.hpp",
-        "src/hy41_moe_async.hpp",
-        "src/hy41_tp.hpp",
-        "src/inkling2_prefix_cache.hpp",
-        "src/lfm3_model.cpp",
-        "src/live_repo_bitmask/index_cache.hpp",
-        "src/llama_model.cpp",
-        "src/muse_batch.hpp"
+        "kernels/hy41_ops.cl",
+        "kernels/inkling2_ops.cl",
+        "kernels/muse_glimmer_ops.cl",
+        "kernels/qwen4_kv_int4.cl",
+        "kernels/qwen4_kv_manifold.cl",
+        "kernels/qwen4_ops.cl",
+        "kernels/xe2_ops.cl",
+        "tools/analyze_ze_info_fleet.py"
       ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to main",
+      "commits": 2,
+      "note": "Pushed 2 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T12:27:26Z",
-      "expires_at": "2026-12-31T12:29:26Z"
+      "updated_at": "2026-12-31T12:31:14Z",
+      "expires_at": "2026-12-31T12:33:14Z"
     }
   ]
 }
