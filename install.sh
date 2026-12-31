@@ -90,7 +90,7 @@ report_gpu_detection() {
     echo "[Info] Detected Intel Arc Alchemist / DG2 GPU (arch=acm_g10). DG2 kernels are distributed separately from the Battlemage pack."
     echo "       Optional prebuilt DG2 pack: ./install.sh --dg2-kernels (xe-serve-kernels-dg2-${pack_ver}.tar.gz)."
     echo "       Or build locally: KERNEL_DEVS=acm_g10 KERNEL_GATE_FREE_DEVS=acm_g10 ALLOW_MISSING_KERNELS=1 bash kernels/build_all.sh"
-    echo "       When serving on DG2 set XE_ALLOW_KERNEL_SPILLS=1 (see docs/DG2.md)."
+    echo "       Standard Qwen4 acm_g10 serving uses the automatic compile-time known-spill baseline; XE_ALLOW_KERNEL_SPILLS=1 is diagnostic-only for unexpected spills (see docs/DG2.md)."
   fi
 }
 
