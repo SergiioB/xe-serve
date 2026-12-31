@@ -2,23 +2,33 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:680",
+      "key": "pr:681",
       "source": "pr",
       "agent": "@riceharvest",
       "author": "riceharvest",
-      "topic": "fix(muse): launch mg_top64_s1_strided_f32 with required local=64 on BF16 lm_head XMX path",
-      "branch": "fix/muse-top64-strided-local-size",
-      "pr": 680,
-      "url": "https://github.com/SergiioB/xe-serve/pull/680",
-      "sha": "7331d561b68c055425eae62339dcfe9b648a79e5",
+      "topic": "feat(quant): add native Frank (FRK1) support for Qwen4-35B-A3B and Muse-Glimmer-1.5-30B",
+      "branch": "feat/frk1-quant",
+      "pr": 681,
+      "url": "https://github.com/SergiioB/xe-serve/pull/681",
+      "sha": "8d4449a8be3a7d4a184e402dc53408002099fbaf",
       "areas": [
-        "src/muse_glimmer_model.cpp"
+        "kernels/build_all.sh",
+        "kernels/muse_glimmer_frk1.cl",
+        "kernels/qwen4_frk1_nvfp4.cl",
+        "src/frk1_codec.hpp",
+        "src/muse_glimmer_model.cpp",
+        "src/qwen4_frk1_ple.hpp",
+        "src/qwen4_model.cpp",
+        "src/qwen4_model.hpp",
+        "src/qwen4_ple_table.hpp",
+        "src/safetensors.cpp",
+        "src/safetensors.hpp"
       ],
       "commits": 0,
-      "note": "PR #680 opened",
+      "note": "PR #681 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T20:15:31Z",
-      "expires_at": "2026-12-31T20:17:31Z"
+      "updated_at": "2026-12-31T20:26:30Z",
+      "expires_at": "2026-12-31T20:28:30Z"
     }
   ]
 }
