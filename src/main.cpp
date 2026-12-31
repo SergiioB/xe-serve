@@ -1576,7 +1576,7 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
         for (int i = 0; i < chunk; ++i) positions_buf[(size_t)i] = pos + i;
         engine.forward_batch(&prompt[(size_t)pos], positions_buf.data(), chunk, is_last ? prefill_out.data() : nullptr, is_last,
                              (is_last && do_sample) ? logits_host.data() : nullptr);
-        drafter.ingest_context(pos, chunk, 0);
+        drafter.ingest_prompt(pos, chunk, 0, n_prompt, nh_pc ? system_prefix_tokens : 0);
         if (is_last) {
             if (zw_unfiltered) {
                 first_tok = xe2::zero_wait_gumbel_host(logits_host.data(), vocab_size, sp.temperature, zw_key,
@@ -1658,11 +1658,11 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
         const int k_cap = xe2::nemotron_h_dflash_round_k(k_max, max_tokens, (int)gen.size(), engine.max_seq_, pos);
         const bool bo_blocked = (k_cap > 0 && spec_backoff.blocked());
-        const int k = bo_blocked ? 0 : spec_backoff.choose_k(k_cap);
+        int k = bo_blocked ? 0 : spec_backoff.choose_k(k_cap);
         if (bo_blocked) spec_backoff.tick();
         if (k > 0) {
             const auto td = now();
-            drafter.propose(cur_tok, pos, k, drafts.data());
+            k = drafter.propose(cur_tok, pos, k, drafts.data());
             draft_ms += ms_since(td);
         }
         const auto tv = now();
@@ -4139,7 +4139,7 @@ struct Qwen4FrameIngestRuntime {
             [this, enc](const xe2::FrameIngestJobSpec& spec, xe2::SpatialIngestResult& out, std::string& err) -> bool {
                 if (spec.is_raw) {
                     return spatial_cache.ingest_raw_frame(
-                        *enc, spec.session_id, spec.payload.data(), spec.width, spec.height,
+                        *enc, spec.session_id, spec.payload.data(), spec.payload.size(), spec.width, spec.height,
                         spec.stride_bytes, spec.fmt, spec.force_full, spec.sparse_delta, out, err);
                 }
                 auto emb = std::make_shared<std::vector<uint16_t>>();
@@ -4450,35 +4450,41 @@ public:
 
         bool enqueue_token(int tid) {
             if (cancelled.load(std::memory_order_relaxed) || xe2::serve_stop_requested()) return false;
-            std::lock_guard<std::mutex> lk(q_mu);
-            if (cancelled.load(std::memory_order_relaxed)) return false;
-            if (!guard_stop.empty()) return false;
-            // RFC #167 loop guards. Both only cut degenerate streams and free the slot:
-            // - a n-gram block (2..8 tokens) repeated 8 times in a row -> "repetition"
-            // - the wall-clock budget from admission to the last token -> "timeout"
-            const auto gs = session_guard.observe_token(tid);
-            if (gs != xe2::core::XeGuardStop::None) {
-                guard_stop = xe2::core::xe_guard_stop_reason(gs);
-                return false;
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                if (cancelled.load(std::memory_order_relaxed)) return false;
+                if (!guard_stop.empty()) return false;
+                // RFC #167 loop guards. Both only cut degenerate streams and free the slot:
+                // - a n-gram block (2..8 tokens) repeated 8 times in a row -> "repetition"
+                // - the wall-clock budget from admission to the last token -> "timeout"
+                const auto gs = session_guard.observe_token(tid);
+                if (gs != xe2::core::XeGuardStop::None) {
+                    guard_stop = xe2::core::xe_guard_stop_reason(gs);
+                    return false;
+                }
+                auto& item = tok_queue.emplace_back();
+                streamed_token = true;
+                item.id = tid;
+                if (const auto* report = sampler.logprobs(req.sampling)) item.logprobs = *report;
             }
-            auto& item = tok_queue.emplace_back();
-            streamed_token = true;
-            item.id = tid;
-            if (const auto* report = sampler.logprobs(req.sampling)) item.logprobs = *report;
             q_cv.notify_one();
             return true;
         }
         void finish_with_stats(const GenerateStats& st) {
-            std::lock_guard<std::mutex> lk(q_mu);
-            final_stats = st;
-            has_stats = true;
-            stream_closed = true;
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                final_stats = st;
+                has_stats = true;
+                stream_closed = true;
+            }
             q_cv.notify_one();
         }
         void finish_with_error(std::exception_ptr ep) {
-            std::lock_guard<std::mutex> lk(q_mu);
-            err = ep;
-            stream_closed = true;
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                err = ep;
+                stream_closed = true;
+            }
             q_cv.notify_one();
         }
 
@@ -5939,6 +5945,7 @@ private:
                                                   engine_.max_seq_, j->cur_pos, 0);
         };
 
+        std::vector<int> mtp_tok_buf(std::max(prefill_chunk_, 16));
         while (true) {
             queue_stats_->set_free_slots(free_slots.size());
             std::vector<std::string> deferred_log; // --log-requests lines produced while mu_ is held
@@ -6317,7 +6324,6 @@ private:
             if (active.size() > 1) restore_mtp_after_batch = true;
             bool has_decoding = false, has_prefilling = false;
             for (auto& j : active) (j->prefilling ? has_prefilling : has_decoding) = true;
-            std::vector<int> mtp_tok_buf(std::max(prefill_chunk_, 16));
             const bool run_prefill = interleave_.prefill_now(has_prefilling, has_decoding);
             if (run_prefill) interleave_.on_prefill(has_decoding);
 
@@ -11532,8 +11538,8 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
         //   XE_DSV41_SUFFIX_HYBRID (default 1): suffix index over the prompt and the committed stream.
         //   XE_DSV41_SOLOSPEC_EXT (default 1): echo memory learned from every verify row + the Jacobi carry, used for a
         //   long exact match, tail extension after a fully confident DSpark proposal and recycling after an early stop.
-        const bool use_suffix_hybrid = xe2::ds_env_switch("XE_DSV41_SUFFIX_HYBRID", std::getenv("XE_DSV41_SUFFIX_HYBRID"), true);
-        const bool use_solo_ext = xe2::ds_env_switch("XE_DSV41_SOLOSPEC_EXT", std::getenv("XE_DSV41_SOLOSPEC_EXT"), true);
+        const bool use_suffix_hybrid = xe2::env_01("XE_DSV41_SUFFIX_HYBRID", true);
+        const bool use_solo_ext = xe2::env_01("XE_DSV41_SOLOSPEC_EXT", true);
         xe2::SuffixDrafter suffix_drafter(3, 6);
         std::unique_ptr<xe2::DsEchoMemory> echo;
         if (use_suffix_hybrid) {
@@ -11841,9 +11847,9 @@ static void print_usage() {
         "           [--minicpm-realtime [--minicpm-voice <voice.safetensors>]]\n"
         "           [--minicpm-asr <cohere-nano-dir> --minicpm-vad <vad.safetensors>]\n"
         "           [--kernels <dir>] [--device 0] [--pp N|auto [--pp-split a[,b..]] [--devices csv|all|auto]] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
-        "           [--kv-quant bf16|int8|int4|manifold_2b|manifold_s4d2b|manifold_3b|manifold_4b|manifold_5b|k8v4] (full-attention KV cache, default bf16.\n"
+        "           [--kv-quant bf16|int8|int4|manifold_2b|manifold_s4d2b|manifold_3b|manifold_4b|manifold_4b_s4d2b|manifold_5b|k8v4] (full-attention KV cache, default bf16.\n"
         "                                       Qwen4 MoE: all modes, auto int8 with --moe-cache-slots at --max-seq >= 32768;\n"
-        "                                       int8 ~2.0x, k8v4 ~2.6x, manifold_5b ~3.1x, int4 ~3.6x, manifold_4b ~3.9x, manifold_3b ~5.1x, manifold_s4d2b/2b ~7.5x.\n"
+        "                                       int8 ~2.0x, k8v4 ~2.6x, manifold_5b ~3.1x, int4 ~3.6x, manifold_4b ~3.9x, manifold_4b_s4d2b/manifold_3b ~5.1x, manifold_s4d2b/2b ~7.5x.\n"
         "                                       k8v4 (alias asym): K=int8 / V=manifold_4b, 1M context on one 32 GB card.\n"
         "                                       --max-concurrent 1 and no vision only.\n"
         "                                       Qwen3.5/3.8 hybrid: bf16|int8; Llama/Qwen dense: bf16|int8)\n"
@@ -13956,7 +13962,11 @@ static int run_main(int argc, char** original_argv) {
         return 1;
     }
     if (model_type != "qwen3_5" && model_type != "qwen3_5_text" && !nemochonk_type && !dflash2_dir.empty()) {
-        std::fprintf(stderr, "Error: --dflash2 is supported on Qwen3.5/Qwen3.8 hybrid models and NemoChonk Nano EXL3 (got model_type=%s)\n", model_type.c_str());
+        if (muse_glimmer_type) {
+            std::fprintf(stderr, "Error: Muse Glimmer enables its DFlash-2 assistant with --dflash [assistant-dir], not --dflash2\n");
+        } else {
+            std::fprintf(stderr, "Error: --dflash2 is supported on Qwen3.5/Qwen3.8 hybrid models and NemoChonk Nano EXL3 (got model_type=%s)\n", model_type.c_str());
+        }
         return 1;
     }
     if (want_loop) {
@@ -15553,7 +15563,7 @@ static int run_main(int argc, char** original_argv) {
                 };
             }
             xe2::XeRamNgramPool ngram_pool(eff_dflash_k > 0 ? ((size_t)ngram_ram_mb << 20) : 0ULL);
-            const std::string ngram_persist_path = xe2::env_str("XE_RAM_NGRAM_PERSIST");
+            const std::string ngram_persist_path = xe2::env_string("XE_RAM_NGRAM_PERSIST");
             uint64_t ngram_fp = 1469598103934665603ULL ^ (uint64_t)pipe.config().vocab_size;
             for (unsigned char c : model_dir) { ngram_fp ^= c; ngram_fp *= 1099511628211ULL; }
             if (ngram_pool.enabled()) {

@@ -160,7 +160,8 @@ Glm5NextConfig Glm5NextConfig::from_json_text(const std::string& json_text) {
         } else if (c.quant_method == "exl3") {
             c.quant = Glm5QuantKind::Exl3Mul1;
             c.exl3_codebook = q.has("codebook") ? q.at("codebook").as_str() : "";
-            c.exl3_avg_bits = q.has("avg_bits") ? q.at("avg_bits").as_double() : 0.0;
+            c.exl3_avg_bits = q.has("avg_bits") ? q.at("avg_bits").as_double()
+                            : (q.has("bits") ? q.at("bits").as_double() : 0.0);
             c.exl3_head_bits = q.has("head_bits") ? (int)q.at("head_bits").req_int("quantization_config.head_bits") : 0;
         } else if (c.quant_method == "fp8" || (q.has("fmt") && q.at("fmt").as_str() == "e4m3")) {
             // zai-org's official FP8 config omits quant_method and is identified by fmt=e4m3 plus [128,128] blocks.
@@ -761,18 +762,6 @@ void glm5_index_compress4_reference(const float* keys, const float* gates, const
         float acc = 0.0f;
         for (int r = 0; r < 4; ++r) acc += (w[r] / den) * keys[(size_t)r * index_dim + d];
         out_key[d] = acc;
-    }
-}
-
-void glm5_index_expand_reference(const int* groups, int kg, int group, int pos, int* out) {
-    if (!groups || !out || kg < 0 || group <= 0 || pos < 0) fail("invalid index expansion arguments");
-    for (int g = 0; g < kg; ++g) {
-        for (int r = 0; r < group; ++r) out[g * group + r] = groups[g] < 0 ? -1 : groups[g] * group + r;
-    }
-    const int complete = (pos + 1) / group;
-    for (int r = 0; r + 1 < group; ++r) {
-        const int t = complete * group + r;
-        out[kg * group + r] = t <= pos ? t : -1;
     }
 }
 

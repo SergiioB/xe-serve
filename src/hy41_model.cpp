@@ -331,7 +331,6 @@ void Hy41Engine::load_kernels(const std::string& kernel_dir) {
     k_ihc_head_ = l0_.get_kernel(mod_hy41_128_, "hy41_ihc_head_bf16");
     k_rope_ = l0_.get_kernel(mod_hy41_128_, "hy41_interleaved_rope_bf16");
     k_kv_store_ = l0_.get_kernel(mod_hy41_128_, "hy41_kv_rope_store_bf16");
-    k_mla_absorb_q_ = l0_.get_kernel(mod_hy41_128_, "hy41_mla_absorb_q_bf16");
     k_mla_attn_ = l0_.get_kernel(mod_hy41_128_, "hy41_mla_attn_bf16");
     k_mla_attn_g8_split_ = l0_.get_kernel(mod_hy41_128_, "hy41_mla_attn_g8_split_bf16");
     k_mla_attn_g8_reduce_ = l0_.get_kernel(mod_hy41_128_, "hy41_mla_attn_g8_reduce_bf16");
@@ -342,6 +341,7 @@ void Hy41Engine::load_kernels(const std::string& kernel_dir) {
     k_exl3_plan_slab_small_ = l0_.get_kernel(mod_hy41_128_, "hy41_exl3_plan_slab_small");
     k_fp8_linear_ = l0_.get_kernel(mod_hy41_128_, "hy41_fp8_b128_linear_bf16");
     k_fp8_xmx_ = l0_.get_kernel(mod_glm5_, "glm5_fp8w128_xmx_bf16");
+    k_fp8_xmx_512_ = l0_.get_kernel(mod_glm5_, "glm5_fp8w128_xmx_bf16_512");
     k_bf16_linear_ = l0_.get_kernel(mod_hy41_128_, "hy41_bf16_linear_bf16");
     k_bf16_xmx_ = l0_.get_kernel(mod_mg_, "mg_bf16_gemm_xmx_bf16");
     k_lm_head_ = l0_.get_kernel(mod_hy41_128_, "hy41_bf16_lm_head_f32");
@@ -365,7 +365,6 @@ void Hy41Engine::load_kernels(const std::string& kernel_dir) {
     k_ihc_dot_multiwg_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_ihc_dot_multiwg_f32");
     k_ihc_reduce_collapse_rmsnorm_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_ihc_reduce_collapse_rmsnorm_bf16");
     k_rmsnorm_at_pos_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_rmsnorm_at_pos_bf16");
-    k_rope_dynpos_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_interleaved_rope_dynpos_bf16");
     k_kv_norm_rope_store_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_kv_norm_rope_store_bf16");
     k_kv_norm_rope_store_dynpos_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_kv_norm_rope_store_dynpos_bf16");
     k_mla_absorb_q_rope_t_ = l0_.try_get_kernel(mod_hy41_128_, "hy41_mla_absorb_q_rope_t_bf16");
@@ -2351,7 +2350,14 @@ void Hy41Engine::launch_linear(const Hy41Linear& lin, void* x, void* y, int M) {
         return;
     }
     if (lin.is_fp8) {
-        if (M > 16 && lin.scale_f32) {
+        if (M >= 128 && lin.scale_f32 && k_fp8_xmx_512_ != nullptr &&
+            (lin.K % 64) == 0 && (((uintptr_t)x & 63u) == 0) && (((uintptr_t)lin.w & 63u) == 0)) {
+            const uint32_t gx = (uint32_t)((lin.N + 127) / 128);
+            const uint32_t gy = (uint32_t)((M + 255) / 256);
+            const int out_f32 = 0;
+            l0_.launch(k_fp8_xmx_512_, gx, gy, 1, 512, 1, 1,
+                       x, lin.w, lin.scale_f32, y, M, lin.N, lin.K, out_f32);
+        } else if (M > 16 && lin.scale_f32) {
             const uint32_t gx = (uint32_t)((lin.N + 63) / 64);
             const uint32_t gy = (uint32_t)((M + 31) / 32);
             const int out_f32 = 0;

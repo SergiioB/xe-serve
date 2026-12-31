@@ -15,6 +15,7 @@
 #include "nemochonk_memory.hpp"
 #include "safetensors.hpp"
 #include "vram_reserve.hpp"
+#include "xe_core/command_pipeline.hpp"
 #include "xe_core/tp_prefill_overlap.hpp"
 #include "xefitq_v4_moe_dispatch.hpp"
 #include "xefitq_v4_loader.hpp"
@@ -1516,7 +1517,6 @@ struct NemoChonkModel::Impl {
     ze_kernel_handle_t k_x3_expert_rot = nullptr, k_x3_expert_rot_wg = nullptr;
     ze_kernel_handle_t k_x3_expert_rot_asum = nullptr, k_x3_expert_rot_i8 = nullptr;
     static constexpr int kX3DecPairs = 64;
-    static constexpr int kX3DecInts = 4 * kX3DecPairs;
     static constexpr int kX3MaxPairs = 16 * 16;
     int x3_dec_pairs = kX3DecPairs;
     bool x3_wide_verify = false;
@@ -2258,8 +2258,8 @@ struct NemoChonkModel::Impl {
     // One decode step for several sequences: linear layers, experts and head run on all rows together, recurrent state,
     // KV cache and attention per sequence.
     void forward_slots(const std::vector<NemoChonkSlotRow>& rows, std::vector<NemoChonkTopKRow>& out_rows) {
-        if (rows.empty() || (int)rows.size() > kNemoChonkMaxSlotRows || seqs.size() < 2) {
-            throw std::runtime_error("NemoChonk: shared step needs 1.." + std::to_string(kNemoChonkMaxSlotRows) +
+        if (rows.empty() || (int)rows.size() > kNemoChonkSlotRowsMax || seqs.size() < 2) {
+            throw std::runtime_error("NemoChonk: shared step needs 1.." + std::to_string(kNemoChonkSlotRowsMax) +
                                      " rows and several slots");
         }
         std::vector<int32_t> toks;
@@ -6693,16 +6693,22 @@ struct NemoChonkModel::Impl {
         ze_command_list_handle_t recording_cl = nullptr;
         uint64_t replay_key = 0;
         struct RecordGuard {
-            L0Runtime* rt = nullptr;
             void** active_pos = nullptr;
             bool armed = false;
-            ~RecordGuard() {
-                if (armed) {
-                    if (active_pos) *active_pos = nullptr;
-                    if (rt) rt->abort_record();
-                }
+            xe2::core::RecordedListGuard<L0Runtime> list;
+            void arm(L0Runtime& rt, void** pos, ze_command_list_handle_t cl) noexcept {
+                active_pos = pos;
+                list.arm(rt, cl);
+                armed = true;
             }
-        } rec_guard{rt, &active_pos_dev, false};
+            void disarm() noexcept {
+                list.disarm();
+                armed = false;
+            }
+            ~RecordGuard() {
+                if (armed && active_pos) *active_pos = nullptr;
+            }
+        } rec_guard;
 
         const bool use_dev_ring_slot = !can_replay_slots && (k_gdp_conv_ring_dev != nullptr && k_gdp_recur_ring_dev != nullptr) &&
                                        (M < 16 || do_verify_snap || active_tree != nullptr);
@@ -6745,8 +6751,8 @@ struct NemoChonkModel::Impl {
                 fwd_replay_cache.clear();
             }
             recording_cl = rt->begin_record();
+            rec_guard.arm(*rt, &active_pos_dev, recording_cl);
             active_pos_dev = dev_pos_buf;
-            rec_guard.armed = true;
             if (slot_kernels_step) {
                 rt->h2d(slot_rows_dev, slot_rows_pinned, 3ULL * kMaxVerify * sizeof(int32_t));
             } else {
@@ -7640,8 +7646,8 @@ struct NemoChonkModel::Impl {
             emit_lm_head_decode_pinned(s_x, M, all_logits, out_mode, out_argmax_vals != nullptr, false);
             rt->end_record(recording_cl);
             active_pos_dev = nullptr;
-            rec_guard.armed = false;
             fwd_replay_cache[replay_key] = recording_cl;
+            rec_guard.disarm();
             if (imm_dirty) { rt->sync(); imm_dirty = false; }
             rt->execute_recorded(recording_cl);
             if (can_replay_slots) {
@@ -8750,15 +8756,6 @@ static inline void exl3_pack_cache_save(const std::string& dir, uint64_t key, in
                                         const uint8_t* slot, size_t slot_bytes) {
     std::ofstream f(exl3_pack_cache_path(dir, key, bits1, bits2), std::ios::binary | std::ios::trunc);
     f.write(reinterpret_cast<const char*>(slot), static_cast<std::streamsize>(slot_bytes));
-}
-
-// Packed-slab record <-> padded host-slot layout (pieces copied, padding skipped).
-static inline void exl3_cache_slot_to_record(const Exl3PackCacheGeom& g, const uint8_t* slot, uint8_t* rec) {
-    size_t off = 0;
-    for (int p = 0; p < 4; ++p) {
-        std::memcpy(rec + off, slot + g.off[p], g.bytes[p]);
-        off += g.bytes[p];
-    }
 }
 
 void NemoChonkModel::Impl::x3_load_experts_resident(SafetensorsStore& st, bool with_mtp) {
@@ -10358,7 +10355,7 @@ void NemoChonkModel::mtp_propose_slots(const std::vector<NemoChonkSlotDraft>& re
     out_rows.assign(reqs.size(), {});
     ok.assign(reqs.size(), false);
     if (!d.mtp.loaded || reqs.empty()) return;
-    if ((int)reqs.size() > kNemoChonkMaxSlotRows) throw std::runtime_error("NemoChonk: too many slots for one draft pass");
+    if ((int)reqs.size() > kNemoChonkSlotRowsMax) throw std::runtime_error("NemoChonk: too many slots for one draft pass");
     const int was = d.active_seq;
     std::vector<int32_t> toks;
     std::vector<NemoChonkSlotRow> rows;
@@ -10656,6 +10653,7 @@ int NemoChonkModel::mtp_step(int32_t tok, bool from_target_h, int target_h_pos, 
                 d.mtp_replay_cache.clear();
             }
             cl = rt_->begin_record();
+            xe2::core::RecordedListGuard<L0Runtime> list_guard(*rt_, cl);
             d.active_pos_dev = d.dev_pos_buf;
             try {
                 rt_->h2d(d.dev_pos_buf, d.pos_pinned_host, 2 * sizeof(int32_t));
@@ -10666,10 +10664,10 @@ int NemoChonkModel::mtp_step(int32_t tok, bool from_target_h, int target_h_pos, 
                 d.active_pos_dev = nullptr;
             } catch (...) {
                 d.active_pos_dev = nullptr;
-                rt_->abort_record();
                 throw;
             }
             d.mtp_replay_cache[rkey] = cl;
+            list_guard.disarm();
         }
         if (d.imm_dirty) { rt_->sync(); d.imm_dirty = false; }
         rt_->execute_recorded(cl);
@@ -10732,6 +10730,7 @@ bool NemoChonkModel::mtp_step_topk(int32_t tok, bool from_target_h, int target_h
                 d.mtp_replay_cache.clear();
             }
             cl = rt_->begin_record();
+            xe2::core::RecordedListGuard<L0Runtime> list_guard(*rt_, cl);
             d.active_pos_dev = d.dev_pos_buf;
             try {
                 rt_->h2d(d.dev_pos_buf, d.pos_pinned_host, 2 * sizeof(int32_t));
@@ -10742,10 +10741,10 @@ bool NemoChonkModel::mtp_step_topk(int32_t tok, bool from_target_h, int target_h
                 d.active_pos_dev = nullptr;
             } catch (...) {
                 d.active_pos_dev = nullptr;
-                rt_->abort_record();
                 throw;
             }
             d.mtp_replay_cache[rkey] = cl;
+            list_guard.disarm();
         }
         if (d.imm_dirty) { rt_->sync(); d.imm_dirty = false; }
         rt_->execute_recorded(cl);
@@ -10981,156 +10980,8 @@ std::string NemoChonkModel::tier_stats() const {
 }
 
 // ============================================================================================================
-// NemoChonkEpWorkers & NemoChonkPipeline
+// NemoChonkPipeline
 // ============================================================================================================
-
-class NemoChonkEpWorkers {
-public:
-    explicit NemoChonkEpWorkers(Dsv41EpPeer* peer) : peer_(peer) {
-        for (int r = 0; r < 2; ++r) {
-            threads_[r] = std::thread([this, r] { loop(r); });
-        }
-    }
-    ~NemoChonkEpWorkers() {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            stop_ = true;
-            ++gen_;
-        }
-        cv_.notify_all();
-        for (int r = 0; r < 2; ++r) {
-            if (threads_[r].joinable()) threads_[r].join();
-        }
-    }
-    void run(std::function<void()> j0, std::function<void()> j1) {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            jobs_[0] = std::move(j0);
-            jobs_[1] = std::move(j1);
-            errs_[0] = nullptr;
-            errs_[1] = nullptr;
-            done_ = 0;
-            ++gen_;
-        }
-        cv_.notify_all();
-        std::unique_lock<std::mutex> lk(mu_);
-        done_cv_.wait(lk, [&] { return done_ == 2; });
-        for (int r = 0; r < 2; ++r) {
-            if (errs_[r]) std::rethrow_exception(errs_[r]);
-        }
-    }
-
-private:
-    void loop(int r) {
-        uint64_t seen = 0;
-        for (;;) {
-            std::function<void()> fn;
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&] { return stop_ || gen_ != seen; });
-                if (stop_) return;
-                seen = gen_;
-                fn = std::move(jobs_[r]);
-            }
-            try {
-                if (fn) fn();
-            } catch (...) {
-                if (peer_) peer_->notify_failure();
-                std::lock_guard<std::mutex> lk(mu_);
-                errs_[r] = std::current_exception();
-            }
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                if (++done_ == 2) done_cv_.notify_one();
-            }
-        }
-    }
-
-    Dsv41EpPeer* peer_ = nullptr;
-    std::mutex mu_;
-    std::condition_variable cv_, done_cv_;
-    std::thread threads_[2];
-    std::function<void()> jobs_[2];
-    std::exception_ptr errs_[2];
-    uint64_t gen_ = 0;
-    int done_ = 0;
-    bool stop_ = false;
-};
-
-class NemoChonkPpWorkers {
-public:
-    explicit NemoChonkPpWorkers(int n_workers) : n_(std::max(1, n_workers)) {
-        jobs_.resize((size_t)n_);
-        errs_.resize((size_t)n_);
-        threads_.reserve((size_t)n_);
-        for (int r = 0; r < n_; ++r) {
-            threads_.emplace_back([this, r] { loop(r); });
-        }
-    }
-    ~NemoChonkPpWorkers() {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            stop_ = true;
-            ++gen_;
-        }
-        cv_.notify_all();
-        for (auto& t : threads_) {
-            if (t.joinable()) t.join();
-        }
-    }
-    void run(std::vector<std::function<void()>>& stage_jobs) {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            for (int r = 0; r < n_; ++r) {
-                jobs_[(size_t)r] = (r < (int)stage_jobs.size()) ? std::move(stage_jobs[(size_t)r]) : std::function<void()>{};
-                errs_[(size_t)r] = nullptr;
-            }
-            done_ = 0;
-            ++gen_;
-        }
-        cv_.notify_all();
-        std::unique_lock<std::mutex> lk(mu_);
-        done_cv_.wait(lk, [&] { return done_ == n_; });
-        for (int r = 0; r < n_; ++r) {
-            if (errs_[(size_t)r]) std::rethrow_exception(errs_[(size_t)r]);
-        }
-    }
-
-private:
-    void loop(int r) {
-        uint64_t seen = 0;
-        for (;;) {
-            std::function<void()> fn;
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&] { return stop_ || gen_ != seen; });
-                if (stop_) return;
-                seen = gen_;
-                fn = std::move(jobs_[(size_t)r]);
-            }
-            try {
-                if (fn) fn();
-            } catch (...) {
-                std::lock_guard<std::mutex> lk(mu_);
-                errs_[(size_t)r] = std::current_exception();
-            }
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                if (++done_ == n_) done_cv_.notify_one();
-            }
-        }
-    }
-
-    int n_ = 1;
-    std::mutex mu_;
-    std::condition_variable cv_, done_cv_;
-    std::vector<std::thread> threads_;
-    std::vector<std::function<void()>> jobs_;
-    std::vector<std::exception_ptr> errs_;
-    uint64_t gen_ = 0;
-    int done_ = 0;
-    bool stop_ = false;
-};
 
 NemoChonkPipeline::NemoChonkPipeline(const std::string& model_dir, const NemoChonkPipelineOptions& opt)
     : opt_(opt) {
@@ -11160,7 +11011,7 @@ NemoChonkPipeline::NemoChonkPipeline(const std::string& model_dir, const NemoCho
         ep_peer_.size = 2;
         ep_peer_.p2p = !no_p2p && L0Runtime::can_access_peer(*runtimes_[0], *runtimes_[1]) &&
                        L0Runtime::can_access_peer(*runtimes_[1], *runtimes_[0]);
-        ep_workers_ = std::make_unique<NemoChonkEpWorkers>(&ep_peer_);
+        ep_workers_ = std::make_unique<StageWorkerPool>(2, &ep_peer_);
 
         for (int r = 0; r < 2; ++r) {
             NemoChonkOptions mo = opt_.model;
@@ -11272,7 +11123,7 @@ NemoChonkPipeline::NemoChonkPipeline(const std::string& model_dir, const NemoCho
 
     if (n_stages >= 2) {
         peer_p2p_ = setup_link();
-        pp_workers_ = std::make_unique<NemoChonkPpWorkers>(n_stages);
+        pp_workers_ = std::make_unique<StageWorkerPool>(n_stages);
     }
 }
 
@@ -11474,8 +11325,8 @@ void NemoChonkPipeline::forward_topk(const std::vector<int32_t>& tokens, int pos
 
 void NemoChonkPipeline::forward_slots_topk(const std::vector<NemoChonkSlotRow>& rows, std::vector<NemoChonkTopKRow>& out_rows) {
     if (tp_mode_) {
-        if (rows.empty() || (int)rows.size() > kNemoChonkMaxSlotRows) {
-            throw std::runtime_error("NemoChonk: shared step needs 1.." + std::to_string(kNemoChonkMaxSlotRows) + " rows");
+        if (rows.empty() || (int)rows.size() > kNemoChonkSlotRowsMax) {
+            throw std::runtime_error("NemoChonk: shared step needs 1.." + std::to_string(kNemoChonkSlotRowsMax) + " rows");
         }
         // Refuse a bad row before either rank runs: a throw inside one rank after a collective would poison the group.
         for (const auto& r : rows) {

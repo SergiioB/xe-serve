@@ -204,7 +204,6 @@ add_executable(xe-serve
     src/tokenizer.cpp
     src/structured_output.cpp
     src/safetensors.cpp
-    src/xefitq_v4_runtime.cpp
     src/l0_runtime.cpp
 )
 target_include_directories(xe-serve PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
@@ -405,7 +404,6 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_nemochonk_dflash_prefix_gpu.c
         src/qwen4_model.cpp
         src/l0_runtime.cpp
         src/safetensors.cpp
-        src/xefitq_v4_runtime.cpp
     )
     target_include_directories(check_nemochonk_dflash_prefix_gpu PRIVATE src ${XE_WIN32_INC} ${XE_LEVEL_ZERO_INCLUDE_DIR})
     target_compile_options(check_nemochonk_dflash_prefix_gpu PRIVATE ${XE_ENGINE_FLAGS})
@@ -550,6 +548,13 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemotron_h_slots_ops_gpu.cpp")
     target_include_directories(test_nemotron_h_slots_ops_gpu PRIVATE src)
     target_compile_options(test_nemotron_h_slots_ops_gpu PRIVATE -O2 -Wall -Wextra)
     target_link_libraries(test_nemotron_h_slots_ops_gpu PRIVATE ze_loader Threads::Threads)
+endif()
+# NemotronH XMX attention: a row gives the same bytes alone, in a block and beside other slots (GPU, kernel dir, random inputs).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemotron_h_xmx_attn_gpu.cpp")
+    add_executable(test_nemotron_h_xmx_attn_gpu EXCLUDE_FROM_ALL tests/test_nemotron_h_xmx_attn_gpu.cpp src/l0_runtime.cpp)
+    target_include_directories(test_nemotron_h_xmx_attn_gpu PRIVATE src)
+    target_compile_options(test_nemotron_h_xmx_attn_gpu PRIVATE -O2 -Wall -Wextra)
+    target_link_libraries(test_nemotron_h_xmx_attn_gpu PRIVATE ze_loader Threads::Threads)
 endif()
 # NemotronH multi-slot decode (prefill_slot / decode_slots) vs serial decode on the real checkpoint (GPU, model dir).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemotron_h_slots_gpu.cpp")
