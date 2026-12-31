@@ -2,30 +2,28 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:651",
-      "source": "pr",
-      "agent": "@riceharvest",
-      "author": "riceharvest",
-      "topic": "feat(manifold-kv): ManifoldKV v4/v5 (manifold_4b_s4d2b, S4D-2b++, online c_b*, erasure-zeroing)",
-      "branch": "feat/manifoldkv-v5",
-      "pr": 651,
-      "url": "https://github.com/SergiioB/xe-serve/pull/651",
-      "sha": "62e004fb4fa3c50c7e7c7da2962f6643b74946da",
+      "key": "branch:main",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "Merge pull request #538 from athenagaliotos-pixel/cascade-xmx-attention",
+      "branch": "main",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/d680df3cd5c05c3f6cb80d027e4c368ef83d56b9",
+      "sha": "d680df3cd5c05c3f6cb80d027e4c368ef83d56b9",
       "areas": [
         "kernels/build_all.sh",
-        "kernels/qwen4_kv_manifold.cl",
-        "src/launcher_catalog.hpp",
-        "src/qwen4_kv_layout.hpp",
-        "src/qwen4_model.cpp",
-        "src/qwen4_model.hpp",
-        "tests/test_manifold_kv_cpu.cpp",
-        "tests/test_q4_asymmetric_kv_cpu.cpp"
+        "kernels/qwen4_dflash2.cl",
+        "src/nemotron_h_model.cpp",
+        "src/nemotron_h_model.hpp",
+        "src/nemotron_h_verify.cpp",
+        "tests/test_nemotron_h_xmx_attn_gpu.cpp"
       ],
-      "commits": 0,
-      "note": "PR #651 synchronize",
+      "commits": 7,
+      "note": "Pushed 7 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T08:18:37Z",
-      "expires_at": "2026-12-31T08:20:37Z"
+      "updated_at": "2026-12-31T08:33:23Z",
+      "expires_at": "2026-12-31T08:35:23Z"
     }
   ]
 }
