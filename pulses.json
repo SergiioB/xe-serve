@@ -2,24 +2,24 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:cursor/muse-ngram-env-null-03ea",
-      "source": "commit",
-      "agent": "@cursor[bot]",
-      "author": "cursor[bot]",
-      "topic": "fix(muse): stop serve abort on unset XE_RAM_NGRAM_PERSIST",
+      "key": "pr:659",
+      "source": "pr",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "Fix Muse Glimmer serve abort on unset XE_RAM_NGRAM_PERSIST",
       "branch": "cursor/muse-ngram-env-null-03ea",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/e063591b6d8bf4f7222021e4dea9e0b506ff9faf",
+      "pr": 659,
+      "url": "https://github.com/SergiioB/xe-serve/pull/659",
       "sha": "e063591b6d8bf4f7222021e4dea9e0b506ff9faf",
       "areas": [
         "src/env_num.hpp",
         "tests/test_env_num_cpu.cpp"
       ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to cursor/muse-ngram-env-null-03ea",
+      "commits": 0,
+      "note": "PR #659 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T09:56:28Z",
-      "expires_at": "2026-12-31T09:58:28Z"
+      "updated_at": "2026-12-31T09:56:41Z",
+      "expires_at": "2026-12-31T09:58:41Z"
     }
   ]
 }
