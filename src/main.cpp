@@ -10261,6 +10261,23 @@ public:
                          cfg_.snapshot_cache.system_map, cfg_.snapshot_cache.max_m1_suffix,
                          snapshot_cache_->pinned_entries(), snapshot_cache_->disk_pinned_entries(),
                          cfg_.snapshot_cache.overlap_load ? 1 : 0, delta_log, vision_log);
+            if (cfg_.snapshot_cache.prompt_anchors || cfg_.snapshot_cache.multi_root_pins ||
+                cfg_.snapshot_cache.second_chance || cfg_.snapshot_cache.preload_enabled) {
+                std::fprintf(stderr,
+                             "[kv-slab] snapshot cache retention/preload: prompt_anchors=%d max_anchors=%d "
+                             "prompt_neighbor=%d multi_root_pins=%d max_root_pins=%d second_chance=%d "
+                             "preload=%d preload_threads=%d preload_max_entries=%d preload_planned=%llu\n",
+                             cfg_.snapshot_cache.prompt_anchors ? 1 : 0,
+                             cfg_.snapshot_cache.prompt_max_anchors,
+                             cfg_.snapshot_cache.prompt_neighbor_eviction ? 1 : 0,
+                             cfg_.snapshot_cache.multi_root_pins ? 1 : 0,
+                             cfg_.snapshot_cache.multi_root_max_pins,
+                             cfg_.snapshot_cache.second_chance ? 1 : 0,
+                             cfg_.snapshot_cache.preload_enabled ? 1 : 0,
+                             cfg_.snapshot_cache.preload_threads,
+                             cfg_.snapshot_cache.preload_max_entries,
+                             (unsigned long long)snapshot_cache_->preload_planned());
+            }
         }
         if (cfg_.session_branches.enabled) {
             if (!snapshot_cache_) {
@@ -10704,6 +10721,10 @@ private:
             const bool vision_snapshot = !snap->images.empty();
             const size_t bytes = xe2::q4_slab_snapshot_cache_entry_bytes(*snap);
             const bool ok = vision_snapshot ? snapshot_cache_->store_vision(snap) : snapshot_cache_->store(snap);
+            if (ok && cfg_.snapshot_cache.prompt_anchors &&
+                std::strncmp(source, "prefill", 7) == 0) {
+                snapshot_cache_->mark_prompt_boundary(*snap);
+            }
             char delta_log[224] = "";
             if (snapshot_cache_->delta_enabled()) {
                 std::snprintf(delta_log, sizeof(delta_log),

@@ -24,6 +24,7 @@
 #include "qwen4_slab_snapshot.hpp"
 #include "qwen4_slab_snapshot_identity.hpp"
 #include "sha256.hpp"
+#include "qwen4_slab_cache_config.hpp"
 
 #include <algorithm>
 #include <array>
@@ -40,6 +41,7 @@
 #include <filesystem>
 #include <functional>
 #include <list>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -52,165 +54,6 @@
 #include <vector>
 
 namespace xe2 {
-
-// ---------------------------------------------------------------------------
-// Strict env parsing (opt-in, default off)
-// ---------------------------------------------------------------------------
-// XE_KV_SLAB_SNAPSHOT_CACHE=0/1 (default 0 off).
-// When off, any other XE_KV_SLAB_SNAPSHOT_CACHE_* variable set non-empty fails closed.
-// When on:
-//   XE_KV_SLAB_SNAPSHOT_CACHE_DIR=<absolute dir>   optional disk (NVMe) cache tier
-//   XE_KV_SLAB_SNAPSHOT_CACHE_MAX_ENTRIES=<1..64>  default 4 (memory entries)
-//   XE_KV_SLAB_SNAPSHOT_CACHE_MAX_MB=<1..65536>    default 6144 (memory budget, MiB)
-//   XE_KV_SLAB_SNAPSHOT_CACHE_DISK_MAX_ENTRIES=<1..256> default 8 (requires DIR)
-//   XE_KV_SLAB_SNAPSHOT_CACHE_DISK_MAX_MB=<1..1048576>  default 16384 (requires DIR)
-//   XE_KV_SLAB_SNAPSHOT_CACHE_CAPTURE_POST=0/1     default 0 (capture post-decode snapshot in RAM)
-//   XE_KV_SLAB_SNAPSHOT_CACHE_DISK_SYNC=0/1        default 0 (disk writes async in background)
-//   XE_KV_SLAB_SNAPSHOT_CACHE_SYSTEM_MAP=<0..256>  default 0 (pinned system-base checkpoints)
-//   XE_KV_SLAB_SNAPSHOT_CACHE_MAX_M1_SUFFIX=<0..65536>  default 1536 when SYSTEM_MAP>0 (0=unlimited);
-//       set non-empty only with SYSTEM_MAP>0 (and cache=1). Controls the longest suffix served by
-//       the existing restored-snapshot M=1 suffix path; longer suffixes use baseline batched prefill
-//       from the pinned base checkpoint.
-//   XE_KV_SLAB_SNAPSHOT_CACHE_OVERLAP=0/1          default 1 (overlap disk snapshot load with engine build)
-//   XE_KV_SLAB_SNAPSHOT_CACHE_DELTA=0/1            default 0 (opt-in base+delta .q4sld disk chain)
-//   XE_KV_SLAB_SNAPSHOT_CACHE_DELTA_MAX_DEPTH=1..16 default 4 (requires DELTA=1)
-//   XE_KV_SLAB_SNAPSHOT_CACHE_VISION=0/1            default 0 (opt-in image-keyed .q4sv vision snapshots)
-
-inline constexpr int kQ4SlabCacheSystemMapMax = 256;
-inline constexpr int kQ4SlabCacheMaxM1SuffixDefault = 1536;
-inline constexpr int kQ4SlabCacheMaxM1SuffixLimit = 65536;
-inline constexpr int kQ4SlabCacheDeltaMaxDepthDefault = 4;
-inline constexpr int kQ4SlabCacheDeltaMaxDepthLimit = kQ4SlabDeltaMaxDepthLimit;
-
-inline bool q4_slab_parse_cache_bool_env(const char* name, const char* raw) {
-    if (raw == nullptr || raw[0] == '\0' || std::strcmp(raw, "0") == 0) return false;
-    if (std::strcmp(raw, "1") == 0) return true;
-    throw std::runtime_error(std::string("Fail-closed: ") + name + " must be 0 or 1 (got '" + raw + "')");
-}
-
-struct Q4SlabSnapshotCacheConfig {
-    bool enabled = false;
-    int max_entries = 4;
-    size_t max_bytes = 6144ULL << 20;
-    std::string dir; // empty => memory-only
-    int disk_max_entries = 8;
-    size_t disk_max_bytes = 16384ULL << 20;
-    bool async_disk_write = true;
-    int system_map = 0;       // 0..256 pinned system-base entries
-    int max_m1_suffix = 0;    // 0 = unlimited (only meaningful with system_map > 0)
-    bool overlap_load = true; // preview/start_load disk loads before engine construction
-    bool delta_enabled = false; // opt-in base+delta .q4sld disk layout (default off)
-    int delta_max_depth = kQ4SlabCacheDeltaMaxDepthDefault; // 1..16
-    bool vision_cache = false; // opt-in image-keyed .q4sv vision snapshots (default off)
-    // Test-only deterministic hooks invoked by background disk load / async disk write (never set by env).
-    std::function<void()> disk_load_test_hook;
-    std::function<void()> disk_write_test_hook;
-};
-
-struct Q4SlabSnapshotCacheEnv {
-    Q4SlabSnapshotCacheConfig cache;
-    bool capture_post = false;
-};
-
-inline Q4SlabSnapshotCacheEnv q4_slab_snapshot_cache_env_from_env() {
-    Q4SlabSnapshotCacheEnv out;
-    const char* raw_flag = env_str("XE_KV_SLAB_SNAPSHOT_CACHE");
-    const bool enabled = q4_slab_parse_cache_bool_env("XE_KV_SLAB_SNAPSHOT_CACHE", raw_flag);
-    const auto raw_nonempty = [](const char* name) {
-        return env_str(name) != nullptr;
-    };
-    const char* raw_dir = env_str("XE_KV_SLAB_SNAPSHOT_CACHE_DIR");
-    const std::string dir = raw_dir ? raw_dir : "";
-    const bool capture_post = q4_slab_parse_cache_bool_env(
-        "XE_KV_SLAB_SNAPSHOT_CACHE_CAPTURE_POST", env_str("XE_KV_SLAB_SNAPSHOT_CACHE_CAPTURE_POST"));
-    const bool disk_sync = q4_slab_parse_cache_bool_env(
-        "XE_KV_SLAB_SNAPSHOT_CACHE_DISK_SYNC", env_str("XE_KV_SLAB_SNAPSHOT_CACHE_DISK_SYNC"));
-    const char* raw_overlap = env_str("XE_KV_SLAB_SNAPSHOT_CACHE_OVERLAP");
-    const bool overlap_load = (raw_overlap == nullptr || raw_overlap[0] == '\0')
-                                  ? true
-                                  : q4_slab_parse_cache_bool_env("XE_KV_SLAB_SNAPSHOT_CACHE_OVERLAP", raw_overlap);
-    const char* raw_delta = env_str("XE_KV_SLAB_SNAPSHOT_CACHE_DELTA");
-    const bool delta_enabled =
-        q4_slab_parse_cache_bool_env("XE_KV_SLAB_SNAPSHOT_CACHE_DELTA", raw_delta);
-    const bool vision_cache = q4_slab_parse_cache_bool_env(
-        "XE_KV_SLAB_SNAPSHOT_CACHE_VISION", env_str("XE_KV_SLAB_SNAPSHOT_CACHE_VISION"));
-    const bool delta_depth_env_set = raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_DELTA_MAX_DEPTH");
-    const bool delta_any_env_set = raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_DELTA") ||
-                                   delta_depth_env_set;
-
-    if (!enabled) {
-        if (raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_DIR") ||
-            raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_MAX_ENTRIES") ||
-            raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_MAX_MB") ||
-            raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_DISK_MAX_ENTRIES") ||
-            raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_DISK_MAX_MB") ||
-            raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_CAPTURE_POST") ||
-            raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_DISK_SYNC") ||
-            raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_OVERLAP") ||
-            raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_SYSTEM_MAP") ||
-            raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_MAX_M1_SUFFIX") ||
-            raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_VISION") ||
-            delta_any_env_set) {
-            throw std::runtime_error("Fail-closed: XE_KV_SLAB_SNAPSHOT_CACHE_* requires XE_KV_SLAB_SNAPSHOT_CACHE=1");
-        }
-        return out;
-    }
-
-    const long long max_entries = env_int("XE_KV_SLAB_SNAPSHOT_CACHE_MAX_ENTRIES", 4, 1, 64);
-    const long long max_mb = env_int("XE_KV_SLAB_SNAPSHOT_CACHE_MAX_MB", 6144, 1, 65536);
-    const bool disk_env_set = raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_DISK_MAX_ENTRIES") ||
-                              raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_DISK_MAX_MB") ||
-                              raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_DISK_SYNC");
-    if (dir.empty() && disk_env_set) {
-        throw std::runtime_error("Fail-closed: XE_KV_SLAB_SNAPSHOT_CACHE_DISK_* requires XE_KV_SLAB_SNAPSHOT_CACHE_DIR");
-    }
-    long long disk_max_entries = 8;
-    long long disk_max_mb = 16384;
-    if (!dir.empty()) {
-        if (!std::filesystem::path(dir).is_absolute()) {
-            throw std::runtime_error("Fail-closed: XE_KV_SLAB_SNAPSHOT_CACHE_DIR must be an absolute path (got '" + dir + "')");
-        }
-        disk_max_entries = env_int("XE_KV_SLAB_SNAPSHOT_CACHE_DISK_MAX_ENTRIES", 8, 1, 256);
-        disk_max_mb = env_int("XE_KV_SLAB_SNAPSHOT_CACHE_DISK_MAX_MB", 16384, 1, 1048576);
-    }
-
-    out.cache.enabled = true;
-    out.cache.max_entries = (int)max_entries;
-    out.cache.max_bytes = (size_t)max_mb << 20;
-    out.cache.dir = dir;
-    out.cache.disk_max_entries = (int)disk_max_entries;
-    out.cache.disk_max_bytes = (size_t)disk_max_mb << 20;
-    out.cache.async_disk_write = !disk_sync;
-    out.cache.overlap_load = overlap_load;
-    out.capture_post = capture_post;
-    const long long system_map = env_int("XE_KV_SLAB_SNAPSHOT_CACHE_SYSTEM_MAP", 0, 0,
-                                         kQ4SlabCacheSystemMapMax);
-    const bool max_m1_env_set = raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_MAX_M1_SUFFIX");
-    long long max_m1_suffix = 0;
-    if (system_map > 0) {
-        max_m1_suffix = env_int("XE_KV_SLAB_SNAPSHOT_CACHE_MAX_M1_SUFFIX",
-                                kQ4SlabCacheMaxM1SuffixDefault, 0, kQ4SlabCacheMaxM1SuffixLimit);
-    } else if (max_m1_env_set) {
-        throw std::runtime_error(
-            "Fail-closed: XE_KV_SLAB_SNAPSHOT_CACHE_MAX_M1_SUFFIX requires "
-            "XE_KV_SLAB_SNAPSHOT_CACHE_SYSTEM_MAP>0");
-    }
-    out.cache.system_map = (int)system_map;
-    out.cache.max_m1_suffix = (int)max_m1_suffix;
-    out.cache.delta_enabled = delta_enabled;
-    long long delta_max_depth = kQ4SlabCacheDeltaMaxDepthDefault;
-    if (delta_enabled) {
-        delta_max_depth = env_int("XE_KV_SLAB_SNAPSHOT_CACHE_DELTA_MAX_DEPTH",
-                                  kQ4SlabCacheDeltaMaxDepthDefault, 1, kQ4SlabCacheDeltaMaxDepthLimit);
-    } else if (delta_depth_env_set) {
-        throw std::runtime_error(
-            "Fail-closed: XE_KV_SLAB_SNAPSHOT_CACHE_DELTA_MAX_DEPTH requires "
-            "XE_KV_SLAB_SNAPSHOT_CACHE_DELTA=1");
-    }
-    out.cache.delta_max_depth = (int)delta_max_depth;
-    out.cache.vision_cache = vision_cache;
-    return out;
-}
 
 // ---------------------------------------------------------------------------
 // Key, validation and budget accounting
@@ -446,950 +289,9 @@ inline size_t q4_slab_snapshot_cache_entry_bytes(const Q4SlabSnapshot& s) {
 
 class Q4SlabSnapshotCache;
 
-namespace slab_snapshot_cache_detail {
-
-enum class DiskLayout : uint8_t { Full = 0, Delta = 1, Vision = 2, VisionDelta = 3 };
-
-inline bool disk_layout_is_vision(DiskLayout l) {
-    return l == DiskLayout::Vision || l == DiskLayout::VisionDelta;
-}
-
-inline bool disk_layout_is_delta(DiskLayout l) {
-    return l == DiskLayout::Delta || l == DiskLayout::VisionDelta;
-}
-
-inline const char* disk_layout_name(DiskLayout l) {
-    switch (l) {
-        case DiskLayout::Full: return "full";
-        case DiskLayout::Delta: return "delta";
-        case DiskLayout::Vision: return "vision";
-        case DiskLayout::VisionDelta: return "vision_delta";
-    }
-    return "unknown";
-}
-
-struct Q4SlabDiskGeometry {
-    int max_seq = 0;
-    int num_layers = 0;
-    int state_layers = 0;
-    int hidden_size = 0;
-    int head_dim = 0;
-    int num_kv_heads = 0;
-    int vocab_size = 0;
-    int gdn_dtype = 0; // 0 = F32, 1 = BF16
-    int kv_k_quant_wire = 0;
-    int kv_v_quant_wire = 0;
-    bool has_mtp = false;
-    bool operator==(const Q4SlabDiskGeometry&) const = default;
-};
-
-struct CacheAliveToken {
-    std::atomic<bool> alive{true};
-};
-
-struct DiskLoadInfo {
-    std::string key_hex;
-    std::string filename;
-    std::vector<int32_t> tokens;
-    std::vector<Qwen4ImageKey> images;
-    Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched;
-    int prefill_split = 0;
-    bool pinned_base = false;
-    uint64_t file_bytes = 0;
-    DiskLayout layout = DiskLayout::Full;
-    std::string parent_key;
-    uint32_t parent_token_count = 0;
-    Q4SlabSnapshotOrigin parent_origin = Q4SlabSnapshotOrigin::PrefillBatched;
-    int parent_prefill_split = 0;
-    bool parent_pinned_base = false;
-    uint32_t shared_full_blocks = 0;
-    uint32_t chain_depth = 0;
-    Q4SlabDiskGeometry geom;
-};
-
-// One node in an already-opened delta parent chain. Fds are opened under the cache mutex (so
-// unlink/atomic rename of any ancestor cannot swap its inode) and are owned/closed by the loader.
-struct DeltaChainNode {
-    std::string key_hex;
-    std::string filename;
-    std::string path;
-    int fd = -1;
-    uint32_t token_count = 0;
-    std::vector<Qwen4ImageKey> images;
-    Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched;
-    int prefill_split = 0;
-    bool pinned_base = false;
-    uint64_t file_bytes = 0;
-    DiskLayout layout = DiskLayout::Full;
-    std::string parent_key;
-    uint32_t parent_token_count = 0;
-    Q4SlabSnapshotOrigin parent_origin = Q4SlabSnapshotOrigin::PrefillBatched;
-    int parent_prefill_split = 0;
-    bool parent_pinned_base = false;
-    uint32_t shared_full_blocks = 0;
-    uint32_t chain_depth = 0;
-    Q4SlabDiskGeometry geom;
-};
-
-// Shared state between a DiskLoadTicket and its detached background loader thread. The loader only
-// touches this state and its own already-open fds (never the cache mutex or cache members), so the
-// ticket can be destroyed without waiting while the thread still finishes and frees its resources.
-struct DiskLoadTicketState {
-    std::mutex mu;
-    std::condition_variable cv;
-    bool done = false;
-    bool promoted = false;
-    std::exception_ptr error;
-    std::shared_ptr<Q4SlabSnapshot> snap;
-    DiskLoadInfo info;
-    std::string path;
-    Q4SlabSnapshotCache* cache = nullptr;
-    std::shared_ptr<CacheAliveToken> alive;
-    double load_ms = 0.0;
-    std::function<void()> test_hook;
-    // Delta load plan (empty for legacy full .q4sl entries). Order: chain[0] is the target entry,
-    // chain.back() is the lowest ancestor opened/loaded (or the full root). If resident_base is set,
-    // it is the in-RAM parent captured under the cache mutex and no parent disk bytes are read.
-    std::vector<DeltaChainNode> chain;
-    std::shared_ptr<Q4SlabSnapshot> resident_base;
-    std::string resident_base_key;
-};
-
-inline size_t checked_add(size_t a, size_t b, const char* what) {
-    if (a > SIZE_MAX - b) throw std::runtime_error(std::string("Fail-closed: slab snapshot cache size overflow ") + what);
-    return a + b;
-}
-
-inline size_t rank_payload_bytes(const Q4RankSnapshot& rk) {
-    size_t n = 0;
-    slab_snapshot_detail::visit_rank_snapshot_payload(
-        rk, [&](const void*, size_t len) { n = checked_add(n, len, "rank payload"); });
-    return n;
-}
-
-inline size_t snapshot_file_bytes(const Q4SlabSnapshot& s) {
-    // Matches save_q4_slab_snapshot: 256 B header, u64 tok_n + tokens, u64 logits_n + logits,
-    // then the rank snapshot payload.
-    size_t payload = 8;
-    payload = checked_add(payload, s.tokens.size() * sizeof(int32_t), "tokens");
-    payload = checked_add(payload, 8, "logits count");
-    payload = checked_add(payload, s.prefill_logits.size() * sizeof(float), "logits");
-    payload = checked_add(payload, rank_payload_bytes(s.snap), "rank payload");
-    return checked_add(kQ4SlabSnapshotHeaderBytes, payload, "file");
-}
-
-inline size_t vision_snapshot_file_bytes(const Q4SlabSnapshot& s) {
-    return q4_slab_snapshot_vision_file_bytes(s);
-}
-
-inline std::string disk_path(const std::string& dir, const std::string& filename) {
-    return (std::filesystem::path(dir) / filename).string();
-}
-
-inline bool parse_cache_filename(const std::string& name, std::string* key_out) {
-    static constexpr const char* kExt = ".q4sl";
-    if (name.size() != 64 + 5 || name.compare(64, 5, kExt) != 0) return false;
-    for (size_t i = 0; i < 64; ++i) {
-        const char c = name[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
-    }
-    if (key_out) *key_out = name.substr(0, 64);
-    return true;
-}
-
-inline bool parse_delta_cache_filename(const std::string& name, std::string* key_out) {
-    static constexpr const char* kExt = ".q4sld";
-    if (name.size() != 64 + 6 || name.compare(64, 6, kExt) != 0) return false;
-    for (size_t i = 0; i < 64; ++i) {
-        const char c = name[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
-    }
-    if (key_out) *key_out = name.substr(0, 64);
-    return true;
-}
-
-inline bool parse_vision_cache_filename(const std::string& name, std::string* key_out) {
-    static constexpr const char* kExt = ".q4sv";
-    if (name.size() != 64 + 5 || name.compare(64, 5, kExt) != 0) return false;
-    for (size_t i = 0; i < 64; ++i) {
-        const char c = name[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
-    }
-    if (key_out) *key_out = name.substr(0, 64);
-    return true;
-}
-
-inline bool parse_vision_delta_cache_filename(const std::string& name, std::string* key_out) {
-    static constexpr const char* kExt = ".q4svd";
-    if (name.size() != 64 + 6 || name.compare(64, 6, kExt) != 0) return false;
-    for (size_t i = 0; i < 64; ++i) {
-        const char c = name[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
-    }
-    if (key_out) *key_out = name.substr(0, 64);
-    return true;
-}
-
-struct DiskMeta {
-    std::vector<int32_t> tokens;
-    std::vector<Qwen4ImageKey> images;
-    uint64_t file_bytes = 0; uint64_t payload_bytes = 0; uint32_t payload_crc = 0;
-    Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched;
-    int prefill_split = 0;
-    bool pinned_base = false;
-    DiskLayout layout = DiskLayout::Full;
-    std::string parent_key;
-    uint32_t parent_token_count = 0;
-    Q4SlabSnapshotOrigin parent_origin = Q4SlabSnapshotOrigin::PrefillBatched;
-    int parent_prefill_split = 0;
-    bool parent_pinned_base = false;
-    uint32_t shared_full_blocks = 0;
-    uint32_t chain_depth = 0;
-    Q4SlabDiskGeometry geom;
-};
-
-inline uint32_t get_u32_local(const uint8_t* b, size_t off) { return slab_snapshot_detail::get_u32(b, off); }
-inline uint64_t get_u64_local(const uint8_t* b, size_t off) { return slab_snapshot_detail::get_u64(b, off); }
-
-// Lightweight strict metadata parse: validates the Q4SL131K v1 header (including header CRC), file
-// size and payload token block, and checks the filename key equals SHA-256(tokens). Full payload
-// CRC verification happens in load_q4_slab_snapshot() when the entry is actually restored.
-inline DiskMeta read_disk_meta(const std::string& path, const std::string& expected_key_hex) {
-    struct FdGuard {
-        int fd = -1;
-        ~FdGuard() { if (fd >= 0) ::close(fd); }
-    } g;
-    g.fd = ::open(path.c_str(), O_RDONLY);
-    if (g.fd < 0) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache cannot open '" + path + "': " + std::strerror(errno));
-    }
-    struct stat st{};
-    if (::fstat(g.fd, &st) != 0) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache fstat failed: " + std::string(std::strerror(errno)));
-    }
-    if (!S_ISREG(st.st_mode) || st.st_size < (off_t)kQ4SlabSnapshotHeaderBytes) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache entry is not a regular complete file: '" + path + "'");
-    }
-    std::array<uint8_t, kQ4SlabSnapshotHeaderBytes> hdr{};
-    slab_snapshot_detail::read_all_fd(g.fd, hdr.data(), hdr.size(), path.c_str());
-    if (std::memcmp(hdr.data(), "Q4SL131K", 8) != 0) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache bad magic in '" + path + "'");
-    }
-    if (get_u32_local(hdr.data(), 8) != kQ4SlabSnapshotVersion) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache unsupported snapshot version in '" + path + "'");
-    }
-    if (get_u32_local(hdr.data(), 12) != kQ4SlabSnapshotHeaderBytes) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache bad header size in '" + path + "'");
-    }
-    const uint32_t stored_hcrc = get_u32_local(hdr.data(), 76);
-    slab_snapshot_detail::put_u32(hdr, 76, 0u);
-    const uint32_t calc_hcrc = xe_crc32c(hdr.data(), hdr.size(), 0);
-    if (stored_hcrc != calc_hcrc) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache header CRC mismatch in '" + path + "'");
-    }
-    const uint64_t payload_bytes = get_u64_local(hdr.data(), 64);
-    if (payload_bytes > (1ULL << 40) ||
-        (uint64_t)st.st_size != (uint64_t)kQ4SlabSnapshotHeaderBytes + payload_bytes) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache file size mismatch in '" + path + "'");
-    }
-    const uint32_t flags = get_u32_local(hdr.data(), 60);
-    if (flags != 1u) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache invalid header flags in '" + path + "'");
-    }
-    if (hdr[55] != 0u) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache MTP snapshot is not supported");
-    }
-    if (hdr[52] > 1u) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache invalid GDN dtype in '" + path + "'");
-    }
-    if ((hdr[81] & ~1u) != 0u) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache unknown header metadata flags in '" + path + "'");
-    }
-    const uint8_t origin_u8 = hdr[80];
-    const uint32_t split_u32 = get_u32_local(hdr.data(), 84);
-    const bool pinned_base = (hdr[81] & 1u) != 0u;
-    const uint32_t max_seq = get_u32_local(hdr.data(), 16);
-    const uint32_t num_layers = get_u32_local(hdr.data(), 20);
-    const uint32_t state_layers = get_u32_local(hdr.data(), 24);
-    const uint32_t hidden_size = get_u32_local(hdr.data(), 28);
-    const uint32_t head_dim = get_u32_local(hdr.data(), 32);
-    const uint32_t num_kv_heads = get_u32_local(hdr.data(), 36);
-    const uint32_t vocab_size = get_u32_local(hdr.data(), 40);
-    const uint32_t token_count = get_u32_local(hdr.data(), 44);
-    const uint32_t snap_len = get_u32_local(hdr.data(), 48);
-    const uint32_t logits_count = get_u32_local(hdr.data(), 56);
-    if (max_seq == 0 || num_layers == 0 || state_layers == 0 || hidden_size == 0 ||
-        head_dim == 0 || num_kv_heads == 0 || vocab_size == 0) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache invalid geometry in '" + path + "'");
-    }
-    if (token_count == 0 || token_count > 10000000u || snap_len != token_count || logits_count != vocab_size) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache token/logits header mismatch in '" + path + "'");
-    }
-    try {
-        slab_snapshot_detail::validate_snapshot_metadata(origin_u8, split_u32, pinned_base, token_count,
-                                                         "slab snapshot cache disk header");
-    } catch (const std::exception& e) {
-        throw std::runtime_error(std::string(e.what()) + " in '" + path + "'");
-    }
-    const uint64_t min_payload = 8ULL + (uint64_t)token_count * sizeof(int32_t) + 8ULL +
-                                 (uint64_t)logits_count * sizeof(float);
-    if (payload_bytes < min_payload) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache payload too short in '" + path + "'");
-    }
-    uint64_t tok_n = 0;
-    slab_snapshot_detail::read_all_fd(g.fd, &tok_n, sizeof(tok_n), path.c_str());
-    if (tok_n != (uint64_t)token_count) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache payload token count mismatch in '" + path + "'");
-    }
-    DiskMeta out;
-    out.tokens.resize((size_t)token_count);
-    slab_snapshot_detail::read_all_fd(g.fd, out.tokens.data(), (size_t)token_count * sizeof(int32_t), path.c_str());
-    out.file_bytes = (uint64_t)st.st_size;
-    out.payload_bytes = payload_bytes; out.payload_crc = get_u32_local(hdr.data(), 72);
-    out.origin = origin_u8 == 1u ? Q4SlabSnapshotOrigin::SlabSerial : Q4SlabSnapshotOrigin::PrefillBatched;
-    out.prefill_split = static_cast<int>(split_u32);
-    out.pinned_base = pinned_base;
-    out.layout = DiskLayout::Full;
-    out.geom.max_seq = (int)max_seq;
-    out.geom.num_layers = (int)num_layers;
-    out.geom.state_layers = (int)state_layers;
-    out.geom.hidden_size = (int)hidden_size;
-    out.geom.head_dim = (int)head_dim;
-    out.geom.num_kv_heads = (int)num_kv_heads;
-    out.geom.vocab_size = (int)vocab_size;
-    out.geom.gdn_dtype = hdr[52] == 1u ? 1 : 0;
-    out.geom.kv_k_quant_wire = hdr[53];
-    out.geom.kv_v_quant_wire = hdr[54];
-    out.geom.has_mtp = false;
-    const std::string calc_key = q4_slab_snapshot_cache_key_hex_for_origin(out.tokens, out.origin);
-    if (calc_key != expected_key_hex) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache filename/token key mismatch in '" + path + "'");
-    }
-    return out;
-}
-
-// Lightweight strict metadata parse for Q4SLD1 delta entries: validates the delta header (including
-// header CRC), exact file size, payload token block, filename key = SHA-256(origin,tokens) and
-// parent-key metadata. Full payload CRC is verified when the entry is loaded.
-inline DiskMeta read_disk_delta_meta(const std::string& path, const std::string& expected_key_hex) {
-    struct FdGuard {
-        int fd = -1;
-        ~FdGuard() { if (fd >= 0) ::close(fd); }
-    } g;
-    g.fd = ::open(path.c_str(), O_RDONLY);
-    if (g.fd < 0) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache cannot open '" + path + "': " + std::strerror(errno));
-    }
-    const Q4SlabDeltaHeader hdr = read_q4_slab_delta_header_from_fd(g.fd, path);
-    const uint64_t min_payload = 8ULL + (uint64_t)hdr.token_count * sizeof(int32_t) + 8ULL +
-                                 (uint64_t)hdr.logits_count * sizeof(float) + 8ULL;
-    if (hdr.payload_bytes < min_payload) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache delta payload too short in '" + path + "'");
-    }
-    uint64_t tok_n = 0;
-    slab_snapshot_detail::read_all_fd(g.fd, &tok_n, sizeof(tok_n), path.c_str());
-    if (tok_n != (uint64_t)hdr.token_count) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache delta payload token count mismatch in '" + path + "'");
-    }
-    DiskMeta out;
-    out.tokens.resize((size_t)hdr.token_count);
-    slab_snapshot_detail::read_all_fd(g.fd, out.tokens.data(), (size_t)hdr.token_count * sizeof(int32_t), path.c_str());
-    out.file_bytes = hdr.file_bytes;
-    out.payload_bytes = hdr.payload_bytes; out.payload_crc = hdr.payload_crc;
-    out.origin = hdr.origin;
-    out.prefill_split = hdr.prefill_split;
-    out.pinned_base = false;
-    out.layout = DiskLayout::Delta;
-    out.parent_key = sha256_hex(hdr.parent_key);
-    out.parent_token_count = hdr.parent_token_count;
-    out.parent_origin = hdr.parent_origin;
-    out.parent_prefill_split = hdr.parent_prefill_split;
-    out.parent_pinned_base = hdr.parent_pinned_base;
-    out.shared_full_blocks = hdr.shared_full_blocks;
-    out.chain_depth = hdr.chain_depth;
-    out.geom.max_seq = hdr.max_seq;
-    out.geom.num_layers = hdr.num_layers;
-    out.geom.state_layers = hdr.state_layers;
-    out.geom.hidden_size = hdr.hidden_size;
-    out.geom.head_dim = hdr.head_dim;
-    out.geom.num_kv_heads = hdr.num_kv_heads;
-    out.geom.vocab_size = hdr.vocab_size;
-    out.geom.gdn_dtype = hdr.gdn_state_dtype == GdnStateDtype::BF16 ? 1 : 0;
-    out.geom.kv_k_quant_wire = hdr.kv_k_quant_wire;
-    out.geom.kv_v_quant_wire = hdr.kv_v_quant_wire;
-    out.geom.has_mtp = false;
-    const std::string calc_key = q4_slab_snapshot_cache_key_hex_for_origin(out.tokens, out.origin);
-    if (calc_key != expected_key_hex) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache delta filename/token key mismatch in '" + path + "'");
-    }
-    if (out.parent_key == expected_key_hex) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache delta parent key equals own key in '" + path + "'");
-    }
-    return out;
-}
-
-// Lightweight strict metadata parse for Q4SV1 vision entries: validates the vision header (including
-// header CRC), exact file size, image metadata block, tokens and filename key =
-// SHA-256(vision domain, tokens, image keys). Full payload CRC is verified when the entry is loaded.
-inline DiskMeta read_disk_vision_meta(const std::string& path, const std::string& expected_key_hex) {
-    struct FdGuard {
-        int fd = -1;
-        ~FdGuard() { if (fd >= 0) ::close(fd); }
-    } g;
-    g.fd = ::open(path.c_str(), O_RDONLY);
-    if (g.fd < 0) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache cannot open '" + path + "': " + std::strerror(errno));
-    }
-    const Q4SlabVisionMeta meta = read_q4_slab_vision_meta_from_fd(g.fd, path);
-    const Q4SlabVisionHeader& hdr = meta.header;
-    DiskMeta out;
-    out.tokens = meta.tokens;
-    out.images = meta.images;
-    out.file_bytes = hdr.file_bytes;
-    out.payload_bytes = hdr.payload_bytes; out.payload_crc = hdr.payload_crc;
-    out.origin = hdr.origin;
-    out.prefill_split = hdr.prefill_split;
-    out.pinned_base = false;
-    out.layout = DiskLayout::Vision;
-    out.geom.max_seq = hdr.max_seq;
-    out.geom.num_layers = hdr.num_layers;
-    out.geom.state_layers = hdr.state_layers;
-    out.geom.hidden_size = hdr.hidden_size;
-    out.geom.head_dim = hdr.head_dim;
-    out.geom.num_kv_heads = hdr.num_kv_heads;
-    out.geom.vocab_size = hdr.vocab_size;
-    out.geom.gdn_dtype = hdr.gdn_state_dtype == GdnStateDtype::BF16 ? 1 : 0;
-    out.geom.kv_k_quant_wire = hdr.kv_k_quant_wire;
-    out.geom.kv_v_quant_wire = hdr.kv_v_quant_wire;
-    out.geom.has_mtp = false;
-    const std::string calc_key =
-        q4_slab_snapshot_cache_key_hex_for_origin_vision(out.tokens, out.images, out.origin);
-    if (calc_key != expected_key_hex) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache vision filename/token/image key mismatch in '" +
-                                 path + "'");
-    }
-    return out;
-}
-
-// Lightweight strict metadata parse for Q4SVD1 vision delta entries: validates the vision delta
-// header (including header CRC), exact file size, image metadata block + image CRC, tokens and
-// filename key = SHA-256(vision domain, tokens, image keys). Full payload CRC is verified when the
-// entry is loaded.
-inline DiskMeta read_disk_vision_delta_meta(const std::string& path, const std::string& expected_key_hex) {
-    struct FdGuard {
-        int fd = -1;
-        ~FdGuard() { if (fd >= 0) ::close(fd); }
-    } g;
-    g.fd = ::open(path.c_str(), O_RDONLY);
-    if (g.fd < 0) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache cannot open '" + path + "': " + std::strerror(errno));
-    }
-    const Q4SlabVisionDeltaMeta meta = read_q4_slab_vision_delta_meta_from_fd(g.fd, path);
-    const Q4SlabVisionDeltaHeader& hdr = meta.header;
-    DiskMeta out;
-    out.tokens = meta.tokens;
-    out.images = meta.images;
-    out.file_bytes = hdr.file_bytes;
-    out.payload_bytes = hdr.payload_bytes; out.payload_crc = hdr.payload_crc;
-    out.origin = hdr.origin;
-    out.prefill_split = hdr.prefill_split;
-    out.pinned_base = false;
-    out.layout = DiskLayout::VisionDelta;
-    out.parent_key = sha256_hex(hdr.parent_key);
-    out.parent_token_count = hdr.parent_token_count;
-    out.parent_origin = hdr.parent_origin;
-    out.parent_prefill_split = hdr.parent_prefill_split;
-    out.parent_pinned_base = hdr.parent_pinned_base;
-    out.shared_full_blocks = hdr.shared_full_blocks;
-    out.chain_depth = hdr.chain_depth;
-    out.geom.max_seq = hdr.max_seq;
-    out.geom.num_layers = hdr.num_layers;
-    out.geom.state_layers = hdr.state_layers;
-    out.geom.hidden_size = hdr.hidden_size;
-    out.geom.head_dim = hdr.head_dim;
-    out.geom.num_kv_heads = hdr.num_kv_heads;
-    out.geom.vocab_size = hdr.vocab_size;
-    out.geom.gdn_dtype = hdr.gdn_state_dtype == GdnStateDtype::BF16 ? 1 : 0;
-    out.geom.kv_k_quant_wire = hdr.kv_k_quant_wire;
-    out.geom.kv_v_quant_wire = hdr.kv_v_quant_wire;
-    out.geom.has_mtp = false;
-    const std::string calc_key =
-        q4_slab_snapshot_cache_key_hex_for_origin_vision(out.tokens, out.images, out.origin);
-    if (calc_key != expected_key_hex) {
-        throw std::runtime_error(
-            "Fail-closed: slab snapshot cache vision delta filename/token/image key mismatch in '" + path + "'");
-    }
-    if (out.parent_key == expected_key_hex) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache vision delta parent key equals own key in '" +
-                                 path + "'");
-    }
-    return out;
-}
-
-inline Q4SlabDiskGeometry geom_from_snapshot(const Q4SlabSnapshot& s) {
-    Q4SlabDiskGeometry g;
-    g.max_seq = s.max_seq;
-    g.num_layers = s.num_layers;
-    g.state_layers = s.state_layers;
-    g.hidden_size = s.hidden_size;
-    g.head_dim = s.head_dim;
-    g.num_kv_heads = s.num_kv_heads;
-    g.vocab_size = s.vocab_size;
-    g.gdn_dtype = s.gdn_state_dtype == GdnStateDtype::BF16 ? 1 : 0;
-    g.kv_k_quant_wire = s.kv_k_quant_wire;
-    g.kv_v_quant_wire = s.kv_v_quant_wire;
-    g.has_mtp = s.has_mtp;
-    return g;
-}
-
-inline Q4SlabDiskGeometry geom_from_delta_header(const Q4SlabDeltaHeader& h) {
-    Q4SlabDiskGeometry g;
-    g.max_seq = h.max_seq;
-    g.num_layers = h.num_layers;
-    g.state_layers = h.state_layers;
-    g.hidden_size = h.hidden_size;
-    g.head_dim = h.head_dim;
-    g.num_kv_heads = h.num_kv_heads;
-    g.vocab_size = h.vocab_size;
-    g.gdn_dtype = h.gdn_state_dtype == GdnStateDtype::BF16 ? 1 : 0;
-    g.kv_k_quant_wire = h.kv_k_quant_wire;
-    g.kv_v_quant_wire = h.kv_v_quant_wire;
-    g.has_mtp = false;
-    return g;
-}
-
-inline Q4SlabDiskGeometry geom_from_vision_delta_header(const Q4SlabVisionDeltaHeader& h) {
-    Q4SlabDiskGeometry g;
-    g.max_seq = h.max_seq;
-    g.num_layers = h.num_layers;
-    g.state_layers = h.state_layers;
-    g.hidden_size = h.hidden_size;
-    g.head_dim = h.head_dim;
-    g.num_kv_heads = h.num_kv_heads;
-    g.vocab_size = h.vocab_size;
-    g.gdn_dtype = h.gdn_state_dtype == GdnStateDtype::BF16 ? 1 : 0;
-    g.kv_k_quant_wire = h.kv_k_quant_wire;
-    g.kv_v_quant_wire = h.kv_v_quant_wire;
-    g.has_mtp = false;
-    return g;
-}
-
-inline std::string snapshot_cache_key_hex_for_snapshot(const Q4SlabSnapshot& s) {
-    if (!s.images.empty()) {
-        return q4_slab_snapshot_cache_key_hex_for_origin_vision(s.tokens, s.images, s.origin);
-    }
-    return q4_slab_snapshot_cache_key_hex_for_origin(s.tokens, s.origin);
-}
-
-inline bool snapshot_images_equal(const std::vector<Qwen4ImageKey>& a,
-                                  const std::vector<Qwen4ImageKey>& b) {
-    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin());
-}
-
-inline bool snapshot_images_fit_prefix(const std::vector<Qwen4ImageKey>& images, int prefix_len) {
-    if (prefix_len < 0) return false;
-    for (const auto& k : images) {
-        if (k.prompt_pos < 0 || k.num_tokens <= 0) return false;
-        if (static_cast<long long>(k.prompt_pos) + static_cast<long long>(k.num_tokens) >
-            static_cast<long long>(prefix_len)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-inline void validate_layout_and_images(DiskLayout layout, bool pinned_base,
-                                       const std::vector<Qwen4ImageKey>& images,
-                                       const std::string& path) {
-    const auto fail = [&](const std::string& why) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache layout/image metadata mismatch (" + why +
-                                 ") in '" + path + "'");
-    };
-    if (disk_layout_is_vision(layout)) {
-        if (images.empty()) fail("vision entry has no images");
-        if (pinned_base) fail("vision entry marked pinned");
-    } else {
-        if (!images.empty()) fail("non-vision entry carries images");
-    }
-    if (disk_layout_is_delta(layout) && pinned_base) fail("delta entry marked pinned");
-}
-
-inline void validate_delta_header_against_node(const Q4SlabDeltaHeader& h, const DeltaChainNode& n,
-                                               const std::string& path) {
-    const std::string pkey = sha256_hex(h.parent_key);
-    const auto fail = [&](const std::string& why) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache delta header mismatch (" + why + ") in '" +
-                                 path + "'");
-    };
-    if (n.layout != DiskLayout::Delta) fail("entry layout");
-    if (!n.images.empty()) fail("delta entry carries images");
-    if (n.pinned_base) fail("delta entry pinned");
-    if (h.token_count != static_cast<int>(n.token_count)) fail("token count");
-    if (h.origin != n.origin || h.prefill_split != n.prefill_split) fail("origin/split");
-    if (h.file_bytes != n.file_bytes) fail("file bytes");
-    if (!(geom_from_delta_header(h) == n.geom)) fail("geometry");
-    if (pkey != n.parent_key) fail("parent key");
-    if (pkey == n.key_hex) fail("self-parent");
-    if (h.parent_token_count != n.parent_token_count || h.parent_origin != n.parent_origin ||
-        h.parent_prefill_split != n.parent_prefill_split ||
-        h.parent_pinned_base != n.parent_pinned_base) {
-        fail("parent metadata");
-    }
-    if (h.shared_full_blocks != n.shared_full_blocks || h.chain_depth != n.chain_depth) {
-        fail("shared blocks/depth");
-    }
-}
-
-inline void validate_vision_delta_header_against_node(const Q4SlabVisionDeltaHeader& h,
-                                                      const DeltaChainNode& n,
-                                                      const std::string& path) {
-    const std::string pkey = sha256_hex(h.parent_key);
-    const auto fail = [&](const std::string& why) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache vision delta header mismatch (" + why +
-                                 ") in '" + path + "'");
-    };
-    if (n.layout != DiskLayout::VisionDelta) fail("entry layout");
-    if (n.images.empty()) fail("vision delta entry has no images");
-    if (n.pinned_base) fail("vision delta entry pinned");
-    if (h.token_count != static_cast<int>(n.token_count)) fail("token count");
-    if (h.origin != n.origin || h.prefill_split != n.prefill_split) fail("origin/split");
-    if (h.prefill_split != 0) fail("prefill_split");
-    if (h.file_bytes != n.file_bytes) fail("file bytes");
-    if (!(geom_from_vision_delta_header(h) == n.geom)) fail("geometry");
-    if (h.image_count != n.images.size() ||
-        h.images_bytes != n.images.size() * slab_snapshot_detail::kQ4SlabVisionImageKeyWireBytes) {
-        fail("image metadata count/bytes");
-    }
-    if (h.parent_image_count != h.image_count || h.parent_images_bytes != h.images_bytes) {
-        fail("parent image metadata");
-    }
-    if (!h.parent_images_equal) fail("parent images equality flag");
-    if (h.parent_images_crc != slab_snapshot_detail::vision_snapshot_images_crc(n.images)) {
-        fail("parent image metadata CRC");
-    }
-    if (pkey != n.parent_key) fail("parent key");
-    if (pkey == n.key_hex) fail("self-parent");
-    if (h.parent_token_count != n.parent_token_count || h.parent_origin != n.parent_origin ||
-        h.parent_prefill_split != n.parent_prefill_split ||
-        h.parent_pinned_base != n.parent_pinned_base) {
-        fail("parent metadata");
-    }
-    if (h.shared_full_blocks != n.shared_full_blocks || h.chain_depth != n.chain_depth) {
-        fail("shared blocks/depth");
-    }
-}
-
-inline bool tokens_strict_prefix(const std::vector<int32_t>& parent,
-                                  const std::vector<int32_t>& child) {
-    return !parent.empty() && parent.size() < child.size() &&
-           std::memcmp(parent.data(), child.data(), parent.size() * sizeof(int32_t)) == 0;
-}
-
-inline void validate_delta_parent_link_fields(const DeltaChainNode& child, const DeltaChainNode& parent,
-                                              const std::string& path) {
-    const auto fail = [&](const std::string& why) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache invalid delta parent link (" + why +
-                                 ") in '" + path + "'");
-    };
-    if (child.layout != DiskLayout::Delta) fail("child not delta");
-    if (!child.images.empty()) fail("child delta carries images");
-    if (disk_layout_is_vision(parent.layout) || !parent.images.empty()) fail("vision parent in delta chain");
-    if (child.key_hex == parent.key_hex) fail("self parent");
-    if (child.parent_key != parent.key_hex) fail("parent key");
-    if (!(child.geom == parent.geom)) fail("geometry mismatch");
-    if (child.origin != parent.origin || child.prefill_split != parent.prefill_split) {
-        fail("origin/split mismatch");
-    }
-    if (child.parent_origin != parent.origin ||
-        child.parent_prefill_split != parent.prefill_split ||
-        child.parent_pinned_base != parent.pinned_base) {
-        fail("parent metadata mismatch");
-    }
-    if (child.parent_token_count != parent.token_count || parent.token_count == 0 ||
-        parent.token_count >= child.token_count) {
-        fail("parent token count");
-    }
-    const uint32_t shared = parent.token_count / Q4CowBuf::kBlockTokens;
-    if (shared == 0 || child.shared_full_blocks != shared) fail("shared_full_blocks");
-    if (parent.layout == DiskLayout::Full) {
-        if (parent.chain_depth != 0) fail("full parent depth");
-    } else if (parent.layout == DiskLayout::Delta) {
-        if (parent.chain_depth == 0) fail("delta parent depth");
-    } else {
-        fail("parent layout in delta chain");
-    }
-    if (child.chain_depth != parent.chain_depth + 1) fail("chain depth");
-}
-
-inline void validate_vision_delta_parent_link_fields(const DeltaChainNode& child,
-                                                      const DeltaChainNode& parent,
-                                                      const std::string& path) {
-    const auto fail = [&](const std::string& why) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache invalid vision delta parent link (" + why +
-                                 ") in '" + path + "'");
-    };
-    if (child.layout != DiskLayout::VisionDelta) fail("child not vision delta");
-    if (child.images.empty()) fail("child vision delta has no images");
-    if (!disk_layout_is_vision(parent.layout)) fail("non-vision parent in vision delta chain");
-    if (parent.images.empty()) fail("vision parent has no images");
-    if (!snapshot_images_equal(child.images, parent.images)) fail("image metadata mismatch");
-    if (child.pinned_base || parent.pinned_base) fail("pinned vision entry");
-    if (child.key_hex == parent.key_hex) fail("self parent");
-    if (child.parent_key != parent.key_hex) fail("parent key");
-    if (!(child.geom == parent.geom)) fail("geometry mismatch");
-    if (child.origin != parent.origin || child.prefill_split != parent.prefill_split ||
-        child.prefill_split != 0 || parent.prefill_split != 0) {
-        fail("origin/split mismatch");
-    }
-    if (child.parent_origin != parent.origin ||
-        child.parent_prefill_split != parent.prefill_split ||
-        child.parent_pinned_base != parent.pinned_base) {
-        fail("parent metadata mismatch");
-    }
-    if (child.parent_token_count != parent.token_count || parent.token_count == 0 ||
-        parent.token_count >= child.token_count) {
-        fail("parent token count");
-    }
-    const uint32_t shared = std::min(parent.token_count / Q4CowBuf::kBlockTokens,
-                                     child.token_count / Q4CowBuf::kBlockTokens);
-    if (shared == 0 || child.shared_full_blocks != shared) fail("shared_full_blocks");
-    if (parent.layout == DiskLayout::Vision) {
-        if (parent.chain_depth != 0) fail("full vision parent depth");
-    } else if (parent.layout == DiskLayout::VisionDelta) {
-        if (parent.chain_depth == 0) fail("vision delta parent depth");
-    } else {
-        fail("parent layout in vision delta chain");
-    }
-    if (child.chain_depth != parent.chain_depth + 1) fail("chain depth");
-}
-
-inline void validate_snapshot_against_node(const Q4SlabSnapshot& s, const DeltaChainNode& n,
-                                           const std::vector<int32_t>* expected_tokens,
-                                           const std::string& path) {
-    q4_slab_snapshot_cache_validate(s);
-    validate_layout_and_images(n.layout, n.pinned_base, n.images, path);
-    if (s.tokens.size() != n.token_count) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache disk token metadata mismatch in '" + path + "'");
-    }
-    if (expected_tokens != nullptr && s.tokens != *expected_tokens) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache disk token metadata mismatch in '" + path + "'");
-    }
-    if (!snapshot_images_equal(s.images, n.images)) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache disk image metadata mismatch in '" + path + "'");
-    }
-    if (disk_layout_is_vision(n.layout) != !s.images.empty()) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache disk layout/image mismatch in '" + path + "'");
-    }
-    if (s.origin != n.origin || s.prefill_split != n.prefill_split || s.pinned_base != n.pinned_base) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache disk metadata mismatch in '" + path + "'");
-    }
-    if (disk_layout_is_delta(n.layout) && (s.pinned_base || n.pinned_base)) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache delta entry pinned metadata mismatch in '" + path + "'");
-    }
-    if (!(geom_from_snapshot(s) == n.geom)) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache disk geometry mismatch in '" + path + "'");
-    }
-    if (snapshot_cache_key_hex_for_snapshot(s) != n.key_hex) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache disk key mismatch in '" + path + "'");
-    }
-}
-
-inline std::shared_ptr<Q4SlabSnapshot> load_full_node(const DeltaChainNode& n,
-                                                      const std::vector<int32_t>* expected_tokens) {
-    if (n.layout == DiskLayout::Vision) {
-        auto snap = std::make_shared<Q4SlabSnapshot>(load_q4_slab_snapshot_vision_from_fd(n.fd, n.path));
-        validate_snapshot_against_node(*snap, n, expected_tokens, n.path);
-        return snap;
-    }
-    if (n.layout != DiskLayout::Full) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache delta chain missing full root for key " +
-                                 n.key_hex);
-    }
-    auto snap = std::make_shared<Q4SlabSnapshot>(load_q4_slab_snapshot_from_fd(n.fd, n.path));
-    validate_snapshot_against_node(*snap, n, expected_tokens, n.path);
-    return snap;
-}
-
-inline std::shared_ptr<Q4SlabSnapshot> load_delta_node(const DeltaChainNode& n,
-                                                       const std::shared_ptr<Q4SlabSnapshot>& parent,
-                                                       const std::vector<int32_t>* expected_tokens) {
-    if (n.layout != DiskLayout::Delta) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache delta chain expected delta node " +
-                                 n.key_hex);
-    }
-    const Q4SlabDeltaHeader hdr = read_q4_slab_delta_header_from_fd(n.fd, n.path);
-    validate_delta_header_against_node(hdr, n, n.path);
-    if (!parent->images.empty()) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache delta parent carries vision images in '" +
-                                 n.path + "'");
-    }
-    const Sha256Digest pdigest =
-        q4_slab_snapshot_cache_key_for_origin(parent->tokens.data(), (int)parent->tokens.size(),
-                                              parent->origin);
-    if (pdigest != hdr.parent_key) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache delta parent key mismatch in '" + n.path + "'");
-    }
-    if (sha256_hex(pdigest) != n.parent_key) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache delta parent catalog key mismatch in '" +
-                                 n.path + "'");
-    }
-    auto child = std::make_shared<Q4SlabSnapshot>(
-        load_q4_slab_snapshot_delta_from_fd(n.fd, n.path, *parent));
-    validate_snapshot_against_node(*child, n, expected_tokens, n.path);
-    return child;
-}
-
-inline std::shared_ptr<Q4SlabSnapshot> load_vision_delta_node(
-        const DeltaChainNode& n, const std::shared_ptr<Q4SlabSnapshot>& parent,
-        const std::vector<int32_t>* expected_tokens) {
-    if (n.layout != DiskLayout::VisionDelta) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache vision delta chain expected delta node " +
-                                 n.key_hex);
-    }
-    const Q4SlabVisionDeltaHeader hdr = read_q4_slab_vision_delta_header_from_fd(n.fd, n.path);
-    validate_vision_delta_header_against_node(hdr, n, n.path);
-    if (!parent || parent->images.empty()) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache vision delta parent has no image metadata in '" +
-                                 n.path + "'");
-    }
-    if (!snapshot_images_equal(parent->images, n.images)) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache vision delta parent image metadata mismatch in '" +
-                                 n.path + "'");
-    }
-    const Sha256Digest pdigest =
-        q4_slab_snapshot_cache_key_for_origin_vision(parent->tokens.data(),
-                                                     static_cast<int>(parent->tokens.size()),
-                                                     parent->images, parent->origin);
-    if (pdigest != hdr.parent_key) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache vision delta parent key mismatch in '" +
-                                 n.path + "'");
-    }
-    if (sha256_hex(pdigest) != n.parent_key) {
-        throw std::runtime_error("Fail-closed: slab snapshot cache vision delta parent catalog key mismatch in '" +
-                                 n.path + "'");
-    }
-    auto child = std::make_shared<Q4SlabSnapshot>(
-        load_q4_slab_snapshot_vision_delta_from_fd(n.fd, n.path, *parent));
-    validate_snapshot_against_node(*child, n, expected_tokens, n.path);
-    return child;
-}
-
-inline void close_chain_fds(std::vector<DeltaChainNode>& chain) {
-    for (auto& n : chain) {
-        if (n.fd >= 0) {
-            ::close(n.fd);
-            n.fd = -1;
-        }
-    }
-}
-
-inline void load_disk_snapshot_for_ticket(DiskLoadTicketState& st) {
-    const auto t0 = std::chrono::steady_clock::now();
-    std::shared_ptr<Q4SlabSnapshot> snap;
-    std::exception_ptr err;
-    try {
-        if (st.test_hook) st.test_hook();
-        if (st.chain.empty()) {
-            throw std::runtime_error("Fail-closed: slab snapshot cache disk load has empty chain");
-        }
-        const bool vision_target = st.chain[0].layout == DiskLayout::VisionDelta;
-        const bool vision_root_target = disk_layout_is_vision(st.chain[0].layout);
-        std::shared_ptr<Q4SlabSnapshot> base;
-        int delta_end = (int)st.chain.size() - 1;
-        if (st.resident_base) {
-            if (st.chain.empty() || !slab_snapshot_cache_detail::disk_layout_is_delta(st.chain[0].layout)) {
-                throw std::runtime_error(
-                    "Fail-closed: slab snapshot cache resident delta parent without delta child");
-            }
-            q4_slab_snapshot_cache_validate(*st.resident_base);
-            if (st.resident_base_key.empty() ||
-                snapshot_cache_key_hex_for_snapshot(*st.resident_base) != st.resident_base_key) {
-                throw std::runtime_error("Fail-closed: slab snapshot cache resident delta parent key mismatch");
-            }
-            if (vision_target) {
-                if (st.resident_base->images.empty() ||
-                    !snapshot_images_equal(st.resident_base->images, st.info.images)) {
-                    throw std::runtime_error(
-                        "Fail-closed: slab snapshot cache resident vision delta parent metadata mismatch");
-                }
-            } else if (!st.resident_base->images.empty()) {
-                throw std::runtime_error("Fail-closed: slab snapshot cache resident delta parent carries vision images");
-            }
-            base = st.resident_base;
-        } else {
-            const DeltaChainNode& root = st.chain.back();
-            if (st.chain.size() == 1) {
-                if (root.layout != DiskLayout::Full && root.layout != DiskLayout::Vision) {
-                    throw std::runtime_error(
-                        "Fail-closed: slab snapshot cache delta chain has no full root (cycle/orphan)");
-                }
-                if (disk_layout_is_vision(root.layout) != vision_root_target) {
-                    throw std::runtime_error("Fail-closed: slab snapshot cache mixed vision delta chain");
-                }
-                base = load_full_node(root, &st.info.tokens);
-                delta_end = -1;
-            } else {
-                if (vision_target) {
-                    if (root.layout != DiskLayout::Vision) {
-                        throw std::runtime_error(
-                            "Fail-closed: slab snapshot cache vision delta chain has no full vision root");
-                    }
-                } else if (root.layout != DiskLayout::Full) {
-                    throw std::runtime_error(
-                        "Fail-closed: slab snapshot cache delta chain has no full root (cycle/orphan)");
-                }
-                base = load_full_node(root, nullptr);
-                delta_end = (int)st.chain.size() - 2;
-            }
-        }
-        for (int i = delta_end; i >= 0; --i) {
-            const DeltaChainNode& node = st.chain[(size_t)i];
-            const std::vector<int32_t>* expected_tokens = (i == 0) ? &st.info.tokens : nullptr;
-            if (vision_target) {
-                if (node.layout != DiskLayout::VisionDelta) {
-                    throw std::runtime_error(
-                        "Fail-closed: slab snapshot cache mixed vision delta chain node");
-                }
-                base = load_vision_delta_node(node, base, expected_tokens);
-            } else {
-                if (node.layout != DiskLayout::Delta) {
-                    throw std::runtime_error("Fail-closed: slab snapshot cache mixed delta chain node");
-                }
-                base = load_delta_node(node, base, expected_tokens);
-            }
-        }
-        q4_slab_snapshot_cache_validate(*base);
-        if (base->tokens != st.info.tokens) {
-            throw std::runtime_error("Fail-closed: slab snapshot cache disk token metadata mismatch in '" + st.path + "'");
-        }
-        if (base->origin != st.info.origin || base->prefill_split != st.info.prefill_split ||
-            base->pinned_base != st.info.pinned_base) {
-            throw std::runtime_error("Fail-closed: slab snapshot cache disk metadata mismatch in '" + st.path + "'");
-        }
-        if (!snapshot_images_equal(base->images, st.info.images)) {
-            throw std::runtime_error("Fail-closed: slab snapshot cache disk image metadata mismatch in '" + st.path + "'");
-        }
-        if (snapshot_cache_key_hex_for_snapshot(*base) != st.info.key_hex) {
-            throw std::runtime_error("Fail-closed: slab snapshot cache disk key mismatch in '" + st.path + "'");
-        }
-        snap = std::move(base);
-    } catch (...) {
-        err = std::current_exception();
-    }
-    const auto t1 = std::chrono::steady_clock::now();
-    close_chain_fds(st.chain);
-    {
-        std::lock_guard<std::mutex> lk(st.mu);
-        st.load_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        st.snap = std::move(snap);
-        st.error = std::move(err);
-        st.done = true;
-    }
-    st.cv.notify_all();
-}
-
-} // namespace slab_snapshot_cache_detail
 } // namespace xe2
+#include "qwen4_slab_cache_disk.hpp"
+#include "qwen4_slab_cache_preload.hpp"
 #include "qwen4_slab_snapshot_cache_identity.hpp"
 namespace xe2 {
 // ---------------------------------------------------------------------------
@@ -1636,6 +538,50 @@ public:
         if (!cfg_.delta_enabled && cfg_.delta_max_depth != kQ4SlabCacheDeltaMaxDepthDefault) {
             throw std::runtime_error("Fail-closed: slab snapshot cache delta_max_depth requires delta_enabled");
         }
+        if (cfg_.prompt_anchors) {
+            if (cfg_.prompt_max_anchors < 1 || cfg_.prompt_max_anchors > kQ4SlabCachePromptAnchorsLimit) {
+                throw std::runtime_error("Fail-closed: slab snapshot cache prompt_max_anchors must be in [1, 256]");
+            }
+        } else {
+            if (cfg_.prompt_neighbor_eviction) {
+                throw std::runtime_error(
+                    "Fail-closed: slab snapshot cache prompt_neighbor_eviction requires prompt_anchors");
+            }
+            if (cfg_.prompt_max_anchors != kQ4SlabCachePromptAnchorsDefault) {
+                throw std::runtime_error(
+                    "Fail-closed: slab snapshot cache prompt_max_anchors requires prompt_anchors");
+            }
+        }
+        if (cfg_.multi_root_pins) {
+            if (cfg_.multi_root_max_pins < 1 || cfg_.multi_root_max_pins > kQ4SlabCacheMultiRootPinsLimit) {
+                throw std::runtime_error("Fail-closed: slab snapshot cache multi_root_max_pins must be in [1, 256]");
+            }
+        } else if (cfg_.multi_root_max_pins != kQ4SlabCacheMultiRootPinsDefault) {
+            throw std::runtime_error(
+                "Fail-closed: slab snapshot cache multi_root_max_pins requires multi_root_pins");
+        }
+        if (cfg_.preload_enabled) {
+            if (cfg_.dir.empty()) {
+                throw std::runtime_error("Fail-closed: slab snapshot cache preload_enabled requires dir");
+            }
+            if (cfg_.preload_threads < 1 || cfg_.preload_threads > kQ4SlabCachePreloadThreadsLimit) {
+                throw std::runtime_error("Fail-closed: slab snapshot cache preload_threads must be in [1, 4]");
+            }
+            if (cfg_.preload_max_entries < 1 ||
+                cfg_.preload_max_entries > kQ4SlabCachePreloadMaxEntriesLimit) {
+                throw std::runtime_error(
+                    "Fail-closed: slab snapshot cache preload_max_entries must be in [1, 256]");
+            }
+            if (cfg_.preload_max_bytes == 0 ||
+                cfg_.preload_max_bytes > (static_cast<size_t>(kQ4SlabCachePreloadMaxMbLimit) << 20)) {
+                throw std::runtime_error(
+                    "Fail-closed: slab snapshot cache preload_max_bytes out of range");
+            }
+        } else if (cfg_.preload_threads != kQ4SlabCachePreloadThreadsDefault ||
+                   cfg_.preload_max_entries != kQ4SlabCachePreloadMaxEntriesDefault ||
+                   cfg_.preload_max_bytes != kQ4SlabCachePreloadMaxBytesDefault) {
+            throw std::runtime_error("Fail-closed: slab snapshot cache preload_* requires preload_enabled");
+        }
         if (!cfg_.dir.empty()) {
             if (!std::filesystem::path(cfg_.dir).is_absolute()) {
                 throw std::runtime_error("Fail-closed: slab snapshot cache dir must be absolute");
@@ -1645,12 +591,14 @@ public:
             }
             cfg_.dir = std::filesystem::path(cfg_.dir).lexically_normal().string();
             open_disk();
+            if (cfg_.preload_enabled) start_preload();
             if (cfg_.async_disk_write) start_worker();
         }
     }
 
     ~Q4SlabSnapshotCache() {
         if (alive_) alive_->alive.store(false, std::memory_order_release);
+        wait_preload();
         stop_worker();
     }
 
@@ -1694,6 +642,10 @@ public:
     bool delta_enabled() const { return cfg_.delta_enabled; }
     int delta_max_depth() const { return cfg_.delta_max_depth; }
     bool vision_cache_enabled() const { return cfg_.vision_cache; }
+    bool prompt_anchors_enabled() const { return cfg_.prompt_anchors; }
+    bool multi_root_pins_enabled() const { return cfg_.multi_root_pins; }
+    bool second_chance_enabled() const { return cfg_.second_chance; }
+    bool preload_enabled() const { return cfg_.preload_enabled; }
     size_t disk_full_entries() const {
         std::lock_guard<std::mutex> lk(mu_);
         size_t n = 0;
@@ -1811,6 +763,192 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return vision_delta_fallbacks_;
     }
+    // Opt-in retention counters (0 when the corresponding policy is disabled).
+    size_t anchored_entries() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        size_t n = 0;
+        for (const auto& e : mem_lru_) if (e.anchor) ++n;
+        return n;
+    }
+    size_t disk_anchored_entries() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        size_t n = 0;
+        for (const auto& kv : disk_) if (kv.second.anchor) ++n;
+        return n;
+    }
+    size_t root_pinned_entries() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        size_t n = 0;
+        for (const auto& e : mem_lru_) if (e.root_pinned) ++n;
+        return n;
+    }
+    size_t disk_root_pinned_entries() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        size_t n = 0;
+        for (const auto& kv : disk_) if (kv.second.root_pinned) ++n;
+        return n;
+    }
+    size_t second_chance_entries() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        size_t n = 0;
+        for (const auto& e : mem_lru_) if (e.second_chance) ++n;
+        return n;
+    }
+    size_t disk_second_chance_entries() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        size_t n = 0;
+        for (const auto& kv : disk_) if (kv.second.second_chance) ++n;
+        return n;
+    }
+    // Startup preload diagnostics. `preload_complete()` is true once every planned job finished.
+    size_t preloaded_entries() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        size_t n = 0;
+        for (const auto& e : mem_lru_) if (e.preload_meta) ++n;
+        return n;
+    }
+    uint64_t preload_planned() const { return preload_planned_.load(); }
+    uint64_t preload_done() const { return preload_done_.load(); }
+    bool preload_complete() const {
+        return !cfg_.preload_enabled || preload_planned_.load() == 0 ||
+               preload_done_.load() >= preload_planned_.load();
+    }
+    uint64_t preload_scanned() const { std::lock_guard<std::mutex> lk(mu_); return preload_scanned_; }
+    uint64_t preload_loaded() const { std::lock_guard<std::mutex> lk(mu_); return preload_loaded_; }
+    uint64_t preload_rejected() const { std::lock_guard<std::mutex> lk(mu_); return preload_rejected_; }
+    uint64_t preload_adopted() const { std::lock_guard<std::mutex> lk(mu_); return preload_adopted_; }
+    uint64_t preload_promoted() const { std::lock_guard<std::mutex> lk(mu_); return preload_promoted_; }
+    uint64_t preload_stale() const { std::lock_guard<std::mutex> lk(mu_); return preload_stale_; }
+    uint64_t preload_skipped() const { std::lock_guard<std::mutex> lk(mu_); return preload_skipped_; }
+    // Joins background preload workers (idempotent). Lookups never wait on preload; they use a
+    // validated preloaded payload only when ready and otherwise fall back to the strict disk path.
+    void wait_preload() {
+        std::lock_guard<std::mutex> jlk(preload_join_mu_);
+        for (auto& t : preload_workers_) {
+            if (t.joinable()) t.join();
+        }
+        preload_workers_.clear();
+    }
+
+    // Opt-in retention control APIs. All are inert (return false, no state change) when their
+    // policy flag is off, and fail closed on a malformed content key. Marking an unknown key
+    // returns false. Anchors/root pins/bits apply to whichever tiers currently hold the key.
+    bool mark_prompt_boundary(const std::string& key_hex) {
+        validate_cache_key_hex(key_hex);
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!cfg_.prompt_anchors) return false;
+        return mark_anchor_locked(key_hex, false);
+    }
+    bool mark_prompt_boundary(const std::vector<int32_t>& tokens,
+                              Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched) {
+        return mark_prompt_boundary(
+            q4_slab_snapshot_cache_key_hex_for_origin(tokens, origin));
+    }
+    bool mark_prompt_boundary(const Q4SlabSnapshot& snap) {
+        return mark_prompt_boundary(
+            slab_snapshot_cache_detail::snapshot_cache_key_hex_for_snapshot(snap));
+    }
+    bool mark_prompt_boundary(const std::shared_ptr<Q4SlabSnapshot>& snap) {
+        return snap && mark_prompt_boundary(*snap);
+    }
+    bool mark_system_base_anchor(const std::string& key_hex) {
+        validate_cache_key_hex(key_hex);
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!cfg_.prompt_anchors) return false;
+        return mark_anchor_locked(key_hex, true);
+    }
+    bool mark_system_base_anchor(const std::shared_ptr<Q4SlabSnapshot>& snap) {
+        return snap && mark_system_base_anchor(
+                            slab_snapshot_cache_detail::snapshot_cache_key_hex_for_snapshot(*snap));
+    }
+    bool unmark_anchor(const std::string& key_hex) {
+        validate_cache_key_hex(key_hex);
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!cfg_.prompt_anchors) return false;
+        bool changed = false;
+        auto mit = mem_map_.find(key_hex);
+        if (mit != mem_map_.end() && mit->second->anchor) {
+            mit->second->anchor = false;
+            mit->second->anchor_tick = 0;
+            changed = true;
+        }
+        auto dit = disk_.find(key_hex);
+        if (dit != disk_.end() && dit->second.anchor) {
+            dit->second.anchor = false;
+            dit->second.anchor_tick = 0;
+            changed = true;
+        }
+        return changed;
+    }
+    bool is_anchor(const std::string& key_hex) const {
+        validate_cache_key_hex(key_hex);
+        std::lock_guard<std::mutex> lk(mu_);
+        auto mit = mem_map_.find(key_hex);
+        if (mit != mem_map_.end() && mit->second->anchor) return true;
+        auto dit = disk_.find(key_hex);
+        return dit != disk_.end() && dit->second.anchor;
+    }
+    bool pin_root(const std::string& key_hex) {
+        validate_cache_key_hex(key_hex);
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!cfg_.multi_root_pins) return false;
+        return pin_root_locked(key_hex);
+    }
+    bool pin_root(const std::vector<int32_t>& tokens,
+                  Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched) {
+        return pin_root(q4_slab_snapshot_cache_key_hex_for_origin(tokens, origin));
+    }
+    bool pin_root(const Q4SlabSnapshot& snap) {
+        return pin_root(slab_snapshot_cache_detail::snapshot_cache_key_hex_for_snapshot(snap));
+    }
+    bool pin_root(const std::shared_ptr<Q4SlabSnapshot>& snap) {
+        return snap && pin_root(*snap);
+    }
+    bool unpin_root(const std::string& key_hex) {
+        validate_cache_key_hex(key_hex);
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!cfg_.multi_root_pins) return false;
+        bool changed = false;
+        auto mit = mem_map_.find(key_hex);
+        if (mit != mem_map_.end() && mit->second->root_pinned) {
+            mit->second->root_pinned = false;
+            mit->second->root_pin_tick = 0;
+            changed = true;
+        }
+        auto dit = disk_.find(key_hex);
+        if (dit != disk_.end() && dit->second.root_pinned) {
+            dit->second.root_pinned = false;
+            dit->second.root_pin_tick = 0;
+            changed = true;
+        }
+        return changed;
+    }
+    bool is_root_pinned(const std::string& key_hex) const {
+        validate_cache_key_hex(key_hex);
+        std::lock_guard<std::mutex> lk(mu_);
+        auto mit = mem_map_.find(key_hex);
+        if (mit != mem_map_.end() && mit->second->root_pinned) return true;
+        auto dit = disk_.find(key_hex);
+        return dit != disk_.end() && dit->second.root_pinned;
+    }
+    bool mark_restored(const std::string& key_hex) {
+        validate_cache_key_hex(key_hex);
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!cfg_.second_chance) return false;
+        return note_restored_locked(key_hex);
+    }
+    bool mark_restored(const std::shared_ptr<Q4SlabSnapshot>& snap) {
+        return snap && mark_restored(
+                            slab_snapshot_cache_detail::snapshot_cache_key_hex_for_snapshot(*snap));
+    }
+    bool is_restored(const std::string& key_hex) const {
+        validate_cache_key_hex(key_hex);
+        std::lock_guard<std::mutex> lk(mu_);
+        auto mit = mem_map_.find(key_hex);
+        if (mit != mem_map_.end() && mit->second->second_chance) return true;
+        auto dit = disk_.find(key_hex);
+        return dit != disk_.end() && dit->second.second_chance;
+    }
 
     // Exact token-history match. Origin 0 (cold prefill) is preferred deterministically when both
     // origins hold the same token history; memory is checked before disk within each origin.
@@ -1821,7 +959,7 @@ public:
              {Q4SlabSnapshotOrigin::PrefillBatched, Q4SlabSnapshotOrigin::SlabSerial}) {
             const std::string key = q4_slab_snapshot_cache_key_hex_for_origin(tokens, n, origin);
             auto mit = mem_map_.find(key);
-            if (mit != mem_map_.end()) {
+            if (mit != mem_map_.end() && resolve_preloaded_memory_locked(mit->second)) {
                 auto& snap = mit->second->snap;
                 if (!snap->images.empty() ||
                     (int)snap->tokens.size() != n ||
@@ -1831,6 +969,7 @@ public:
                 touch_memory_locked(mit->second);
                 touch_disk_locked(key);
                 note_system_map_hit_locked(*snap);
+                note_restored_locked(key);
                 return snap;
             }
             if (!cfg_.dir.empty()) {
@@ -1844,6 +983,7 @@ public:
                     insert_memory_locked(key, snap);
                     touch_disk_locked(key);
                     note_system_map_hit_locked(*snap);
+                    note_restored_locked(key);
                     return snap;
                 }
             }
@@ -1863,7 +1003,7 @@ public:
         }
         std::lock_guard<std::mutex> lk(mu_);
         auto mit = mem_map_.find(key_hex);
-        if (mit != mem_map_.end()) {
+        if (mit != mem_map_.end() && resolve_preloaded_memory_locked(mit->second)) {
             auto& snap = mit->second->snap;
             if (!snap || slab_snapshot_cache_detail::snapshot_cache_key_hex_for_snapshot(*snap) != key_hex) {
                 throw std::runtime_error("Fail-closed: slab snapshot cache key/content mismatch");
@@ -1871,6 +1011,7 @@ public:
             touch_memory_locked(mit->second);
             touch_disk_locked(key_hex);
             note_system_map_hit_locked(*snap);
+            note_restored_locked(key_hex);
             return snap;
         }
         if (!cfg_.dir.empty()) {
@@ -1883,6 +1024,7 @@ public:
                 insert_memory_locked(key_hex, snap);
                 touch_disk_locked(key_hex);
                 note_system_map_hit_locked(*snap);
+                note_restored_locked(key_hex);
                 return snap;
             }
         }
@@ -1901,49 +1043,54 @@ public:
             Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched;
             std::string key;
             bool in_mem = false;
-        } best;
-        const auto consider = [&](int len, Q4SlabSnapshotOrigin origin, const std::string& key, bool in_mem) {
-            if (len < min_prefix || len >= n_prompt) return;
-            bool take = false;
-            if (!best.has) {
-                take = true;
-            } else if (len > best.len) {
-                take = true;
-            } else if (len == best.len) {
-                if (static_cast<uint8_t>(origin) < static_cast<uint8_t>(best.origin)) {
+        };
+        for (;;) {
+            Best best;
+            const auto consider = [&](int len, Q4SlabSnapshotOrigin origin, const std::string& key,
+                                      bool in_mem) {
+                if (len < min_prefix || len >= n_prompt) return;
+                bool take = false;
+                if (!best.has) {
                     take = true;
-                } else if (origin == best.origin && in_mem && !best.in_mem) {
+                } else if (len > best.len) {
                     take = true;
+                } else if (len == best.len) {
+                    if (static_cast<uint8_t>(origin) < static_cast<uint8_t>(best.origin)) {
+                        take = true;
+                    } else if (origin == best.origin && in_mem && !best.in_mem) {
+                        take = true;
+                    }
+                }
+                if (take) best = Best{true, len, origin, key, in_mem};
+            };
+            for (const auto& e : mem_lru_) {
+                if (!e.snap->images.empty()) continue;
+                const int len = (int)e.snap->tokens.size();
+                if (len < min_prefix || len >= n_prompt) continue;
+                if (!q4_slab_strict_prefix_match(prompt, n_prompt, e.snap->tokens.data(), len)) continue;
+                consider(len, e.snap->origin, e.key_hex, true);
+            }
+            if (!cfg_.dir.empty()) {
+                for (const auto& kv : disk_) {
+                    if (slab_snapshot_cache_detail::disk_layout_is_vision(kv.second.layout) ||
+                        !kv.second.images.empty()) continue;
+                    const int len = (int)kv.second.tokens.size();
+                    if (len < min_prefix || len >= n_prompt) continue;
+                    if (!q4_slab_strict_prefix_match(prompt, n_prompt, kv.second.tokens.data(), len)) continue;
+                    const bool in_mem = mem_map_.find(kv.first) != mem_map_.end();
+                    consider(len, kv.second.origin, kv.first, in_mem);
                 }
             }
-            if (take) best = Best{true, len, origin, key, in_mem};
-        };
-        for (const auto& e : mem_lru_) {
-            if (!e.snap->images.empty()) continue;
-            const int len = (int)e.snap->tokens.size();
-            if (len < min_prefix || len >= n_prompt) continue;
-            if (!q4_slab_strict_prefix_match(prompt, n_prompt, e.snap->tokens.data(), len)) continue;
-            consider(len, e.snap->origin, e.key_hex, true);
-        }
-        if (!cfg_.dir.empty()) {
-            for (const auto& kv : disk_) {
-                if (slab_snapshot_cache_detail::disk_layout_is_vision(kv.second.layout) ||
-                    !kv.second.images.empty()) continue;
-                const int len = (int)kv.second.tokens.size();
-                if (len < min_prefix || len >= n_prompt) continue;
-                if (!q4_slab_strict_prefix_match(prompt, n_prompt, kv.second.tokens.data(), len)) continue;
-                const bool in_mem = mem_map_.find(kv.first) != mem_map_.end();
-                consider(len, kv.second.origin, kv.first, in_mem);
-            }
-        }
-        if (!best.has) return {};
-        if (best.in_mem) {
-            auto mit = mem_map_.find(best.key);
-            if (mit != mem_map_.end()) {
+            if (!best.has) return {};
+            if (best.in_mem) {
+                auto mit = mem_map_.find(best.key);
+                if (mit == mem_map_.end()) continue;
+                if (!resolve_preloaded_memory_locked(mit->second)) continue;
                 touch_memory_locked(mit->second);
                 touch_disk_locked(best.key);
                 auto& snap = mit->second->snap;
                 note_system_map_hit_locked(*snap);
+                note_restored_locked(best.key);
                 PrefixMatch m;
                 m.snapshot = snap;
                 m.prefix_len = best.len;
@@ -1954,24 +1101,25 @@ public:
                 m.memory = true;
                 return m;
             }
+            auto snap = load_disk_entry_locked(best.key);
+            if ((int)snap->tokens.size() != best.len ||
+                !q4_slab_strict_prefix_match(prompt, n_prompt, snap->tokens.data(), best.len)) {
+                throw std::runtime_error("Fail-closed: slab snapshot cache disk prefix token mismatch");
+            }
+            insert_memory_locked(best.key, snap);
+            touch_disk_locked(best.key);
+            note_system_map_hit_locked(*snap);
+            note_restored_locked(best.key);
+            PrefixMatch m;
+            m.snapshot = snap;
+            m.prefix_len = best.len;
+            m.origin = snap->origin;
+            m.prefill_split = snap->prefill_split;
+            m.pinned_base = snap->pinned_base;
+            m.images = snap->images;
+            m.memory = false;
+            return m;
         }
-        auto snap = load_disk_entry_locked(best.key);
-        if ((int)snap->tokens.size() != best.len ||
-            !q4_slab_strict_prefix_match(prompt, n_prompt, snap->tokens.data(), best.len)) {
-            throw std::runtime_error("Fail-closed: slab snapshot cache disk prefix token mismatch");
-        }
-        insert_memory_locked(best.key, snap);
-        touch_disk_locked(best.key);
-        note_system_map_hit_locked(*snap);
-        PrefixMatch m;
-        m.snapshot = snap;
-        m.prefix_len = best.len;
-        m.origin = snap->origin;
-        m.prefill_split = snap->prefill_split;
-        m.pinned_base = snap->pinned_base;
-        m.images = snap->images;
-        m.memory = false;
-        return m;
     }
 
     // Catalog previews: identical match/tie-break rules to find_exact/find_longest_prefix, but a disk
@@ -1985,7 +1133,7 @@ public:
              {Q4SlabSnapshotOrigin::PrefillBatched, Q4SlabSnapshotOrigin::SlabSerial}) {
             const std::string key = q4_slab_snapshot_cache_key_hex_for_origin(tokens, n, origin);
             auto mit = mem_map_.find(key);
-            if (mit != mem_map_.end()) {
+            if (mit != mem_map_.end() && resolve_preloaded_memory_locked(mit->second)) {
                 auto& snap = mit->second->snap;
                 if (!snap->images.empty() ||
                     (int)snap->tokens.size() != n ||
@@ -1995,6 +1143,7 @@ public:
                 touch_memory_locked(mit->second);
                 touch_disk_locked(key);
                 note_system_map_hit_locked(*snap);
+                note_restored_locked(key);
                 Preview p;
                 p.snapshot = snap;
                 p.prefix_len = n;
@@ -2040,49 +1189,54 @@ public:
             Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched;
             std::string key;
             bool in_mem = false;
-        } best;
-        const auto consider = [&](int len, Q4SlabSnapshotOrigin origin, const std::string& key, bool in_mem) {
-            if (len < min_prefix || len >= n_prompt) return;
-            bool take = false;
-            if (!best.has) {
-                take = true;
-            } else if (len > best.len) {
-                take = true;
-            } else if (len == best.len) {
-                if (static_cast<uint8_t>(origin) < static_cast<uint8_t>(best.origin)) {
+        };
+        for (;;) {
+            Best best;
+            const auto consider = [&](int len, Q4SlabSnapshotOrigin origin, const std::string& key,
+                                      bool in_mem) {
+                if (len < min_prefix || len >= n_prompt) return;
+                bool take = false;
+                if (!best.has) {
                     take = true;
-                } else if (origin == best.origin && in_mem && !best.in_mem) {
+                } else if (len > best.len) {
                     take = true;
+                } else if (len == best.len) {
+                    if (static_cast<uint8_t>(origin) < static_cast<uint8_t>(best.origin)) {
+                        take = true;
+                    } else if (origin == best.origin && in_mem && !best.in_mem) {
+                        take = true;
+                    }
+                }
+                if (take) best = Best{true, len, origin, key, in_mem};
+            };
+            for (const auto& e : mem_lru_) {
+                if (!e.snap->images.empty()) continue;
+                const int len = (int)e.snap->tokens.size();
+                if (len < min_prefix || len >= n_prompt) continue;
+                if (!q4_slab_strict_prefix_match(prompt, n_prompt, e.snap->tokens.data(), len)) continue;
+                consider(len, e.snap->origin, e.key_hex, true);
+            }
+            if (!cfg_.dir.empty()) {
+                for (const auto& kv : disk_) {
+                    if (slab_snapshot_cache_detail::disk_layout_is_vision(kv.second.layout) ||
+                        !kv.second.images.empty()) continue;
+                    const int len = (int)kv.second.tokens.size();
+                    if (len < min_prefix || len >= n_prompt) continue;
+                    if (!q4_slab_strict_prefix_match(prompt, n_prompt, kv.second.tokens.data(), len)) continue;
+                    const bool in_mem = mem_map_.find(kv.first) != mem_map_.end();
+                    consider(len, kv.second.origin, kv.first, in_mem);
                 }
             }
-            if (take) best = Best{true, len, origin, key, in_mem};
-        };
-        for (const auto& e : mem_lru_) {
-            if (!e.snap->images.empty()) continue;
-            const int len = (int)e.snap->tokens.size();
-            if (len < min_prefix || len >= n_prompt) continue;
-            if (!q4_slab_strict_prefix_match(prompt, n_prompt, e.snap->tokens.data(), len)) continue;
-            consider(len, e.snap->origin, e.key_hex, true);
-        }
-        if (!cfg_.dir.empty()) {
-            for (const auto& kv : disk_) {
-                if (slab_snapshot_cache_detail::disk_layout_is_vision(kv.second.layout) ||
-                    !kv.second.images.empty()) continue;
-                const int len = (int)kv.second.tokens.size();
-                if (len < min_prefix || len >= n_prompt) continue;
-                if (!q4_slab_strict_prefix_match(prompt, n_prompt, kv.second.tokens.data(), len)) continue;
-                const bool in_mem = mem_map_.find(kv.first) != mem_map_.end();
-                consider(len, kv.second.origin, kv.first, in_mem);
-            }
-        }
-        if (!best.has) return {};
-        if (best.in_mem) {
-            auto mit = mem_map_.find(best.key);
-            if (mit != mem_map_.end()) {
+            if (!best.has) return {};
+            if (best.in_mem) {
+                auto mit = mem_map_.find(best.key);
+                if (mit == mem_map_.end()) continue;
+                if (!resolve_preloaded_memory_locked(mit->second)) continue;
                 touch_memory_locked(mit->second);
                 touch_disk_locked(best.key);
                 auto& snap = mit->second->snap;
                 note_system_map_hit_locked(*snap);
+                note_restored_locked(best.key);
                 Preview p;
                 p.snapshot = snap;
                 p.prefix_len = best.len;
@@ -2092,15 +1246,15 @@ public:
                 p.images = snap->images;
                 return p;
             }
+            auto dit = disk_.find(best.key);
+            if (dit == disk_.end()) {
+                throw std::runtime_error("Fail-closed: slab snapshot cache disk entry missing for key " + best.key);
+            }
+            if (dit->second.origin != best.origin) {
+                throw std::runtime_error("Fail-closed: slab snapshot cache disk catalog origin mismatch");
+            }
+            return open_disk_preview_locked(best.key, dit->second, best.len);
         }
-        auto dit = disk_.find(best.key);
-        if (dit == disk_.end()) {
-            throw std::runtime_error("Fail-closed: slab snapshot cache disk entry missing for key " + best.key);
-        }
-        if (dit->second.origin != best.origin) {
-            throw std::runtime_error("Fail-closed: slab snapshot cache disk catalog origin mismatch");
-        }
-        return open_disk_preview_locked(best.key, dit->second, best.len);
     }
 
     // Image-keyed vision snapshot lookup (.q4sv). Both origins are checked with origin 0 (cold
@@ -2122,7 +1276,7 @@ public:
             const std::string key =
                 q4_slab_snapshot_cache_key_hex_for_origin_vision(tokens, n, req_images, origin);
             auto mit = mem_map_.find(key);
-            if (mit != mem_map_.end()) {
+            if (mit != mem_map_.end() && resolve_preloaded_memory_locked(mit->second)) {
                 auto& snap = mit->second->snap;
                 if (snap->tokens.size() != static_cast<size_t>(n) ||
                     std::memcmp(snap->tokens.data(), tokens, static_cast<size_t>(n) * sizeof(int32_t)) != 0 ||
@@ -2133,6 +1287,7 @@ public:
                 touch_memory_locked(mit->second);
                 touch_disk_locked(key);
                 note_system_map_hit_locked(*snap);
+                note_restored_locked(key);
                 if (from_memory) *from_memory = true;
                 return snap;
             }
@@ -2158,6 +1313,7 @@ public:
                     insert_memory_locked(key, snap);
                     touch_disk_locked(key);
                     note_system_map_hit_locked(*snap);
+                    note_restored_locked(key);
                     if (from_memory) *from_memory = false;
                     return snap;
                 }
@@ -2197,47 +1353,52 @@ public:
             Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched;
             std::string key;
             bool in_mem = false;
-        } best;
-        const auto consider = [&](int len, Q4SlabSnapshotOrigin origin, const std::string& key, bool in_mem) {
-            if (len < min_prefix || len >= n_prompt) return;
-            bool take = false;
-            if (!best.has) take = true;
-            else if (len > best.len) take = true;
-            else if (len == best.len) {
-                if (static_cast<uint8_t>(origin) < static_cast<uint8_t>(best.origin)) take = true;
-                else if (origin == best.origin && in_mem && !best.in_mem) take = true;
-            }
-            if (take) best = Best{true, len, origin, key, in_mem};
         };
         const auto candidate_ok = [&](const std::vector<int32_t>& cand_tokens,
                                       const std::vector<Qwen4ImageKey>& cand_images, int len) {
             if (len < min_prefix || len >= n_prompt) return false;
-            if (cand_images.empty() || !slab_snapshot_cache_detail::snapshot_images_equal(cand_images, req_images)) {
+            if (cand_images.empty() ||
+                !slab_snapshot_cache_detail::snapshot_images_equal(cand_images, req_images)) {
                 return false;
             }
             if (!slab_snapshot_cache_detail::snapshot_images_fit_prefix(req_images, len)) return false;
             return q4_slab_strict_prefix_match(prompt, n_prompt, cand_tokens.data(), len);
         };
-        for (const auto& e : mem_lru_) {
-            if (e.snap->images.empty()) continue;
-            const int len = static_cast<int>(e.snap->tokens.size());
-            if (!candidate_ok(e.snap->tokens, e.snap->images, len)) continue;
-            consider(len, e.snap->origin, e.key_hex, true);
-        }
-        if (!cfg_.dir.empty()) {
-            for (const auto& kv : disk_) {
-                if (!slab_snapshot_cache_detail::disk_layout_is_vision(kv.second.layout) ||
-                    kv.second.images.empty()) continue;
-                const int len = static_cast<int>(kv.second.tokens.size());
-                if (!candidate_ok(kv.second.tokens, kv.second.images, len)) continue;
-                const bool in_mem = mem_map_.find(kv.first) != mem_map_.end();
-                consider(len, kv.second.origin, kv.first, in_mem);
+        for (;;) {
+            Best best;
+            const auto consider = [&](int len, Q4SlabSnapshotOrigin origin, const std::string& key,
+                                      bool in_mem) {
+                if (len < min_prefix || len >= n_prompt) return;
+                bool take = false;
+                if (!best.has) take = true;
+                else if (len > best.len) take = true;
+                else if (len == best.len) {
+                    if (static_cast<uint8_t>(origin) < static_cast<uint8_t>(best.origin)) take = true;
+                    else if (origin == best.origin && in_mem && !best.in_mem) take = true;
+                }
+                if (take) best = Best{true, len, origin, key, in_mem};
+            };
+            for (const auto& e : mem_lru_) {
+                if (e.snap->images.empty()) continue;
+                const int len = static_cast<int>(e.snap->tokens.size());
+                if (!candidate_ok(e.snap->tokens, e.snap->images, len)) continue;
+                consider(len, e.snap->origin, e.key_hex, true);
             }
-        }
-        if (!best.has) return {};
-        if (best.in_mem) {
-            auto mit = mem_map_.find(best.key);
-            if (mit != mem_map_.end()) {
+            if (!cfg_.dir.empty()) {
+                for (const auto& kv : disk_) {
+                    if (!slab_snapshot_cache_detail::disk_layout_is_vision(kv.second.layout) ||
+                        kv.second.images.empty()) continue;
+                    const int len = static_cast<int>(kv.second.tokens.size());
+                    if (!candidate_ok(kv.second.tokens, kv.second.images, len)) continue;
+                    const bool in_mem = mem_map_.find(kv.first) != mem_map_.end();
+                    consider(len, kv.second.origin, kv.first, in_mem);
+                }
+            }
+            if (!best.has) return {};
+            if (best.in_mem) {
+                auto mit = mem_map_.find(best.key);
+                if (mit == mem_map_.end()) continue;
+                if (!resolve_preloaded_memory_locked(mit->second)) continue;
                 auto& snap = mit->second->snap;
                 if (!candidate_ok(snap->tokens, snap->images, best.len)) {
                     throw std::runtime_error("Fail-closed: slab vision snapshot cache memory prefix mismatch");
@@ -2245,6 +1406,7 @@ public:
                 touch_memory_locked(mit->second);
                 touch_disk_locked(best.key);
                 note_system_map_hit_locked(*snap);
+                note_restored_locked(best.key);
                 PrefixMatch m;
                 m.snapshot = snap;
                 m.prefix_len = best.len;
@@ -2256,33 +1418,37 @@ public:
                 if (from_memory) *from_memory = true;
                 return m;
             }
+            auto dit = disk_.find(best.key);
+            if (dit == disk_.end() ||
+                !slab_snapshot_cache_detail::disk_layout_is_vision(dit->second.layout)) {
+                throw std::runtime_error("Fail-closed: slab vision snapshot cache disk entry missing for key " +
+                                         best.key);
+            }
+            if (dit->second.origin != best.origin || dit->second.pinned_base) {
+                throw std::runtime_error(
+                    "Fail-closed: slab vision snapshot cache disk catalog origin mismatch");
+            }
+            auto snap = load_disk_entry_locked(best.key);
+            if ((int)snap->tokens.size() != best.len ||
+                !candidate_ok(snap->tokens, snap->images, best.len)) {
+                throw std::runtime_error(
+                    "Fail-closed: slab vision snapshot cache disk prefix metadata mismatch");
+            }
+            insert_memory_locked(best.key, snap);
+            touch_disk_locked(best.key);
+            note_system_map_hit_locked(*snap);
+            note_restored_locked(best.key);
+            PrefixMatch m;
+            m.snapshot = snap;
+            m.prefix_len = best.len;
+            m.origin = snap->origin;
+            m.prefill_split = snap->prefill_split;
+            m.pinned_base = snap->pinned_base;
+            m.images = snap->images;
+            m.memory = false;
+            if (from_memory) *from_memory = false;
+            return m;
         }
-        auto dit = disk_.find(best.key);
-        if (dit == disk_.end() ||
-            !slab_snapshot_cache_detail::disk_layout_is_vision(dit->second.layout)) {
-            throw std::runtime_error("Fail-closed: slab vision snapshot cache disk entry missing for key " + best.key);
-        }
-        if (dit->second.origin != best.origin || dit->second.pinned_base) {
-            throw std::runtime_error("Fail-closed: slab vision snapshot cache disk catalog origin mismatch");
-        }
-        auto snap = load_disk_entry_locked(best.key);
-        if ((int)snap->tokens.size() != best.len ||
-            !candidate_ok(snap->tokens, snap->images, best.len)) {
-            throw std::runtime_error("Fail-closed: slab vision snapshot cache disk prefix metadata mismatch");
-        }
-        insert_memory_locked(best.key, snap);
-        touch_disk_locked(best.key);
-        note_system_map_hit_locked(*snap);
-        PrefixMatch m;
-        m.snapshot = snap;
-        m.prefix_len = best.len;
-        m.origin = snap->origin;
-        m.prefill_split = snap->prefill_split;
-        m.pinned_base = snap->pinned_base;
-        m.images = snap->images;
-        m.memory = false;
-        if (from_memory) *from_memory = false;
-        return m;
     }
 
     PrefixMatch find_longest_prefix_vision(const std::vector<int32_t>& prompt,
@@ -2306,7 +1472,7 @@ public:
             const std::string key =
                 q4_slab_snapshot_cache_key_hex_for_origin_vision(tokens, n, req_images, origin);
             auto mit = mem_map_.find(key);
-            if (mit != mem_map_.end()) {
+            if (mit != mem_map_.end() && resolve_preloaded_memory_locked(mit->second)) {
                 auto& snap = mit->second->snap;
                 if (snap->tokens.size() != static_cast<size_t>(n) ||
                     std::memcmp(snap->tokens.data(), tokens, static_cast<size_t>(n) * sizeof(int32_t)) != 0 ||
@@ -2317,6 +1483,7 @@ public:
                 touch_memory_locked(mit->second);
                 touch_disk_locked(key);
                 note_system_map_hit_locked(*snap);
+                note_restored_locked(key);
                 Preview p;
                 p.snapshot = snap;
                 p.prefix_len = n;
@@ -2377,47 +1544,52 @@ public:
             Q4SlabSnapshotOrigin origin = Q4SlabSnapshotOrigin::PrefillBatched;
             std::string key;
             bool in_mem = false;
-        } best;
-        const auto consider = [&](int len, Q4SlabSnapshotOrigin origin, const std::string& key, bool in_mem) {
-            if (len < min_prefix || len >= n_prompt) return;
-            bool take = false;
-            if (!best.has) take = true;
-            else if (len > best.len) take = true;
-            else if (len == best.len) {
-                if (static_cast<uint8_t>(origin) < static_cast<uint8_t>(best.origin)) take = true;
-                else if (origin == best.origin && in_mem && !best.in_mem) take = true;
-            }
-            if (take) best = Best{true, len, origin, key, in_mem};
         };
         const auto candidate_ok = [&](const std::vector<int32_t>& cand_tokens,
                                       const std::vector<Qwen4ImageKey>& cand_images, int len) {
             if (len < min_prefix || len >= n_prompt) return false;
-            if (cand_images.empty() || !slab_snapshot_cache_detail::snapshot_images_equal(cand_images, req_images)) {
+            if (cand_images.empty() ||
+                !slab_snapshot_cache_detail::snapshot_images_equal(cand_images, req_images)) {
                 return false;
             }
             if (!slab_snapshot_cache_detail::snapshot_images_fit_prefix(req_images, len)) return false;
             return q4_slab_strict_prefix_match(prompt, n_prompt, cand_tokens.data(), len);
         };
-        for (const auto& e : mem_lru_) {
-            if (e.snap->images.empty()) continue;
-            const int len = static_cast<int>(e.snap->tokens.size());
-            if (!candidate_ok(e.snap->tokens, e.snap->images, len)) continue;
-            consider(len, e.snap->origin, e.key_hex, true);
-        }
-        if (!cfg_.dir.empty()) {
-            for (const auto& kv : disk_) {
-                if (!slab_snapshot_cache_detail::disk_layout_is_vision(kv.second.layout) ||
-                    kv.second.images.empty()) continue;
-                const int len = static_cast<int>(kv.second.tokens.size());
-                if (!candidate_ok(kv.second.tokens, kv.second.images, len)) continue;
-                const bool in_mem = mem_map_.find(kv.first) != mem_map_.end();
-                consider(len, kv.second.origin, kv.first, in_mem);
+        for (;;) {
+            Best best;
+            const auto consider = [&](int len, Q4SlabSnapshotOrigin origin, const std::string& key,
+                                      bool in_mem) {
+                if (len < min_prefix || len >= n_prompt) return;
+                bool take = false;
+                if (!best.has) take = true;
+                else if (len > best.len) take = true;
+                else if (len == best.len) {
+                    if (static_cast<uint8_t>(origin) < static_cast<uint8_t>(best.origin)) take = true;
+                    else if (origin == best.origin && in_mem && !best.in_mem) take = true;
+                }
+                if (take) best = Best{true, len, origin, key, in_mem};
+            };
+            for (const auto& e : mem_lru_) {
+                if (e.snap->images.empty()) continue;
+                const int len = static_cast<int>(e.snap->tokens.size());
+                if (!candidate_ok(e.snap->tokens, e.snap->images, len)) continue;
+                consider(len, e.snap->origin, e.key_hex, true);
             }
-        }
-        if (!best.has) return {};
-        if (best.in_mem) {
-            auto mit = mem_map_.find(best.key);
-            if (mit != mem_map_.end()) {
+            if (!cfg_.dir.empty()) {
+                for (const auto& kv : disk_) {
+                    if (!slab_snapshot_cache_detail::disk_layout_is_vision(kv.second.layout) ||
+                        kv.second.images.empty()) continue;
+                    const int len = static_cast<int>(kv.second.tokens.size());
+                    if (!candidate_ok(kv.second.tokens, kv.second.images, len)) continue;
+                    const bool in_mem = mem_map_.find(kv.first) != mem_map_.end();
+                    consider(len, kv.second.origin, kv.first, in_mem);
+                }
+            }
+            if (!best.has) return {};
+            if (best.in_mem) {
+                auto mit = mem_map_.find(best.key);
+                if (mit == mem_map_.end()) continue;
+                if (!resolve_preloaded_memory_locked(mit->second)) continue;
                 auto& snap = mit->second->snap;
                 if (!candidate_ok(snap->tokens, snap->images, best.len)) {
                     throw std::runtime_error("Fail-closed: slab vision snapshot cache memory prefix mismatch");
@@ -2425,6 +1597,7 @@ public:
                 touch_memory_locked(mit->second);
                 touch_disk_locked(best.key);
                 note_system_map_hit_locked(*snap);
+                note_restored_locked(best.key);
                 Preview p;
                 p.snapshot = snap;
                 p.prefix_len = best.len;
@@ -2439,20 +1612,22 @@ public:
                                : slab_snapshot_cache_detail::DiskLayout::Vision;
                 return p;
             }
+            auto dit = disk_.find(best.key);
+            if (dit == disk_.end() ||
+                !slab_snapshot_cache_detail::disk_layout_is_vision(dit->second.layout)) {
+                throw std::runtime_error("Fail-closed: slab vision snapshot cache disk entry missing for key " +
+                                         best.key);
+            }
+            const DiskEntry& de = dit->second;
+            if (de.origin != best.origin || de.pinned_base ||
+                !slab_snapshot_cache_detail::snapshot_images_equal(de.images, req_images) ||
+                !slab_snapshot_cache_detail::snapshot_images_fit_prefix(req_images, best.len) ||
+                !q4_slab_strict_prefix_match(prompt, n_prompt, de.tokens.data(), best.len)) {
+                throw std::runtime_error(
+                    "Fail-closed: slab vision snapshot cache disk catalog prefix metadata mismatch");
+            }
+            return open_disk_preview_locked(best.key, de, best.len);
         }
-        auto dit = disk_.find(best.key);
-        if (dit == disk_.end() ||
-            !slab_snapshot_cache_detail::disk_layout_is_vision(dit->second.layout)) {
-            throw std::runtime_error("Fail-closed: slab vision snapshot cache disk entry missing for key " + best.key);
-        }
-        const DiskEntry& de = dit->second;
-        if (de.origin != best.origin || de.pinned_base ||
-            !slab_snapshot_cache_detail::snapshot_images_equal(de.images, req_images) ||
-            !slab_snapshot_cache_detail::snapshot_images_fit_prefix(req_images, best.len) ||
-            !q4_slab_strict_prefix_match(prompt, n_prompt, de.tokens.data(), best.len)) {
-            throw std::runtime_error("Fail-closed: slab vision snapshot cache disk catalog prefix metadata mismatch");
-        }
-        return open_disk_preview_locked(best.key, de, best.len);
     }
 
     Preview preview_longest_prefix_vision(const std::vector<int32_t>& prompt,
@@ -2613,7 +1788,7 @@ public:
                             throw std::runtime_error("Fail-closed: slab snapshot cache delta parent tokens are not a strict prefix");
                         }
                         auto mit = mem_map_.find(pkey);
-                        if (mit != mem_map_.end()) {
+                        if (mit != mem_map_.end() && resolve_preloaded_memory_locked(mit->second)) {
                             if (!mit->second->snap) {
                                 throw std::runtime_error("Fail-closed: slab snapshot cache null resident delta parent");
                             }
@@ -2623,7 +1798,7 @@ public:
                         }
                         const std::string ppath =
                             slab_snapshot_cache_detail::disk_path(cfg_.dir, pe.filename);
-                        const int pfd = ::open(ppath.c_str(), O_RDONLY);
+                        const int pfd = ::open(ppath.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
                         if (pfd < 0) {
                             throw std::runtime_error("Fail-closed: cannot open delta parent snapshot file '" +
                                                      ppath + "': " + std::strerror(errno));
@@ -2727,6 +1902,12 @@ private:
         std::shared_ptr<Q4SlabSnapshot> snap;
         bool pinned = false;
         uint64_t pinned_tick = 0;
+        bool root_pinned = false;
+        uint64_t root_pin_tick = 0;
+        bool anchor = false;
+        uint64_t anchor_tick = 0;
+        bool second_chance = false;
+        std::shared_ptr<slab_snapshot_cache_detail::PreloadedPayloadMeta> preload_meta;
     };
     struct DiskEntry {
         std::string filename;
@@ -2739,6 +1920,12 @@ private:
         bool pinned_base = false;
         bool pinned = false;
         uint64_t pinned_tick = 0;
+        bool root_pinned = false;
+        uint64_t root_pin_tick = 0;
+        bool anchor = false;
+        uint64_t anchor_tick = 0;
+        bool second_chance = false;
+        slab_snapshot_cache_detail::Q4SlabFileIdentity ident;
         slab_snapshot_cache_detail::DiskLayout layout = slab_snapshot_cache_detail::DiskLayout::Full;
         std::string parent_key;
         uint32_t parent_token_count = 0;
@@ -2785,6 +1972,26 @@ private:
     uint64_t system_map_hits_ = 0;
     uint64_t system_map_stores_ = 0;
     uint64_t next_disk_id_ = 0;
+    uint64_t anchor_clock_ = 0;
+    uint64_t root_pin_clock_ = 0;
+    // Startup preload state (workers hold a shared state + alive token; joined in wait_preload/dtor).
+    struct PreloadQueue {
+        std::mutex mu;
+        std::vector<slab_snapshot_cache_detail::PreloadJob> jobs;
+        size_t next = 0;
+    };
+    std::shared_ptr<PreloadQueue> preload_queue_;
+    std::mutex preload_join_mu_;
+    std::vector<std::thread> preload_workers_;
+    std::atomic<uint64_t> preload_planned_{0};
+    std::atomic<uint64_t> preload_done_{0};
+    uint64_t preload_scanned_ = 0;
+    uint64_t preload_loaded_ = 0;
+    uint64_t preload_rejected_ = 0;
+    uint64_t preload_adopted_ = 0;
+    uint64_t preload_promoted_ = 0;
+    uint64_t preload_stale_ = 0;
+    uint64_t preload_skipped_ = 0;
     std::unordered_map<std::string, int> protect_counts_; // pending/in-flight delta parent protection
     std::string inflight_key_; // async worker's target key while writing outside the mutex
     uint64_t full_disk_writes_ = 0;
@@ -2876,6 +2083,292 @@ private:
 
     void note_system_map_hit_locked(const Q4SlabSnapshot& s) {
         if (want_pin_snapshot_locked(s)) ++system_map_hits_;
+    }
+
+    static void validate_cache_key_hex(const std::string& key_hex) {
+        if (key_hex.size() != 64) {
+            throw std::runtime_error("Fail-closed: slab snapshot cache invalid content key");
+        }
+        for (char c : key_hex) {
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                throw std::runtime_error("Fail-closed: slab snapshot cache invalid content key");
+            }
+        }
+    }
+
+    static bool is_system_base_meta(bool pinned_base, Q4SlabSnapshotOrigin origin, int split,
+                                    size_t token_count) {
+        return pinned_base && origin == Q4SlabSnapshotOrigin::PrefillBatched && split > 0 &&
+               token_count == static_cast<size_t>(split);
+    }
+
+    static bool is_system_base_disk(const DiskEntry& e) {
+        return is_system_base_meta(e.pinned_base, e.origin, e.prefill_split, e.tokens.size());
+    }
+
+    bool note_restored_locked(const std::string& key) {
+        if (!cfg_.second_chance) return false;
+        bool any = false;
+        auto mit = mem_map_.find(key);
+        if (mit != mem_map_.end()) {
+            mit->second->second_chance = true;
+            any = true;
+        }
+        auto dit = disk_.find(key);
+        if (dit != disk_.end()) {
+            dit->second.second_chance = true;
+            any = true;
+        }
+        return any;
+    }
+
+    void release_oldest_memory_anchor_locked(const std::string* exclude) {
+        auto victim = mem_lru_.end();
+        for (auto it = mem_lru_.begin(); it != mem_lru_.end(); ++it) {
+            if (!it->anchor) continue;
+            if (exclude && it->key_hex == *exclude) continue;
+            if (victim == mem_lru_.end() || it->anchor_tick < victim->anchor_tick ||
+                (it->anchor_tick == victim->anchor_tick && it->key_hex < victim->key_hex)) {
+                victim = it;
+            }
+        }
+        if (victim != mem_lru_.end()) {
+            victim->anchor = false;
+            victim->anchor_tick = 0;
+        }
+    }
+
+    void release_oldest_disk_anchor_locked(const std::string* exclude) {
+        auto victim = disk_.end();
+        for (auto it = disk_.begin(); it != disk_.end(); ++it) {
+            if (!it->second.anchor) continue;
+            if (exclude && it->first == *exclude) continue;
+            if (victim == disk_.end() || it->second.anchor_tick < victim->second.anchor_tick ||
+                (it->second.anchor_tick == victim->second.anchor_tick &&
+                 it->first < victim->first)) {
+                victim = it;
+            }
+        }
+        if (victim != disk_.end()) {
+            victim->second.anchor = false;
+            victim->second.anchor_tick = 0;
+        }
+    }
+
+    void set_memory_anchor_locked(MemEntry& e) {
+        if (e.anchor) {
+            e.anchor_tick = ++anchor_clock_;
+            return;
+        }
+        size_t anchored = 0;
+        for (const auto& other : mem_lru_) {
+            if (&other != &e && other.anchor) ++anchored;
+        }
+        while (anchored >= static_cast<size_t>(cfg_.prompt_max_anchors)) {
+            size_t before = anchored;
+            release_oldest_memory_anchor_locked(&e.key_hex);
+            anchored = 0;
+            for (const auto& other : mem_lru_) {
+                if (&other != &e && other.anchor) ++anchored;
+            }
+            if (anchored >= before) break;
+        }
+        e.anchor = true;
+        e.anchor_tick = ++anchor_clock_;
+    }
+
+    void set_disk_anchor_locked(DiskEntry& e, const std::string& key) {
+        if (e.anchor) {
+            e.anchor_tick = ++anchor_clock_;
+            return;
+        }
+        size_t anchored = 0;
+        for (const auto& kv : disk_) {
+            if (kv.first != key && kv.second.anchor) ++anchored;
+        }
+        while (anchored >= static_cast<size_t>(cfg_.prompt_max_anchors)) {
+            size_t before = anchored;
+            release_oldest_disk_anchor_locked(&key);
+            anchored = 0;
+            for (const auto& kv : disk_) {
+                if (kv.first != key && kv.second.anchor) ++anchored;
+            }
+            if (anchored >= before) break;
+        }
+        e.anchor = true;
+        e.anchor_tick = ++anchor_clock_;
+    }
+
+    bool mark_anchor_locked(const std::string& key, bool require_system_base) {
+        auto mit = mem_map_.find(key);
+        auto dit = disk_.find(key);
+        if (mit == mem_map_.end() && dit == disk_.end()) return false;
+        if (require_system_base) {
+            bool ok = false;
+            if (mit != mem_map_.end()) ok = is_system_base_snapshot(*mit->second->snap);
+            if (dit != disk_.end()) ok = ok || is_system_base_disk(dit->second);
+            if (!ok) return false;
+        }
+        if ((mit != mem_map_.end() && (mit->second->pinned || mit->second->root_pinned)) ||
+            (dit != disk_.end() && (dit->second.pinned || dit->second.root_pinned))) {
+            return false;
+        }
+        bool changed = false;
+        if (mit != mem_map_.end()) {
+            set_memory_anchor_locked(*mit->second);
+            changed = true;
+        }
+        if (dit != disk_.end()) {
+            set_disk_anchor_locked(dit->second, key);
+            changed = true;
+        }
+        return changed;
+    }
+
+    void release_oldest_memory_root_pin_locked(const std::string* exclude) {
+        auto victim = mem_lru_.end();
+        for (auto it = mem_lru_.begin(); it != mem_lru_.end(); ++it) {
+            if (!it->root_pinned) continue;
+            if (exclude && it->key_hex == *exclude) continue;
+            if (victim == mem_lru_.end() || it->root_pin_tick < victim->root_pin_tick ||
+                (it->root_pin_tick == victim->root_pin_tick && it->key_hex < victim->key_hex)) {
+                victim = it;
+            }
+        }
+        if (victim != mem_lru_.end()) {
+            victim->root_pinned = false;
+            victim->root_pin_tick = 0;
+        }
+    }
+
+    void release_oldest_disk_root_pin_locked(const std::string* exclude) {
+        auto victim = disk_.end();
+        for (auto it = disk_.begin(); it != disk_.end(); ++it) {
+            if (!it->second.root_pinned) continue;
+            if (exclude && it->first == *exclude) continue;
+            if (victim == disk_.end() ||
+                it->second.root_pin_tick < victim->second.root_pin_tick ||
+                (it->second.root_pin_tick == victim->second.root_pin_tick &&
+                 it->first < victim->first)) {
+                victim = it;
+            }
+        }
+        if (victim != disk_.end()) {
+            victim->second.root_pinned = false;
+            victim->second.root_pin_tick = 0;
+        }
+    }
+
+    void set_memory_root_pin_locked(MemEntry& e) {
+        e.anchor = false;
+        e.anchor_tick = 0;
+        if (e.root_pinned) {
+            e.root_pin_tick = ++root_pin_clock_;
+            return;
+        }
+        size_t pinned = 0;
+        for (const auto& other : mem_lru_) {
+            if (&other != &e && other.root_pinned) ++pinned;
+        }
+        while (pinned >= static_cast<size_t>(cfg_.multi_root_max_pins)) {
+            size_t before = pinned;
+            release_oldest_memory_root_pin_locked(&e.key_hex);
+            pinned = 0;
+            for (const auto& other : mem_lru_) {
+                if (&other != &e && other.root_pinned) ++pinned;
+            }
+            if (pinned >= before) break;
+        }
+        e.root_pinned = true;
+        e.root_pin_tick = ++root_pin_clock_;
+    }
+
+    void set_disk_root_pin_locked(DiskEntry& e, const std::string& key) {
+        e.anchor = false;
+        e.anchor_tick = 0;
+        if (e.root_pinned) {
+            e.root_pin_tick = ++root_pin_clock_;
+            return;
+        }
+        size_t pinned = 0;
+        for (const auto& kv : disk_) {
+            if (kv.first != key && kv.second.root_pinned) ++pinned;
+        }
+        while (pinned >= static_cast<size_t>(cfg_.multi_root_max_pins)) {
+            size_t before = pinned;
+            release_oldest_disk_root_pin_locked(&key);
+            pinned = 0;
+            for (const auto& kv : disk_) {
+                if (kv.first != key && kv.second.root_pinned) ++pinned;
+            }
+            if (pinned >= before) break;
+        }
+        e.root_pinned = true;
+        e.root_pin_tick = ++root_pin_clock_;
+    }
+
+    bool pin_root_locked(const std::string& key) {
+        auto mit = mem_map_.find(key);
+        auto dit = disk_.find(key);
+        if (mit == mem_map_.end() && dit == disk_.end()) return false;
+        if (mit != mem_map_.end()) set_memory_root_pin_locked(*mit->second);
+        if (dit != disk_.end()) set_disk_root_pin_locked(dit->second, key);
+        return true;
+    }
+
+    void maybe_auto_anchor_system_base_locked(const std::string& key, MemEntry& e) {
+        if (!cfg_.prompt_anchors || e.pinned || e.root_pinned || e.anchor) return;
+        if (is_system_base_snapshot(*e.snap)) set_memory_anchor_locked(e);
+        (void)key;
+    }
+
+    void maybe_auto_anchor_system_base_disk_locked(const std::string& key, DiskEntry& e) {
+        if (!cfg_.prompt_anchors || e.pinned || e.root_pinned || e.anchor) return;
+        if (is_system_base_disk(e)) set_disk_anchor_locked(e, key);
+    }
+
+    bool verify_preloaded_meta_locked(const slab_snapshot_cache_detail::PreloadedPayloadMeta& meta) const {
+        if (meta.checks.empty() || meta.info.key_hex.size() != 64) return false;
+        if (meta.checks[0].node.key_hex != meta.info.key_hex) return false;
+        for (const auto& chk : meta.checks) {
+            auto dit = disk_.find(chk.node.key_hex);
+            if (dit == disk_.end()) return false;
+            const auto cur = node_desc_locked(dit->first, dit->second);
+            if (!slab_snapshot_cache_detail::delta_node_metadata_equal(cur, chk.node)) return false;
+            std::string why;
+            if (!slab_snapshot_cache_detail::verify_file_identity_and_header(
+                    chk.node.path, chk.ident, chk.header, &why)) {
+                return false;
+            }
+        }
+        const DiskEntry& de = disk_.at(meta.info.key_hex);
+        if (de.filename != meta.info.filename || de.file_bytes != meta.info.file_bytes ||
+            de.layout != meta.info.layout || de.origin != meta.info.origin ||
+            de.prefill_split != meta.info.prefill_split || de.pinned_base != meta.info.pinned_base ||
+            de.parent_key != meta.info.parent_key || de.chain_depth != meta.info.chain_depth ||
+            de.shared_full_blocks != meta.info.shared_full_blocks ||
+            de.tokens != meta.info.tokens ||
+            !slab_snapshot_cache_detail::snapshot_images_equal(de.images, meta.info.images) ||
+            !(de.geom == meta.info.geom)) {
+            return false;
+        }
+        return true;
+    }
+
+    // Verifies a preloaded RAM entry against the current disk file identity + header and catalog
+    // metadata. On success the immutable payload becomes a regular RAM entry; on mismatch the
+    // stale entry is dropped so the caller falls back to the strict disk loader (fail closed).
+    bool resolve_preloaded_memory_locked(std::list<MemEntry>::iterator it) {
+        if (!it->preload_meta) return true;
+        const auto meta = it->preload_meta;
+        if (!meta || !verify_preloaded_meta_locked(*meta)) {
+            remove_memory_entry_locked(it);
+            ++preload_stale_;
+            return false;
+        }
+        it->preload_meta.reset();
+        ++preload_promoted_;
+        return true;
     }
 
     template <typename Fn>
@@ -3003,19 +2496,101 @@ private:
         mem_lru_.erase(it);
     }
 
-    void evict_memory_locked() {
-        if (mem_lru_.empty()) return;
-        // Prefer the oldest unpinned entry; only evict the oldest pinned entry when all are pinned.
-        auto victim = mem_lru_.end();
-        for (auto it = mem_lru_.begin(); it != mem_lru_.end(); ++it) {
-            if (!it->pinned) victim = it; // list is MRU..LRU: last unpinned match is oldest
-        }
-        if (victim == mem_lru_.end()) victim = oldest_pinned_memory_locked();
-        if (victim == mem_lru_.end()) victim = std::prev(mem_lru_.end());
-        remove_memory_entry_locked(victim);
+    static int memory_entry_tier(const MemEntry& e) {
+        if (e.pinned) return 3;
+        if (e.root_pinned) return 2;
+        if (e.anchor) return 1;
+        return 0;
     }
 
-    bool insert_memory_locked(const std::string& key, const std::shared_ptr<Q4SlabSnapshot>& snap) {
+    void evict_memory_locked() {
+        if (mem_lru_.empty()) return;
+        // Protection tiers (lowest first): ordinary -> prompt/system anchor -> root pin ->
+        // system-map pin. With all retention policies disabled only tiers 0 and 3 exist, which is
+        // exactly the original unpinned-LRU / oldest-pin fallback.
+        for (int want_tier = 0; want_tier <= 3; ++want_tier) {
+            std::vector<std::list<MemEntry>::iterator> cand;
+            if (want_tier == 0) {
+                for (auto it = mem_lru_.end(); it != mem_lru_.begin();) {
+                    --it;
+                    if (memory_entry_tier(*it) == 0) cand.push_back(it);
+                }
+            } else {
+                for (auto it = mem_lru_.begin(); it != mem_lru_.end(); ++it) {
+                    if (memory_entry_tier(*it) == want_tier) cand.push_back(it);
+                }
+            }
+            if (cand.empty()) continue;
+            if (want_tier == 0 && cfg_.prompt_anchors && cfg_.prompt_neighbor_eviction) {
+                const auto nearest_distance = [&](std::list<MemEntry>::iterator it) {
+                    long long best = std::numeric_limits<long long>::max();
+                    const long long pos = static_cast<long long>(it->snap->tokens.size());
+                    for (const auto& other : mem_lru_) {
+                        if (&other == &*it) continue;
+                        long long d = pos - static_cast<long long>(other.snap->tokens.size());
+                        if (d < 0) d = -d;
+                        if (d < best) best = d;
+                    }
+                    return best;
+                };
+                std::sort(cand.begin(), cand.end(),
+                          [&](std::list<MemEntry>::iterator a, std::list<MemEntry>::iterator b) {
+                              const long long da = nearest_distance(a);
+                              const long long db = nearest_distance(b);
+                              if (da != db) return da < db;
+                              if (a->snap->tokens.size() != b->snap->tokens.size()) {
+                                  return a->snap->tokens.size() > b->snap->tokens.size();
+                              }
+                              return a->key_hex < b->key_hex;
+                          });
+            } else if (want_tier == 1) {
+                std::sort(cand.begin(), cand.end(),
+                          [](std::list<MemEntry>::iterator a, std::list<MemEntry>::iterator b) {
+                              if (a->anchor_tick != b->anchor_tick) return a->anchor_tick < b->anchor_tick;
+                              return a->key_hex < b->key_hex;
+                          });
+            } else if (want_tier == 2) {
+                std::sort(cand.begin(), cand.end(),
+                          [](std::list<MemEntry>::iterator a, std::list<MemEntry>::iterator b) {
+                              if (a->root_pin_tick != b->root_pin_tick) return a->root_pin_tick < b->root_pin_tick;
+                              return a->key_hex < b->key_hex;
+                          });
+            } else if (want_tier == 3) {
+                std::sort(cand.begin(), cand.end(),
+                          [](std::list<MemEntry>::iterator a, std::list<MemEntry>::iterator b) {
+                              if (a->pinned_tick != b->pinned_tick) return a->pinned_tick < b->pinned_tick;
+                              return a->key_hex < b->key_hex;
+                          });
+            }
+            if (want_tier == 0 && cfg_.second_chance) {
+                size_t unprotected = 0;
+                for (auto it : cand) if (!it->second_chance) ++unprotected;
+                if (unprotected > 0) {
+                    auto victim = mem_lru_.end();
+                    for (auto it : cand) {
+                        if (it->second_chance) {
+                            it->second_chance = false;
+                            touch_memory_locked(it); // spend the one bit, move to newest
+                            continue;
+                        }
+                        victim = it;
+                        break;
+                    }
+                    if (victim != mem_lru_.end()) {
+                        remove_memory_entry_locked(victim);
+                        return;
+                    }
+                }
+            }
+            remove_memory_entry_locked(cand.front());
+            return;
+        }
+        remove_memory_entry_locked(std::prev(mem_lru_.end()));
+    }
+
+    bool insert_memory_locked(
+            const std::string& key, const std::shared_ptr<Q4SlabSnapshot>& snap,
+            std::shared_ptr<slab_snapshot_cache_detail::PreloadedPayloadMeta> preload_meta = nullptr) {
         if (cfg_.max_entries <= 0) return false;
         const size_t non_cow = q4_slab_snapshot_cache_non_cow_bytes(*snap);
         if (non_cow > cfg_.max_bytes) return false;
@@ -3047,14 +2622,28 @@ private:
             }
         }
         account_add_locked(*snap);
-        MemEntry entry{key, snap, false, 0};
+        MemEntry entry;
+        entry.key_hex = key;
+        entry.snap = snap;
         if (want_pin) {
             entry.pinned = true;
             entry.pinned_tick = ++pin_tick_counter_;
             ++pinned_count_;
         }
         mem_lru_.push_front(std::move(entry));
-        mem_map_[key] = mem_lru_.begin();
+        auto inserted = mem_lru_.begin();
+        mem_map_[key] = inserted;
+        auto dit = cfg_.dir.empty() ? disk_.end() : disk_.find(key);
+        if (dit != disk_.end()) {
+            if (cfg_.second_chance && dit->second.second_chance) inserted->second_chance = true;
+            if (cfg_.multi_root_pins && dit->second.root_pinned) {
+                set_memory_root_pin_locked(*inserted);
+            } else if (cfg_.prompt_anchors && dit->second.anchor) {
+                set_memory_anchor_locked(*inserted);
+            }
+        }
+        if (preload_meta) inserted->preload_meta = std::move(preload_meta);
+        maybe_auto_anchor_system_base_locked(key, *inserted);
         return true;
     }
 
@@ -3220,7 +2809,7 @@ private:
             std::string key;
             std::string filename;
             slab_snapshot_cache_detail::DiskMeta meta;
-            std::filesystem::file_time_type mtime{};
+            slab_snapshot_cache_detail::Q4SlabFileIdentity ident;
         };
         std::vector<Scanned> scanned;
         const std::filesystem::directory_iterator end;
@@ -3269,20 +2858,11 @@ private:
                 }
             }
             const std::string path = slab_snapshot_cache_detail::disk_path(cfg_.dir, name);
-            std::error_code stat_ec;
-            const std::filesystem::file_status st = it->status(stat_ec);
-            if (stat_ec) {
-                throw std::runtime_error("Fail-closed: slab snapshot cache cannot stat '" + path +
-                                         "': " + stat_ec.message());
-            }
-            if (!std::filesystem::is_regular_file(st)) {
-                throw std::runtime_error("Fail-closed: slab snapshot cache entry is not a regular file: '" + path + "'");
-            }
-            std::error_code mtime_ec;
-            const std::filesystem::file_time_type mtime = it->last_write_time(mtime_ec);
-            if (mtime_ec) {
-                throw std::runtime_error("Fail-closed: slab snapshot cache cannot stat '" + path +
-                                         "': " + mtime_ec.message());
+            std::string ident_why;
+            slab_snapshot_cache_detail::Q4SlabFileIdentity ident;
+            if (!slab_snapshot_cache_detail::stat_regular_file_identity(path, &ident, &ident_why)) {
+                throw std::runtime_error("Fail-closed: slab snapshot cache entry is not a regular file: '" +
+                                         path + "' (" + ident_why + ")");
             }
             Scanned sc;
             sc.key = key;
@@ -3294,7 +2874,11 @@ private:
                                  : (ends_q4svd
                                         ? slab_snapshot_cache_detail::read_disk_vision_delta_meta(path, key)
                                         : slab_snapshot_cache_detail::read_disk_delta_meta(path, key)));
-            sc.mtime = mtime;
+            if (ident.size != sc.meta.file_bytes) {
+                throw std::runtime_error("Fail-closed: slab snapshot cache file identity/header size mismatch in '" +
+                                         path + "'");
+            }
+            sc.ident = ident;
             scanned.push_back(std::move(sc));
         }
         if (scan_ec) {
@@ -3302,7 +2886,7 @@ private:
                                      "': " + scan_ec.message());
         }
         std::sort(scanned.begin(), scanned.end(), [](const Scanned& a, const Scanned& b) {
-            if (a.mtime != b.mtime) return a.mtime < b.mtime;
+            if (a.ident.mtime_ns != b.ident.mtime_ns) return a.ident.mtime_ns < b.ident.mtime_ns;
             return a.key < b.key;
         });
         for (auto& sc : scanned) {
@@ -3311,6 +2895,7 @@ private:
                                          sc.key + " ('" + sc.filename + "')");
             }
             DiskEntry de;
+            de.ident = sc.ident;
             de.filename = sc.filename;
             de.tokens = std::move(sc.meta.tokens);
             de.images = std::move(sc.meta.images);
@@ -3405,6 +2990,14 @@ private:
             oldest->second.pinned_tick = 0;
             --disk_pinned_count_;
         }
+        if (cfg_.prompt_anchors) {
+            for (const auto& sc : scanned) {
+                auto it = disk_.find(sc.key);
+                if (it != disk_.end()) {
+                    maybe_auto_anchor_system_base_disk_locked(it->first, it->second);
+                }
+            }
+        }
         enforce_disk_budget_locked();
     }
 
@@ -3436,8 +3029,16 @@ private:
         job.protects_parent = true;
     }
 
+    static int disk_entry_tier(const DiskEntry& e) {
+        if (e.pinned) return 3;
+        if (e.root_pinned) return 2;
+        if (e.anchor) return 1;
+        return 0;
+    }
+
     std::unordered_map<std::string, DiskEntry>::iterator
     disk_evict_victim_locked(const std::string* exclude_key) {
+        using It = std::unordered_map<std::string, DiskEntry>::iterator;
         auto skipped = [&](const std::string& key, const DiskEntry& e) {
             if (exclude_key && key == *exclude_key) return true;
             if (is_protected_locked(key)) return true;
@@ -3445,21 +3046,87 @@ private:
             if (e.children != 0) return true; // protect non-leaf parents from direct eviction
             return false;
         };
-        auto victim = disk_.end();
-        // Leaf-first: unpinned leaves, oldest LRU first.
-        for (auto it = disk_.begin(); it != disk_.end(); ++it) {
-            if (skipped(it->first, it->second)) continue;
-            if (it->second.pinned) continue;
-            if (victim == disk_.end() || it->second.last_used < victim->second.last_used) victim = it;
+        // Leaf-first with the same deterministic protection tiers as RAM: ordinary -> anchor ->
+        // root pin -> system-map pin. Disabled policies leave only tiers 0 and 3, preserving the
+        // legacy unpinned-LRU then oldest-pinned fallback.
+        for (int want_tier = 0; want_tier <= 3; ++want_tier) {
+            std::vector<It> cand;
+            for (auto it = disk_.begin(); it != disk_.end(); ++it) {
+                if (skipped(it->first, it->second)) continue;
+                if (disk_entry_tier(it->second) != want_tier) continue;
+                cand.push_back(it);
+            }
+            if (cand.empty()) continue;
+            if (want_tier == 0 && cfg_.prompt_anchors && cfg_.prompt_neighbor_eviction) {
+                const auto nearest_distance = [&](It it) {
+                    long long best = std::numeric_limits<long long>::max();
+                    const long long pos = static_cast<long long>(it->second.tokens.size());
+                    for (const auto& kv : disk_) {
+                        if (kv.first == it->first) continue;
+                        long long d = pos - static_cast<long long>(kv.second.tokens.size());
+                        if (d < 0) d = -d;
+                        if (d < best) best = d;
+                    }
+                    return best;
+                };
+                std::sort(cand.begin(), cand.end(), [&](It a, It b) {
+                    const long long da = nearest_distance(a);
+                    const long long db = nearest_distance(b);
+                    if (da != db) return da < db;
+                    if (a->second.tokens.size() != b->second.tokens.size()) {
+                        return a->second.tokens.size() > b->second.tokens.size();
+                    }
+                    return a->first < b->first;
+                });
+            } else if (want_tier == 0) {
+                std::sort(cand.begin(), cand.end(), [](It a, It b) {
+                    if (a->second.last_used != b->second.last_used) {
+                        return a->second.last_used < b->second.last_used;
+                    }
+                    return a->first < b->first;
+                });
+            } else if (want_tier == 1) {
+                std::sort(cand.begin(), cand.end(), [](It a, It b) {
+                    if (a->second.anchor_tick != b->second.anchor_tick) {
+                        return a->second.anchor_tick < b->second.anchor_tick;
+                    }
+                    return a->first < b->first;
+                });
+            } else if (want_tier == 2) {
+                std::sort(cand.begin(), cand.end(), [](It a, It b) {
+                    if (a->second.root_pin_tick != b->second.root_pin_tick) {
+                        return a->second.root_pin_tick < b->second.root_pin_tick;
+                    }
+                    return a->first < b->first;
+                });
+            } else {
+                std::sort(cand.begin(), cand.end(), [](It a, It b) {
+                    if (a->second.pinned_tick != b->second.pinned_tick) {
+                        return a->second.pinned_tick < b->second.pinned_tick;
+                    }
+                    return a->first < b->first;
+                });
+            }
+            if (want_tier == 0 && cfg_.second_chance) {
+                size_t unprotected = 0;
+                for (auto it : cand) if (!it->second.second_chance) ++unprotected;
+                if (unprotected > 0) {
+                    auto victim = disk_.end();
+                    for (auto it : cand) {
+                        if (it->second.second_chance) {
+                            it->second.second_chance = false;
+                            it->second.last_used = ++tick_;
+                            continue;
+                        }
+                        victim = it;
+                        break;
+                    }
+                    if (victim != disk_.end()) return victim;
+                }
+            }
+            return cand.front();
         }
-        if (victim != disk_.end()) return victim;
-        // All-pinned fallback (P1 semantics): oldest pinned leaf.
-        for (auto it = disk_.begin(); it != disk_.end(); ++it) {
-            if (skipped(it->first, it->second)) continue;
-            if (!it->second.pinned) continue;
-            if (victim == disk_.end() || it->second.pinned_tick < victim->second.pinned_tick) victim = it;
-        }
-        return victim;
+        return disk_.end();
     }
 
     void enforce_disk_budget_locked() {
@@ -3594,7 +3261,20 @@ private:
         }
         slab_snapshot_cache_detail::validate_layout_and_images(job.layout, snap.pinned_base, snap.images,
                                                                 job.key_hex);
+        const std::string written_path = slab_snapshot_cache_detail::disk_path(cfg_.dir, job.filename);
+        std::string ident_why;
+        slab_snapshot_cache_detail::Q4SlabFileIdentity written_ident;
+        if (!slab_snapshot_cache_detail::stat_regular_file_identity(
+                written_path, &written_ident, &ident_why)) {
+            throw std::runtime_error("Fail-closed: slab snapshot cache cannot stat written entry '" +
+                                     written_path + "': " + ident_why);
+        }
+        if (written_ident.size != static_cast<uint64_t>(job.file_bytes)) {
+            throw std::runtime_error(
+                "Fail-closed: slab snapshot cache written entry size mismatch for '" + written_path + "'");
+        }
         DiskEntry de;
+        de.ident = written_ident;
         de.filename = job.filename;
         de.tokens = snap.tokens;
         de.images = snap.images;
@@ -3642,6 +3322,12 @@ private:
         }
         disk_bytes_ += job.file_bytes;
         disk_[job.key_hex] = std::move(de);
+        {
+            auto inserted = disk_.find(job.key_hex);
+            if (inserted != disk_.end()) {
+                maybe_auto_anchor_system_base_disk_locked(inserted->first, inserted->second);
+            }
+        }
         if (job.layout == slab_snapshot_cache_detail::DiskLayout::Delta) {
             ++delta_disk_writes_;
         } else if (job.layout == slab_snapshot_cache_detail::DiskLayout::VisionDelta) {
@@ -4052,7 +3738,7 @@ private:
             int fd = -1;
             ~FdGuard() { if (fd >= 0) ::close(fd); }
         } g;
-        g.fd = ::open(path.c_str(), O_RDONLY);
+        g.fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
         if (g.fd < 0) {
             throw std::runtime_error("Fail-closed: cannot open snapshot file '" + path + "': " +
                                      std::strerror(errno));
@@ -4099,7 +3785,7 @@ private:
             }
             std::shared_ptr<Q4SlabSnapshot> parent_snap;
             auto mit = mem_map_.find(pkey);
-            if (mit != mem_map_.end()) {
+            if (mit != mem_map_.end() && resolve_preloaded_memory_locked(mit->second)) {
                 parent_snap = mit->second->snap;
                 if (!parent_snap || parent_snap->images.empty() ||
                     !slab_snapshot_cache_detail::snapshot_images_equal(parent_snap->images, pe.images) ||
@@ -4151,7 +3837,7 @@ private:
         }
         std::shared_ptr<Q4SlabSnapshot> parent_snap;
         auto mit = mem_map_.find(pkey);
-        if (mit != mem_map_.end()) {
+        if (mit != mem_map_.end() && resolve_preloaded_memory_locked(mit->second)) {
             parent_snap = mit->second->snap;
             if (!parent_snap || !parent_snap->images.empty() || parent_snap->tokens != pe.tokens ||
                 parent_snap->origin != pe.origin || parent_snap->prefill_split != pe.prefill_split ||
@@ -4206,7 +3892,7 @@ private:
         p.chain_depth = de.chain_depth;
         p.geom = de.geom;
         const std::string path = slab_snapshot_cache_detail::disk_path(cfg_.dir, de.filename);
-        p.fd_ = ::open(path.c_str(), O_RDONLY);
+        p.fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
         if (p.fd_ < 0) {
             throw std::runtime_error("Fail-closed: cannot open snapshot file '" + path + "': " + std::strerror(errno));
         }
@@ -4253,7 +3939,218 @@ private:
         }
         insert_memory_locked(st.info.key_hex, snap);
         note_system_map_hit_locked(*snap);
+        note_restored_locked(st.info.key_hex);
         return snap;
+    }
+
+    slab_snapshot_cache_detail::DiskLoadInfo disk_info_from_entry_locked(
+            const std::string& key, const DiskEntry& e) const {
+        slab_snapshot_cache_detail::DiskLoadInfo info;
+        info.key_hex = key;
+        info.filename = e.filename;
+        info.tokens = e.tokens;
+        info.images = e.images;
+        info.origin = e.origin;
+        info.prefill_split = e.prefill_split;
+        info.pinned_base = e.pinned_base;
+        info.file_bytes = e.file_bytes;
+        info.layout = e.layout;
+        info.parent_key = e.parent_key;
+        info.parent_token_count = e.parent_token_count;
+        info.parent_origin = e.parent_origin;
+        info.parent_prefill_split = e.parent_prefill_split;
+        info.parent_pinned_base = e.parent_pinned_base;
+        info.shared_full_blocks = e.shared_full_blocks;
+        info.chain_depth = e.chain_depth;
+        info.geom = e.geom;
+        return info;
+    }
+
+    bool make_preload_job_locked(const std::string& key, const DiskEntry& e,
+                                 slab_snapshot_cache_detail::PreloadJob* job, size_t* cost) const {
+        if (job == nullptr || cost == nullptr) return false;
+        *job = slab_snapshot_cache_detail::PreloadJob{};
+        job->info = disk_info_from_entry_locked(key, e);
+        job->path = slab_snapshot_cache_detail::disk_path(cfg_.dir, e.filename);
+        size_t total = static_cast<size_t>(e.file_bytes);
+        auto push_node = [&](const std::string& node_key, const DiskEntry& de) {
+            auto node = node_desc_locked(node_key, de);
+            if (node.path.empty() || de.ident.size == 0) return false;
+            slab_snapshot_cache_detail::PreloadChainNode c;
+            c.node = std::move(node);
+            c.node.fd = -1;
+            c.ident = de.ident;
+            job->chain.push_back(std::move(c));
+            return true;
+        };
+        if (!push_node(key, e)) return false;
+        if (slab_snapshot_cache_detail::disk_layout_is_delta(e.layout)) {
+            const bool vision_delta =
+                e.layout == slab_snapshot_cache_detail::DiskLayout::VisionDelta;
+            std::unordered_set<std::string> seen;
+            seen.insert(key);
+            const std::vector<int32_t>* child_tokens = &e.tokens;
+            while (slab_snapshot_cache_detail::disk_layout_is_delta(job->chain.back().node.layout)) {
+                if (job->chain.size() > static_cast<size_t>(kQ4SlabCacheDeltaMaxDepthLimit) + 1) {
+                    return false;
+                }
+                const auto& child_node = job->chain.back().node;
+                if (vision_delta) {
+                    if (child_node.layout != slab_snapshot_cache_detail::DiskLayout::VisionDelta) {
+                        return false;
+                    }
+                } else if (child_node.layout != slab_snapshot_cache_detail::DiskLayout::Delta) {
+                    return false;
+                }
+                if (child_node.chain_depth == 0 ||
+                    child_node.chain_depth > static_cast<uint32_t>(cfg_.delta_max_depth)) {
+                    return false;
+                }
+                const std::string pkey = child_node.parent_key;
+                if (pkey.empty() || !seen.insert(pkey).second) return false;
+                auto pit = disk_.find(pkey);
+                if (pit == disk_.end()) return false;
+                const DiskEntry& pe = pit->second;
+                if (pe.chain_depth > static_cast<uint32_t>(cfg_.delta_max_depth)) return false;
+                const auto pnode = node_desc_locked(pkey, pe);
+                try {
+                    if (vision_delta) {
+                        slab_snapshot_cache_detail::validate_vision_delta_parent_link_fields(
+                            child_node, pnode, job->path);
+                    } else {
+                        slab_snapshot_cache_detail::validate_delta_parent_link_fields(
+                            child_node, pnode, job->path);
+                    }
+                } catch (const std::exception&) {
+                    return false;
+                }
+                if (!slab_snapshot_cache_detail::tokens_strict_prefix(pe.tokens, *child_tokens)) {
+                    return false;
+                }
+                total = slab_snapshot_cache_detail::checked_add(total,
+                                                                 static_cast<size_t>(pe.file_bytes),
+                                                                 "preload chain");
+                if (!push_node(pkey, pe)) return false;
+                child_tokens = &pe.tokens;
+            }
+            const auto expected_root = vision_delta
+                                           ? slab_snapshot_cache_detail::DiskLayout::Vision
+                                           : slab_snapshot_cache_detail::DiskLayout::Full;
+            if (job->chain.back().node.layout != expected_root) return false;
+        } else if (e.layout != slab_snapshot_cache_detail::DiskLayout::Full &&
+                   e.layout != slab_snapshot_cache_detail::DiskLayout::Vision) {
+            return false;
+        }
+        *cost = total;
+        return true;
+    }
+
+    void preload_worker_loop(std::shared_ptr<PreloadQueue> q,
+                             std::function<void()> hook,
+                             std::shared_ptr<slab_snapshot_cache_detail::CacheAliveToken> alive) {
+        for (;;) {
+            if (!alive || !alive->alive.load(std::memory_order_acquire)) break;
+            size_t idx = 0;
+            {
+                std::lock_guard<std::mutex> lk(q->mu);
+                if (q->next >= q->jobs.size()) break;
+                idx = q->next++;
+            }
+            const auto& job = q->jobs[idx];
+            try {
+                if (hook) hook();
+                if (!alive || !alive->alive.load(std::memory_order_acquire)) {
+                    preload_done_.fetch_add(1);
+                    continue;
+                }
+                auto res = slab_snapshot_cache_detail::load_preloaded_from_disk(job);
+                if (!alive || !alive->alive.load(std::memory_order_acquire)) {
+                    preload_done_.fetch_add(1);
+                    continue;
+                }
+                auto meta = std::make_shared<slab_snapshot_cache_detail::PreloadedPayloadMeta>();
+                meta->info = job.info;
+                meta->checks = std::move(res.checks);
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    ++preload_loaded_;
+                    if (alive && alive->alive.load(std::memory_order_acquire) &&
+                        mem_map_.find(job.info.key_hex) == mem_map_.end() &&
+                        verify_preloaded_meta_locked(*meta)) {
+                        if (insert_memory_locked(job.info.key_hex, res.snap, meta)) {
+                            ++preload_adopted_;
+                        } else {
+                            ++preload_skipped_;
+                        }
+                    } else {
+                        ++preload_skipped_;
+                    }
+                }
+            } catch (const std::exception&) {
+                if (alive && alive->alive.load(std::memory_order_acquire)) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    ++preload_rejected_;
+                }
+            }
+            preload_done_.fetch_add(1);
+        }
+    }
+
+    void start_preload() {
+        struct Cand {
+            std::string key;
+            int64_t mtime_ns = 0;
+            size_t cost = 0;
+            slab_snapshot_cache_detail::PreloadJob job;
+        };
+        std::vector<Cand> cands;
+        auto q = std::make_shared<PreloadQueue>();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& kv : disk_) {
+                ++preload_scanned_;
+                Cand c;
+                c.key = kv.first;
+                c.mtime_ns = kv.second.ident.mtime_ns;
+                if (!make_preload_job_locked(kv.first, kv.second, &c.job, &c.cost)) {
+                    ++preload_skipped_;
+                    continue;
+                }
+                cands.push_back(std::move(c));
+            }
+            std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+                if (a.mtime_ns != b.mtime_ns) return a.mtime_ns > b.mtime_ns;
+                return a.key < b.key;
+            });
+            const size_t preload_work_budget =
+                std::min(cfg_.preload_max_bytes, cfg_.max_bytes);
+            const int preload_work_entries =
+                std::min(cfg_.preload_max_entries, cfg_.max_entries);
+            size_t used = 0;
+            for (auto& c : cands) {
+                const size_t remaining =
+                    preload_work_budget > used ? preload_work_budget - used : 0;
+                if (static_cast<int>(q->jobs.size()) >= preload_work_entries ||
+                    c.cost > remaining) {
+                    ++preload_skipped_;
+                    continue;
+                }
+                used += c.cost;
+                q->jobs.push_back(std::move(c.job));
+            }
+            preload_planned_.store(q->jobs.size());
+            preload_done_.store(0);
+            preload_queue_ = q;
+        }
+        if (q->jobs.empty()) return;
+        const int threads =
+            std::max(1, std::min(cfg_.preload_threads, static_cast<int>(q->jobs.size())));
+        auto hook = cfg_.preload_test_hook;
+        auto alive = alive_;
+        for (int i = 0; i < threads; ++i) {
+            preload_workers_.emplace_back(
+                [this, q, hook, alive]() { preload_worker_loop(q, hook, alive); });
+        }
     }
 
     void start_worker() {
