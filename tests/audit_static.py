@@ -2032,6 +2032,16 @@ def check_host_cache_centralized():
             "host cache/temp/shm creation outside src/xe_host_cache.hpp or tools/xe_host_cache.py:\n  "
             + "\n  ".join(bad[:40])
         )
+    # The kernel Docker stage copies only kernels/ plus this helper. Without the
+    # COPY and the dockerignore allowlist, BUILD_KERNELS=local fails before ocloc.
+    build_all = open(os.path.join(ROOT, "kernels", "build_all.sh"), encoding="utf-8", errors="replace").read()
+    if "xe_host_cache" in build_all:
+        df_txt = open(os.path.join(ROOT, "Dockerfile"), encoding="utf-8", errors="replace").read()
+        ignore_txt = open(os.path.join(ROOT, ".dockerignore"), encoding="utf-8", errors="replace").read()
+        if "COPY tools/xe_host_cache.py" not in df_txt:
+            raise AssertionError("Dockerfile kernels stage must COPY tools/xe_host_cache.py")
+        if "!tools/xe_host_cache.py" not in ignore_txt:
+            raise AssertionError(".dockerignore must re-include tools/xe_host_cache.py for the kernel build")
     print(f"[PASS] Host cache centralization gate ({scanned} files, {len(allow)} allowlisted)")
 
 
