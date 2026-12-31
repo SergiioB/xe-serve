@@ -2,6 +2,32 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "pr:668",
+      "source": "pr",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "perf(kernels): strength-reduce ring-slot modulo in 9 decode attention kernels",
+      "branch": "perf/deepseek-v41-flash-igc-zeinfo-optimizer",
+      "pr": 668,
+      "url": "https://github.com/SergiioB/xe-serve/pull/668",
+      "sha": "d4247aa27e61ad05a6d011c088c23dd5da0fa5fa",
+      "areas": [
+        "kernels/hy41_ops.cl",
+        "kernels/inkling2_ops.cl",
+        "kernels/muse_glimmer_ops.cl",
+        "kernels/qwen4_kv_int4.cl",
+        "kernels/qwen4_kv_manifold.cl",
+        "kernels/qwen4_ops.cl",
+        "kernels/xe2_ops.cl",
+        "tools/analyze_ze_info_fleet.py"
+      ],
+      "commits": 0,
+      "note": "PR #668 synchronize",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-31T12:21:56Z",
+      "expires_at": "2026-12-31T12:23:56Z"
+    },
+    {
       "key": "pr:669",
       "source": "pr",
       "agent": "@SergiioB",
