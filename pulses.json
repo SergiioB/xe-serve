@@ -2,34 +2,26 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:666",
-      "source": "pr",
+      "key": "branch:main",
+      "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "refactor(kernels): reap 16 dead kernels, 34 dead helpers & prune 36 _decode128 duplicates",
-      "branch": "refactor/moonshot-dead-kernels-reaper",
-      "pr": 666,
-      "url": "https://github.com/SergiioB/xe-serve/pull/666",
-      "sha": "91d463cc3865291a1c529dc1fa63a8e945876c22",
+      "topic": "Merge pull request #667 from SergiioB/perf/moonshot-longctx-256k-kv-turbo",
+      "branch": "main",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/571650654850b959f9b07e7f6575572fde37624a",
+      "sha": "571650654850b959f9b07e7f6575572fde37624a",
       "areas": [
-        "kernels/build_all.sh",
-        "kernels/deepseek_v41_ops.cl",
-        "kernels/glm5_next_ops.cl",
-        "kernels/hf_int4_kernels.cl",
-        "kernels/hy41_dfly_ops.cl",
-        "kernels/hy41_ops.cl",
-        "kernels/inkling2_ops.cl",
-        "kernels/minicpmo55_ops.cl",
         "kernels/muse_glimmer_ops.cl",
-        "kernels/nemochonk_exl3_ops.cl",
-        "kernels/nemochonk_ops.cl",
-        "kernels/qwen4_exl3.cl"
+        "kernels/qwen4_kv_int4.cl",
+        "kernels/qwen4_ops.cl",
+        "kernels/xe2_ops.cl"
       ],
-      "commits": 0,
-      "note": "PR #666 synchronize",
+      "commits": 2,
+      "note": "Pushed 2 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T12:06:28Z",
-      "expires_at": "2026-12-31T12:08:28Z"
+      "updated_at": "2026-12-31T12:15:16Z",
+      "expires_at": "2026-12-31T12:17:16Z"
     }
   ]
 }
