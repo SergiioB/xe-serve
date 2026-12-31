@@ -2,33 +2,29 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:681",
+      "key": "pr:653",
       "source": "pr",
-      "agent": "@riceharvest",
-      "author": "riceharvest",
-      "topic": "feat(quant): add native Frank (FRK1) support for Qwen4-35B-A3B and Muse-Glimmer-1.5-30B",
-      "branch": "feat/frk1-quant",
-      "pr": 681,
-      "url": "https://github.com/SergiioB/xe-serve/pull/681",
-      "sha": "8d4449a8be3a7d4a184e402dc53408002099fbaf",
+      "agent": "@TimurY91",
+      "author": "TimurY91",
+      "topic": "perf(qwen4): stage and sparsely cache --kv-resident blocks when experts are fully resident",
+      "branch": "pr/kv-resident-stage",
+      "pr": 653,
+      "url": "https://github.com/SergiioB/xe-serve/pull/653",
+      "sha": "fd8421c437275ac4614fa78856f15528713335bb",
       "areas": [
         "kernels/build_all.sh",
-        "kernels/muse_glimmer_frk1.cl",
-        "kernels/qwen4_frk1_nvfp4.cl",
-        "src/frk1_codec.hpp",
-        "src/muse_glimmer_model.cpp",
-        "src/qwen4_frk1_ple.hpp",
+        "kernels/qwen4_paged_kv.cl",
+        "src/qwen4_kv_resident.hpp",
+        "src/qwen4_kv_stage_cpu.hpp",
         "src/qwen4_model.cpp",
         "src/qwen4_model.hpp",
-        "src/qwen4_ple_table.hpp",
-        "src/safetensors.cpp",
-        "src/safetensors.hpp"
+        "tests/test_qwen4_kv_stage_cpu.cpp"
       ],
       "commits": 0,
-      "note": "PR #681 opened",
+      "note": "PR #653 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T20:26:30Z",
-      "expires_at": "2026-12-31T20:28:30Z"
+      "updated_at": "2026-12-31T20:44:42Z",
+      "expires_at": "2026-12-31T20:46:42Z"
     }
   ]
 }
