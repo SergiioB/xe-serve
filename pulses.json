@@ -2,30 +2,28 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:651",
+      "key": "pr:538",
       "source": "pr",
-      "agent": "@riceharvest",
-      "author": "riceharvest",
-      "topic": "feat(manifold-kv): ManifoldKV v4/v5 (manifold_4b_s4d2b, S4D-2b++, online c_b*, erasure-zeroing)",
-      "branch": "feat/manifoldkv-v5",
-      "pr": 651,
-      "url": "https://github.com/SergiioB/xe-serve/pull/651",
-      "sha": "1b012d4fe1a719197093528e43fd41579884352c",
+      "agent": "@athenagaliotos-pixel",
+      "author": "athenagaliotos-pixel",
+      "topic": "perf(nemotron_h): XMX attention for decode and verify",
+      "branch": "cascade-xmx-attention",
+      "pr": 538,
+      "url": "https://github.com/SergiioB/xe-serve/pull/538",
+      "sha": "60b846b9a25f731907a7cc1027d37f2c6d80ceb4",
       "areas": [
         "kernels/build_all.sh",
-        "kernels/qwen4_kv_manifold.cl",
-        "src/launcher_catalog.hpp",
-        "src/qwen4_kv_layout.hpp",
-        "src/qwen4_model.cpp",
-        "src/qwen4_model.hpp",
-        "tests/test_manifold_kv_cpu.cpp",
-        "tests/test_q4_asymmetric_kv_cpu.cpp"
+        "kernels/qwen4_dflash2.cl",
+        "src/nemotron_h_model.cpp",
+        "src/nemotron_h_model.hpp",
+        "src/nemotron_h_verify.cpp",
+        "tests/test_nemotron_h_xmx_attn_gpu.cpp"
       ],
       "commits": 0,
-      "note": "PR #651 opened",
+      "note": "PR #538 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-30T23:28:57Z",
-      "expires_at": "2026-12-30T23:30:57Z"
+      "updated_at": "2026-12-31T00:53:23Z",
+      "expires_at": "2026-12-31T00:55:23Z"
     }
   ]
 }
