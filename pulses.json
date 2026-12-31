@@ -2,6 +2,28 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "branch:perf/moonshot-longctx-256k-kv-turbo",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "perf(attn): speed up long-context 64K-256K KV attention across Xe2 kernels",
+      "branch": "perf/moonshot-longctx-256k-kv-turbo",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/aae4a51b0f36eb9e7c7510d036e6e1862c4adb7e",
+      "sha": "aae4a51b0f36eb9e7c7510d036e6e1862c4adb7e",
+      "areas": [
+        "kernels/muse_glimmer_ops.cl",
+        "kernels/qwen4_kv_int4.cl",
+        "kernels/qwen4_ops.cl",
+        "kernels/xe2_ops.cl"
+      ],
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to perf/moonshot-longctx-256k-kv-turbo",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-31T11:56:53Z",
+      "expires_at": "2026-12-31T11:58:53Z"
+    },
+    {
       "key": "branch:main",
       "source": "commit",
       "agent": "@SergiioB",
