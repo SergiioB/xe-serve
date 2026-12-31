@@ -2,26 +2,24 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:main",
-      "source": "commit",
+      "key": "pr:655",
+      "source": "pr",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "Merge pull request #654 from Lucasmind/fix/qwen4-int8-serial-verify-parity",
-      "branch": "main",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/aa88ac1c6938060651de48740fe871488cb9039d",
-      "sha": "aa88ac1c6938060651de48740fe871488cb9039d",
+      "topic": "feat(realtime): enable XE_SERVE_REALTIME on Linux CI, Docker, and release bundles",
+      "branch": "feat/enable-linux-realtime-builds",
+      "pr": 655,
+      "url": "https://github.com/SergiioB/xe-serve/pull/655",
+      "sha": "9e44092b2c737e43915eaa87004a2d1b8d02ad1d",
       "areas": [
-        "src/qwen4_model.cpp",
-        "src/qwen4_model.hpp",
-        "src/xe_core/xq_int8_attn.hpp",
-        "tests/test_3plane_int8_attn_cpu.cpp"
+        ".github/workflows/ci.yml",
+        ".github/workflows/release-bundle.yml"
       ],
-      "commits": 2,
-      "note": "Pushed 2 commit(s) to main",
+      "commits": 0,
+      "note": "PR #655 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T07:05:58Z",
-      "expires_at": "2026-12-31T07:07:58Z"
+      "updated_at": "2026-12-31T07:12:31Z",
+      "expires_at": "2026-12-31T07:14:31Z"
     }
   ]
 }
