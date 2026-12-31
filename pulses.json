@@ -2,25 +2,34 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:675",
+      "key": "pr:676",
       "source": "pr",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "Fix NemoChonk EXL3 pack cache leaving ~23 GiB host shared memory after exit",
-      "branch": "cursor/nemochonk-exl3-pack-cache-shm-9360",
-      "pr": 675,
-      "url": "https://github.com/SergiioB/xe-serve/pull/675",
-      "sha": "95d36e4c384aef3ca0e19cab277ea4c9b8d11f5a",
+      "topic": "Centralize host cache and shared-memory creation and gate tmpfs leaks",
+      "branch": "cursor/host-cache-leak-gate-9360",
+      "pr": 676,
+      "url": "https://github.com/SergiioB/xe-serve/pull/676",
+      "sha": "8f906a6383c51e47e0b7d3d53e2f3ca33491f851",
       "areas": [
+        "kernels/build_all.sh",
+        "src/addons.hpp",
+        "src/l0_runtime.cpp",
         "src/nemochonk_exl3_pack_cache.hpp",
-        "src/nemochonk_model.cpp",
-        "tests/test_nemochonk_exl3_pack_cache_cpu.cpp"
+        "src/nvme_host_blob_store.hpp",
+        "src/platform_process.hpp",
+        "src/qwen4_model.cpp",
+        "src/qwen4_nvme_prefix_cache.hpp",
+        "src/update_check.hpp",
+        "src/vision_sidecar.cpp",
+        "src/xe_host_cache.hpp",
+        "tests/ratchet_baseline.json"
       ],
       "commits": 0,
-      "note": "PR #675 opened",
+      "note": "PR #676 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T17:52:58Z",
-      "expires_at": "2026-12-31T17:54:58Z"
+      "updated_at": "2026-12-31T18:00:55Z",
+      "expires_at": "2026-12-31T18:02:55Z"
     }
   ]
 }
