@@ -2,24 +2,34 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:main",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "Merge pull request #655 from SergiioB/feat/enable-linux-realtime-builds",
-      "branch": "main",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/d071af4730ad5add36a3a84db2d00871ee24aca8",
-      "sha": "d071af4730ad5add36a3a84db2d00871ee24aca8",
+      "key": "pr:166",
+      "source": "pr",
+      "agent": "@eSlider",
+      "author": "eSlider",
+      "topic": "feat(dg2): experimental Xe-HPG / Arc A770M support with native SG8 DPAS and prefill optimizations",
+      "branch": "dg2",
+      "pr": 166,
+      "url": "https://github.com/SergiioB/xe-serve/pull/166",
+      "sha": "63d0b90ca0121ed481f0df502c93f6d808656043",
       "areas": [
-        ".github/workflows/ci.yml",
-        ".github/workflows/release-bundle.yml"
+        "kernels/build_all.sh",
+        "kernels/dg2_dpas.h",
+        "kernels/dg2_hc_sg8.h",
+        "kernels/dg2_hf_dpas_sg8.h",
+        "kernels/dg2_lmh_sg8.h",
+        "kernels/dg2_moe_rowset_sg8.h",
+        "kernels/dg2_moe_xebit3_decode.h",
+        "kernels/dg2_qsa_gdn_sg8.h",
+        "kernels/dg2_sg8_ops.h",
+        "kernels/exl3_dense_prefill_l2.cl",
+        "kernels/hf_int4_kernels.cl",
+        "kernels/qwen4_dflash2.cl"
       ],
-      "commits": 2,
-      "note": "Pushed 2 commit(s) to main",
+      "commits": 0,
+      "note": "PR #166 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T07:24:29Z",
-      "expires_at": "2026-12-31T07:26:29Z"
+      "updated_at": "2026-12-31T07:53:28Z",
+      "expires_at": "2026-12-31T07:55:28Z"
     }
   ]
 }
