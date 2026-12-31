@@ -2,30 +2,24 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:main",
-      "source": "commit",
+      "key": "pr:656",
+      "source": "pr",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "Merge pull request #651 from riceharvest/feat/manifoldkv-v5",
-      "branch": "main",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/92196afc47862a95e62e6c56549eee8bd565b8de",
-      "sha": "92196afc47862a95e62e6c56549eee8bd565b8de",
+      "topic": "fix(glm5): fall back to quantization_config.bits when avg_bits is absent (#555)",
+      "branch": "fix/glm5-exl3-bits-fallback",
+      "pr": 656,
+      "url": "https://github.com/SergiioB/xe-serve/pull/656",
+      "sha": "c83e0b2093ffd49bc90afab023846596c9edf6cd",
       "areas": [
-        "kernels/build_all.sh",
-        "kernels/qwen4_kv_manifold.cl",
-        "src/launcher_catalog.hpp",
-        "src/qwen4_kv_layout.hpp",
-        "src/qwen4_model.cpp",
-        "src/qwen4_model.hpp",
-        "tests/test_manifold_kv_cpu.cpp",
-        "tests/test_q4_asymmetric_kv_cpu.cpp"
+        "src/glm5_next_model.cpp",
+        "tests/test_glm53_cpu.cpp"
       ],
-      "commits": 4,
-      "note": "Pushed 4 commit(s) to main",
+      "commits": 0,
+      "note": "PR #656 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T08:44:54Z",
-      "expires_at": "2026-12-31T08:46:54Z"
+      "updated_at": "2026-12-31T08:47:56Z",
+      "expires_at": "2026-12-31T08:49:56Z"
     }
   ]
 }
