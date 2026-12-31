@@ -4,24 +4,23 @@
     {
       "key": "branch:main",
       "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "router: expose model-scoped probes without activating a worker (#671)",
+      "agent": "@cursor[bot]",
+      "author": "cursor[bot]",
+      "topic": "fix: warn and disable optional tmpfs caches instead of aborting serve (#678)",
       "branch": "main",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/bb9b4431a086f32c9141f9c6273d063faafb41ba",
-      "sha": "bb9b4431a086f32c9141f9c6273d063faafb41ba",
+      "url": "https://github.com/SergiioB/xe-serve/commit/5c75c81d846900e746499f5e95b9f353f4ef8a90",
+      "sha": "5c75c81d846900e746499f5e95b9f353f4ef8a90",
       "areas": [
-        "src/router_server.cpp",
-        "src/router_server.hpp",
-        "tests/test_router_cpu.cpp",
-        "docs/ROUTER.md"
+        "src/qwen4_model.cpp",
+        "src/xe_host_cache.hpp",
+        "tests/test_xe_host_cache_cpu.cpp"
       ],
       "commits": 1,
       "note": "Pushed 1 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T19:08:18Z",
-      "expires_at": "2026-12-31T19:10:18Z"
+      "updated_at": "2026-12-31T19:09:48Z",
+      "expires_at": "2026-12-31T19:11:48Z"
     }
   ]
 }
