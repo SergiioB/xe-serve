@@ -2,15 +2,15 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:670",
-      "source": "pr",
-      "agent": "@Danmoreng",
-      "author": "Danmoreng",
-      "topic": "fix(router): read inference and controller keys from the environment",
-      "branch": "feat/router-api-keys",
-      "pr": 670,
-      "url": "https://github.com/SergiioB/xe-serve/pull/670",
-      "sha": "d984243416bbda4776043014d1768a59c6634e9e",
+      "key": "branch:main",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "router: read inference and controller keys from the environment (#670)",
+      "branch": "main",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/c6518927bb2cf4e0b672c0e2ea6483f87e105003",
+      "sha": "c6518927bb2cf4e0b672c0e2ea6483f87e105003",
       "areas": [
         "src/api_key.hpp",
         "src/env_num.hpp",
@@ -23,11 +23,11 @@
         "tests/test_secret_argv_mask.py",
         "docs/ROUTER.md"
       ],
-      "commits": 0,
-      "note": "PR #670 synchronize",
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T19:31:14Z",
-      "expires_at": "2026-12-31T19:33:14Z"
+      "updated_at": "2026-12-31T19:39:10Z",
+      "expires_at": "2026-12-31T19:41:10Z"
     }
   ]
 }
