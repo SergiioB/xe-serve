@@ -6,20 +6,21 @@
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "fix(muse): stop serve abort on unset XE_RAM_NGRAM_PERSIST (#659)",
+      "topic": "fix(qwen4): refuse a tool call the model gives up for another one (#657)",
       "branch": "main",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/cf7c23f931d10dbcd957b7bb50f015e7366dc177",
-      "sha": "cf7c23f931d10dbcd957b7bb50f015e7366dc177",
+      "url": "https://github.com/SergiioB/xe-serve/commit/c22b16e1d08aab5e4cea4330358274438b36e2de",
+      "sha": "c22b16e1d08aab5e4cea4330358274438b36e2de",
       "areas": [
-        "src/env_num.hpp",
-        "tests/test_env_num_cpu.cpp"
+        "src/http_server.cpp",
+        "tests/test_anthropic_tool_stream_cpu.cpp",
+        "tests/test_tool_call_abandoned_cpu.cpp"
       ],
       "commits": 1,
       "note": "Pushed 1 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T10:28:46Z",
-      "expires_at": "2026-12-31T10:30:46Z"
+      "updated_at": "2026-12-31T10:34:56Z",
+      "expires_at": "2026-12-31T10:36:56Z"
     }
   ]
 }
