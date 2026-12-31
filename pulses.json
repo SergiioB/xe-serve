@@ -2,15 +2,15 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:166",
+      "key": "pr:185",
       "source": "pr",
       "agent": "@eSlider",
       "author": "eSlider",
-      "topic": "feat(dg2): experimental Xe-HPG / Arc A770M support with native SG8 DPAS and prefill optimizations",
-      "branch": "dg2",
-      "pr": 166,
-      "url": "https://github.com/SergiioB/xe-serve/pull/166",
-      "sha": "138d5aeba6691008018668630184c3aae73e3a95",
+      "topic": "feat(qwen4): decode-only cold-KV slab for long-context decode (131K/200K prototype)",
+      "branch": "feat/qwen4-slab-131k",
+      "pr": 185,
+      "url": "https://github.com/SergiioB/xe-serve/pull/185",
+      "sha": "73991e5aaa966703f72dc83ebb7ea275bcd377d2",
       "areas": [
         "kernels/build_all.sh",
         "kernels/dg2_dpas.h",
@@ -26,10 +26,10 @@
         "kernels/qwen4_dflash2.cl"
       ],
       "commits": 0,
-      "note": "PR #166 ready_for_review",
+      "note": "PR #185 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T12:58:57Z",
-      "expires_at": "2026-12-31T13:00:57Z"
+      "updated_at": "2026-12-31T13:06:01Z",
+      "expires_at": "2026-12-31T13:08:01Z"
     }
   ]
 }
