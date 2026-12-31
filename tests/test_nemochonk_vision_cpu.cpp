@@ -277,7 +277,7 @@ void check_vision_policy() {
 // Two scheduler turns interleaved at a split image, using a one-image LRU to force eviction.
 void check_vision_turns() {
     using namespace xe2;
-    using Image = RequestMedia;
+    using Media = RequestMedia;
     struct Encoder {
         NcVisionConfig cfg;
         explicit Encoder(size_t budget = 8) : cache(budget) { cfg.text_dim = 1; }
@@ -304,11 +304,11 @@ void check_vision_turns() {
         void clear_embed_overrides() { active.clear(); }
     } pipe;
     using Request = ncv::VisionRequest<Span>;
-    static_assert(!std::is_constructible_v<Request, const std::vector<int>&, std::vector<Image>&&,
+    static_assert(!std::is_constructible_v<Request, const std::vector<int>&, std::vector<Media>&&,
                                            Encoder*, ncv::ImagePrefixIds&>);
     ncv::ImagePrefixIds ids;
     const std::vector<int> prompt{1, 10, 10, 12, 10, 10, 13, 4};
-    const std::vector<Image> red{{{11}, 4, 4, 4}}, blue{{{41}, 4, 4, 4}}, none;
+    const std::vector<Media> red{{Media::Kind::Image, {11}, 4, 4, 4}}, blue{{Media::Kind::Image, {41}, 4, 4, 4}}, none;
     Request a(prompt, red, &enc, ids), b(prompt, blue, &enc, ids), text(prompt, none, &enc, ids);
     check(enc.calls == 0 && a.key(prompt) != b.key(prompt), "image-aware slot choice before encoding");
     check(text.key(prompt) == prompt, "text-only request keeps raw token IDs");
@@ -320,7 +320,7 @@ void check_vision_turns() {
     Encoder cli;
     cli.cols = 4;
     cli.rows = 3;
-    std::vector<Image> input(1);
+    std::vector<Media> input(1);
     auto& img = input.front();
     img.bytes = {51};
     const int cols = ncv::request_grid(100, 75, cli.cfg, img.grid_h, img.grid_w, img.num_tokens);
@@ -333,7 +333,7 @@ void check_vision_turns() {
         return 0;
     });
     check(cli.calls == 1 && pipe.active.empty(), "CLI image consumed once");
-    const std::vector<Image> merged{{img.bytes, cli.rows, cli.cols, img.num_tokens}};
+    const std::vector<Media> merged{{Media::Kind::Image, img.bytes, cli.rows, cli.cols, img.num_tokens}};
     check(throws([&] { Request invalid(layout, merged, &cli, ids); }), "reject merged dimensions as patch grid");
 
     a.prefill(pipe, 0, 3, ok, [&] {
@@ -393,7 +393,7 @@ void check_vision_turns() {
     check(throws([&] {
         aborted.prefill(pipe, 0, 8, ok, []() -> int { throw std::runtime_error("prefill error"); });
     }) && pipe.active.empty(), "prefill exception clears overrides");
-    const std::vector<Image> malformed{{{11}, 4, 4, 3}};
+    const std::vector<Media> malformed{{Media::Kind::Image, {11}, 4, 4, 3}};
     check(throws([&] { Request invalid(prompt, malformed, &enc, ids); }), "reject invalid image token reservation");
 
     // The pipeline clips a whole-row span to the active segment. Test both sides of
@@ -427,7 +427,7 @@ void check_vision_turns() {
 
     auto both = prompt;
     both.insert(both.end(), prompt.begin(), prompt.end());
-    const std::vector<Image> duplicate(2, red.front());
+    const std::vector<Media> duplicate(2, red.front());
     Request twice(both, duplicate, &uncached, ids);
     check(twice.key(both)[1] == twice.key(both)[9], "repeated image uses the same prefix ID");
     const int prior = uncached.calls;
@@ -441,7 +441,7 @@ void check_vision_turns() {
     check(uncached.calls == prior + 2, "repeated uncached images retain independent owners across handoffs");
 
     // Dropping the request between two images must not install partial overrides.
-    const std::vector<Image> pair{red.front(), blue.front()};
+    const std::vector<Media> pair{red.front(), blue.front()};
     Request multi(both, pair, &enc, ids);
     const int started = enc.calls;
     int checks = 0;

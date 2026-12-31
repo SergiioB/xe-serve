@@ -104,7 +104,7 @@ Outcome run(const Tokenizer& tok, const HttpServerConfig& cfg, const std::string
         i = j;
     }
     std::vector<std::pair<int, int>> grids;
-    for (const auto& img : p.greq.images) {
+    for (const auto& img : p.greq.media) {
         o.image_pads.push_back(img.num_tokens);
         grids.emplace_back(img.grid_h, img.grid_w);
     }
@@ -139,7 +139,7 @@ void test_nemochonk_chat(const Tokenizer& tok) {
         if (!ok) return;
         const auto& ids = p.greq.prompt_ids;
         std::vector<int> actual;
-        for (const auto& img : p.greq.images) actual.push_back(img.num_tokens);
+        for (const auto& img : p.greq.media) actual.push_back(img.num_tokens);
         check(actual == image_tokens &&
                   std::search(ids.begin(), ids.end(), expected.begin(), expected.end()) != ids.end() &&
                   std::ranges::count(ids, 13) == std::ssize(image_tokens),
@@ -175,7 +175,7 @@ void test_nemochonk_response(const Tokenizer& tok) {
     if (!ok) return;
     const auto& ids = p.greq.prompt_ids;
     const std::vector<int> expected{7, 10, 10, 10, 12, 10, 10, 10, 13, 1, 8};
-    check(p.greq.images.size() == 1 && p.greq.images[0].num_tokens == 6 &&
+    check(p.greq.media.size() == 1 && p.greq.media[0].num_tokens == 6 &&
               std::search(ids.begin(), ids.end(), expected.begin(), expected.end()) != ids.end(),
           "NemoChonk tool image precedes text within tool delimiters");
 }
