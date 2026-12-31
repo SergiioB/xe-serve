@@ -2,6 +2,36 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "pr:666",
+      "source": "pr",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "refactor(kernels): reap 16 dead kernels, 34 dead helpers & prune 36 _decode128 duplicates",
+      "branch": "refactor/moonshot-dead-kernels-reaper",
+      "pr": 666,
+      "url": "https://github.com/SergiioB/xe-serve/pull/666",
+      "sha": "1da3144d499da2ee32ed6b42d31167162e7ae43e",
+      "areas": [
+        "kernels/build_all.sh",
+        "kernels/deepseek_v41_ops.cl",
+        "kernels/glm5_next_ops.cl",
+        "kernels/hf_int4_kernels.cl",
+        "kernels/hy41_dfly_ops.cl",
+        "kernels/hy41_ops.cl",
+        "kernels/inkling2_ops.cl",
+        "kernels/minicpmo55_ops.cl",
+        "kernels/muse_glimmer_ops.cl",
+        "kernels/nemochonk_exl3_ops.cl",
+        "kernels/nemochonk_ops.cl",
+        "kernels/qwen4_exl3.cl"
+      ],
+      "commits": 0,
+      "note": "PR #666 opened",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-31T11:51:07Z",
+      "expires_at": "2026-12-31T11:53:07Z"
+    },
+    {
       "key": "pr:664",
       "source": "pr",
       "agent": "@SergiioB",
