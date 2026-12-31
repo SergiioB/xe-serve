@@ -2,34 +2,34 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:648",
+      "key": "pr:531",
       "source": "pr",
-      "agent": "@tuhochi",
-      "author": "tuhochi",
-      "topic": "fix(serving): enforce declared tool names and reject orphan controls across native tool formats",
-      "branch": "fix/nemochonk-orphan-args",
-      "pr": 648,
-      "url": "https://github.com/SergiioB/xe-serve/pull/648",
-      "sha": "137cfc627c9abbd2ef1f1144ebff67e7d487093a",
+      "agent": "@TheApsik",
+      "author": "TheApsik",
+      "topic": "feat(muse) Video support for Muse Glimmer 1.5",
+      "branch": "video-support",
+      "pr": 531,
+      "url": "https://github.com/SergiioB/xe-serve/pull/531",
+      "sha": "32ef9f848fe3faf46846c78806dc25a8edb132b4",
       "areas": [
+        "src/dense_batch_scheduler.hpp",
         "src/http_server.cpp",
         "src/http_server.hpp",
-        "src/mistral_tool_constraint.hpp",
-        "src/nemochonk_model.cpp",
-        "src/nemochonk_slot_rows.hpp",
-        "src/sampler.hpp",
-        "src/sampling_params.hpp",
-        "src/structured_output.cpp",
-        "src/structured_output.hpp",
-        "tests/test_glm53_tools_cpu.cpp",
-        "tests/test_http_boundary_cpu.cpp",
-        "tests/test_inspect_and_templates.cpp"
+        "src/muse_batch.hpp",
+        "src/muse_batch_vision.hpp",
+        "src/muse_glimmer_video.hpp",
+        "src/muse_glimmer_video_ffmpeg.cpp",
+        "src/muse_glimmer_video_stub.cpp",
+        "src/muse_glimmer_vision.cpp",
+        "src/muse_glimmer_vision.hpp",
+        "src/muse_glimmer_vision_cpu.hpp",
+        "src/nemochonk_vision_cpu.hpp"
       ],
       "commits": 0,
-      "note": "PR #648 synchronize",
+      "note": "PR #531 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T10:42:48Z",
-      "expires_at": "2026-12-31T10:44:48Z"
+      "updated_at": "2026-12-31T11:14:21Z",
+      "expires_at": "2026-12-31T11:16:21Z"
     }
   ]
 }
