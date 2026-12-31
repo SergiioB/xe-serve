@@ -116,6 +116,7 @@ public:
     void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
                                     int split_len = 0, std::vector<Qwen4ImageKey> images = {}, int mtp_next_token = -1);
     void flush_async_prefix_entry(bool wait = true);
+    void cancel_async_prefix_entry() noexcept;
     void sync_prefix_cache_for_lookup(Q4PrefixCache&, const std::vector<int>&, bool, bool, int,
                                       std::span<const Qwen4ImageKey>, GdnStateDtype) {}
     void init_slot_pool(int max_slots);
@@ -187,7 +188,8 @@ public:
     bool can_layer_major_prefill() const { return false; }
     void set_next_prefill_hint(const int*, int, int, int) {}
     int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false,
-                                    const std::function<bool()>& = nullptr, bool = false) { return 0; }
+                                    const std::function<bool()>& = nullptr, bool = false,
+                                    const std::function<bool(int)>& = {}) { return 0; }
     void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false, int verify_row = 0);
     void commit_verify_batch(const Qwen4Engine::CommitSlot*, int, bool = false) {
         throw std::runtime_error("Fail-closed: batched commit_verify_batch is not supported with --ep 2");
@@ -209,6 +211,18 @@ public:
     }
     void read_all_logits(float* dst, int rows) { ranks_[0]->read_all_logits(dst, rows); }
     void read_logits_row(int row, float* dst) { ranks_[0]->read_logits_row(row, dst); }
+    bool zero_wait_device_ready() const noexcept {
+        return !ranks_.empty() && ranks_[0] && ranks_[0]->d_logits_ != nullptr &&
+               ranks_[0]->vocab_local_ == cfg_.vocab_size;
+    }
+    L0Runtime& zero_wait_l0() { return ranks_[0]->l0_; }
+    ze_module_handle_t zero_wait_mod_ops() const { return ranks_[0]->mod_ops_; }
+    ze_module_handle_t zero_wait_mod_ops_128() const { return ranks_[0]->mod_ops_128_; }
+    const void* zero_wait_device_logits(int rows) const noexcept {
+        if (!zero_wait_device_ready() || rows < 1 || rows > max_decode_batch_) return nullptr;
+        if (last_was_mtp_ && ranks_[0]->mtp_draft_vocab() != cfg_.vocab_size) return nullptr;
+        return ranks_[0]->d_logits_;
+    }
 
 private:
     struct PendingGroupSnap {

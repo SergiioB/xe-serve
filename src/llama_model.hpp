@@ -6,6 +6,7 @@
 #include "exl3_dense_prefill.hpp"
 #include "l0_runtime.hpp"
 #include "llama_prefix_cache.hpp"
+#include "nvme_host_blob_store.hpp"
 #include "qwen4_exl3.hpp"
 #include "safetensors.hpp"
 #include "sampler.hpp"
@@ -279,6 +280,7 @@ public:
     void* d_slot_ids_ = nullptr;
     int* h_slot_ids_ = nullptr;
     std::unique_ptr<LlamaPrefixCache> t2_cache_;
+    std::shared_ptr<NvmeHostBlobStore> t2_nvme_;
     bool verify_w4a8_ = false;
     void* d_topk_part_val_ = nullptr;
     void* d_topk_part_idx_ = nullptr;
@@ -294,9 +296,15 @@ public:
     float* h_mass_ = nullptr;
     int num_lm_wg_ = 0;
 
+    struct XeFitqState;
+    std::unique_ptr<XeFitqState> xefitq_;
+
     LlamaDenseEngine(L0Runtime& l0, const std::string& kernel_dir,
                      const std::string& model_dir, int max_seq = 32768,
                      bool kv_int8 = false, int num_slots = 1);
+    ~LlamaDenseEngine();
+
+    bool is_xefitq() const noexcept { return xefitq_ != nullptr; }
 
     void forward_batch(const int* tok_ids, const int* positions, int M,
                        int* out_next_tokens, bool compute_lm_head = true,
@@ -335,6 +343,8 @@ public:
     LlamaT2Hit restore_t2_prefix(const std::vector<int>& prompt, int min_len, int slot = 0);
     bool capture_t2_prefix(const std::vector<int>& tokens, int slot = 0);
     bool t2_prefix_cache_enabled() const noexcept { return t2_cache_ != nullptr; }
+    LlamaPrefixCache* t2_cache() { return t2_cache_.get(); }
+    void attach_t2_nvme(std::shared_ptr<NvmeHostBlobStore> store) { t2_nvme_ = std::move(store); }
     size_t t2_prefix_cache_bytes() const noexcept { return t2_cache_ ? t2_cache_->resident_bytes() : 0; }
     const LlamaT2Stats* t2_prefix_cache_stats() const noexcept { return t2_cache_ ? &t2_cache_->stats() : nullptr; }
 

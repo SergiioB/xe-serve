@@ -32,6 +32,13 @@ struct ChatContentPart {
     int image_cols = 0;       // for Kind::Image: merged tokens per row (grid_w / 2); NemoChonk emits [IMG_BREAK] per row
 };
 
+struct ChatAssistantBlock {
+    enum class Kind { Thinking, Text, ToolCall };
+    Kind kind = Kind::Text;
+    std::string text;       // Thinking/Text: exact block text
+    int tool_index = -1;    // ToolCall: index into ChatMessage::tool_calls
+};
+
 struct ChatMessage {
     std::string role;
     std::string content;
@@ -40,6 +47,10 @@ struct ChatMessage {
     std::vector<ChatToolCall> tool_calls = {}; // assistant turns only
     std::vector<ChatContentPart> parts = {};   // optional multimodal content parts (text + image placeholders)
     std::string name = {};                     // optional tool name (muse_glimmer tool turns)
+    // Assistant content blocks in chronological order (Anthropic Messages / rich clients). When
+    // non-empty, templates that preserve block order render these instead of collapsing reasoning,
+    // text and tool calls into the legacy three fields.
+    std::vector<ChatAssistantBlock> blocks = {};
 };
 
 struct ReasoningDelta {
@@ -84,6 +95,8 @@ inline std::string canonical_model_family(const std::string& model_type) {
     if (model_type == "glm5_next_text") return "glm5_next";
     if (model_type == "mistral5" || model_type == "mistral_large5" || model_type == "nemochonk_text") return "nemochonk";
     if (model_type == "muse_glimmer" || model_type == "muse_glimmer_text") return "muse_glimmer";
+    if (model_type == "hy_v4_flash" || model_type == "hy_v4_flash_text") return "hy_v4_flash";
+    if (model_type == "minicpmo" || model_type == "minicpmo55") return "minicpmo";
     return model_type;
 }
 
@@ -190,6 +203,15 @@ public:
         is_o11y_flash_ = v;
         if (v) o11y_template_unknown_sha256_.clear();
     }
+    // Qwen3.8-Flash-Next (qwen4_exp) chat_template.jinja that the C++ renderer reproduces.
+    static constexpr const char* kQwen38FlashNextChatTemplateSha256 =
+        "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041";
+    bool is_qwen38_flash_template() const { return is_qwen38_flash_; }
+    const std::string& qwen38_template_unknown_sha256() const { return qwen38_template_unknown_sha256_; }
+    void set_qwen38_flash_template(bool v) {
+        is_qwen38_flash_ = v;
+        if (v) qwen38_template_unknown_sha256_.clear();
+    }
 
     // Message roles a request may carry. Anything else is refused by the HTTP layer before it can
     // reach a template: the role name is spliced into control-token scaffolding.
@@ -277,12 +299,17 @@ public:
         // Tool requests: this token (the <tool_call> special token) also ends an open reasoning block,
         // and is passed on as content so the tool-call parser sees it. -1 (default) = only end_tag().
         void set_tool_call_token(int32_t id) { tool_call_id_ = id; }
-        ReasoningDelta push(int32_t id, const std::string& decoded_piece);
+        // The id of the real close token. It always ends the reasoning block; a text-spelling of
+        // the end tag directly after a backtick is a quote inside the reasoning and does not.
+        void set_end_tag_token(int32_t id) { end_tag_id_ = id; }
+        ReasoningDelta push(int32_t id, const std::string& decoded_piece, int token_units = 1);
         ReasoningDelta finish();
         size_t buffered_bytes() const { return hold_.size(); }
+        // O(1) incremental count of generated reasoning tokens (excluding control tags and discarded empty blocks).
+        int reasoning_tokens() const { return reasoning_tokens_; }
     private:
-        ReasoningDelta push_gemma4(int32_t id, const std::string& decoded_piece);
-        ReasoningDelta push_muse_glimmer(int32_t id, const std::string& decoded_piece);
+        ReasoningDelta push_gemma4(int32_t id, const std::string& decoded_piece, int token_units);
+        ReasoningDelta push_muse_glimmer(int32_t id, const std::string& decoded_piece, int token_units);
         enum class MuseState { Header, BodySelf, BodyContent };
         std::string family_;
         bool in_thinking_ = false;
@@ -291,7 +318,13 @@ public:
         bool hold_block_ = false; // prompt closed reasoning: emit a model-opened block only once it closes
         MuseState muse_state_ = MuseState::Header;
         int32_t tool_call_id_ = -1;
+        int32_t end_tag_id_ = -1;
+        // Last character flushed into the reasoning: a quote right before a held partial tag has
+        // already left hold_, so the quote guard must still see it when the tag completes at 0.
+        char last_out_ = 0;
         bool ended_by_tool_call_ = false;
+        int reasoning_tokens_ = 0;
+        int held_reasoning_tokens_ = 0;
         std::string hold_;
         std::string end_tag_;
         std::string start_tag_;
@@ -320,6 +353,8 @@ private:
     bool can_split_before_metaspace_ = false;
     bool is_o11y_flash_ = false;
     std::string o11y_template_unknown_sha256_;
+    bool is_qwen38_flash_ = false;
+    std::string qwen38_template_unknown_sha256_;
     int32_t bos_id_ = -1;
 
     std::vector<std::string> id_to_token_;

@@ -7,6 +7,7 @@
 #include "host_profile.hpp"
 #include "prefill_abort_gate.hpp"
 #include "ts_mbu.hpp"
+#include "xe_core/zero_wait_policy.hpp"
 #include <level_zero/ze_api.h>
 #include <array>
 #include <atomic>
@@ -48,6 +49,11 @@ struct MoeCacheOptions {
     double host_share = 1.0;      // fraction of --moe-host-gb that host_gb is (--pp splits it by routed bytes)
     bool kv_lend = false;         // --moe-kv-lend: borrow unmapped unified-KV pages for extra expert slots (Qwen4)
     std::string hot_profile;      // --moe-hot-profile <path>: persistent hot-expert ranking (XEH1); empty = off
+};
+
+// Thrown by check_vram_budget(): the allocation was refused before it reached the driver.
+struct VramBudgetError : std::runtime_error {
+    using std::runtime_error::runtime_error;
 };
 
 class L0Runtime {
@@ -112,19 +118,70 @@ public:
     UncompressedPolicy uncompressed_policy_ = UncompressedPolicy::Peer;
     bool has_compression_hints_ext_ = false;
 
+    enum class EventScope : uint8_t {
+        DeviceOnly  = 0, // GPU-only event pool (flags=0, DEVICE scope): zero host coherence traffic
+        HostVisible = 1, // Single-device host-visible event pool for host spin/wait
+        CrossDevice = 2, // Multi-device host+device scope for P2P/TP/PP cross-GPU sync
+    };
+    struct EventPoolHandle {
+        ze_event_pool_handle_t pool = nullptr;
+        std::vector<ze_event_handle_t> events;
+        EventScope scope = EventScope::DeviceOnly;
+        bool valid() const noexcept { return pool != nullptr && !events.empty(); }
+        ze_event_handle_t at(size_t i) const { return events.at(i); }
+    };
+    enum class BcsLane : uint8_t {
+        Auto            = 0, // Routes H2D->BCS0, D2H->BCS1 when dual BCS exists, else BCS0, else CCS fallback
+        Bcs0            = 1,
+        Bcs1            = 2,
+        ComputeFallback = 3,
+    };
+
     ze_command_list_handle_t copy_cl_   = nullptr; // immediate list on the copy-only queue group (BCS0)
     ze_command_list_handle_t copy_cl2_  = nullptr; // optional second immediate list on BCS1 (full-duplex link copy)
-    ze_command_queue_handle_t copy_queue_ = nullptr; // regular queue on the copy-only queue group (BCS replay)
+    ze_command_queue_handle_t copy_queue_  = nullptr; // regular queue on BCS0 (recorded BCS replay)
+    ze_command_queue_handle_t copy_queue2_ = nullptr; // optional regular queue on BCS1 (recorded BCS replay)
     uint32_t                 copy_ord_  = UINT32_MAX;
+    uint32_t                 copy_idx_  = 0;
+    uint32_t                 copy_ord2_ = UINT32_MAX;
+    uint32_t                 copy_idx2_ = 0;
     bool                     bcs_replay_submitted_ = false;
     std::vector<ze_command_list_handle_t> recorded_bcs_cls_;
     ze_event_pool_handle_t   copy_pool_ = nullptr;
+    std::vector<ze_event_pool_handle_t> extra_copy_pools_; // overflow pools when init_copy_engine grows
     std::vector<ze_event_handle_t> copy_events_;   // host-visible events shared by the compute (CCS) and copy (BCS) lists
     bool                     copy_probed_ = false;
     bool                     copy_pool_all_devices_ = false;
+    // Device-only (flags = 0, DEVICE scope) CCS<->BCS hand-off events: signalled, waited and reset only by
+    // the GPU (ccs_barrier_signal / bcs_wait / ccs_wait / ccs_reset_event / bcs_reset_event). The host never
+    // waits on or resets them; event_host_sync()/event_host_reset() fail closed if asked to.
+    std::vector<EventPoolHandle>   copy_gpu_pools_;
+    std::vector<ze_event_handle_t> copy_gpu_events_;
+    core::DeviceOnlyEventSet<ze_event_handle_t> device_only_events_;
+
+    // zeCommandListImmediateAppendCommandListsExp (ZE_experimental_immediate_command_list_append), resolved
+    // at init through zeDriverGetExtensionFunctionAddress. With XE_L0_IMM_APPEND=1 and the extension present,
+    // submit_recorded_batch() appends recorded graphs onto the in-order immediate list: one ordered stream,
+    // no drain_before_imm_append(), and sync_queue()/wait_submission() retire it with a list host sync.
+    using ImmAppendCommandListsFn = ze_result_t (*)(ze_command_list_handle_t, uint32_t, ze_command_list_handle_t*,
+                                                    ze_event_handle_t, uint32_t, ze_event_handle_t*);
+    ImmAppendCommandListsFn imm_append_fn_ = nullptr;
+    core::ImmAppendCaps imm_append_caps_{};
+    bool recorded_on_imm_ = false;
+
+    static constexpr size_t kQueueFences = 8;
+    std::array<ze_fence_handle_t, kQueueFences> queue_fences_{};
+    std::array<uint64_t, kQueueFences>          fence_seq_{};
+    bool                                        use_queue_fences_ = true;
+    std::array<ze_fence_handle_t, kQueueFences> copy_queue_fences_{};
+    std::array<uint64_t, kQueueFences>          copy_fence_seq_{};
+    uint64_t                                    copy_submit_seq_ = 0;
+    uint64_t                                    copy_synced_seq_ = 0;
+    bool                                        use_copy_queue_fences_ = false;
 
     std::vector<ze_module_handle_t> modules_;
     std::unordered_map<std::string, ze_kernel_handle_t> kernels_;
+    std::vector<ze_kernel_handle_t> cloned_kernels_;
     std::unordered_map<ze_kernel_handle_t, std::string> kernel_names_;
     struct KernelMemoryProps {
         uint32_t spill_mem_size = 0;
@@ -290,10 +347,17 @@ public:
     uint64_t ts_mask_ = UINT64_MAX;
     ze_event_pool_handle_t ts_pool_ = nullptr;
     std::vector<ze_event_handle_t> ts_events_;
-    std::vector<std::string> ts_launch_names_;
+    std::vector<ze_kernel_handle_t> ts_launch_kernels_;
     size_t ts_cursor_ = 0;
     double ts_mbu_gbps_ = 0;
     std::vector<TsMbuRange> ts_mbu_;
+    TsStepRuntimeSummary ts_runtime_snapshot_{};
+    TsStepRuntimeSummary runtime_summary_snapshot() const noexcept {
+        return TsStepRuntimeSummary{
+            rt_syncs_, rt_implicit_drains_, rt_launches_, rt_barriers_,
+            arg_cache_hits_, arg_cache_misses_, fast_dispatch_hits_,
+            rt_h2d_bytes_, rt_d2h_bytes_};
+    }
     bool ts_mbu_active() const { return ts_recording_ && ts_mbu_gbps_ > 0; }
     bool ts_mbu_decode(int rows) const { return rows == 1 && ts_mbu_gbps_ > 0 && ts_enabled_; }
     void ts_last_bf16(int rows, int layer, const char* name, int n, int k) {
@@ -342,16 +406,24 @@ public:
     void check_vram_budget(size_t extra_bytes, const char* what) const;
     ze_kernel_handle_t get_kernel(ze_module_handle_t mod, const std::string& name);
     ze_kernel_handle_t try_get_kernel(ze_module_handle_t mod, const std::string& name);
+    ze_kernel_handle_t clone_kernel(ze_module_handle_t mod, const std::string& name);
 
     void* alloc_device(size_t bytes, size_t align = 64);
+    // Stable M=1 KroQ H_128 FP32 dot scratch (never relocated after first alloc so graphs stay valid).
+    void* xefitq_h128_dots_ = nullptr;
+    size_t xefitq_h128_dots_bytes_ = 0;
+    void* ensure_xefitq_h128_dots(int n_rows);
     void* alloc_device_peer(size_t bytes, size_t align = 64); // peer-written: UNCOMPRESSED unless XE_UNCOMPRESSED=none
     void* alloc_host(size_t bytes, size_t align = 64);
     void* alloc_host_cached(size_t bytes, size_t align = 64);
     void* alloc_host_wc(size_t bytes, size_t align = 64);
+    void* alloc_host_uncached(size_t bytes, size_t align = 64); // doorbell/flag USM (ZE_HOST_MEM_ALLOC_FLAG_BIAS_UNCACHED)
     void free_host(void* ptr);
     void free_device(void* ptr, size_t bytes = 0); // returns a device allocation (and its bytes in alloc_device_bytes_) made by alloc_device*
     void* alloc_imported_host(size_t bytes);
     void  free_imported_host(void* ptr, size_t bytes = 0);
+    // Idle-time 64 B peer copy warmup: primes lazy P2P/IPC residency before first live TP/PP step.
+    bool warmup_peer_copy(L0Runtime& peer);
 
     // Dedicated copy engine (BCS, a copy-only queue group): an immediate list that runs host->device
     // copies beside the compute list (CCS). init_copy_engine() returns false when the device has no copy-only
@@ -367,6 +439,12 @@ public:
     bool has_copy_engine() const { return copy_cl_ != nullptr; }
     bool has_dual_copy_engine() const { return copy_cl_ != nullptr && copy_cl2_ != nullptr; }
     bool has_bcs_replay() const { return copy_queue_ != nullptr && copy_ord_ != UINT32_MAX; }
+    BcsLane select_bcs_lane(bool is_h2d, bool dual_requested = true) const noexcept;
+    ze_command_list_handle_t resolve_bcs_list(BcsLane lane, bool is_h2d) const noexcept;
+    void copy_bcs_routed(BcsLane lane, bool is_h2d, void* dst, const void* src, size_t bytes,
+                         ze_event_handle_t signal, uint32_t wait_count = 0, ze_event_handle_t* waits = nullptr);
+    void bcs_wait_lane(BcsLane lane, ze_event_handle_t ev);
+    void bcs_barrier_signal(BcsLane lane, ze_event_handle_t ev);
     ze_command_list_handle_t begin_record_bcs();
     void append_bcs_copy(ze_command_list_handle_t cl, void* dst, const void* src, size_t bytes,
                          ze_event_handle_t signal, uint32_t wait_count = 0, ze_event_handle_t* waits = nullptr);
@@ -374,6 +452,39 @@ public:
     void submit_recorded_bcs(ze_command_list_handle_t cl);
     void destroy_recorded_bcs(ze_command_list_handle_t cl);
     ze_event_handle_t copy_event(uint32_t i) const { return copy_events_.at(i); }
+    // Device-only CCS<->BCS hand-off bank (EventScope::DeviceOnly; XE_L0_HOST_VISIBLE_EVENTS=1 rolls it back to
+    // host-visible). Grows on demand; independent of init_copy_engine()'s host-visible copy_event(i) bank.
+    bool init_copy_gpu_events(uint32_t n_events);
+    size_t copy_gpu_event_count() const noexcept { return copy_gpu_events_.size(); }
+    ze_event_handle_t copy_gpu_event(uint32_t i) const { return copy_gpu_events_.at(i); }
+    // GPU-only hand-off event for slot `i`: fails closed if slot `i` was not initialized via init_copy_gpu_events().
+    ze_event_handle_t copy_handoff_event(uint32_t i) const {
+        if (!core::device_only_index_ok(i, copy_gpu_events_.size())) {
+            throw std::out_of_range("L0Runtime::copy_handoff_event index " + std::to_string(i) +
+                                    " out of range (initialized " + std::to_string(copy_gpu_events_.size()) + ")");
+        }
+        return copy_gpu_events_[i];
+    }
+    bool is_device_only_event(ze_event_handle_t ev) const noexcept { return device_only_events_.contains(ev); }
+    // Immediate-append (zeCommandListImmediateAppendCommandListsExp) capability and routing state.
+    bool imm_append_available() const noexcept { return core::imm_append_usable(imm_append_caps_); }
+    bool recorded_ordered_with_imm() const noexcept { return recorded_on_imm_; }
+    // Syncs the immediate list before a recorded replay only when replays run on a separate queue.
+    // With recorded_on_imm_, the in-order immediate list already orders the replay after prior work.
+    void sync_before_recorded_replay(bool& imm_dirty) {
+        if (core::needs_replay_host_sync(imm_dirty, recorded_on_imm_)) sync();
+        imm_dirty = false;
+    }
+    // Appends closed recorded lists onto the immediate list (ordered with every earlier immediate append).
+    // Falls back to submit_recorded_batch() when the extension is unavailable. Returns the submission number.
+    uint64_t append_recorded_to_imm(const ze_command_list_handle_t* cls, uint32_t count);
+    // Scoped event pool allocation (DeviceOnly uses flags=0 & DEVICE scope unless XE_L0_HOST_VISIBLE_EVENTS=1).
+    EventPoolHandle create_event_pool(uint32_t count, EventScope scope = EventScope::DeviceOnly);
+    void destroy_event_pool(EventPoolHandle& handle) noexcept;
+    void event_reset_on(ze_command_list_handle_t cl, ze_event_handle_t ev);
+    void ccs_reset_event(ze_event_handle_t ev);
+    void bcs_reset_event(ze_event_handle_t ev, BcsLane lane = BcsLane::Bcs0);
+    void ccs_signal_event(ze_event_handle_t ev);
     void event_host_reset(ze_event_handle_t ev);
     void event_host_sync(ze_event_handle_t ev);   // blocks the host until `ev` is signalled (it must already be queued to signal)
     // Low-latency bounded spin-poll using zeEventQueryStatus (checking the clock every 32 pauses) before yielding and blocking.
@@ -393,6 +504,7 @@ public:
     void destroy_host_event_pair(ze_event_pool_handle_t& pool, ze_event_handle_t& ev0, ze_event_handle_t& ev1) noexcept;
     void bcs_wait(ze_event_handle_t ev);
     void ccs_wait(ze_event_handle_t ev);
+    void ccs_wait_many(const ze_event_handle_t* evs, uint32_t count);
     void ccs_barrier_signal(ze_event_handle_t ev);
     void sync_bcs();
     // One more in-order immediate list on the copy-only queue group, for a thread of its own (null: no copy engine). The caller destroys it.
@@ -412,14 +524,16 @@ public:
     void end_record(ze_command_list_handle_t cl);
     void execute_recorded(ze_command_list_handle_t cl);
     void submit_recorded(ze_command_list_handle_t cl);
+    uint64_t submit_recorded_batch(const ze_command_list_handle_t* cls, uint32_t count);
+    uint64_t submit_recorded_async(ze_command_list_handle_t cl) { return submit_recorded_batch(&cl, 1u); }
     void sync_queue();
     void destroy_recorded(ze_command_list_handle_t cl);
 
-    // Replay-queue bookkeeping. submit_seq_ counts submit_recorded() calls and synced_seq_ is the count the
-    // last sync_queue() covered. A caller that leaves its last submission in flight on purpose (XE_ASYNC_COMMIT)
-    // marks it deferred and keeps the returned number; before it rewrites a pinned host buffer that submission
-    // reads, it calls wait_submission() with that number. While deferred work is pending, every append to the
-    // immediate list first drains the replay queue: the two queues are not ordered against each other.
+    // Replay-queue bookkeeping. submit_seq_ counts submit_recorded*() calls and synced_seq_ is the count the
+    // last sync_queue()/wait_submission() covered. A caller that leaves its last submission in flight on purpose
+    // (XE_ASYNC_COMMIT) marks it deferred and keeps the returned number; before it rewrites a pinned host buffer
+    // that submission reads, it calls wait_submission() with that number. While deferred work is pending, every
+    // append to the immediate list first drains the replay queue: the two queues are not ordered against each other.
     uint64_t submit_seq_ = 0;
     uint64_t synced_seq_ = 0;
     uint64_t deferred_seq_ = 0;
@@ -429,16 +543,31 @@ public:
     bool spin_sync_ = true;
     uint32_t spin_us_ = 200;
     uint32_t yield_limit_us_ = 2000;
+    bool force_host_visible_events_ = false; // XE_L0_HOST_VISIBLE_EVENTS=1 rollback switch
+    bool ccs_signal_barrier_ = false; // XE_L0_CCS_SIGNAL_BARRIER=1 rollback switch (default: IN_ORDER AppendSignalEvent)
+    bool host_profile_enabled_ = HostProfile::enabled();
     bool arg_cache_enabled_ = !env_flag_on("XE_L0_NO_ARG_CACHE");
     uint64_t arg_cache_hits_ = 0;
     uint64_t arg_cache_misses_ = 0;
-    void clear_dispatch_cache() noexcept { kernel_dispatch_cache_.clear(); }
+    uint64_t fast_dispatch_hits_ = 0;
+    uint64_t fast_dispatch_misses_ = 0;
+    uint64_t rt_syncs_ = 0;
+    uint64_t rt_implicit_drains_ = 0;
+    uint64_t rt_launches_ = 0;
+    uint64_t rt_barriers_ = 0;
+    uint64_t rt_h2d_bytes_ = 0;
+    uint64_t rt_d2h_bytes_ = 0;
+    void clear_dispatch_cache() noexcept {
+        kernel_dispatch_cache_.clear();
+        ++dispatch_cache_epoch_;
+    }
     size_t dispatch_cache_size() const noexcept { return kernel_dispatch_cache_.size(); }
     std::optional<HostScope> record_phase_; // XE_SERVE_HOST_PROFILE "record", open from begin_record* to the end
     // Drops a recording that failed: later appends go to the immediate list again.
     void abort_record() noexcept { active_cl_ = cmdlist_; record_phase_.reset(); }
+    void abort_record(ze_command_list_handle_t cl) noexcept;
     uint64_t defer_last_submission() { deferred_seq_ = submit_seq_; return submit_seq_; }
-    void wait_submission(uint64_t seq) { if (seq > synced_seq_) sync_queue(); }
+    void wait_submission(uint64_t seq);
     void drain_deferred() { wait_submission(deferred_seq_); }
 
     struct KernelDispatchCache {
@@ -447,6 +576,20 @@ public:
         std::array<uint64_t, kMaxCachedArgs> arg_val{};
         std::array<uint8_t, kMaxCachedArgs> arg_size{}; // 0 = unset/uncacheable, 1..8 = cached byte width
     };
+    // 4-way set-associative, 64-set (256-slot) Fibonacci-hashed flat cache: eliminates 2-kernel
+    // alternating-pair conflict thrashing (e.g. GDN conv+step commit loops) without unordered_map lookups.
+    static constexpr size_t kFastDispatchSets = 64;
+    static constexpr size_t kFastDispatchWays = 4;
+    struct DispatchFastSet {
+        std::array<ze_kernel_handle_t, kFastDispatchWays> k{};
+        std::array<KernelDispatchCache*, kFastDispatchWays> cache{};
+        std::array<uint64_t, kFastDispatchWays> epoch{};
+        uint8_t next_evict = 0;
+    };
+    static inline size_t fast_dispatch_set_idx(ze_kernel_handle_t k) noexcept {
+        const uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(k));
+        return static_cast<size_t>((x * 11400714819323198485ULL) >> 58); // 6 bits -> 64 sets
+    }
 
     template <typename T>
     void set_one_arg(ze_kernel_handle_t k, KernelDispatchCache& cache, uint32_t idx, const T& v) {
@@ -493,40 +636,96 @@ public:
                 uint32_t lx, uint32_t ly, uint32_t lz,
                 const Args&... args) {
         drain_before_imm_append();
-        // Skip redundant zeKernelSetGroupSize and unchanged zeKernelSetArgumentValue calls across ~1,200+ launches/step.
-        auto& cache = kernel_dispatch_cache_[k];
-        if (cache.group_size[0] != lx || cache.group_size[1] != ly || cache.group_size[2] != lz) {
-            auto it = kernel_names_.find(k);
-            const std::string what = std::string("zeKernelSetGroupSize ") +
-                (it != kernel_names_.end() ? it->second : "?") + " local " + std::to_string(lx) + "," +
-                std::to_string(ly) + "," + std::to_string(lz);
-            ze_check(zeKernelSetGroupSize(k, lx, ly, lz), what.c_str());
+        auto& set = fast_dispatch_[fast_dispatch_set_idx(k)];
+        KernelDispatchCache* cache_ptr = nullptr;
+        bool fast_hit = false;
+        const uint64_t cur_epoch = dispatch_cache_epoch_;
+        for (size_t w = 0; w < kFastDispatchWays; ++w) {
+            if (set.k[w] == k && set.epoch[w] == cur_epoch && set.cache[w] != nullptr) {
+                cache_ptr = set.cache[w];
+                fast_hit = true;
+                ++fast_dispatch_hits_;
+                break;
+            }
+        }
+        if (!fast_hit) [[unlikely]] {
+            cache_ptr = &kernel_dispatch_cache_[k];
+            size_t slot = set.next_evict & (kFastDispatchWays - 1);
+            for (size_t w = 0; w < kFastDispatchWays; ++w) {
+                if (set.epoch[w] != cur_epoch || set.cache[w] == nullptr) { slot = w; break; }
+            }
+            set.k[slot] = k;
+            set.cache[slot] = cache_ptr;
+            set.epoch[slot] = cur_epoch;
+            set.next_evict = static_cast<uint8_t>((slot + 1u) & (kFastDispatchWays - 1u));
+            ++fast_dispatch_misses_;
+        }
+        auto& cache = *cache_ptr;
+        if (cache.group_size[0] != lx || cache.group_size[1] != ly || cache.group_size[2] != lz) [[unlikely]] {
+            const ze_result_t r = zeKernelSetGroupSize(k, lx, ly, lz);
+            if (r != ZE_RESULT_SUCCESS) [[unlikely]] throw_set_group_size_error(k, r, lx, ly, lz);
             cache.group_size = {lx, ly, lz};
         }
+        const uint64_t hits_before = arg_cache_hits_;
+        const uint64_t misses_before = arg_cache_misses_;
         uint32_t idx = 0;
         (set_one_arg(k, cache, idx++, args), ...);
+        ++rt_launches_;
+        if (host_profile_enabled_) [[unlikely]] {
+            HostProfile::note_launch(fast_hit);
+            HostProfile::note_arg_cache(arg_cache_hits_ - hits_before, arg_cache_misses_ - misses_before);
+        }
         ze_group_count_t gc{gx, gy, gz};
         ze_event_handle_t sig_ev = nullptr;
-        if (ts_recording_ && ts_cursor_ < ts_events_.size()) {
+        if (ts_recording_ && ts_cursor_ < ts_events_.size()) [[unlikely]] {
             sig_ev = ts_events_[ts_cursor_++];
-            auto it = kernel_names_.find(k);
-            ts_launch_names_.push_back(it != kernel_names_.end() ? it->second : "unknown");
+            ts_launch_kernels_.push_back(k);
         }
-        validate_kernel_dispatch(k);
+        if (spilling_kernel_count_ != 0 && !allow_kernel_spills_) [[unlikely]] {
+            validate_kernel_dispatch(k);
+        }
         ze_check(zeCommandListAppendLaunchKernel(active_cl_, k, &gc, sig_ev, 0, nullptr),
                  "zeCommandListAppendLaunchKernel");
     }
 
 private:
     std::unordered_map<ze_kernel_handle_t, KernelDispatchCache> kernel_dispatch_cache_;
+    std::array<DispatchFastSet, kFastDispatchSets> fast_dispatch_{};
+    uint64_t dispatch_cache_epoch_ = 1;
+#if defined(__GNUC__) || defined(__clang__)
+    [[noreturn]] __attribute__((noinline, cold))
+#else
+    [[noreturn]]
+#endif
+    void throw_set_group_size_error(ze_kernel_handle_t k, ze_result_t r,
+                                    uint32_t lx, uint32_t ly, uint32_t lz) const {
+        auto it = kernel_names_.find(k);
+        const std::string what = std::string("zeKernelSetGroupSize ") +
+            (it != kernel_names_.end() ? it->second : "?") + " local " + std::to_string(lx) + "," +
+            std::to_string(ly) + "," + std::to_string(lz);
+        ze_check(r, what.c_str());
+        throw std::runtime_error(what);
+    }
     void register_kernel_props(ze_kernel_handle_t k, const std::string& name, bool optional_kernel);
     void validate_kernel_dispatch(ze_kernel_handle_t k) const;
     void* alloc_device_impl(size_t bytes, size_t align, bool uncompressed);
     void* alloc_host_impl(size_t bytes, size_t align, uint32_t flags);
     template <class Poll, class Wait> ze_result_t host_wait(Poll&& poll, Wait&& wait); // poll() / wait(timeout_ns)
     template <class Wait> ze_result_t host_wait(Wait&& wait); // wait(timeout_ns) -> ze_result_t
+    void wait_bcs_submission(uint64_t seq);
+    // One host-visible copy-event pool (+ events) with init_copy_engine()'s scope rules; false on failure.
+    bool create_copy_event_bank(uint32_t count, bool all_devices, ze_event_pool_handle_t& pool_out,
+                                std::vector<ze_event_handle_t>& events_out);
+    void init_imm_append_ext();
+    void sync_imm_routed();
+    // Throws std::logic_error when `ev` is in the device-only copy bank (host waits/resets would hang or fault).
+    void require_host_visible(ze_event_handle_t ev, const char* op) const;
     void drain_before_imm_append() {
-        if (deferred_seq_ > synced_seq_ && active_cl_ == cmdlist_) sync_queue();
+        if (core::needs_imm_drain(deferred_seq_, synced_seq_, active_cl_ == cmdlist_, recorded_on_imm_)) [[unlikely]] {
+            ++rt_implicit_drains_;
+            if (host_profile_enabled_) [[unlikely]] HostProfile::note_implicit_drain();
+            sync_queue();
+        }
     }
 };
 

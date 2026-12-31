@@ -187,6 +187,8 @@ static void test_detect_cpu_and_memory() {
         check(m.cgroup_limit == (48ULL << 30) && m.budget == (40ULL << 30), "cgroup v2 limit minus usage caps the budget");
         write_file(f.sys / "fs" / "cgroup" / "memory.max", "max\n");
         check(detect_host_memory(f.proc.string(), f.sys.string()).budget == (100ULL << 30), "cgroup 'max' leaves MemAvailable as the budget");
+        write_file(f.proc / "meminfo", "MemTotal: 33554432 kB\nMemAvailable: 8388608 kB\nGPUReclaim: 15728640 kB\n");
+        check(detect_host_memory(f.proc.string(), f.sys.string()).available == (23ULL << 30), "the reclaimable GPU page pool counts as available");
     }
 }
 
@@ -895,6 +897,33 @@ static void test_flashnext180_recommendations() {
     }
 }
 
+static void test_device_budget_override() {
+    Fixture f("gpubudget");
+    make_cpu(f, kAvx512, 32, 2, "64M");
+    make_meminfo(f, 128, 100);
+    make_gpu(f, "card0", 0xE223, 320, "16.0 GT/s PCIe", 8);
+    make_gpu(f, "card1", 0xE223, 320, "16.0 GT/s PCIe", 8);
+    write_file(f.model_dir / "config.json",
+               R"({"model_type":"qwen4_moe","quantization_config":{"quant_method":"exl3"}})");
+    write_file(f.model_dir / "model.safetensors", "weights");
+    xe2::doctor::Options o = doctor_opts(f);
+    o.model_dir = f.model_dir.string();
+    const xe2::doctor::Report two = xe2::doctor::collect_report(o);
+    check(two.policy.topology.gpu.count == 2 && two.policy.recommendation.profile == "qwen4-2gpu-tp",
+          "two cards pick the 2-GPU Qwen4 recipe");
+    o.topology_gpu_count_override = 1;
+    o.topology_vram_bytes_override = 32ULL << 30;
+    const xe2::doctor::Report one = xe2::doctor::collect_report(o);
+    check(one.policy.topology.gpu.count == 1, "device budget override reduces the policy GPU count to 1");
+    check(one.policy.recommendation.profile == "qwen4-32gb", "single-card budget picks qwen4-32gb");
+    check(one.policy.recommendation.command.find("--kv-quant int8") != std::string::npos &&
+          one.policy.recommendation.command.find("--max-seq 262144") != std::string::npos &&
+          one.policy.recommendation.command.find("--prefill-layer-slice 2") != std::string::npos,
+          "single-card recipe carries INT8 KV, 262144 context and layer-slice 2");
+    check(one.policy.recommendation.command.find("--max-seq 1048576") == std::string::npos,
+          "single-card recipe does not inherit the 2-GPU 1M context");
+}
+
 static void test_no_hardcoded_cpu_sku() {
     const fs::path hdr = fs::path(__FILE__).parent_path().parent_path() / "src" / "hardware_policy.hpp";
     std::ifstream f(hdr);
@@ -921,6 +950,7 @@ int main() {
     test_nvme_real_layout_and_model_dir_default();
     test_flashnext180_recommendations();
     test_doctor_cli_validation();
+    test_device_budget_override();
     test_no_hardcoded_cpu_sku();
     if (g_fail != 0) {
         std::fprintf(stderr, "test_hardware_policy_cpu: %d of %d checks FAILED\n", g_fail, g_checks);

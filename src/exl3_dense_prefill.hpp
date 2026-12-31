@@ -5,13 +5,14 @@
 // L2-strip dequant-once dense EXL3 prefill: Level-Zero launch wrapper for kernels/exl3_dense_prefill_l2.cl.
 //
 // One call runs a whole dense projection part (fused or not) for a prefill chunk:
-//   1. rotate + (INT8: per-128-group quantize) the activations with the existing input-prep kernels,
+//   1. rotate + (INT8: per-group or per-row quantize) the activations with the input-prep kernels,
 //   2. for every N-strip: decode the trellis weights once into an L2-resident VNNI scratch, then run one XMX GEMM
-//      whose epilogue applies H128, svh and the INT8 zero-bias term and writes BF16 straight into the fused output
+//      whose epilogue applies H128, svh and the zero-bias term and writes BF16 straight into the fused output
 //      row (ldc / col_off), so multi-part projections need no staging copy.
-// Any engine with EXL3 mul1 dense projections can use it (Qwen3 hybrid today; Gemma-4 / Llama / Inkling-2 later):
+// Any engine with EXL3 mul1 dense projections can use it (Qwen3 hybrid, Muse Glimmer, Gemma-4, Llama, Inkling-2):
 // it only needs the canonical 128-K super-tile weight pack, suh / svh vectors and BF16 activations.
 
+#include "env_num.hpp"
 #include "exl3_dense_prefill_plan.hpp"
 #include "l0_runtime.hpp"
 
@@ -24,24 +25,27 @@ namespace xe2 {
 
 struct Exl3DpKernels {
     ze_module_handle_t module = nullptr;
-    std::array<ze_kernel_handle_t, kExl3NumI8Bitrates>  strip_i4{};   // b4, b5, b6, b7, b8, b10 (opt-in 0.5 B/wt)
     std::array<ze_kernel_handle_t, kExl3NumI8Bitrates>  strip_i8{};   // b4, b5, b6, b7, b8, b10
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> strip_f16{};  // b4 .. b16
-    ze_kernel_handle_t gemm_i4      = nullptr;
-    ze_kernel_handle_t gemm_i8      = nullptr;
-    ze_kernel_handle_t gemm_i8_row  = nullptr;
-    ze_kernel_handle_t gemm_f16     = nullptr;
-    // Input prep kernels (prep_i4/prep_i8_row from exl3_dense_prefill_l2; prep_f16/prep_i8 from qwen4_exl3_decode128).
-    ze_kernel_handle_t prep_i4               = nullptr;  // exl3_dp_actq_i4_g64
+    ze_kernel_handle_t gemm_i8       = nullptr;
+    ze_kernel_handle_t gemm_i8_row   = nullptr;
+    ze_kernel_handle_t gemm_i8_row_sk_p0 = nullptr;  // 2-pass exact-int32 Split-K pass 0 (K >= 16384 L2 fit)
+    ze_kernel_handle_t gemm_i8_row_sk_p1 = nullptr;  // 2-pass exact-int32 Split-K pass 1 (L2-hot load + epilogue)
+    ze_kernel_handle_t gemm_f16      = nullptr;
+    // Input prep kernels (row-INT8 from exl3_dense_prefill_l2, optionally upgraded to 128-GRF twins from qwen4_exl3_decode128).
     ze_kernel_handle_t prep_i8_row           = nullptr;  // exl3_input_had128_actq_row (128-GRF) or exl3_dp_actq_i8_row
+    ze_kernel_handle_t prep_i8_row_reg       = nullptr;  // exl3_input_had128_actq_row_reg (128-GRF, 0 KiB slm_rot, K <= 4096)
+    ze_kernel_handle_t prep_gdn_i8_row       = nullptr;  // exl3_input_had128_gdn_norm_sig_actq_row (128-GRF, L2-hot GDN norm+gate+H128+actq)
     ze_kernel_handle_t prep_silu_i8_row      = nullptr;  // exl3_dp_silu_mul_actq_i8_row (256-GRF fallback)
     ze_kernel_handle_t prep_silu_i8_row_128  = nullptr;  // exl3_input_had128_silu_mul_actq_row (128-GRF + Scratch_f16)
+    ze_kernel_handle_t prep_silu_i8_row_128_reg = nullptr; // exl3_input_had128_silu_mul_actq_row_reg (128-GRF, 0 Scratch_f16, K <= 20480)
+    ze_kernel_handle_t prep_silu_gu_i8_row   = nullptr;  // exl3_dp_silu_mul_actq_i8_row_gu_reg (256-GRF, K <= 18432)
+    ze_kernel_handle_t prep_silu_gu_i8_row_128 = nullptr; // exl3_input_had128_silu_gu_actq_row_reg (128-GRF, Local=64, K <= 2048)
     ze_kernel_handle_t prep_f16              = nullptr;  // exl3_input_had128_bf16
     ze_kernel_handle_t prep_i8               = nullptr;  // exl3_input_had128_actq_g128
-    bool int4_enabled   = false;                // opt-in via XE_EXL3_DP_INT4=1 or want_i4
-    bool row_i8_enabled = false;                // default-ON when kernels present; rollback via XE_NO_EXL3_ROW_I8=1
-    int cores = kExl3DpCores;               // Xe cores of the device = work-groups per GEMM wave (strip planner input)
-    size_t max_strip_bytes = kExl3DpStripBytes;
+    bool row_i8_enabled = false;                         // default-ON when kernels present; rollback via XE_NO_EXL3_ROW_I8=1
+    int cores = kExl3DpCores;                            // Xe cores of the device = work-groups per GEMM wave (strip planner input)
+    size_t max_strip_bytes = kExl3DpStripBytesMax;
     bool ready() const { return module != nullptr && gemm_f16 != nullptr; }
 };
 
@@ -50,7 +54,7 @@ struct Exl3DpScratch {
     void* strip = nullptr;  // >= exl3_dp_scratch_bytes()
     void* a_f16 = nullptr;  // [M, K] FP16 rotated activations (StripFp16)
     void* a_i8  = nullptr;  // [M, K] INT8 rotated activations (StripInt8)
-    void* sx    = nullptr;  // [K / 128, M] FP32 per-group scales (StripInt8)
+    void* sx    = nullptr;  // [K / 128, M] FP32 per-group/per-row scales
     void* xhat  = nullptr;  // [M] FP32 sum of the dequantized rotated activations (StripInt8)
 };
 
@@ -66,15 +70,13 @@ struct Exl3DpPart {
     int apply_h128 = 1;            // 1 for every dense projection (output Hadamard)
     bool prep_done = false;        // the scratch already holds this x rotated with this suh (same M, K, path)
     bool row_prep_done = false;    // the scratch already holds per-row INT8 (e.g. from fused SwiGLU prep)
+    void* partial_i32 = nullptr;   // optional dead-scratch int32 partial buffer for exact 2-pass Split-K (K >= 16384)
+    size_t partial_i32_bytes = 0;  // capacity of partial_i32 in bytes (needs >= gx * gy * 131072)
 };
 
 inline Exl3DpKernels exl3_dp_load_kernels(L0Runtime& l0, const std::string& kernel_dir, bool want_i8,
-                                          ze_kernel_handle_t prep_f16, ze_kernel_handle_t prep_i8,
-                                          bool want_i4 = false) {
+                                          ze_kernel_handle_t prep_f16, ze_kernel_handle_t prep_i8) {
     Exl3DpKernels k;
-    const bool load_i4 = want_i4 || exl3_dp_parse_int4_env(std::getenv("XE_EXL3_DP_INT4"),
-                                                           std::getenv("XE_EXL3_PREFILL_DTYPE"));
-    k.int4_enabled = load_i4;
     {
         ze_device_properties_t props{};
         props.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
@@ -93,6 +95,11 @@ inline Exl3DpKernels exl3_dp_load_kernels(L0Runtime& l0, const std::string& kern
             }
         }
         k.max_strip_bytes = exl3_dp_default_max_strip_bytes(have_props ? props.deviceId : 0, l2);
+    }
+    // XE_EXL3_DP_STRIP_MB=<1..40> overrides the strip byte budget
+    // (same-binary A/B rollback: XE_EXL3_DP_STRIP_MB=12 reproduces the legacy 12 MiB launch geometry exactly).
+    if (const long long mb = env_int("XE_EXL3_DP_STRIP_MB", 0, 1, 40, EmptyIs::Error); mb > 0) {
+        k.max_strip_bytes = static_cast<size_t>(mb) << 20;
     }
     k.module = l0.load_module(kernel_dir, "exl3_dense_prefill_l2", "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread");
     auto zero_spill = [](ze_kernel_handle_t h, const std::string& name) -> ze_kernel_handle_t {
@@ -119,35 +126,28 @@ inline Exl3DpKernels exl3_dp_load_kernels(L0Runtime& l0, const std::string& kern
         }
         k.gemm_i8 = zero_spill(l0.get_kernel(k.module, "exl3_dp_gemm_i8"), "exl3_dp_gemm_i8");
         k.prep_i8 = prep_i8;
-        const char* no_row = std::getenv("XE_NO_EXL3_ROW_I8");
-        const bool disable_row = (no_row != nullptr && no_row[0] == '1' && no_row[1] == '\0');
-        if (!disable_row) {
-            ze_kernel_handle_t pr = l0.try_get_kernel(k.module, "exl3_dp_actq_i8_row");
-            ze_kernel_handle_t gr = l0.try_get_kernel(k.module, "exl3_dp_gemm_i8_row");
-            if (pr && gr) {
-                k.prep_i8_row = zero_spill(pr, "exl3_dp_actq_i8_row");
-                k.gemm_i8_row = zero_spill(gr, "exl3_dp_gemm_i8_row");
-                k.row_i8_enabled = true;
-                if (ze_kernel_handle_t sr = l0.try_get_kernel(k.module, "exl3_dp_silu_mul_actq_i8_row")) {
-                    k.prep_silu_i8_row = zero_spill(sr, "exl3_dp_silu_mul_actq_i8_row");
-                }
+        if (!env_bool("XE_NO_EXL3_ROW_I8")) {
+            k.prep_i8_row = zero_spill(l0.get_kernel(k.module, "exl3_dp_actq_i8_row"), "exl3_dp_actq_i8_row");
+            k.gemm_i8_row = zero_spill(l0.get_kernel(k.module, "exl3_dp_gemm_i8_row"), "exl3_dp_gemm_i8_row");
+            k.row_i8_enabled = true;
+            k.prep_silu_i8_row = zero_spill(
+                l0.get_kernel(k.module, "exl3_dp_silu_mul_actq_i8_row"), "exl3_dp_silu_mul_actq_i8_row");
+            k.prep_silu_gu_i8_row = zero_spill(
+                l0.get_kernel(k.module, "exl3_dp_silu_mul_actq_i8_row_gu_reg"), "exl3_dp_silu_mul_actq_i8_row_gu_reg");
+            if (!env_bool("XE_NO_EXL3_SPLITK")) {
+                k.gemm_i8_row_sk_p0 = zero_spill(
+                    l0.get_kernel(k.module, "exl3_dp_gemm_i8_row_sk_p0"), "exl3_dp_gemm_i8_row_sk_p0");
+                k.gemm_i8_row_sk_p1 = zero_spill(
+                    l0.get_kernel(k.module, "exl3_dp_gemm_i8_row_sk_p1"), "exl3_dp_gemm_i8_row_sk_p1");
             }
         }
-    }
-    if (load_i4) {
-        for (size_t i = 0; i < k.strip_i4.size(); ++i) {
-            const std::string nm = std::string("exl3_dp_strip_i4_") + kBitNames[i];
-            k.strip_i4[i] = zero_spill(l0.get_kernel(k.module, nm), nm);
-        }
-        k.prep_i4 = zero_spill(l0.get_kernel(k.module, "exl3_dp_actq_i4_g64"), "exl3_dp_actq_i4_g64");
-        k.gemm_i4 = zero_spill(l0.get_kernel(k.module, "exl3_dp_gemm_i4_k64"), "exl3_dp_gemm_i4_k64");
     }
     return k;
 }
 
-// Optionally upgrade row/SwiGLU prep kernels to 128-GRF twins from qwen4_exl3_decode128 (2x occupancy, 0 B spill).
+// Upgrade row/SwiGLU prep kernels to 128-GRF twins from qwen4_exl3_decode128 (2x occupancy, 0 B spill).
 inline void exl3_dp_attach_decode128_prep(L0Runtime& l0, Exl3DpKernels& k, ze_module_handle_t mod_exl3_dec128) {
-    if (!k.row_i8_enabled || mod_exl3_dec128 == nullptr) return;
+    if (mod_exl3_dec128 == nullptr) return;
     auto check0 = [](ze_kernel_handle_t h, const char* name) -> ze_kernel_handle_t {
         ze_kernel_properties_t zp{};
         zp.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
@@ -157,32 +157,37 @@ inline void exl3_dp_attach_decode128_prep(L0Runtime& l0, Exl3DpKernels& k, ze_mo
         }
         return h;
     };
-    if (ze_kernel_handle_t h = l0.try_get_kernel(mod_exl3_dec128, "exl3_input_had128_actq_row")) {
-        k.prep_i8_row = check0(h, "exl3_input_had128_actq_row");
-    }
-    if (ze_kernel_handle_t h = l0.try_get_kernel(mod_exl3_dec128, "exl3_input_had128_silu_mul_actq_row")) {
-        k.prep_silu_i8_row_128 = check0(h, "exl3_input_had128_silu_mul_actq_row");
+    if (k.row_i8_enabled) {
+        k.prep_i8_row = check0(l0.get_kernel(mod_exl3_dec128, "exl3_input_had128_actq_row"), "exl3_input_had128_actq_row");
+        k.prep_i8_row_reg = check0(
+            l0.get_kernel(mod_exl3_dec128, "exl3_input_had128_actq_row_reg"), "exl3_input_had128_actq_row_reg");
+        k.prep_gdn_i8_row = check0(
+            l0.get_kernel(mod_exl3_dec128, "exl3_input_had128_gdn_norm_sig_actq_row"),
+            "exl3_input_had128_gdn_norm_sig_actq_row");
+        k.prep_silu_gu_i8_row_128 = check0(
+            l0.get_kernel(mod_exl3_dec128, "exl3_input_had128_silu_gu_actq_row_reg"),
+            "exl3_input_had128_silu_gu_actq_row_reg");
+        k.prep_silu_i8_row_128 = check0(
+            l0.get_kernel(mod_exl3_dec128, "exl3_input_had128_silu_mul_actq_row"),
+            "exl3_input_had128_silu_mul_actq_row");
+        k.prep_silu_i8_row_128_reg = check0(
+            l0.get_kernel(mod_exl3_dec128, "exl3_input_had128_silu_mul_actq_row_reg"),
+            "exl3_input_had128_silu_mul_actq_row_reg");
     }
 }
 
-// Runs one dense part end to end. path must be StripInt4, StripInt8, or StripFp16.
+// Runs one dense part end to end. path must be StripInt8 or StripFp16.
 inline void exl3_dp_launch_part(L0Runtime& l0, const Exl3DpKernels& k, const Exl3DpScratch& s, Exl3DpPath path,
                                 const Exl3DpPart& p) {
     if (path == Exl3DpPath::Legacy || !k.ready() || !exl3_dp_shape_ok(p.N, p.K) || p.M < 1) {
         throw std::runtime_error("Fail-closed: exl3_dp_launch_part without strip kernels or on an unsupported shape");
     }
-    if (path == Exl3DpPath::StripInt8 && k.int4_enabled && k.gemm_i4 != nullptr && p.bits2 <= 10) {
-        path = Exl3DpPath::StripInt4;
-    }
-    const bool i4 = path == Exl3DpPath::StripInt4;
     const bool i8 = path == Exl3DpPath::StripInt8;
-    const int slot = (i4 || i8) ? exl3_dp_i8_slot(p.bits2) : exl3_dp_f16_slot(p.bits2);
+    const int slot = i8 ? exl3_dp_i8_slot(p.bits2) : exl3_dp_f16_slot(p.bits2);
     if (slot < 0) throw std::runtime_error("Fail-closed: exl3_dp_launch_part invalid bits2=" + std::to_string(p.bits2));
-    ze_kernel_handle_t k_strip = i4 ? k.strip_i4[static_cast<size_t>(slot)]
-                                    : (i8 ? k.strip_i8[static_cast<size_t>(slot)]
-                                          : k.strip_f16[static_cast<size_t>(slot)]);
+    ze_kernel_handle_t k_strip = i8 ? k.strip_i8[static_cast<size_t>(slot)]
+                                    : k.strip_f16[static_cast<size_t>(slot)];
     if (k_strip == nullptr ||
-        (i4 && (k.gemm_i4 == nullptr || k.prep_i4 == nullptr || s.a_i8 == nullptr || s.sx == nullptr || s.xhat == nullptr)) ||
         (i8 && (k.gemm_i8 == nullptr || k.prep_i8 == nullptr || s.a_i8 == nullptr || s.sx == nullptr || s.xhat == nullptr))) {
         throw std::runtime_error("Fail-closed: exl3_dp_launch_part strip kernels or scratch were not loaded / allocated");
     }
@@ -191,13 +196,13 @@ inline void exl3_dp_launch_part(L0Runtime& l0, const Exl3DpKernels& k, const Exl
         throw std::runtime_error("Fail-closed: exl3_dp_launch_part strip does not fit the scratch");
     }
 
+    static const bool no_actq_reg = env_bool("XE_NO_EXL3_ACTQ_REG");
     const bool use_row_i8 = i8 && k.row_i8_enabled && (!p.prep_done || p.row_prep_done) && p.K <= 65536;
     if (p.prep_done || p.row_prep_done) {
-    } else if (i4) {
-        // Reuses s.a_i8 (at half width [M, K/2]) and s.sx (exact byte match via FP16 [K/64, M]): 0 extra VRAM!
-        l0.launch(k.prep_i4, (uint32_t)p.M, 1u, 1u, 128u, 1u, 1u, p.x, p.suh, s.a_i8, s.sx, s.xhat, p.M, p.K);
     } else if (use_row_i8) {
-        l0.launch(k.prep_i8_row, (uint32_t)p.M, 1u, 1u, 128u, 1u, 1u, p.x, p.suh, s.a_i8, s.sx, s.xhat, p.M, p.K);
+        ze_kernel_handle_t kp = (!no_actq_reg && p.K <= 4096 && k.prep_i8_row_reg != nullptr)
+            ? k.prep_i8_row_reg : k.prep_i8_row;
+        l0.launch(kp, (uint32_t)p.M, 1u, 1u, 128u, 1u, 1u, p.x, p.suh, s.a_i8, s.sx, s.xhat, p.M, p.K);
     } else if (i8) {
         l0.launch(k.prep_i8, (uint32_t)p.M, 1u, 1u, 128u, 1u, 1u, p.x, p.suh, s.a_i8, s.sx, s.xhat, p.M, p.K);
     } else {
@@ -210,12 +215,21 @@ inline void exl3_dp_launch_part(L0Runtime& l0, const Exl3DpKernels& k, const Exl
         l0.launch(k_strip, (uint32_t)((n_cnt + 127) / 128), blk_groups, 1u, 128u, 1u, 1u,
                   p.w_pack, s.strip, p.N, n_begin, n_cnt, p.K, kExl3DpBlocksPerItem);
         const uint32_t gx = (uint32_t)((n_cnt + kExl3DpWgTileN - 1) / kExl3DpWgTileN);
-        if (i4) {
-            l0.launch(k.gemm_i4, gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
-                      s.a_i8, s.sx, s.xhat, s.strip, p.svh, p.out, p.M, n_cnt, p.K, n_begin, p.ldc, p.col_off, p.apply_h128);
-        } else if (use_row_i8) {
-            l0.launch(k.gemm_i8_row, gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
-                      s.a_i8, s.sx, s.xhat, s.strip, p.svh, p.out, p.M, n_cnt, p.K, n_begin, p.ldc, p.col_off, p.apply_h128);
+        if (use_row_i8) {
+            const size_t sk_need = (size_t)gx * (size_t)gy * 131072ULL;
+            if (p.K >= 16384 && (p.K % 256) == 0 && p.M >= 512 &&
+                k.gemm_i8_row_sk_p0 != nullptr && k.gemm_i8_row_sk_p1 != nullptr &&
+                p.partial_i32 != nullptr && p.partial_i32_bytes >= sk_need) {
+                const int g_split = (p.K >> 7) >> 1;
+                l0.launch(k.gemm_i8_row_sk_p0, gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
+                          s.a_i8, s.strip, p.partial_i32, p.M, n_cnt, p.K, g_split);
+                l0.launch(k.gemm_i8_row_sk_p1, gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
+                          s.a_i8, s.sx, s.xhat, s.strip, p.svh, p.partial_i32, p.out,
+                          p.M, n_cnt, p.K, g_split, n_begin, p.ldc, p.col_off, p.apply_h128);
+            } else {
+                l0.launch(k.gemm_i8_row, gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
+                          s.a_i8, s.sx, s.xhat, s.strip, p.svh, p.out, p.M, n_cnt, p.K, n_begin, p.ldc, p.col_off, p.apply_h128);
+            }
         } else if (i8) {
             l0.launch(k.gemm_i8, gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
                       s.a_i8, s.sx, s.xhat, s.strip, p.svh, p.out, p.M, n_cnt, p.K, n_begin, p.ldc, p.col_off, p.apply_h128);
@@ -223,6 +237,119 @@ inline void exl3_dp_launch_part(L0Runtime& l0, const Exl3DpKernels& k, const Exl
             l0.launch(k.gemm_f16, gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
                       s.a_f16, s.strip, p.svh, p.out, p.M, n_cnt, p.K, n_begin, p.ldc, p.col_off, p.apply_h128);
         }
+    }
+}
+
+struct Exl3DpRowSlice {
+    int begin = 0;
+    int count = 0;
+};
+
+// Row-sliced dense EXL3 strip projection for TP=2 CCS/BCS P2P AllReduce / ReduceScatter overlap.
+// When the whole projection fits in one strip (plan.num_strips == 1 — true for all attention/GDN output projections
+// in StripInt8), the trellis weight strip is decoded ONCE into s.strip and reused across every row slice with ZERO
+// redundant dequantization.
+//   prep_slice_fn(m0, cnt): optional custom per-slice activation prep (e.g., fused SwiGLU into s.a_i8/s.sx/s.xhat);
+//                           return true if it prepped [m0, m0+cnt) at scratch offset 0, false to use standard prep.
+//   on_slice_done(idx, m0, cnt): invoked immediately after slice idx's GEMM finishes on CCS (queues BCS P2P copy).
+template <typename PrepSliceFn, typename OnSliceDoneFn>
+inline void exl3_dp_launch_part_sliced(L0Runtime& l0, const Exl3DpKernels& k, const Exl3DpScratch& s, Exl3DpPath path,
+                                       const Exl3DpPart& p, const std::vector<Exl3DpRowSlice>& slices,
+                                       PrepSliceFn&& prep_slice_fn, OnSliceDoneFn&& on_slice_done) {
+    if (slices.empty()) return;
+    if (path == Exl3DpPath::Legacy || !k.ready() || !exl3_dp_shape_ok(p.N, p.K) || p.M < 1) {
+        throw std::runtime_error("Fail-closed: exl3_dp_launch_part_sliced without strip kernels or on an unsupported shape");
+    }
+    const bool i8 = path == Exl3DpPath::StripInt8;
+    const int slot = i8 ? exl3_dp_i8_slot(p.bits2) : exl3_dp_f16_slot(p.bits2);
+    if (slot < 0) throw std::runtime_error("Fail-closed: exl3_dp_launch_part_sliced invalid bits2=" + std::to_string(p.bits2));
+    ze_kernel_handle_t k_strip = i8 ? k.strip_i8[static_cast<size_t>(slot)]
+                                    : k.strip_f16[static_cast<size_t>(slot)];
+    if (k_strip == nullptr ||
+        (i8 && (k.gemm_i8 == nullptr || k.prep_i8 == nullptr || s.a_i8 == nullptr || s.sx == nullptr || s.xhat == nullptr))) {
+        throw std::runtime_error("Fail-closed: exl3_dp_launch_part_sliced strip kernels or scratch were not loaded / allocated");
+    }
+    const Exl3DpStripPlan plan = exl3_dp_plan_strips(p.N, p.K, path, p.M, k.cores, k.max_strip_bytes);
+    if (plan.strip_bytes > exl3_dp_scratch_bytes()) {
+        throw std::runtime_error("Fail-closed: exl3_dp_launch_part_sliced strip does not fit the scratch");
+    }
+
+    const bool use_row_i8 = i8 && k.row_i8_enabled && (!p.prep_done || p.row_prep_done) && p.K <= 65536;
+    const uint32_t blk_groups = (uint32_t)((p.K / 128 + kExl3DpBlocksPerItem - 1) / kExl3DpBlocksPerItem);
+
+    // Single-strip fast path: decode trellis weights ONCE into s.strip, then run per-slice GEMM + callback.
+    if (plan.num_strips == 1) {
+        l0.launch(k_strip, (uint32_t)((p.N + 127) / 128), blk_groups, 1u, 128u, 1u, 1u,
+                  p.w_pack, s.strip, p.N, 0, p.N, p.K, kExl3DpBlocksPerItem);
+        const uint32_t gx = (uint32_t)((p.N + kExl3DpWgTileN - 1) / kExl3DpWgTileN);
+        const bool can_slice_prepped = (p.prep_done || p.row_prep_done) &&
+                                       (!i8 || use_row_i8);
+        for (size_t si = 0; si < slices.size(); ++si) {
+            const int m0  = slices[si].begin;
+            const int cnt = slices[si].count;
+            if (cnt <= 0) continue;
+            void* a_ptr    = nullptr;
+            void* sx_ptr   = s.sx;
+            void* xhat_ptr = s.xhat;
+            if (can_slice_prepped) {
+                if (use_row_i8) {
+                    a_ptr    = static_cast<uint8_t*>(s.a_i8) + (size_t)m0 * (size_t)p.K;
+                    sx_ptr   = static_cast<float*>(s.sx) + (size_t)m0;
+                    xhat_ptr = static_cast<float*>(s.xhat) + (size_t)m0;
+                } else {
+                    a_ptr = static_cast<uint8_t*>(s.a_f16) + (size_t)m0 * (size_t)p.K * sizeof(uint16_t);
+                }
+            } else if (prep_slice_fn(m0, cnt)) {
+                a_ptr = i8 ? s.a_i8 : s.a_f16;
+            } else {
+                const void* x_s = static_cast<const uint8_t*>(p.x) + (size_t)m0 * (size_t)p.K * sizeof(uint16_t);
+                if (use_row_i8) {
+                    l0.launch(k.prep_i8_row, (uint32_t)cnt, 1u, 1u, 128u, 1u, 1u, x_s, p.suh, s.a_i8, s.sx, s.xhat, cnt, p.K);
+                    a_ptr = s.a_i8;
+                } else if (i8) {
+                    l0.launch(k.prep_i8, (uint32_t)cnt, 1u, 1u, 128u, 1u, 1u, x_s, p.suh, s.a_i8, s.sx, s.xhat, cnt, p.K);
+                    a_ptr = s.a_i8;
+                } else {
+                    l0.launch(k.prep_f16, (uint32_t)(p.K / 128), (uint32_t)cnt, 1u, 16u, 1u, 1u, x_s, p.suh, s.a_f16, cnt, p.K);
+                    a_ptr = s.a_f16;
+                }
+            }
+            void* out_s = static_cast<uint8_t*>(p.out) + (size_t)m0 * (size_t)p.ldc * sizeof(uint16_t);
+            const uint32_t gy = (uint32_t)((cnt + kExl3DpWgTileM - 1) / kExl3DpWgTileM);
+            if (use_row_i8) {
+                l0.launch(k.gemm_i8_row, gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
+                          a_ptr, sx_ptr, xhat_ptr, s.strip, p.svh, out_s, cnt, p.N, p.K, 0, p.ldc, p.col_off, p.apply_h128);
+            } else if (i8) {
+                l0.launch(k.gemm_i8, gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
+                          a_ptr, sx_ptr, xhat_ptr, s.strip, p.svh, out_s, cnt, p.N, p.K, 0, p.ldc, p.col_off, p.apply_h128);
+            } else {
+                l0.launch(k.gemm_f16, gx, gy, 1u, (uint32_t)kExl3DpWgThreads, 1u, 1u,
+                          a_ptr, s.strip, p.svh, out_s, cnt, p.N, p.K, 0, p.ldc, p.col_off, p.apply_h128);
+            }
+            on_slice_done(si, m0, cnt);
+        }
+        return;
+    }
+
+    // Multi-strip fallback: still slice along M so slice i's BCS P2P copy overlaps slice i+1's compute.
+    for (size_t si = 0; si < slices.size(); ++si) {
+        const int m0  = slices[si].begin;
+        const int cnt = slices[si].count;
+        if (cnt <= 0) continue;
+        Exl3DpPart sp_part = p;
+        sp_part.M = cnt;
+        sp_part.out = static_cast<uint8_t*>(p.out) + (size_t)m0 * (size_t)p.ldc * sizeof(uint16_t);
+        if (prep_slice_fn(m0, cnt)) {
+            sp_part.x = nullptr;
+            sp_part.prep_done = true;
+            sp_part.row_prep_done = use_row_i8;
+        } else {
+            sp_part.x = static_cast<const uint8_t*>(p.x) + (size_t)m0 * (size_t)p.K * sizeof(uint16_t);
+            sp_part.prep_done = false;
+            sp_part.row_prep_done = false;
+        }
+        exl3_dp_launch_part(l0, k, s, path, sp_part);
+        on_slice_done(si, m0, cnt);
     }
 }
 

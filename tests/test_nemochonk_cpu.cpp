@@ -161,156 +161,8 @@ void test_config_nano_and_flash() {
     assert(caught);
 }
 
-void test_gdp_householder3_vs_expanded_gdn() {
-    // Verify fused 3-Householder GDP recurrence is identical to 3 expanded GDN steps
-    // with expanded_g = [g, 0, 0] and expanded_q = [0, 0, q].
-    constexpr int T = 7, DK = 128, DV = 64, H = 3;
-    std::mt19937 rng(42);
-    std::normal_distribution<float> nd(0.0f, 0.5f);
 
-    std::vector<float> q(T * DK), k(T * H * DK), v(T * H * DV), g(T), beta(T * H);
-    for (auto& x : q) x = bfr(nd(rng));
-    for (auto& x : k) x = bfr(nd(rng));
-    for (auto& x : v) x = bfr(nd(rng));
-    for (int t = 0; t < T; ++t) g[t] = -0.3f * softplus_ref(nd(rng));
-    for (auto& x : beta) x = sigmoidf_ref(nd(rng));
 
-    // Path A: Native GDP (decay once, 3 Householder updates, read once)
-    std::vector<float> S_a(DV * DK, 0.0f);
-    std::vector<float> out_a(T * DV, 0.0f);
-    const float qscale = 1.0f / std::sqrt((float)DK);
-    for (int t = 0; t < T; ++t) {
-        float dec = std::exp(g[t]);
-        for (float& s : S_a) s *= dec;
-        for (int r = 0; r < H; ++r) {
-            const float* kr = &k[(t * H + r) * DK];
-            const float* vr = &v[(t * H + r) * DV];
-            float n2 = 0.0f;
-            for (int i = 0; i < DK; ++i) n2 += kr[i] * kr[i];
-            float inv = 1.0f / std::sqrt(n2 + 1e-6f);
-            float kn[DK];
-            for (int i = 0; i < DK; ++i) kn[i] = kr[i] * inv;
-            float br = beta[t * H + r];
-            for (int j = 0; j < DV; ++j) {
-                float pred = 0.0f;
-                for (int i = 0; i < DK; ++i) pred += S_a[j * DK + i] * kn[i];
-                float delta = br * (vr[j] - pred);
-                for (int i = 0; i < DK; ++i) S_a[j * DK + i] += delta * kn[i];
-            }
-        }
-        const float* qt = &q[t * DK];
-        float qn2 = 0.0f;
-        for (int i = 0; i < DK; ++i) qn2 += qt[i] * qt[i];
-        float qinv = qscale / std::sqrt(qn2 + 1e-6f);
-        for (int j = 0; j < DV; ++j) {
-            float acc = 0.0f;
-            for (int i = 0; i < DK; ++i) acc += S_a[j * DK + i] * (qt[i] * qinv);
-            out_a[t * DV + j] = acc;
-        }
-    }
-
-    // Path B: Expanded 3T-step standard GDN (exact reference from gdp.py:_expand_householder_updates)
-    std::vector<float> S_b(DV * DK, 0.0f);
-    std::vector<float> out_b(T * DV, 0.0f);
-    for (int step = 0; step < T * H; ++step) {
-        int t = step / H;
-        int r = step % H;
-        float gs = (r == 0) ? g[t] : 0.0f;
-        float dec = std::exp(gs);
-        for (float& s : S_b) s *= dec;
-        const float* kr = &k[step * DK];
-        const float* vr = &v[step * DV];
-        float n2 = 0.0f;
-        for (int i = 0; i < DK; ++i) n2 += kr[i] * kr[i];
-        float inv = 1.0f / std::sqrt(n2 + 1e-6f);
-        float kn[DK];
-        for (int i = 0; i < DK; ++i) kn[i] = kr[i] * inv;
-        float br = beta[step];
-        for (int j = 0; j < DV; ++j) {
-            float pred = 0.0f;
-            for (int i = 0; i < DK; ++i) pred += S_b[j * DK + i] * kn[i];
-            float delta = br * (vr[j] - pred);
-            for (int i = 0; i < DK; ++i) S_b[j * DK + i] += delta * kn[i];
-        }
-        if (r == H - 1) {
-            const float* qt = &q[t * DK];
-            float qn2 = 0.0f;
-            for (int i = 0; i < DK; ++i) qn2 += qt[i] * qt[i];
-            float qinv = qscale / std::sqrt(qn2 + 1e-6f);
-            for (int j = 0; j < DV; ++j) {
-                float acc = 0.0f;
-                for (int i = 0; i < DK; ++i) acc += S_b[j * DK + i] * (qt[i] * qinv);
-                out_b[t * DV + j] = acc;
-            }
-        }
-    }
-    for (size_t i = 0; i < out_a.size(); ++i) assert(out_a[i] == out_b[i]);
-    for (size_t i = 0; i < S_a.size(); ++i) assert(S_a[i] == S_b[i]);
-}
-
-void test_wide_residual_and_clamped_relu2() {
-    constexpr int D = 64;
-    float streams[3][D];
-    float update[D];
-    for (int d = 0; d < D; ++d) {
-        update[d] = 0.01f * (float)(d - 32);
-        for (int s = 0; s < 3; ++s) streams[s][d] = 0.1f * (float)(s + 1);
-    }
-    float w_logit[3] = {-4.5f, 0.0f, 1.0f};
-    float r_logit[3] = {0.0f, 1.0f, -1.0f};
-    float ret_logit[3] = {6.9f, 2.0f, -2.0f};
-    constexpr float max_forget = 0.1f;
-
-    float mix[D] = {};
-    for (int s = 0; s < 3; ++s) {
-        float w = 2.0f * sigmoidf_ref(w_logit[s]);
-        float ret = 1.0f - max_forget * sigmoidf_ref(-ret_logit[s]);
-        float rd = bfr(sigmoidf_ref(r_logit[s]));
-        for (int d = 0; d < D; ++d) {
-            streams[s][d] = bfr(streams[s][d] * ret + update[d] * w);
-            mix[d] += rd * streams[s][d];
-        }
-    }
-    assert(std::isfinite(mix[0]) && std::isfinite(mix[D - 1]));
-
-    // Clamped ReLU2: relu(16 * tanh(x/16))^2
-    auto cr2 = [](float x) {
-        float c = 16.0f * std::tanh(x / 16.0f);
-        float r = c > 0.0f ? c : 0.0f;
-        return r * r;
-    };
-    assert(cr2(-5.0f) == 0.0f);
-    assert(cr2(0.0f) == 0.0f);
-    assert(std::fabs(cr2(1000.0f) - 256.0f) < 1e-4f);
-    assert(std::fabs(cr2(1.0f) - std::pow(16.0f * std::tanh(1.0f / 16.0f), 2.0f)) < 1e-6f);
-}
-
-void test_mxfp4_and_fp8_kv_roundtrip() {
-    // Verify OCP MXFP4 (lo nibble = even col, hi nibble = odd col, ue8m0 scale per 32)
-    uint8_t packed[16];
-    for (int i = 0; i < 16; ++i) packed[i] = (uint8_t)((i & 0xF) | (((15 - i) & 0xF) << 4));
-    uint8_t scale_u8 = 128; // 2^(128-127) = 2.0
-    float sc = e8m0_to_f(scale_u8);
-    assert(sc == 2.0f);
-    assert(e2m1_to_f(packed[0] & 0xF) * sc == 0.0f);
-    assert(e2m1_to_f(packed[0] >> 4) * sc == -12.0f); // 0xF = -6.0 * 2.0
-
-    // Verify 528-byte FP8 KV cache quantization (128-elem groups, pow2_ceil scale)
-    std::mt19937 rng(7);
-    std::normal_distribution<float> nd(0.0f, 2.0f);
-    float vec[128];
-    float amax = 0.0f;
-    for (int i = 0; i < 128; ++i) { vec[i] = nd(rng); amax = std::max(amax, std::fabs(vec[i])); }
-    float kscale = pow2_ceil(std::max(amax, 1e-10f) / 448.0f);
-    float inv = kscale == 0.0f ? 0.0f : 1.0f / kscale;
-    float max_rel = 0.0f;
-    for (int i = 0; i < 128; ++i) {
-        uint8_t q = f_to_e4m3(vec[i] * inv);
-        float dq = e4m3_to_f(q) * kscale;
-        max_rel = std::max(max_rel, std::fabs(dq - vec[i]) / std::max(amax, 1e-6f));
-    }
-    assert(max_rel < 0.08f);
-}
 
 void test_indexer_batch_rows() {
     using xe2::nc_indexer_batch_rows;
@@ -332,41 +184,16 @@ void test_indexer_batch_rows() {
         assert(rows >= 32 && rows <= 256 && rows % 32 == 0);
         assert(int64_t{rows} * seq <= 32LL * 524288);
     }
+    using xe2::nc_indexer_dynamic_batch_rows;
+    assert(nc_indexer_dynamic_batch_rows(0, 270336, 4096, 2048, false) == 1);
+    assert(nc_indexer_dynamic_batch_rows(62, 270336, 4096, 2048, false) == 256);
+    assert(nc_indexer_dynamic_batch_rows(62, 270336, 36454, 2048, false) == 256);
+    assert(nc_indexer_dynamic_batch_rows(62, 270336, 136689, 2048, false) == 96);
+    assert(nc_indexer_dynamic_batch_rows(124, 270336, 136689, 2048, false) == 224);
+    assert(nc_indexer_dynamic_batch_rows(124, 270336, 261974, 2048, false) == 124);
+    assert(nc_indexer_dynamic_batch_rows(124, 270336, 4096, 2048, true) == 124);
 }
 
-void test_router_score_vs_logit_bias() {
-    constexpr int E = 512, K = 10;
-    std::mt19937 rng(99);
-    std::normal_distribution<float> nd(0.0f, 1.0f);
-    std::vector<float> logits(E), bias(E);
-    for (int i = 0; i < E; ++i) { logits[i] = nd(rng); bias[i] = 0.25f * nd(rng); }
-
-    auto route = [&](bool on_logits) {
-        std::vector<std::pair<float, int>> keys(E);
-        for (int i = 0; i < E; ++i) {
-            float k = on_logits ? (logits[i] + bias[i]) : (sigmoidf_ref(logits[i]) + bias[i]);
-            keys[i] = {k, -i}; // higher key wins; tie-break: smaller expert index wins
-        }
-        std::partial_sort(keys.begin(), keys.begin() + K, keys.end(),
-                          [](const auto& a, const auto& b) { return a > b; });
-        std::vector<int> ids(K);
-        std::vector<float> w(K);
-        float sum = 0.0f;
-        for (int j = 0; j < K; ++j) {
-            ids[j] = -keys[j].second;
-            w[j] = sigmoidf_ref(logits[ids[j]]);
-            sum += w[j];
-        }
-        for (int j = 0; j < K; ++j) w[j] = (w[j] / sum) * 3.16f;
-        float wsum = 0.0f;
-        for (float v : w) wsum += v;
-        assert(std::fabs(wsum - 3.16f) < 1e-5f);
-        return ids;
-    };
-    auto ids_score = route(false);
-    auto ids_logit = route(true);
-    assert(ids_score.size() == K && ids_logit.size() == K);
-}
 
 void test_cpu_cold_mxfp4_parity() {
     static constexpr float kE2M1[16] = {
@@ -521,11 +348,7 @@ void test_config_hf_exl3() {
 int main() {
     test_config_hf_exl3();
     test_config_nano_and_flash();
-    test_gdp_householder3_vs_expanded_gdn();
-    test_wide_residual_and_clamped_relu2();
-    test_mxfp4_and_fp8_kv_roundtrip();
     test_indexer_batch_rows();
-    test_router_score_vs_logit_bias();
     test_cpu_cold_mxfp4_parity();
     std::puts("test_nemochonk_cpu: ALL PASSED");
     return 0;

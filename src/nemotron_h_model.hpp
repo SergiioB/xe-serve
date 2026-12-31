@@ -27,10 +27,12 @@
 #include "nemotron_h_config.hpp"
 #include "qwen4_exl3.hpp"
 #include "sampler.hpp"
+#include "xefitq_v4_dispatch.hpp"
 
 #include <array>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -66,6 +68,7 @@ public:
         void* norm = nullptr;
         // Mamba-2
         I8Linear in_proj, out_proj;
+        XeFitqV4Linear xf_in_proj, xf_out_proj;
         void* conv_w = nullptr;
         void* conv_b = nullptr;
         void* A_log = nullptr;
@@ -76,12 +79,14 @@ public:
         void* ssm_state = nullptr;   // [num_slots, heads, head_dim, state] FP32
         // attention (q | k | v fused into one int8 linear)
         I8Linear qkv, o;
+        XeFitqV4Linear xf_q, xf_k, xf_v, xf_o;
         void* k_cache = nullptr;  // [num_slots, max_seq, Hkv, D] BF16
         void* v_cache = nullptr;
         // MoE
         void* router = nullptr;       // BF16 [E, H]
         void* router_bias = nullptr;  // F32 [E]
         I8Linear sh_up, sh_down;
+        XeFitqV4Linear xf_sh_up, xf_sh_down;
         X4Stack up, down;
         X3Stack x3_up, x3_down;  // Exl3Mul1 only
     };
@@ -135,8 +140,8 @@ public:
     void read_last_logits_row(int row, float* dst);
 
     // ---- Speculative verify (src/nemotron_h_verify.cpp) ----
-    static constexpr int kMaxVerifyRows = 8;  // the anchor + up to 7 drafts
-    static constexpr int kMaxSlots = kMaxVerifyRows;  // serve --max-concurrent 1..kMaxSlots: one row per slot in step_rows
+    static constexpr int kMaxVerifyRows = 8;  // the anchor + up to 7 DFlash drafts
+    static constexpr int kMaxSlots = 16;      // serve --max-concurrent 1..kMaxSlots: one row per slot in step_rows
     // Copy the output of each listed layer (residual stream after that layer, HF hidden_states[L + 1]) for every row of
     // every later forward into tap slot j: d_taps_ [n_taps][kMaxChunk][H] BF16. Call before the first forward.
     void enable_taps(const std::vector<int>& layer_ids);
@@ -157,6 +162,13 @@ public:
     std::vector<uint8_t> read_recurrent_state(int slot = 0);
     int next_pos() const { return slot_pos_[0]; }  // slot 0: the serial sequence's next position
     int slot_pos(int slot) const { return slot_pos_[(size_t)slot]; }
+    bool verify_pending() const { return verify_m_ != 0; }
+    bool zero_wait_device_ready() const noexcept { return d_logits_ != nullptr && mod_xe2_ != nullptr; }
+    L0Runtime& zero_wait_l0() noexcept { return l0_; }
+    ze_module_handle_t zero_wait_mod_ops() const noexcept { return mod_xe2_; }
+    ze_module_handle_t zero_wait_mod_ops_128() const noexcept { return nullptr; }
+    void* zero_wait_device_logits(int rows) const noexcept { return (rows == 1) ? d_logits_ : d_vlogits_; }
+    void* verify_logits_device() const noexcept { return d_vlogits_; }
 
 private:
     friend class NemotronHDFlashDrafter;
@@ -192,6 +204,17 @@ private:
     void* lm_head_ = nullptr;      // BF16 [V, H] (xebit4_mixed); nullptr for Exl3Mul1
     Q4Exl3Part lm_x3_;             // Exl3Mul1: native mul1 lm_head (FP32 logits)
     bool exl3_ = false;            // cfg_.quant == Exl3Mul1
+    bool xefitq_v4_ = false;       // XeFITQ v4.0/v4.1 safetensors detected
+    Exl3PrefillDtype xefitq_prefill_policy_ = Exl3PrefillDtype::Auto;
+    std::unique_ptr<XeFitqV4EngineState> xefitq_state_;
+    XeFitqV4Kernels xefitq_kernels_{};
+    void* d_xf_h16_ = nullptr;
+    void* d_xf_a8_ = nullptr;
+    void* d_xf_sx_ = nullptr;
+    void* d_xf_strip_ = nullptr;
+    size_t xf_strip_bytes_ = 0;
+    int xf_max_rows_ = 0;
+    void* d_xf_part_ = nullptr;
     bool prefill_w8a8_ = true;      // prompt int8_had128 rows use native INT8 DPAS unless XE_NO_NH_W8A8_PREFILL is set
     bool prefill_moe_w4a8_ = true;  // routed XeBit4 prompt tiles use W4A8 INT8 DPAS unless XE_NO_NH_MOE_W4A8 is set
     int zx_n_ = 0;                 // row width of in_proj's output rows: mamba_in_proj_n, or its 128-padded EXL3 width
@@ -267,16 +290,17 @@ private:
     ze_command_list_handle_t graphs_[6][2]{};  // [attention split bucket][with lm_head]
 
     // multi-slot decode state
-    void* d_slot_ = nullptr;  // [kMaxVerifyRows] I32: slot of each row of step_rows
-    int* h_slot_tok_ = nullptr;  // pinned [kMaxVerifyRows] staging of one decode_slots call
+    void* d_slot_ = nullptr;  // [kMaxSlots] I32: slot of each row of step_rows
+    int* h_slot_tok_ = nullptr;  // pinned [kMaxSlots] staging of one decode_slots call
     int* h_slot_pos_ = nullptr;
     int* h_slot_out_ = nullptr;
     int* h_graph_slot_ = nullptr;  // pinned: the slot of the recorded one-row graph
     ze_command_list_handle_t slot_graphs_[6]{};  // one-row step_rows, by attention split bucket
+    std::map<std::vector<int>, ze_command_list_handle_t> slot_multi_graphs_;  // head step_rows graphs keyed by (n, run pattern)
     int last_rows_ = 0;         // rows of the last decode_slots call: read_topk_logits(last_rows_, K) reads their logits
     std::vector<int> row_rank_;  // decode_slots input row -> row of the step (rows ordered by attention split bucket)
-    int* h_slot_ids_ = nullptr;  // pinned [kMaxVerifyRows]: slot of each step row (immediate path)
-    float* h_slot_tkv_ = nullptr;  // pinned [kMaxVerifyRows * 64]: GPU top-k of one decode_slots call, step row order
+    int* h_slot_ids_ = nullptr;  // pinned [kMaxSlots]: slot of each step row (immediate path)
+    float* h_slot_tkv_ = nullptr;  // pinned [kMaxSlots * 64]: GPU top-k of one decode_slots call, step row order
     int* h_slot_tki_ = nullptr;
 
     // speculative verify state
@@ -289,9 +313,9 @@ private:
     std::vector<void*> v_conv_;     // per Mamba layer: verify rows of the conv output [kMaxVerifyRows, CD] BF16
     std::vector<void*> v_ssm_;      // XE_NH_SSM_CHECKPOINTS: per Mamba layer, one FP32 state per verify row
     void* d_ssm_tmp_ = nullptr;     // legacy verify path only: one layer's SSM state copy
-    void* d_vmid_o_ = nullptr;      // verify split-attention partials [kMaxVerifyRows, Hq, 128, D] FP32
+    void* d_vmid_o_ = nullptr;      // shared split-attention/top-k partials [kMaxSlots, Hq, 128, D] FP32
     void* d_vmid_ml_ = nullptr;
-    void* d_vlogits_ = nullptr;     // [kMaxVerifyRows, V] FP32
+    void* d_vlogits_ = nullptr;     // [kMaxSlots, V] FP32
     void* d_vwg_val_ = nullptr;
     void* d_vwg_idx_ = nullptr;
     void* d_vout_ = nullptr;        // [kMaxVerifyRows] I32
@@ -309,6 +333,8 @@ private:
     void commit_body(int n);
     void capture_tap(int layer, int rows);
     void i8_dec_rows(const I8Linear& lin, void* x, void* y, int M);
+    void xefitq_linear_rows(const XeFitqV4Linear& lin, const void* x_bf16, void* y_bf16, int M,
+                            int out_stride = 0, int col_off = 0);
 
     void load(const std::string& kernel_dir, const std::string& model_dir);
     void load_exl3_kernels(const std::string& kernel_dir);
@@ -372,7 +398,7 @@ struct NhTopkBatchLayout {
     size_t part_bytes = 0;
 };
 inline NhTopkBatchLayout nh_topk_batch_layout(int n_rows, int K, int num_wg, size_t scratch_bytes) {
-    if (n_rows < 1 || n_rows > NemotronHEngine::kMaxVerifyRows || K < 1 || K > 64 || num_wg < 1) {
+    if (n_rows < 1 || n_rows > NemotronHEngine::kMaxSlots || K < 1 || K > 64 || num_wg < 1) {
         throw std::runtime_error("NemotronH verify: batched top-k rows/K/num_wg out of range (fail-closed)");
     }
     NhTopkBatchLayout lay;
