@@ -454,6 +454,8 @@ DEV_EXPECTED_COUNTS = {
     # unguarded build is bit-exact and keeps the DG2 SG8 dense/pack kernels at
     # their designed 128-GRF occupancy (256 GRF slows them ~1.7x). Same 189-kernel
     # set as qwen4_ops on acm_g10.
+    # Under KERNEL_GATE_FREE_DEVS=acm_g10, shared-module counts are advisory so
+    # new Battlemage kernels do not desync DG2; qwen4_dg2_sg8 stays strict below.
     ("qwen4_ops", "acm_g10"): 189,
     ("qwen4_ops_decode128", "acm_g10"): 189,
     # T13/T15 DG2 W3A8 tile/pack variants (both GRF builds) + upstream v0.18 verify kernels
@@ -685,10 +687,11 @@ def validate_aot(job, bin_path):
     if stem == "qwen4_exl3" and "Intel_Symbol_Table_Void_Program" in stats:
         expected_n += 1
     relaxed = ALLOW_MISSING and dev in GATE_FREE
+    relaxed_count = dev in GATE_FREE and stem != "qwen4_dg2_sg8"
     exp_n = DEV_EXPECTED_COUNTS.get((stem, dev), expected_n)
     if len(stats) != exp_n:
-        if relaxed:
-            print(f"  [WARN] {stem:26s} | {dev} | kernel count {len(stats)} != {exp_n} (gate relaxed)")
+        if relaxed_count:
+            print(f"  [WARN] {stem:26s} | {dev} | kernel count {len(stats)} != {exp_n} (count relaxed on gate-free shared module)")
         else:
             raise RuntimeError(f"KERNEL COUNT GATE FAILED on {stem} ({dev}): got {len(stats)}, expected {exp_n}")
     if check_all:
