@@ -2,15 +2,15 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:676",
-      "source": "pr",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "Centralize host cache and shared-memory creation and gate tmpfs leaks",
-      "branch": "cursor/host-cache-leak-gate-9360",
-      "pr": 676,
-      "url": "https://github.com/SergiioB/xe-serve/pull/676",
-      "sha": "eee95f87fb9a6931e086ff57d395c36a2c911b52",
+      "key": "branch:main",
+      "source": "commit",
+      "agent": "@cursor[bot]",
+      "author": "cursor[bot]",
+      "topic": "Centralize host cache and shared-memory creation and gate tmpfs leaks (#676)",
+      "branch": "main",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/d1acc213e2ca857ef72d61d8e98938a1d85493b9",
+      "sha": "d1acc213e2ca857ef72d61d8e98938a1d85493b9",
       "areas": [
         "kernels/build_all.sh",
         "src/addons.hpp",
@@ -25,11 +25,11 @@
         "src/xe_host_cache.hpp",
         "tests/ratchet_baseline.json"
       ],
-      "commits": 0,
-      "note": "PR #676 synchronize",
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T18:25:39Z",
-      "expires_at": "2026-12-31T18:27:39Z"
+      "updated_at": "2026-12-31T18:35:07Z",
+      "expires_at": "2026-12-31T18:37:07Z"
     }
   ]
 }
