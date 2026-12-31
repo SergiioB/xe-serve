@@ -2,34 +2,27 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:531",
-      "source": "pr",
-      "agent": "@TheApsik",
-      "author": "TheApsik",
-      "topic": "feat(muse) Video support for Muse Glimmer 1.5",
-      "branch": "video-support",
-      "pr": 531,
-      "url": "https://github.com/SergiioB/xe-serve/pull/531",
-      "sha": "32ef9f848fe3faf46846c78806dc25a8edb132b4",
+      "key": "branch:feat/moonshot-kroq-formal-abi-verifier",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "kroq: add Lean 4 ABI proofs, CPU/ASan verifier, OpenCL cross-check, and overflow guards",
+      "branch": "feat/moonshot-kroq-formal-abi-verifier",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/59b91ff387636d8e2d4b841bc0d58ec1606200ad",
+      "sha": "59b91ff387636d8e2d4b841bc0d58ec1606200ad",
       "areas": [
-        "src/dense_batch_scheduler.hpp",
-        "src/http_server.cpp",
-        "src/http_server.hpp",
-        "src/muse_batch.hpp",
-        "src/muse_batch_vision.hpp",
-        "src/muse_glimmer_video.hpp",
-        "src/muse_glimmer_video_ffmpeg.cpp",
-        "src/muse_glimmer_video_stub.cpp",
-        "src/muse_glimmer_vision.cpp",
-        "src/muse_glimmer_vision.hpp",
-        "src/muse_glimmer_vision_cpu.hpp",
-        "src/nemochonk_vision_cpu.hpp"
+        "src/xefitq_v4_moe_slab.hpp",
+        "src/xefitq_v4_zipf_lmhead.hpp",
+        "tests/test_kroq_formal_abi_cpu.cpp",
+        "tests/test_kroq_ocl_abi_cpu.py",
+        "proofs/kroq_abi/KroqAbi.lean"
       ],
-      "commits": 0,
-      "note": "PR #531 synchronize",
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to feat/moonshot-kroq-formal-abi-verifier",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T11:14:21Z",
-      "expires_at": "2026-12-31T11:16:21Z"
+      "updated_at": "2026-12-31T11:17:45Z",
+      "expires_at": "2026-12-31T11:19:45Z"
     }
   ]
 }
