@@ -6279,8 +6279,12 @@ Qwen4Engine::~Qwen4Engine() {
         std::fprintf(stderr, "%s\n", moe_cache_summary().c_str());
     }
     if (moe_hot_) moe_hot_save("shutdown");
-    kv_resident_release_stage();
-    kv_resident_clear_cache();
+    try {
+        if (!l0_.dma_fault_poisoned_) {
+            kv_resident_release_stage();
+            kv_resident_clear_cache();
+        }
+    } catch (...) {}
 }
 
 void Qwen4Engine::load_kernels(const std::string& kdir) {
@@ -18189,8 +18193,7 @@ void Qwen4Engine::kv_resident_invalidate_cache() {
             l0_.sync();
         }
         if (d_kv_gpu_hand_) {
-            const int zero = 0;
-            l0_.h2d(d_kv_gpu_hand_, &zero, sizeof(int));
+            l0_.memset_zero(d_kv_gpu_hand_, sizeof(int));
         }
         l0_.sync();
     }
@@ -18473,7 +18476,7 @@ void Qwen4Engine::kv_resident_sparse_copy(int ql, int M, const int* sel, const i
         if (b >= slot_len) return;
         const int32_t pid = zc_->pool->slot_phys_id(active_slot_, b);
         if (!zc_->pool->is_host_block(pid)) return;
-        const int g = (int)(((size_t)tok & Q4KvBlockGeom::kBlockMask) / (size_t)std::max(1, ratio));
+        const int g = (int)(((size_t)tok & (Q4KvBlockGeom::kBlockTokens - 1)) / (size_t)std::max(1, ratio));
         if (g < 0 || g >= groups_per_block) return;
         q4_kv_stage_group_set(&want_g[b * 4], g);
     };
@@ -18572,7 +18575,7 @@ void Qwen4Engine::kv_resident_sparse_copy(int ql, int M, const int* sel, const i
     }
     for (int tok : tail_tok) {
         const int b = tok >> Q4KvBlockGeom::kBlockShift;
-        const int g = (tok & (int)Q4KvBlockGeom::kBlockMask) / std::max(1, ratio);
+        const int g = (tok & (int)(Q4KvBlockGeom::kBlockTokens - 1)) / std::max(1, ratio);
         int s = find_hit(b);
         if (s < 0) continue;
         if (g >= 0 && g < groups_per_block && group_on(kv_res_meta_[(size_t)s].groups, g)) continue;
@@ -18607,12 +18610,12 @@ void Qwen4Engine::kv_resident_sparse_copy(int ql, int M, const int* sel, const i
             const int b = sl.tok0 >> Q4KvBlockGeom::kBlockShift;
             const auto* host = static_cast<const uint8_t*>(
                 zc_->pool->block_layer_ptr(zc_->pool->slot_phys_id(active_slot_, b), ql));
-            const size_t local = (size_t)(sl.tok0 & (int)Q4KvBlockGeom::kBlockMask);
+            const size_t local = (size_t)(sl.tok0 & (int)(Q4KvBlockGeom::kBlockTokens - 1));
             const size_t kb = (size_t)sl.ntok * k_tok;
             const size_t sb = (size_t)sl.ntok * s_tok;
             q4_kv_stage_pack_slice(host, stage + off, hkv, (int)local, sl.ntok);
             h_kv_sparse_dst_[i] = (uint64_t)reinterpret_cast<uintptr_t>(slot_ptr(sl.slot));
-            h_kv_sparse_tok0_[i] = sl.tok0 & (int)Q4KvBlockGeom::kBlockMask;
+            h_kv_sparse_tok0_[i] = sl.tok0 & (int)(Q4KvBlockGeom::kBlockTokens - 1);
             h_kv_sparse_ntok_[i] = sl.ntok;
             h_kv_sparse_off_[i] = (int)off;
             off += 2 * kb + 2 * sb;
@@ -18649,14 +18652,12 @@ void Qwen4Engine::kv_resident_release_gpu() {
     drop_dev(d_kv_gpu_want_, (size_t)kv_gpu_blocks_ * 4 * sizeof(uint64_t));
     drop_host(h_kv_gpu_is_host_);
     drop_host(h_kv_gpu_base_);
-    kv_gpu_blocks_ = 0;
     drop_dev(d_kv_gpu_ql_, (size_t)kv_gpu_slots_ * sizeof(int));
     drop_dev(d_kv_gpu_blk_, (size_t)kv_gpu_slots_ * sizeof(int));
     drop_dev(d_kv_gpu_host_, (size_t)kv_gpu_slots_ * sizeof(uint64_t));
     drop_dev(d_kv_gpu_ref_, (size_t)kv_gpu_slots_ * sizeof(uint8_t));
     drop_dev(d_kv_gpu_used_, (size_t)kv_gpu_slots_ * sizeof(uint8_t));
     drop_dev(d_kv_gpu_groups_, (size_t)kv_gpu_slots_ * 4 * sizeof(uint64_t));
-    kv_gpu_slots_ = 0;
     drop_dev(d_kv_gpu_hand_, sizeof(int));
     drop_dev(d_kv_gpu_status_, sizeof(int));
     drop_dev(d_kv_gpu_miss_count_, sizeof(int));
@@ -18668,12 +18669,14 @@ void Qwen4Engine::kv_resident_release_gpu() {
     drop_dev(d_kv_gpu_miss_ntok_, (size_t)kv_gpu_miss_cap_ * sizeof(int));
     drop_dev(d_kv_gpu_map_, (size_t)kv_gpu_qsa_ * (size_t)kv_gpu_map_stride_ * sizeof(int));
     drop_dev(d_kv_gpu_wanted_, (size_t)kv_gpu_blocks_ * sizeof(uint8_t));
-    kv_gpu_map_stride_ = 0;
-    kv_gpu_qsa_ = 0;
     drop_host(h_kv_gpu_miss_blk_);
     drop_host(h_kv_gpu_miss_slot_);
     drop_host(h_kv_gpu_miss_tok0_);
     drop_host(h_kv_gpu_miss_ntok_);
+    kv_gpu_blocks_ = 0;
+    kv_gpu_slots_ = 0;
+    kv_gpu_map_stride_ = 0;
+    kv_gpu_qsa_ = 0;
     kv_gpu_miss_cap_ = 0;
 }
 
@@ -18689,6 +18692,8 @@ void Qwen4Engine::kv_resident_ensure_gpu() {
     kv_gpu_blocks_ = blocks;
     kv_gpu_slots_ = slots;
     kv_gpu_miss_cap_ = miss_cap;
+    kv_gpu_qsa_ = qsa;
+    kv_gpu_map_stride_ = blocks;
     h_kv_gpu_is_host_ = static_cast<uint8_t*>(l0_.alloc_host((size_t)qsa * (size_t)blocks * sizeof(uint8_t), 64));
     h_kv_gpu_base_ = static_cast<uint64_t*>(l0_.alloc_host((size_t)qsa * (size_t)blocks * sizeof(uint64_t), 64));
     d_kv_gpu_is_host_ = static_cast<uint8_t*>(l0_.alloc_device((size_t)qsa * (size_t)blocks * sizeof(uint8_t), 64));
@@ -18714,8 +18719,6 @@ void Qwen4Engine::kv_resident_ensure_gpu() {
     d_kv_gpu_miss_slot_ = static_cast<int*>(l0_.alloc_device((size_t)miss_cap * sizeof(int), 64));
     d_kv_gpu_miss_tok0_ = static_cast<int*>(l0_.alloc_device((size_t)miss_cap * sizeof(int), 64));
     d_kv_gpu_miss_ntok_ = static_cast<int*>(l0_.alloc_device((size_t)miss_cap * sizeof(int), 64));
-    kv_gpu_map_stride_ = blocks;
-    kv_gpu_qsa_ = qsa;
     d_kv_gpu_map_ = static_cast<int*>(l0_.alloc_device((size_t)qsa * (size_t)blocks * sizeof(int), 64));
     d_kv_gpu_wanted_ = static_cast<uint8_t*>(l0_.alloc_device((size_t)blocks * sizeof(uint8_t), 64));
     l0_.memset_zero(d_kv_gpu_ql_, (size_t)slots * sizeof(int));
@@ -18841,7 +18844,7 @@ bool Qwen4Engine::kv_resident_sparse_gpu(int ql, int M) {
             const int ntok = h_kv_gpu_miss_ntok_[i];
             const auto* host = static_cast<const uint8_t*>(
                 zc_->pool->block_layer_ptr(zc_->pool->slot_phys_id(active_slot_, (size_t)b), ql));
-            const size_t local_tok = (size_t)(tok0 & (int)Q4KvBlockGeom::kBlockMask);
+            const size_t local_tok = (size_t)(tok0 & (int)(Q4KvBlockGeom::kBlockTokens - 1));
             const size_t kb = (size_t)ntok * k_tok;
             const size_t sb = (size_t)ntok * s_tok;
             q4_kv_stage_pack_slice(host, stage + off, hkv, (int)local_tok, ntok);

@@ -2377,9 +2377,6 @@ public:
     bool can_layer_major_prefill() const { return false; }
     void set_next_prefill_hint(const int* full_prompt, int full_prompt_len, int next_pos0, int next_M) { ranks_[0]->set_next_prefill_hint(full_prompt, full_prompt_len, next_pos0, next_M); }
     int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false, const std::function<bool()>& = nullptr, bool = false, const std::function<bool(int)>& = {}) { return 0; }
-    bool can_resident_kv_stage_prefill() const { return false; }
-    int forward_prefill_resident_stage(const int*, int, int, int, int*, bool, float*, bool = false,
-                                       const std::function<bool()>& = nullptr, bool = false, bool = true) { return 0; }
     // defer: every rank whose commit replays its graph leaves it in flight. Rank 0's completes under the
     // drafter's next queue sync. On the other ranks the next forward may be submitted while it still runs; the
     // barrier that opens enqueue_step_body orders the two, and the commit's host positions have their own stage.
