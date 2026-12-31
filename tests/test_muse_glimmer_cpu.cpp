@@ -879,8 +879,8 @@ void test_muse_reasoning_splitter_and_atem_parser() {
         std::vector<ChatMessage> msgs;
         ChatMessage video_msg;
         video_msg.role = "user";
-        video_msg.parts.push_back({ChatContentPart::Kind::Video, "", 0, 0, true});
-        video_msg.parts.push_back({ChatContentPart::Kind::Text, "What is in this video?", 0, 0, false});
+        video_msg.parts.push_back({ChatContentPart::Kind::Video, "", 0, 0});
+        video_msg.parts.push_back({ChatContentPart::Kind::Text, "What is in this video?", 0, 0});
         msgs.push_back(std::move(video_msg));
         ChatMessage text_only;
         text_only.role = "user";
@@ -1130,9 +1130,9 @@ int run_dump_template(const std::string& cases_path) {
                 for (const auto& part : jm.at("content").arr) {
                     const std::string pt = part.has("type") ? part.at("type").str : "";
                     if (pt == "image" || pt == "input_image" || pt == "image_url") {
-                        m.parts.push_back({ChatContentPart::Kind::Image, "", 1, 0, false});
+                        m.parts.push_back({ChatContentPart::Kind::Image, "", 1, 0});
                     } else if (pt == "video" || pt == "input_video" || pt == "video_url") {
-                        m.parts.push_back({ChatContentPart::Kind::Video, "", 0, 0, true});
+                        m.parts.push_back({ChatContentPart::Kind::Video, "", 0, 0});
                     } else if (pt == "text" || pt == "input_text" || pt == "output_text") {
                         m.parts.push_back({ChatContentPart::Kind::Text, part.has("text") ? part.at("text").str : "", 0});
                     }
