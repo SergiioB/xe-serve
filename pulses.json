@@ -6,11 +6,11 @@
       "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "router: guard worker unloads by generation and report uptime (#672)",
+      "topic": "router: expose model-scoped probes without activating a worker (#671)",
       "branch": "main",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/59c0771c5abb91954775ef8216e01bdd69d8d5c8",
-      "sha": "59c0771c5abb91954775ef8216e01bdd69d8d5c8",
+      "url": "https://github.com/SergiioB/xe-serve/commit/bb9b4431a086f32c9141f9c6273d063faafb41ba",
+      "sha": "bb9b4431a086f32c9141f9c6273d063faafb41ba",
       "areas": [
         "src/router_server.cpp",
         "src/router_server.hpp",
@@ -20,8 +20,8 @@
       "commits": 1,
       "note": "Pushed 1 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T19:08:03Z",
-      "expires_at": "2026-12-31T19:10:03Z"
+      "updated_at": "2026-12-31T19:08:18Z",
+      "expires_at": "2026-12-31T19:10:18Z"
     }
   ]
 }
