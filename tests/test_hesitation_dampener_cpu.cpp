@@ -659,10 +659,32 @@ int main() {
 
         // Overflowed (> 24 bytes) or unfoldable words are barriers: their tail never completes a phrase.
         check(feed_count(cfg, "Déjame aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa revisar ") == 0, "overflowed middle word blocks the phrase");
-        check(feed_count(cfg, "Déjame Å revisar ") == 0, "unfoldable letter (Å) blocks the phrase");
+        check(feed_count(cfg, "Déjame ß revisar ") == 0, "unfoldable Latin-1 letter (ß, U+00DF) blocks the phrase");
+        check(feed_count(cfg, "Déjame ł revisar ") == 0, "unfoldable Latin Extended-A letter (ł, U+0142) blocks the phrase");
         check(feed_count(cfg, std::string(30, 'a') + " Espera, ") == 1, "barrier word does not block a later single-word interjection");
         check(feed_count(cfg, std::string(30, 'a') + "Espera, ") == 0, "overlong run glued to Espera is one overflowed word (v4.0 rule)");
         check(feed_count(cfg, "Hmm aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ") == 1, "barrier after Hmm keeps the exact EN hit");
+
+        // Red-team D1/D2 regressions: invalid UTF-8 fail-closed, non-space phrase barriers, NBSP/aborted-UTF-8 non-anchors.
+        {
+            HesitationEntry bad_e;
+            std::string bad_err;
+            check(parse_hesitation_entry("\xC3""A", bad_e) == HesitationEntryError::BadChar,
+                  "D1: invalid UTF-8 lead 0xC3 + ASCII 'A' rejected by parse_hesitation_entry");
+            check(!valid_hesitation_preset_or_csv("\xC3""A", bad_err),
+                  "D1: invalid UTF-8 CSV entry rejected by valid_hesitation_preset_or_csv");
+            check(feed_count(cfg, "En. realidad, ") == 0, "D2: period breaks 'En. realidad,'");
+            check(feed_count(cfg, "En\nrealidad, ") == 0, "D2: newline breaks 'En\\nrealidad,'");
+            check(feed_count(cfg, "a = ver, ") == 0, "D2: operator '=' breaks 'a = ver,'");
+            check(feed_count(cfg, "if (a) ver, ") == 0, "D2: paren ')' breaks 'if (a) ver,'");
+            check(feed_count(cfg, "x[a].ver, ") == 0, "D2: bracket/dot breaks 'x[a].ver,'");
+            check(feed_count(cfg, "opcion a:\nver. ") == 0, "D2: colon+newline breaks 'opcion a:\\nver.'");
+            check(feed_count(cfg, "un, momento, ") == 0, "D2: comma breaks 'un, momento,'");
+            check(feed_count(cfg, "Déjame. revisar ") == 0, "D2: period breaks 'Déjame. revisar'");
+            check(feed_count(cfg, "veamos; de: nuevo ") == 0, "D2: semicolons/colons break 'veamos; de: nuevo'");
+            check(feed_count(cfg, "espera\xC2\xA0""a que ") == 0, "D2: UTF-8 NBSP (U+00A0) does not anchor 'Espera,'");
+            check(feed_count(cfg, "espera\xC3""a ") == 0, "D2: aborted UTF-8 lead byte does not anchor 'Espera,'");
+        }
     }
 
     // 12. English triggers are regression-free inside the multilingual preset (exact v4.0 entries over UTF-8 text).

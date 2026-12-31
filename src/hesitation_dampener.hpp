@@ -129,7 +129,8 @@ inline HesitationEntryError parse_hesitation_entry(std::string_view raw, Hesitat
                 if (!std::isalpha(c)) return HesitationEntryError::BadChar;
                 out.bytes[out.len++] = static_cast<char>(std::tolower(c));
                 ++i;
-            } else if (c == 0xC3 && i + 1 < raw.size()) {
+            } else if (c == 0xC3 && i + 1 < raw.size() &&
+                       (static_cast<unsigned char>(raw[i + 1]) & 0xC0u) == 0x80u) {
                 const char f = fold_latin1_letter(0xC0 | (static_cast<unsigned char>(raw[i + 1]) & 0x3F));
                 if (!f) return HesitationEntryError::BadChar;
                 out.bytes[out.len++] = f;
@@ -548,26 +549,30 @@ private:
         if (std::isalnum(c) || c == '_') {
             append_word_byte(raw);
             prev_was_word_ = true;
+        } else if (utf8_mode_) {
+            on_delim(static_cast<uint32_t>(c));
         } else if (prev_was_word_) {
-            flush_word(c);
+            flush_word(static_cast<uint32_t>(c));
             prev_was_word_ = false;
         }
     }
+
+    static constexpr uint32_t kInvalidUtf8Delim = 0xFFFFFFFFu;
 
     // Streaming UTF-8 decoder (state survives token-piece boundaries). Emits one classification event per
     // complete codepoint; Latin letters extend the current word, anything else delimits it.
     void feed_utf8(unsigned char c, char raw) noexcept {
         if (c < 0x80) {
-            if (utf8_need_ != 0) { // sequence aborted by an ASCII byte: the dangling lead byte delimits
+            if (utf8_need_ != 0) { // sequence aborted by an ASCII byte: invalid UTF-8 delimits (never anchors)
                 utf8_need_ = 0;
-                on_delim(static_cast<unsigned char>(utf8_raw_[0]));
+                on_delim(kInvalidUtf8Delim);
             }
             classify_byte(c, raw);
             return;
         }
         if (c < 0xC0) { // continuation byte
-            if (utf8_need_ == 0) { // stray continuation byte delimits
-                on_delim(c);
+            if (utf8_need_ == 0) { // stray continuation byte delimits (never anchors)
+                on_delim(kInvalidUtf8Delim);
                 return;
             }
             utf8_raw_[utf8_raw_len_++] = raw;
@@ -578,7 +583,7 @@ private:
         }
         if (utf8_need_ != 0) { // sequence aborted by a new lead byte
             utf8_need_ = 0;
-            on_delim(static_cast<unsigned char>(utf8_raw_[0]));
+            on_delim(kInvalidUtf8Delim);
         }
         utf8_raw_[0] = raw;
         utf8_raw_len_ = 1;
@@ -592,14 +597,23 @@ private:
             for (size_t i = 0; i < utf8_raw_len_; ++i) append_word_byte(utf8_raw_[i]);
             prev_was_word_ = true;
         } else {
-            on_delim(static_cast<unsigned char>(utf8_raw_[0]));
+            on_delim(cp);
         }
     }
 
-    void on_delim(unsigned delim) noexcept {
+    // Horizontal spaces separate words inside a multi-word phrase; any other delimiter (punctuation,
+    // newline, operator, bracket, invalid UTF-8) breaks multi-word adjacency via a history barrier.
+    static bool is_phrase_space(uint32_t cp) noexcept {
+        return cp == ' ' || cp == '\t' || cp == 0x00A0u;
+    }
+
+    void on_delim(uint32_t delim_cp) noexcept {
         if (prev_was_word_) {
-            flush_word(delim);
+            flush_word(delim_cp);
             prev_was_word_ = false;
+        }
+        if (utf8_mode_ && !is_phrase_space(delim_cp)) {
+            push_history(nullptr, 0);
         }
     }
 
@@ -613,11 +627,20 @@ private:
         }
     }
 
-    // Sentence punctuation or a line break after the phrase; any non-ASCII delimiter (ellipsis, dashes,
-    // smart quotes) qualifies too. ASCII `)` `]` `"` and plain spaces do not.
-    static bool anchor_delim(unsigned d) noexcept {
-        return d >= 0x80 || d == ',' || d == '.' || d == ';' || d == ':' || d == '!' || d == '?' ||
-               d == '\n' || d == '\r';
+    // Sentence/clause punctuation or a line break after the phrase; explicit Unicode punctuation
+    // codepoints (ellipsis, dashes, smart quotes, CJK/fullwidth punctuation) qualify. Plain spaces,
+    // UTF-8 NBSP (U+00A0), ASCII `)` `]` `"`, and invalid/aborted UTF-8 bytes do NOT anchor.
+    static bool anchor_delim(uint32_t cp) noexcept {
+        if (cp == ',' || cp == '.' || cp == ';' || cp == ':' || cp == '!' || cp == '?' ||
+            cp == '\n' || cp == '\r') {
+            return true;
+        }
+        return cp == 0x2026u || cp == 0x2013u || cp == 0x2014u || cp == 0x2015u ||
+               cp == 0x00A1u || cp == 0x00BFu ||
+               cp == 0x2018u || cp == 0x2019u || cp == 0x201Cu || cp == 0x201Du ||
+               cp == 0x00ABu || cp == 0x00BBu ||
+               cp == 0x3001u || cp == 0x3002u || cp == 0xFF0Cu || cp == 0xFF0Eu ||
+               cp == 0xFF1Au || cp == 0xFF1Bu || cp == 0xFF01u || cp == 0xFF1Fu;
     }
 
     void push_history(const char* data, size_t len) noexcept {
@@ -632,7 +655,7 @@ private:
         if (hist_count_ < kMaxHesitationPhraseWords) ++hist_count_;
     }
 
-    void flush_word(unsigned delim) noexcept {
+    void flush_word(uint32_t delim) noexcept {
         if (cur_overflow_) {
             cur_overflow_ = false;
             cur_len_ = 0;
