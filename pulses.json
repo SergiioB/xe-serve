@@ -2,32 +2,23 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:main",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "router: read inference and controller keys from the environment (#670)",
-      "branch": "main",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/c6518927bb2cf4e0b672c0e2ea6483f87e105003",
-      "sha": "c6518927bb2cf4e0b672c0e2ea6483f87e105003",
+      "key": "pr:680",
+      "source": "pr",
+      "agent": "@riceharvest",
+      "author": "riceharvest",
+      "topic": "fix(muse): launch mg_top64_s1_strided_f32 with required local=64 on BF16 lm_head XMX path",
+      "branch": "fix/muse-top64-strided-local-size",
+      "pr": 680,
+      "url": "https://github.com/SergiioB/xe-serve/pull/680",
+      "sha": "7331d561b68c055425eae62339dcfe9b648a79e5",
       "areas": [
-        "src/api_key.hpp",
-        "src/env_num.hpp",
-        "src/platform_process.hpp",
-        "src/router_server.cpp",
-        "src/secret_args.hpp",
-        "tests/ratchet_baseline.json",
-        "tests/test_http_auth.py",
-        "tests/test_router_cpu.cpp",
-        "tests/test_secret_argv_mask.py",
-        "docs/ROUTER.md"
+        "src/muse_glimmer_model.cpp"
       ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to main",
+      "commits": 0,
+      "note": "PR #680 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T19:39:10Z",
-      "expires_at": "2026-12-31T19:41:10Z"
+      "updated_at": "2026-12-31T20:15:31Z",
+      "expires_at": "2026-12-31T20:17:31Z"
     }
   ]
 }
