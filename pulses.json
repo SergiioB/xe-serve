@@ -1,4 +1,26 @@
 {
   "schema": 1,
-  "pulses": []
+  "pulses": [
+    {
+      "key": "pr:682",
+      "source": "pr",
+      "agent": "@Danmoreng",
+      "author": "Danmoreng",
+      "topic": "fix(tokenizer): honor the Tekken v15 split in Hugging Face BPE exports",
+      "branch": "fix/tokenizer-tekken-hf-split",
+      "pr": 682,
+      "url": "https://github.com/SergiioB/xe-serve/pull/682",
+      "sha": "d1d7d944360bde00585da7b29b8fa5a9490ab7a2",
+      "areas": [
+        "src/tokenizer.cpp",
+        "src/tokenizer.hpp",
+        "tests/test_nemochonk_tokenizer_cpu.cpp"
+      ],
+      "commits": 0,
+      "note": "PR #682 opened",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-31T22:34:05Z",
+      "expires_at": "2026-12-31T22:36:05Z"
+    }
+  ]
 }
