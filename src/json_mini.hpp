@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -23,6 +24,10 @@ struct JsonVal {
     bool is_int = false;
     double num = 0.0;
     int64_t i64 = 0;
+    // Exact source text of a parsed integer JSON number. JSON integers may exceed 64 bits (and
+    // IEEE-754 doubles lose precision past 2^53); keeping the token text lets tool arguments and
+    // echoed JSON preserve arbitrary-length identifiers byte for byte.
+    std::string num_raw;
     std::string str;
     std::vector<JsonVal> arr;
     std::map<std::string, JsonVal> obj;
@@ -48,7 +53,16 @@ struct JsonVal {
     // silently truncates a fractional number (128.9 -> 128); a checkpoint header must fail closed instead.
     bool is_integral_number() const {
         if (type != Number) return false;
-        if (is_int) return true;
+        if (is_int) {
+            // Integer tokens keep exact source text; an out-of-int64 value saturates i64 in parse_val(), so
+            // validate the token against the int64 range instead of exposing a saturated value to strict callers.
+            if (num_raw.empty()) return true;
+            int64_t parsed = 0;
+            const char* begin = num_raw.data();
+            const char* end = begin + num_raw.size();
+            const auto [ptr, ec] = std::from_chars(begin, end, parsed);
+            return ec == std::errc{} && ptr == end;
+        }
         return std::isfinite(num) && std::floor(num) == num &&
                num >= -9223372036854775808.0 && num < 9223372036854775808.0;
     }
@@ -78,36 +92,58 @@ inline void json_append_utf8(std::string& out, uint32_t cp) {
     }
 }
 
-inline std::string json_escape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size() + 8);
+namespace json_mini_detail {
+inline constexpr std::array<uint8_t, 256> make_escape_lut() noexcept {
+    std::array<uint8_t, 256> lut{};
+    for (int i = 0; i < 0x20; ++i) lut[static_cast<size_t>(i)] = 1;
+    lut[static_cast<size_t>('"')] = 1;
+    lut[static_cast<size_t>('\\')] = 1;
+    return lut;
+}
+inline constexpr std::array<uint8_t, 256> kNeedsEscape = make_escape_lut();
+inline constexpr char kHexLower[17] = "0123456789abcdef";
+} // namespace json_mini_detail
+
+inline void json_escape_append(std::string& out, std::string_view s) {
+    out.reserve(out.size() + s.size() + 8);
     out.push_back('"');
-    for (unsigned char c : s) {
+    const char* p = s.data();
+    const size_t n = s.size();
+    size_t i = 0;
+    while (i < n) {
+        const size_t run_start = i;
+        while (i < n && !json_mini_detail::kNeedsEscape[static_cast<unsigned char>(p[i])]) ++i;
+        if (i > run_start) out.append(p + run_start, i - run_start);
+        if (i >= n) break;
+        const unsigned char c = static_cast<unsigned char>(p[i++]);
         switch (c) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)c);
-                    out += buf;
-                } else {
-                    out.push_back((char)c);
-                }
+            case '"':  out.append("\\\"", 2); break;
+            case '\\': out.append("\\\\", 2); break;
+            case '\b': out.append("\\b", 2); break;
+            case '\f': out.append("\\f", 2); break;
+            case '\n': out.append("\\n", 2); break;
+            case '\r': out.append("\\r", 2); break;
+            case '\t': out.append("\\t", 2); break;
+            default: {
+                char buf[6] = {'\\', 'u', '0', '0',
+                               json_mini_detail::kHexLower[c >> 4],
+                               json_mini_detail::kHexLower[c & 0x0Fu]};
+                out.append(buf, 6);
                 break;
+            }
         }
     }
     out.push_back('"');
+}
+
+inline std::string json_escape(std::string_view s) {
+    std::string out;
+    json_escape_append(out, s);
     return out;
 }
 
 class JsonParser {
-    static constexpr int kMaxDepth = 128;
+    static constexpr int kMaxDepth = 512;
 
 public:
     // Which objects record their key order in JsonVal::key_order. Default None: nothing is recorded (headers,
@@ -121,6 +157,7 @@ private:
     const char* s_;
     size_t n_, p_ = 0;
     bool unique_fields_ = false;
+    bool wire_values_ = false;
     Order order_ = Order::None;
 
     void skip_ws() {
@@ -170,17 +207,24 @@ private:
                                 p_ += 6;
                                 cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
                             } else {
+                                if (wire_values_) throw std::runtime_error("JSON unpaired surrogate");
                                 cp = 0xFFFD;
                             }
                         } else if (cp >= 0xD800 && cp <= 0xDFFF) {
+                            if (wire_values_) throw std::runtime_error("JSON unpaired surrogate");
                             cp = 0xFFFD;
                         }
                         json_append_utf8(out, cp);
                         break;
                     }
-                    default: out.push_back(c); break;
+                    default:
+                        if (wire_values_) throw std::runtime_error("JSON invalid escape");
+                        out.push_back(c);
+                        break;
                 }
             } else {
+                if (wire_values_ && static_cast<unsigned char>(s_[p_]) < 0x20)
+                    throw std::runtime_error("JSON unescaped control character");
                 out.push_back(s_[p_++]);
             }
         }
@@ -254,6 +298,8 @@ private:
         std::string tok(s_ + start, p_ - start);
         JsonVal v; v.type = JsonVal::Number;
         v.num = std::strtod(tok.c_str(), nullptr);
+        if (wire_values_ && !std::isfinite(v.num))
+            throw std::runtime_error("JSON non-finite number");
         if (tok.find('.') != std::string::npos || tok.find('e') != std::string::npos || tok.find('E') != std::string::npos) {
             v.is_int = false;
             if (!std::isfinite(v.num) || v.num >= 9223372036854775808.0) v.i64 = std::numeric_limits<int64_t>::max();
@@ -262,6 +308,7 @@ private:
         } else {
             v.is_int = true;
             v.i64 = std::strtoll(tok.c_str(), nullptr, 10);
+            v.num_raw = std::move(tok);
         }
         return v;
     }
@@ -275,7 +322,7 @@ public:
     // Whole-document parse: throws on a syntax error and on anything after the first value.
     // parse() stops at the end of the first value and ignores the rest, which is right for embedded
     // fragments but accepts `{"a":1} garbage` as a request body.
-    static JsonVal parse_document(const std::string& s, bool unique_fields = false, Order order = Order::None) {
+    static JsonVal parse_document(std::string_view s, bool unique_fields = false, Order order = Order::None) {
         JsonParser jp(s.data(), s.size());
         jp.unique_fields_ = unique_fields;
         jp.order_ = order;
@@ -284,7 +331,26 @@ public:
         if (jp.p_ != jp.n_) throw std::runtime_error("JSON unexpected data after the first value");
         return v;
     }
-    static bool try_parse_strict(const std::string& s, JsonVal& out, bool unique_fields = false, Order order = Order::None) {
+    // Opt in for already UTF-8 checked wire data that will be serialized
+    // again. Refuse silent repairs and non-finite values in nested fields.
+    // The existing generic and embedded-fragment parsers retain their API.
+    static bool try_parse_wire(std::string_view s, JsonVal& out) {
+        try {
+            JsonParser jp(s.data(), s.size());
+            jp.unique_fields_ = true;
+            jp.wire_values_ = true;
+            jp.order_ = Order::All;
+            JsonVal parsed = jp.parse_val(0, true);
+            jp.skip_ws();
+            if (jp.p_ != jp.n_) return false;
+            out = std::move(parsed);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    static bool try_parse_strict(std::string_view s, JsonVal& out, bool unique_fields = false, Order order = Order::None) {
         try {
             out = parse_document(s, unique_fields, order);
             return true;
@@ -301,7 +367,7 @@ inline std::string json_stringify(const JsonVal& v) {
         case JsonVal::Bool:
             return v.b ? "true" : "false";
         case JsonVal::Number: {
-            if (v.is_int) return std::to_string(v.i64);
+            if (v.is_int) return !v.num_raw.empty() ? v.num_raw : std::to_string(v.i64);
             if (!std::isfinite(v.num)) return "null";
             char buf[64];
             std::snprintf(buf, sizeof(buf), "%.17g", v.num);
@@ -383,7 +449,7 @@ inline std::string json_stringify_ordered(const JsonVal& v) {
 // A number as Python's json.dumps writes it: integers as parsed, floats as repr() (shortest round-trip digits,
 // fixed notation for decimal exponents -4..15 with at least one fractional digit, else d.ddde+XX).
 inline std::string json_number_py(const JsonVal& v) {
-    if (v.is_int) return std::to_string(v.i64);
+    if (v.is_int) return !v.num_raw.empty() ? v.num_raw : std::to_string(v.i64);
     if (!std::isfinite(v.num)) return "null";
     char buf[64];
     const auto res = std::to_chars(buf, buf + sizeof(buf), v.num, std::chars_format::scientific);

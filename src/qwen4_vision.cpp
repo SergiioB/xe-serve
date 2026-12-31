@@ -15,8 +15,10 @@
 #include "json_mini.hpp"
 #include "qwen4_exl3.hpp"
 #include "webp_dynload.hpp"
+#include "vision_sidecar.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -54,6 +56,17 @@ float bf16_to_f32_host(uint16_t b) {
     float f = 0.0f;
     std::memcpy(&f, &u, sizeof(f));
     return f;
+}
+
+VisionSidecar::ImageSpec qwen4_sidecar_spec(const Qwen4VisionConfig& cfg) {
+    VisionSidecar::ImageSpec spec;
+    spec.model = VisionSidecar::ImageSpec::Model::Qwen4;
+    spec.patch_size = cfg.patch_size;
+    spec.merge_size = cfg.spatial_merge_size;
+    spec.temporal_patch_size = cfg.temporal_patch_size;
+    spec.min_pixels = cfg.min_pixels;
+    spec.max_pixels = cfg.max_pixels;
+    return spec;
 }
 
 bool decode_image_rgb(const uint8_t* bytes, size_t len, int& out_w, int& out_h,
@@ -297,12 +310,13 @@ void build_vision_patches_bf16(const uint8_t* rgb, int h, int w, const Qwen4Visi
     }
 }
 
-bool compute_mrope_positions(const std::vector<int32_t>& prompt_ids,
-                             const std::vector<std::pair<int, int>>& image_grids_hw,
-                             Qwen4MRoPEPlan& out_plan,
-                             std::string& err,
-                             int32_t image_token_id,
-                             int spatial_merge_size) {
+bool compute_mrope_positions_sparse(const std::vector<int32_t>& prompt_ids,
+                                    const std::vector<std::pair<int, int>>& image_grids_hw,
+                                    const std::vector<std::vector<int32_t>>& sparse_tile_ids,
+                                    Qwen4MRoPEPlan& out_plan,
+                                    std::string& err,
+                                    int32_t image_token_id,
+                                    int spatial_merge_size) {
     const size_t n = prompt_ids.size();
     out_plan.pos_t.assign(n, 0);
     out_plan.pos_h.assign(n, 0);
@@ -342,23 +356,54 @@ bool compute_mrope_positions(const std::vector<int32_t>& prompt_ids,
             }
             const int llm_h = gh / spatial_merge_size;
             const int llm_w = gw / spatial_merge_size;
-            const size_t expected = (size_t)llm_h * (size_t)llm_w;
-            if (run_len != expected) {
-                err = "Image pad token count (" + std::to_string(run_len) +
-                      ") does not match merged grid (" + std::to_string(expected) + ")";
-                return false;
-            }
-            for (int r = 0; r < llm_h; ++r) {
-                for (int c = 0; c < llm_w; ++c) {
-                    size_t idx = i + (size_t)r * (size_t)llm_w + (size_t)c;
-                    int32_t pt = current_pos;
-                    int32_t ph = current_pos + r;
-                    int32_t pw = current_pos + c;
+            const int total_tiles = llm_h * llm_w;
+            const bool is_sparse = (img_idx < sparse_tile_ids.size() && !sparse_tile_ids[img_idx].empty());
+            if (!is_sparse) {
+                const size_t expected = (size_t)total_tiles;
+                if (run_len != expected) {
+                    err = "Image pad token count (" + std::to_string(run_len) +
+                          ") does not match merged grid (" + std::to_string(expected) + ")";
+                    return false;
+                }
+                for (int r = 0; r < llm_h; ++r) {
+                    for (int c = 0; c < llm_w; ++c) {
+                        size_t idx = i + (size_t)r * (size_t)llm_w + (size_t)c;
+                        int32_t pt = current_pos;
+                        int32_t ph = current_pos + r;
+                        int32_t pw = current_pos + c;
+                        out_plan.pos_t[idx] = pt;
+                        out_plan.pos_h[idx] = ph;
+                        out_plan.pos_w[idx] = pw;
+                        max_pos = std::max({max_pos, pt, ph, pw});
+                    }
+                }
+            } else {
+                const auto& tids = sparse_tile_ids[img_idx];
+                if (run_len != tids.size()) {
+                    err = "Sparse image pad token count (" + std::to_string(run_len) +
+                          ") does not match sparse tile list (" + std::to_string(tids.size()) + ")";
+                    return false;
+                }
+                for (size_t k = 0; k < tids.size(); ++k) {
+                    const int tid = tids[k];
+                    if (tid < 0 || tid >= total_tiles) {
+                        err = "Sparse tile ID out of bounds (" + std::to_string(tid) +
+                              " vs " + std::to_string(total_tiles) + ")";
+                        return false;
+                    }
+                    const int r = tid / llm_w;
+                    const int c = tid % llm_w;
+                    const size_t idx = i + k;
+                    const int32_t pt = current_pos;
+                    const int32_t ph = current_pos + r;
+                    const int32_t pw = current_pos + c;
                     out_plan.pos_t[idx] = pt;
                     out_plan.pos_h[idx] = ph;
                     out_plan.pos_w[idx] = pw;
                     max_pos = std::max({max_pos, pt, ph, pw});
                 }
+                // Preserve exact full-frame spatial coordinate extent for subsequent text/frames.
+                max_pos = std::max(max_pos, current_pos + std::max(llm_h, llm_w) - 1);
             }
             current_pos += std::max(llm_h, llm_w);
             ++img_idx;
@@ -372,6 +417,17 @@ bool compute_mrope_positions(const std::vector<int32_t>& prompt_ids,
     }
     out_plan.mrope_delta = max_pos + 1 - (int32_t)n;
     return true;
+}
+
+bool compute_mrope_positions(const std::vector<int32_t>& prompt_ids,
+                             const std::vector<std::pair<int, int>>& image_grids_hw,
+                             Qwen4MRoPEPlan& out_plan,
+                             std::string& err,
+                             int32_t image_token_id,
+                             int spatial_merge_size) {
+    static const std::vector<std::vector<int32_t>> kEmptySparse;
+    return compute_mrope_positions_sparse(prompt_ids, image_grids_hw, kEmptySparse,
+                                          out_plan, err, image_token_id, spatial_merge_size);
 }
 
 namespace {
@@ -990,7 +1046,16 @@ Qwen4VisionEncoder::Qwen4VisionEncoder(L0Runtime& l0,
         const bool force_legacy = (leg_env != nullptr && std::strcmp(leg_env, "1") == 0);
         if (!force_legacy && l0_.arch_tag_ != "acm_g10") {
             k_sdpa_ = l0_.try_get_kernel(mod_vis_, "vis_sdpa_xmx_bf16");
+            k_sdpa_q128_ = l0_.try_get_kernel(mod_vis_, "vis_sdpa_xmx_q128_bf16");
         }
+        if (!env_flag_on("XE_VISION_NO_GEMM2D")) {
+            k_gemm_2d_ = l0_.try_get_kernel(mod_vis_, "vis_gemm_bf16_bias_2d");
+        }
+        k_rgb_to_patches_        = l0_.try_get_kernel(mod_vis_, "vis_rgb_to_patches_bf16");
+        k_diff_tiles_            = l0_.try_get_kernel(mod_vis_, "vis_diff_tiles_32x32");
+        k_rgb_to_sparse_patches_ = l0_.try_get_kernel(mod_vis_, "vis_rgb_to_sparse_patches_bf16");
+        k_pos_add_sparse_        = l0_.try_get_kernel(mod_vis_, "vis_pos_embed_add_sparse_bf16");
+        k_rope_2d_sparse_        = l0_.try_get_kernel(mod_vis_, "vis_rope_2d_sparse_bf16");
     }
 
     SafetensorsStore st;
@@ -1022,8 +1087,14 @@ Qwen4VisionEncoder::Qwen4VisionEncoder(L0Runtime& l0,
     if (residency_ == VisionWeightResidency::Cpu) {
         const double weights_mib = (double)host_layout_.total_bytes / 1048576.0;
         const unsigned nthr = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
-        std::fprintf(stderr, "[vision] residency=cpu: %.1f MiB of weights in host RAM, 0.0 MiB VRAM (CPU encoder, %u threads)\n",
-                     weights_mib, nthr);
+        const char* cpu_kern = "scalar";
+#if defined(__x86_64__) && defined(__GNUC__)
+        if (__builtin_cpu_supports("avx512bf16") && __builtin_cpu_supports("avx512f")) cpu_kern = "avx512bf16";
+        else if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) cpu_kern = "avx2";
+#endif
+        if (env_flag_on("XE_VISION_CPU_SCALAR")) cpu_kern = "scalar";
+        std::fprintf(stderr, "[vision] residency=cpu: %.1f MiB of weights in host RAM, 0.0 MiB VRAM (CPU encoder, %u threads, %s)\n",
+                     weights_mib, nthr, cpu_kern);
     } else if (residency_ == VisionWeightResidency::HostRam) {
         const double weights_mib = (double)host_layout_.total_bytes / 1048576.0;
         const double arena_mib = (double)host_layout_.arena_bytes / 1048576.0;
@@ -1034,6 +1105,7 @@ Qwen4VisionEncoder::Qwen4VisionEncoder(L0Runtime& l0,
 
 Qwen4VisionEncoder::~Qwen4VisionEncoder() {
     try {
+        free_frame_buffers();
         free_scratch();
     } catch (...) {
     }
@@ -1042,36 +1114,24 @@ Qwen4VisionEncoder::~Qwen4VisionEncoder() {
 }
 
 bool Qwen4VisionEncoder::init_bcs_events() {
-    if (bcs_ev_pool_ != nullptr) return true;
-    ze_event_pool_desc_t epd{};
-    epd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
-    epd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
-    epd.count = 4;
-    if (zeEventPoolCreate(l0_.context_, &epd, 1, &l0_.device_, &bcs_ev_pool_) != ZE_RESULT_SUCCESS) {
-        bcs_ev_pool_ = nullptr;
+    if (bcs_ev_pool_.valid()) return true;
+    try {
+        bcs_ev_pool_ = l0_.create_event_pool(4, L0Runtime::EventScope::DeviceOnly);
+        ev_copy_done_[0] = bcs_ev_pool_.at(0);
+        ev_copy_done_[1] = bcs_ev_pool_.at(1);
+        ev_ccs_done_[0]  = bcs_ev_pool_.at(2);
+        ev_ccs_done_[1]  = bcs_ev_pool_.at(3);
+        return true;
+    } catch (...) {
+        destroy_bcs_events();
         return false;
     }
-    ze_event_desc_t ed{};
-    ed.stype  = ZE_STRUCTURE_TYPE_EVENT_DESC;
-    ed.signal = ZE_EVENT_SCOPE_FLAG_DEVICE;
-    ed.wait   = ZE_EVENT_SCOPE_FLAG_DEVICE;
-    ze_event_handle_t* dsts[4] = {&ev_copy_done_[0], &ev_copy_done_[1], &ev_ccs_done_[0], &ev_ccs_done_[1]};
-    for (uint32_t i = 0; i < 4; ++i) {
-        ed.index = i;
-        if (zeEventCreate(bcs_ev_pool_, &ed, dsts[i]) != ZE_RESULT_SUCCESS) {
-            destroy_bcs_events();
-            return false;
-        }
-    }
-    return true;
 }
 
 void Qwen4VisionEncoder::destroy_bcs_events() noexcept {
-    for (int i = 0; i < 2; ++i) {
-        if (ev_copy_done_[i]) { zeEventDestroy(ev_copy_done_[i]); ev_copy_done_[i] = nullptr; }
-        if (ev_ccs_done_[i])  { zeEventDestroy(ev_ccs_done_[i]);  ev_ccs_done_[i]  = nullptr; }
-    }
-    if (bcs_ev_pool_) { zeEventPoolDestroy(bcs_ev_pool_); bcs_ev_pool_ = nullptr; }
+    ev_copy_done_[0] = ev_copy_done_[1] = nullptr;
+    ev_ccs_done_[0]  = ev_ccs_done_[1]  = nullptr;
+    l0_.destroy_event_pool(bcs_ev_pool_);
 }
 
 // MemAvailable in bytes from /proc/meminfo, 0 when the host does not report it.
@@ -1197,6 +1257,36 @@ void Qwen4VisionEncoder::stage_group(size_t group_offset, size_t group_bytes) {
     l0_.sync();
 }
 
+void Qwen4VisionEncoder::ensure_frame_buf(void*& ptr, size_t& cap_bytes, size_t need_bytes) {
+    if (need_bytes <= cap_bytes && ptr != nullptr) return;
+    if (ptr != nullptr) {
+        l0_.sync();
+        l0_.free_device(ptr, cap_bytes);
+        ptr = nullptr;
+        cap_bytes = 0;
+    }
+    const size_t alloc_sz = (need_bytes + 4095u) & ~size_t{4095u};
+    ptr = l0_.alloc_device(alloc_sz, 64);
+    cap_bytes = alloc_sz;
+}
+
+void Qwen4VisionEncoder::free_frame_buffers() {
+    auto release = [&](void*& ptr, size_t& cap) {
+        if (ptr != nullptr) {
+            void* p = ptr;
+            const size_t c = cap;
+            ptr = nullptr;
+            cap = 0;
+            l0_.free_device(p, c);
+        }
+    };
+    release(d_frame_cur_, d_frame_cur_bytes_);
+    release(d_frame_prev_, d_frame_prev_bytes_);
+    release(d_tile_dirty_, d_tile_dirty_bytes_);
+    release(d_tile_ids_, d_tile_ids_bytes_);
+    release(d_patch_coords_, d_patch_coords_bytes_);
+}
+
 void Qwen4VisionEncoder::release_transient() {
     // Drain both BCS copy queues and CCS compute queue before releasing transient arenas and scratch.
     try {
@@ -1205,6 +1295,7 @@ void Qwen4VisionEncoder::release_transient() {
     } catch (...) {
         return;
     }
+    free_frame_buffers();
     free_scratch();
     if (d_inv_freq_) {
         void* table = d_inv_freq_;
@@ -1265,6 +1356,11 @@ void Qwen4VisionEncoder::ensure_scratch(int n_patches) {
 
 void Qwen4VisionEncoder::launch_gemm(void* A, void* W, void* bias, void* Y, int M, int N, int K,
                                      Epilogue epilogue) {
+    if (k_gemm_2d_ != nullptr && (K & 15) == 0 && M >= 32) {
+        l0_.launch(k_gemm_2d_, (uint32_t)((N + 127) / 128), (uint32_t)((M + 127) / 128), 1, 128, 1, 1,
+                   A, W, bias, Y, M, N, K, static_cast<int>(epilogue));
+        return;
+    }
     l0_.launch(k_gemm_, (uint32_t)((N + 63) / 64), (uint32_t)((M + 63) / 64), 1, 128, 1, 1,
                A, W, bias, Y, M, N, K, static_cast<int>(epilogue));
 }
@@ -1302,6 +1398,21 @@ void Qwen4VisionEncoder::encode_patches_impl(const uint16_t* patches_bf16, int g
         throw std::runtime_error("encode_patches: grid_h and grid_w must be positive even integers");
     }
     const int N = grid_h * grid_w;
+    const int P = cfg_.in_channels * cfg_.temporal_patch_size * cfg_.patch_size * cfg_.patch_size; // 1536
+    ensure_scratch(N);
+    // The QKV scratch can hold the patch input until the first transformer block.
+    l0_.h2d(d_qkv_, patches_bf16, (size_t)N * P * 2u);
+    l0_.sync();
+    encode_d_qkv_impl(N, grid_h, grid_w, nullptr, out_embeds_bf16, dbg_after_pe, dbg_after_b0);
+}
+
+void Qwen4VisionEncoder::encode_d_qkv_impl(int N, int grid_h, int grid_w, void* d_patch_coords,
+                                           std::vector<uint16_t>& out_embeds_bf16,
+                                           std::vector<float>* dbg_after_pe,
+                                           std::vector<float>* dbg_after_b0) {
+    if (N <= 0 || (N % 4) != 0 || grid_h <= 0 || grid_w <= 0 || (grid_h % 2) != 0 || (grid_w % 2) != 0) {
+        throw std::runtime_error("encode_d_qkv_impl: invalid patch count or grid geometry");
+    }
     const int N_merged = N / 4;
     const int D = cfg_.hidden_size;       // 1152
     const int I = cfg_.intermediate_size; // 4304
@@ -1312,7 +1423,6 @@ void Qwen4VisionEncoder::encode_patches_impl(const uint16_t* patches_bf16, int g
     const int heads = cfg_.num_heads;
     const int padded_n = (N + 31) & ~31;
 
-    ensure_scratch(N);
     const bool streamed = residency_ == VisionWeightResidency::HostRam;
     bool bcs_double_buf = false;
     const int total_groups = 1 + cfg_.depth + 1; // stem + depth blocks + merger
@@ -1338,14 +1448,14 @@ void Qwen4VisionEncoder::encode_patches_impl(const uint16_t* patches_bf16, int g
         }
         const int cur = g & 1;
         const int nxt = cur ^ 1;
+        const L0Runtime::BcsLane bcs_lane = l0_.copy_cl2_ ? L0Runtime::BcsLane::Bcs1 : L0Runtime::BcsLane::Bcs0;
         l0_.ccs_wait(ev_copy_done_[cur]);
-        ze_check(zeCommandListAppendEventReset(l0_.active_cl_, ev_copy_done_[cur]), "EventReset(ccs,vis_copy)");
+        l0_.ccs_reset_event(ev_copy_done_[cur]);
         l0_.barrier(); // Invalidate CCS L1/L2 caches after BCS1 DMA wrote arenas[cur]
         if (g + 1 < total_groups) {
             if (g >= 1) {
                 l0_.bcs2_wait(ev_ccs_done_[nxt]);
-                ze_command_list_handle_t bcl = l0_.copy_cl2_ ? l0_.copy_cl2_ : l0_.copy_cl_;
-                ze_check(zeCommandListAppendEventReset(bcl, ev_ccs_done_[nxt]), "EventReset(bcs,vis_ccs)");
+                l0_.bcs_reset_event(ev_ccs_done_[nxt], bcs_lane);
             }
             size_t noff = 0, nbytes = 0;
             group_span(g + 1, noff, nbytes);
@@ -1363,21 +1473,22 @@ void Qwen4VisionEncoder::encode_patches_impl(const uint16_t* patches_bf16, int g
         ensure_transient();
         arenas[0] = d_arena_;
         arenas[1] = d_arena_alt_;
-        bcs_double_buf = (d_arena_alt_ != nullptr && bcs_ev_pool_ != nullptr && l0_.has_copy_engine());
+        bcs_double_buf = (d_arena_alt_ != nullptr && bcs_ev_pool_.valid() && l0_.has_copy_engine());
         if (bcs_double_buf) {
-            l0_.event_host_reset(ev_copy_done_[0]);
-            l0_.event_host_reset(ev_copy_done_[1]);
-            l0_.event_host_reset(ev_ccs_done_[0]);
-            l0_.event_host_reset(ev_ccs_done_[1]);
+            // Reset all 4 DeviceOnly handoff events on the IN_ORDER BCS list strictly before
+            // h2d_bcs2 signals ev_copy_done_[0]; CCS waits on ev_copy_done_[0] before signaling
+            // ev_ccs_done_[*], giving a strict happens-before with zero host-visible event traffic.
+            const L0Runtime::BcsLane bcs_lane = l0_.copy_cl2_ ? L0Runtime::BcsLane::Bcs1 : L0Runtime::BcsLane::Bcs0;
+            l0_.bcs_reset_event(ev_copy_done_[0], bcs_lane);
+            l0_.bcs_reset_event(ev_copy_done_[1], bcs_lane);
+            l0_.bcs_reset_event(ev_ccs_done_[0], bcs_lane);
+            l0_.bcs_reset_event(ev_ccs_done_[1], bcs_lane);
             size_t off0 = 0, bytes0 = 0;
             group_span(0, off0, bytes0);
             l0_.h2d_bcs2(arenas[0], host_weights_ + off0, bytes0, ev_copy_done_[0]);
         }
     }
 
-    // The QKV scratch can hold the patch input until the first transformer block.
-    l0_.h2d(d_qkv_, patches_bf16, (size_t)N * P * 2u);
-    l0_.sync();
     l0_.memset_zero(d_v_, static_cast<size_t>(heads) * kVisionHeadWidth * padded_n * 2u);
 
     if (streamed) {
@@ -1388,8 +1499,13 @@ void Qwen4VisionEncoder::encode_patches_impl(const uint16_t* patches_bf16, int g
     }
 
     launch_gemm(d_qkv_, d_patch_w_, d_patch_b_, d_hidden_, N, D, P);
-    l0_.launch(k_pos_add_, (uint32_t)((D + 127) / 128), (uint32_t)N, 1, 128, 1, 1,
-               d_hidden_, d_pos_emb_, N, D, grid_h, grid_w, cfg_.pos_grid_side);
+    if (d_patch_coords != nullptr) {
+        l0_.launch(k_pos_add_sparse_, (uint32_t)((D + 127) / 128), (uint32_t)N, 1, 128, 1, 1,
+                   d_hidden_, d_pos_emb_, d_patch_coords, N, D, grid_h, grid_w, cfg_.pos_grid_side);
+    } else {
+        l0_.launch(k_pos_add_, (uint32_t)((D + 127) / 128), (uint32_t)N, 1, 128, 1, 1,
+                   d_hidden_, d_pos_emb_, N, D, grid_h, grid_w, cfg_.pos_grid_side);
+    }
     if (streamed) end_streamed_group(0);
 
     if (dbg_after_pe) {
@@ -1424,10 +1540,19 @@ void Qwen4VisionEncoder::encode_patches_impl(const uint16_t* patches_bf16, int g
         l0_.launch(k_ln_, (uint32_t)N, 1, 1, 256, 1, 1,
                    d_hidden_, bw.norm1_w, bw.norm1_b, d_norm_, D, eps);
         launch_gemm(d_norm_, bw.qkv_w, bw.qkv_b, d_qkv_, N, 3 * D, D);
-        l0_.launch(k_rope_2d_, (uint32_t)cfg_.num_heads, (uint32_t)N, 1, 64, 1, 1,
-                   d_qkv_, d_inv_freq_, d_q_, d_k_, d_v_, N, grid_h, grid_w, padded_n);
-        if (k_sdpa_ != nullptr) {
-            // Single-launch fused online-softmax XMX FlashAttention (27 launches/image vs 5,184-20,736!).
+        if (d_patch_coords != nullptr) {
+            l0_.launch(k_rope_2d_sparse_, (uint32_t)cfg_.num_heads, (uint32_t)N, 1, 64, 1, 1,
+                       d_qkv_, d_inv_freq_, d_patch_coords, d_q_, d_k_, d_v_, N, padded_n);
+        } else {
+            l0_.launch(k_rope_2d_, (uint32_t)cfg_.num_heads, (uint32_t)N, 1, 64, 1, 1,
+                       d_qkv_, d_inv_freq_, d_q_, d_k_, d_v_, N, grid_h, grid_w, padded_n);
+        }
+        if (k_sdpa_q128_ != nullptr) {
+            // Single-launch fused online-softmax XMX FlashAttention (128 queries/WG, 2x K/V reuse).
+            l0_.launch(k_sdpa_q128_, (uint32_t)((N + 127) / 128), (uint32_t)heads, 1, 128, 1, 1,
+                       d_q_, d_k_, d_v_, d_norm_, N, padded_n, heads);
+        } else if (k_sdpa_ != nullptr) {
+            // Backward-compatible 64 queries/WG fused online-softmax XMX FlashAttention.
             l0_.launch(k_sdpa_, (uint32_t)((N + 63) / 64), (uint32_t)heads, 1, 128, 1, 1,
                        d_q_, d_k_, d_v_, d_norm_, N, padded_n, heads);
         } else {
@@ -1650,6 +1775,117 @@ void cpu_gemm_bf16_rows_avx512bf16(const uint16_t* A, const uint16_t* W, const u
 }
 #endif
 
+
+#if defined(__x86_64__) && defined(__GNUC__)
+__attribute__((target("avx2,fma")))
+inline __m256 cpu_load_bf16x8(const uint16_t* p) noexcept {
+    const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+    const __m256i w = _mm256_cvtepu16_epi32(b);
+    return _mm256_castsi256_ps(_mm256_slli_epi32(w, 16));
+}
+
+__attribute__((target("avx2,fma")))
+inline float cpu_hsum256(__m256 v) noexcept {
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s);
+}
+
+__attribute__((target("avx2,fma")))
+void cpu_gemm_bf16_rows_avx2(const uint16_t* A, const uint16_t* W, const uint16_t* bias,
+                             uint16_t* Y, int m0, int m1, int N, int K, int epilogue) {
+    const int k8 = K & ~7;
+    int m = m0;
+    for (; m + 3 < m1; m += 4) {
+        const uint16_t* ap[4] = {
+            A + (size_t)(m + 0) * K, A + (size_t)(m + 1) * K,
+            A + (size_t)(m + 2) * K, A + (size_t)(m + 3) * K};
+        uint16_t* yp[4] = {
+            Y + (size_t)(m + 0) * N, Y + (size_t)(m + 1) * N,
+            Y + (size_t)(m + 2) * N, Y + (size_t)(m + 3) * N};
+        int n = 0;
+        for (; n + 3 < N; n += 4) {
+            const uint16_t* wp[4] = {
+                W + (size_t)(n + 0) * K, W + (size_t)(n + 1) * K,
+                W + (size_t)(n + 2) * K, W + (size_t)(n + 3) * K};
+            __m256 c[4][4];
+            for (int r = 0; r < 4; ++r)
+                for (int col = 0; col < 4; ++col) c[r][col] = _mm256_setzero_ps();
+            for (int k = 0; k < k8; k += 8) {
+                const __m256 va0 = cpu_load_bf16x8(ap[0] + k);
+                const __m256 va1 = cpu_load_bf16x8(ap[1] + k);
+                const __m256 va2 = cpu_load_bf16x8(ap[2] + k);
+                const __m256 va3 = cpu_load_bf16x8(ap[3] + k);
+                const __m256 vw0 = cpu_load_bf16x8(wp[0] + k);
+                const __m256 vw1 = cpu_load_bf16x8(wp[1] + k);
+                const __m256 vw2 = cpu_load_bf16x8(wp[2] + k);
+                const __m256 vw3 = cpu_load_bf16x8(wp[3] + k);
+                c[0][0] = _mm256_fmadd_ps(va0, vw0, c[0][0]);
+                c[0][1] = _mm256_fmadd_ps(va0, vw1, c[0][1]);
+                c[0][2] = _mm256_fmadd_ps(va0, vw2, c[0][2]);
+                c[0][3] = _mm256_fmadd_ps(va0, vw3, c[0][3]);
+                c[1][0] = _mm256_fmadd_ps(va1, vw0, c[1][0]);
+                c[1][1] = _mm256_fmadd_ps(va1, vw1, c[1][1]);
+                c[1][2] = _mm256_fmadd_ps(va1, vw2, c[1][2]);
+                c[1][3] = _mm256_fmadd_ps(va1, vw3, c[1][3]);
+                c[2][0] = _mm256_fmadd_ps(va2, vw0, c[2][0]);
+                c[2][1] = _mm256_fmadd_ps(va2, vw1, c[2][1]);
+                c[2][2] = _mm256_fmadd_ps(va2, vw2, c[2][2]);
+                c[2][3] = _mm256_fmadd_ps(va2, vw3, c[2][3]);
+                c[3][0] = _mm256_fmadd_ps(va3, vw0, c[3][0]);
+                c[3][1] = _mm256_fmadd_ps(va3, vw1, c[3][1]);
+                c[3][2] = _mm256_fmadd_ps(va3, vw2, c[3][2]);
+                c[3][3] = _mm256_fmadd_ps(va3, vw3, c[3][3]);
+            }
+            float s[4][4];
+            for (int r = 0; r < 4; ++r)
+                for (int col = 0; col < 4; ++col) s[r][col] = cpu_hsum256(c[r][col]);
+            for (int k = k8; k < K; ++k) {
+                const float fa[4] = {cpu_bf16_to_f32(ap[0][k]), cpu_bf16_to_f32(ap[1][k]),
+                                     cpu_bf16_to_f32(ap[2][k]), cpu_bf16_to_f32(ap[3][k])};
+                const float fw[4] = {cpu_bf16_to_f32(wp[0][k]), cpu_bf16_to_f32(wp[1][k]),
+                                     cpu_bf16_to_f32(wp[2][k]), cpu_bf16_to_f32(wp[3][k])};
+                for (int r = 0; r < 4; ++r)
+                    for (int col = 0; col < 4; ++col) s[r][col] += fa[r] * fw[col];
+            }
+            const float b[4] = {cpu_bf16_to_f32(bias[n + 0]), cpu_bf16_to_f32(bias[n + 1]),
+                                cpu_bf16_to_f32(bias[n + 2]), cpu_bf16_to_f32(bias[n + 3])};
+            for (int r = 0; r < 4; ++r)
+                for (int col = 0; col < 4; ++col)
+                    cpu_store_epilogue(&yp[r][n + col], s[r][col] + b[col], epilogue);
+        }
+        for (; n < N; ++n) {
+            const uint16_t* wn = W + (size_t)n * K;
+            const float bv = cpu_bf16_to_f32(bias[n]);
+            for (int r = 0; r < 4; ++r) {
+                __m256 acc = _mm256_setzero_ps();
+                for (int k = 0; k < k8; k += 8)
+                    acc = _mm256_fmadd_ps(cpu_load_bf16x8(ap[r] + k), cpu_load_bf16x8(wn + k), acc);
+                float sum = cpu_hsum256(acc);
+                for (int k = k8; k < K; ++k)
+                    sum += cpu_bf16_to_f32(ap[r][k]) * cpu_bf16_to_f32(wn[k]);
+                cpu_store_epilogue(&yp[r][n], sum + bv, epilogue);
+            }
+        }
+    }
+    for (; m < m1; ++m) {
+        const uint16_t* am = A + (size_t)m * K;
+        uint16_t* ym = Y + (size_t)m * N;
+        for (int n = 0; n < N; ++n) {
+            const uint16_t* wn = W + (size_t)n * K;
+            __m256 acc = _mm256_setzero_ps();
+            for (int k = 0; k < k8; k += 8)
+                acc = _mm256_fmadd_ps(cpu_load_bf16x8(am + k), cpu_load_bf16x8(wn + k), acc);
+            float sum = cpu_hsum256(acc);
+            for (int k = k8; k < K; ++k)
+                sum += cpu_bf16_to_f32(am[k]) * cpu_bf16_to_f32(wn[k]);
+            cpu_store_epilogue(&ym[n], sum + cpu_bf16_to_f32(bias[n]), epilogue);
+        }
+    }
+}
+#endif
+
 void cpu_gemm_bf16_rows_scalar(const uint16_t* A, const uint16_t* W, const uint16_t* bias,
                                uint16_t* Y, int m0, int m1, int N, int K, int epilogue) {
     for (int m = m0; m < m1; ++m) {
@@ -1668,13 +1904,20 @@ void cpu_gemm_bf16(const uint16_t* A, const uint16_t* W, const uint16_t* bias,
                    uint16_t* Y, int M, int N, int K, int epilogue, int n_threads) {
 #if defined(__x86_64__) && defined(__GNUC__)
     static const bool has_avx512bf16 = __builtin_cpu_supports("avx512bf16") && __builtin_cpu_supports("avx512f");
+    static const bool has_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
 #else
     static const bool has_avx512bf16 = false;
+    static const bool has_avx2 = false;
 #endif
+    static const bool force_scalar = env_flag_on("XE_VISION_CPU_SCALAR");
     cpu_parallel_for(M, n_threads, [&](int m0, int m1) {
 #if defined(__x86_64__) && defined(__GNUC__)
-        if (has_avx512bf16) {
+        if (!force_scalar && has_avx512bf16) {
             cpu_gemm_bf16_rows_avx512bf16(A, W, bias, Y, m0, m1, N, K, epilogue);
+            return;
+        }
+        if (!force_scalar && has_avx2) {
+            cpu_gemm_bf16_rows_avx2(A, W, bias, Y, m0, m1, N, K, epilogue);
             return;
         }
 #endif
@@ -1958,6 +2201,94 @@ void cpu_attn_qblock_avx512bf16(const uint16_t* qh, const uint16_t* kh, const fl
 }
 #endif
 
+
+#if defined(__x86_64__) && defined(__GNUC__)
+__attribute__((target("avx2,fma")))
+inline float cpu_dot_bf16_avx2(const uint16_t* a, const uint16_t* b, int n) noexcept {
+    __m256 acc = _mm256_setzero_ps();
+    int k = 0;
+    for (; k + 7 < n; k += 8)
+        acc = _mm256_fmadd_ps(cpu_load_bf16x8(a + k), cpu_load_bf16x8(b + k), acc);
+    float sum = cpu_hsum256(acc);
+    for (; k < n; ++k) sum += cpu_bf16_to_f32(a[k]) * cpu_bf16_to_f32(b[k]);
+    return sum;
+}
+
+__attribute__((target("avx2,fma")))
+inline __m256 cpu_fast_exp8_avx2(__m256 x) noexcept {
+    const __m256 v_min   = _mm256_set1_ps(-87.33654475f);
+    const __m256 v_max   = _mm256_set1_ps(88.72283905f);
+    const __m256 v_log2e = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 v_ln2hi = _mm256_set1_ps(0.693359375f);
+    const __m256 v_ln2lo = _mm256_set1_ps(-2.12194440e-4f);
+    const __m256 v_c1    = _mm256_set1_ps(1.0f);
+    const __m256 v_c2    = _mm256_set1_ps(0.5f);
+    const __m256 v_c3    = _mm256_set1_ps(0.1666666716337204f);
+    const __m256 v_c4    = _mm256_set1_ps(0.0416666679084301f);
+    const __m256 v_c5    = _mm256_set1_ps(0.008333333767950535f);
+    x = _mm256_max_ps(v_min, _mm256_min_ps(v_max, x));
+    const __m256 n = _mm256_round_ps(_mm256_mul_ps(x, v_log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_fnmadd_ps(n, v_ln2hi, x);
+    r = _mm256_fnmadd_ps(n, v_ln2lo, r);
+    __m256 poly = _mm256_fmadd_ps(v_c5, r, v_c4);
+    poly = _mm256_fmadd_ps(poly, r, v_c3);
+    poly = _mm256_fmadd_ps(poly, r, v_c2);
+    poly = _mm256_fmadd_ps(poly, r, v_c1);
+    poly = _mm256_fmadd_ps(poly, r, v_c1);
+    const __m256i ni = _mm256_cvtps_epi32(n);
+    const __m256i bits = _mm256_slli_epi32(_mm256_add_epi32(ni, _mm256_set1_epi32(127)), 23);
+    return _mm256_mul_ps(poly, _mm256_castsi256_ps(bits));
+}
+
+__attribute__((target("avx2,fma")))
+void cpu_attn_qblock_avx2(const uint16_t* qh, const uint16_t* kh, const float* vh,
+                          uint16_t* norm_out, int h, int N, int D, int hd, int hd_bf16, int hd_f32,
+                          int q0, int q1, float attn_scale, float* scores4) {
+    const int n8 = N & ~7;
+    const int d8 = hd_f32 & ~7;
+    for (int i = q0; i < q1; ++i) {
+        const uint16_t* qi = qh + (size_t)i * hd_bf16;
+        float* sr = scores4;
+        float max_s = -1e30f;
+        for (int j = 0; j < N; ++j) {
+            const uint16_t* kj = kh + (size_t)j * hd_bf16;
+            const float s = cpu_dot_bf16_avx2(qi, kj, hd_bf16) * attn_scale;
+            sr[j] = s;
+            if (s > max_s) max_s = s;
+        }
+        const __m256 vmax = _mm256_set1_ps(max_s);
+        __m256 vsum = _mm256_setzero_ps();
+        int jj = 0;
+        for (; jj < n8; jj += 8) {
+            const __m256 e = cpu_fast_exp8_avx2(_mm256_sub_ps(_mm256_loadu_ps(sr + jj), vmax));
+            _mm256_storeu_ps(sr + jj, e);
+            vsum = _mm256_add_ps(vsum, e);
+        }
+        float sum_e = cpu_hsum256(vsum);
+        for (; jj < N; ++jj) {
+            const float e = std::exp(sr[jj] - max_s);
+            sr[jj] = e;
+            sum_e += e;
+        }
+        const float inv_s = 1.0f / sum_e;
+        alignas(32) float acc[256];
+        const int acc_n = hd_f32 < 256 ? hd_f32 : 256;
+        for (int d = 0; d < acc_n; d += 8) _mm256_store_ps(acc + d, _mm256_setzero_ps());
+        for (jj = 0; jj < N; ++jj) {
+            const __m256 w = _mm256_set1_ps(sr[jj] * inv_s);
+            const float* vj = vh + (size_t)jj * hd_f32;
+            for (int d = 0; d < d8; d += 8) {
+                const __m256 vv = _mm256_loadu_ps(vj + d);
+                _mm256_store_ps(acc + d, _mm256_fmadd_ps(w, vv, _mm256_load_ps(acc + d)));
+            }
+            for (int d = d8; d < hd_f32; ++d) acc[d] += (sr[jj] * inv_s) * vj[d];
+        }
+        uint16_t* dst = norm_out + (size_t)i * D + (size_t)h * hd;
+        for (int d = 0; d < hd; ++d) dst[d] = cpu_f32_to_bf16(acc[d]);
+    }
+}
+#endif
+
 void cpu_attn_qblock_scalar(const uint16_t* qh, const uint16_t* kh, const float* vh,
                             uint16_t* norm_out, int h, int N, int D, int hd, int hd_bf16, int hd_f32,
                             int q0, int q1, float attn_scale, float* scores) {
@@ -2179,9 +2510,12 @@ void Qwen4VisionEncoder::encode_patches_cpu(const uint16_t* patches_bf16, int gr
 
 #if defined(__x86_64__) && defined(__GNUC__)
         static const bool attn_avx512bf16 = __builtin_cpu_supports("avx512bf16") && __builtin_cpu_supports("avx512f");
+        static const bool attn_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
 #else
         static const bool attn_avx512bf16 = false;
+        static const bool attn_avx2 = false;
 #endif
+        static const bool attn_force_scalar = env_flag_on("XE_VISION_CPU_SCALAR");
         constexpr int kQBlock = 64;
         const int n_qblocks = (N + kQBlock - 1) / kQBlock;
         const int total_tiles = heads * n_qblocks;
@@ -2196,9 +2530,14 @@ void Qwen4VisionEncoder::encode_patches_cpu(const uint16_t* patches_bf16, int gr
                 const uint16_t* kh = k_hm.data() + (size_t)h * N * hd_bf16;
                 const float*    vh = v_hm.data() + (size_t)h * N * hd_f32;
 #if defined(__x86_64__) && defined(__GNUC__)
-                if (attn_avx512bf16) {
+                if (!attn_force_scalar && attn_avx512bf16) {
                     cpu_attn_qblock_avx512bf16(qh, kh, vh, norm.data(), h, N, D, hd, hd_bf16, hd_f32,
                                                q0, q1, attn_scale, scores4.data());
+                    continue;
+                }
+                if (!attn_force_scalar && attn_avx2 && hd_f32 <= 256) {
+                    cpu_attn_qblock_avx2(qh, kh, vh, norm.data(), h, N, D, hd, hd_bf16, hd_f32,
+                                         q0, q1, attn_scale, scores4.data());
                     continue;
                 }
 #endif
@@ -2230,6 +2569,18 @@ void Qwen4VisionEncoder::encode_patches_cpu(const uint16_t* patches_bf16, int gr
 bool Qwen4VisionEncoder::probe_image_tokens(const uint8_t* bytes, size_t len,
                                             int& out_grid_h, int& out_grid_w, int& out_num_tokens,
                                             std::string& err) const {
+    if (auto sidecar = process_vision_sidecar()) {
+        VisionSidecar::ProbeResult probe;
+        std::string sidecar_err;
+        if (!sidecar->probe(bytes, len, vision::qwen4_sidecar_spec(cfg_), probe, sidecar_err)) {
+            err = "Vision sidecar: " + sidecar_err;
+            return false;
+        }
+        out_grid_h = probe.grid_h;
+        out_grid_w = probe.grid_w;
+        out_num_tokens = probe.num_tokens;
+        return true;
+    }
     if (!bytes || len == 0 || len > (size_t)INT32_MAX) {
         err = "Empty or oversized image buffer";
         return false;
@@ -2258,10 +2609,52 @@ bool Qwen4VisionEncoder::probe_image_tokens(const uint8_t* bytes, size_t len,
 bool Qwen4VisionEncoder::encode_image(const uint8_t* bytes, size_t len,
                                       int& out_grid_h, int& out_grid_w,
                                       std::vector<uint16_t>& out_embeds_bf16,
-                                      std::string& err) {
+                                      std::string& err,
+                                      Qwen4VisionTiming* out_timing) {
+    using Clock = std::chrono::steady_clock;
+    auto ms_since = [](Clock::time_point a, Clock::time_point b) -> double {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto t0 = Clock::now();
+    Qwen4VisionTiming tm{};
+
+    if (auto sidecar = process_vision_sidecar()) {
+        VisionSidecar::PreprocessResult pre;
+        std::string sidecar_err;
+        if (!sidecar->preprocess(bytes, len, vision::qwen4_sidecar_spec(cfg_), pre, sidecar_err)) {
+            err = "Vision sidecar: " + sidecar_err;
+            return false;
+        }
+        if (pre.patches_bf16.empty() || pre.grid_h <= 0 || pre.grid_w <= 0) {
+            err = "Vision sidecar: empty patch payload";
+            return false;
+        }
+        const auto t_pre = Clock::now();
+        tm.decode_img_ms = ms_since(t0, t_pre);
+        out_grid_h = pre.grid_h;
+        out_grid_w = pre.grid_w;
+        try {
+            encode_patches(pre.patches_bf16.data(), pre.grid_h, pre.grid_w, out_embeds_bf16);
+        } catch (const std::exception& ex) {
+            err = std::string("Vision sidecar encode failed: ") + ex.what();
+            return false;
+        }
+        const auto t_end = Clock::now();
+        tm.vit_ms = ms_since(t_pre, t_end);
+        tm.total_ms = ms_since(t0, t_end);
+        tm.grid_h = out_grid_h;
+        tm.grid_w = out_grid_w;
+        tm.num_tokens = (out_grid_h / cfg_.spatial_merge_size) * (out_grid_w / cfg_.spatial_merge_size);
+        tm.dirty_tokens = tm.num_tokens;
+        last_timing_ = tm;
+        if (out_timing) *out_timing = tm;
+        return true;
+    }
     int src_w = 0, src_h = 0;
     std::vector<uint8_t> rgb;
     if (!vision::decode_image_rgb(bytes, len, src_w, src_h, rgb, err)) return false;
+    const auto t1 = Clock::now();
+    tm.decode_img_ms = ms_since(t0, t1);
 
     int dst_h = 0, dst_w = 0;
     if (!vision::smart_resize(src_h, src_w, cfg_.patch_size * cfg_.spatial_merge_size,
@@ -2269,23 +2662,344 @@ bool Qwen4VisionEncoder::encode_image(const uint8_t* bytes, size_t len,
         return false;
     }
     std::vector<uint8_t> resized;
-    vision::resize_rgb_bicubic(rgb.data(), src_w, src_h, dst_w, dst_h, resized);
+    const uint8_t* final_rgb = rgb.data();
+    if (src_w != dst_w || src_h != dst_h) {
+        vision::resize_rgb_bicubic(rgb.data(), src_w, src_h, dst_w, dst_h, resized);
+        final_rgb = resized.data();
+    }
+    const auto t2 = Clock::now();
+    tm.resize_ms = ms_since(t1, t2);
 
-    std::vector<uint16_t> patches_bf16;
-    vision::build_vision_patches_bf16(resized.data(), dst_h, dst_w, cfg_,
-                                      out_grid_h, out_grid_w, patches_bf16, nullptr);
-    encode_patches(patches_bf16.data(), out_grid_h, out_grid_w, out_embeds_bf16);
+    out_grid_h = dst_h / cfg_.patch_size;
+    out_grid_w = dst_w / cfg_.patch_size;
+    const int N = out_grid_h * out_grid_w;
+    const bool use_gpu_patch = (residency_ != VisionWeightResidency::Cpu && k_rgb_to_patches_ != nullptr &&
+                                !env_flag_on("XE_VISION_CPU_PATCHIFY"));
+    if (use_gpu_patch) {
+        const size_t img_bytes = (size_t)dst_h * (size_t)dst_w * 3u;
+        const auto run_gpu = [&]() {
+            ensure_scratch(N);
+            ensure_frame_buf(d_frame_cur_, d_frame_cur_bytes_, img_bytes);
+            l0_.h2d(d_frame_cur_, final_rgb, img_bytes);
+            l0_.sync();
+            l0_.launch(k_rgb_to_patches_, (uint32_t)N, 1, 1, 256, 1, 1,
+                       d_frame_cur_, d_qkv_, N, out_grid_w, dst_w * 3, static_cast<int>(RawPixelFormat::Rgb24));
+            const auto t3 = Clock::now();
+            tm.patchify_ms = ms_since(t2, t3);
+            tm.gpu_patchify = true;
+            encode_d_qkv_impl(N, out_grid_h, out_grid_w, nullptr, out_embeds_bf16, nullptr, nullptr);
+            const auto t4 = Clock::now();
+            tm.vit_ms = ms_since(t3, t4);
+        };
+        if (residency_ == VisionWeightResidency::HostRam) {
+            try { run_gpu(); } catch (...) { try { release_transient(); } catch (...) {} throw; }
+            release_transient();
+        } else {
+            run_gpu();
+        }
+    } else {
+        std::vector<uint16_t> patches_bf16;
+        vision::build_vision_patches_bf16(final_rgb, dst_h, dst_w, cfg_,
+                                          out_grid_h, out_grid_w, patches_bf16, nullptr);
+        const auto t3 = Clock::now();
+        tm.patchify_ms = ms_since(t2, t3);
+        encode_patches(patches_bf16.data(), out_grid_h, out_grid_w, out_embeds_bf16);
+        const auto t4 = Clock::now();
+        tm.vit_ms = ms_since(t3, t4);
+    }
+
+    const auto t_end = Clock::now();
+    tm.total_ms = ms_since(t0, t_end);
+    tm.grid_h = out_grid_h;
+    tm.grid_w = out_grid_w;
+    tm.num_tokens = (out_grid_h / cfg_.spatial_merge_size) * (out_grid_w / cfg_.spatial_merge_size);
+    tm.dirty_tokens = tm.num_tokens;
+    last_timing_ = tm;
+    if (out_timing) *out_timing = tm;
+    if (env_flag_on("XE_VISION_PROFILE")) {
+        std::fprintf(stderr,
+                     "[vision-profile] %dx%d -> grid=%dx%d (%d tok, %s) decode=%.2fms resize=%.2fms "
+                     "patchify=%.2fms vit=%.2fms total=%.2fms\n",
+                     src_w, src_h, tm.grid_h, tm.grid_w, tm.num_tokens,
+                     tm.gpu_patchify ? "gpu-patch" : "cpu-patch",
+                     tm.decode_img_ms, tm.resize_ms, tm.patchify_ms, tm.vit_ms, tm.total_ms);
+    }
+    return true;
+}
+
+bool Qwen4VisionEncoder::encode_raw_frame(const uint8_t* pixels, int width, int height, int stride_bytes,
+                                          RawPixelFormat fmt,
+                                          int& out_grid_h, int& out_grid_w,
+                                          std::vector<uint16_t>& out_embeds_bf16,
+                                          std::string& err,
+                                          Qwen4VisionTiming* out_timing) {
+    using Clock = std::chrono::steady_clock;
+    auto ms_since = [](Clock::time_point a, Clock::time_point b) -> double {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto t0 = Clock::now();
+    if (!pixels || width <= 0 || height <= 0) {
+        err = "encode_raw_frame: empty pixel buffer or invalid dimensions";
+        return false;
+    }
+    const int ch = raw_pixel_bytes(fmt);
+    const int min_stride = width * ch;
+    if (stride_bytes <= 0) stride_bytes = min_stride;
+    if (stride_bytes < min_stride) {
+        err = "encode_raw_frame: stride_bytes smaller than width * channels";
+        return false;
+    }
+    const int factor = cfg_.patch_size * cfg_.spatial_merge_size; // 32
+    int dst_h = 0, dst_w = 0;
+    if (!vision::smart_resize(height, width, factor, cfg_.min_pixels, cfg_.max_pixels, dst_h, dst_w, err)) {
+        return false;
+    }
+    Qwen4VisionTiming tm{};
+    out_grid_h = dst_h / cfg_.patch_size;
+    out_grid_w = dst_w / cfg_.patch_size;
+    const int N = out_grid_h * out_grid_w;
+
+    const bool fast_aligned = (dst_w == width && dst_h == height);
+    const bool use_gpu = (residency_ != VisionWeightResidency::Cpu && k_rgb_to_patches_ != nullptr &&
+                          !env_flag_on("XE_VISION_CPU_PATCHIFY"));
+    if (fast_aligned && use_gpu) {
+        const size_t raw_bytes = (size_t)height * (size_t)stride_bytes;
+        const auto run_gpu = [&]() {
+            ensure_scratch(N);
+            ensure_frame_buf(d_frame_cur_, d_frame_cur_bytes_, raw_bytes);
+            l0_.h2d(d_frame_cur_, pixels, raw_bytes);
+            l0_.sync();
+            const auto t_up = Clock::now();
+            l0_.launch(k_rgb_to_patches_, (uint32_t)N, 1, 1, 256, 1, 1,
+                       d_frame_cur_, d_qkv_, N, out_grid_w, stride_bytes, static_cast<int>(fmt));
+            tm.patchify_ms = ms_since(t0, t_up);
+            tm.gpu_patchify = true;
+            encode_d_qkv_impl(N, out_grid_h, out_grid_w, nullptr, out_embeds_bf16, nullptr, nullptr);
+            tm.vit_ms = ms_since(t_up, Clock::now());
+        };
+        if (residency_ == VisionWeightResidency::HostRam) {
+            try { run_gpu(); } catch (...) { try { release_transient(); } catch (...) {} throw; }
+            release_transient();
+        } else {
+            run_gpu();
+        }
+    } else {
+        // Convert to packed RGB24 and resize if unaligned or CPU residency.
+        std::vector<uint8_t> rgb((size_t)width * (size_t)height * 3u);
+        for (int y = 0; y < height; ++y) {
+            const uint8_t* sr = pixels + (size_t)y * (size_t)stride_bytes;
+            uint8_t* dr = rgb.data() + (size_t)y * (size_t)width * 3u;
+            if (fmt == RawPixelFormat::Rgb24) {
+                std::memcpy(dr, sr, (size_t)width * 3u);
+            } else if (fmt == RawPixelFormat::Rgbx32) {
+                for (int x = 0; x < width; ++x) {
+                    dr[x * 3 + 0] = sr[x * 4 + 0];
+                    dr[x * 3 + 1] = sr[x * 4 + 1];
+                    dr[x * 3 + 2] = sr[x * 4 + 2];
+                }
+            } else {
+                for (int x = 0; x < width; ++x) {
+                    dr[x * 3 + 0] = sr[x * 4 + 2];
+                    dr[x * 3 + 1] = sr[x * 4 + 1];
+                    dr[x * 3 + 2] = sr[x * 4 + 0];
+                }
+            }
+        }
+        std::vector<uint8_t> resized;
+        const uint8_t* src_rgb = rgb.data();
+        if (dst_w != width || dst_h != height) {
+            vision::resize_rgb_bicubic(rgb.data(), width, height, dst_w, dst_h, resized);
+            src_rgb = resized.data();
+        }
+        const auto t_res = Clock::now();
+        tm.resize_ms = ms_since(t0, t_res);
+        if (use_gpu) {
+            const size_t rgb_bytes = (size_t)dst_h * (size_t)dst_w * 3u;
+            const auto run_gpu = [&]() {
+                ensure_scratch(N);
+                ensure_frame_buf(d_frame_cur_, d_frame_cur_bytes_, rgb_bytes);
+                l0_.h2d(d_frame_cur_, src_rgb, rgb_bytes);
+                l0_.sync();
+                l0_.launch(k_rgb_to_patches_, (uint32_t)N, 1, 1, 256, 1, 1,
+                           d_frame_cur_, d_qkv_, N, out_grid_w, dst_w * 3, static_cast<int>(RawPixelFormat::Rgb24));
+                const auto t_p = Clock::now();
+                tm.patchify_ms = ms_since(t_res, t_p);
+                tm.gpu_patchify = true;
+                encode_d_qkv_impl(N, out_grid_h, out_grid_w, nullptr, out_embeds_bf16, nullptr, nullptr);
+                tm.vit_ms = ms_since(t_p, Clock::now());
+            };
+            if (residency_ == VisionWeightResidency::HostRam) {
+                try { run_gpu(); } catch (...) { try { release_transient(); } catch (...) {} throw; }
+                release_transient();
+            } else {
+                run_gpu();
+            }
+        } else {
+            std::vector<uint16_t> patches_bf16;
+            vision::build_vision_patches_bf16(src_rgb, dst_h, dst_w, cfg_, out_grid_h, out_grid_w, patches_bf16, nullptr);
+            const auto t_p = Clock::now();
+            tm.patchify_ms = ms_since(t_res, t_p);
+            encode_patches(patches_bf16.data(), out_grid_h, out_grid_w, out_embeds_bf16);
+            tm.vit_ms = ms_since(t_p, Clock::now());
+        }
+    }
+    tm.total_ms = ms_since(t0, Clock::now());
+    tm.grid_h = out_grid_h;
+    tm.grid_w = out_grid_w;
+    tm.num_tokens = (out_grid_h / cfg_.spatial_merge_size) * (out_grid_w / cfg_.spatial_merge_size);
+    tm.dirty_tokens = tm.num_tokens;
+    last_timing_ = tm;
+    if (out_timing) *out_timing = tm;
+    return true;
+}
+
+bool Qwen4VisionEncoder::diff_raw_frames_32x32(const uint8_t* cur_pixels, const uint8_t* prev_pixels,
+                                               int width, int height, int stride_bytes, RawPixelFormat fmt,
+                                               int thresh_l1_sum, std::vector<uint8_t>& out_tile_dirty) {
+    const int factor = cfg_.patch_size * cfg_.spatial_merge_size; // 32
+    if (!cur_pixels || !prev_pixels || width <= 0 || height <= 0 ||
+        (width % factor) != 0 || (height % factor) != 0) {
+        return false;
+    }
+    const int ch = raw_pixel_bytes(fmt);
+    if (stride_bytes <= 0) stride_bytes = width * ch;
+    const int blocks_w = width / factor;
+    const int blocks_h = height / factor;
+    const size_t n_tiles = (size_t)blocks_w * (size_t)blocks_h;
+    out_tile_dirty.resize(n_tiles);
+
+    if (residency_ == VisionWeightResidency::Cpu || k_diff_tiles_ == nullptr) {
+        for (int bh = 0; bh < blocks_h; ++bh) {
+            for (int bw = 0; bw < blocks_w; ++bw) {
+                uint32_t sum = 0;
+                const int y0 = bh * factor, x0 = bw * factor;
+                for (int py = 0; py < factor; ++py) {
+                    const uint8_t* cp = cur_pixels + (size_t)(y0 + py) * (size_t)stride_bytes + (size_t)x0 * (size_t)ch;
+                    const uint8_t* pp = prev_pixels + (size_t)(y0 + py) * (size_t)stride_bytes + (size_t)x0 * (size_t)ch;
+                    for (int px = 0; px < factor; ++px) {
+                        const int o = px * ch;
+                        sum += (uint32_t)std::abs((int)cp[o + 0] - (int)pp[o + 0]) +
+                               (uint32_t)std::abs((int)cp[o + 1] - (int)pp[o + 1]) +
+                               (uint32_t)std::abs((int)cp[o + 2] - (int)pp[o + 2]);
+                    }
+                }
+                out_tile_dirty[(size_t)bh * (size_t)blocks_w + (size_t)bw] = (sum > (uint32_t)thresh_l1_sum) ? 1u : 0u;
+            }
+        }
+        return false;
+    }
+
+    const size_t raw_bytes = (size_t)height * (size_t)stride_bytes;
+    ensure_frame_buf(d_frame_cur_, d_frame_cur_bytes_, raw_bytes);
+    ensure_frame_buf(d_frame_prev_, d_frame_prev_bytes_, raw_bytes);
+    ensure_frame_buf(d_tile_dirty_, d_tile_dirty_bytes_, n_tiles);
+    l0_.h2d(d_frame_cur_, cur_pixels, raw_bytes);   // h2d-batch-synced
+    l0_.h2d(d_frame_prev_, prev_pixels, raw_bytes); // h2d-batch-synced
+    l0_.sync();
+    l0_.launch(k_diff_tiles_, (uint32_t)blocks_w, (uint32_t)blocks_h, 1, 256, 1, 1,
+               d_frame_cur_, d_frame_prev_, d_tile_dirty_, blocks_w, blocks_h,
+               stride_bytes, static_cast<int>(fmt), thresh_l1_sum);
+    l0_.d2h(out_tile_dirty.data(), d_tile_dirty_, n_tiles);
+    l0_.sync();
+    return true;
+}
+
+bool Qwen4VisionEncoder::encode_raw_frame_sparse_tiles(const uint8_t* pixels, int width, int height,
+                                                       int stride_bytes, RawPixelFormat fmt,
+                                                       const std::vector<int32_t>& tile_ids,
+                                                       std::vector<uint16_t>& out_embeds_bf16,
+                                                       std::string& err,
+                                                       Qwen4VisionTiming* out_timing) {
+    using Clock = std::chrono::steady_clock;
+    auto ms_since = [](Clock::time_point a, Clock::time_point b) -> double {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto t0 = Clock::now();
+    const int factor = cfg_.patch_size * cfg_.spatial_merge_size; // 32
+    if (!pixels || width <= 0 || height <= 0 || (width % factor) != 0 || (height % factor) != 0) {
+        err = "encode_raw_frame_sparse_tiles: frame dimensions must be positive multiples of 32";
+        return false;
+    }
+    if (tile_ids.empty()) {
+        out_embeds_bf16.clear();
+        return true;
+    }
+    if (residency_ == VisionWeightResidency::Cpu || !has_sparse_kernels()) {
+        err = "encode_raw_frame_sparse_tiles: GPU sparse vision kernels unavailable";
+        return false;
+    }
+    const int ch = raw_pixel_bytes(fmt);
+    if (stride_bytes <= 0) stride_bytes = width * ch;
+    const int grid_h = height / cfg_.patch_size;
+    const int grid_w = width / cfg_.patch_size;
+    const int blocks_h = grid_h / cfg_.spatial_merge_size;
+    const int blocks_w = grid_w / cfg_.spatial_merge_size;
+    const int total_tiles = blocks_h * blocks_w;
+    for (int32_t tid : tile_ids) {
+        if (tid < 0 || tid >= total_tiles) {
+            err = "encode_raw_frame_sparse_tiles: tile ID out of range";
+            return false;
+        }
+    }
+
+    const int num_tiles = static_cast<int>(tile_ids.size());
+    const int N_sparse = num_tiles * 4;
+    const size_t raw_bytes = (size_t)height * (size_t)stride_bytes;
+    Qwen4VisionTiming tm{};
+
+    const auto run_gpu = [&]() {
+        ensure_scratch(N_sparse);
+        ensure_frame_buf(d_frame_cur_, d_frame_cur_bytes_, raw_bytes);
+        ensure_frame_buf(d_tile_ids_, d_tile_ids_bytes_, (size_t)num_tiles * sizeof(int32_t));
+        ensure_frame_buf(d_patch_coords_, d_patch_coords_bytes_, (size_t)N_sparse * sizeof(int32_t));
+        l0_.h2d(d_frame_cur_, pixels, raw_bytes);                                // h2d-batch-synced
+        l0_.h2d(d_tile_ids_, tile_ids.data(), (size_t)num_tiles * sizeof(int32_t)); // h2d-batch-synced
+        l0_.sync();
+        const auto t_up = Clock::now();
+        l0_.launch(k_rgb_to_sparse_patches_, (uint32_t)N_sparse, 1, 1, 256, 1, 1,
+                   d_frame_cur_, d_tile_ids_, d_qkv_, d_patch_coords_,
+                   num_tiles, blocks_w, stride_bytes, static_cast<int>(fmt));
+        tm.patchify_ms = ms_since(t0, t_up);
+        tm.gpu_patchify = true;
+        tm.sparse_vit = true;
+        encode_d_qkv_impl(N_sparse, grid_h, grid_w, d_patch_coords_, out_embeds_bf16, nullptr, nullptr);
+        tm.vit_ms = ms_since(t_up, Clock::now());
+    };
+    if (residency_ == VisionWeightResidency::HostRam) {
+        try { run_gpu(); } catch (...) { try { release_transient(); } catch (...) {} throw; }
+        release_transient();
+    } else {
+        run_gpu();
+    }
+
+    tm.total_ms = ms_since(t0, Clock::now());
+    tm.grid_h = grid_h;
+    tm.grid_w = grid_w;
+    tm.num_tokens = total_tiles;
+    tm.dirty_tokens = num_tiles;
+    last_timing_ = tm;
+    if (out_timing) *out_timing = tm;
     return true;
 }
 
 Qwen4ImageCache::Embeddings Qwen4VisionEncoder::prompt_embeddings(
     const Sha256Digest& digest, const uint8_t* bytes, size_t len,
-    int grid_h, int grid_w, int tokens, std::string& err) {
-    if (auto cached = image_cache_.find(digest)) return cached;
+    int grid_h, int grid_w, int tokens, std::string& err,
+    Qwen4VisionTiming* out_timing) {
+    if (auto cached = image_cache_.find(digest)) {
+        Qwen4VisionTiming tm{};
+        tm.grid_h = grid_h;
+        tm.grid_w = grid_w;
+        tm.num_tokens = tokens;
+        tm.cache_hit = true;
+        last_timing_ = tm;
+        if (out_timing) *out_timing = tm;
+        return cached;
+    }
 
     auto embeds = std::make_shared<std::vector<uint16_t>>();
     int actual_h = 0, actual_w = 0;
-    if (!encode_image(bytes, len, actual_h, actual_w, *embeds, err)) return {};
+    if (!encode_image(bytes, len, actual_h, actual_w, *embeds, err, out_timing)) return {};
     if (actual_h != grid_h || actual_w != grid_w ||
         embeds->size() != static_cast<size_t>(tokens) * cfg_.out_hidden_size) {
         err = "Image embedding token span mismatch";
@@ -2293,6 +3007,45 @@ Qwen4ImageCache::Embeddings Qwen4VisionEncoder::prompt_embeddings(
     }
     image_cache_.remember(digest, embeds);
     return embeds;
+}
+
+
+void qwen4_cpu_vision_gemm_scalar(const uint16_t* A, const uint16_t* W, const uint16_t* bias,
+                                  uint16_t* Y, int M, int N, int K, int epilogue) {
+    cpu_gemm_bf16_rows_scalar(A, W, bias, Y, 0, M, N, K, epilogue);
+}
+
+bool qwen4_cpu_vision_avx2_available() {
+#if defined(__x86_64__) && defined(__GNUC__)
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#else
+    return false;
+#endif
+}
+
+void qwen4_cpu_vision_gemm_avx2(const uint16_t* A, const uint16_t* W, const uint16_t* bias,
+                                uint16_t* Y, int M, int N, int K, int epilogue) {
+#if defined(__x86_64__) && defined(__GNUC__)
+    cpu_gemm_bf16_rows_avx2(A, W, bias, Y, 0, M, N, K, epilogue);
+#else
+    cpu_gemm_bf16_rows_scalar(A, W, bias, Y, 0, M, N, K, epilogue);
+#endif
+}
+
+void qwen4_cpu_vision_attn_scalar(const uint16_t* qh, const uint16_t* kh, const float* vh,
+                                  uint16_t* norm_out, int h, int N, int D, int hd, int hd_bf16,
+                                  int hd_f32, int q0, int q1, float attn_scale, float* scores) {
+    cpu_attn_qblock_scalar(qh, kh, vh, norm_out, h, N, D, hd, hd_bf16, hd_f32, q0, q1, attn_scale, scores);
+}
+
+void qwen4_cpu_vision_attn_avx2(const uint16_t* qh, const uint16_t* kh, const float* vh,
+                                uint16_t* norm_out, int h, int N, int D, int hd, int hd_bf16,
+                                int hd_f32, int q0, int q1, float attn_scale, float* scores) {
+#if defined(__x86_64__) && defined(__GNUC__)
+    cpu_attn_qblock_avx2(qh, kh, vh, norm_out, h, N, D, hd, hd_bf16, hd_f32, q0, q1, attn_scale, scores);
+#else
+    cpu_attn_qblock_scalar(qh, kh, vh, norm_out, h, N, D, hd, hd_bf16, hd_f32, q0, q1, attn_scale, scores);
+#endif
 }
 
 } // namespace xe2

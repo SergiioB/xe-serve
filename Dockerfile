@@ -58,6 +58,7 @@ RUN --mount=type=cache,id=xe-serve-builder-apt,target=/var/cache/apt,sharing=loc
         ccache \
         cmake \
         g++ \
+        libboost-dev \
         libze-dev \
         mold \
         ninja-build \
@@ -73,7 +74,7 @@ COPY src ./src/
 COPY third_party ./third_party/
 RUN --mount=type=cache,id=xe-serve-ccache,target=/ccache \
     --mount=type=cache,id=xe-serve-cmake-build,target=/build,sharing=locked \
-    cmake -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    cmake -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release -DXE_SERVE_REALTIME=ON \
     && cmake --build /build --target xe-serve --parallel "$(nproc)" \
     && ccache -s \
     && install -D -m 0755 /build/xe-serve /out/xe-serve \
@@ -89,6 +90,7 @@ ARG BUILD_KERNELS="auto"
 ARG KERNEL_DEVS="bmg_g21,bmg_g31"
 ARG KERNEL_GATE_FREE_DEVS=""
 ARG ALLOW_MISSING_KERNELS=""
+ARG VERIFY_KERNEL_DIR="1"
 
 RUN --mount=type=cache,id=xe-serve-kernel-apt,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=xe-serve-kernel-lists,target=/var/lib/apt/lists,sharing=locked \
@@ -130,7 +132,7 @@ RUN set -eux; \
             echo local > /kernel-source.txt ;; \
         *) echo "Use BUILD_KERNELS=auto, pack or local" >&2; exit 1 ;; \
     esac; \
-    bash install.sh --verify-kernel-dir kernels; \
+    if [ "${VERIFY_KERNEL_DIR}" = 1 ]; then bash install.sh --verify-kernel-dir kernels; fi; \
     count="$(ls -1 kernels/*.bin kernels/*.spv 2>/dev/null | wc -l)"; \
     test "${count}" -ge 114
 

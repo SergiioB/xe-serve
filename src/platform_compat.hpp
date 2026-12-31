@@ -15,12 +15,18 @@
 
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
+#include <initializer_list>
+#include <string>
+#include <utility>
+#include <vector>
 
 #if !defined(_WIN32)
 
 #include <unistd.h>
 inline void xe_aligned_free(void* p) noexcept { std::free(p); }
 inline int xe_close_socket(int fd) noexcept { return ::close(fd); }
+inline int xe_dup_socket(int fd) noexcept { return ::dup(fd); }
 
 #else // _WIN32
 
@@ -37,6 +43,7 @@ inline int xe_close_socket(int fd) noexcept { return ::close(fd); }
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <shellapi.h>
 #include <io.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -46,7 +53,6 @@ inline int xe_close_socket(int fd) noexcept { return ::close(fd); }
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <ctime>
 #include <malloc.h>
 
@@ -453,10 +459,35 @@ inline int kill(pid_t pid, int sig) {
     CloseHandle(h);
     return rc;
 }
-inline pid_t waitpid(pid_t, int* status, int) {
-    if (status) *status = 0;
-    errno = ECHILD;
-    return -1;
+inline pid_t waitpid(pid_t pid, int* status, int options) {
+    if (pid <= 0) {
+        if (status) *status = 0;
+        errno = ECHILD;
+        return -1;
+    }
+    HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    if (!h) {
+        if (status) *status = 0;
+        errno = ESRCH;
+        return -1;
+    }
+    const DWORD wait_ms = (options & WNOHANG) ? 0 : INFINITE;
+    const DWORD wr = WaitForSingleObject(h, wait_ms);
+    if (wr == WAIT_TIMEOUT) {
+        CloseHandle(h);
+        return 0;
+    }
+    if (wr != WAIT_OBJECT_0) {
+        CloseHandle(h);
+        if (status) *status = 0;
+        errno = EIO;
+        return -1;
+    }
+    DWORD code = 0;
+    GetExitCodeProcess(h, &code);
+    CloseHandle(h);
+    if (status) *status = static_cast<int>((code & 0xFF) << 8);
+    return pid;
 }
 inline pid_t fork() { errno = ENOSYS; return -1; }
 inline int setpgid(pid_t, pid_t) { return 0; }
@@ -530,7 +561,22 @@ inline ssize_t sendmsg(SOCKET s, const struct msghdr* msg, int flags) {
 #define send xe_win_send
 #define recv xe_win_recv
 inline int xe_close_socket(int fd) noexcept { return ::closesocket(static_cast<SOCKET>(fd)); }
-inline ssize_t readlink(const char*, char*, size_t) { errno = ENOSYS; return -1; }
+// A socket is not a CRT descriptor, so _dup() cannot copy it.
+inline int xe_dup_socket(int fd) noexcept {
+    WSAPROTOCOL_INFOW info{};
+    if (::WSADuplicateSocketW(static_cast<SOCKET>(fd), ::GetCurrentProcessId(), &info) != 0) return -1;
+    const SOCKET copy = ::WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0, WSA_FLAG_OVERLAPPED);
+    return copy == INVALID_SOCKET ? -1 : static_cast<int>(copy);
+}
+inline ssize_t readlink(const char* path, char* buf, size_t bufsiz) {
+    if (path && buf && bufsiz > 0 && std::strcmp(path, "/proc/self/exe") == 0) {
+        const DWORD cap = bufsiz > 32768u ? 32768u : static_cast<DWORD>(bufsiz);
+        const DWORD n = ::GetModuleFileNameA(nullptr, buf, cap);
+        if (n > 0 && n < cap) return static_cast<ssize_t>(n);
+    }
+    errno = ENOSYS;
+    return -1;
+}
 inline pid_t setsid() { return _getpid(); }
 inline int getgroups(int, gid_t*) { return 0; }
 inline gid_t getegid() { return 0; }
@@ -595,3 +641,5 @@ inline uint64_t __builtin_bswap64(uint64_t x) { return _byteswap_uint64(x); }
 #endif
 
 #endif // _WIN32
+
+#include "platform_process.hpp"

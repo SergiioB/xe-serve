@@ -2,9 +2,14 @@
 // Copyright 2026 xe-serve contributors
 
 #include "muse_glimmer_vision.hpp"
+#include "vision_sidecar.hpp"
+#include "env_flag.hpp"
+#include "host_util.hpp"
 #include "json_mini.hpp"
 #include "l0_runtime.hpp"
+#include "qwen4_exl3.hpp"
 #include "safetensors.hpp"
+#include "webp_dynload.hpp"
 
 #include <algorithm>
 #include <array>
@@ -41,61 +46,8 @@ inline uint32_t ceil_div_u32(int a, int b) noexcept {
     return static_cast<uint32_t>((a + b - 1) / b);
 }
 
-inline float f16_to_f32_host(uint16_t h) noexcept {
-    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
-    const uint32_t exp = (h >> 10) & 0x1Fu;
-    const uint32_t mant = h & 0x3FFu;
-    uint32_t u = 0;
-    if (exp == 0u) {
-        if (mant == 0u) {
-            u = sign;
-        } else {
-            const float v = std::ldexp(static_cast<float>(mant), -24);
-            return sign ? -v : v;
-        }
-    } else if (exp == 31u) {
-        u = sign | 0x7F800000u | (mant << 13);
-    } else {
-        u = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    float f = 0.0f;
-    std::memcpy(&f, &u, sizeof(f));
-    return f;
-}
-
-inline uint16_t f32_to_f16_host(float f) noexcept {
-    uint32_t u = 0;
-    std::memcpy(&u, &f, sizeof(u));
-    const uint32_t sign = (u >> 16) & 0x8000u;
-    const uint32_t exp = (u >> 23) & 0xFFu;
-    const uint32_t mant = u & 0x7FFFFFu;
-    if (exp == 255u) {
-        return static_cast<uint16_t>(sign | 0x7C00u | (mant ? 0x0200u : 0u));
-    }
-    int e = static_cast<int>(exp) - 127 + 15;
-    if (e >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
-    if (e <= 0) {
-        if (e < -10) return static_cast<uint16_t>(sign);
-        const uint32_t m = mant | 0x800000u;
-        const int sh = 14 - e;
-        uint32_t hm = m >> sh;
-        const uint32_t rem = m & ((1u << sh) - 1u);
-        const uint32_t mid = 1u << (sh - 1);
-        if (rem > mid || (rem == mid && (hm & 1u))) ++hm;
-        return static_cast<uint16_t>(sign | hm);
-    }
-    uint32_t hm = mant >> 13;
-    const uint32_t rem = mant & 0x1FFFu;
-    if (rem > 0x1000u || (rem == 0x1000u && (hm & 1u))) {
-        ++hm;
-        if (hm == 0x400u) {
-            hm = 0;
-            ++e;
-            if (e >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
-        }
-    }
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e) << 10) | hm);
-}
+using xe2::f16_to_f32;
+using xe2::f32_to_f16;
 
 inline size_t tensor_num_elems(const TensorView& tv) noexcept {
     size_t n = 1;
@@ -324,6 +276,10 @@ struct VisLinear {
     void* sc_dev = nullptr;   // F16 [N, K/32]
     void* mn_dev = nullptr;   // F16 [N, K/32] (Q4 only)
     void* bias_dev = nullptr; // optional BF16 [N]
+    bool native_bf16 = false; // excludes unpacked EXL3 and converted weights
+    bool host = false;        // w_dev is BF16 in pinned host RAM: stage it in VRAM before use
+
+    size_t bf16_bytes() const { return static_cast<size_t>(N) * static_cast<size_t>(K) * sizeof(uint16_t); }
 };
 
 struct VisLayerNorm {
@@ -389,7 +345,7 @@ void read_tensor_bf16_host(const SafetensorsStore& st, SafetensorsStore::H2DStre
     } else if (tv.dtype == "F16") {
         std::vector<uint16_t> tmp(n);
         stream.read_host(st, tv, tmp.data());
-        for (size_t i = 0; i < n; ++i) out[i] = muse_vision::f32_to_bf16(f16_to_f32_host(tmp[i]));
+        for (size_t i = 0; i < n; ++i) out[i] = muse_vision::f32_to_bf16(f16_to_f32(tmp[i]));
     } else if (tv.dtype == "F32") {
         std::vector<float> tmp(n);
         stream.read_host(st, tv, tmp.data());
@@ -408,14 +364,43 @@ void read_tensor_f16_host(const SafetensorsStore& st, SafetensorsStore::H2DStrea
     } else if (tv.dtype == "BF16") {
         std::vector<uint16_t> tmp(n);
         stream.read_host(st, tv, tmp.data());
-        for (size_t i = 0; i < n; ++i) out[i] = f32_to_f16_host(muse_vision::bf16_to_f32(tmp[i]));
+        for (size_t i = 0; i < n; ++i) out[i] = f32_to_f16(muse_vision::bf16_to_f32(tmp[i]));
     } else if (tv.dtype == "F32") {
         std::vector<float> tmp(n);
         stream.read_host(st, tv, tmp.data());
-        for (size_t i = 0; i < n; ++i) out[i] = f32_to_f16_host(tmp[i]);
+        for (size_t i = 0; i < n; ++i) out[i] = f32_to_f16(tmp[i]);
     } else {
         throw std::runtime_error("MuseGlimmerVision: unsupported scale/min dtype '" + tv.dtype + "'");
     }
+}
+
+// Fail-closed geometry check, then CPU unpack of one EXL3 mul1 linear into BF16 [N, K] (dst may be pinned host RAM).
+void unpack_exl3_linear_bf16(const SafetensorsStore& st, SafetensorsStore::H2DStream& stream, const std::string& base,
+                             int N, int K, uint16_t* dst) {
+    auto fail = [&](const std::string& what) {
+        throw std::runtime_error("MuseGlimmerVision: EXL3 linear '" + base + "' " + what);
+    };
+    if (!st.has(base + ".mul1")) fail("has no .mul1 marker (only the 'mul1' codebook is supported)");
+    if (!st.has(base + ".suh") || !st.has(base + ".svh")) fail("is missing .suh or .svh");
+    const TensorView& tr = st.get(base + ".trellis");
+    if ((tr.dtype != "I16" && tr.dtype != "U16") || tr.shape.size() != 3 || tr.shape[2] <= 0 || (tr.shape[2] % 8) != 0)
+        fail("has an invalid .trellis dtype/shape");
+    const int bits2 = static_cast<int>(tr.shape[2] / 8);
+    if (!exl3_valid_bits2(bits2)) fail("has an unsupported bitrate (bits2=" + std::to_string(bits2) + ")");
+    const int64_t full_K = (int64_t(K) + 127) / 128 * 128, full_N = (int64_t(N) + 127) / 128 * 128;
+    if (tr.shape[0] * 16 != full_K || tr.shape[1] * 16 != full_N) fail("does not match the vision_config geometry");
+    auto read_scale = [&](const char* suffix, int64_t n) {
+        const TensorView& tv = st.get(base + suffix);
+        if (tv.shape != std::vector<int64_t>{n}) fail(std::string("has an invalid ") + suffix + " shape");
+        std::vector<uint16_t> f16;
+        read_tensor_f16_host(st, stream, tv, f16);
+        std::vector<float> out(f16.size());
+        for (size_t i = 0; i < f16.size(); ++i) out[i] = f16_to_f32(f16[i]);
+        return out;
+    };
+    const std::vector<float> suh = read_scale(".suh", full_K), svh = read_scale(".svh", full_N);
+    exl3_unpack_matrix_bf16_crop(reinterpret_cast<const uint16_t*>(tr.data), suh.data(), svh.data(),
+                                 static_cast<int>(full_K), static_cast<int>(full_N), K, N, bits2, dst);
 }
 
 } // namespace
@@ -425,11 +410,16 @@ struct MuseGlimmerVisionEncoder::Impl {
     MuseVisionConfig cfg;
     size_t weight_bytes = 0;
     std::vector<std::pair<void*, size_t>> weight_allocs;
+    // Host-RAM residency: linear weights stay BF16 in pinned host RAM and are staged in d_w_tmp one at a time.
+    bool host_weights = false;
+    size_t host_bytes = 0;
+    std::vector<void*> host_allocs;
 
     // Modules & kernels
     ze_module_handle_t mod256 = nullptr;
     ze_module_handle_t mod128 = nullptr;
     ze_kernel_handle_t k_bf16_gemm_xmx = nullptr;
+    ze_kernel_handle_t k_bf16_gemm_wide = nullptr; // same bytes, faster from ~100 rows; null on older kernel packs
     ze_kernel_handle_t k_vis_dequant_q4 = nullptr;
     ze_kernel_handle_t k_vis_dequant_i8 = nullptr;
     ze_kernel_handle_t k_vis_add_pos_emb = nullptr;
@@ -438,6 +428,8 @@ struct MuseGlimmerVisionEncoder::Impl {
     ze_kernel_handle_t k_vis_gather_rows = nullptr;
     ze_kernel_handle_t k_vis_rope_2d = nullptr;
     ze_kernel_handle_t k_vis_attn = nullptr;
+    ze_kernel_handle_t k_vis_attn_xmx = nullptr; // null on older kernel packs, or with XE_MUSE_VIS_XMX_ATTN=0
+    ze_kernel_handle_t k_vis_fc1_gelu = nullptr; // optional on older kernel packs
     ze_kernel_handle_t k_vis_pixel_shuffle = nullptr;
 
     // Weights
@@ -454,6 +446,8 @@ struct MuseGlimmerVisionEncoder::Impl {
     void* d_w_tmp = nullptr;
     size_t d_w_tmp_bytes = 0;
 
+    static constexpr int kHostMlpRows = 4096; // multiple of the 32-row GEMM work-group
+
     std::mutex gpu_mu;
     Qwen4ImageCache cache;
     explicit Impl(size_t cache_bytes) : cache(cache_bytes) {}
@@ -467,6 +461,19 @@ struct MuseGlimmerVisionEncoder::Impl {
             }
         }
         weight_allocs.clear();
+        for (void* p : host_allocs) {
+            try {
+                rt->free_host(p);
+            } catch (...) {
+            }
+        }
+    }
+
+    uint16_t* alloc_host_weight(size_t bytes) {
+        void* p = rt->alloc_host(bytes, 64);
+        host_allocs.push_back(p);
+        host_bytes += bytes;
+        return static_cast<uint16_t*>(p);
     }
 
     void* alloc_weight(size_t bytes) {
@@ -525,7 +532,24 @@ struct MuseGlimmerVisionEncoder::Impl {
                                      "' (expected int4_affine weight_min, int8_symmetric, or BF16)");
         }
 
-        if (st.has(k_packed)) {
+        if (host_weights && (st.has(k_packed) || st.has(k_scale))) {
+            throw std::runtime_error("MuseGlimmerVision: --vision-residency ram supports BF16 and EXL3 vision weights only ('" +
+                                     base + "' is INT4/INT8)");
+        }
+
+        if (st.has(base + ".trellis")) {
+            lin.fmt = VisLinFmt::BF16;
+            if (host_weights) {
+                lin.host = true;
+                lin.w_dev = alloc_host_weight(lin.bf16_bytes());
+                unpack_exl3_linear_bf16(st, stream, base, N, K, static_cast<uint16_t*>(lin.w_dev));
+            } else {
+                std::vector<uint16_t> bf16(static_cast<size_t>(N) * static_cast<size_t>(K));
+                unpack_exl3_linear_bf16(st, stream, base, N, K, bf16.data());
+                lin.w_dev = alloc_weight(lin.bf16_bytes());
+                upload_vec_synced(*rt, lin.w_dev, bf16);
+            }
+        } else if (st.has(k_packed)) {
             if (!st.has(k_scale) || !st.has(k_min)) {
                 throw std::runtime_error("MuseGlimmerVision: int4_affine linear '" + base +
                                          "' missing weight_scale or weight_min");
@@ -601,7 +625,16 @@ struct MuseGlimmerVisionEncoder::Impl {
                 throw std::runtime_error("MuseGlimmerVision: shape mismatch for BF16 linear '" + base + "'");
             }
             lin.fmt = VisLinFmt::BF16;
-            lin.w_dev = upload_bf16_tensor(st, stream, k_weight, static_cast<size_t>(N) * static_cast<size_t>(K));
+            lin.native_bf16 = tv_w.dtype == "BF16";
+            if (host_weights) {
+                std::vector<uint16_t> bf16;
+                read_tensor_bf16_host(st, stream, tv_w, bf16);
+                lin.host = true;
+                lin.w_dev = alloc_host_weight(lin.bf16_bytes());
+                std::memcpy(lin.w_dev, bf16.data(), lin.bf16_bytes());
+            } else {
+                lin.w_dev = upload_bf16_tensor(st, stream, k_weight, static_cast<size_t>(N) * static_cast<size_t>(K));
+            }
         } else {
             throw std::runtime_error("MuseGlimmerVision: missing weight tensor for '" + base + "'");
         }
@@ -612,25 +645,46 @@ struct MuseGlimmerVisionEncoder::Impl {
         return lin;
     }
 
-    // Launches: optional dequant -> BF16 XMX GEMM (A[M, K] @ W[N, K]^T) -> optional bias/GELU/residual.
-    // When act_mode == 2, residual `res_io` is updated in-place: res_io = res_io + bf16(gemm_out + bias).
-    void run_linear(const VisLinear& lin, void* d_in, void* d_gemm_out, int M,
-                    void* d_res_io, int act_mode) {
-        void* w_bf16 = lin.w_dev;
+    // C[M, N] = A[M, K] @ B[N, K]^T
+    void launch_gemm(void* a, void* b, void* c, int M, int K, int N) {
+        if (k_bf16_gemm_wide && M >= 128 && K % 32 == 0 && N % 32 == 0) {
+            rt->launch(k_bf16_gemm_wide, ceil_div_u32(N, 128), ceil_div_u32(M, 256), 1, 512, 1, 1, a, b, c, M, K, N);
+        } else {
+            rt->launch(k_bf16_gemm_xmx, ceil_div_u32(N, 64), ceil_div_u32(M, 32), 1, 64, 1, 1, a, b, c, M, K, N);
+        }
+    }
+
+    // Returns the BF16 [N, K] weight in VRAM: dequantizes or copies it into `tmp` unless it already lives there.
+    // The command list is in order, so a later stage into the same `tmp` waits for the GEMM that reads this one.
+    void* stage_weight(const VisLinear& lin, void* tmp) {
+        if (lin.host) {
+            rt->h2d(tmp, lin.w_dev, lin.bf16_bytes());
+            return tmp;
+        }
         if (lin.fmt == VisLinFmt::Q4_G32) {
             const int total_g = lin.N * (lin.K >> 5);
             rt->launch(k_vis_dequant_q4, ceil_div_u32(total_g, 8), 1, 1, 128, 1, 1,
-                       lin.w_dev, lin.sc_dev, lin.mn_dev, d_w_tmp, lin.N, lin.K);
-            w_bf16 = d_w_tmp;
-        } else if (lin.fmt == VisLinFmt::I8_G32) {
+                       lin.w_dev, lin.sc_dev, lin.mn_dev, tmp, lin.N, lin.K);
+            return tmp;
+        }
+        if (lin.fmt == VisLinFmt::I8_G32) {
             const int total_g = lin.N * (lin.K >> 5);
             rt->launch(k_vis_dequant_i8, ceil_div_u32(total_g, 8), 1, 1, 128, 1, 1,
-                       lin.w_dev, lin.sc_dev, d_w_tmp, lin.N, lin.K);
-            w_bf16 = d_w_tmp;
+                       lin.w_dev, lin.sc_dev, tmp, lin.N, lin.K);
+            return tmp;
         }
+        return lin.w_dev;
+    }
 
-        rt->launch(k_bf16_gemm_xmx, ceil_div_u32(lin.N, 64), ceil_div_u32(M, 32), 1, 64, 1, 1,
-                   d_in, w_bf16, d_gemm_out, M, lin.K, lin.N);
+    void run_linear(const VisLinear& lin, void* d_in, void* d_gemm_out, int M, void* d_res_io, int act_mode) {
+        run_staged(lin, stage_weight(lin, d_w_tmp), d_in, d_gemm_out, M, d_res_io, act_mode);
+    }
+
+    // Launches: BF16 XMX GEMM (A[M, K] @ W[N, K]^T) -> optional bias/GELU/residual.
+    // When act_mode == 2, residual `res_io` is updated in-place: res_io = res_io + bf16(gemm_out + bias).
+    void run_staged(const VisLinear& lin, void* w_bf16, void* d_in, void* d_gemm_out, int M,
+                    void* d_res_io, int act_mode) {
+        launch_gemm(d_in, w_bf16, d_gemm_out, M, lin.K, lin.N);
 
         const int has_bias = (lin.bias_dev != nullptr) ? 1 : 0;
         if (has_bias || act_mode != 0) {
@@ -647,6 +701,7 @@ struct MuseGlimmerVisionEncoder::Impl {
         mod128 = rt->load_module(kernel_dir, "muse_glimmer_ops_decode128", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMG_DECODE128_ONLY");
 
         k_bf16_gemm_xmx     = rt->get_kernel(mod256, "mg_bf16_gemm_xmx_bf16");
+        k_bf16_gemm_wide    = rt->try_get_kernel(mod256, "mg_bf16_gemm_xmx_wide_bf16");
         k_vis_dequant_q4    = rt->get_kernel(mod128, "mg_vis_dequant_q4_g32_bf16");
         k_vis_dequant_i8    = rt->get_kernel(mod128, "mg_vis_dequant_i8_g32_bf16");
         k_vis_add_pos_emb   = rt->get_kernel(mod128, "mg_vis_add_pos_emb_bf16");
@@ -655,6 +710,17 @@ struct MuseGlimmerVisionEncoder::Impl {
         k_vis_gather_rows   = rt->get_kernel(mod128, "mg_vis_gather_rows_bf16");
         k_vis_rope_2d       = rt->get_kernel(mod128, "mg_vis_rope_2d_bf16");
         k_vis_attn          = rt->get_kernel(mod128, "mg_vis_attn_bf16");
+        // Match the B70 device IDs from quickstart_advisor. Keep other SKUs on the original path.
+        const auto pci = rt->device_id_;
+        const bool b70 = pci == 0xE220u || pci == 0xE221u || pci == 0xE223u;
+        if (b70 && cfg.hidden_size == 1536 && cfg.intermediate_size == 8960 &&
+            (!std::getenv("XE_MUSE_VIS_FUSED_FC1") || env_flag_on("XE_MUSE_VIS_FUSED_FC1"))) {
+            k_vis_fc1_gelu = rt->try_get_kernel(mod256, "mg_vis_fc1_gelu_bf16");
+        }
+        const char* xa = std::getenv("XE_MUSE_VIS_XMX_ATTN");
+        if (!(xa && xa[0] == '0' && xa[1] == 0) && cfg.head_dim == 96) {
+            k_vis_attn_xmx = rt->try_get_kernel(mod256, "mg_vis_attn_xmx_d96_bf16");
+        }
         k_vis_pixel_shuffle = rt->get_kernel(mod128, "mg_vis_pixel_shuffle_bf16");
     }
 
@@ -675,8 +741,10 @@ struct MuseGlimmerVisionEncoder::Impl {
             static_cast<size_t>(N_p) * static_cast<size_t>(pad_k),
             static_cast<size_t>(N_tok) * static_cast<size_t>(cfg.projector_hidden_size),
         });
+        // Host-RAM residency targets cards with little free VRAM: run the 5.8x wide MLP over row chunks there.
+        const int mlp_rows = host_weights ? std::min(N_p, kHostMlpRows) : N_p;
         const size_t mlp_elems = std::max(
-            static_cast<size_t>(N_p) * static_cast<size_t>(cfg.intermediate_size),
+            static_cast<size_t>(mlp_rows) * static_cast<size_t>(cfg.intermediate_size),
             static_cast<size_t>(N_tok) * static_cast<size_t>(cfg.text_hidden_size));
 
         DevBuf d_x(*rt, n_d_elems * sizeof(uint16_t));
@@ -696,19 +764,22 @@ struct MuseGlimmerVisionEncoder::Impl {
         DevBuf d_sin(*rt, sin_tbl.size() * sizeof(float));
 
         L0Runtime::DmaUnwindGuard guard(*rt);
-        upload_vec_synced(*rt, d_q.ptr, patches_bf16);
-        upload_vec_synced(*rt, d_idx4.ptr, idx4);
-        upload_vec_synced(*rt, d_w4.ptr, w4);
-        upload_vec_synced(*rt, d_win_idx.ptr, win_idx);
-        upload_vec_synced(*rt, d_rev_idx.ptr, rev_idx);
-        upload_vec_synced(*rt, d_cu_win.ptr, cu_win);
-        upload_vec_synced(*rt, d_cu_full.ptr, cu_full);
-        upload_vec_synced(*rt, d_cos.ptr, cos_tbl);
-        upload_vec_synced(*rt, d_sin.ptr, sin_tbl);
+        auto queue_vec_h2d = [&](void* dst_dev, const auto& src) {
+            if (!src.empty()) rt->h2d(dst_dev, src.data(), src.size() * sizeof(src[0])); // h2d-batch-synced
+        };
+        queue_vec_h2d(d_q.ptr, patches_bf16);
+        queue_vec_h2d(d_idx4.ptr, idx4);
+        queue_vec_h2d(d_w4.ptr, w4);
+        queue_vec_h2d(d_win_idx.ptr, win_idx);
+        queue_vec_h2d(d_rev_idx.ptr, rev_idx);
+        queue_vec_h2d(d_cu_win.ptr, cu_win);
+        queue_vec_h2d(d_cu_full.ptr, cu_full);
+        queue_vec_h2d(d_cos.ptr, cos_tbl);
+        queue_vec_h2d(d_sin.ptr, sin_tbl);
+        rt->sync();
 
         // 1. Patch embedding + bilinear pos embedding + ln_pre + window gather
-        rt->launch(k_bf16_gemm_xmx, ceil_div_u32(D, 64), ceil_div_u32(N_p, 32), 1, 64, 1, 1,
-                   d_q.ptr, w_patch_emb, d_x.ptr, N_p, pad_k, D);
+        launch_gemm(d_q.ptr, w_patch_emb, d_x.ptr, N_p, pad_k, D);
         rt->launch(k_vis_add_pos_emb, ceil_div_u32(D, 128), static_cast<uint32_t>(N_p), 1, 128, 1, 1,
                    d_x.ptr, w_pos_table, d_idx4.ptr, d_w4.ptr, N_p, D);
         rt->launch(k_vis_norm, static_cast<uint32_t>(N_p), 1, 1, 256, 1, 1,
@@ -737,15 +808,34 @@ struct MuseGlimmerVisionEncoder::Impl {
 
             void* cu_ptr = is_full ? d_cu_full.ptr : d_cu_win.ptr;
             const int n_segs = is_full ? 1 : n_win_segs;
-            rt->launch(k_vis_attn, ceil_div_u32(N_p, 8), static_cast<uint32_t>(H), 1, 128, 1, 1,
+            rt->launch(k_vis_attn_xmx ? k_vis_attn_xmx : k_vis_attn, ceil_div_u32(N_p, k_vis_attn_xmx ? 128 : 8),
+                       static_cast<uint32_t>(H), 1, 128, 1, 1,
                        d_q.ptr, d_k.ptr, d_v.ptr, cu_ptr, d_h.ptr, n_segs, N_p, H, hd, attn_scale);
 
             run_linear(L.proj, d_h.ptr, d_v.ptr, N_p, d_x.ptr, 2);
 
             rt->launch(k_vis_norm, static_cast<uint32_t>(N_p), 1, 1, 256, 1, 1,
                        d_x.ptr, L.norm2.w_dev, L.norm2.b_dev, d_h.ptr, N_p, D, cfg.layer_norm_eps, 0);
-            run_linear(L.fc1, d_h.ptr, d_mlp.ptr, N_p, nullptr, 1);
-            run_linear(L.fc2, d_mlp.ptr, d_v.ptr, N_p, d_x.ptr, 2);
+            if (host_weights) {
+                // Both weights are staged side by side, so every chunk reuses one copy.
+                void* w1 = stage_weight(L.fc1, d_w_tmp);
+                void* w2 = stage_weight(L.fc2, static_cast<uint8_t*>(d_w_tmp) + L.fc1.bf16_bytes());
+                for (int r0 = 0; r0 < N_p; r0 += mlp_rows) {
+                    const int m = std::min(mlp_rows, N_p - r0);
+                    const size_t off = static_cast<size_t>(r0) * static_cast<size_t>(D) * sizeof(uint16_t);
+                    run_staged(L.fc1, w1, static_cast<uint8_t*>(d_h.ptr) + off, d_mlp.ptr, m, nullptr, 1);
+                    run_staged(L.fc2, w2, d_mlp.ptr, static_cast<uint8_t*>(d_v.ptr) + off, m,
+                               static_cast<uint8_t*>(d_x.ptr) + off, 2);
+                }
+            } else {
+                if (k_vis_fc1_gelu && N_p >= 128 && L.fc1.native_bf16 && L.fc1.bias_dev) {
+                    rt->launch(k_vis_fc1_gelu, ceil_div_u32(L.fc1.N, 128), ceil_div_u32(N_p, 256), 1, 512, 1, 1,
+                               d_h.ptr, L.fc1.w_dev, L.fc1.bias_dev, d_mlp.ptr, N_p);
+                } else {
+                    run_linear(L.fc1, d_h.ptr, d_mlp.ptr, N_p, nullptr, 1);
+                }
+                run_linear(L.fc2, d_mlp.ptr, d_v.ptr, N_p, d_x.ptr, 2);
+            }
         }
 
         // 3. Reverse window reorder -> ln_post -> 2x2 pixel_shuffle -> adapter -> vision_projection -> perception_emb_norm
@@ -784,8 +874,9 @@ bool MuseGlimmerVisionEncoder::has_vision_weights(const std::string& model_dir) 
         auto has_supported_qproj = [](auto&& has_key, const std::string& pfx) {
             const std::string qbase = pfx + "vision_tower.layers.0.attn.q_proj";
             if (has_key(qbase + ".trellis")) {
+                if (has_key(qbase + ".mul1")) return true;
                 std::fprintf(stderr,
-                             "[MuseVision] Auto-disabled: checkpoint stores EXL3 vision tensors (not yet supported in vision encoder; text LLM runs normally)\n");
+                             "[MuseVision] Auto-disabled: EXL3 vision tensors use an unsupported codebook (only 'mul1'; text LLM runs normally)\n");
                 return false;
             }
             return has_key(qbase + ".weight_packed") || has_key(qbase + ".weight");
@@ -813,7 +904,8 @@ bool MuseGlimmerVisionEncoder::has_vision_weights(const std::string& model_dir) 
 }
 
 MuseGlimmerVisionEncoder::MuseGlimmerVisionEncoder(L0Runtime& rt, const std::string& kernel_dir,
-                                                   const std::string& model_dir, size_t cache_bytes)
+                                                   const std::string& model_dir, size_t cache_bytes,
+                                                   VisionWeightResidency residency)
     : impl_(std::make_unique<Impl>(cache_bytes)) {
     impl_->rt = &rt;
     impl_->cfg = MuseVisionConfig::from_dir(model_dir);
@@ -834,6 +926,13 @@ MuseGlimmerVisionEncoder::MuseGlimmerVisionEncoder(L0Runtime& rt, const std::str
     } else {
         throw std::runtime_error("MuseGlimmerVision: checkpoint has no vision_tower.patch_embedder weights");
     }
+    if (residency == VisionWeightResidency::Cpu) {
+        throw std::runtime_error("MuseGlimmerVision: --vision-residency cpu is not supported (use ram or vram)");
+    }
+    // EXL3 unpacks to 3.55 GiB of BF16, so auto keeps it in host RAM. Other formats stay in VRAM.
+    impl_->host_weights = residency == VisionWeightResidency::HostRam ||
+                          (residency == VisionWeightResidency::Auto &&
+                           st.has(pfx + "vision_tower.layers.0.attn.q_proj.trellis"));
 
     // 1. Patch embedding: [D, raw_patch_k] -> zero-padded [D, pad_patch_k] BF16 for XMX GEMM
     {
@@ -906,8 +1005,13 @@ MuseGlimmerVisionEncoder::MuseGlimmerVisionEncoder(L0Runtime& rt, const std::str
     track_quant(impl_->adapter_fc2);
     track_quant(impl_->vision_proj);
 
-    if (max_quant_elems > 0) {
+    if (max_quant_elems > 0 || impl_->host_weights) {
         impl_->d_w_tmp_bytes = max_quant_elems * sizeof(uint16_t);
+        if (impl_->host_weights) {
+            const auto& L0 = impl_->layers.front();
+            impl_->d_w_tmp_bytes = std::max({L0.fc1.bf16_bytes() + L0.fc2.bf16_bytes(), impl_->adapter_fc1.bf16_bytes(),
+                                             impl_->adapter_fc2.bf16_bytes(), impl_->vision_proj.bf16_bytes()});
+        }
         impl_->d_w_tmp = impl_->alloc_weight(impl_->d_w_tmp_bytes);
     }
     st.drop_pages();
@@ -919,17 +1023,48 @@ static bool valid_image_size(int w, int h) {
     return w > 0 && h > 0 && w <= 16384 && h <= 16384 && int64_t(w) * h <= 64LL * 1024 * 1024;
 }
 
+static VisionSidecar::ImageSpec muse_sidecar_spec(const MuseVisionConfig& cfg) {
+    VisionSidecar::ImageSpec spec;
+    spec.model = VisionSidecar::ImageSpec::Model::Muse;
+    spec.patch_size = cfg.patch_size;
+    spec.merge_size = cfg.merge_size;
+    spec.temporal_patch_size = cfg.patch_temporal;
+    spec.max_image_tokens = cfg.max_image_tokens;
+    for (int i = 0; i < 3; ++i) {
+        spec.mean[i] = cfg.image_mean[(size_t)i];
+        spec.stddev[i] = cfg.image_std[(size_t)i];
+    }
+    return spec;
+}
+
 bool MuseGlimmerVisionEncoder::probe_image(const uint8_t* bytes, size_t len, int& grid_h, int& grid_w,
                                            int& num_tokens, std::string& err) const {
+    if (auto sidecar = process_vision_sidecar()) {
+        VisionSidecar::ProbeResult probe;
+        std::string serr;
+        if (!sidecar->probe(bytes, len, muse_sidecar_spec(impl_->cfg), probe, serr)) {
+            err = "Vision sidecar: " + serr;
+            return false;
+        }
+        grid_h = probe.grid_h;
+        grid_w = probe.grid_w;
+        num_tokens = probe.num_tokens;
+        return true;
+    }
     if (!bytes || len == 0 || len > static_cast<size_t>(INT32_MAX)) {
         err = "Empty or oversized image buffer";
         return false;
     }
-    int w = 0, h = 0, comp = 0;
-    if (!stbi_info_from_memory(bytes, static_cast<int>(len), &w, &h, &comp)) {
-        const char* reason = stbi_failure_reason();
-        err = std::string("Unsupported or corrupt image: ") + (reason ? reason : "decode failed");
-        return false;
+    int w = 0, h = 0;
+    bool webp_handled = false;
+    if (!webp::probe_webp_info_if_magic(bytes, len, w, h, webp_handled, err)) {
+        if (webp_handled) return false;
+        int comp = 0;
+        if (!stbi_info_from_memory(bytes, static_cast<int>(len), &w, &h, &comp)) {
+            const char* reason = stbi_failure_reason();
+            err = std::string("Unsupported or corrupt image: ") + (reason ? reason : "decode failed");
+            return false;
+        }
     }
     if (!valid_image_size(w, h)) {
         err = "Image dimensions out of safe bounds (" + std::to_string(w) + "x" + std::to_string(h) + ")";
@@ -957,24 +1092,45 @@ MusePreparedImage MuseGlimmerVisionEncoder::prepare_image(const uint8_t* bytes, 
     image.cached = impl_->cache.find(image.digest);
     if (image.cached) return image;
 
-    int src_w = 0, src_h = 0, src_comp = 0;
-    unsigned char* raw_rgb = stbi_load_from_memory(bytes, static_cast<int>(len), &src_w, &src_h, &src_comp, 3);
-    if (!raw_rgb) {
-        const char* reason = stbi_failure_reason();
-        throw std::runtime_error(std::string("MuseGlimmerVision: failed to decode image: ") +
-                                 (reason ? reason : "unknown error"));
+    if (auto sidecar = process_vision_sidecar()) {
+        VisionSidecar::PreprocessResult pre;
+        std::string serr;
+        if (!sidecar->preprocess(bytes, len, muse_sidecar_spec(impl_->cfg), pre, serr))
+            throw std::runtime_error("MuseGlimmerVision: " + serr);
+        if (pre.grid_h != image.grid_h || pre.grid_w != image.grid_w || pre.num_tokens != image.num_tokens)
+            throw std::invalid_argument("MuseGlimmerVision: sidecar geometry disagrees with probe");
+        image.patches = std::move(pre.patches_bf16);
+        return image;
     }
 
-    std::unique_ptr<unsigned char, decltype(&stbi_image_free)> rgb(raw_rgb, stbi_image_free);
+    int src_w = 0, src_h = 0, src_comp = 0;
+    std::vector<uint8_t> webp_rgb;
+    bool webp_handled = false;
+    std::string webp_err;
+    std::unique_ptr<unsigned char, decltype(&stbi_image_free)> rgb(nullptr, stbi_image_free);
+    if (webp::decode_webp_rgb_if_magic(bytes, len, src_w, src_h, webp_rgb, webp_handled, webp_err)) {
+        // WebP pixels decoded into webp_rgb
+    } else if (webp_handled) {
+        throw std::runtime_error("MuseGlimmerVision: failed to decode image: " + webp_err);
+    } else {
+        unsigned char* raw_rgb = stbi_load_from_memory(bytes, static_cast<int>(len), &src_w, &src_h, &src_comp, 3);
+        if (!raw_rgb) {
+            const char* reason = stbi_failure_reason();
+            throw std::runtime_error(std::string("MuseGlimmerVision: failed to decode image: ") +
+                                     (reason ? reason : "unknown error"));
+        }
+        rgb.reset(raw_rgb);
+    }
     if (!valid_image_size(src_w, src_h))
         throw std::invalid_argument("MuseGlimmerVision: decoded dimensions out of bounds");
+    const unsigned char* rgb_ptr = webp_handled ? webp_rgb.data() : rgb.get();
     const auto& cfg = impl_->cfg;
     const int factor = cfg.patch_size * cfg.merge_size;
     const auto [target_h, target_w] = muse_vision::smart_resize(src_h, src_w, factor, cfg.max_image_tokens);
     if (target_h / cfg.patch_size != image.grid_h || target_w / cfg.patch_size != image.grid_w)
         throw std::invalid_argument("MuseGlimmerVision: decoded dimensions disagree with probe");
     std::vector<float> rgb_01;
-    muse_vision::resize_rgb_lanczos3(rgb.get(), src_w, src_h, target_w, target_h, rgb_01);
+    muse_vision::resize_rgb_lanczos3(rgb_ptr, src_w, src_h, target_w, target_h, rgb_01);
     rgb.reset();
     const int pad_k = cfg.pad_patch_k();
 
@@ -1038,6 +1194,7 @@ MuseGlimmerImageInput MuseGlimmerVisionEncoder::encode_image_file(const std::str
 }
 
 size_t MuseGlimmerVisionEncoder::weight_vram_bytes() const { return impl_->weight_bytes; }
+size_t MuseGlimmerVisionEncoder::weight_host_bytes() const { return impl_->host_bytes; }
 int MuseGlimmerVisionEncoder::out_hidden_size() const { return impl_->cfg.text_hidden_size; }
 int MuseGlimmerVisionEncoder::image_token_id() const { return impl_->cfg.image_token_id; }
 

@@ -6,6 +6,7 @@
 //   nc_exl3_plan_small       == the expert groups NemoChonkModel builds on the host for M = 1..4
 //   nc_exl3_pair_slots       == slot_map of every sorted pair, -1 behind the last owned pair
 //   nc_exl3_expert_rot_f16   == (gather | clamped ReLU^2) + exl3_moe_input_had128_bf16, byte for byte
+//   b6 routed projections    == four-way K reduction for all 15 active row masks
 // Usage: test_nemochonk_exl3_plan_gpu <kernel_dir> [device]
 
 #include "../src/l0_runtime.hpp"
@@ -35,6 +36,7 @@ int main(int argc, char** argv) {
     ze_module_handle_t nc = rt.load_module(kd, "nemochonk_ops_decode128",
                                            "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DNC_DECODE128_ONLY");
     auto k_plan = rt.get_kernel(glue, "nc_exl3_plan_small");
+    auto k_plan_m16 = rt.get_kernel(glue, "nc_exl3_plan_m16");
     auto k_slots = rt.get_kernel(glue, "nc_exl3_pair_slots");
     auto k_rot = rt.get_kernel(glue, "nc_exl3_expert_rot_f16");
     auto k_ref_rot = rt.get_kernel(x3, "exl3_moe_input_had128_bf16");
@@ -51,8 +53,9 @@ int main(int argc, char** argv) {
             std::vector<int32_t> smap((size_t)E, -1);
             for (int e = 0; e < E; ++e) if (e % ep == ep - 1) smap[(size_t)e] = e / ep;
             void* d_smap = up(smap.data(), smap.size() * 4);
-            for (int M = 1; M <= 4; ++M) {
+            for (int M : {1, 2, 3, 4, 8, 9, 12, 16}) {
                 const int P = M * TK;
+                const int hi = (M > 8) ? 1 : 0;
                 std::vector<int32_t> ids((size_t)P);
                 const int span = seed == 1 ? 12 : seed == 2 ? 24 : E;  // small spans: rows share most of their experts
                 for (int t = 0; t < M; ++t) {
@@ -61,7 +64,7 @@ int main(int argc, char** argv) {
                     std::shuffle(pool.begin(), pool.end(), rng);
                     for (int k = 0; k < TK; ++k) ids[(size_t)(t * TK + k)] = pool[(size_t)k];
                 }
-                std::vector<int32_t> want_ids((size_t)P), want((size_t)(3 * P), 0);
+                std::vector<int32_t> want_ids((size_t)P), want((size_t)((3 + hi) * P), 0);
                 for (int p = 0; p < P; ++p) want[(size_t)p] = -1;
                 int gs = 0;
                 for (int p = 0; p < P; ++p) {
@@ -71,14 +74,23 @@ int main(int argc, char** argv) {
                     int u = 0;
                     while (u < gs && want[(size_t)u] != sl) ++u;
                     if (u == gs) want[(size_t)gs++] = sl;
-                    want[(size_t)(P + u)] |= 1 << (p / TK);
-                    want[(size_t)(2 * P + u)] |= (p % TK) << (4 * (p / TK));
+                    const int t = p / TK;
+                    want[(size_t)(P + u)] |= 1 << t;
+                    if (t < 8) {
+                        want[(size_t)(2 * P + u)] |= (p % TK) << (4 * t);
+                    } else {
+                        want[(size_t)(3 * P + u)] |= (p % TK) << (4 * (t - 8));
+                    }
                 }
                 void* d_ids = up(ids.data(), ids.size() * 4);
-                std::vector<int32_t> junk((size_t)(3 * P), 0x5A5A5A5A);
+                std::vector<int32_t> junk((size_t)((3 + hi) * P), 0x5A5A5A5A);
                 void* d_out = up(junk.data(), (size_t)P * 4);
                 void* d_grp = up(junk.data(), junk.size() * 4);
-                rt.launch(k_plan, 1, 1, 1, 64, 1, 1, d_ids, d_smap, d_out, d_grp, M, TK, E);
+                if (hi) {
+                    rt.launch(k_plan_m16, 1, 1, 1, 256, 1, 1, d_ids, d_smap, d_out, d_grp, M, TK, E);
+                } else {
+                    rt.launch(k_plan, 1, 1, 1, 128, 1, 1, d_ids, d_smap, d_out, d_grp, M, TK, E);
+                }
                 const std::string tag = "seed " + std::to_string(seed) + " ep " + std::to_string(ep) + " M " + std::to_string(M);
                 check(std::memcmp(down(d_out, (size_t)P * 4).data(), want_ids.data(), (size_t)P * 4) == 0, "plan ids " + tag);
                 check(std::memcmp(down(d_grp, want.size() * 4).data(), want.data(), want.size() * 4) == 0, "plan groups " + tag);
@@ -138,6 +150,53 @@ int main(int argc, char** argv) {
             size_t nd = 0;
             for (size_t i = 0; i < a.size(); i += 2) nd += (a[i] != b[i] || a[i + 1] != b[i + 1]);
             check(nd == 0, "rotation K " + std::to_string(K) + " seed " + std::to_string(seed) + ": " + std::to_string(nd) + " values differ");
+        }
+        for (auto& m : mem) rt.free_device(m.first, m.second);
+        mem.clear();
+    }
+    // Each non-empty mask over four rows occurs once. This includes holes
+    // left by the other wave, single-row experts and padded three-row DPAS.
+    {
+        constexpr int groups = 15, pairs = TK * 4;
+        std::mt19937 rng(815);
+        std::vector<int> grp(groups * 3, 0), ids(pairs, -1), routed(4, 0);
+        for (int i = 0; i < groups; ++i) {
+            const int mask = i + 1;
+            grp[i] = groups - 1 - i;
+            grp[groups + i] = mask;
+            for (int t = 0; t < 4; ++t) if (mask & (1 << t)) {
+                const int slot = TK - 1 - routed[t]++;
+                ids[t * TK + slot] = grp[i];
+                grp[2 * groups + i] |= slot << (4 * t);
+            }
+        }
+        auto d_grp = up(grp.data(), grp.size() * sizeof(int));
+        auto d_ids = up(ids.data(), ids.size() * sizeof(int));
+        std::vector<uint32_t> w(groups * 4096 * 768 / 128 * 12);
+        std::vector<uint16_t> act(pairs * 4096), scale(groups * 4096);
+        for (auto& x : w) x = rng();
+        for (auto& x : act) x = (rng() & 0x8000) | (0x2600 + rng() % 3072);
+        for (auto& x : scale) x = 0x2000 + rng() % 512;
+        auto d_a = up(act.data(), act.size() * 2);
+        auto d_s = up(scale.data(), scale.size() * 2);
+        auto d_w = up(w.data(), w.size() * 4);
+        auto ref = rt.get_kernel(x3, "exl3_mul1_moe_dec_b6");
+        for (int n : {4096, 768}) {
+            const int k = n == 768 ? 4096 : 768;
+            const size_t bytes = (size_t)pairs * n * 2;
+            std::vector<uint16_t> poison((size_t)pairs * n, 0x7fff);
+            auto out = up(poison.data(), bytes);
+            rt.launch(ref, n / 128, 1, groups, 512, 1, 1, d_a, d_w, d_s, out, d_a, d_w, d_s, out,
+                      d_ids, d_grp, pairs, n, k, groups, TK, groups, 0, 1);
+            const auto expect = down(out, bytes);
+            for (int split : {1, 2, 4}) {
+                if (n == 4096 && split != 2) continue;
+                const std::string variant = n == 4096 ? "up" : split == 1 ? "down_s1" : split == 4 ? "down_s4" : "down";
+                auto kernel = rt.get_kernel(x3, "exl3_mul1_moe_dec_b6_nc_" + variant);
+                rt.h2d(out, poison.data(), bytes);
+                rt.launch(kernel, n / 128, 1, groups, 128 * split, 1, 1, d_a, d_w, d_s, out, d_grp, groups, TK);
+                check(expect == down(out, bytes), "b6 projection " + variant + " vs four-way K reduction");
+            }
         }
         for (auto& m : mem) rt.free_device(m.first, m.second);
         mem.clear();

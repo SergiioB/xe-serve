@@ -5,13 +5,11 @@
 //   1. kernels/xe2_common.h host RNE BF16 helpers
 //   2. NemoChonk GPU top-K sorting / tie-break / NaN ordering (src/nemochonk_model.hpp)
 //   3. Llama D=128 / D=256 split-KV ladder alignment (src/llama_model.hpp vs kernels/xe2_ops.cl)
-//   4. Opt-in 734 TOPS EXL3 INT4xINT4 DPAS (K=64) L2-strip planner, 65536-state OLS bridge,
-//      and end-to-end Kronecker H128 + analytic zero-bias reconstruction
+//   4. EXL3 L2-strip planner (TP slice selection, INT8/FP16 policy, fail-closed int4/w4a4 rejection)
 //   5. Multislot 32-row lm_head grid coverage (legacy M/8 & compact M/32) & 0-ULP parity
 //   6. Router 64-WG vs 65-WG fold 0-ULP parity (257 rows + FWHT-128 x_rot_out)
 //   7. Vision single-launch fused online-softmax SDPA (BK=32, D=96) vs 3-pass reference
-//   8. DFlash W4A4 DPAS K=64 nibble layout bit-exact parity against q4df_w4 weights
-//   9. Source / manifest wiring checks (install.sh, build_all.sh, single-sync sampled graphs)
+//   8. Source / manifest wiring checks (install.sh, build_all.sh, single-sync sampled graphs, W4A4 removal)
 
 #include "../kernels/xe2_common.h"
 #include "../src/exl3_dense_prefill_plan.hpp"
@@ -79,61 +77,6 @@ float u2f(uint32_t u) {
     float f = 0.0f;
     std::memcpy(&f, &u, 4);
     return f;
-}
-
-// IEEE-754 half round-trip helper matching OpenCL (half) conversion for normal/subnormal positive scales.
-float round_fp16(float x) {
-    if (x == 0.0f) return 0.0f;
-    const uint32_t u = f2u(x);
-    const uint32_t sign = (u >> 16) & 0x8000u;
-    int exp = (int)((u >> 23) & 0xFFu) - 127 + 15;
-    uint32_t mant = u & 0x7FFFFFu;
-    uint16_t h = 0;
-    if (exp <= 0) {
-        if (exp < -10) return u2f(sign << 16);
-        mant |= 0x800000u;
-        const int shift = 14 - exp;
-        const uint32_t round_bit = 1u << (shift - 1);
-        const uint32_t sticky = (mant & (round_bit - 1u)) ? 1u : 0u;
-        uint32_t m = mant >> shift;
-        if ((mant & round_bit) && (sticky || (m & 1u))) ++m;
-        h = (uint16_t)(sign | m);
-    } else if (exp >= 31) {
-        h = (uint16_t)(sign | 0x7C00u);
-    } else {
-        const uint32_t rem = mant & 0x1FFFu;
-        uint32_t m = mant >> 13;
-        if (rem > 0x1000u || (rem == 0x1000u && (m & 1u))) {
-            ++m;
-            if (m == 0x400u) { m = 0; ++exp; }
-        }
-        h = (exp >= 31) ? (uint16_t)(sign | 0x7C00u) : (uint16_t)(sign | ((uint32_t)exp << 10) | m);
-    }
-    const uint32_t hs = ((uint32_t)(h & 0x8000u)) << 16;
-    const uint32_t he = (h >> 10) & 0x1Fu;
-    const uint32_t hm = h & 0x3FFu;
-    if (he == 0) {
-        if (hm == 0) return u2f(hs);
-        float v = std::ldexp((float)hm, -24);
-        return (hs != 0) ? -v : v;
-    }
-    if (he == 31) return u2f(hs | 0x7F800000u | (hm << 13));
-    return u2f(hs | ((he + 112u) << 23) | (hm << 13));
-}
-
-void fwht128_ref(float* v) {
-    for (int len = 1; len < 128; len <<= 1) {
-        for (int i = 0; i < 128; i += len * 2) {
-            for (int j = 0; j < len; ++j) {
-                const float a = v[i + j];
-                const float b = v[i + j + len];
-                v[i + j] = a + b;
-                v[i + j + len] = a - b;
-            }
-        }
-    }
-    const float inv_s = 0.088388347648f;
-    for (int i = 0; i < 128; ++i) v[i] *= inv_s;
 }
 
 // -----------------------------------------------------------------------------
@@ -307,201 +250,41 @@ void test_llama_split_bucket_alignment() {
 }
 
 // -----------------------------------------------------------------------------
-// 4. EXL3 INT4xINT4 DPAS (K=64) L2-Strip Plan, 65536-state OLS bridge & H128 reconstruction
+// 4. EXL3 L2-Strip Plan (TP slices, INT8/FP16 policy)
 // -----------------------------------------------------------------------------
-int exl3_mul1_bsum(uint16_t s) {
-    const uint32_t m = (uint32_t)s * 0x83DCD12Du;
-    return (int)((m & 0xFFu) + ((m >> 8) & 0xFFu) + ((m >> 16) & 0xFFu) + ((m >> 24) & 0xFFu));
-}
+void test_exl3_dp_plan() {
+    check(parse_prefill_precision("auto") == PrefillPrecision::Auto, "prefill-precision auto passes");
+    check(parse_prefill_precision("bf16") == PrefillPrecision::Bf16, "prefill-precision bf16 passes");
+    check(parse_prefill_precision("int8") == PrefillPrecision::Int8, "prefill-precision int8 passes");
+    check(parse_exl3_prefill_dtype("auto") == Exl3PrefillDtype::Auto, "exl3-prefill-dtype auto passes");
+    check(parse_exl3_prefill_dtype("int8") == Exl3PrefillDtype::Int8, "exl3-prefill-dtype int8 passes");
+    check(parse_exl3_prefill_dtype("fp16") == Exl3PrefillDtype::Fp16, "exl3-prefill-dtype fp16 passes");
 
-int exl3_mul1_q_s4(uint16_t s) {
-    const int b = exl3_mul1_bsum(s);
-    const int u4 = std::clamp(((b - 142) * 1425) >> 16, 0, 15);
-    return u4 - 8;
-}
+    check(exl3_dp_choose_tp_slices(256, 0) == 1, "tp_slices M=256 -> 1");
+    check(exl3_dp_choose_tp_slices(512, 0) == 2, "tp_slices M=512 auto -> 2");
+    check(exl3_dp_choose_tp_slices(1024, 0) == 4, "tp_slices M=1024 auto -> 4");
+    check(exl3_dp_choose_tp_slices(4096, 0) == 4, "tp_slices M=4096 auto -> 4");
+    check(exl3_dp_choose_tp_slices(4096, 2) == 2, "tp_slices req=2 -> 2");
+    check(exl3_dp_choose_tp_slices(4096, 4) == 4, "tp_slices req=4 -> 4");
+    check(exl3_dp_choose_tp_slices(4096, 8) == 8, "tp_slices req=8 -> 8");
+    check(exl3_dp_choose_tp_slices(1024, 8) == 4, "tp_slices req=8 M=1024 clamps -> 4");
+    check(exl3_dp_choose_tp_slices(4096, 1) == 1, "tp_slices req=1 -> 1");
+    check(exl3_dp_choose_tp_slices(4000, 0) == 1, "tp_slices unaligned M=4000 -> 1");
 
-void test_exl3_int4_dpas_plan_and_math() {
-    // 4a. Env switch fail-closed
-    check(!exl3_dp_parse_int4_env(nullptr, nullptr), "int4 off by default");
-    check(!exl3_dp_parse_int4_env("0", nullptr), "XE_EXL3_DP_INT4=0 -> off");
-    check(exl3_dp_parse_int4_env("1", nullptr), "XE_EXL3_DP_INT4=1 -> on");
-    check(exl3_dp_parse_int4_env(nullptr, "int4"), "XE_EXL3_PREFILL_DTYPE=int4 -> on");
-    check(exl3_dp_parse_int4_env(nullptr, "INT4"), "XE_EXL3_PREFILL_DTYPE=INT4 -> on");
-    check(!exl3_dp_parse_int4_env(nullptr, "auto"), "XE_EXL3_PREFILL_DTYPE=auto -> off");
-    expect_throw([] { exl3_dp_parse_int4_env("2", nullptr); }, "XE_EXL3_DP_INT4=2 rejected");
-    expect_throw([] { exl3_dp_parse_int4_env("yes", nullptr); }, "XE_EXL3_DP_INT4=yes rejected");
-
-    // 4b. Policy: Auto untouched, opt-in unlocks StripInt4 for bits2 <= 10 and falls back to StripFp16 above
+    // 4b. Policy: lossless INT8 (<=5 bpw) and exact FP16 (>5 bpw or Fp16 policy)
     constexpr int kM = 2048, kN = 17408, kK = 5120;
     for (int b2 : kExl3AllBits2) {
-        const Exl3DpPath auto_p = exl3_dp_choose_opt(Exl3PrefillDtype::Auto, true, false, b2, kM, kN, kK);
-        const Exl3DpPath orig_p = exl3_dp_choose(Exl3PrefillDtype::Auto, true, b2, kM, kN, kK);
-        check(auto_p == orig_p, "exl3_dp_choose_opt with int4_opt_in=false matches exl3_dp_choose");
-
-        const Exl3DpPath i4_p = exl3_dp_choose_opt(Exl3PrefillDtype::Auto, true, true, b2, kM, kN, kK);
-        check(i4_p == (b2 <= 10 ? Exl3DpPath::StripInt4 : Exl3DpPath::StripFp16),
-              "opt-in int4 routes bits2 <= 10 to StripInt4 and > 10 to StripFp16");
+        const Exl3DpPath p = exl3_dp_choose(Exl3PrefillDtype::Auto, true, b2, kM, kN, kK);
+        check(p == (b2 <= 10 ? Exl3DpPath::StripInt8 : Exl3DpPath::StripFp16),
+              "auto routes bits2 <= 10 to StripInt8 and > 10 to StripFp16");
     }
-    check(exl3_dp_choose_opt(Exl3PrefillDtype::Fp16, true, true, 8, kM, kN, kK) == Exl3DpPath::StripFp16,
-          "explicit Fp16 overrides int4_opt_in");
-    check(exl3_dp_choose_opt(Exl3PrefillDtype::Auto, true, true, 8, kM, kN, kK, /*is_lm_head=*/true) == Exl3DpPath::Legacy,
-          "lm_head stays legacy even with int4_opt_in");
-    check(exl3_dp_choose_opt(Exl3PrefillDtype::Auto, true, true, 8, kExl3DpMinRowsInt4 - 1, kN, kK) == Exl3DpPath::Legacy,
-          "M < kExl3DpMinRowsInt4 stays legacy");
-    check(exl3_dp_choose_opt(Exl3PrefillDtype::Auto, true, true, 8, kExl3DpMinRowsInt4, kN, kK) == Exl3DpPath::StripInt4,
-          "M == kExl3DpMinRowsInt4 takes StripInt4");
+    check(exl3_dp_choose(Exl3PrefillDtype::Fp16, true, 8, kM, kN, kK) == Exl3DpPath::StripFp16,
+          "explicit Fp16 routes to StripFp16");
+    check(exl3_dp_choose(Exl3PrefillDtype::Auto, true, 8, kM, kN, kK, /*is_lm_head=*/true) == Exl3DpPath::Legacy,
+          "lm_head stays legacy");
 
-    // 4c. 2x L2 strip column capacity (0.5 B/wt vs 1.0 B/wt)
-    check(exl3_dp_bytes_per_col(kK, Exl3DpPath::StripInt4) == (size_t)kK / 2, "StripInt4 = 0.5 B/wt");
     check(exl3_dp_bytes_per_col(kK, Exl3DpPath::StripInt8) == (size_t)kK,     "StripInt8 = 1.0 B/wt");
     check(exl3_dp_bytes_per_col(kK, Exl3DpPath::StripFp16) == (size_t)kK * 2, "StripFp16 = 2.0 B/wt");
-    const Exl3DpStripPlan p_i8 = exl3_dp_plan_strips(kN, kK, Exl3DpPath::StripInt8, kM, 32, kExl3DpStripBytes);
-    const Exl3DpStripPlan p_i4 = exl3_dp_plan_strips(kN, kK, Exl3DpPath::StripInt4, kM, 32, kExl3DpStripBytes);
-    check(p_i4.strip_cols >= 2 * p_i8.strip_cols, "StripInt4 at least doubles L2 strip width vs StripInt8");
-    check(p_i4.num_strips * 2 <= p_i8.num_strips, "StripInt4 cuts L2 strips by >= 2x");
-    check(p_i4.strip_bytes <= kExl3DpStripBytes, "StripInt4 fits within 12 MiB L2 scratch");
-
-    // 4d. Exhaustive 65,536-state EXL3 mul1 INT4 OLS bridge verification
-    double sum_err = 0.0, sum_sq_err = 0.0, sum_sq_w = 0.0;
-    for (int s = 0; s < 65536; ++s) {
-        const double b = (double)exl3_mul1_bsum((uint16_t)s);
-        const double w_exact = (1024.0 + b) * 0.00676727294921875 - 10.3828125;
-        const int q = exl3_mul1_q_s4((uint16_t)s);
-        check(q >= -8 && q <= 7, "q_s4 strictly in [-8, +7]");
-        const double w_hat = (double)kExl3I4ScaleF32 * (double)q + (double)kExl3I4ZeroBiasF32;
-        const double err = w_hat - w_exact;
-        sum_err += err;
-        sum_sq_err += err * err;
-        sum_sq_w += w_exact * w_exact;
-    }
-    const double mean_err = sum_err / 65536.0;
-    const double rel_rmse = std::sqrt(sum_sq_err / sum_sq_w);
-    check(std::fabs(mean_err) < 1e-6, "EXL3 INT4 bridge zero DC bias (< 1e-6)");
-    check(rel_rmse < 0.097, "EXL3 INT4 bridge rel_rmse < 0.097 (beats naive bsum>>6 0.124)");
-
-    // 4e. End-to-end W4A4 K=64 DPAS + per-64 FP16 scales + Kronecker H128 + analytic zero-bias check
-    constexpr int M = 4, K = 256, N = 128;
-    std::vector<uint16_t> X_bf16(M * K);
-    std::vector<float> suh(K), svh(N);
-    std::vector<uint16_t> states(K * N);
-    uint32_t rng = 0x12345678u;
-    auto next_f = [&]() {
-        rng = rng * 1664525u + 1013904223u;
-        return ((float)(int32_t)(rng >> 8) / 8388608.0f) - 1.0f;
-    };
-    for (int i = 0; i < M * K; ++i) X_bf16[i] = xe2_f32_to_bf16_rne(next_f() * 2.0f);
-    for (int k = 0; k < K; ++k) suh[k] = (next_f() >= 0.0f) ? 1.0f : -1.0f;
-    for (int n = 0; n < N; ++n) svh[n] = (next_f() >= 0.0f) ? 1.25f : -0.75f;
-    for (int i = 0; i < K * N; ++i) {
-        rng = rng * 1664525u + 1013904223u;
-        states[i] = (uint16_t)(rng >> 16);
-    }
-
-    // Kernel step 1: exl3_dp_actq_i4_g64 (H128 rotate, per-64 quantize, pack nibbles, FP16 scale, exact Xhat_sum)
-    std::vector<uint8_t> A_i4(M * (K / 2), 0);
-    std::vector<float> Sx_h((K / 64) * M, 0.0f);
-    std::vector<float> Xhat_sum(M, 0.0f);
-    std::vector<float> Xhat_full(M * K, 0.0f);
-    for (int m = 0; m < M; ++m) {
-        float xsum = 0.0f;
-        for (int g = 0; g < K / 128; ++g) {
-            float v[128];
-            for (int i = 0; i < 128; ++i) {
-                v[i] = xe2_bf16_to_f32(X_bf16[m * K + g * 128 + i]) * suh[g * 128 + i];
-            }
-            fwht128_ref(v);
-            for (int half = 0; half < 2; ++half) {
-                float amax = 0.0f;
-                for (int i = 0; i < 64; ++i) amax = std::max(amax, std::fabs(v[half * 64 + i]));
-                const float sc = round_fp16((amax > 1e-12f) ? (amax / 7.0f) : 0.0f);
-                const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-                Sx_h[(g * 2 + half) * M + m] = sc;
-                int qsum = 0;
-                for (int i = 0; i < 64; i += 2) {
-                    const int q0 = std::clamp((int)std::nearbyint(v[half * 64 + i] * inv), -7, 7);
-                    const int q1 = std::clamp((int)std::nearbyint(v[half * 64 + i + 1] * inv), -7, 7);
-                    qsum += q0 + q1;
-                    A_i4[m * (K / 2) + g * 64 + half * 32 + (i / 2)] = (uint8_t)((q0 & 0xF) | ((q1 & 0xF) << 4));
-                    Xhat_full[m * K + g * 128 + half * 64 + i]     = (float)q0 * sc;
-                    Xhat_full[m * K + g * 128 + half * 64 + i + 1] = (float)q1 * sc;
-                }
-                xsum = std::fma((float)qsum, sc, xsum);
-            }
-        }
-        Xhat_sum[m] = xsum;
-    }
-
-    // Kernel step 2: exl3_dp_strip_i4 + exl3_dp_gemm_i4_k64 (unpacked 4-bit DPAS K=64 + H128 + analytic zero-bias)
-    std::vector<uint32_t> Wq((N / 16) * (K / 64) * 128, 0);
-    for (int nt = 0; nt < N / 16; ++nt) {
-        for (int k64 = 0; k64 < K / 64; ++k64) {
-            for (int d = 0; d < 8; ++d) {
-                for (int lane = 0; lane < 16; ++lane) {
-                    uint32_t pk = 0;
-                    for (int nib = 0; nib < 8; ++nib) {
-                        const int k = k64 * 64 + d * 8 + nib;
-                        const int n = nt * 16 + lane;
-                        const uint32_t u4 = (uint32_t)(exl3_mul1_q_s4(states[k * N + n]) + 8);
-                        pk |= (u4 & 0xFu) << (4 * nib);
-                    }
-                    Wq[(nt * (K / 64) + k64) * 128 + d * 16 + lane] = pk ^ 0x88888888u;
-                }
-            }
-        }
-    }
-
-    auto sext4 = [](uint32_t nib) -> int { return (nib & 8u) ? ((int)(nib & 15u) - 16) : (int)(nib & 15u); };
-    std::vector<float> Y_kernel(M * N, 0.0f);
-    for (int m = 0; m < M; ++m) {
-        std::array<float, N> raw{};
-        for (int nt = 0; nt < N / 16; ++nt) {
-            for (int lane = 0; lane < 16; ++lane) {
-                float acc = 0.0f;
-                for (int k64 = 0; k64 < K / 64; ++k64) {
-                    int ci = 0;
-                    for (int d = 0; d < 8; ++d) {
-                        const uint32_t bw = Wq[(nt * (K / 64) + k64) * 128 + d * 16 + lane];
-                        for (int nib = 0; nib < 8; ++nib) {
-                            const int k = k64 * 64 + d * 8 + nib;
-                            const uint8_t ab = A_i4[m * (K / 2) + (k >> 1)];
-                            const int qa = sext4((k & 1) ? (ab >> 4) : (ab & 0xFu));
-                            const int qb = sext4(bw >> (4 * nib));
-                            ci += qa * qb;
-                        }
-                    }
-                    acc = std::fma((float)ci, Sx_h[k64 * M + m], acc);
-                }
-                raw[nt * 16 + lane] = acc;
-            }
-        }
-        // Output H128 + analytic zero-bias at n == 0 + svh
-        fwht128_ref(raw.data());
-        for (int n = 0; n < N; ++n) {
-            float v = raw[n] * kExl3I4ScaleF32;
-            if (n == 0) v += 11.313708498984761f * kExl3I4ZeroBiasF32 * Xhat_sum[m];
-            Y_kernel[m * N + n] = v * svh[n];
-        }
-    }
-
-    // Direct algebraic reference: ((Xhat * What_i4) H128) * svh
-    double max_diff = 0.0;
-    for (int m = 0; m < M; ++m) {
-        std::array<float, N> ref{};
-        for (int n = 0; n < N; ++n) {
-            double s = 0.0;
-            for (int k = 0; k < K; ++k) {
-                const double w = (double)kExl3I4ScaleF32 * (double)exl3_mul1_q_s4(states[k * N + n])
-                               + (double)kExl3I4ZeroBiasF32;
-                s += (double)Xhat_full[m * K + k] * w;
-            }
-            ref[n] = (float)s;
-        }
-        fwht128_ref(ref.data());
-        for (int n = 0; n < N; ++n) {
-            max_diff = std::max(max_diff, std::fabs((double)Y_kernel[m * N + n] - (double)(ref[n] * svh[n])));
-        }
-    }
-    check(max_diff < 2e-4, "EXL3 INT4 K=64 DPAS + analytic zero-bias matches exact algebraic H128 reference");
 }
 
 // -----------------------------------------------------------------------------
@@ -708,93 +491,7 @@ void test_vision_fused_sdpa() {
 }
 
 // -----------------------------------------------------------------------------
-// 8. DFlash W4A4 DPAS K=64 nibble packing parity with existing q4df_w4 layout
-// -----------------------------------------------------------------------------
-void test_dflash_w4a4_layout_parity() {
-    constexpr int M = 8, N = 16, K = 256; // 2 groups of 128
-    std::vector<uint16_t> x_bf16(M * K);
-    std::vector<int> w_q(N * K); // signed [-7, +7]
-    std::vector<float> w_sc((N / 16) * (K / 128) * 16);
-    uint32_t rng = 0xCAFEBABEu;
-    for (int i = 0; i < M * K; ++i) {
-        rng = rng * 1664525u + 1013904223u;
-        x_bf16[i] = xe2_f32_to_bf16_rne((((float)(rng >> 8) / 8388608.0f) - 1.0f) * 3.0f);
-    }
-    for (int i = 0; i < N * K; ++i) {
-        rng = rng * 1664525u + 1013904223u;
-        w_q[i] = (int)(rng % 15u) - 7;
-    }
-    for (size_t i = 0; i < w_sc.size(); ++i) w_sc[i] = 0.05f + 0.01f * (float)(i & 7u);
-
-    // Pack weights in exact q4df_head_gather_w4 layout: words[group*256 + dword*16 + col]
-    std::vector<uint32_t> words((K / 128) * 256, 0);
-    for (int g = 0; g < K / 128; ++g) {
-        for (int dw = 0; dw < 16; ++dw) {
-            for (int col = 0; col < 16; ++col) {
-                uint32_t pk = 0;
-                for (int t = 0; t < 8; ++t) {
-                    const int k = g * 128 + dw * 8 + t;
-                    pk |= ((uint32_t)w_q[col * K + k] & 0xFu) << (4 * t);
-                }
-                words[g * 256 + dw * 16 + col] = pk;
-            }
-        }
-    }
-
-    // Pack activations via q4df_w4a4_actq_g128
-    std::vector<uint8_t> a_i4(M * (K / 2), 0);
-    std::vector<float> sx((K / 128) * M, 0.0f);
-    std::vector<int> a_q(M * K, 0);
-    for (int m = 0; m < M; ++m) {
-        for (int g = 0; g < K / 128; ++g) {
-            float amax = 0.0f;
-            for (int i = 0; i < 128; ++i) amax = std::max(amax, std::fabs(xe2_bf16_to_f32(x_bf16[m * K + g * 128 + i])));
-            const float sc = (amax > 1e-12f) ? (amax / 7.0f) : 0.0f;
-            const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-            sx[g * M + m] = sc;
-            for (int i = 0; i < 128; i += 2) {
-                const int q0 = std::clamp((int)std::nearbyint(xe2_bf16_to_f32(x_bf16[m * K + g * 128 + i]) * inv), -7, 7);
-                const int q1 = std::clamp((int)std::nearbyint(xe2_bf16_to_f32(x_bf16[m * K + g * 128 + i + 1]) * inv), -7, 7);
-                a_q[m * K + g * 128 + i]     = q0;
-                a_q[m * K + g * 128 + i + 1] = q1;
-                a_i4[m * (K / 2) + g * 64 + (i / 2)] = (uint8_t)((q0 & 0xF) | ((q1 & 0xF) << 4));
-            }
-        }
-    }
-
-    // Compare q4df_w4a4_dpas_k64 packed K=64 two-step DPAS against direct integer dot product
-    auto sext4 = [](uint32_t nib) -> int { return (nib & 8u) ? ((int)(nib & 15u) - 16) : (int)(nib & 15u); };
-    for (int m = 0; m < M; ++m) {
-        for (int col = 0; col < N; ++col) {
-            float y_dpas = 0.0f, y_ref = 0.0f;
-            for (int g = 0; g < K / 128; ++g) {
-                int ci_dpas = 0;
-                for (int half = 0; half < 2; ++half) {
-                    for (int d = 0; d < 8; ++d) {
-                        const uint32_t bw = words[g * 256 + (half * 8 + d) * 16 + col];
-                        for (int t = 0; t < 8; ++t) {
-                            const int k = g * 128 + half * 64 + d * 8 + t;
-                            const uint8_t ab = a_i4[m * (K / 2) + (k >> 1)];
-                            const int qa = sext4((k & 1) ? (ab >> 4) : (ab & 0xFu));
-                            const int qb = sext4(bw >> (4 * t));
-                            ci_dpas += qa * qb;
-                        }
-                    }
-                }
-                int ci_ref = 0;
-                for (int i = 0; i < 128; ++i) ci_ref += a_q[m * K + g * 128 + i] * w_q[col * K + g * 128 + i];
-                check(ci_dpas == ci_ref, "q4df_w4a4_dpas_k64 K=64 packed dot == exact integer dot");
-                y_dpas = std::fma((float)ci_dpas * w_sc[g * 16 + col], sx[g * M + m], y_dpas);
-                y_ref  = std::fma((float)ci_ref  * w_sc[g * 16 + col], sx[g * M + m], y_ref);
-            }
-            check(xe2_f32_to_bf16_rne(y_dpas) == xe2_f32_to_bf16_rne(y_ref),
-                  "q4df_w4a4_dpas_k64 output BF16 bit-exact with reference");
-        }
-    }
-}
-
-// -----------------------------------------------------------------------------
-// 9. Source & build manifest wiring checks
+// 8. Source & build manifest wiring checks
 // -----------------------------------------------------------------------------
 void test_source_wiring() {
     const std::string install_sh = slurp("install.sh");
@@ -803,9 +500,6 @@ void test_source_wiring() {
 
     const std::string build_all = slurp("kernels/build_all.sh");
     check(build_all.find("vis_sdpa_xmx_bf16") != std::string::npos, "build_all.sh notes vis_sdpa_xmx_bf16");
-    check(build_all.find("q4df_w4a4_dpas_k64") != std::string::npos, "build_all.sh notes q4df_w4a4_dpas_k64");
-    check(build_all.find("exl3_dp_gemm_i4_k64") != std::string::npos || build_all.find("INT4 K=64") != std::string::npos,
-          "build_all.sh notes INT4 K=64 EXL3 kernels");
 
     const std::string llama_hpp  = slurp("src/llama_model.hpp");
     const std::string gemma4_hpp = slurp("src/gemma4_model.hpp");
@@ -825,6 +519,9 @@ void test_source_wiring() {
     const std::string nc_cpp = slurp("src/nemochonk_model.cpp");
     check(nc_cpp.find("run_topk64_overflow_rows") != std::string::npos, "nemochonk_model.cpp handles topk64 overflow on GPU");
     check(nc_cpp.find("nc_sort_topk_row") != std::string::npos,         "nemochonk_model.cpp sorts GPU top-K rows");
+
+    const std::string mg_cl      = slurp("kernels/muse_glimmer_ops.cl");
+    check(mg_cl.find("mg_tp2_ar_unpack_add_i8_post_pre_norm_bf16") != std::string::npos, "muse_glimmer_ops.cl defines fused TP2 unpack-add-norm");
 }
 
 } // namespace
@@ -834,11 +531,10 @@ int main() {
     test_xe2_common_mxfp4_unpack();
     test_nemochonk_topk_sort();
     test_llama_split_bucket_alignment();
-    test_exl3_int4_dpas_plan_and_math();
+    test_exl3_dp_plan();
     test_multislot_lm_head_32row();
     test_router_wg64_fold();
     test_vision_fused_sdpa();
-    test_dflash_w4a4_layout_parity();
     test_source_wiring();
     std::printf("test_track3_xe2_kernels_cpu: %d passed, 0 failed\n", g_pass);
     return 0;

@@ -155,6 +155,8 @@ public:
         std::lock_guard lock(mu_);
         auto cfg = active_->config;
         cfg.vram_bytes = {};
+        cfg.realtime = {};
+        cfg.realtime_capabilities.clear();
         cfg.kv_pool_vram_bytes = {};
         cfg.kv_pool_capacity_tokens = {};
         cfg.kv_pool_free_tokens = {};
@@ -175,6 +177,15 @@ public:
             if (active_ && active_->config.prefix_cache_refusals) stats = active_->config.prefix_cache_refusals();
             stats.count += refused_;
             return stats;
+        };
+        // Idle-persist hooks live on the owner stack. Never keep the first load's copies.
+        cfg.prefix_idle_request_begin = {};
+        cfg.prefix_idle_request_end = {};
+        cfg.prefix_cache_idle_persist = [this] {
+            Lease lease(this);
+            if (lease && lease.config().prefix_cache_idle_persist)
+                return lease.config().prefix_cache_idle_persist();
+            return HttpServerConfig::PrefixIdlePersistStats{};
         };
         if (cfg.vision_image_cache_stats) cfg.vision_image_cache_stats = [this] {
             std::lock_guard guard(mu_);

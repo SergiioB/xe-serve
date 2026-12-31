@@ -8,10 +8,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <numeric>
 #include <stdexcept>
 #include <utility>
 #include <vector>
+
+#include <unistd.h>
 
 using namespace xe2;
 
@@ -414,60 +418,6 @@ static void test_vision_rope_cos_sin() {
     std::printf("[PASS] build_vision_rope_cos_sin (1-based flip, window reorder, rotate_half norm)\n");
 }
 
-static void test_reference_dequant_and_pixel_shuffle() {
-    // 1. int4_affine gs=32 dequant reference: low nibble = even col, high nibble = odd col
-    const uint8_t packed = static_cast<uint8_t>(3u | (11u << 4));
-    const float sc = 0.125f, mn = -1.0f;
-    const float v_even = static_cast<float>(packed & 0xFu) * sc + mn;
-    const float v_odd  = static_cast<float>(packed >> 4) * sc + mn;
-    assert(near_f(v_even, -0.625f, 1e-6f));
-    assert(near_f(v_odd,   0.375f, 1e-6f));
-
-    // 2. int8_symmetric gs=32 dequant reference
-    const int8_t qi8 = -42;
-    assert(near_f(static_cast<float>(qi8) * 0.05f, -2.1f, 1e-6f));
-
-    // 3. 2x2 pixel_shuffle permutation matches HF view(-1, 4, D).permute(0, 2, 1).reshape(-1, D*4)
-    const int gh = 4, gw = 6, D = 8;
-    const int N_p = gh * gw;
-    const int N_tok = (gh / 2) * (gw / 2);
-    std::vector<int> src(N_p * D);
-    for (int i = 0; i < N_p * D; ++i) src[i] = i;
-
-    std::vector<int> out_kernel(N_tok * D * 4, -1);
-    for (int tok = 0; tok < N_tok; ++tok) {
-        const int bw = gw / 2;
-        const int by = tok / bw;
-        const int bx = tok % bw;
-        for (int c = 0; c < D; ++c) {
-            for (int dy = 0; dy < 2; ++dy) {
-                for (int dx = 0; dx < 2; ++dx) {
-                    const int r = (by * 2 + dy) * gw + (bx * 2 + dx);
-                    out_kernel[tok * (D * 4) + c * 4 + (dy * 2 + dx)] = src[r * D + c];
-                }
-            }
-        }
-    }
-    // Independent HF oracle: gather shuffle_index -> view(N_tok, 4, D) -> permute(0, 2, 1) -> reshape(N_tok, D*4)
-    std::vector<int> gathered;
-    for (int by = 0; by < gh / 2; ++by)
-        for (int bx = 0; bx < gw / 2; ++bx)
-            for (int dy = 0; dy < 2; ++dy)
-                for (int dx = 0; dx < 2; ++dx) {
-                    const int r = (by * 2 + dy) * gw + (bx * 2 + dx);
-                    for (int c = 0; c < D; ++c) gathered.push_back(src[r * D + c]);
-                }
-    for (int tok = 0; tok < N_tok; ++tok) {
-        for (int c = 0; c < D; ++c) {
-            for (int p = 0; p < 4; ++p) {
-                const int exp_val = gathered[(tok * 4 + p) * D + c];
-                assert(out_kernel[tok * (D * 4) + c * 4 + p] == exp_val);
-            }
-        }
-    }
-
-    std::printf("[PASS] reference int4_affine / int8_symmetric dequant & 2x2 pixel_shuffle\n");
-}
 
 static void test_cache_key_prompt() {
     using xe2::muse_vision::cache_key_prompt;
@@ -516,6 +466,36 @@ static void test_cache_key_prompt() {
 
 } // namespace
 
+static void test_vision_weight_formats() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("xe_muse_vision_" + std::to_string(::getpid()));
+    fs::create_directories(dir);
+    const std::string q = "model.vision_tower.layers.0.attn.q_proj";
+    auto detected = [&](const std::vector<std::string>& qproj_suffixes, bool text_only = false) {
+        std::ofstream(dir / "config.json") << "{\"language_model_only\": " << (text_only ? "true" : "false")
+                                           << ", \"vision_config\": {}}";
+        std::string map = "\"model.vision_tower.patch_embedder.patch_embedding.weight\": \"a.safetensors\"";
+        for (const auto& x : qproj_suffixes) map += ", \"" + q + x + "\": \"a.safetensors\"";
+        std::ofstream(dir / "model.safetensors.index.json") << "{\"weight_map\": {" << map << "}}";
+        return MuseGlimmerVisionEncoder::has_vision_weights(dir.string());
+    };
+    const bool ok = detected({".weight"}) && detected({".weight_packed"}) &&
+                    detected({".trellis", ".suh", ".svh", ".mul1"}) &&
+                    !detected({".trellis", ".suh", ".svh", ".mcg"}) && // unsupported codebook: text-only
+                    !detected({}) && !detected({".weight"}, /*text_only=*/true);
+    fs::remove_all(dir);
+    if (!ok) throw std::runtime_error("vision weight format detection");
+
+    VisionResidencyInput in;
+    in.weights_found = in.model_supports_vision = true;
+    in.model_type = "muse_glimmer";
+    if (resolve_vision_residency(in) != VisionWeightResidency::Auto) throw std::runtime_error("default residency");
+    in.flag_given = true;
+    in.flag_value = "ram";
+    if (resolve_vision_residency(in) != VisionWeightResidency::HostRam) throw std::runtime_error("ram residency");
+    std::printf("[PASS] vision weight formats (BF16, INT4, EXL3 mul1) & residency\n");
+}
+
 int main() {
     test_public_types_and_fnv1a();
     test_smart_resize();
@@ -524,8 +504,8 @@ int main() {
     test_bilinear_pos_weights();
     test_window_index();
     test_vision_rope_cos_sin();
-    test_reference_dequant_and_pixel_shuffle();
     test_cache_key_prompt();
+    test_vision_weight_formats();
     std::printf("ALL MUSE GLIMMER VISION CPU TESTS PASSED!\n");
     return 0;
 }

@@ -3,6 +3,28 @@
 This fork adds an `acm_g10` target so the engine can run on DG2 silicon, which
 the upstream project does not support. Work in progress.
 
+> **DG2 runtime requirement (`acm_g10`)**: set `XE_ALLOW_KERNEL_SPILLS=1` in the
+> server environment. The legacy `qwen4_hc_up_mix_fused_bf16` kernel reports a
+> 448 B spill with the current IGC build on `acm_g10`, and the runtime fails
+> closed at kernel load without this diagnostic override. Battlemage
+> (`bmg_g21`, `bmg_g31`) release packs and the hard 0-spill gates remain
+> unchanged and do not need this switch.
+
+**Related opt-in work on top of this DG2 base:** the stacked vision/slab branch
+adds opt-in `--vision-residency ram`, slab mRoPE/pointer-indexer kernels, and
+RAM/NVMe vision + cold-KV snapshot caches (base+delta chains, COW blocks,
+pinned system-base checkpoints); the strict suffix branch adds batched
+exact-row suffix ingestion, wide exact DG2 MoE/HC/dense/BF16 GEMV kernels,
+M=1 decode kernels (HC, router, indexer, lm_head, GDN, QSA) and fresh-prefill
+optimizations (MoE, dense, HC, QSA, GDN), plus future-aware slab eviction and
+shared engine-handoff caches. All are opt-in, default off, and fail closed;
+flags are listed in `docs/CLI-REFERENCE.md` on those branches.
+
+The standalone GPU oracle harnesses (`tests/Dockerfile.*` +
+`tests/dg2_*_oracle*`) are split into a companion oracle branch/PR so this core
+DG2 integration PR stays reviewable; the oracle receipts below are retained
+as validation records.
+
 ## Benchmark methodology and real-sampling results
 
 Only the real-sampling tables in this section are published serving-speed

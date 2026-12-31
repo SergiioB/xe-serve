@@ -5,10 +5,12 @@
 // Pure Expert Parallelism (--ep 2) group for Qwen4 (qwen4_exp / qwen4_moe).
 // Included at the end of src/qwen4_model.hpp after Qwen4Engine is complete.
 
+#include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 namespace xe2 {
 
@@ -36,51 +38,84 @@ public:
         std::condition_variable cv_go, cv_done;
         std::function<void()> task;
         std::exception_ptr err;
-        bool busy = false, stopping = false;
+        std::atomic<bool> busy{false};
+        std::atomic<bool> stopping{false};
+        std::atomic<bool> worker_sleeping{false};
+        std::atomic<bool> caller_sleeping{false};
         std::thread th;
+        static constexpr int kSpinIters = 512;
+        static inline void cpu_pause() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__)
+            asm volatile("yield" ::: "memory");
+#endif
+        }
         void start() {
             if (th.joinable()) return;
             th = std::thread([this]() {
                 for (;;) {
-                    std::function<void()> fn;
-                    {
-                        std::unique_lock<std::mutex> lk(mu);
-                        cv_go.wait(lk, [this]() { return busy || stopping; });
-                        if (stopping && !busy) return;
-                        fn = std::move(task);
+                    if (!busy.load(std::memory_order_acquire) && !stopping.load(std::memory_order_acquire)) {
+                        for (int s = 0; s < kSpinIters; ++s) {
+                            if (busy.load(std::memory_order_acquire) || stopping.load(std::memory_order_acquire)) break;
+                            cpu_pause();
+                        }
                     }
+                    if (!busy.load(std::memory_order_acquire) && !stopping.load(std::memory_order_acquire)) {
+                        std::unique_lock<std::mutex> lk(mu);
+                        worker_sleeping.store(true, std::memory_order_relaxed);
+                        std::atomic_thread_fence(std::memory_order_seq_cst);
+                        cv_go.wait(lk, [this]() {
+                            return busy.load(std::memory_order_acquire) || stopping.load(std::memory_order_acquire);
+                        });
+                        worker_sleeping.store(false, std::memory_order_relaxed);
+                    }
+                    if (stopping.load(std::memory_order_acquire) && !busy.load(std::memory_order_acquire)) return;
+                    std::function<void()> fn = std::move(task);
                     std::exception_ptr e;
                     try { fn(); } catch (...) { e = std::current_exception(); }
-                    {
-                        std::lock_guard<std::mutex> lk(mu);
-                        err = e;
-                        busy = false;
+                    err = e;
+                    busy.store(false, std::memory_order_release);
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    if (caller_sleeping.load(std::memory_order_relaxed)) {
+                        { std::lock_guard<std::mutex> lk(mu); }
+                        cv_done.notify_one();
                     }
-                    cv_done.notify_one();
                 }
             });
         }
         void submit(std::function<void()> fn) {
             if (!th.joinable()) start();
-            {
-                std::lock_guard<std::mutex> lk(mu);
-                task = std::move(fn);
-                err = nullptr;
-                busy = true;
+            task = std::move(fn);
+            err = nullptr;
+            busy.store(true, std::memory_order_release);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (worker_sleeping.load(std::memory_order_relaxed)) {
+                { std::lock_guard<std::mutex> lk(mu); }
+                cv_go.notify_one();
             }
-            cv_go.notify_one();
         }
         std::exception_ptr wait() {
-            std::unique_lock<std::mutex> lk(mu);
-            cv_done.wait(lk, [this]() { return !busy; });
+            if (busy.load(std::memory_order_acquire)) {
+                for (int s = 0; s < kSpinIters; ++s) {
+                    if (!busy.load(std::memory_order_acquire)) break;
+                    cpu_pause();
+                }
+            }
+            if (busy.load(std::memory_order_acquire)) {
+                std::unique_lock<std::mutex> lk(mu);
+                caller_sleeping.store(true, std::memory_order_relaxed);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                cv_done.wait(lk, [this]() { return !busy.load(std::memory_order_acquire); });
+                caller_sleeping.store(false, std::memory_order_relaxed);
+            }
             return std::exchange(err, nullptr);
         }
         void stop() {
             if (!th.joinable()) return;
-            {
-                std::lock_guard<std::mutex> lk(mu);
-                stopping = true;
-            }
+            stopping.store(true, std::memory_order_release);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            { std::lock_guard<std::mutex> lk(mu); }
             cv_go.notify_one();
             th.join();
         }
@@ -93,8 +128,7 @@ public:
     ~Qwen4EPGroup();
 
     void set_use_graph_replay(bool v) {
-        const char* no_ep = std::getenv("XE_NO_EP_REPLAY");
-        const bool disabled = (no_ep != nullptr && std::atoi(no_ep) != 0);
+        const bool disabled = xe2::env_flag_on("XE_NO_EP_REPLAY");
         use_graph_replay_ = v && peer_p2p_ && !disabled;
         for (auto& rk : ranks_) rk->use_graph_replay_ = false;
     }
@@ -116,6 +150,7 @@ public:
     void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
                                     int split_len = 0, std::vector<Qwen4ImageKey> images = {}, int mtp_next_token = -1);
     void flush_async_prefix_entry(bool wait = true);
+    void cancel_async_prefix_entry() noexcept;
     void sync_prefix_cache_for_lookup(Q4PrefixCache&, const std::vector<int>&, bool, bool, int,
                                       std::span<const Qwen4ImageKey>, GdnStateDtype) {}
     void init_slot_pool(int max_slots);
@@ -187,7 +222,8 @@ public:
     bool can_layer_major_prefill() const { return false; }
     void set_next_prefill_hint(const int*, int, int, int) {}
     int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false,
-                                    const std::function<bool()>& = nullptr, bool = false) { return 0; }
+                                    const std::function<bool()>& = nullptr, bool = false,
+                                    const std::function<bool(int)>& = {}) { return 0; }
     void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false, int verify_row = 0);
     void commit_verify_batch(const Qwen4Engine::CommitSlot*, int, bool = false) {
         throw std::runtime_error("Fail-closed: batched commit_verify_batch is not supported with --ep 2");
@@ -209,6 +245,18 @@ public:
     }
     void read_all_logits(float* dst, int rows) { ranks_[0]->read_all_logits(dst, rows); }
     void read_logits_row(int row, float* dst) { ranks_[0]->read_logits_row(row, dst); }
+    bool zero_wait_device_ready() const noexcept {
+        return !ranks_.empty() && ranks_[0] && ranks_[0]->d_logits_ != nullptr &&
+               ranks_[0]->vocab_local_ == cfg_.vocab_size;
+    }
+    L0Runtime& zero_wait_l0() { return ranks_[0]->l0_; }
+    ze_module_handle_t zero_wait_mod_ops() const { return ranks_[0]->mod_ops_; }
+    ze_module_handle_t zero_wait_mod_ops_128() const { return ranks_[0]->mod_ops_128_; }
+    const void* zero_wait_device_logits(int rows) const noexcept {
+        if (!zero_wait_device_ready() || rows < 1 || rows > max_decode_batch_) return nullptr;
+        if (last_was_mtp_ && ranks_[0]->mtp_draft_vocab() != cfg_.vocab_size) return nullptr;
+        return ranks_[0]->d_logits_;
+    }
 
 private:
     struct PendingGroupSnap {

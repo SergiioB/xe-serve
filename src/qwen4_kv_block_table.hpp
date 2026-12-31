@@ -25,14 +25,31 @@
 
 namespace xe2 {
 
-inline uint64_t q4_blk_extend_hash(uint64_t chain, const int32_t* tokens, size_t n) noexcept {
-    return core::paged_kv_extend_hash(chain, tokens, n);
+// Startup compatibility gate for XE_KV_ZEROCOPY_PREFIX=1 on Qwen4.
+// Fails closed before loading weights when paired with speculative paths that do
+// not support zero-copy paged KV tables (--dflash, or --mtp-k > 0 with --max-concurrent > 1).
+inline void q4_check_kv_zerocopy_prefix_supported(bool zc_enabled,
+                                                  bool qwen4_full_type,
+                                                  bool has_dflash,
+                                                  int mtp_k,
+                                                  int max_concurrent) {
+    if (!zc_enabled || !qwen4_full_type) return;
+    if (has_dflash) {
+        throw std::runtime_error(
+            "Fail-closed: XE_KV_ZEROCOPY_PREFIX=1 is not compatible with --dflash "
+            "(unset XE_KV_ZEROCOPY_PREFIX or omit --dflash)");
+    }
+    if (mtp_k > 0 && max_concurrent > 1) {
+        throw std::runtime_error(
+            "Fail-closed: XE_KV_ZEROCOPY_PREFIX=1 is not compatible with --mtp-k > 0 "
+            "under --max-concurrent > 1 (unset XE_KV_ZEROCOPY_PREFIX, use --mtp-k 0, "
+            "or use --max-concurrent 1)");
+    }
 }
 
 struct Q4KvBlockGeom {
     static constexpr size_t kBlockTokens = 1024;
     static constexpr size_t kBlockShift = 10;
-    static constexpr size_t kBlockMask = kBlockTokens - 1;
     static constexpr size_t kIdxCompressRatio = 4;
     static constexpr size_t kIdxGroupsPerBlock = kBlockTokens / kIdxCompressRatio; // 256
     static constexpr size_t kIdxHeadDim = 128;

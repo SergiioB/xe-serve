@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -90,17 +91,32 @@ if shutil.which("gcc"):
     for _stem, cl_file, opts, *_ in targets:
         defs = tuple(tok for tok in opts.split() if tok.startswith("-D"))
         cl_flags.setdefault(cl_file, set()).add(defs)
+    cl_paths = sorted((ROOT / "kernels").glob("*.cl"))
+    jobs = [
+        (cl_path, defs)
+        for cl_path in cl_paths
+        for defs in sorted(cl_flags.get(cl_path.name, {()}))
+    ]
+    kernel_re = re.compile(r"\b(?:__)?kernel\s+void\s+([A-Za-z_]\w*)\s*\(")
+
+    def _preprocess_one(item):
+        cl_path, defs = item
+        r = subprocess.run(["gcc", "-E", "-P", "-x", "c", *defs, str(cl_path)], capture_output=True, text=True)
+        if r.returncode != 0:
+            return cl_path.name, f"gcc -E failed for kernels/{cl_path.name}: {r.stderr[-200:]}", ()
+        return cl_path.name, None, tuple(m.group(1) for m in kernel_re.finditer(r.stdout))
+
+    workers = max(1, min(8, os.cpu_count() or 2))
+    by_file = {p.name: set() for p in cl_paths}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for name, err, syms in pool.map(_preprocess_one, jobs):
+            if err:
+                failures.append(err)
+            else:
+                by_file[name].update(syms)
     seen = {}
-    for cl_path in sorted((ROOT / "kernels").glob("*.cl")):
-        file_kernels = set()
-        for defs in sorted(cl_flags.get(cl_path.name, {()})):
-            r = subprocess.run(["gcc", "-E", "-P", "-x", "c", *defs, str(cl_path)], capture_output=True, text=True)
-            if r.returncode != 0:
-                failures.append(f"gcc -E failed for kernels/{cl_path.name}: {r.stderr[-200:]}")
-                continue
-            for m in re.finditer(r"\b(?:__)?kernel\s+void\s+([A-Za-z_]\w*)\s*\(", r.stdout):
-                file_kernels.add(m.group(1))
-        for kn in sorted(file_kernels):
+    for cl_path in cl_paths:
+        for kn in sorted(by_file[cl_path.name]):
             if kn in seen and seen[kn] != cl_path.name:
                 failures.append(f"duplicate preprocessed __kernel symbol {kn!r} in {seen[kn]} and {cl_path.name}")
             else:
@@ -182,23 +198,26 @@ with tempfile.TemporaryDirectory() as tmp:
 # alone misses a changed grouping of the online softmax reductions.
 muse = (ROOT / "kernels/muse_glimmer_ops.cl").read_text()
 helpers = muse[muse.index("inline int mgx_tile_slot"):muse.index("inline uint mgx_tile_mask")]
-prefill = muse.split("kernel void mg_gqa_prefill_xmx_d128(", 1)[1]
-geometry = prefill[prefill.index("const int pos_first"):prefill.index("const uint inv_rows")]
+prefill = muse.split("void mgx_bf16_prefill_attn(", 1)[1]
+geometry = prefill[prefill.index("const int wg_pos_first"):prefill.index("const uint inv_rows")]
 with tempfile.TemporaryDirectory() as tmp:
     probe = Path(tmp) / "muse_tiles"
-    source = helpers + """
+    source = "#include <algorithm>\nusing std::min;\n" + helpers + """
 int main() {
-    const int ring_cap = 6144, swa_window = 2048, m0 = 0;
-    for (int pos0 = 2040; pos0 <= 8224; ++pos0) {
-        const int q_cnt = 8;
+    const int ring_cap = 6144, swa_window = 2048, m_wg = 0, m0 = 0;
+    for (int wg_rows : {8, 16}) {
+        const int M = wg_rows;
+        for (int pos0 = 2040; pos0 <= 8224; ++pos0) {
 """ + geometry + """
-        const int first = pos0 < 2048 ? 0 : pos0 - 2047;
-        if (k_start != first || n_tiles != (pos0 + 8 - first + 15) / 16) return 1;
-        for (int tile = 0; tile < n_tiles; ++tile) {
-            for (int lane = 0; lane < 16; ++lane) {
-                const int key = first + 16 * tile + lane;
-                const int slot = mgx_tile_slot(tile, lane, k_start, k_end, ring_cap);
-                if (slot != (key < pos0 + 8 ? key % ring_cap : -1)) return 2;
+            (void)pos_first;
+            const int first = pos0 < 2048 ? 0 : pos0 - 2047;
+            if (k_start != first || n_tiles != (pos0 + wg_rows - first + 15) / 16) return 1;
+            for (int tile = 0; tile < n_tiles; ++tile) {
+                for (int lane = 0; lane < 16; ++lane) {
+                    const int key = first + 16 * tile + lane;
+                    const int slot = mgx_tile_slot(tile, lane, k_start, k_end, ring_cap);
+                    if (slot != (key < pos0 + wg_rows ? key % ring_cap : -1)) return 2;
+                }
             }
         }
     }

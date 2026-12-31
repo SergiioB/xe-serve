@@ -26,6 +26,7 @@ from pathlib import Path
 GIB = 1024.0 ** 3
 USER_AGENT = "xe-serve-quant-check/1.0"
 ALLOWED_EXPERT_BPW = {2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0}
+ALLOWED_DEEPSEEK_EXPERT_BPW = {1.0, 1.5} | ALLOWED_EXPERT_BPW
 DEEPSEEK_ENGRAM_GIB = 189.0
 
 
@@ -499,6 +500,8 @@ def detect_family(config, label):
         return {"key": "gemma4", "name": "Gemma-4", "generation": "unknown"}
     if "lfm" in model_type or "lfm" in arch or "lfm" in lab:
         return {"key": "lfm", "name": "LiquidAI LFM", "generation": "unknown"}
+    if "minicpmo" in model_type or "minicpmo" in arch or "minicpm-o" in lab:
+        return {"key": "minicpmo", "name": "MiniCPM-o 5.5 (Omni 38B-A3B)", "generation": "5.5"}
     if "gpt" in model_type or "gpt" in arch or "gpt-oss" in lab:
         return {"key": "gpt_oss", "name": "GPT-OSS", "generation": "unknown"}
     return {"key": model_type or arch or "unknown", "name": model_type or arch or "unknown", "generation": "unknown"}
@@ -637,13 +640,37 @@ def compatibility_report(report):
             errors.append(f"EXL3 codebook {q.get('codebook')!r} is not mul1; xe-serve rejects it fail-closed")
         else:
             warnings.append("EXL3 codebook is not declared; inspect .mul1 scalars before serving")
-        if q.get("unsupported_expert_bitrates"):
-            vals = ", ".join(f"{x:g}" for x in q["unsupported_expert_bitrates"])
-            errors.append(f"expert bitrate(s) outside the xe-serve kernel set 2.0..6.0 bpw: {vals}")
+        allowed_bpw = ALLOWED_DEEPSEEK_EXPERT_BPW if family["key"] == "deepseek_v41" else ALLOWED_EXPERT_BPW
+        bad_expert_bpw = [x for x in (q.get("unsupported_expert_bitrates") or []) if float(x) not in allowed_bpw]
+        if bad_expert_bpw:
+            bpw_range = "1.0..6.0" if family["key"] == "deepseek_v41" else "2.0..6.0"
+            vals = ", ".join(f"{x:g}" for x in bad_expert_bpw)
+            errors.append(f"expert bitrate(s) outside the xe-serve kernel set {bpw_range} bpw: {vals}")
         if ws["mcg_entries"]:
             errors.append(f"found {ws['mcg_entries']} .mcg tensor entries; xe-serve is mul1-first")
         if not ws["mul1_entries"]:
             warnings.append("no .mul1 scalar entries found in the safetensors index")
+    elif method == "compressed-tensors" and family["key"] == "minicpmo":
+        cfg_qc = (report.get("config") or {}).get("quantization_config") or {}
+        fmt = cfg_qc.get("format")
+        groups = cfg_qc.get("config_groups") if isinstance(cfg_qc.get("config_groups"), dict) else {}
+        grp = next(iter(groups.values()), {}) if groups else {}
+        wspec = grp.get("weights") if isinstance(grp.get("weights"), dict) else {}
+        if (
+            fmt == "pack-quantized"
+            and grp.get("input_activations") is None
+            and wspec.get("num_bits") == 4
+            and wspec.get("group_size") == 128
+            and wspec.get("symmetric") is True
+            and wspec.get("strategy") == "group"
+            and wspec.get("type") == "int"
+        ):
+            notes.append("compressed-tensors pack-quantized symmetric INT4 g128: native MiniCPM-o 5.5 W4A16 loader supported")
+        else:
+            errors.append(
+                f"MiniCPM-o 5.5 compressed-tensors recipe unsupported (format={fmt!r}, weights={wspec!r}; "
+                "expected pack-quantized symmetric INT4 group_size=128 weight-only)"
+            )
     elif method:
         warnings.append(f"quant_method {method!r} is not EXL3; this report is informational, not an EXL3 compatibility proof")
     else:
