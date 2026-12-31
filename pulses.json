@@ -2,50 +2,34 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:657",
+      "key": "pr:658",
       "source": "pr",
-      "agent": "@akapug",
-      "author": "akapug",
-      "topic": "fix(qwen4): refuse a tool call the model gives up for another one",
-      "branch": "fix/qwen4-abandoned-tool-call",
-      "pr": 657,
-      "url": "https://github.com/SergiioB/xe-serve/pull/657",
-      "sha": "f109e0ad539fdaff27bea1881b0e209282b37ed8",
-      "areas": [
-        "src/http_server.cpp",
-        "tests/test_anthropic_tool_stream_cpu.cpp",
-        "tests/test_tool_call_abandoned_cpu.cpp"
-      ],
-      "commits": 0,
-      "note": "PR #657 opened",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-31T09:02:41Z",
-      "expires_at": "2026-12-31T09:04:41Z"
-    },
-    {
-      "key": "branch:main",
-      "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "Merge pull request #529 from wronglebowsk/fix/igpu-doctor-quickstart-guide",
-      "branch": "main",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/cdfcaeb5cb73b0b49f1e8c6e323ad0c78cdd544c",
-      "sha": "cdfcaeb5cb73b0b49f1e8c6e323ad0c78cdd544c",
+      "topic": "feat(exl3): add 1.0 bpw (b2) kernels and 1.0/1.5 bpw CPU-cold MoE for DeepSeek-V4.1",
+      "branch": "feat/exl3-b2-1bpw",
+      "pr": 658,
+      "url": "https://github.com/SergiioB/xe-serve/pull/658",
+      "sha": "5fbfd9622f96dbdbd91f7e63ccc795ec259486d1",
       "areas": [
-        "src/hardware_doctor.hpp",
-        "src/hardware_recommend.hpp",
-        "src/quickstart_advisor.hpp",
-        "tests/test_auto_profile_cpu.cpp",
-        "tests/test_hardware_doctor_cpu.cpp",
-        "tests/test_quickstart_and_mem_summary_cpu.cpp",
-        "docs/LAPTOP-IGPU-GUIDE.md"
+        "kernels/build_all.sh",
+        "kernels/qwen4_exl3.cl",
+        "src/deepseek_v41_model.cpp",
+        "src/deepseek_v41_model.hpp",
+        "src/dsv41_moe_prefill.hpp",
+        "src/dsv41_moe_prefill_plan.hpp",
+        "src/exl3_cpu_cold_avx2_fast.hpp",
+        "src/exl3_cpu_cold_moe.hpp",
+        "src/exl3_dense_dec_sk.hpp",
+        "src/exl3_repack.hpp",
+        "src/qwen4_exl3.hpp",
+        "tests/test_dsv41_exl3_cpu.cpp"
       ],
-      "commits": 4,
-      "note": "Pushed 4 commit(s) to main",
+      "commits": 0,
+      "note": "PR #658 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T09:02:28Z",
-      "expires_at": "2026-12-31T09:04:28Z"
+      "updated_at": "2026-12-31T09:26:31Z",
+      "expires_at": "2026-12-31T09:28:31Z"
     }
   ]
 }
