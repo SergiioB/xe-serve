@@ -9,6 +9,7 @@
 #include "gemma_tool_format.hpp"
 #include "mistral_tool_constraint.hpp"
 #include "http_connection.hpp"
+#include "realtime_upgrade.hpp"
 #include "http_metrics.hpp"
 #include "http_observability.hpp"
 #include "http_sse.hpp"
@@ -334,7 +335,7 @@ struct ReadLimits {
 // Returns 0 on success, or HTTP status code (400/408/413, 503 while the server is stopping) on error.
 int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t max_body_bytes = kMaxBodyBytes,
                       const std::string& api_key = "", const ReadLimits& limits = {},
-                      const ModelResidency* residency = nullptr) {
+                      const ModelResidency* residency = nullptr, bool realtime = false) {
     std::string raw;
     raw.swap(read_ahead);
     raw.reserve(16384);
@@ -381,15 +382,21 @@ int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t 
 
     size_t line_end = hdr_block.find("\r\n");
     std::string req_line = (line_end == std::string::npos) ? hdr_block : hdr_block.substr(0, line_end);
+    bool http11 = false;
     {
         std::istringstream iss(req_line);
         std::string version, extra;
         if (!(iss >> req.method >> req.path >> version) || iss >> extra) return 400;
         if (version != "HTTP/1.1" && version != "HTTP/1.0") return 400;
-        req.keep_alive = version == "HTTP/1.1";
+        http11 = version == "HTTP/1.1";
+        req.keep_alive = http11;
         size_t qpos = req.path.find('?');
         req.has_query = qpos != std::string::npos;
-        if (req.has_query) req.path = req.path.substr(0, qpos);
+        if (req.has_query) {
+            if (realtime && req.path.compare(0, qpos, "/v1/realtime") == 0)
+                req.realtime_query = req.path.substr(qpos + 1);
+            req.path.resize(qpos);
+        }
     }
 
     size_t pos = (line_end == std::string::npos) ? hdr_block.size() : line_end + 2;
@@ -397,6 +404,12 @@ int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t 
         size_t next = hdr_block.find("\r\n", pos);
         std::string line = (next == std::string::npos) ? hdr_block.substr(pos) : hdr_block.substr(pos, next - pos);
         pos = (next == std::string::npos) ? hdr_block.size() : next + 2;
+        if (realtime && (req.path == "/v1/realtime" || req.path == "/v1/realtime/status")) {
+            const auto key = to_lower_ascii(line.substr(0, line.find(':')));
+            if (req.headers.contains(key) && (key == "host" || key == "origin" ||
+                key == "upgrade" || key == "authorization" || key == "x-api-key" ||
+                key == "sec-websocket-key" || key == "sec-websocket-version")) return 400;
+        }
         if (!xe2::add_request_header(req.headers, line)) return 400;
     }
     if (auto it = req.headers.find("connection"); it != req.headers.end())
@@ -410,6 +423,12 @@ int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t 
         req.keep_alive = false;
         return 0;
     }
+
+    // Upgrades are HTTP/1.1 GETs without a body. Do not lose pipelined
+    // bytes when switching to WebSocket framing. Wait for 101 first.
+    if (realtime && req.path == "/v1/realtime" && req.method != "OPTIONS" && (!http11 || req.method != "GET" || !rest.empty() ||
+        req.headers.contains("transfer-encoding") || (req.headers.contains("content-length") &&
+        req.headers.at("content-length") != "0"))) return 400;
 
     if (residency && residency_route(req.path)) {
         req.keep_alive = false;
@@ -723,10 +742,41 @@ JsonVal coerce_tool_param_value(const std::string& raw, const std::string& decla
     return str_val;
 }
 
+// The model can stop inside a parameter value and begin another call there: "<parameter=command>\nls\nWait, first:\n
+// <tool_call>\n<function=Read>...</function>". Read as part of the value, that call becomes a command nobody wrote. A value
+// may also QUOTE a whole call; then the closing tags of the value and of its function follow the quotation. BODY (what
+// follows the outer <tool_call>) holds an abandoned call when a call opened inside a value ends and no closing tag of the
+// outer one comes after it. A quotation that stops halfway looks the same: its missing closing tags are taken from the
+// outer call. So such a body is no call at all, and the inner one is not run either.
+bool holds_abandoned_qwen_call(std::string_view body) {
+    constexpr std::string_view open = "<tool_call>", fn_open = "<function=", fn_close = "</function>";
+    constexpr std::string_view param_open = "<parameter=", param_close = "</parameter>";
+    bool in_value = false;                                // of the outer call
+    bool in_call = false, in_param = false, ended = false; // of the calls inside that value
+    for (size_t at = body.find('<'); at != body.npos; at = body.find('<', at + 1)) {
+        const std::string_view rest = body.substr(at);
+        if (rest.starts_with(open)) {
+            const size_t fn = rest.find_first_not_of(" \t\r\n", open.size());
+            if (in_value && fn != rest.npos && rest.substr(fn).starts_with(fn_open)) { in_call = true; in_param = false; }
+        } else if (rest.starts_with(param_open)) {
+            in_param = in_call;
+            in_value = true;
+        } else if (rest.starts_with(param_close)) {
+            if (!in_param) in_value = in_call = ended = false; // the outer value ends: what stood in it was a quotation
+            in_param = false;
+        } else if (rest.starts_with(fn_close) && !in_param) {
+            ended = in_call; // else the outer function ends, or the tag is text
+            in_call = false;
+        }
+    }
+    return ended;
+}
+
 // Qwen4 XML. Consume the entire body so a truncated parameter cannot turn into a zero-argument call.
 bool parse_xml_tool_call(std::string_view body,
                          const std::unordered_map<std::string, ToolParamSchema>& schemas,
                          ParsedToolCall& out, bool framed = true) {
+    if (holds_abandoned_qwen_call(body)) return false;
     constexpr std::string_view fn_open = "<function=", fn_close = "</function>";
     constexpr std::string_view param_open = "<parameter=", param_close = "</parameter>";
     if (!body.starts_with(fn_open) || !body.ends_with(fn_close)) return false;
@@ -1265,16 +1315,20 @@ public:
                 // truncated prefix parse, so take the LAST candidate whose body parses as a whole call
                 // (bodies spanning a second opener never parse, so sequential calls are unaffected);
                 // cap the probes and fall back to the textual heuristic when none does.
+                // A body that seems to hold an abandoned call may turn out to quote one: wait for more closing tags or the end.
                 size_t pos = std::string::npos;
+                bool undecided = false;
                 if (format_ == ToolFormat::Qwen && (open_id_ < 0 || literal_call_)) {
                     for (size_t cand = hold_.find(close_), probes = 0;
                          cand != std::string::npos && probes < 64;
                          cand = hold_.find(close_, cand + close_.size()), ++probes) {
                         ParsedToolCall probe;
-                        if (parse_tool_call_body(hold_.substr(0, cand), schemas_, probe)) pos = cand;
+                        const std::string body = hold_.substr(0, cand);
+                        if (parse_tool_call_body(body, schemas_, probe)) pos = cand;
+                        else undecided = holds_abandoned_qwen_call(ascii_trim(body));
                     }
                 }
-                if (pos == std::string::npos)
+                if (pos == std::string::npos && !undecided)
                     pos = gemma ? xe2::find_gemma_call_end(hold_, close_)
                           : (format_ == ToolFormat::Glm || format_ == ToolFormat::Hy41) ? hold_.find(close_)
                           : open_id_ >= 0 && !literal_call_ ? find_control(close_) : find_text_close();
@@ -3504,6 +3558,7 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
            ",\"protocols\":[\"chat\",\"completions\",\"messages\",\"responses\"]" +
            ",\"endpoints\":[\"/v1/chat/completions\",\"/v1/completions\",\"/v1/messages\",\"/v1/messages/count_tokens\","
            "\"/v1/responses\",\"/v1/models\",\"/v1/capabilities\",\"/health\",\"/metrics\",\"/tokenize\",\"/detokenize\"" +
+           (cfg.realtime ? ",\"/v1/realtime\",\"/v1/realtime/status\"" : "") +
            (residency ? ",\"/v1/residency\",\"/v1/load\",\"/v1/unload\"]" : "]") +
            ",\"model\":" + json_escape(cfg.model_id) +
            ",\"family\":" + json_escape(cfg.model_family) +
@@ -3520,6 +3575,7 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
            ",\"default_reasoning_effort\":" + json_escape(eff_def_name) +
            ",\"prefix_cache\":" + (cfg.prefix_cache ? "true" : "false") +
            ",\"prompt_progress\":true" +
+           (cfg.realtime ? ",\"realtime\":" + cfg.realtime_capabilities : std::string{}) +
            ",\"vision\":" + (cfg.vision ? "true" : "false") +
            ",\"vision_vram_mib\":" + std::to_string(cfg.vision ? cfg.vision_vram_mib : 0) +
            ",\"loop_depth\":" + std::to_string(cfg.loop_depth > 1 ? cfg.loop_depth : 1) +
@@ -3599,7 +3655,8 @@ int run_openai_http_server(
               << "[http] Web UI: http://" << cfg.host << ":" << cfg.port << "/ui\n"
               << "[http] Endpoints: GET /ui, GET /health, GET /metrics, GET /v1/models, GET /v1/capabilities, "
                  "POST /tokenize, POST /detokenize, POST /v1/chat/completions, POST /v1/completions, "
-                 "POST /v1/messages, POST /v1/messages/count_tokens, POST /v1/responses\n"
+                 "POST /v1/messages, POST /v1/messages/count_tokens, POST /v1/responses"
+              << (cfg.realtime ? ", GET /v1/realtime/status, WS /v1/realtime" : "") << "\n"
               << std::flush;
     if (!cfg.api_key.empty()) {
         std::cout << "[http] API key required on all API routes except /health and /ui (Authorization: Bearer <key> or x-api-key)\n" << std::flush;
@@ -3635,6 +3692,7 @@ int run_openai_http_server(
                                                               cfg.prefix_cache_idle_persist);
     const auto& listener = cfg;
     xe2::GpuRequestGate gpu_gate;
+    xe2::realtime::Admission realtime_admission;
     const auto& history_limits = cfg.response_history;
     xe2::responses::ResponseHistory response_history(history_limits);
     xe2::responses::HistoryAdmission response_admission(history_limits.in_flight_bytes);
@@ -3760,7 +3818,19 @@ int run_openai_http_server(
                     if (armed && cfg.prefix_idle_request_end) cfg.prefix_idle_request_end();
                 }
             } idle_guard{cfg};
-            if (!is_probe_path(req.path)) idle_guard.arm();
+            if (!is_probe_path(req.path) && !(cfg.realtime && req.path == "/v1/realtime/status")) idle_guard.arm();
+            std::optional<xe2::realtime::Admission::Lease> http_access;
+            if (cfg.realtime && req.method == "POST" && !tokenize && !detokenize &&
+                req.path != "/v1/messages/count_tokens") {
+                http_access.emplace(realtime_admission, false);
+                if (!*http_access) {
+                    if (req.path == "/v1/messages")
+                        send_anthropic_error(cfd, 503, "Realtime session active", cfg.cors_origin);
+                    else
+                        send_http_error(cfd, 503, "Service Unavailable", "Realtime session active", cfg.cors_origin, "server_error");
+                    return;
+                }
+            }
             if (req.method == "GET" && is_health) {
                 const double live_vram_gib = cfg.vram_bytes ? (double)cfg.vram_bytes() / 1073741824.0 : cfg.vram_gib;
                 const double kv_pool_gib = cfg.kv_pool_vram_bytes ? (double)cfg.kv_pool_vram_bytes() / 1073741824.0 : 0.0;
@@ -3789,6 +3859,33 @@ int run_openai_http_server(
                 const std::string& body = req.path == "/v1/models" ? models_list : model_info;
                 reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive) && keep_alive;
                 return;
+            }
+
+            if (req.method == "GET" && cfg.realtime && req.path == "/v1/realtime/status") {
+                guard.touch = false;
+                const std::string body = "{\"state\":\"ready\",\"busy\":" +
+                    std::string(realtime_admission.busy() ? "true" : "false") +
+                    ",\"model\":" + json_escape(cfg.model_id) +
+                    ",\"context\":" + std::to_string(cfg.max_seq) +
+                    ",\"realtime\":" + cfg.realtime_capabilities + "}";
+                reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive) && keep_alive;
+                return;
+            }
+            if (req.method == "GET" && cfg.realtime && req.path == "/v1/realtime") {
+                if (!xe2::realtime::allow_origin(req.headers, cfg.port, cfg.cors_origin)) {
+                    send_http_error(cfd, 403, "Forbidden", "Realtime origin not permitted", "");
+                    return;
+                }
+                xe2::realtime::Query query;
+                if (!xe2::realtime::valid_upgrade(req.headers) ||
+                    !xe2::realtime::parse_query(req.realtime_query, query) ||
+                    (query.contains("model") && query.at("model") != cfg.model_id)) {
+                    send_http_error(cfd, 400, "Bad Request", "Invalid realtime upgrade or model", cfg.cors_origin);
+                    return;
+                }
+                xe2::realtime::Admission::Lease lease(realtime_admission, true);
+                if (!stop_requested()) cfg.realtime(cfd, req, bool(lease));
+                return; // The connection can no longer be reused for HTTP.
             }
 
             if (req.method == "GET" && req.path == "/v1/capabilities") {
@@ -4423,8 +4520,11 @@ int run_openai_http_server(
     };
 
     const auto read_request = [&](int fd, HttpRequest& req, std::string& ra) {
+        // A residency listener drops model callbacks. Parse any upgrade
+        // strictly before the active session is leased and can handle it.
         return read_http_request(fd, req, ra, cfg.max_body_bytes, cfg.api_key,
-                                 ReadLimits{cfg.header_timeout_seconds, cfg.request_timeout_seconds}, residency);
+                                 ReadLimits{cfg.header_timeout_seconds, cfg.request_timeout_seconds},
+                                 residency, bool(cfg.realtime) || residency != nullptr);
     };
     const auto read_failed = [&](int cfd, int rc) {
         if (rc == 413) send_http_error(cfd, 413, "Payload Too Large", "Request exceeds size limit", cfg.cors_origin);

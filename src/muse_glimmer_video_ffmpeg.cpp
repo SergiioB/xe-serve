@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 xe-serve contributors
 
-// CPU MP4/WebM decoder for Muse Glimmer video prompts. Ported in spirit from
-// muse-inference's muse_glimmer_video_ffmpeg.cpp (FFmpeg 8.0.4, in-memory AVIO,
-// self-contained streams only) but re-targeted at xe-serve's vision encoder:
+// CPU MP4/WebM decoder for Muse Glimmer video prompts (FFmpeg 8.0.4,
+// in-memory AVIO, self-contained streams only), decoded by xe-serve's vision encoder:
 // MP4 (mov demuxer, H.264) and WebM (matroska demuxer, VP8/VP9/AV1) are decoded
 // on the CPU, frames are sampled uniformly, resized on the CPU with Lanczos-3,
 // and returned as consecutive frame pairs.

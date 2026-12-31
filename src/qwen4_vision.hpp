@@ -224,7 +224,7 @@ inline bool parse_image_data_uri(std::string_view url, std::vector<uint8_t>& out
 }
 
 // data:video/mp4;base64,<payload> or data:video/webm;base64,<payload> - the
-// only video forms accepted (same as muse-inference's Client.video_part).
+// the only video forms accepted.
 // Validates the MP4 ftyp box / Matroska EBML header cheaply.
 inline bool parse_video_data_uri(std::string_view url, std::vector<uint8_t>& out_bytes, std::string& err) {
     if (url.size() < 20) {

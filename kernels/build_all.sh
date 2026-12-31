@@ -110,10 +110,11 @@ TARGETS = [
     ("qwen4_vision", "qwen4_vision.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      18, True, None),
-    # 38 = 35 + masked/row-pos multi-slot propose kernels (gconv_masked, post_inj_masked, qkv_norm_rope_pos).
+    # 39 = 35 + masked/row-pos multi-slot propose kernels (gconv_masked, post_inj_masked, qkv_norm_rope_pos)
+    #      + q4df_cache_attn_xmx_rows_bf16 (NemotronH target decode / verify).
     ("qwen4_dflash2", "qwen4_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     38, True, None),
+     39, True, None),
     ("qwen4_dflash2_decode128", "qwen4_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_DFLASH2_DECODE128_ONLY",
      24, False, (
@@ -198,17 +199,18 @@ TARGETS = [
          "qwen4_qkv_gate_norm_rope_store_i4", "qwen4_qkv_gate_norm_mrope_store_i4",
          "qwen4_attn_gqa_i4_d256", "qwen4_qsa_sparse_attn_stage1_i4",
      )),
-    # ManifoldKV QSA KV cache (--kv-quant manifold_{2b,s4d2b,3b,4b,5b}): XMX prefill + split-K verify from 256-GRF, store/decode/multislot from 128-GRF (#99).
-    # 57 = 51 + 6 (qwen4_qsa_sparse_verify_xmx_s1_m{2,s4d2,3,4,5} + qwen4_qsa_sparse_verify_xmx_s1_ki8_vmf4).
+    # ManifoldKV QSA KV cache (--kv-quant manifold_{2b,s4d2b,3b,4b,4b_s4d2b,5b}): XMX prefill + split-K verify from 256-GRF, store/decode/multislot/coherence from 128-GRF.
+    # 67 = 57 + 9 (m4_s4d2 asymmetric 4b-K/S4D-2b++-V family) + 1 (qwen4_mf_value_coherence_p16_s4d2).
     ("qwen4_kv_manifold", "qwen4_kv_manifold.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     57, True, None),
+     67, True, None),
     ("qwen4_kv_manifold_decode128", "qwen4_kv_manifold.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_KV_MANIFOLD_DECODE128_ONLY",
-     42, False, (
+     50, False, (
          "qwen4_qkv_gate_norm_rope_store_m", "qwen4_qkv_gate_norm_mrope_store_m",
          "qwen4_attn_gqa_m", "qwen4_attn_gqa_stage2_mf", "qwen4_qsa_sparse_attn_stage1_m",
          "qwen4_ms_qkv_gate_rope_store_m", "qwen4_ms_attn_gqa_m", "qwen4_ms_qsa_sparse_s1_m",
+         "qwen4_mf_value_coherence_p16_s4d2",
          "qwen4_qkv_gate_rope_ki8_vmf4", "qwen4_attn_gqa_ki8_vmf4_d256", "qwen4_qsa_sparse_s1_ki8_vmf4",
      )),
     # 88 = 86 (v0.16.1 pruned) + 2 (grouped M=2..8 XeBit3 MoE verify kernels, #145).
@@ -282,9 +284,10 @@ TARGETS = [
     # (exl3_quad_* are #ifdef EXL3_DECODE128_ONLY and live exclusively in qwen4_exl3_decode128.)
     # 204 = 198 + 6 (exl3_mul1_lmhead_dec_b{5,6,7} + exl3_mul1_lmhead_dec32_b{5,6,7};
     # Honkware 2.12bpw ships head_bits=3 -> bits2=6, below the old b8 minimum).
+    # 208 = 204 + 4 (exl3_mul1_{dense_dec,dense_dec_sk,moe_dec_slab,dense_pre_f16}_b2 for 1.0 bpw EXL3).
     ("qwen4_exl3", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     204, True, None),
+     208, True, None),
     # 83 = 82 (main #324) + 1 (exl3_moe_input_had128_pos_f16).
     # 84 = 83 + 1 (exl3_pair_dec_b10_ks2 single-wave qkv + z decode).
     # 86 = 84 + 2 (b8 LM-head rotation and projection with four hoisted sums).
@@ -298,9 +301,10 @@ TARGETS = [
     # 106 = 103 + 3 (exl3_input_had128_{actq_row_reg,gdn_norm_sig_actq_row,silu_gu_actq_row_reg}).
     # 110 = 106 + 4 (NemoChonk EXL3 three-bit expert decode).
     # 113 = 110 + 3 (exl3_mul1_lmhead_dec_b{5,6,7}; dec32 twins live in the main stem only).
+    # 116 = 113 + 3 (exl3_mul1_{dense_dec,dense_dec_sk,moe_dec_slab}_b2 for 1.0 bpw EXL3).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     113, False, (
+     116, False, (
          "exl3_pair_", "exl3_quad_", "exl3_sh_", "exl3_silu_mul_",
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",
@@ -391,7 +395,7 @@ TARGETS = [
     # multimodal scatter, MiniCPM-V 4.7 ViT, Whisper audio, and 20L Llama Talker): 0-spill gated on bmg_g21 & bmg_g31.
     ("minicpmo55_ops", "minicpmo55_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     21, True, None),
+     44, True, None),
     ("minicpmo55_ops_decode128", "minicpmo55_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMINICPMO55_DECODE128_ONLY",
      14, True, None),

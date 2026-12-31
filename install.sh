@@ -23,7 +23,7 @@ PREBUILT_BIN_DIR="${HOME}/.local/bin"
 
 # Muse Glimmer video decoder: pinned FFmpeg (WebM-capable: mov + H.264, matroska + VP8/VP9/AV1),
 # built from source into sdk/ffmpeg by install_ffmpeg() when no usable prefix is found. The
-# source archive is SHA-256-verified (same pin as muse-inference/packaging/ffmpeg.py).
+# source archive is SHA-256-verified.
 FFMPEG_VERSION="8.0.4"
 FFMPEG_SHA256="4ac09a40b68b0d5328c195b264ed92021d821bfc26dfba80c3be25c47aec2e3a"
 FFMPEG_BUILD=1

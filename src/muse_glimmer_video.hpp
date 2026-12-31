@@ -4,8 +4,7 @@
 #pragma once
 
 // CPU-only MP4 (H.264) / WebM (VP8/VP9/AV1) decoder for Muse Glimmer video
-// prompts, mirroring the muse-inference design
-// (third-party/executorch .../muse_glimmer_video_ffmpeg.cpp) but with no CUDA
+// prompts, with no CUDA
 // dependency: libavformat/libavcodec/libswscale run on the host and only RGB
 // frame pairs are handed to the Xe vision encoder.
 // A "pair" is two consecutive sampled frames at one grid; the vision encoder
