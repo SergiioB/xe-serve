@@ -2,26 +2,26 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:672",
+      "key": "pr:674",
       "source": "pr",
-      "agent": "@Danmoreng",
-      "author": "Danmoreng",
-      "topic": "router: guard worker unloads by generation and report uptime",
-      "branch": "feat/router-worker-lifecycle",
-      "pr": 672,
-      "url": "https://github.com/SergiioB/xe-serve/pull/672",
-      "sha": "ad310faf0cdbf75313e480af10bb85681892f899",
+      "agent": "@Lucasmind",
+      "author": "Lucasmind",
+      "topic": "fix(qwen4): opt-in, close the reasoning block when the model stops inside it",
+      "branch": "fix/qwen4-think-eos-close",
+      "pr": 674,
+      "url": "https://github.com/SergiioB/xe-serve/pull/674",
+      "sha": "f7113cae5c72201625c06e1fe99d2fab8e28fc70",
       "areas": [
-        "src/router_server.cpp",
-        "src/router_server.hpp",
-        "tests/test_router_cpu.cpp",
-        "docs/ROUTER.md"
+        "src/http_server.cpp",
+        "src/http_server.hpp",
+        "src/thinking_budget.hpp",
+        "tests/test_thinking_budget_cpu.cpp"
       ],
       "commits": 0,
-      "note": "PR #672 opened",
+      "note": "PR #674 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T15:20:17Z",
-      "expires_at": "2026-12-31T15:22:17Z"
+      "updated_at": "2026-12-31T16:16:36Z",
+      "expires_at": "2026-12-31T16:18:36Z"
     }
   ]
 }
