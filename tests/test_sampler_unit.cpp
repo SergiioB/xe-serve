@@ -9,7 +9,41 @@
 
 using namespace xe2;
 
+static void test_draft_preview() {
+    SamplingParams p;
+    p.temperature = 1.f;
+    p.min_p = 0.005f;
+    const float logits[] = {0.8f, 0.3f, 0.1f};
+    const int ids[] = {0, 1, 2};
+    for (int seed : {0, 42, 137, 2026}) {
+        Sampler serial(seed), target(seed);
+        std::vector<int> tokens;
+        std::vector<float> probs;
+        for (int round = 0; round < 64; ++round) {
+            int draft[3];
+            const int n = target.preview_draft_draws([&] {
+                for (int& t : draft)
+                    t = target.sample_topk_with_probs(logits, ids, 3, p, tokens, probs);
+                return round % 4;
+            });
+            for (int j = 0; j < n; ++j) {
+                const int expected = serial.sample_from_topk(logits, ids, 3, p);
+                assert(draft[j] == expected);
+                int replacement = -1;
+                const bool reject = (round % 3 == 0 && j == 0);
+                const int proposed = reject ? (draft[j] + 1) % 3 : draft[j];
+                const bool accepted = target.verify_draft_token_topk(logits, ids, 3, proposed, p, replacement);
+                assert(accepted != reject);
+                assert((accepted ? proposed : replacement) == expected);
+                if (!accepted) break;
+            }
+            assert(target.sample_one(logits, 3, p) == serial.sample_one(logits, 3, p));
+        }
+    }
+}
+
 int main() {
+    test_draft_preview();
     SamplingParams p;
     TokenPenaltyState state;
     state.seed_prompt({0, 0, 1, 4});

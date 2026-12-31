@@ -429,6 +429,17 @@ public:
         return p.reports_logprobs() ? &report_ : nullptr;
     }
 
+    // Preview non-recording drafts without spending target draws, even on early exit.
+    template<class Propose>
+    int preview_draft_draws(Propose&& propose) {
+        struct Restore {
+            std::mt19937_64& rng;
+            std::mt19937_64 saved;
+            ~Restore() { rng = saved; }
+        } restore{rng_, rng_};
+        return propose();
+    }
+
     void filter_logits_in_place(float* logits, int vocab, const SamplingParams& p) const {
         penalties_.apply_to_logits(logits, vocab, p);
         if (p.suppressed_token_id >= 0 && p.suppressed_token_id < vocab)
@@ -669,18 +680,9 @@ private:
     }
 
 public:
-
-    // Exact lossless Target-Sample Matching against a point-mass draft candidate:
-    //   Draw sampled ~ p_target(logits).
-    //   Accept iff sampled == draft_tok; otherwise emit sampled.
-    // Properties:
-    //   1. Marginal output distribution is identically p_target (zero division / residual drift).
-    //   2. Acceptance rate equals p_target(draft_tok) (optimal for any deterministic/argmax draft).
-    //   3. Consumes exactly 1 RNG draw per output position -> when target verify logits are
-    //      M-invariant (verified ndiff=0 on Inkling-2-Mini M=1..14), speculative decode produces
-    //      the exact same token stream bit-for-bit as serial decode for the same seed. When target
-    //      reduction splits vary with batch max_pos (e.g., Gemma-4 FlashDecoding split boundaries),
-    //      the marginal output distribution remains exact while tie-adjacent draws may differ.
+    // Emit the target draw, accepting a matching proposal. For a fixed draft,
+    // acceptance is p_target(draft). One draw per sampled position preserves
+    // serial seeds if verify logits are batch-invariant and drafts only preview RNG.
     bool verify_draft_token(const float* logits, int V, int draft_tok,
                             const SamplingParams& p, int& replacement_tok) {
         int sampled = sample_one(logits, V, p);
@@ -704,8 +706,7 @@ public:
         return false;
     }
 
-    // Build filtered (temp/top_k/top_p) distribution over GPU top-K pairs, export (out_ids, out_probs)
-    // summing to 1.0, and draw one token from it (for lossless Leviathan/Chen proposal sampling).
+    // Export the normalized proposal and draw without recording penalty history.
     int sample_topk_with_probs(const float* vals, const int* idxs, int K, const SamplingParams& p,
                                std::vector<int>& out_ids, std::vector<float>& out_probs) {
         out_ids.clear();
@@ -726,9 +727,7 @@ public:
         return draw_from_active();
     }
 
-    // Build filtered (temp/top_k/top_p) distribution over full logits [V], export sparse active
-    // distribution (out_ids, out_probs) summing to 1.0, and draw one token without recording it
-    // (draft tokens are committed only if accepted during verify_draft_token_dist).
+    // Same non-recording proposal draw over full logits.
     int sample_with_probs(const float* logits, int V, const SamplingParams& p,
                           std::vector<int>& out_ids, std::vector<float>& out_probs) {
         out_ids.clear(); out_probs.clear();

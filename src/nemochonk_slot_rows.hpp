@@ -359,8 +359,13 @@ inline std::string nc_slots_residency_error(int slots, bool exl3, bool tier_acti
     return {};
 }
 
-// Whether EXL3 experts may skip the tier when all of them fit in VRAM. One slot does by default, several slots only with
-// XE_NC_X3_SLOT_RESIDENT=1 (`slot_opt_in`). XE_NC_X3_TIER=1 (`force_tier`) always keeps the tier.
+// Keep the TP2 expert path and prefill chunking consistent across slot counts.
+// This is a preference only. The loader still checks kernels, scratch and VRAM.
+inline bool nc_exl3_slot_resident_default(int tp_size) {
+    return tp_size == 2;
+}
+
+// XE_NC_X3_TIER=1 always keeps the tier.
 inline bool nc_exl3_can_reside(bool resident_kernels, int slots, bool slot_opt_in, bool force_tier) {
     return resident_kernels && !force_tier && (slots <= 1 || slot_opt_in);
 }

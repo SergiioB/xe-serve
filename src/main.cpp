@@ -10393,7 +10393,10 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             kv_tokens.resize((size_t)at);
             for (int32_t id : t) kv_tokens.push_back((int)id);
         };
-        // Rejection sampling over the k draft rows, then the bonus row; same order of RNG draws as glm5_spec_decode.
+        // For a client-supplied seed, draw once per committed target position.
+        // Drafts preview those same draws. Rejection sampling remains the default
+        // for unseeded requests, which do not require serial stream identity.
+        const bool coupled = want_mtp && sp.explicit_seed && sp.temperature > 0.0f;
         auto verify_rows = [&](const int* drafts, int k, int& out_acc, int& out_bonus, auto&& accept, auto&& bonus) {
             out_acc = 0;
             for (int d = 0; d < k; ++d) {
@@ -10467,6 +10470,10 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                     verify_rows(drafts, k, out_acc, out_bonus, [&](int d, int& repl) {
                         bool ok = false;
                         if (certify_target(rows[(size_t)d])) {
+                            if (coupled) {
+                                const auto& row = rows[(size_t)d];
+                                return sampler.verify_draft_token_topk(row.val, row.idx, row.count, drafts[d], sp, repl);
+                            }
                             ok = sampler.verify_draft_token_dist_topk(
                                 rows[(size_t)d].val, rows[(size_t)d].idx, rows[(size_t)d].count,
                                 drafts[d], q_ids[(size_t)d].data(), q_probs[(size_t)d].data(),
@@ -10475,6 +10482,8 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                             if (from_shared) full_row.swap(step_output.full[(size_t)d]);
                             else pipe.read_last_logits_row(d, full_row);
                             if (full_row.size() != (size_t)vocab) throw std::logic_error("missing shared target logits");
+                            if (coupled)
+                                return sampler.verify_draft_token(masked_row(full_row.data()), vocab, drafts[d], sp, repl);
                             ok = sampler.verify_draft_token_dist(
                                 masked_row(full_row.data()), vocab, drafts[d], q_ids[(size_t)d].data(),
                                 q_probs[(size_t)d].data(), (int)q_ids[(size_t)d].size(), sp, repl);
@@ -10517,6 +10526,14 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                     std::vector<float> full_row;
                     verify_rows(drafts, k, out_acc, out_bonus, [&](int d, int& repl) {
                         const auto& mr = mass[(size_t)d];
+                        if (coupled) {
+                            if (!(mr.is_tp2 ? sampler.sample_nucleus_from_tp2_topk(mr.s0, mr.v0, mr.s1, mr.v1, sp, repl)
+                                            : sampler.sample_nucleus_from_topk(mr.s0, mr.v0, sp, repl))) {
+                                pipe.read_last_logits_row(d, full_row);
+                                repl = sampler.sample_one(full_row.data(), vocab, sp);
+                            }
+                            return repl == drafts[d];
+                        }
                         const auto& ids = q_ids[(size_t)d];
                         const auto& probs = q_probs[(size_t)d];
                         bool ok = false;
@@ -10565,6 +10582,8 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             }
             cfg.verify_dist = [&](const float* row, int draft_tok, const int* q_ids, const float* q_probs,
                                   int n_q, int& repl) {
+                if (coupled)
+                    return verify_tool(draft_tok, sampler.verify_draft_token(masked_row(row), vocab, draft_tok, sp, repl));
                 return verify_tool(draft_tok, sampler.verify_draft_token_dist(
                     masked_row(row), vocab, draft_tok, q_ids, q_probs, n_q, sp, repl));
             };
@@ -10599,6 +10618,11 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                     return n;
                 };
             }
+        }
+        if (coupled) {
+            cfg.mtp_propose_dist = [&, propose = std::move(cfg.mtp_propose_dist)](auto&&... args) {
+                return sampler.preview_draft_draws([&] { return propose(args...); });
+            };
         }
         spec_stats = xe2::glm5_spec_decode(target, drafter, pick, emit, cfg, prompt, gen, hit_eos, first_argmax);
         steps = (int)spec_stats.steps();
@@ -12626,6 +12650,7 @@ static int run_main(int argc, char** original_argv) {
     float cli_temp = 0.0f, cli_top_p = 1.0f;
     int cli_top_k = 0;
     uint64_t seed = 42;
+    bool explicit_seed = false;
     xe2::SamplingParams cli_sampling;
     uint32_t cli_sampling_explicit = 0; // bitmask of sampling filters actually passed on the CLI (#575)
 
@@ -12964,7 +12989,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--temp") { cli_temp = parse_f32(a, next_val(a, i)); set_temp = true; }
         else if (a == "--top-p") { cli_top_p = parse_f32(a, next_val(a, i)); set_top_p = true; }
         else if (a == "--top-k") { cli_top_k = parse_int(a, next_val(a, i)); set_top_k = true; }
-        else if (a == "--seed") seed = parse_u64(a, next_val(a, i));
+        else if (a == "--seed") { seed = parse_u64(a, next_val(a, i)); explicit_seed = true; }
         else if (a == "--greedy") force_greedy = true;
         else if (a == "--print-tokens") print_token_ids = true;
         else if (a == "--no-graph") { no_graph = true; setenv("XE_NO_GRAPH", "1", 1); }
@@ -14287,6 +14312,7 @@ static int run_main(int argc, char** original_argv) {
     xe2::SamplingParams sp = load_model_card_sampling(meta_dir);
     const int model_card_top_k = sp.top_k;
     sp.seed = seed;
+    sp.explicit_seed = explicit_seed;
     xe2::copy_sampling_filters(cli_sampling, sp, cli_sampling_explicit);
     if (force_greedy) { sp.temperature = 0.0f; sp.top_p = 1.0f; sp.top_k = 0; }
     else {

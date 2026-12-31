@@ -2418,7 +2418,8 @@ bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& de
             return false;
         }
     }
-    if (body.has("seed") && body.at("seed").type == JsonVal::Number) {
+    s.explicit_seed = body.has("seed") && body.at("seed").type == JsonVal::Number;
+    if (s.explicit_seed) {
         s.seed = (uint64_t)body.at("seed").as_int((int64_t)defaults.seed);
     } else {
         auto now = std::chrono::high_resolution_clock::now().time_since_epoch().count();

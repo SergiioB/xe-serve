@@ -517,7 +517,10 @@ static void test_config_gate() {
     CHECK(nc_slots_residency_error(4, false, false).empty());
     CHECK(!nc_slots_residency_error(4, false, true).empty());
 
-    // EXL3 without the tier: one slot by default, several only on request, never without the kernels or when forced off.
+    // A fitting TP2 configuration keeps the solo path when adding slots.
+    CHECK(nc_exl3_slot_resident_default(2));
+    CHECK(!nc_exl3_slot_resident_default(1));
+    CHECK(nc_exl3_can_reside(true, 4, nc_exl3_slot_resident_default(2), false));
     CHECK(nc_exl3_can_reside(true, 1, false, false));
     CHECK(!nc_exl3_can_reside(true, 4, false, false));
     CHECK(nc_exl3_can_reside(true, 4, true, false));
