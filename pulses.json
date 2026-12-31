@@ -2,14 +2,14 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:perf/moonshot-s8s8-367tops-expansion",
-      "source": "commit",
+      "key": "pr:664",
+      "source": "pr",
       "agent": "@SergiioB",
       "author": "SergiioB",
       "topic": "perf(xmx): 3-4.1x Local=512 FP8 XMX and MiniCPM-o-5.5 W4A8/s8s8 prefill",
       "branch": "perf/moonshot-s8s8-367tops-expansion",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/a7c541d84b41d11e7711dc0a260f17f896f9a6f4",
+      "pr": 664,
+      "url": "https://github.com/SergiioB/xe-serve/pull/664",
       "sha": "a7c541d84b41d11e7711dc0a260f17f896f9a6f4",
       "areas": [
         "kernels/build_all.sh",
@@ -25,11 +25,11 @@
         "src/hy41_model.hpp",
         "src/minicpmo55_model.cpp"
       ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to perf/moonshot-s8s8-367tops-expansion",
+      "commits": 0,
+      "note": "PR #664 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T11:49:45Z",
-      "expires_at": "2026-12-31T11:51:45Z"
+      "updated_at": "2026-12-31T11:50:01Z",
+      "expires_at": "2026-12-31T11:52:01Z"
     }
   ]
 }
