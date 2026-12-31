@@ -2,28 +2,29 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:538",
+      "key": "pr:653",
       "source": "pr",
-      "agent": "@athenagaliotos-pixel",
-      "author": "athenagaliotos-pixel",
-      "topic": "perf(nemotron_h): XMX attention for decode and verify",
-      "branch": "cascade-xmx-attention",
-      "pr": 538,
-      "url": "https://github.com/SergiioB/xe-serve/pull/538",
-      "sha": "60b846b9a25f731907a7cc1027d37f2c6d80ceb4",
+      "agent": "@TimurY91",
+      "author": "TimurY91",
+      "topic": "perf(qwen4): stage and sparsely cache --kv-resident blocks when experts are fully resident",
+      "branch": "pr/kv-resident-stage",
+      "pr": 653,
+      "url": "https://github.com/SergiioB/xe-serve/pull/653",
+      "sha": "decc8b4601d2a26839b3a637333e51e4006df882",
       "areas": [
         "kernels/build_all.sh",
-        "kernels/qwen4_dflash2.cl",
-        "src/nemotron_h_model.cpp",
-        "src/nemotron_h_model.hpp",
-        "src/nemotron_h_verify.cpp",
-        "tests/test_nemotron_h_xmx_attn_gpu.cpp"
+        "kernels/qwen4_paged_kv.cl",
+        "src/qwen4_kv_resident.hpp",
+        "src/qwen4_kv_stage_cpu.hpp",
+        "src/qwen4_model.cpp",
+        "src/qwen4_model.hpp",
+        "tests/test_qwen4_kv_stage_cpu.cpp"
       ],
       "commits": 0,
-      "note": "PR #538 synchronize",
+      "note": "PR #653 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T00:53:23Z",
-      "expires_at": "2026-12-31T00:55:23Z"
+      "updated_at": "2026-12-31T01:36:22Z",
+      "expires_at": "2026-12-31T01:38:22Z"
     }
   ]
 }
