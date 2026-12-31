@@ -180,6 +180,7 @@ SUITES = [
     cpp("test_qwen4_slab_live_suffix_cpu"),
     cpp("test_qwen4_slab_vision_cpu"),
     cpp("test_qwen4_slab_capture_cpu"),
+    cpp("test_qwen4_slab_restore_pack_cpu", flags=PTHREAD),
     cpp("test_qwen4_slab_snapshot_cache_cpu", flags=PTHREAD),
     cpp("test_qwen4_session_branches_cpu", flags=PTHREAD),
     cpp("test_qwen4_spec_commit_cpu"),
