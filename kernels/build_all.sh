@@ -372,17 +372,19 @@ TARGETS = [
     ("xefitq_v4_decode", "xefitq_v4_decode.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
      92, True, None),
-    # Optional XeFITQ v4.1 XMX DPAS prefill (s8xs8 row + g128 + kslice + exact FP16 fallback + 1/8 bpw Bresenham strips)
+    # Optional XeFITQ v4.1 XMX DPAS prefill (s8xs8 row + g128 + kslice + exact FP16 VNNI & fallback + 1/8 bpw Bresenham strips)
     # (kernels/xefitq_v4_prefill.cl): auto-large-GRF (eu=8 ActQ/Strip, eu=4 XMX GEMM), 0-spill gated on bmg_g21 & bmg_g31.
     # 55 = 57 - 2 dead kernels (xefitq_v4_prefill_had16_actq_s8_sat, xefitq_v4_prefill_had16_actq_s8_f16bias).
+    # 63 = 55 + 8 (Exact-FP16: rot_f16_multi{2,3} + strip_f16_vnni_{k5,k5p5,k6,generic} + gemm_f16_vnni_{32x32,128x128}).
     ("xefitq_v4_prefill", "xefitq_v4_prefill.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-enable-auto-large-GRF-mode",
-     55, True, None),
-    # Optional KroQ / XeFITQ v4.1 single-pass direct-register INT8 XMX batch/spec-verify (M=2..32, H_128_out)
+     63, True, None),
+    # Optional KroQ / XeFITQ v4.1 single-pass direct-register INT8 & Exact-FP16 XMX batch/spec-verify (M=2..32, H_128_out)
     # (kernels/xefitq_v4_batch_xmx.cl): pure 128-GRF, 0-spill gated on bmg_g21 & bmg_g31.
+    # 36 = 23 (INT8 0x3600) + 13 (Exact-FP16 Horner cubic02 m16/m32 + f16 splitk_epilogue).
     ("xefitq_v4_batch_xmx", "xefitq_v4_batch_xmx.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     23, True, None),
+     36, True, None),
     # Optional KroQ / XeFITQ v4.1 GPU-driven grouped MoE kernels (256-GRF M=128 + M=64 g128 + W10B M192 g128 + bucketed XMX)
     # (kernels/xefitq_v4_moe.cl): 256-GRF, 0-spill gated on bmg_g21 & bmg_g31.
     # 68 = 59 + 5 (grp_xmx_m32_g128_{k4,k3,k3p5,k5,generic}) + 4 (pre_m64_g128_{t512,t256}{,_silu}_generic).

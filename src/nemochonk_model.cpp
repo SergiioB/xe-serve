@@ -3399,9 +3399,9 @@ struct NemoChonkModel::Impl {
                     const XeFitqV4Route route = select_xefitq_v4_route(rows, lin.hdr, xefitq_prefill_policy_,
                                                                        /*is_gemma4_12b=*/false, env);
                     if (rows > 1 && a_stride != W.K) {
-                        void* compact_dst = (route == XeFitqV4Route::ExactFp16) ? xf_moe_x_ : xf_h16_;
+                        void* compact_dst = xefitq_v4_route_is_fp16(route) ? xf_moe_x_ : xf_h16_;
                         const size_t need_b = static_cast<size_t>(rows) * static_cast<size_t>(W.K) * 2u;
-                        const size_t cap_b = (route == XeFitqV4Route::ExactFp16) ? xf_moe_x_bytes_ : xf_h16_bytes_;
+                        const size_t cap_b = xefitq_v4_route_is_fp16(route) ? xf_moe_x_bytes_ : xf_h16_bytes_;
                         if (compact_dst == nullptr || cap_b < need_b) {
                             throw std::runtime_error("NemoChonk KroQ: strided input compaction scratch too small");
                         }
@@ -3416,10 +3416,11 @@ struct NemoChonkModel::Impl {
                         void* yr_col = static_cast<uint8_t*>(yr) + static_cast<size_t>(c_col_off) * 2u;
                         xefitq_v4_launch_decode_m1_fused(*rt, xefitq_kernels_, lin, xr, suh_ptr, use_suh,
                                                          yr_col, xf_strip_, xf_strip_bytes_);
-                    } else if (route == XeFitqV4Route::ExactFp16) {
+                    } else if (xefitq_v4_route_is_fp16(route)) {
                         xefitq_v4_launch_prefill_fp16_exact(
                             *rt, xefitq_kernels_, lin, xr, suh_ptr, xf_h16_, xf_strip_,
-                            xf_strip_bytes_, nullptr, yr, rows, c_stride, c_col_off, use_suh);
+                            xf_strip_bytes_, nullptr, yr, rows, c_stride, c_col_off, use_suh,
+                            route == XeFitqV4Route::DirectRegBatchXmxF16);
                     } else if (route == XeFitqV4Route::VerifyXmxM2_16 && c_col_off == 0 && c_stride == W.N) {
                         xefitq_v4_launch_prefill_actq(*rt, xefitq_kernels_, xr, suh_ptr,
                                                       xf_a8_, xf_sx_, rows, k_pad, use_h128, use_suh);

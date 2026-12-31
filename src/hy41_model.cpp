@@ -2323,10 +2323,11 @@ void Hy41Engine::launch_linear(const Hy41Linear& lin, void* x, void* y, int M) {
             if (route == XeFitqV4Route::DecodeM1) {
                 xefitq_v4_launch_decode_m1_fused(l0_, xefitq_kernels_, xfl, xr, d_suh, use_suh,
                                                  yr, xf_strip_, xf_strip_bytes_);
-            } else if (route == XeFitqV4Route::ExactFp16) {
+            } else if (xefitq_v4_route_is_fp16(route)) {
                 xefitq_v4_launch_prefill_fp16_exact(
                     l0_, xefitq_kernels_, xfl, xr, d_suh, xf_h16_, xf_strip_,
-                    xf_strip_bytes_, nullptr, yr, rows, lin.N, 0, use_suh);
+                    xf_strip_bytes_, nullptr, yr, rows, lin.N, 0, use_suh,
+                    route == XeFitqV4Route::DirectRegBatchXmxF16);
             } else if (route == XeFitqV4Route::VerifyXmxM2_16) {
                 xefitq_v4_launch_prefill_actq(l0_, xefitq_kernels_, xr, d_suh,
                                               xf_a8_, xf_sx_, rows, k_pad, use_h128, use_suh);

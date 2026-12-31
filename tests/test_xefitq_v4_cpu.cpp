@@ -744,16 +744,52 @@ void test_tp_slicing_and_routing() {
                   "XE_KROQ_NO_FUSE=1 routes all H128Out M=2..32 to DirectRegBatchXmx");
         }
     }
-    // KroQ v3 analytical FP16 cubic02 tensors (FLAG_ZEROSLM_3600=0) MUST route M>1 to ExactFp16.
+    // KroQ v3 analytical FP16 cubic02 tensors (FLAG_ZEROSLM_3600=0) MUST route M in [2..32] to
+    // DirectRegBatchXmxF16 and M > 32 to ExactFp16 (never s8 0x3600 LUT!).
     XeFitqV4Header h_f16_cubic = h;
     h_f16_cubic.flags = kXeFitqV4FlagUseH128Out;
     check(select_xefitq_v4_route(1, h_f16_cubic, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::DecodeM1,
           "KRQ1 zeroslm_3600=0 M=1 -> DecodeM1");
-    for (int m_f16 : {8, 24, 128}) {
-        check(select_xefitq_v4_route(m_f16, h_f16_cubic, Exl3PrefillDtype::Auto, false, env) ==
-              XeFitqV4Route::ExactFp16,
-              "KRQ1 zeroslm_3600=0 M>1 -> ExactFp16 (never s8 0x3600 LUT)");
+    for (int m_f16 : {2, 4, 8, 16, 24, 32}) {
+        for (uint32_t n16_f : {64u, 80u, 88u, 96u, 51u, 12u}) {
+            XeFitqV4Header hfc = h_f16_cubic;
+            hfc.n16 = n16_f;
+            hfc.ka = n16_f >> 4;
+            hfc.p_extra = n16_f & 15u;
+            hfc.mask16 = xefitq_v4_bresenham_mask16(hfc.p_extra);
+            hfc.words_per_tile = n16_f;
+            const auto r = select_xefitq_v4_route(m_f16, hfc, Exl3PrefillDtype::Auto, false, env);
+            check(r == XeFitqV4Route::DirectRegBatchXmxF16 && xefitq_v4_route_is_fp16(r),
+                  "KRQ1 zeroslm_3600=0 M=2..32 B=16 -> DirectRegBatchXmxF16");
+        }
     }
+    for (int m_f16 : {33, 128, 512, 2048}) {
+        const auto r = select_xefitq_v4_route(m_f16, h_f16_cubic, Exl3PrefillDtype::Auto, false, env);
+        check(r == XeFitqV4Route::ExactFp16 && xefitq_v4_route_is_fp16(r),
+              "KRQ1 zeroslm_3600=0 M>32 -> ExactFp16 (never s8 0x3600 LUT)");
+    }
+    XeFitqV4Header h_f16_b18 = h_f16_cubic;
+    h_f16_b18.state_bits = 18u;
+    check(select_xefitq_v4_route(8, h_f16_b18, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::ExactFp16,
+          "KRQ1 zeroslm_3600=0 B=18 M=8 -> ExactFp16 (fail-closed)");
+    check(select_xefitq_v4_route(8, h, Exl3PrefillDtype::Auto, true, env) == XeFitqV4Route::DirectRegBatchXmxF16,
+          "Gemma-4 12B Auto M=8 -> DirectRegBatchXmxF16");
+    {
+        XeFitqV4EnvFlags env_nob_f16{}; env_nob_f16.no_batch_xmx = true;
+        check(select_xefitq_v4_route(8, h_f16_cubic, Exl3PrefillDtype::Auto, false, env_nob_f16) == XeFitqV4Route::ExactFp16,
+              "XE_XEFITQ_NO_BATCH_XMX=1 bypasses DirectRegBatchXmxF16 -> ExactFp16");
+    }
+    check(!xefitq_v4_route_is_fp16(XeFitqV4Route::DirectRegBatchXmx) &&
+          !xefitq_v4_route_is_fp16(XeFitqV4Route::L2StripS8S8) &&
+          xefitq_v4_route_is_fp16(XeFitqV4Route::ExactFp16) &&
+          xefitq_v4_route_is_fp16(XeFitqV4Route::DirectRegBatchXmxF16),
+          "xefitq_v4_route_is_fp16 predicate");
+    check(xefitq_v4_l2_strip_n_f16(8192, 2048, 32, 16u << 20) == 4096,
+          "B70 FP16 L2 strip width for N=8192 K=2048 at 16 MiB == 4096 (2 balanced strips)");
+    check(xefitq_v4_l2_strip_n_f16(4096, 2048, 32, 16u << 20) == 4096,
+          "B70 FP16 L2 strip width for N=4096 K=2048 at 16 MiB == 4096 (1 strip)");
+    check(xefitq_v4_l2_strip_n_f16(8192, 2048, 20, 8u << 20) == 2048,
+          "B580 FP16 L2 strip width for N=8192 K=2048 at 8 MiB == 2048 (4 balanced strips)");
     for (uint32_t n16_hi : {82u, 88u, 96u}) {
         XeFitqV4Header h_hi = h;
         h_hi.n16 = n16_hi;

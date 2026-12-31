@@ -306,10 +306,11 @@ void launch_lfm3_xefitq_linear(L0Runtime& l0, const XeFitqV4Kernels& kernels, co
     sc.rot_cache.clear();
 
     const XeFitqV4Route route = select_xefitq_v4_route(M, w.hdr, policy, /*is_gemma4_12b=*/false, env);
-    if (route == XeFitqV4Route::ExactFp16) {
+    if (xefitq_v4_route_is_fp16(route)) {
         xefitq_v4_launch_prefill_fp16_exact(l0, kernels, w, d_x_bf16, d_suh,
                                             sc.d_a_f16, sc.d_strip, sc.strip_bytes,
-                                            nullptr, d_out_bf16, M, ldc, col_off, use_suh);
+                                            nullptr, d_out_bf16, M, ldc, col_off, use_suh,
+                                            route == XeFitqV4Route::DirectRegBatchXmxF16);
         return;
     }
 
@@ -1014,9 +1015,9 @@ void Lfm3Engine::enqueue_step_body(int M, bool compute_lm_head, void* logits_ptr
                         const bool reuse_kv = (M > 1) && same_suh && same_hin &&
                             (xl->q_proj.w.hdr.k_pad == xl->k_proj.w.hdr.k_pad) &&
                             (xl->q_proj.w.hdr.k_pad == xl->v_proj.w.hdr.k_pad) &&
-                            (select_xefitq_v4_route(M, xl->q_proj.w.hdr, xefitq_->prefill_policy, false, xefitq_->core.env) != XeFitqV4Route::ExactFp16) &&
-                            (select_xefitq_v4_route(M, xl->k_proj.w.hdr, xefitq_->prefill_policy, false, xefitq_->core.env) != XeFitqV4Route::ExactFp16) &&
-                            (select_xefitq_v4_route(M, xl->v_proj.w.hdr, xefitq_->prefill_policy, false, xefitq_->core.env) != XeFitqV4Route::ExactFp16);
+                            (!xefitq_v4_route_is_fp16(select_xefitq_v4_route(M, xl->q_proj.w.hdr, xefitq_->prefill_policy, false, xefitq_->core.env))) &&
+                            (!xefitq_v4_route_is_fp16(select_xefitq_v4_route(M, xl->k_proj.w.hdr, xefitq_->prefill_policy, false, xefitq_->core.env))) &&
+                            (!xefitq_v4_route_is_fp16(select_xefitq_v4_route(M, xl->v_proj.w.hdr, xefitq_->prefill_policy, false, xefitq_->core.env)));
                         launch_lfm3_xefitq_linear(l0_, xefitq_->kernels, xefitq_->scratch, xl->q_proj,
                                                   d_norm_, d_qkv_, M, qkv_n, 0,
                                                   xefitq_->prefill_policy, xefitq_->core.env);
@@ -1137,8 +1138,8 @@ void Lfm3Engine::enqueue_step_body(int M, bool compute_lm_head, void* logits_ptr
                 } else {
                     const bool reuse_w3 = (M > 1) && same_gu &&
                         (xl->w1.w.hdr.k_pad == xl->w3.w.hdr.k_pad) &&
-                        (select_xefitq_v4_route(M, xl->w1.w.hdr, xefitq_->prefill_policy, false, xefitq_->core.env) != XeFitqV4Route::ExactFp16) &&
-                        (select_xefitq_v4_route(M, xl->w3.w.hdr, xefitq_->prefill_policy, false, xefitq_->core.env) != XeFitqV4Route::ExactFp16);
+                        (!xefitq_v4_route_is_fp16(select_xefitq_v4_route(M, xl->w1.w.hdr, xefitq_->prefill_policy, false, xefitq_->core.env))) &&
+                        (!xefitq_v4_route_is_fp16(select_xefitq_v4_route(M, xl->w3.w.hdr, xefitq_->prefill_policy, false, xefitq_->core.env)));
                     launch_lfm3_xefitq_linear(l0_, xefitq_->kernels, xefitq_->scratch, xl->w1,
                                               d_norm_, d_mlp_gu_, M, 2 * I, 0,
                                               xefitq_->prefill_policy, xefitq_->core.env);
@@ -1156,7 +1157,7 @@ void Lfm3Engine::enqueue_step_body(int M, bool compute_lm_head, void* logits_ptr
             (xefitq_->kernels.k_silu_mul_actq != nullptr) &&
             (xl->mlp_down.w.h_in == XeFitqV4HMode::H128 || xl->mlp_down.w.h_in == XeFitqV4HMode::H16) &&
             (static_cast<int>(xl->mlp_down.w.hdr.k_pad) == I) && ((I & 127) == 0) &&
-            (select_xefitq_v4_route(M, xl->mlp_down.w.hdr, xefitq_->prefill_policy, false, xefitq_->core.env) != XeFitqV4Route::ExactFp16);
+            (!xefitq_v4_route_is_fp16(select_xefitq_v4_route(M, xl->mlp_down.w.hdr, xefitq_->prefill_policy, false, xefitq_->core.env)));
         if (can_fuse_silu_actq) {
             project_bytes("mlp_down", xl->mlp_down.w.total_vram_bytes(), [&] {
                 int use_suh = 0;

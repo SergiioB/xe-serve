@@ -1342,10 +1342,11 @@ void Inkling2Engine::launch_xefitq_linear(const XeFitqV4Linear& lin, const void*
                                          dst, xefitq_strip_, xefitq_strip_bytes_);
         return;
     }
-    if (route == XeFitqV4Route::ExactFp16) {
+    if (xefitq_v4_route_is_fp16(route)) {
         xefitq_v4_launch_prefill_fp16_exact(
             l0_, xefitq_kernels_, lin, x, d_suh, xefitq_x_h16_, xefitq_strip_,
-            xefitq_strip_bytes_, nullptr, out, M, stride, col_off, use_suh);
+            xefitq_strip_bytes_, nullptr, out, M, stride, col_off, use_suh,
+            route == XeFitqV4Route::DirectRegBatchXmxF16);
         return;
     }
     const bool use_h128 = (lin.h_in == XeFitqV4HMode::H128);

@@ -1605,7 +1605,7 @@ struct MuseXeFitqState {
         if (!s.w.valid() || (s.w.h_in != XeFitqV4HMode::H128 && s.w.h_in != XeFitqV4HMode::H16) ||
             static_cast<int>(s.w.hdr.k_pad) != inter_k) return false;
         const XeFitqV4Route route = select_xefitq_v4_route(M, s.w.hdr, policy, /*is_gemma4_12b=*/false, env);
-        if (route == XeFitqV4Route::ExactFp16) return false;
+        if (xefitq_v4_route_is_fp16(route)) return false;
         int use_suh = 0;
         const void* d_suh = xefitq_v4_suh_ptr(s.w, use_suh);
         const int use_h128 = (s.w.h_in == XeFitqV4HMode::H128) ? 1 : 0;

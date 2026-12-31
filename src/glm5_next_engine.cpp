@@ -1598,10 +1598,11 @@ struct Glm5NextModel::Impl {
                 if (route == XeFitqV4Route::DecodeM1) {
                     xefitq_v4_launch_decode_m1_fused(rt, xefitq_kernels_, lin, xr, d_suh, use_suh,
                                                      yr_bf16, xf_strip_, xf_strip_bytes_);
-                } else if (route == XeFitqV4Route::ExactFp16) {
+                } else if (xefitq_v4_route_is_fp16(route)) {
                     xefitq_v4_launch_prefill_fp16_exact(
                         rt, xefitq_kernels_, lin, xr, d_suh, xf_h16_, xf_strip_,
-                        xf_strip_bytes_, nullptr, yr_bf16, rows, l.N, 0, use_suh);
+                        xf_strip_bytes_, nullptr, yr_bf16, rows, l.N, 0, use_suh,
+                        route == XeFitqV4Route::DirectRegBatchXmxF16);
                 } else if (route == XeFitqV4Route::L2StripS8S8 && !no_dense_g128 &&
                            xefitq_kernels_.has_prefill_g128() && (k_pad & 127) == 0 &&
                            xf_sx_bytes_ >= static_cast<size_t>(rows) * static_cast<size_t>(k_pad >> 7) * sizeof(float)) {

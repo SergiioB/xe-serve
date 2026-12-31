@@ -1407,10 +1407,11 @@ void DeepseekV41Model::xefitq_linear_raw(const void* x, const XeFitqV4Linear& w,
         if (route == XeFitqV4Route::DecodeM1) {
             xefitq_v4_launch_decode_m1_fused(*rt_, xefitq_->kernels, w, xr, d_suh, use_suh,
                                              yr, xefitq_->d_strip, xefitq_->strip_bytes);
-        } else if (route == XeFitqV4Route::ExactFp16) {
+        } else if (xefitq_v4_route_is_fp16(route)) {
             xefitq_v4_launch_prefill_fp16_exact(
                 *rt_, xefitq_->kernels, w, xr, d_suh, xefitq_->d_h16, xefitq_->d_strip,
-                xefitq_->strip_bytes, nullptr, yr, rows, n_out, 0, use_suh);
+                xefitq_->strip_bytes, nullptr, yr, rows, n_out, 0, use_suh,
+                route == XeFitqV4Route::DirectRegBatchXmxF16);
         } else if (route == XeFitqV4Route::VerifyXmxM2_16) {
             xefitq_v4_launch_prefill_actq(*rt_, xefitq_->kernels, xr, d_suh,
                                           xefitq_->d_a8, xefitq_->d_sx, rows, k_pad, use_h128, use_suh);
