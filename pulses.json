@@ -2,34 +2,24 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:main",
+      "key": "branch:cursor/muse-ngram-env-null-03ea",
       "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "Merge pull request #658 from SergiioB/feat/exl3-b2-1bpw",
-      "branch": "main",
+      "agent": "@cursor[bot]",
+      "author": "cursor[bot]",
+      "topic": "fix(muse): stop serve abort on unset XE_RAM_NGRAM_PERSIST",
+      "branch": "cursor/muse-ngram-env-null-03ea",
       "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/2054cce3441043cced8a00b8755b8e72a7435444",
-      "sha": "2054cce3441043cced8a00b8755b8e72a7435444",
+      "url": "https://github.com/SergiioB/xe-serve/commit/e063591b6d8bf4f7222021e4dea9e0b506ff9faf",
+      "sha": "e063591b6d8bf4f7222021e4dea9e0b506ff9faf",
       "areas": [
-        "kernels/build_all.sh",
-        "kernels/qwen4_exl3.cl",
-        "src/deepseek_v41_model.cpp",
-        "src/deepseek_v41_model.hpp",
-        "src/dsv41_moe_prefill.hpp",
-        "src/dsv41_moe_prefill_plan.hpp",
-        "src/exl3_cpu_cold_avx2_fast.hpp",
-        "src/exl3_cpu_cold_moe.hpp",
-        "src/exl3_dense_dec_sk.hpp",
-        "src/exl3_repack.hpp",
-        "src/qwen4_exl3.hpp",
-        "src/qwen4_moe_cpu_cold_exl3.hpp"
+        "src/env_num.hpp",
+        "tests/test_env_num_cpu.cpp"
       ],
-      "commits": 3,
-      "note": "Pushed 3 commit(s) to main",
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to cursor/muse-ngram-env-null-03ea",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T09:46:57Z",
-      "expires_at": "2026-12-31T09:48:57Z"
+      "updated_at": "2026-12-31T09:56:28Z",
+      "expires_at": "2026-12-31T09:58:28Z"
     }
   ]
 }
