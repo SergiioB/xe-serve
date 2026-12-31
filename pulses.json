@@ -2,15 +2,15 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:658",
-      "source": "pr",
+      "key": "branch:main",
+      "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "feat(exl3): add 1.0 bpw (b2) kernels and 1.0/1.5 bpw CPU-cold MoE for DeepSeek-V4.1",
-      "branch": "feat/exl3-b2-1bpw",
-      "pr": 658,
-      "url": "https://github.com/SergiioB/xe-serve/pull/658",
-      "sha": "e1cb698fa2a6fa3d48925b6cf343646f66bd87f2",
+      "topic": "Merge pull request #658 from SergiioB/feat/exl3-b2-1bpw",
+      "branch": "main",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/2054cce3441043cced8a00b8755b8e72a7435444",
+      "sha": "2054cce3441043cced8a00b8755b8e72a7435444",
       "areas": [
         "kernels/build_all.sh",
         "kernels/qwen4_exl3.cl",
@@ -25,11 +25,11 @@
         "src/qwen4_exl3.hpp",
         "src/qwen4_moe_cpu_cold_exl3.hpp"
       ],
-      "commits": 0,
-      "note": "PR #658 synchronize",
+      "commits": 3,
+      "note": "Pushed 3 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T09:37:11Z",
-      "expires_at": "2026-12-31T09:39:11Z"
+      "updated_at": "2026-12-31T09:46:57Z",
+      "expires_at": "2026-12-31T09:48:57Z"
     }
   ]
 }
