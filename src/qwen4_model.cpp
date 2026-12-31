@@ -3433,7 +3433,7 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
         throw std::runtime_error("Fail-closed: a pipeline stage (--pp) cannot also be a tensor-parallel rank (--tp)");
     }
     q4_kv_layout_check(kv_layout_);
-    slab_tokens_ = q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS"));
+    slab_tokens_ = q4_slab_parse_tokens_env(env_str("XE_KV_SLAB_TOKENS"));
     // VER-014 opt-in: XE_GDN_SSTATE=fp32 (default, untouched) or bf16 (2.0x smaller S_state storage/traffic,
     // FP32 internal recurrence accumulators, strict dtype-tagged snapshots & graph keys).
     gdn_state_dtype_ = parse_gdn_sstate_dtype(std::getenv("XE_GDN_SSTATE"));
@@ -6359,12 +6359,10 @@ Qwen4Engine::~Qwen4Engine() {
                     for (auto& topk_slot : bucket)
                         for (auto*& cl : topk_slot)
                             if (cl) { try { l0_.destroy_recorded(cl); } catch (...) {} cl = nullptr; }
-            for (auto ev : slab_ev_req_) if (ev) zeEventDestroy(ev);
-            for (auto ev : slab_ev_ready_) if (ev) zeEventDestroy(ev);
             slab_ev_req_.clear();
             slab_ev_ready_.clear();
-            if (slab_ev_tail_ready_) { zeEventDestroy(slab_ev_tail_ready_); slab_ev_tail_ready_ = nullptr; }
-            if (slab_event_pool_) { zeEventPoolDestroy(slab_event_pool_); slab_event_pool_ = nullptr; }
+            slab_ev_tail_ready_ = nullptr;
+            l0_.destroy_event_pool(slab_event_pool_);
         }
     }
     if (lm_router_ready_ev_) { zeEventDestroy(lm_router_ready_ev_); lm_router_ready_ev_ = nullptr; }
@@ -6853,16 +6851,19 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_qkv_gate_rope_= l0_.get_kernel(mod_gdn_, "qwen3_qkv_gate_norm_rope_store_bf16");
     k_qkv_gate_rope_i8_= l0_.try_get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_rope_store_i8");
     k_qkv_gate_rope_i8_v2_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_rope_store_i8_v2");
-    k_qkv_gate_rope_i8_v2_slab_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_rope_store_i8_v2_slab");
-    k_qkv_gate_mrope_i8_v2_slab_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_mrope_store_i8_v2_slab");
-    k_qsa_sparse_s1_i8_slab_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1_i8_slab");
+    if (slab_tokens_ > 0) {
+        // Slab decode kernels live in the required qwen4_ops_decode128 module; fail closed if the pack predates them.
+        k_qkv_gate_rope_i8_v2_slab_ = l0_.get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_rope_store_i8_v2_slab");
+        k_qkv_gate_mrope_i8_v2_slab_ = l0_.get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_mrope_store_i8_v2_slab");
+        k_qsa_sparse_s1_i8_slab_ = l0_.get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1_i8_slab");
+    }
     mod_vis_        = l0_.load_module(kdir, "qwen4_vision",
                                       "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
     k_qkv_gate_mrope_= l0_.get_kernel(mod_vis_, "qwen4_qkv_gate_norm_mrope_store_bf16");
     k_qkv_gate_mrope_i8_= l0_.try_get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_mrope_store_i8");
     k_idx_qk_mrope_ = l0_.get_kernel(mod_vis_, "qwen4_qsa_indexer_qk_mrope_bf16");
     k_idx_pool_mrope_ = l0_.get_kernel(mod_vis_, "qwen4_qsa_indexer_pool_mrope_bf16");
-    k_idx_pool_mrope_ptr_ = l0_.try_get_kernel(mod_vis_, "qwen4_qsa_indexer_pool_mrope_ptr_bf16");
+    k_idx_pool_mrope_ptr_ = l0_.get_kernel(mod_vis_, "qwen4_qsa_indexer_pool_mrope_ptr_bf16");
     k_attn_gate_mul_= l0_.get_kernel(mod_gdn_, "qwen3_attn_gate_mul_bf16");
     k_attn_dec_s1_  = l0_.get_kernel(mod_ops_, "attn_gqa_bf16_d256");
     if (attn_pf_) k_attn_dec_s1_ = l0_.get_kernel(mod_ops_, "attn_gqa_bf16_d256_pf");
@@ -9739,8 +9740,12 @@ Q4RankSnapshot Qwen4Engine::capture_rank_snapshot_impl(int len, bool include_mtp
 }
 
 void Qwen4Engine::init_pinned_restore_mirror() {
-    const char* raw = std::getenv("XE_PREFIX_PINNED_RESTORE_MB");
-    if (raw == nullptr) return;
+    const char* raw = env_str("XE_PREFIX_PINNED_RESTORE_MB");
+    if (raw == nullptr) {
+        // Distinguish unset (mirror disabled) from set-but-empty (fail closed like parse_prefix_pinned_restore_mb).
+        (void)env_int("XE_PREFIX_PINNED_RESTORE_MB", 0, 0, (long long)kQ4PinnedRestoreMaxMb, EmptyIs::Error);
+        return;
+    }
     const size_t mb = parse_prefix_pinned_restore_mb(raw);
     if (mb == 0) return;
     const size_t budget = mb << 20;
@@ -13620,34 +13625,20 @@ void Qwen4Engine::slab_alloc() {
         if (p == nullptr || (reinterpret_cast<uintptr_t>(p) & 63u) != 0)
             throw std::runtime_error("Fail-closed: KV slab pinned host allocation is not 64-byte aligned");
     }
-    // Host-visible events with HOST|DEVICE signal/wait scope (Gate 0 event-gated recorded-graph pattern):
-    // per QSA layer one selector-D2H request event and one BCS ready event, plus tail-slot upload ready.
+    // Host-visible events (Gate 0 event-gated recorded-graph pattern): per QSA layer one selector-D2H
+    // request event and one BCS ready event, plus tail-slot upload ready. Allocated through the scoped
+    // L0Runtime event-pool helper so pool scope/rollback rules stay centralized.
     {
         const uint32_t n_ev = (uint32_t)(2 * Q + 1);
-        ze_event_pool_desc_t epd{};
-        epd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
-        epd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
-        epd.count = n_ev;
-        if (zeEventPoolCreate(l0_.context_, &epd, 1, &l0_.device_, &slab_event_pool_) != ZE_RESULT_SUCCESS)
-            throw std::runtime_error("Fail-closed: KV slab could not create host-visible event pool");
+        try {
+            slab_event_pool_ = l0_.create_event_pool(n_ev, L0Runtime::EventScope::HostVisible);
+        } catch (const std::exception& e) {
+            throw std::runtime_error(std::string("Fail-closed: KV slab could not create host-visible event pool: ") + e.what());
+        }
         slab_ev_req_.assign(Q, nullptr);
         slab_ev_ready_.assign(Q, nullptr);
-        std::vector<ze_event_handle_t> created;
-        created.reserve(n_ev);
         for (uint32_t i = 0; i < n_ev; ++i) {
-            ze_event_desc_t ed{};
-            ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
-            ed.index = i;
-            ed.signal = ZE_EVENT_SCOPE_FLAG_HOST | ZE_EVENT_SCOPE_FLAG_DEVICE;
-            ed.wait = ZE_EVENT_SCOPE_FLAG_HOST | ZE_EVENT_SCOPE_FLAG_DEVICE;
-            ze_event_handle_t ev = nullptr;
-            if (zeEventCreate(slab_event_pool_, &ed, &ev) != ZE_RESULT_SUCCESS) {
-                for (auto e : created) zeEventDestroy(e);
-                zeEventPoolDestroy(slab_event_pool_);
-                slab_event_pool_ = nullptr;
-                throw std::runtime_error("Fail-closed: KV slab could not create host-visible events");
-            }
-            created.push_back(ev);
+            const ze_event_handle_t ev = slab_event_pool_.at(i);
             if (i < (uint32_t)Q) slab_ev_req_[i] = ev;
             else if (i < (uint32_t)(2 * Q)) slab_ev_ready_[(size_t)i - Q] = ev;
             else slab_ev_tail_ready_ = ev;

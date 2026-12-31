@@ -113,27 +113,26 @@ struct Q4SlabSnapshotCacheEnv {
 
 inline Q4SlabSnapshotCacheEnv q4_slab_snapshot_cache_env_from_env() {
     Q4SlabSnapshotCacheEnv out;
-    const char* raw_flag = std::getenv("XE_KV_SLAB_SNAPSHOT_CACHE");
+    const char* raw_flag = env_str("XE_KV_SLAB_SNAPSHOT_CACHE");
     const bool enabled = q4_slab_parse_cache_bool_env("XE_KV_SLAB_SNAPSHOT_CACHE", raw_flag);
     const auto raw_nonempty = [](const char* name) {
-        const char* v = std::getenv(name);
-        return v != nullptr && v[0] != '\0';
+        return env_str(name) != nullptr;
     };
-    const char* raw_dir = std::getenv("XE_KV_SLAB_SNAPSHOT_CACHE_DIR");
+    const char* raw_dir = env_str("XE_KV_SLAB_SNAPSHOT_CACHE_DIR");
     const std::string dir = raw_dir ? raw_dir : "";
     const bool capture_post = q4_slab_parse_cache_bool_env(
-        "XE_KV_SLAB_SNAPSHOT_CACHE_CAPTURE_POST", std::getenv("XE_KV_SLAB_SNAPSHOT_CACHE_CAPTURE_POST"));
+        "XE_KV_SLAB_SNAPSHOT_CACHE_CAPTURE_POST", env_str("XE_KV_SLAB_SNAPSHOT_CACHE_CAPTURE_POST"));
     const bool disk_sync = q4_slab_parse_cache_bool_env(
-        "XE_KV_SLAB_SNAPSHOT_CACHE_DISK_SYNC", std::getenv("XE_KV_SLAB_SNAPSHOT_CACHE_DISK_SYNC"));
-    const char* raw_overlap = std::getenv("XE_KV_SLAB_SNAPSHOT_CACHE_OVERLAP");
+        "XE_KV_SLAB_SNAPSHOT_CACHE_DISK_SYNC", env_str("XE_KV_SLAB_SNAPSHOT_CACHE_DISK_SYNC"));
+    const char* raw_overlap = env_str("XE_KV_SLAB_SNAPSHOT_CACHE_OVERLAP");
     const bool overlap_load = (raw_overlap == nullptr || raw_overlap[0] == '\0')
                                   ? true
                                   : q4_slab_parse_cache_bool_env("XE_KV_SLAB_SNAPSHOT_CACHE_OVERLAP", raw_overlap);
-    const char* raw_delta = std::getenv("XE_KV_SLAB_SNAPSHOT_CACHE_DELTA");
+    const char* raw_delta = env_str("XE_KV_SLAB_SNAPSHOT_CACHE_DELTA");
     const bool delta_enabled =
         q4_slab_parse_cache_bool_env("XE_KV_SLAB_SNAPSHOT_CACHE_DELTA", raw_delta);
     const bool vision_cache = q4_slab_parse_cache_bool_env(
-        "XE_KV_SLAB_SNAPSHOT_CACHE_VISION", std::getenv("XE_KV_SLAB_SNAPSHOT_CACHE_VISION"));
+        "XE_KV_SLAB_SNAPSHOT_CACHE_VISION", env_str("XE_KV_SLAB_SNAPSHOT_CACHE_VISION"));
     const bool delta_depth_env_set = raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_DELTA_MAX_DEPTH");
     const bool delta_any_env_set = raw_nonempty("XE_KV_SLAB_SNAPSHOT_CACHE_DELTA") ||
                                    delta_depth_env_set;

@@ -459,7 +459,7 @@ public:
     int* h_slab_tail_slots_ = nullptr; // pinned [Q]
     int* h_slab_sel_slots_ = nullptr;
     int* h_slab_sel_groups_ = nullptr; // pinned readback of d_idx_sel_ (512 I32)
-    ze_event_pool_handle_t slab_event_pool_ = nullptr;
+    L0Runtime::EventPoolHandle slab_event_pool_;
     std::vector<ze_event_handle_t> slab_ev_req_;   // [Q] selector D2H request events
     std::vector<ze_event_handle_t> slab_ev_ready_; // [Q] BCS ready events waited by recorded slab attention
     ze_event_handle_t slab_ev_tail_ready_ = nullptr;

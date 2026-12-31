@@ -7249,8 +7249,8 @@ static int run_qwen4_session(EngineT& engine,
     const int n_prompt = (int)prompt.size();
     int cached_tokens = 0;
     const bool pc_on = (prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
-    const char* slab_snap_export_env = std::getenv("XE_KV_SLAB_SNAPSHOT_EXPORT");
-    const char* slab_snap_load_env = std::getenv("XE_KV_SLAB_SNAPSHOT_LOAD");
+    const char* slab_snap_export_env = xe2::env_str("XE_KV_SLAB_SNAPSHOT_EXPORT");
+    const char* slab_snap_load_env = xe2::env_str("XE_KV_SLAB_SNAPSHOT_LOAD");
     const std::string slab_snap_export_path = slab_snap_export_env ? slab_snap_export_env : "";
     const std::string slab_snap_load_path = slab_snap_load_env ? slab_snap_load_env : "";
     const bool slab_snap_export = !slab_snap_export_path.empty();
@@ -7259,7 +7259,7 @@ static int run_qwen4_session(EngineT& engine,
     const bool slab_live_prefix = (live_prefix_tokens >= 0);
     const bool vision_active = vision && (!vision->keys.empty() || vision->context.active() ||
                                           vision->context.mrope_delta != 0);
-    const char* slab_post_export_env = std::getenv("XE_KV_SLAB_POST_SNAPSHOT_EXPORT");
+    const char* slab_post_export_env = xe2::env_str("XE_KV_SLAB_POST_SNAPSHOT_EXPORT");
     const bool slab_post_export = slab_post_export_env != nullptr && slab_post_export_env[0] != '\0';
     if (slab_post_export && vision_active) {
         throw std::runtime_error("Fail-closed: explicit post-decode slab snapshot export does not support vision/mRoPE");
@@ -8694,7 +8694,7 @@ static int run_qwen4_session(EngineT& engine,
         if (io.print_tokens) xe2::core::xe_print_token_ids(gen.data(), gen.size());
     }
     if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
-        const char* post_env = std::getenv("XE_KV_SLAB_POST_SNAPSHOT_EXPORT");
+        const char* post_env = xe2::env_str("XE_KV_SLAB_POST_SNAPSHOT_EXPORT");
         const std::string post_path = post_env ? post_env : "";
         if ((!post_path.empty() || capture_post_snapshot) && allow_post_snapshot) {
             double feed_ms = 0.0, cap_ms = 0.0;
@@ -9783,7 +9783,7 @@ struct Qwen4HandoffEnvGuard {
     bool had = false;
     std::string old_value;
     Qwen4HandoffEnvGuard(const char* n, const char* value) : name(n) {
-        const char* cur = std::getenv(n);
+        const char* cur = xe2::env_str(n);
         had = cur != nullptr;
         if (had) old_value = cur;
         if (value == nullptr) ::unsetenv(n);
@@ -18107,14 +18107,14 @@ static int run_main(int argc, char** original_argv) {
     // Temporary decode-only cold-KV slab prototype guards (XE_KV_SLAB_TOKENS, default off): fail closed before loading
     // weights on anything outside the short-context plain Qwen4 single-slot INT8 path.
     const bool slab_inprocess_handoff = xe2::env_flag_on("XE_KV_SLAB_INPROCESS");
-    const bool slab_live_suffix = xe2::q4_slab_parse_live_suffix_env(std::getenv("XE_KV_SLAB_LIVE_SUFFIX"));
-    const char* slab_post_export_env = std::getenv("XE_KV_SLAB_POST_SNAPSHOT_EXPORT");
+    const bool slab_live_suffix = xe2::q4_slab_parse_live_suffix_env(xe2::env_str("XE_KV_SLAB_LIVE_SUFFIX"));
+    const char* slab_post_export_env = xe2::env_str("XE_KV_SLAB_POST_SNAPSHOT_EXPORT");
     const std::string slab_post_export_path = slab_post_export_env ? slab_post_export_env : "";
     const bool slab_post_export = !slab_post_export_path.empty();
     const bool slab_vision_available = !no_vision && !vision_weights_path.empty();
     xe2::Q4SlabSnapshotCacheEnv slab_snapshot_cache_env;
-    if (xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS")) > 0) {
-        const int slab_tok = xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS"));
+    if (xe2::q4_slab_parse_tokens_env(xe2::env_str("XE_KV_SLAB_TOKENS")) > 0) {
+        const int slab_tok = xe2::q4_slab_parse_tokens_env(xe2::env_str("XE_KV_SLAB_TOKENS"));
         auto slab_fail = [&](const std::string& why) {
             throw std::runtime_error("Fail-closed: XE_KV_SLAB_TOKENS decode-only prototype: " + why);
         };
@@ -18145,15 +18145,15 @@ static int run_main(int argc, char** original_argv) {
         auto inproc_fail = [&](const std::string& why) {
             throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS long-context in-process handoff: " + why);
         };
-        const int slab_tok = xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS"));
+        const int slab_tok = xe2::q4_slab_parse_tokens_env(xe2::env_str("XE_KV_SLAB_TOKENS"));
         if (slab_tok != 32768) inproc_fail("requires XE_KV_SLAB_TOKENS=32768 (got " + std::to_string(slab_tok) + ")");
         if (max_seq != 131072 && max_seq != 262144)
             inproc_fail("requires --max-seq 131072 or 262144 (got " + std::to_string(max_seq) + ")");
         if (prefix_cache_enabled) inproc_fail("requires --no-prefix-cache (in-process handoff prototype)");
         if (no_graph || xe2::env_flag_on("XE_SERVE_PROFILE"))
             inproc_fail("requires graph replay ON (do not pass --no-graph or XE_SERVE_PROFILE=1)");
-        const char* exp_env = std::getenv("XE_KV_SLAB_SNAPSHOT_EXPORT");
-        const char* load_env = std::getenv("XE_KV_SLAB_SNAPSHOT_LOAD");
+        const char* exp_env = xe2::env_str("XE_KV_SLAB_SNAPSHOT_EXPORT");
+        const char* load_env = xe2::env_str("XE_KV_SLAB_SNAPSHOT_LOAD");
         if ((exp_env && *exp_env) || (load_env && *load_env))
             inproc_fail("cannot combine with XE_KV_SLAB_SNAPSHOT_EXPORT/LOAD (two-process snapshot mode)");
         if (suffix_k != 0) inproc_fail("--suffix-draft is not supported");
@@ -18166,14 +18166,14 @@ static int run_main(int argc, char** original_argv) {
             throw std::runtime_error("Fail-closed: XE_KV_SLAB_LIVE_SUFFIX: " + why);
         };
         if (!slab_inprocess_handoff) live_fail("requires XE_KV_SLAB_INPROCESS=1");
-        const int slab_tok = xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS"));
+        const int slab_tok = xe2::q4_slab_parse_tokens_env(xe2::env_str("XE_KV_SLAB_TOKENS"));
         if (slab_tok != 32768) live_fail("requires XE_KV_SLAB_TOKENS=32768 (got " + std::to_string(slab_tok) + ")");
         if (max_seq != 131072 && max_seq != 262144)
             live_fail("requires --max-seq 131072 or 262144 (got " + std::to_string(max_seq) + ")");
         if (prefix_cache_enabled) live_fail("requires --no-prefix-cache");
         if (no_graph || xe2::env_flag_on("XE_SERVE_PROFILE")) live_fail("requires graph replay ON");
-        const char* exp_env = std::getenv("XE_KV_SLAB_SNAPSHOT_EXPORT");
-        const char* load_env = std::getenv("XE_KV_SLAB_SNAPSHOT_LOAD");
+        const char* exp_env = xe2::env_str("XE_KV_SLAB_SNAPSHOT_EXPORT");
+        const char* load_env = xe2::env_str("XE_KV_SLAB_SNAPSHOT_LOAD");
         if ((exp_env && *exp_env) || (load_env && *load_env))
             live_fail("cannot combine with XE_KV_SLAB_SNAPSHOT_EXPORT/LOAD");
     }
@@ -18181,15 +18181,15 @@ static int run_main(int argc, char** original_argv) {
         auto post_fail = [&](const std::string& why) {
             throw std::runtime_error("Fail-closed: XE_KV_SLAB_POST_SNAPSHOT_EXPORT: " + why);
         };
-        const int slab_tok = xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS"));
+        const int slab_tok = xe2::q4_slab_parse_tokens_env(xe2::env_str("XE_KV_SLAB_TOKENS"));
         if (slab_tok != 32768) post_fail("requires XE_KV_SLAB_TOKENS=32768 (got " + std::to_string(slab_tok) + ")");
         if (max_seq != 131072 && max_seq != 262144)
             post_fail("requires --max-seq 131072 or 262144 (got " + std::to_string(max_seq) + ")");
         if (prefix_cache_enabled) post_fail("requires --no-prefix-cache");
-        const char* exp_env = std::getenv("XE_KV_SLAB_SNAPSHOT_EXPORT");
+        const char* exp_env = xe2::env_str("XE_KV_SLAB_SNAPSHOT_EXPORT");
         if (exp_env && *exp_env)
             post_fail("cannot combine with XE_KV_SLAB_SNAPSHOT_EXPORT (baseline prefill export)");
-        const char* load_env = std::getenv("XE_KV_SLAB_SNAPSHOT_LOAD");
+        const char* load_env = xe2::env_str("XE_KV_SLAB_SNAPSHOT_LOAD");
         const bool has_snapshot_load = load_env && *load_env;
         if (!slab_inprocess_handoff && !has_snapshot_load)
             post_fail("requires XE_KV_SLAB_INPROCESS=1 or XE_KV_SLAB_SNAPSHOT_LOAD=<path>");
@@ -18199,8 +18199,8 @@ static int run_main(int argc, char** original_argv) {
     // Prototype 131K snapshot handoff (Q4SL131K v1): baseline prefill process exports a full rank snapshot,
     // slab decode process loads it. Both sides fail closed on unsupported configurations.
     {
-        const char* exp_env = std::getenv("XE_KV_SLAB_SNAPSHOT_EXPORT");
-        const char* load_env = std::getenv("XE_KV_SLAB_SNAPSHOT_LOAD");
+        const char* exp_env = xe2::env_str("XE_KV_SLAB_SNAPSHOT_EXPORT");
+        const char* load_env = xe2::env_str("XE_KV_SLAB_SNAPSHOT_LOAD");
         const std::string exp_path = exp_env ? exp_env : "";
         const std::string load_path = load_env ? load_env : "";
         if (!exp_path.empty() || !load_path.empty()) {
@@ -18223,7 +18223,7 @@ static int run_main(int argc, char** original_argv) {
             if (prefix_cache_enabled) snap_fail("requires --no-prefix-cache (snapshot file carries the prefill state)");
             if (max_seq != 131072 && max_seq != 262144)
                 snap_fail("requires --max-seq 131072 or 262144 (got " + std::to_string(max_seq) + ")");
-            const int slab_tok = xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS"));
+            const int slab_tok = xe2::q4_slab_parse_tokens_env(xe2::env_str("XE_KV_SLAB_TOKENS"));
             if (!exp_path.empty()) {
                 if (slab_tok != 0) snap_fail("EXPORT runs the baseline prefill path and requires XE_KV_SLAB_TOKENS unset");
                 if (serve_mode) snap_fail("EXPORT is a CLI-only prefill/export mode (not --serve)");
