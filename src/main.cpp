@@ -10397,6 +10397,11 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         // Drafts preview those same draws. Rejection sampling remains the default
         // for unseeded requests, which do not require serial stream identity.
         const bool coupled = want_mtp && sp.explicit_seed && sp.temperature > 0.0f;
+        const bool seeded_chain = xe2::nc_seeded_chain(coupled, pipe.tp2(), mtp_k, gpu_topk_eligible,
+                                                       xe2::env_flag_on("XE_NC_EXACT_MTP_DRAFT"));
+        // The confidence gate already shortens weak chains. Avoid a second,
+        // multi-token cooldown after consecutive misses.
+        if (seeded_chain) cfg.mtp_backoff = xe2::Glm5SpecBackoff(5, 0, 0);
         auto verify_rows = [&](const int* drafts, int k, int& out_acc, int& out_bonus, auto&& accept, auto&& bonus) {
             out_acc = 0;
             for (int d = 0; d < k; ++d) {
@@ -10420,19 +10425,20 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                                            std::vector<std::vector<float>>& q_probs) {
                     if (shared_round) return shared_propose(hist, p, out_d, &q_ids, &q_probs);
                     if (turn && !turn->mtp_allowed()) return 0;
-                    // Rejection sampling is exact for any proposal distribution q as long as q is the one drawn from,
-                    // so avoid full-vocab D2H + sync stalls on MTP draft rows whenever the GPU top-K gather is non-empty.
+                    // Seeded verification draws from the target independently of the proposal.
+                    // Unseeded rejection sampling must keep the actual draw from q.
                     const bool exact_mtp_draft = std::getenv("XE_NC_EXACT_MTP_DRAFT") != nullptr &&
                                                  std::string(std::getenv("XE_NC_EXACT_MTP_DRAFT")) == "1";
                     auto sample_tk = [&](const xe2::NemoChonkTopKRow& row, std::vector<int>& ids, std::vector<float>& probs) {
                         if (row.count > 0 && (!exact_mtp_draft || topk_row_is_exact(row))) {
-                            return sampler.sample_topk_with_probs(row.val, row.idx, row.count, sp, ids, probs);
+                            const int draw = sampler.sample_topk_with_probs(row.val, row.idx, row.count, sp, ids, probs);
+                            return seeded_chain && !ids.empty() ? ids.front() : draw;
                         }
                         std::vector<float> full_row;
                         pipe.read_last_logits_row(0, full_row);
                         return sampler.sample_with_probs(full_row.data(), vocab, sp, ids, probs);
                     };
-                    return pipe.mtp_propose_sampled_topk(hist, p, k_req, sample_tk, out_d, q_ids, q_probs);
+                    return pipe.mtp_propose_sampled_topk(hist, p, k_req, sample_tk, out_d, q_ids, q_probs, seeded_chain);
                 };
                 cfg.serial_sample_fast = [&](const std::vector<int32_t>& t, int at) -> int {
                     if (shared_round) {

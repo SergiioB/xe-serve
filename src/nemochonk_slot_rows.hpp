@@ -145,6 +145,21 @@ inline bool nc_slot_step_drafts(size_t writers) {
 
 // Deciding whether to submit a proposal must be independent of the draw
 // from q. Otherwise verification against q uses the wrong proposal law.
+// Only the explicitly seeded TP2 verifier can ignore the proposal law.
+inline bool nc_seeded_chain(bool coupled, bool tp2, int k, bool compact, bool exact_draft) {
+    return coupled && tp2 && k == 3 && compact && !exact_draft;
+}
+
+// Top-K proposals are sorted by descending probability. Extra rows pay off
+// only when the target is likely to follow the entire proposed prefix.
+inline bool nc_extend_seeded_chain(const std::vector<std::vector<float>>& probs) {
+    if (probs.empty() || probs.size() > 2 || probs[0].empty()) return false;
+    const float first = probs[0][0];
+    if (!(first >= 0.75f && first <= 1.f)) return false;
+    if (probs.size() == 1) return true;
+    return !probs[1].empty() && probs[1][0] <= 1.f && first * probs[1][0] >= 0.85f;
+}
+
 inline bool nc_confident_proposal(const std::vector<float>& probs, float threshold) {
     return !probs.empty() && *std::max_element(probs.begin(), probs.end()) >= threshold;
 }

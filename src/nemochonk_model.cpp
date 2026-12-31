@@ -11683,7 +11683,7 @@ int NemoChonkPipeline::mtp_propose_sampled_topk(const std::vector<int32_t>& hist
                                                 const NemoChonkModel::MtpTopKSampleFn& sample_fn,
                                                 std::vector<int32_t>& out_drafts,
                                                 std::vector<std::vector<int>>& out_q_ids,
-                                                std::vector<std::vector<float>>& out_q_probs) {
+                                                std::vector<std::vector<float>>& out_q_probs, bool seeded_chain) {
     if (!has_mtp() || k <= 0 || pos <= 0) return 0;
     if (ep_mode_ || tp_mode_) {
         tp_reserve_slot(active_slot_, pos + k);  // MTP KV of the drafts lives in the slot memory too
@@ -11728,6 +11728,7 @@ int NemoChonkPipeline::mtp_propose_sampled_topk(const std::vector<int32_t>& hist
             out_q_probs.push_back(std::move(q_probs));
             cur_tok = draft_tok;
             ++produced;
+            if (seeded_chain && step + 1 < k_clamped && !nc_extend_seeded_chain(out_q_probs)) break;
             if (conf_base > 0.0f && step + 1 < k_clamped) {
                 const float cont_thr = std::min(0.95f, conf_base + 0.15f + 0.15f * (float)step);
                 if (p_draft < cont_thr) break;

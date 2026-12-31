@@ -329,6 +329,21 @@ static void test_chunks() {
 // A token-conditioned gate would yield 60/40 here even though p is uniform.
 // Draw from q=(0.8, 0.2) with the actual sampler and verify against p=(0.5, 0.5).
 static void test_sampled_proposal_gate() {
+    CHECK(nc_seeded_chain(true, true, 3, true, false));
+    CHECK(!nc_seeded_chain(false, true, 3, true, false));
+    CHECK(!nc_seeded_chain(true, false, 3, true, false));
+    CHECK(!nc_seeded_chain(true, true, 2, true, false));
+    CHECK(!nc_seeded_chain(true, true, 3, false, false));
+    CHECK(!nc_seeded_chain(true, true, 3, true, true));
+    CHECK(!nc_extend_seeded_chain({}));
+    CHECK(!nc_extend_seeded_chain({{}}));
+    CHECK(!nc_extend_seeded_chain({{.74f, .26f}}));
+    CHECK(nc_extend_seeded_chain({{.75f, .25f}}));
+    CHECK(!nc_extend_seeded_chain({{.9f}, {.9f}}));
+    CHECK(nc_extend_seeded_chain({{1.f}, {.85f}}));
+    CHECK(!nc_extend_seeded_chain({{1.f}, {}}));
+    CHECK(!nc_extend_seeded_chain({{1.f}, {1.f}, {1.f}}));
+
     CHECK(nc_confident_proposal({0.8f, 0.2f}, 0.5f));
     CHECK(nc_confident_proposal({0.2f, 0.8f}, 0.5f));
     CHECK(nc_confident_proposal({0.5f, 0.5f}, 0.5f));
