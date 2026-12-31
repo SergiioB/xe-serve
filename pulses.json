@@ -10,7 +10,7 @@
       "branch": "feat/qwen4-strict-fast-suffix",
       "pr": 440,
       "url": "https://github.com/SergiioB/xe-serve/pull/440",
-      "sha": "de36f9c3e0e09c96cdea0849b6f3e5aa060e8257",
+      "sha": "69929bbd563166276ac0cf88848b0679fd78b7c1",
       "areas": [
         "kernels/build_all.sh",
         "kernels/dg2_dpas.h",
@@ -28,8 +28,8 @@
       "commits": 0,
       "note": "PR #440 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T13:17:26Z",
-      "expires_at": "2026-12-31T13:19:26Z"
+      "updated_at": "2026-12-31T13:26:53Z",
+      "expires_at": "2026-12-31T13:28:53Z"
     }
   ]
 }
