@@ -387,15 +387,17 @@ TARGETS = [
      36, True, None),
     # Optional KroQ / XeFITQ v4.1 GPU-driven grouped MoE kernels (256-GRF M=128 + M=64 g128 + W10B M192 g128 + bucketed XMX)
     # (kernels/xefitq_v4_moe.cl): 256-GRF, 0-spill gated on bmg_g21 & bmg_g31.
-    # 68 = 59 + 5 (grp_xmx_m32_g128_{k4,k3,k3p5,k5,generic}) + 4 (pre_m64_g128_{t512,t256}{,_silu}_generic).
+    # 75 = 66 + 5 (grp_xmx_m32_g128_{k4,k3,k3p5,k5,generic}) + 4 (pre_m64_g128_{t512,t256}{,_silu}_generic).
+    # 83 = 75 + 4 (Exact-FP16 bucket_rot_f16, bucket_rot_f16_gu, bucket_silu_rot_f16, grp_xmx_f16_m32_generic) + 4 (pre_m128_g128_{t512,t256}{,_silu}_generic).
     ("xefitq_v4_moe", "xefitq_v4_moe.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     75, True, None),
+     83, True, None),
     # Optional 128-GRF companion for decode / small-batch / bucket-actq (row + g128 + tile_g128) / fused-actq kernels in kernels/xefitq_v4_moe.cl (2x thread occupancy).
     # 37 = 32 + 5 (Phase B3 Crown: grp_xmx_m32_g128_{k4,k3,k3p5,k5,generic}).
+    # 41 = 37 + 4 (Exact-FP16 bucket_rot_f16, bucket_rot_f16_gu, bucket_silu_rot_f16, grp_xmx_f16_m32_generic).
     ("xefitq_v4_moe_decode128", "xefitq_v4_moe.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DXF_MOE_DECODE128_ONLY",
-     37, True, None),
+     41, True, None),
     # Optional MiniCPM-o 5.5 kernels (device-indexed INT4 g128 & BF16 MoE, 32M x 64N XMX worklist prefill,
     # multimodal scatter, MiniCPM-V 4.7 ViT, Whisper audio, and 20L Llama Talker): 0-spill gated on bmg_g21 & bmg_g31.
     # 47 = 49 - 2 dead kernels (mcpo_gelu_tanh_bf16, mcpo_gelu_exact_bf16); decode128 prunes 5 prefill-only kernels (14 -> 7).

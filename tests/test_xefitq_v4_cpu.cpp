@@ -3124,6 +3124,281 @@ void test_crown22_moe_vnni_unpack_shift_parity() {
     check(ok_k2p5, "Crown v2.2 xm_unpack_k2p5_vnni shift parity (n16=40, 16 random tiles)");
 }
 
+// Wave 10A: KroQ v4 independent per-projection (gate, up, down) bpw_n16 & zeroslm_3600 MoE slabs + dev meta.
+void test_wave10a_per_proj_moe_slab_and_exact_fp16_meta() {
+    constexpr uint32_t H = 256u, I = 256u;
+    constexpr uint32_t tiles = (H * I) / 256u; // 256 tiles per proj
+    struct Spec { uint32_t ng, nu, nd; bool zg, zu, zd; };
+    const Spec specs[4] = {
+        {48u, 48u, 64u, true,  true,  true },
+        {56u, 56u, 72u, true,  true,  false},
+        {40u, 48u, 80u, true,  true,  false},
+        {64u, 64u, 72u, true,  true,  false},
+    };
+    std::vector<XeFitqMoeExpertProjSizes> psizes(4);
+    for (size_t e = 0; e < 4; ++e) {
+        psizes[e] = {
+            uint64_t(tiles) * 2ULL * specs[e].ng,
+            uint64_t(tiles) * 2ULL * specs[e].nu,
+            uint64_t(tiles) * 2ULL * specs[e].nd,
+        };
+    }
+    const auto lay = build_variable_odirect_slab_per_proj(psizes, 0u);
+    check(lay.variable_bucket_slab && lay.num_experts == 4u && lay.kernel_expert_stride_bytes() == 0ULL,
+          "KroQ v4 variable per-proj slab sets variable_bucket_slab & kernel_expert_stride==0");
+    std::vector<uint8_t> slab(static_cast<size_t>(lay.total_slab_bytes()), 0xCCu);
+    XeFitqMoeExpertShape base_shape{H, I, 64u, false, true, 3u};
+    XeFitqMoeMetaArena arena;
+    arena.init(base_shape, 4u);
+
+    std::vector<uint16_t> suh_gu(H, xefitq_v4_f32_to_fp16_rne(1.0f));
+    std::vector<uint16_t> suh_dn(I, xefitq_v4_f32_to_fp16_rne(1.0f));
+    std::vector<uint16_t> svh_gu(I, xefitq_v4_f32_to_fp16_rne(1.0f));
+    std::vector<uint16_t> svh_dn(H, xefitq_v4_f32_to_fp16_rne(1.0f));
+    std::vector<float> x_gu(H, 0.25f), work_gu(H, 0.0f), y_gu(I, 0.0f);
+    std::vector<float> x_dn(I, 0.25f), work_dn(I, 0.0f), y_dn(H, 0.0f);
+
+    for (uint32_t e = 0; e < 4u; ++e) {
+        check((lay.expert_slab_offset(e) % 4096ULL) == 0ULL, "KroQ v4 per-proj slot offset 4 KiB aligned");
+        check((lay.expert_slot_stride(e) % 4096ULL) == 0ULL, "KroQ v4 per-proj slot stride 4 KiB aligned");
+        check(lay.expert_proj_rel_offset(e, XeFitqMoeProj::GateOrW1) == 0ULL, "gate rel offset == 0");
+        check(lay.expert_proj_rel_offset(e, XeFitqMoeProj::Up) == psizes[e].gate_bytes, "up rel offset == gate_bytes");
+        check(lay.expert_proj_rel_offset(e, XeFitqMoeProj::DownOrW2) == psizes[e].gate_bytes + psizes[e].up_bytes,
+              "down rel offset == gate_bytes + up_bytes");
+        check(lay.expert_proj_abs_offset(e, XeFitqMoeProj::DownOrW2) ==
+              lay.expert_slab_offset(e) + psizes[e].gate_bytes + psizes[e].up_bytes, "down abs offset exact");
+
+        std::vector<uint8_t> pg, pu, pd;
+        fill_kroq_payload(pg, I, H, specs[e].ng, 0x1000ULL + e * 3u + 0u);
+        fill_kroq_payload(pu, I, H, specs[e].nu, 0x1000ULL + e * 3u + 1u);
+        fill_kroq_payload(pd, H, I, specs[e].nd, 0x1000ULL + e * 3u + 2u);
+        uint8_t* slot = xefitq_moe_expert_slot_ptr(std::span<uint8_t>(slab), lay, e);
+        pack_xefitq_moe_expert_payload_at(lay, e, pg, pu, pd,
+            std::span<uint8_t>(slot, static_cast<size_t>(lay.expert_slot_stride(e))));
+
+        auto make_hdr = [](uint32_t n, uint32_t k, uint32_t n16, bool z3600) {
+            XeFitqV4Header h = make_parsed_kroq_header(n, k, n16, /*fp16_suh=*/true);
+            if (!z3600) h.flags &= ~kXeFitqV4FlagZeroSlm3600V1;
+            return h;
+        };
+        const auto hg = make_hdr(I, H, specs[e].ng, specs[e].zg);
+        const auto hu = make_hdr(I, H, specs[e].nu, specs[e].zu);
+        const auto hd = make_hdr(H, I, specs[e].nd, specs[e].zd);
+        arena.set_expert_meta(e, hg, hu, hd,
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(suh_gu.data()), suh_gu.size() * 2u),
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(suh_dn.data()), suh_dn.size() * 2u),
+            svh_gu, svh_gu, svh_dn);
+        const auto& em = arena.expert(e);
+        check(em.proj_hdr(XeFitqMoeProj::GateOrW1).n16 == specs[e].ng &&
+              em.proj_hdr(XeFitqMoeProj::Up).n16 == specs[e].nu &&
+              em.proj_hdr(XeFitqMoeProj::DownOrW2).n16 == specs[e].nd,
+              "XeFitqMoeExpertMeta::proj_hdr returns per-projection n16");
+        check(em.has_mixed_proj_n16(), "KroQ v4 heterogeneous expert reports has_mixed_proj_n16()");
+        check(em.any_proj_exact_fp16() == (!specs[e].zg || !specs[e].zu || !specs[e].zd),
+              "XeFitqMoeExpertMeta::any_proj_exact_fp16 matches per-projection zeroslm_3600");
+
+        const auto dm = make_xefitq_v4_moe_dev_meta(
+            lay.expert_proj_abs_offset(e, XeFitqMoeProj::GateOrW1),
+            lay.expert_proj_abs_offset(e, XeFitqMoeProj::Up),
+            lay.expert_proj_abs_offset(e, XeFitqMoeProj::DownOrW2),
+            hg, hu, hd,
+            XeFitqV4HMode::H128, XeFitqV4HMode::H128, 2u, 1.0f,
+            XeFitqV4HMode::H128, XeFitqV4HMode::H128, 2u, 1.0f,
+            XeFitqV4HMode::H128, XeFitqV4HMode::H128, 2u, 1.0f, true);
+        check(dm.gate_n16 == specs[e].ng && dm.up_n16 == specs[e].nu && dm.down_n16 == specs[e].nd,
+              "dev_meta carries independent gate/up/down n16");
+        check(((dm.gate_flags & kXeFitqMoeFlagExactFp16) != 0u) == !specs[e].zg &&
+              ((dm.up_flags   & kXeFitqMoeFlagExactFp16) != 0u) == !specs[e].zu &&
+              ((dm.down_flags & kXeFitqMoeFlagExactFp16) != 0u) == !specs[e].zd,
+              "dev_meta packs kXeFitqMoeFlagExactFp16 per projection from zeroslm_3600");
+
+        const auto sp_g = xefitq_moe_proj_payload(slab, lay, e, XeFitqMoeProj::GateOrW1);
+        const auto sp_d = xefitq_moe_proj_payload(slab, lay, e, XeFitqMoeProj::DownOrW2);
+        check(sp_g.size() == pg.size() && std::memcmp(sp_g.data(), pg.data(), pg.size()) == 0,
+              "xefitq_moe_proj_payload retrieves exact gate payload on variable per-proj slab");
+        check(sp_d.size() == pd.size() && std::memcmp(sp_d.data(), pd.data(), pd.size()) == 0,
+              "xefitq_moe_proj_payload retrieves exact down payload on variable per-proj slab");
+        check(xefitq_moe_dequant_packed_proj_matvec_f32(
+                  sp_g, hg, x_gu, work_gu, {}, suh_gu, XeFitqV4HMode::H128, XeFitqV4HMode::H128,
+                  svh_gu, {}, I, 1.0f, hg.zeroslm_3600(), y_gu),
+              "variable per-proj gate CPU matvec succeeds");
+        check(xefitq_moe_dequant_packed_proj_matvec_f32(
+                  sp_d, hd, x_dn, work_dn, {}, suh_dn, XeFitqV4HMode::H128, XeFitqV4HMode::H128,
+                  svh_dn, {}, H, 1.0f, hd.zeroslm_3600(), y_dn),
+              "variable per-proj down CPU matvec succeeds (including exact FP16 zeroslm_3600=0)");
+    }
+
+    // Fail-closed checks
+    check(throws_any([&] {
+              XeFitqMoeExpertProjSizes bad{0u, 4096u, 4096u};
+              (void)build_variable_odirect_slab_per_proj(std::span<const XeFitqMoeExpertProjSizes>(&bad, 1), 0u);
+          }),
+          "build_variable_odirect_slab_per_proj rejects gate_bytes==0");
+    check(throws_any([&] { (void)build_variable_odirect_slab_per_proj(psizes, 128u); }),
+          "build_variable_odirect_slab_per_proj rejects unaligned file_base_offset");
+    check(throws_any([&] {
+              std::vector<uint8_t> wrong(16u, 0u);
+              uint8_t* slot = xefitq_moe_expert_slot_ptr(std::span<uint8_t>(slab), lay, 0u);
+              pack_xefitq_moe_expert_payload_at(lay, 0u, wrong, wrong, wrong,
+                  std::span<uint8_t>(slot, static_cast<size_t>(lay.expert_slot_stride(0u))));
+          }),
+          "pack_xefitq_moe_expert_payload_at fails closed on mismatched payload sizes");
+}
+
+// Wave 10A + Wave 9A Pre-PR #9: bit-exact parity of K=4.5 (n16=72) & even_fast MoE unpackers
+// AND INT8 (zeroslm_3600=1) xb_unpack_even_gt48_vnni src10..src15 hi64/lo64 selection across all even n16 in [50..96].
+void test_wave10a_k4p5_even_fast_and_int8_even_gt48_parity() {
+    auto rotl16 = [](uint32_t v) -> uint32_t { return (v << 16) | (v >> 16); };
+    auto ref_extract_16 = [&](const std::vector<uint32_t>& tw32, uint32_t n16, uint32_t m16, uint32_t lane) {
+        const uint32_t total_bits = n16 * 16u;
+        const uint32_t ka = n16 >> 4;
+        const auto* tw16 = reinterpret_cast<const uint16_t*>(tw32.data());
+        std::array<uint16_t, 16> out{};
+        uint32_t eb = lane * n16;
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            eb += ka + ((m16 >> j) & 1u);
+            out[j] = cpu_extract_u16_endbit(tw16, eb, total_bits, n16);
+        }
+        return out;
+    };
+    uint64_t rng = 0x10A9A000CAFEBABEULL;
+    auto next_u32 = [&]() -> uint32_t {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<uint32_t>(rng >> 32);
+    };
+
+    // 1. K=4.5 (n16=72, mask16=0xAAAA) zero-wrap 3-load unpacker
+    bool ok_k4p5 = true;
+    for (int trial = 0; trial < 16; ++trial) {
+        std::vector<uint32_t> tw(36);
+        for (auto& v : tw) v = next_u32();
+        std::array<uint32_t, 16> v0a{}, v1a{}, m2a{};
+        for (uint32_t l = 0; l < 16; ++l) {
+            const uint32_t sb = l * 72u, u0 = sb >> 5, boff = sb & 31u, rsh = (32u - boff) & 31u;
+            const uint32_t nz = boff ? 0xFFFFFFFFu : 0u;
+            const uint32_t a0 = rotl16(tw[u0]), a1 = rotl16(tw[u0 + 1u]), a2 = rotl16(tw[u0 + 2u]);
+            v0a[l] = (a0 << boff) | ((a1 >> rsh) & nz);
+            v1a[l] = (a1 << boff) | ((a2 >> rsh) & nz);
+            const uint32_t v2 = a2 << boff;
+            m2a[l] = (v1a[l] << 16) | (v2 >> 16);
+        }
+        for (uint32_t l = 0; l < 16; ++l) {
+            const uint32_t prev16 = m2a[(l + 15u) & 15u] >> 8;
+            const uint32_t m0 = (prev16 << 16) | (v0a[l] >> 16);
+            const uint32_t m1 = (v0a[l] << 16) | (v1a[l] >> 16);
+            const std::array<uint16_t, 16> got = {
+                (uint16_t)(m0 >> 12), (uint16_t)(m0 >>  7), (uint16_t)(m0 >>  3), (uint16_t)(v0a[l] >> 14),
+                (uint16_t)(v0a[l] >> 10), (uint16_t)(v0a[l] >> 5), (uint16_t)(v0a[l] >> 1), (uint16_t)(m1 >> 12),
+                (uint16_t)(m1 >>  8), (uint16_t)(m1 >>  3), (uint16_t)(v1a[l] >> 15), (uint16_t)(v1a[l] >> 10),
+                (uint16_t)(v1a[l] >>  6), (uint16_t)(v1a[l] >> 1), (uint16_t)(m2a[l] >> 13), (uint16_t)(m2a[l] >> 8)
+            };
+            if (got != ref_extract_16(tw, 72u, 0xAAAAu, l)) ok_k4p5 = false;
+        }
+    }
+    check(ok_k4p5, "Wave 10A xm_unpack_k4p5_vnni/f16 shift parity (n16=72, 16 random tiles)");
+
+    // 2. xm_unpack_even_fast_vnni across ALL even n16 in [12..96] (canonical + skewed masks)
+    bool ok_even_fast = true;
+    for (uint32_t n16 = 12u; n16 <= 96u; n16 += 2u) {
+        const uint32_t n32 = n16 >> 1, ka = n16 >> 4, p = n16 & 15u;
+        const uint32_t masks[2] = { cpu_bresenham_mask16(p), (p == 0u) ? 0u : ((1u << p) - 1u) };
+        std::vector<uint32_t> tw(n32);
+        for (auto& v : tw) v = next_u32();
+        auto wrap = [&](uint32_t i) { return (i >= n32) ? (i - n32) : i; };
+        for (uint32_t m16 : masks) {
+            uint32_t sh[4] = {0, 0, 0, 0}, lo_m = 0u, pos = 0u;
+            const uint32_t hi_base = (n16 > 80u) ? 96u : 80u;
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                pos += ka + ((m16 >> j) & 1u);
+                uint32_t s = 0u;
+                if (pos <= 48u) { s = 48u - pos; lo_m |= (1u << j); }
+                else { s = hi_base - pos; }
+                sh[j >> 2] |= (s << ((j & 3u) << 3));
+            }
+            for (uint32_t l = 0; l < 16u; ++l) {
+                const uint32_t end_b = l * n16;
+                const uint32_t sb = (end_b < 16u) ? (n16 * 16u + end_b - 16u) : (end_b - 16u);
+                const uint32_t u0 = sb >> 5, u1 = wrap(u0 + 1u), u2 = wrap(u1 + 1u), u3 = wrap(u2 + 1u), u4 = wrap(u3 + 1u);
+                const uint32_t boff = sb & 31u, rsh = (32u - boff) & 31u, nz = boff ? 0xFFFFFFFFu : 0u;
+                const uint32_t a0 = rotl16(tw[u0]), a1 = rotl16(tw[u1]), a2 = rotl16(tw[u2]);
+                const uint32_t a3 = (n16 > 48u) ? rotl16(tw[u3]) : 0u;
+                const uint32_t a4 = (n16 > 80u) ? rotl16(tw[u4]) : 0u;
+                const uint32_t d0 = (a0 << boff) | ((a1 >> rsh) & nz);
+                const uint32_t d1 = (a1 << boff) | ((a2 >> rsh) & nz);
+                const uint32_t d2 = (n16 > 48u) ? ((a2 << boff) | ((a3 >> rsh) & nz)) : 0u;
+                const uint32_t d3 = (n16 > 80u) ? ((a3 << boff) | ((a4 >> rsh) & nz)) : 0u;
+                const uint64_t w_lo = (uint64_t(d0) << 32) | uint64_t(d1);
+                const uint64_t w_hi = (n16 > 80u)
+                    ? ((uint64_t(d1 & 0xFFFFu) << 48) | (uint64_t(d2) << 16) | uint64_t(d3 >> 16))
+                    : ((uint64_t(d1) << 32) | uint64_t(d2));
+                std::array<uint16_t, 16> got{};
+                for (uint32_t j = 0u; j < 16u; ++j) {
+                    const uint64_t src = ((lo_m >> j) & 1u) ? w_lo : w_hi;
+                    got[j] = static_cast<uint16_t>(src >> ((sh[j >> 2] >> ((j & 3u) << 3)) & 0x3Fu));
+                }
+                if (got != ref_extract_16(tw, n16, m16, l)) ok_even_fast = false;
+            }
+        }
+    }
+    check(ok_even_fast, "Wave 10A xm_unpack_even_fast_vnni/f16 parity across ALL even n16 in [12..96]");
+
+    // 3. Wave 9A Pre-PR #9: INT8 (zeroslm_3600=1) xb_unpack_even_gt48_vnni parity across ALL even n16 in [50..94]
+    //    (verifies src10..src15 hi64/lo64 selection bug fix on both raw 16-bit states AND 0x3600 INT8 codes).
+    bool ok_int8_even_gt48 = true;
+    for (uint32_t n16 = 50u; n16 <= 94u; n16 += 2u) {
+        const uint32_t n32 = n16 >> 1, ka = n16 >> 4, p = n16 & 15u;
+        const uint32_t masks[2] = { cpu_bresenham_mask16(p), (p == 0u) ? 0u : ((1u << p) - 1u) };
+        std::vector<uint32_t> tw(n32);
+        for (auto& v : tw) v = next_u32();
+        const uint32_t gt64 = (n16 > 64u) ? 1u : 0u;
+        const uint32_t gt80 = (n16 > 80u) ? 1u : 0u;
+        const uint32_t need4 = (n16 > 68u && n16 != 72u && n16 != 80u && n16 != 96u) ? 1u : 0u;
+        const uint32_t tsh = gt64 ? (96u - n16) : (64u - n16);
+        for (uint32_t m16 : masks) {
+            uint32_t sh[4] = {0, 0, 0, 0}, hi_m = 0u, pos = 0u;
+            const uint32_t lb = gt80 ? 96u : 80u;
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                pos += ka + ((m16 >> j) & 1u);
+                const uint32_t s = (pos <= 48u) ? (48u - pos) : (lb - pos);
+                if (pos <= 48u) hi_m |= (1u << j);
+                sh[j >> 2] |= (s << ((j & 3u) << 3));
+            }
+            std::array<uint32_t, 16> d0a{}, d1a{}, d2a{}, tail16{};
+            for (uint32_t l = 0; l < 16u; ++l) {
+                const uint32_t sb = l * n16, u0 = sb >> 5;
+                const uint32_t u1 = std::min(u0 + 1u, n32 - 1u);
+                const uint32_t u2 = std::min(u0 + 2u, n32 - 1u);
+                const uint32_t u3 = std::min(u0 + 3u, n32 - 1u);
+                const uint32_t boff = sb & 31u, rsh = (32u - boff) & 31u, nz = boff ? 0xFFFFFFFFu : 0u;
+                const uint32_t a0 = rotl16(tw[u0]), a1 = rotl16(tw[u1]), a2 = rotl16(tw[u2]);
+                const uint32_t a3 = need4 ? rotl16(tw[u3]) : 0u;
+                d0a[l] = (a0 << boff) | ((a1 >> rsh) & nz);
+                d1a[l] = (a1 << boff) | ((a2 >> rsh) & nz);
+                d2a[l] = gt64 ? ((a2 << boff) | ((a3 >> rsh) & nz)) : 0u;
+                const uint64_t tpair = gt64 ? ((uint64_t(d1a[l]) << 32) | uint64_t(d2a[l]))
+                                            : ((uint64_t(d0a[l]) << 32) | uint64_t(d1a[l]));
+                tail16[l] = static_cast<uint32_t>(tpair >> tsh) & 0xFFFFu;
+            }
+            for (uint32_t l = 0; l < 16u; ++l) {
+                const uint32_t prev16 = tail16[(l + 15u) & 15u];
+                const uint64_t hi64 = (uint64_t(prev16) << 48) | (uint64_t(d0a[l]) << 16) | uint64_t(d1a[l] >> 16);
+                const uint64_t lo64 = gt80
+                    ? ((uint64_t(d1a[l]) << 32) | uint64_t(d2a[l]))
+                    : ((uint64_t(d0a[l]) << 48) | (uint64_t(d1a[l]) << 16) | uint64_t(d2a[l] >> 16));
+                const auto ref = ref_extract_16(tw, n16, m16, l);
+                for (uint32_t j = 0u; j < 16u; ++j) {
+                    const uint64_t src = (j < 8u || ((hi_m >> j) & 1u)) ? hi64 : lo64;
+                    const uint16_t got_s = static_cast<uint16_t>(src >> ((sh[j >> 2] >> ((j & 3u) << 3)) & 0x3Fu));
+                    const int8_t got_i8 = xefitq_v4_eval_3600_i8(got_s, 16);
+                    const int8_t ref_i8 = xefitq_v4_eval_3600_i8(ref[j], 16);
+                    if (got_s != ref[j] || got_i8 != ref_i8) ok_int8_even_gt48 = false;
+                }
+            }
+        }
+    }
+    check(ok_int8_even_gt48, "Wave 9A Pre-PR #9: INT8 (zeroslm_3600=1) xb_unpack_even_gt48_vnni src10..15 parity across even n16 in [50..94]");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3154,6 +3429,8 @@ int main(int argc, char** argv) {
     test_phase_b1_sub1bpw_and_variable_4bucket_slab();
     test_wave4c2_zipf_lmhead_turbo_m1_and_m16();
     test_crown22_moe_vnni_unpack_shift_parity();
+    test_wave10a_per_proj_moe_slab_and_exact_fp16_meta();
+    test_wave10a_k4p5_even_fast_and_int8_even_gt48_parity();
 
     if (g_fails != 0) {
         std::fprintf(stderr, "test_xefitq_v4_cpu: %d failure(s)\n", g_fails);

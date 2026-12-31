@@ -215,6 +215,7 @@ struct XeFitqV4Kernels {
     ze_kernel_handle_t k_moe_atomic_finish_sh = nullptr, k_moe_silu_mul_actq = nullptr;
     ze_kernel_handle_t k_moe_gdn_norm_sig_actq = nullptr, k_moe_attn_gate_mul_actq = nullptr;
     ze_kernel_handle_t k_moe_actq_pair = nullptr, k_moe_actq_triple = nullptr;
+    ze_kernel_handle_t k_moe_bucket_rot_f16 = nullptr, k_moe_bucket_rot_f16_gu = nullptr, k_moe_bucket_silu_rot_f16 = nullptr, k_moe_grp_xmx_f16_m32_generic = nullptr;
 
     int xe_cores = 16;
     bool loaded = false;
@@ -244,6 +245,7 @@ struct XeFitqV4Kernels {
                                           : (I == 256 && k_moe_verify_m16_gusu_t256_k3 != nullptr);
         return false;
     }
+    bool has_moe_grp_xmx_f16() const noexcept { return k_moe_bucket_rot_f16 && k_moe_bucket_rot_f16_gu && k_moe_bucket_silu_rot_f16 && k_moe_grp_xmx_f16_m32_generic; }
     bool has_moe_batch_helpers() const noexcept { return k_moe_repack_silu_mul && k_moe_scatter_rows; }
     bool has_moe_bucket_xmx() const noexcept { return k_moe_bucket_actq_s8 && k_moe_bucket_silu_actq_s8 && k_moe_bucket_xmx_m32_k4 && k_moe_bucket_xmx_m32_generic; }
     bool has_moe_grp_xmx_m32(int eff_k) const noexcept {
@@ -443,6 +445,10 @@ struct XeFitqV4Kernels {
             k_moe_attn_gate_mul_actq = gk(m128, "xefitq_v4_moe_attn_gate_mul_actq_s8");
             k_moe_actq_pair = gk(m128, "xefitq_v4_moe_actq_pair_s8");
             k_moe_actq_triple = gk(m128, "xefitq_v4_moe_actq_triple_s8");
+            k_moe_bucket_rot_f16 = gk(m128, "xefitq_v4_moe_bucket_rot_f16");
+            k_moe_bucket_rot_f16_gu = gk(m128, "xefitq_v4_moe_bucket_rot_f16_gu");
+            k_moe_bucket_silu_rot_f16 = gk(m128, "xefitq_v4_moe_bucket_silu_rot_f16");
+            k_moe_grp_xmx_f16_m32_generic = gk(m128, "xefitq_v4_moe_grp_xmx_f16_m32_generic");
         } catch (...) {
             mod_moe = mod_moe_128 = nullptr;
             k_moe_grouped_m1_gateup_silu = k_moe_grouped_m1_down = k_moe_repack_silu_mul = k_moe_scatter_rows = nullptr;
@@ -464,6 +470,7 @@ struct XeFitqV4Kernels {
             k_moe_pre_m128_t256_down_atomic_k4 = k_moe_pre_m128_t256_down_atomic_k3 = nullptr;
             k_moe_atomic_finish_sh = k_moe_silu_mul_actq = k_moe_gdn_norm_sig_actq = nullptr;
             k_moe_attn_gate_mul_actq = k_moe_actq_pair = k_moe_actq_triple = nullptr;
+            k_moe_bucket_rot_f16 = k_moe_bucket_rot_f16_gu = k_moe_bucket_silu_rot_f16 = k_moe_grp_xmx_f16_m32_generic = nullptr;
         }
 
         loaded = (k_dec_m1_generic != nullptr && k_h128_epilogue != nullptr &&

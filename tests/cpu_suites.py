@@ -225,6 +225,7 @@ SUITES = [
         opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"],
         flags=CPU_ONLY + PTHREAD + ["-ffp-contract=off"]),
     py("test_kroq_ocl_abi_cpu"),
+    py("test_kroq_v4_abi_check"),
     cpp("test_propose_finish_pool_cpu", opt=["-O1", "-g", "-fsanitize=thread"], flags=PTHREAD),
     # Needs the tokenizer and structured-output sources.
     cpp("test_agentic_turbo_cpu", srcs=TOK + STRUCT),
