@@ -2,6 +2,31 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "pr:529",
+      "source": "pr",
+      "agent": "@wronglebowsk",
+      "author": "wronglebowsk",
+      "topic": "fix(igpu): fix quickstart/policy/doctor laptop profiles and add Arc 140V receipts",
+      "branch": "fix/igpu-doctor-quickstart-guide",
+      "pr": 529,
+      "url": "https://github.com/SergiioB/xe-serve/pull/529",
+      "sha": "ed51b9ac45e9c9cbe4872dfb1bfde43c9a0cdce8",
+      "areas": [
+        "src/hardware_doctor.hpp",
+        "src/hardware_recommend.hpp",
+        "src/quickstart_advisor.hpp",
+        "tests/test_auto_profile_cpu.cpp",
+        "tests/test_hardware_doctor_cpu.cpp",
+        "tests/test_quickstart_and_mem_summary_cpu.cpp",
+        "docs/LAPTOP-IGPU-GUIDE.md"
+      ],
+      "commits": 0,
+      "note": "PR #529 synchronize",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-31T08:55:03Z",
+      "expires_at": "2026-12-31T08:57:03Z"
+    },
+    {
       "key": "branch:main",
       "source": "commit",
       "agent": "@SergiioB",
