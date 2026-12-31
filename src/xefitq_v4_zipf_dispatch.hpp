@@ -159,11 +159,11 @@ inline void xefitq_v4_launch_zipf_lmhead_batched(
                 default: break;
             }
             if (bk != nullptr) {
-                l0.launch(bk, gx_m16, 1u, 1u, 64u, 1u, 1u,
+                l0.launch(bk, gx_m16, 1u, 1u, 128u, 1u, 1u,
                           x_blk, tp, d_row_scale, d_suh_bit1, d_inv_perm, lg_blk,
                           row0, rows, rm, vocab_stride, k_in, k_pad, z_flags);
             } else if (kind == XeFitqZipfLmhKernelKind::GenEvenM16 && k.k_zipf_lmh_gen_even_m16 != nullptr) {
-                l0.launch(k.k_zipf_lmh_gen_even_m16, gx_m16, 1u, 1u, 64u, 1u, 1u,
+                l0.launch(k.k_zipf_lmh_gen_even_m16, gx_m16, 1u, 1u, 128u, 1u, 1u,
                           x_blk, tp, d_row_scale, d_suh_bit1, d_inv_perm, lg_blk,
                           row0, rows, rm, vocab_stride, k_in, k_pad, n16, z_flags);
             } else {

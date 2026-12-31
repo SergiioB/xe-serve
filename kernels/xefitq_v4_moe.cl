@@ -748,6 +748,110 @@ inline void xm_accum_kblk_even(
                 a1 = fma(xm_cubic02_f32_from_s16((ushort)(m0 >>  0)), xh.w, a1);
             }
         }
+    } else if (total_u16 == 40u && mask16 == 0xAAAAu) {
+        // Crown v2.3: K=2.5 (n16=40, 20 u32/tile) 1-ahead pipelined direct L1 + constant shifts
+        const size_t tk_stride = (size_t)tiles_n * 20u;
+        __global const uint *tw = (__global const uint *)w_base +
+                                  ((size_t)tk0 * (size_t)tiles_n + (size_t)tn) * 20u;
+        const uint end_b = (uint)lane * 40u;
+        const uint sb = (end_b < 16u) ? (640u + end_b - 16u) : (end_b - 16u);
+        const uint u0_i = sb >> 5;
+        const uint u1_i = select(u0_i + 1u, 0u, u0_i + 1u == 20u);
+        const uint u2_i = select(u1_i + 1u, 0u, u1_i + 1u == 20u);
+        const uint boff = sb & 31u;
+        const uint rsh  = (32u - boff) & 31u;
+        const uint nz_m = (uint)(-(int)(boff != 0u));
+        if (p_lim > 0) {
+            uint r0 = tw[u0_i];
+            uint r1 = tw[u1_i];
+            uint r2 = tw[u2_i];
+            tw += tk_stride;
+            __attribute__((opencl_unroll_hint(1)))
+            for (int p = 0; p < p_lim; ++p) {
+                uint r0_nxt = r0, r1_nxt = r1, r2_nxt = r2;
+                if (p + 1 < p_lim) {
+                    r0_nxt = tw[u0_i];
+                    r1_nxt = tw[u1_i];
+                    r2_nxt = tw[u2_i];
+                    tw += tk_stride;
+                }
+                const uint x0 = rotate(r0, 16u);
+                const uint x1 = rotate(r1, 16u);
+                const uint x2 = rotate(r2, 16u);
+                r0 = r0_nxt; r1 = r1_nxt; r2 = r2_nxt;
+                const uint w0 = (x0 << boff) | ((x1 >> rsh) & nz_m);
+                const uint w1 = (x1 << boff) | ((x2 >> rsh) & nz_m);
+                __local const half *xp = xp_blk + (p << 4);
+                const float4 xl = convert_float4(vload4(0, xp));
+                const float4 xh = convert_float4(vload4(2, xp));
+                a0 = fma(xm_cubic02_f32_from_s16((ushort)(w0 >> 14)), xl.x, a0);
+                a0 = fma(xm_cubic02_f32_from_s16((ushort)(w0 >> 11)), xl.y, a0);
+                a0 = fma(xm_cubic02_f32_from_s16((ushort)(w0 >>  9)), xh.x, a0);
+                a0 = fma(xm_cubic02_f32_from_s16((ushort)(w0 >>  6)), xh.y, a0);
+                a1 = fma(xm_cubic02_f32_from_s16((ushort)(w0 >>  4)), xl.x, a1);
+                a1 = fma(xm_cubic02_f32_from_s16((ushort)(w0 >>  1)), xl.y, a1);
+                a1 = fma(xm_cubic02_f32_from_s16((ushort)((w0 <<  1) | (w1 >> 31))), xh.x, a1);
+                a1 = fma(xm_cubic02_f32_from_s16((ushort)((w0 <<  4) | (w1 >> 28))), xh.y, a1);
+                a0 = fma(xm_cubic02_f32_from_s16((ushort)((w0 <<  6) | (w1 >> 26))), xl.z, a0);
+                a0 = fma(xm_cubic02_f32_from_s16((ushort)((w0 <<  9) | (w1 >> 23))), xl.w, a0);
+                a0 = fma(xm_cubic02_f32_from_s16((ushort)((w0 << 11) | (w1 >> 21))), xh.z, a0);
+                a0 = fma(xm_cubic02_f32_from_s16((ushort)((w0 << 14) | (w1 >> 18))), xh.w, a0);
+                a1 = fma(xm_cubic02_f32_from_s16((ushort)(w1 >> 16)), xl.z, a1);
+                a1 = fma(xm_cubic02_f32_from_s16((ushort)(w1 >> 13)), xl.w, a1);
+                a1 = fma(xm_cubic02_f32_from_s16((ushort)(w1 >> 11)), xh.z, a1);
+                a1 = fma(xm_cubic02_f32_from_s16((ushort)(w1 >>  8)), xh.w, a1);
+            }
+        }
+    } else if (total_u16 == 24u && mask16 == 0xAAAAu) {
+        // Crown v2.3: K=1.5 (n16=24, 12 u32/tile) 1-ahead pipelined 2-load direct L1 + constant shifts
+        const size_t tk_stride = (size_t)tiles_n * 12u;
+        __global const uint *tw = (__global const uint *)w_base +
+                                  ((size_t)tk0 * (size_t)tiles_n + (size_t)tn) * 12u;
+        const uint end_b = (uint)lane * 24u;
+        const uint sb = (end_b < 16u) ? (384u + end_b - 16u) : (end_b - 16u);
+        const uint u0_i = sb >> 5;
+        const uint u1_i = select(u0_i + 1u, 0u, u0_i + 1u == 12u);
+        const uint boff = sb & 31u;
+        const uint rsh  = (32u - boff) & 31u;
+        const uint nz_m = (uint)(-(int)(boff != 0u));
+        if (p_lim > 0) {
+            uint r0 = tw[u0_i];
+            uint r1 = tw[u1_i];
+            tw += tk_stride;
+            __attribute__((opencl_unroll_hint(1)))
+            for (int p = 0; p < p_lim; ++p) {
+                uint r0_nxt = r0, r1_nxt = r1;
+                if (p + 1 < p_lim) {
+                    r0_nxt = tw[u0_i];
+                    r1_nxt = tw[u1_i];
+                    tw += tk_stride;
+                }
+                const uint x0 = rotate(r0, 16u);
+                const uint x1 = rotate(r1, 16u);
+                r0 = r0_nxt; r1 = r1_nxt;
+                const uint w0 = (x0 << boff) | ((x1 >> rsh) & nz_m);
+                const uint w1 = (x1 << boff);
+                __local const half *xp = xp_blk + (p << 4);
+                const float4 xl = convert_float4(vload4(0, xp));
+                const float4 xh = convert_float4(vload4(2, xp));
+                a0 = fma(xm_cubic02_f32_from_s16((ushort)(w0 >> 15)), xl.x, a0);
+                a0 = fma(xm_cubic02_f32_from_s16((ushort)(w0 >> 13)), xl.y, a0);
+                a0 = fma(xm_cubic02_f32_from_s16((ushort)(w0 >> 12)), xh.x, a0);
+                a0 = fma(xm_cubic02_f32_from_s16((ushort)(w0 >> 10)), xh.y, a0);
+                a1 = fma(xm_cubic02_f32_from_s16((ushort)(w0 >>  9)), xl.x, a1);
+                a1 = fma(xm_cubic02_f32_from_s16((ushort)(w0 >>  7)), xl.y, a1);
+                a1 = fma(xm_cubic02_f32_from_s16((ushort)(w0 >>  6)), xh.x, a1);
+                a1 = fma(xm_cubic02_f32_from_s16((ushort)(w0 >>  4)), xh.y, a1);
+                a0 = fma(xm_cubic02_f32_from_s16((ushort)(w0 >>  3)), xl.z, a0);
+                a0 = fma(xm_cubic02_f32_from_s16((ushort)(w0 >>  1)), xl.w, a0);
+                a0 = fma(xm_cubic02_f32_from_s16((ushort)(w0)),       xh.z, a0);
+                a0 = fma(xm_cubic02_f32_from_s16((ushort)((w0 <<  2) | (w1 >> 30))), xh.w, a0);
+                a1 = fma(xm_cubic02_f32_from_s16((ushort)((w0 <<  3) | (w1 >> 29))), xl.z, a1);
+                a1 = fma(xm_cubic02_f32_from_s16((ushort)((w0 <<  5) | (w1 >> 27))), xl.w, a1);
+                a1 = fma(xm_cubic02_f32_from_s16((ushort)((w0 <<  6) | (w1 >> 26))), xh.z, a1);
+                a1 = fma(xm_cubic02_f32_from_s16((ushort)((w0 <<  8) | (w1 >> 24))), xh.w, a1);
+            }
+        }
     } else if (total_u16 == 56u && mask16 == 0xAAAAu) {
         // Phase B3 Crown: K=3.5 (n16=56, 28 u32/tile) 1-ahead pipelined direct L1 + constant shifts
         const size_t tk_stride = (size_t)tiles_n * 28u;

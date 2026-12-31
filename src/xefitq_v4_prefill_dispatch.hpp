@@ -194,7 +194,8 @@ inline void xefitq_v4_launch_prefill_fp16_exact(
 
 inline ze_kernel_handle_t xefitq_v4_select_batch_xmx_kernel(
     const XeFitqV4Kernels& k, int m_rows, const XeFitqV4Header& hdr) noexcept {
-    if (hdr.state_bits != 16u || hdr.n16 < kXeFitqV4MinN16 || hdr.n16 > 80u) return nullptr;
+    const uint32_t max_n16 = ((hdr.n16 & 1u) == 0u) ? 96u : 80u;
+    if (hdr.state_bits != 16u || hdr.n16 < kXeFitqV4MinN16 || hdr.n16 > max_n16) return nullptr;
     const auto* arr = (m_rows > 16) ? k.k_batch_m32 : k.k_batch_m16;
     const uint32_t m16 = static_cast<uint32_t>(hdr.mask16);
     switch (hdr.n16) {

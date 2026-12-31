@@ -63,8 +63,9 @@ inline XeFitqV4Route select_xefitq_v4_route(int m_rows, const XeFitqV4Header& hd
         (verify_legacy_ok || verify_m6_ok)) {
         return XeFitqV4Route::VerifyXmxM2_16;
     }
+    const uint32_t batch_max_n16 = ((hdr.n16 & 1u) == 0u) ? 96u : 80u;
     if (m_rows <= 32 && !env.no_batch_xmx && h128_aligned &&
-        hdr.state_bits == 16u && hdr.n16 >= kXeFitqV4MinN16 && hdr.n16 <= 80u) {
+        hdr.state_bits == 16u && hdr.n16 >= kXeFitqV4MinN16 && hdr.n16 <= batch_max_n16) {
         return XeFitqV4Route::DirectRegBatchXmx;
     }
     if (m_rows <= 32 && no_h128_or_tail && is_k4_b16) {

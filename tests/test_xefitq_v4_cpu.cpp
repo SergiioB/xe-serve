@@ -743,11 +743,26 @@ void test_tp_slicing_and_routing() {
                   "XE_KROQ_NO_FUSE=1 routes all H128Out M=2..32 to DirectRegBatchXmx");
         }
     }
+    for (uint32_t n16_hi : {82u, 88u, 96u}) {
+        XeFitqV4Header h_hi = h;
+        h_hi.n16 = n16_hi;
+        h_hi.ka = n16_hi >> 4;
+        h_hi.p_extra = n16_hi & 15u;
+        h_hi.mask16 = xefitq_v4_bresenham_mask16(h_hi.p_extra);
+        h_hi.words_per_tile = n16_hi;
+        check(select_xefitq_v4_route(8, h_hi, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::DirectRegBatchXmx,
+              "even n16 in [82..96] -> DirectRegBatchXmx");
+    }
+    XeFitqV4Header h_odd_hi = h;
+    h_odd_hi.n16 = 81u;
+    h_odd_hi.words_per_tile = 81u;
+    check(select_xefitq_v4_route(8, h_odd_hi, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::L2StripS8S8,
+          "odd n16=81 (>80) falls back to L2StripS8S8");
     XeFitqV4Header h_high = h;
-    h_high.n16 = 82u;
-    h_high.words_per_tile = 82u;
+    h_high.n16 = 98u;
+    h_high.words_per_tile = 98u;
     check(select_xefitq_v4_route(8, h_high, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::L2StripS8S8,
-          "n16=82 (>80) falls back to L2StripS8S8");
+          "even n16=98 (>96) falls back to L2StripS8S8");
     XeFitqV4Header h_b18 = h;
     h_b18.state_bits = 18u;
     check(select_xefitq_v4_route(8, h_b18, Exl3PrefillDtype::Auto, false, env) == XeFitqV4Route::L2StripS8S8,
