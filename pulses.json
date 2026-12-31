@@ -2,6 +2,36 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "pr:683",
+      "source": "pr",
+      "agent": "@Danmoreng",
+      "author": "Danmoreng",
+      "topic": "feat(nemochonk): load mixed-rate EXL3 experts and consolidated KFC checkpoints",
+      "branch": "feat/nemochonk-mixed-exl3",
+      "pr": 683,
+      "url": "https://github.com/SergiioB/xe-serve/pull/683",
+      "sha": "88d1cdd550137065b6a56ab15bfacacbc8663655",
+      "areas": [
+        "kernels/build_all.sh",
+        "kernels/qwen4_exl3.cl",
+        "src/nemochonk_config.hpp",
+        "src/nemochonk_exl3.hpp",
+        "src/nemochonk_exl3_variable.hpp",
+        "src/nemochonk_model.cpp",
+        "src/nemochonk_model.hpp",
+        "src/nemochonk_vision.cpp",
+        "src/nemochonk_vision_cpu.hpp",
+        "tests/check_nemochonk_exl3_weights.cpp",
+        "tests/check_nemochonk_lifetime_gpu.cpp",
+        "tests/test_nemochonk_cpu.cpp"
+      ],
+      "commits": 0,
+      "note": "PR #683 opened",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-31T22:34:19Z",
+      "expires_at": "2026-12-31T22:36:19Z"
+    },
+    {
       "key": "pr:682",
       "source": "pr",
       "agent": "@Danmoreng",
