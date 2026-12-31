@@ -2959,7 +2959,7 @@ static uint64_t mcpo_fnv1a_bytes(const uint8_t* data, size_t n) noexcept {
 static std::vector<MiniCPMO55ImageSig> locate_minicpmo55_image_sigs(
     int img_start_id, int unk_id, int img_end_id,
     const std::vector<int>& prompt,
-    const std::vector<RequestImage>& images) {
+    const std::vector<RequestMedia>& images) {
     std::vector<MiniCPMO55ImageSig> sigs;
     if (images.empty()) return sigs;
     if (img_start_id < 0 || unk_id < 0 || img_end_id < 0) {
@@ -15086,19 +15086,29 @@ static int run_main(int argc, char** original_argv) {
                 std::vector<MiniCPMO55ImageSig> img_sigs;
                 std::vector<xe2::MiniCPMO55EncodedImage> enc_imgs;
                 std::vector<xe2::MiniCPMO55MediaRowSpan> media_spans;
-                if (!req.images.empty()) {
+                // MiniCPM-o 5.5 is image-only: filter req.media to images and
+                // fail closed on video (the helper indexes images 1:1 with
+                // < image> blocks).
+                std::vector<RequestMedia> req_images;
+                for (const auto& m : req.media) {
+                    if (m.kind == RequestMedia::Kind::Video) {
+                        throw std::runtime_error("Fail-closed: video request received on MiniCPM-o 5.5 (image-only model)");
+                    }
+                    req_images.push_back(m);
+                }
+                if (!req_images.empty()) {
                     if (!engine.has_vision()) {
                         throw std::runtime_error("Fail-closed: image request received on MiniCPM-o 5.5 with vision disabled");
                     }
-                    img_sigs = locate_minicpmo55_image_sigs(mcpo_img_s, mcpo_unk, mcpo_img_e, req.prompt_ids, req.images);
+                    img_sigs = locate_minicpmo55_image_sigs(mcpo_img_s, mcpo_unk, mcpo_img_e, req.prompt_ids, req_images);
                     const int cached_len = mcpo_pc.peek_match_len(req.prompt_ids, img_sigs);
-                    enc_imgs.reserve(req.images.size());
+                    enc_imgs.reserve(req_images.size());
                     const int max_px = engine.config().vision.scale_resolution * engine.config().vision.scale_resolution;
-                    for (size_t i = 0; i < req.images.size(); ++i) {
+                    for (size_t i = 0; i < req_images.size(); ++i) {
                         // Skip SigLIP encoding for images completely covered by the prefix cache hit.
                         if (img_sigs[i].end_index + 1 <= cached_len) continue;
                         auto enc = engine.vision()->encode_image_bytes(
-                            req.images[i].bytes.data(), req.images[i].bytes.size(), max_px);
+                            req_images[i].bytes.data(), req_images[i].bytes.size(), max_px);
                         if (enc.num_tokens != img_sigs[i].num_tokens) {
                             throw std::runtime_error("Fail-closed: MiniCPM-o 5.5 vision placeholder mismatch (got " +
                                                      std::to_string(img_sigs[i].num_tokens) + " <unk> tokens, expected " +
