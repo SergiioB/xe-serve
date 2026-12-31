@@ -148,7 +148,7 @@ inline void xefitq_v4_launch_zipf_lmhead_batched(
             const uint64_t tp_off = tier_payload_off[t];
             const void* tp = base + tp_off;
             const auto kind = select_xefitq_v4_zipf_lmhead_kernel(n16, tp_off, z_flags, true);
-            const uint32_t gx_m16 = static_cast<uint32_t>((rows + 31) / 32);
+            const uint32_t gx_m16 = static_cast<uint32_t>((rows + 127) / 128);
             ze_kernel_handle_t bk = nullptr;
             switch (kind) {
                 case XeFitqZipfLmhKernelKind::K3p5M16: bk = k.k_zipf_lmh_k3p5_m16; break;

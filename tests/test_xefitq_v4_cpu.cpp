@@ -2928,6 +2928,140 @@ void test_wave4c2_zipf_lmhead_turbo_m1_and_m16() {
     }
 }
 
+// Crown v2.2: bit-exact parity verification of K=1.0/1.5/2.0/2.5 (n16=16,24,32,40)
+// direct-register VNNI unpack shift formulas against the canonical 16x16 bitstream.
+void test_crown22_moe_vnni_unpack_shift_parity() {
+    auto rotl16 = [](uint32_t v) -> uint32_t { return (v << 16) | (v >> 16); };
+    auto ref_extract_16 = [&](const std::vector<uint32_t>& tw32, uint32_t n16, uint32_t m16, uint32_t lane) {
+        const uint32_t n32 = n16 >> 1;
+        const uint32_t ka  = n16 >> 4;
+        const uint32_t end_b = lane * n16;
+        const uint32_t sb = (end_b < 16u) ? (n16 * 16u + end_b - 16u) : (end_b - 16u);
+        const uint32_t u0_i = sb >> 5;
+        const uint32_t boff = sb & 31u;
+        const uint32_t rsh  = (32u - boff) & 31u;
+        const uint32_t nz_m = (boff != 0u) ? 0xFFFFFFFFu : 0u;
+        auto wrap = [&](uint32_t i) { return (i >= n32) ? (i - n32) : i; };
+        const uint32_t a0 = rotl16(tw32[u0_i]);
+        const uint32_t a1 = rotl16(tw32[wrap(u0_i + 1u)]);
+        const uint32_t a2 = rotl16(tw32[wrap(u0_i + 2u)]);
+        const uint32_t a3 = rotl16(tw32[wrap(u0_i + 3u)]);
+        uint32_t hi = (a0 << boff) | ((a1 >> rsh) & nz_m);
+        uint32_t mi = (a1 << boff) | ((a2 >> rsh) & nz_m);
+        uint32_t lo = (a2 << boff) | ((a3 >> rsh) & nz_m);
+        std::array<uint16_t, 16> s{};
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            const uint32_t k = ka + ((m16 >> j) & 1u);
+            const uint32_t r = 32u - k;
+            hi = (hi << k) | (mi >> r);
+            mi = (mi << k) | (lo >> r);
+            lo = lo << k;
+            s[j] = static_cast<uint16_t>(hi >> 16);
+        }
+        return s;
+    };
+
+    uint64_t rng = 0xC0FFEE22DEADBEEFULL;
+    auto next_u32 = [&]() -> uint32_t {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<uint32_t>(rng >> 32);
+    };
+
+    bool ok_k1 = true, ok_k1p5 = true, ok_k2 = true, ok_k2p5 = true;
+    for (int trial = 0; trial < 16; ++trial) {
+        // K=1.0 (n16=16, m16=0, 8 u32)
+        {
+            std::vector<uint32_t> tw(8);
+            for (auto& v : tw) v = next_u32();
+            std::array<uint32_t, 16> cur_arr{};
+            for (uint32_t l = 0; l < 16; ++l) {
+                const uint32_t w32 = tw[l >> 1];
+                cur_arr[l] = ((l & 1u) != 0u) ? (w32 >> 16) : (w32 & 0xFFFFu);
+            }
+            for (uint32_t l = 0; l < 16; ++l) {
+                const uint32_t prev = cur_arr[(l + 15u) & 15u];
+                const uint32_t m0 = (prev << 16) | cur_arr[l];
+                std::array<uint16_t, 16> got{};
+                for (uint32_t j = 0; j < 16; ++j) got[j] = static_cast<uint16_t>(m0 >> (15u - j));
+                if (got != ref_extract_16(tw, 16u, 0u, l)) ok_k1 = false;
+            }
+        }
+        // K=1.5 (n16=24, m16=0xAAAA, 12 u32)
+        {
+            std::vector<uint32_t> tw(12);
+            for (auto& v : tw) v = next_u32();
+            std::array<uint32_t, 16> v0_arr{}, lo16_arr{};
+            for (uint32_t l = 0; l < 16; ++l) {
+                const uint32_t sb = l * 24u, u0 = sb >> 5, u1 = (u0 + 1u >= 12u) ? (u0 + 1u - 12u) : (u0 + 1u);
+                const uint32_t boff = sb & 31u, rsh = (32u - boff) & 31u, nz = (boff != 0u) ? 0xFFFFFFFFu : 0u;
+                v0_arr[l] = (rotl16(tw[u0]) << boff) | ((rotl16(tw[u1]) >> rsh) & nz);
+                lo16_arr[l] = (v0_arr[l] >> 8) & 0xFFFFu;
+            }
+            for (uint32_t l = 0; l < 16; ++l) {
+                const uint32_t prev16 = lo16_arr[(l + 15u) & 15u];
+                const uint32_t m0 = (prev16 << 16) | (v0_arr[l] >> 16);
+                const uint32_t m1 = ((prev16 & 0xFFu) << 24) | (v0_arr[l] >> 8);
+                const std::array<uint16_t, 16> got = {
+                    (uint16_t)(m0 >> 15), (uint16_t)(m0 >> 13), (uint16_t)(m0 >> 12), (uint16_t)(m0 >> 10),
+                    (uint16_t)(m0 >>  9), (uint16_t)(m0 >>  7), (uint16_t)(m0 >>  6), (uint16_t)(m0 >>  4),
+                    (uint16_t)(m0 >>  3), (uint16_t)(m0 >>  1), (uint16_t)(m0),       (uint16_t)(m1 >>  6),
+                    (uint16_t)(m1 >>  5), (uint16_t)(m1 >>  3), (uint16_t)(m1 >>  2), (uint16_t)(m1)
+                };
+                if (got != ref_extract_16(tw, 24u, 0xAAAAu, l)) ok_k1p5 = false;
+            }
+        }
+        // K=2.0 (n16=32, m16=0, 16 u32)
+        {
+            std::vector<uint32_t> tw(16);
+            for (auto& v : tw) v = next_u32();
+            std::array<uint32_t, 16> w_arr{};
+            for (uint32_t l = 0; l < 16; ++l) w_arr[l] = rotl16(tw[l]);
+            for (uint32_t l = 0; l < 16; ++l) {
+                const uint32_t w = w_arr[l], prev = w_arr[(l + 15u) & 15u];
+                const uint32_t m0 = (prev << 16) | (w >> 16);
+                const std::array<uint16_t, 16> got = {
+                    (uint16_t)(m0 >> 14), (uint16_t)(m0 >> 12), (uint16_t)(m0 >> 10), (uint16_t)(m0 >> 8),
+                    (uint16_t)(m0 >>  6), (uint16_t)(m0 >>  4), (uint16_t)(m0 >>  2), (uint16_t)(m0),
+                    (uint16_t)(w  >> 14), (uint16_t)(w  >> 12), (uint16_t)(w  >> 10), (uint16_t)(w  >> 8),
+                    (uint16_t)(w  >>  6), (uint16_t)(w  >>  4), (uint16_t)(w  >>  2), (uint16_t)(w)
+                };
+                if (got != ref_extract_16(tw, 32u, 0u, l)) ok_k2 = false;
+            }
+        }
+        // K=2.5 (n16=40, m16=0xAAAA, 20 u32)
+        {
+            std::vector<uint32_t> tw(20);
+            for (auto& v : tw) v = next_u32();
+            std::array<uint32_t, 16> v0_arr{}, m1_arr{};
+            for (uint32_t l = 0; l < 16; ++l) {
+                const uint32_t sb = l * 40u, u0 = sb >> 5, u1 = (u0 + 1u >= 20u) ? (u0 + 1u - 20u) : (u0 + 1u);
+                const uint32_t boff = sb & 31u, rsh = (32u - boff) & 31u, nz = (boff != 0u) ? 0xFFFFFFFFu : 0u;
+                const uint32_t a0 = rotl16(tw[u0]), a1 = rotl16(tw[u1]);
+                const uint32_t v0 = (a0 << boff) | ((a1 >> rsh) & nz);
+                const uint32_t v1 = a1 << boff;
+                v0_arr[l] = v0;
+                m1_arr[l] = (v0 << 16) | (v1 >> 16);
+            }
+            for (uint32_t l = 0; l < 16; ++l) {
+                const uint32_t v0 = v0_arr[l], m1 = m1_arr[l];
+                const uint32_t prev16 = m1_arr[(l + 15u) & 15u] >> 8;
+                const uint32_t m0 = (prev16 << 16) | (v0 >> 16);
+                const std::array<uint16_t, 16> got = {
+                    (uint16_t)(m0 >> 14), (uint16_t)(m0 >> 11), (uint16_t)(m0 >>  9), (uint16_t)(m0 >>  6),
+                    (uint16_t)(m0 >>  4), (uint16_t)(m0 >>  1), (uint16_t)(v0 >> 15), (uint16_t)(v0 >> 12),
+                    (uint16_t)(v0 >> 10), (uint16_t)(v0 >>  7), (uint16_t)(v0 >>  5), (uint16_t)(v0 >>  2),
+                    (uint16_t)(v0),       (uint16_t)(m1 >> 13), (uint16_t)(m1 >> 11), (uint16_t)(m1 >>  8)
+                };
+                if (got != ref_extract_16(tw, 40u, 0xAAAAu, l)) ok_k2p5 = false;
+            }
+        }
+    }
+    check(ok_k1,   "Crown v2.2 xm_unpack_k1_vnni shift parity (n16=16, 16 random tiles)");
+    check(ok_k1p5, "Crown v2.2 xm_unpack_k1p5_vnni shift parity (n16=24, 16 random tiles)");
+    check(ok_k2,   "Crown v2.2 xm_unpack_k2_vnni shift parity (n16=32, 16 random tiles)");
+    check(ok_k2p5, "Crown v2.2 xm_unpack_k2p5_vnni shift parity (n16=40, 16 random tiles)");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2957,6 +3091,7 @@ int main(int argc, char** argv) {
     test_wave3b_5to6bpw_and_zipf_adjoint();
     test_phase_b1_sub1bpw_and_variable_4bucket_slab();
     test_wave4c2_zipf_lmhead_turbo_m1_and_m16();
+    test_crown22_moe_vnni_unpack_shift_parity();
 
     if (g_fails != 0) {
         std::fprintf(stderr, "test_xefitq_v4_cpu: %d failure(s)\n", g_fails);
