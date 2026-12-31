@@ -10,6 +10,7 @@
 #include "xefitq_v4_loader.hpp"
 #include "xefitq_v4_lora.hpp"
 #include "xefitq_v4_moe_slab.hpp"
+#include "xefitq_v4_zipf_dispatch.hpp"
 #include "xefitq_v4_zipf_lmhead.hpp"
 
 #include <cmath>
@@ -2597,6 +2598,336 @@ void test_phase_b1_sub1bpw_and_variable_4bucket_slab() {
     check(expect_off == var_lay.total_slab_bytes(), "4-bucket strides sum exactly to total_slab_bytes");
 }
 
+void test_wave4c2_zipf_lmhead_turbo_m1_and_m16() {
+    // 1. Dispatch selector contract: all even n16 in [16..96], fallbacks on odd/out-of-range/unaligned/mid-rise/row_offset.
+    constexpr uint32_t kFlagBit1Suh     = 1u << 1;
+    constexpr uint32_t kFlagHasRowOff   = 1u << 3;
+    constexpr uint32_t kFlagRealTrellis = 1u << 5;
+    const uint32_t fast_flags = kFlagRealTrellis | kFlagBit1Suh;
+
+    for (uint32_t n16 = 16u; n16 <= 96u; n16 += 2u) {
+        const auto m1 = select_xefitq_v4_zipf_lmhead_kernel(n16, 0ULL, fast_flags, false);
+        const auto m16 = select_xefitq_v4_zipf_lmhead_kernel(n16, 2ULL, fast_flags, true);
+        XeFitqZipfLmhKernelKind exp_m1 = XeFitqZipfLmhKernelKind::GenEvenM1;
+        XeFitqZipfLmhKernelKind exp_m16 = XeFitqZipfLmhKernelKind::GenEvenM16;
+        if (n16 == 56u) { exp_m1 = XeFitqZipfLmhKernelKind::K3p5M1; exp_m16 = XeFitqZipfLmhKernelKind::K3p5M16; }
+        else if (n16 == 64u) { exp_m1 = XeFitqZipfLmhKernelKind::K4M1; exp_m16 = XeFitqZipfLmhKernelKind::K4M16; }
+        else if (n16 == 72u) { exp_m1 = XeFitqZipfLmhKernelKind::K4p5M1; exp_m16 = XeFitqZipfLmhKernelKind::K4p5M16; }
+        else if (n16 == 80u) { exp_m1 = XeFitqZipfLmhKernelKind::K5M1; exp_m16 = XeFitqZipfLmhKernelKind::K5M16; }
+        else if (n16 == 96u) { exp_m1 = XeFitqZipfLmhKernelKind::K6M1; exp_m16 = XeFitqZipfLmhKernelKind::K6M16; }
+        check(m1 == exp_m1, "Zipf lm_head M=1 dispatch route exact for even n16 in [16..96]");
+        check(m16 == exp_m16, "Zipf lm_head M=16 dispatch route exact for even n16 in [16..96]");
+    }
+    for (bool batched : {false, true}) {
+        check(select_xefitq_v4_zipf_lmhead_kernel(33u, 0ULL, fast_flags, batched) == XeFitqZipfLmhKernelKind::GenericM1,
+              "Zipf lm_head falls back to GenericM1 on odd n16");
+        check(select_xefitq_v4_zipf_lmhead_kernel(14u, 0ULL, fast_flags, batched) == XeFitqZipfLmhKernelKind::GenericM1,
+              "Zipf lm_head falls back to GenericM1 on n16 < 16");
+        check(select_xefitq_v4_zipf_lmhead_kernel(98u, 0ULL, fast_flags, batched) == XeFitqZipfLmhKernelKind::GenericM1,
+              "Zipf lm_head falls back to GenericM1 on n16 > 96");
+        check(select_xefitq_v4_zipf_lmhead_kernel(64u, 1ULL, fast_flags, batched) == XeFitqZipfLmhKernelKind::GenericM1,
+              "Zipf lm_head falls back to GenericM1 on odd uint16 tier_payload_off");
+        check(select_xefitq_v4_zipf_lmhead_kernel(64u, 0ULL, 0u, batched) == XeFitqZipfLmhKernelKind::GenericM1,
+              "Zipf lm_head falls back to GenericM1 on mid-rise (non-trellis)");
+        check(select_xefitq_v4_zipf_lmhead_kernel(64u, 0ULL, fast_flags | kFlagHasRowOff, batched) == XeFitqZipfLmhKernelKind::GenericM1,
+              "Zipf lm_head falls back to GenericM1 when has_row_offset is set");
+    }
+
+    // Helpers mirroring OpenCL xefitq_v4_decode.cl bit ops, BF16 RNE, and cubic02 dequant.
+    auto rotl32 = [](uint32_t v, uint32_t s) noexcept -> uint32_t {
+        return (v << s) | (v >> (32u - s));
+    };
+    auto ext_64_to_16 = [](uint32_t hi, uint32_t lo, uint32_t shift) noexcept -> uint16_t {
+        const uint64_t u = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+        return static_cast<uint16_t>((u >> shift) & 0xFFFFu);
+    };
+    auto f32_to_bf16_rne = [](float x) noexcept -> uint16_t {
+        uint32_t bits = 0u;
+        std::memcpy(&bits, &x, sizeof(bits));
+        const uint32_t lsb = (bits >> 16) & 1u;
+        bits += 0x7FFFu + lsb;
+        return static_cast<uint16_t>(bits >> 16);
+    };
+    auto bf16_to_f32 = [](uint16_t b) noexcept -> float {
+        const uint32_t bits = static_cast<uint32_t>(b) << 16;
+        float x = 0.0f;
+        std::memcpy(&x, &bits, sizeof(x));
+        return x;
+    };
+    auto cubic02_f32 = [](uint16_t st) noexcept -> float {
+        return xefitq_v4_fp16_to_f32(xefitq_v4_eval_cubic02_f16bits(st, 16));
+    };
+
+    // Exact model of OpenCL kernel state extraction for a 256-element tile (16 lanes x 16 states).
+    auto extract_tile_gen_even = [&](const uint32_t* tw, uint32_t n16, uint16_t out_s[256]) {
+        const uint32_t n32 = n16 >> 1;
+        const uint32_t ka = n16 >> 4;
+        const uint32_t mask16 = cpu_bresenham_mask16(n16 & 15u);
+        const bool need4 = (n16 > 48u);
+        const bool need5 = (n16 > 80u);
+        for (uint32_t lane = 0u; lane < 16u; ++lane) {
+            const uint32_t sb = (lane == 0u) ? ((n16 << 4) - 16u) : (lane * n16 - 16u);
+            const uint32_t u0_i = sb >> 5;
+            const uint32_t u1_i = (u0_i + 1u == n32) ? 0u : (u0_i + 1u);
+            const uint32_t u2_i = (u1_i + 1u == n32) ? 0u : (u1_i + 1u);
+            const uint32_t u3_i = (u2_i + 1u == n32) ? 0u : (u2_i + 1u);
+            const uint32_t u4_i = (u3_i + 1u == n32) ? 0u : (u3_i + 1u);
+            const uint32_t boff = sb & 31u;
+            const uint32_t rsh = (32u - boff) & 31u;
+            const uint32_t nz = boff != 0u ? 0xFFFFFFFFu : 0u;
+            const uint32_t a0 = rotl32(tw[u0_i], 16u);
+            const uint32_t a1 = rotl32(tw[u1_i], 16u);
+            const uint32_t a2 = rotl32(tw[u2_i], 16u);
+            const uint32_t a3 = need4 ? rotl32(tw[u3_i], 16u) : 0u;
+            const uint32_t a4 = need5 ? rotl32(tw[u4_i], 16u) : 0u;
+            uint32_t w0 = (a0 << boff) | ((a1 >> rsh) & nz);
+            uint32_t w1 = (a1 << boff) | ((a2 >> rsh) & nz);
+            uint32_t w2 = need4 ? ((a2 << boff) | ((a3 >> rsh) & nz)) : (a2 << boff);
+            uint32_t w3 = need5 ? ((a3 << boff) | ((a4 >> rsh) & nz)) : 0u;
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                const uint32_t st = ka + ((mask16 >> j) & 1u);
+                const uint32_t rs = 32u - st;
+                w0 = (w0 << st) | (w1 >> rs);
+                w1 = (w1 << st) | (w2 >> rs);
+                w2 = (w2 << st) | (w3 >> rs);
+                w3 = (w3 << st);
+                out_s[lane * 16u + j] = static_cast<uint16_t>(w0 >> 16);
+            }
+        }
+    };
+
+    auto extract_tile_specialized = [&](const uint32_t* tw, uint32_t n16, uint16_t out_s[256]) {
+        if (n16 == 64u) {
+            uint32_t w0_arr[16], w1_arr[16];
+            for (uint32_t lane = 0u; lane < 16u; ++lane) {
+                w0_arr[lane] = rotl32(tw[lane * 2u + 0u], 16u);
+                w1_arr[lane] = rotl32(tw[lane * 2u + 1u], 16u);
+            }
+            for (uint32_t lane = 0u; lane < 16u; ++lane) {
+                const uint32_t w0 = w0_arr[lane], w1 = w1_arr[lane];
+                const uint32_t p0 = w1_arr[(lane + 15u) & 15u];
+                const uint32_t sh[8] = {28u, 24u, 20u, 16u, 12u, 8u, 4u, 0u};
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    out_s[lane * 16u + j] = ext_64_to_16(p0, w0, sh[j]);
+                    out_s[lane * 16u + 8u + j] = ext_64_to_16(w0, w1, sh[j]);
+                }
+            }
+            return;
+        }
+        if (n16 == 96u) {
+            uint32_t w0_arr[16], w1_arr[16], w2_arr[16];
+            for (uint32_t lane = 0u; lane < 16u; ++lane) {
+                w0_arr[lane] = rotl32(tw[lane * 3u + 0u], 16u);
+                w1_arr[lane] = rotl32(tw[lane * 3u + 1u], 16u);
+                w2_arr[lane] = rotl32(tw[lane * 3u + 2u], 16u);
+            }
+            for (uint32_t lane = 0u; lane < 16u; ++lane) {
+                const uint32_t w0 = w0_arr[lane], w1 = w1_arr[lane], w2 = w2_arr[lane];
+                const uint32_t p0 = w2_arr[(lane + 15u) & 15u];
+                uint16_t* o = out_s + lane * 16u;
+                o[0]  = static_cast<uint16_t>((p0 <<  6) | (w0 >> 26));
+                o[1]  = static_cast<uint16_t>((p0 << 12) | (w0 >> 20));
+                o[2]  = static_cast<uint16_t>(w0 >> 14);
+                o[3]  = static_cast<uint16_t>(w0 >>  8);
+                o[4]  = static_cast<uint16_t>(w0 >>  2);
+                o[5]  = static_cast<uint16_t>((w0 <<  4) | (w1 >> 28));
+                o[6]  = static_cast<uint16_t>((w0 << 10) | (w1 >> 22));
+                o[7]  = static_cast<uint16_t>(w1 >> 16);
+                o[8]  = static_cast<uint16_t>(w1 >> 10);
+                o[9]  = static_cast<uint16_t>(w1 >>  4);
+                o[10] = static_cast<uint16_t>((w1 <<  2) | (w2 >> 30));
+                o[11] = static_cast<uint16_t>((w1 <<  8) | (w2 >> 24));
+                o[12] = static_cast<uint16_t>((w1 << 14) | (w2 >> 18));
+                o[13] = static_cast<uint16_t>(w2 >> 12);
+                o[14] = static_cast<uint16_t>(w2 >>  6);
+                o[15] = static_cast<uint16_t>(w2 >>  0);
+            }
+            return;
+        }
+        if (n16 == 56u || n16 == 72u || n16 == 80u) {
+            const uint32_t n32 = n16 >> 1;
+            for (uint32_t lane = 0u; lane < 16u; ++lane) {
+                const uint32_t sb = (lane == 0u) ? (n16 * 16u - 16u) : (lane * n16 - 16u);
+                const uint32_t u0_i = sb >> 5;
+                const uint32_t u1_i = (u0_i + 1u) % n32;
+                const uint32_t u2_i = (u0_i + 2u) % n32;
+                const uint32_t u3_i = (u0_i + 3u) % n32;
+                const uint32_t boff = sb & 31u;
+                const uint32_t rsh = (32u - boff) & 31u;
+                const uint32_t nz = boff != 0u ? 0xFFFFFFFFu : 0u;
+                const uint32_t a0 = rotl32(tw[u0_i], 16u), a1 = rotl32(tw[u1_i], 16u);
+                const uint32_t a2 = rotl32(tw[u2_i], 16u), a3 = rotl32(tw[u3_i], 16u);
+                const uint32_t hi  = (a0 << boff) | ((a1 >> rsh) & nz);
+                const uint32_t mid = (a1 << boff) | ((a2 >> rsh) & nz);
+                const uint32_t lo  = (a2 << boff) | ((a3 >> rsh) & nz);
+                uint16_t* o = out_s + lane * 16u;
+                if (n16 == 56u) {
+                    const uint32_t s_hm[13] = {45u, 41u, 38u, 34u, 31u, 27u, 24u, 20u, 17u, 13u, 10u, 6u, 3u};
+                    for (uint32_t j = 0u; j < 13u; ++j) o[j] = ext_64_to_16(hi, mid, s_hm[j]);
+                    o[13] = ext_64_to_16(mid, lo, 31u);
+                    o[14] = ext_64_to_16(mid, lo, 28u);
+                    o[15] = ext_64_to_16(mid, lo, 24u);
+                } else if (n16 == 72u) {
+                    const uint32_t s_hm[10] = {44u, 39u, 35u, 30u, 26u, 21u, 17u, 12u, 8u, 3u};
+                    const uint32_t s_ml[6]  = {31u, 26u, 22u, 17u, 13u, 8u};
+                    for (uint32_t j = 0u; j < 10u; ++j) o[j] = ext_64_to_16(hi, mid, s_hm[j]);
+                    for (uint32_t j = 0u; j < 6u; ++j)  o[10u + j] = ext_64_to_16(mid, lo, s_ml[j]);
+                } else {
+                    const uint32_t s_hm[9] = {43u, 38u, 33u, 28u, 23u, 18u, 13u, 8u, 3u};
+                    const uint32_t s_ml[7] = {30u, 25u, 20u, 15u, 10u, 5u, 0u};
+                    for (uint32_t j = 0u; j < 9u; ++j) o[j] = ext_64_to_16(hi, mid, s_hm[j]);
+                    for (uint32_t j = 0u; j < 7u; ++j) o[9u + j] = ext_64_to_16(mid, lo, s_ml[j]);
+                }
+            }
+            return;
+        }
+        extract_tile_gen_even(tw, n16, out_s);
+    };
+
+    // 2. End-to-end K_in = 2048, M = 1 and M = 16 bit-extraction + dot-product parity vs generic_m1
+    //    with BOTH H128 and use_suh active across n16 in {16, 24, 32, 40, 48, 50, 56, 64, 72, 78, 80, 82, 96}.
+    constexpr uint32_t K = 2048u;
+    constexpr uint32_t n_tiles = K / 256u; // 8 tiles
+    constexpr uint32_t M_batch = 16u;
+    constexpr uint32_t R_rows = 8u;        // 1 SG worth of vocab rows per tier check
+    const uint32_t test_n16s[] = {16u, 24u, 32u, 40u, 48u, 50u, 56u, 64u, 72u, 78u, 80u, 82u, 96u};
+
+    uint64_t rng = 0x4C2F00D5EED12345ULL;
+    std::vector<uint8_t> suh_bit1(K / 8u);
+    for (auto& b : suh_bit1) b = static_cast<uint8_t>(xorshift64(rng) & 0xFFu);
+
+    std::vector<uint16_t> x_bf16(M_batch * K);
+    std::vector<std::vector<float>> x_rot_f32(M_batch, std::vector<float>(K, 0.0f));
+    std::vector<std::vector<uint16_t>> x_rot_bf16(M_batch, std::vector<uint16_t>(K, 0u));
+    for (uint32_t m = 0u; m < M_batch; ++m) {
+        for (uint32_t k = 0u; k < K; ++k) {
+            const float v = static_cast<float>(static_cast<int32_t>(xorshift64(rng) % 2001u) - 1000) * 0.0015f;
+            x_bf16[m * K + k] = f32_to_bf16_rne(v);
+            x_rot_f32[m][k] = bf16_to_f32(x_bf16[m * K + k]);
+        }
+        xefitq_v4_apply_suh_bit1_f32(x_rot_f32[m], suh_bit1);
+        xefitq_v4_fwht_inplace_f32(x_rot_f32[m], 128); // H128 active
+        for (uint32_t k = 0u; k < K; ++k) x_rot_bf16[m][k] = f32_to_bf16_rne(x_rot_f32[m][k]);
+    }
+
+    std::vector<uint16_t> row_scale(R_rows);
+    std::vector<uint32_t> inv_perm(R_rows);
+    for (uint32_t r = 0u; r < R_rows; ++r) {
+        row_scale[r] = xefitq_v4_f32_to_fp16_rne(0.25f + 0.07f * static_cast<float>(r));
+        inv_perm[r] = R_rows - 1u - r; // non-identity permutation
+    }
+
+    for (uint32_t n16 : test_n16s) {
+        const uint32_t n32 = n16 >> 1;
+        std::vector<uint16_t> payload_u16(static_cast<size_t>(R_rows) * n_tiles * n16);
+        for (auto& w : payload_u16) w = static_cast<uint16_t>(xorshift64(rng) & 0xFFFFu);
+        // Pack identical raw bytes into uint32_t array (little-endian ushort pair: tw[i] = u16[2i] | (u16[2i+1]<<16)).
+        std::vector<uint32_t> payload_u32(static_cast<size_t>(R_rows) * n_tiles * n32);
+        std::memcpy(payload_u32.data(), payload_u16.data(), payload_u16.size() * sizeof(uint16_t));
+
+        const uint32_t ka = n16 >> 4;
+        const uint32_t mask16 = cpu_bresenham_mask16(n16 & 15u);
+        const uint32_t total_bits = n16 << 4;
+
+        std::vector<float> logits_ref(M_batch * R_rows, 0.0f);
+        std::vector<float> logits_m1_spec(R_rows, 0.0f);
+        std::vector<float> logits_m1_gen(R_rows, 0.0f);
+        std::vector<float> logits_m16_spec(M_batch * R_rows, 0.0f);
+        std::vector<float> logits_m16_gen(M_batch * R_rows, 0.0f);
+        std::vector<float> logits_m16_bf16ref(M_batch * R_rows, 0.0f);
+
+        bool all_states_exact = true;
+        for (uint32_t r = 0u; r < R_rows; ++r) {
+            float acc_ref[M_batch]{};
+            float acc_m1_spec = 0.0f, acc_m1_gen = 0.0f;
+            float acc_m16_spec[M_batch]{}, acc_m16_gen[M_batch]{}, acc_m16_bf16ref[M_batch]{};
+
+            for (uint32_t ti = 0u; ti < n_tiles; ++ti) {
+                const uint16_t* tpk = payload_u16.data() + (static_cast<size_t>(r) * n_tiles + ti) * n16;
+                const uint32_t* tw  = payload_u32.data() + (static_cast<size_t>(r) * n_tiles + ti) * n32;
+
+                // Reference generic_m1 state extraction (scalar v4_extract_u16_endbit).
+                uint16_t ref_s[256]{};
+                for (uint32_t g16 = 0u; g16 < 16u; ++g16) {
+                    uint32_t pref = 0u;
+                    for (uint32_t j = 0u; j < 16u; ++j) {
+                        const uint32_t kt = ka + ((mask16 >> j) & 1u);
+                        ref_s[g16 * 16u + j] = cpu_extract_u16_endbit(tpk, g16 * n16 + pref + kt, total_bits, n16);
+                        pref += kt;
+                    }
+                }
+
+                // Vectorized specialized & gen_even extractions.
+                uint16_t spec_s[256]{}, gen_s[256]{};
+                extract_tile_specialized(tw, n16, spec_s);
+                extract_tile_gen_even(tw, n16, gen_s);
+                for (uint32_t i = 0u; i < 256u; ++i) {
+                    if (spec_s[i] != ref_s[i] || gen_s[i] != ref_s[i]) {
+                        all_states_exact = false;
+                        break;
+                    }
+                }
+
+                // M=1 FP32 dot parity (lane-wise reduction order matches OpenCL sub_group_reduce_add).
+                for (uint32_t k_loc = 0u; k_loc < 256u; ++k_loc) {
+                    const uint32_t k_glob = ti * 256u + k_loc;
+                    acc_m1_spec += cubic02_f32(spec_s[k_loc]) * x_rot_f32[0][k_glob];
+                    acc_m1_gen  += cubic02_f32(gen_s[k_loc])  * x_rot_f32[0][k_glob];
+                    for (uint32_t m = 0u; m < M_batch; ++m) {
+                        acc_ref[m] += cubic02_f32(ref_s[k_loc]) * x_rot_f32[m][k_glob];
+                    }
+                }
+
+                // M=16 XMX BF16 DPAS dot (16 k-chunks of 16 BF16xBF16->FP32 MADs).
+                for (uint32_t m = 0u; m < M_batch; ++m) {
+                    for (uint32_t kc = 0u; kc < 16u; ++kc) {
+                        for (uint32_t j = 0u; j < 16u; ++j) {
+                            const uint32_t k_loc = kc * 16u + j;
+                            const float xb = bf16_to_f32(x_rot_bf16[m][ti * 256u + k_loc]);
+                            const float wb_ref  = bf16_to_f32(f32_to_bf16_rne(cubic02_f32(ref_s[k_loc])));
+                            const float wb_spec = bf16_to_f32(f32_to_bf16_rne(cubic02_f32(spec_s[k_loc])));
+                            const float wb_gen  = bf16_to_f32(f32_to_bf16_rne(cubic02_f32(gen_s[k_loc])));
+                            acc_m16_bf16ref[m] += wb_ref * xb;
+                            acc_m16_spec[m]    += wb_spec * xb;
+                            acc_m16_gen[m]     += wb_gen * xb;
+                        }
+                    }
+                }
+            }
+
+            const uint32_t orig = inv_perm[r];
+            const float sc = xefitq_v4_fp16_to_f32(row_scale[orig]);
+            logits_m1_spec[orig] = acc_m1_spec * sc;
+            logits_m1_gen[orig]  = acc_m1_gen * sc;
+            for (uint32_t m = 0u; m < M_batch; ++m) {
+                logits_ref[m * R_rows + orig]         = acc_ref[m] * sc;
+                logits_m16_bf16ref[m * R_rows + orig] = acc_m16_bf16ref[m] * sc;
+                logits_m16_spec[m * R_rows + orig]    = acc_m16_spec[m] * sc;
+                logits_m16_gen[m * R_rows + orig]     = acc_m16_gen[m] * sc;
+            }
+        }
+        check(all_states_exact, "Zipf lm_head vectorized uint state extraction is 100% bit-exact vs generic_m1");
+
+        float max_m1_diff = 0.0f, max_m16_exact_diff = 0.0f, max_m16_fp32_diff = 0.0f, max_ref_abs = 0.0f;
+        for (uint32_t r = 0u; r < R_rows; ++r) {
+            max_m1_diff = std::max(max_m1_diff, std::fabs(logits_m1_spec[r] - logits_ref[r]));
+            max_m1_diff = std::max(max_m1_diff, std::fabs(logits_m1_gen[r] - logits_ref[r]));
+            for (uint32_t m = 0u; m < M_batch; ++m) {
+                const size_t idx = static_cast<size_t>(m) * R_rows + r;
+                max_ref_abs = std::max(max_ref_abs, std::fabs(logits_ref[idx]));
+                max_m16_exact_diff = std::max(max_m16_exact_diff, std::fabs(logits_m16_spec[idx] - logits_m16_bf16ref[idx]));
+                max_m16_exact_diff = std::max(max_m16_exact_diff, std::fabs(logits_m16_gen[idx] - logits_m16_bf16ref[idx]));
+                max_m16_fp32_diff = std::max(max_m16_fp32_diff, std::fabs(logits_m16_spec[idx] - logits_ref[idx]));
+            }
+        }
+        check(max_ref_abs > 1e-3f, "Zipf lm_head K=2048 H128+suh test produces non-trivial logits");
+        check(max_m1_diff < 1e-5f, "Zipf lm_head M=1 specialized & gen_even match generic_m1 FP32 (< 1e-5)");
+        check(max_m16_exact_diff == 0.0f, "Zipf lm_head M=16 specialized & gen_even match BF16 DPAS reference bit-exact");
+        check(max_m16_fp32_diff <= std::max(2e-2f, 2e-2f * max_ref_abs),
+              "Zipf lm_head M=16 BF16 DPAS matches FP32 generic_m1 within BF16 rounding tolerance");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2625,6 +2956,7 @@ int main(int argc, char** argv) {
     test_kroq_k4a_moe_dev_meta();
     test_wave3b_5to6bpw_and_zipf_adjoint();
     test_phase_b1_sub1bpw_and_variable_4bucket_slab();
+    test_wave4c2_zipf_lmhead_turbo_m1_and_m16();
 
     if (g_fails != 0) {
         std::fprintf(stderr, "test_xefitq_v4_cpu: %d failure(s)\n", g_fails);

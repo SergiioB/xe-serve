@@ -142,7 +142,8 @@ struct XeFitqV4Kernels {
     ze_kernel_handle_t k_verify_m16_h128_k4 = nullptr, k_verify_m16_h128_k3 = nullptr, k_verify_m16_h128_k2 = nullptr;
     ze_kernel_handle_t k_quad_m1_k4 = nullptr, k_quad_m1_k3 = nullptr, k_quad_splitk_epi = nullptr;
     ze_kernel_handle_t k_zipf_embed = nullptr, k_lora_merge = nullptr;
-    ze_kernel_handle_t k_zipf_lmh_k3p5 = nullptr, k_zipf_lmh_k4 = nullptr, k_zipf_lmh_k6 = nullptr, k_zipf_lmh_generic = nullptr;
+    ze_kernel_handle_t k_zipf_lmh_k3p5 = nullptr, k_zipf_lmh_k4 = nullptr, k_zipf_lmh_k4p5 = nullptr, k_zipf_lmh_k5 = nullptr, k_zipf_lmh_k6 = nullptr, k_zipf_lmh_gen_even = nullptr, k_zipf_lmh_generic = nullptr;
+    ze_kernel_handle_t k_zipf_lmh_k3p5_m16 = nullptr, k_zipf_lmh_k4_m16 = nullptr, k_zipf_lmh_k4p5_m16 = nullptr, k_zipf_lmh_k5_m16 = nullptr, k_zipf_lmh_k6_m16 = nullptr, k_zipf_lmh_gen_even_m16 = nullptr;
 
     // Prefill (auto-large-GRF: eu=8 ActQ/Strip, eu=4 XMX GEMM; 0 B spill on bmg_g21 & bmg_g31).
     ze_kernel_handle_t k_actq_had16 = nullptr, k_actq_had128 = nullptr, k_actq_had16_g128 = nullptr, k_actq_had128_g128 = nullptr, k_silu_mul_actq = nullptr;
@@ -313,7 +314,12 @@ struct XeFitqV4Kernels {
         k_quad_splitk_epi  = gk(mod_decode, "xefitq_v4_quad_splitk_h128_epilogue"); k_zipf_embed    = gk(mod_decode, "xefitq_v4_zipf_embed_gather_bf16");
         k_lora_merge       = gk(mod_decode, "xefitq_v4_lora_merge_rot_bf16");
         k_zipf_lmh_k3p5    = gk(mod_decode, "xefitq_v4_zipf_lmhead_k3p5_m1");       k_zipf_lmh_k4   = gk(mod_decode, "xefitq_v4_zipf_lmhead_k4_m1");
-        k_zipf_lmh_k6      = gk(mod_decode, "xefitq_v4_zipf_lmhead_k6_m1");         k_zipf_lmh_generic = gk(mod_decode, "xefitq_v4_zipf_lmhead_generic_m1");
+        k_zipf_lmh_k4p5    = gk(mod_decode, "xefitq_v4_zipf_lmhead_k4p5_m1");       k_zipf_lmh_k5   = gk(mod_decode, "xefitq_v4_zipf_lmhead_k5_m1");
+        k_zipf_lmh_k6      = gk(mod_decode, "xefitq_v4_zipf_lmhead_k6_m1");         k_zipf_lmh_gen_even = gk(mod_decode, "xefitq_v4_zipf_lmhead_gen_even_m1");
+        k_zipf_lmh_generic = gk(mod_decode, "xefitq_v4_zipf_lmhead_generic_m1");
+        k_zipf_lmh_k3p5_m16 = gk(mod_decode, "xefitq_v4_zipf_lmhead_k3p5_m16");     k_zipf_lmh_k4_m16 = gk(mod_decode, "xefitq_v4_zipf_lmhead_k4_m16");
+        k_zipf_lmh_k4p5_m16 = gk(mod_decode, "xefitq_v4_zipf_lmhead_k4p5_m16");     k_zipf_lmh_k5_m16 = gk(mod_decode, "xefitq_v4_zipf_lmhead_k5_m16");
+        k_zipf_lmh_k6_m16   = gk(mod_decode, "xefitq_v4_zipf_lmhead_k6_m16");       k_zipf_lmh_gen_even_m16 = gk(mod_decode, "xefitq_v4_zipf_lmhead_gen_even_m16");
 
         k_actq_had16 = gk(mod_prefill, "xefitq_v4_prefill_had16_actq_s8"); k_actq_had128 = gk(mod_prefill, "xefitq_v4_prefill_had128_actq_s8");
         k_actq_had16_g128 = gk(mod_prefill, "xefitq_v4_prefill_had16_actq_g128_s8"); k_actq_had128_g128 = gk(mod_prefill, "xefitq_v4_prefill_had128_actq_g128_s8");
@@ -726,65 +732,9 @@ inline void xefitq_v4_launch_verify_m2_16(
 
 // Prefill actq, strip_s8, and FP16 exact launch helpers live in xefitq_v4_prefill_dispatch.hpp (included below).
 
-inline void xefitq_v4_launch_zipf_embed(
-    L0Runtime& l0, const XeFitqV4Kernels& k,
-    const void* d_token_ids, const void* d_row_tier, const void* d_block_prefix,
-    const void* d_tier_bpw_n16, const void* d_tier_payload_off, const void* d_payload_all,
-    const void* d_row_scale, const void* d_row_offset, const void* d_suh_bit1,
-    void* d_out_bf16, int m_rows, int vocab, int k_in, int k_pad, int num_tiers, uint32_t z_flags) {
-    if (m_rows <= 0) return;
-    if (!k.k_zipf_embed) throw std::runtime_error("missing xefitq_v4_zipf_embed_gather_bf16");
-    l0.launch(k.k_zipf_embed, static_cast<uint32_t>(m_rows), 1u, 1u, 128u, 1u, 1u,
-              d_token_ids, d_row_tier, d_block_prefix, d_tier_bpw_n16, d_tier_payload_off,
-              d_payload_all, d_row_scale, d_row_offset, d_suh_bit1, d_out_bf16,
-              m_rows, vocab, k_in, k_pad, num_tiers, z_flags);
-}
-
-inline void xefitq_v4_launch_zipf_lmhead(
-    L0Runtime& l0, const XeFitqV4Kernels& k, const void* d_x_bf16, const void* d_payload_all,
-    const std::vector<uint16_t>& tier_bpw_n16, const std::vector<uint32_t>& tier_offsets,
-    const std::vector<uint64_t>& tier_payload_off, const void* d_row_scale, const void* d_row_offset,
-    const void* d_suh_bit1, const void* d_inv_perm, void* d_logits_f32,
-    int k_in, int k_pad, uint32_t z_flags) {
-    if (!k.k_zipf_lmh_generic) throw std::runtime_error("missing xefitq_v4_zipf_lmhead_generic_m1");
-    const bool fast_ok = ((z_flags & (1u << 5)) != 0u) && ((z_flags & (1u << 3)) == 0u);
-    const auto* base = static_cast<const uint16_t*>(d_payload_all);
-    for (size_t t = 0; t < tier_bpw_n16.size(); ++t) {
-        const uint32_t row0 = tier_offsets[t];
-        const int rows = static_cast<int>(tier_offsets[t + 1u] - row0);
-        if (rows <= 0) continue;
-        const uint32_t n16 = tier_bpw_n16[t];
-        const void* tp = base + tier_payload_off[t];
-        const uint32_t gx = static_cast<uint32_t>((rows + 63) / 64);
-        ze_kernel_handle_t fk = !fast_ok ? nullptr
-            : (n16 == 64u ? k.k_zipf_lmh_k4 : (n16 == 56u ? k.k_zipf_lmh_k3p5 : (n16 == 96u ? k.k_zipf_lmh_k6 : nullptr)));
-        if (fk != nullptr) {
-            l0.launch(fk, gx, 1u, 1u, 256u, 1u, 1u,
-                      d_x_bf16, tp, d_row_scale, d_suh_bit1, d_inv_perm, d_logits_f32,
-                      row0, rows, k_in, k_pad, z_flags);
-        } else {
-            l0.launch(k.k_zipf_lmh_generic, gx, 1u, 1u, 256u, 1u, 1u,
-                      d_x_bf16, tp, d_row_scale, d_row_offset, d_suh_bit1, d_inv_perm, d_logits_f32,
-                      row0, rows, k_in, k_pad, n16, z_flags);
-        }
-    }
-}
-
-inline void xefitq_v4_launch_lora_merge(
-    L0Runtime& l0, const XeFitqV4Kernels& k,
-    const void* d_base_bf16, const void* d_b_mat, const void* d_h_lora,
-    const void* d_svh_f16, void* d_out_bf16,
-    int m_rows, int n_dim, int rank, float lora_scale, int h_mode) {
-    if (m_rows <= 0 || n_dim <= 0) return;
-    if (!k.k_lora_merge) throw std::runtime_error("missing xefitq_v4_lora_merge_rot_bf16");
-    const uint32_t gx = static_cast<uint32_t>((n_dim + 127) / 128);
-    l0.launch(k.k_lora_merge, gx, static_cast<uint32_t>(m_rows), 1u, 128u, 1u, 1u,
-              d_base_bf16, d_b_mat, d_h_lora, d_svh_f16, d_out_bf16,
-              m_rows, n_dim, rank, lora_scale, h_mode);
-}
-
 #endif // XE_SAFETENSORS_CPU_ONLY
 
 } // namespace xe2
 
+#include "xefitq_v4_zipf_dispatch.hpp"
 #include "xefitq_v4_prefill_dispatch.hpp"

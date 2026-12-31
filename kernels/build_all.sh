@@ -366,10 +366,11 @@ TARGETS = [
      3, True, None),
     # Optional XeFITQ v4.1 decode, speculative verify, Zipf-MCKP embed gather & rotated LoRA merge
     # (kernels/xefitq_v4_decode.cl): pure 128-GRF, 0-spill gated on bmg_g21 & bmg_g31.
-    # 78 = 69 + 9 (Phase B3 Crown: solo/pair/triple SIMD32 M=1 for k3p5, k5, and gen_even [12..96]).
+    # 82 = 73 + 9 (Phase B3 Crown: solo/pair/triple SIMD32 M=1 for k3p5, k5, and gen_even [12..96]).
+    # 91 = 82 + 9 (Crown v2.1 Zipf lm_head: M=1 k4p5/k5/gen_even + batched M=2..16 XMX k4/k3p5/k4p5/k5/k6/gen_even).
     ("xefitq_v4_decode", "xefitq_v4_decode.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     82, True, None),
+     91, True, None),
     # Optional XeFITQ v4.1 XMX DPAS prefill (s8xs8 row + g128 + kslice + exact FP16 fallback + 1/8 bpw Bresenham strips)
     # (kernels/xefitq_v4_prefill.cl): auto-large-GRF (eu=8 ActQ/Strip, eu=4 XMX GEMM), 0-spill gated on bmg_g21 & bmg_g31.
     # 55 = 57 - 2 dead kernels (xefitq_v4_prefill_had16_actq_s8_sat, xefitq_v4_prefill_had16_actq_s8_f16bias).

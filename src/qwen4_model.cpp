@@ -20036,14 +20036,23 @@ void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, b
     } else if (xefitq_ && xefitq_->zipf_lmh.loaded) {
         const auto& z = xefitq_->zipf_lmh;
         const auto& zi = z.gpu.index;
-        for (int r = 0; r < M; ++r) {
-            const void* x_r = static_cast<const uint16_t*>(h_final) + (size_t)r * (size_t)cfg_.hidden_size;
-            void* lg_r = static_cast<float*>(d_logits_) + (size_t)r * (size_t)eff_V;
-            xefitq_v4_launch_zipf_lmhead(
-                l0_, xefitq_->kernels, x_r, z.d_payload_all,
+        const bool fast_ok = ((z.z_flags & (1u << 5)) != 0u) && ((z.z_flags & (1u << 3)) == 0u);
+        if (M > 1 && fast_ok && !env_flag_on("XE_QWEN4_NO_ZIPF_BATCH")) {
+            xefitq_v4_launch_zipf_lmhead_batched(
+                l0_, xefitq_->kernels, h_final, z.d_payload_all,
                 zi.tier_bpw_n16, zi.tier_offsets, z.tier_payload_off,
                 z.gpu.d_row_scale, z.gpu.d_row_offset, z.gpu.d_suh_bit1, z.gpu.d_inv_perm,
-                lg_r, cfg_.hidden_size, (int)zi.hdr.k_pad, z.z_flags);
+                d_logits_, M, eff_V, cfg_.hidden_size, (int)zi.hdr.k_pad, z.z_flags);
+        } else {
+            for (int r = 0; r < M; ++r) {
+                const void* x_r = static_cast<const uint16_t*>(h_final) + (size_t)r * (size_t)cfg_.hidden_size;
+                void* lg_r = static_cast<float*>(d_logits_) + (size_t)r * (size_t)eff_V;
+                xefitq_v4_launch_zipf_lmhead(
+                    l0_, xefitq_->kernels, x_r, z.d_payload_all,
+                    zi.tier_bpw_n16, zi.tier_offsets, z.tier_payload_off,
+                    z.gpu.d_row_scale, z.gpu.d_row_offset, z.gpu.d_suh_bit1, z.gpu.d_inv_perm,
+                    lg_r, cfg_.hidden_size, (int)zi.hdr.k_pad, z.z_flags);
+            }
         }
         if (!(compute_topk && tp_size_ > 1 && !use_shadow_draft)) {
             const int argmax_wg = argmax_stage1_groups(eff_V);
