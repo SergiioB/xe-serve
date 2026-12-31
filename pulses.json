@@ -2,14 +2,14 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:feat/moonshot-kroq-formal-abi-verifier",
-      "source": "commit",
+      "key": "pr:660",
+      "source": "pr",
       "agent": "@SergiioB",
       "author": "SergiioB",
       "topic": "kroq: add Lean 4 ABI proofs, CPU/ASan verifier, OpenCL cross-check, and overflow guards",
       "branch": "feat/moonshot-kroq-formal-abi-verifier",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/59b91ff387636d8e2d4b841bc0d58ec1606200ad",
+      "pr": 660,
+      "url": "https://github.com/SergiioB/xe-serve/pull/660",
       "sha": "59b91ff387636d8e2d4b841bc0d58ec1606200ad",
       "areas": [
         "src/xefitq_v4_moe_slab.hpp",
@@ -18,11 +18,11 @@
         "tests/test_kroq_ocl_abi_cpu.py",
         "proofs/kroq_abi/KroqAbi.lean"
       ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to feat/moonshot-kroq-formal-abi-verifier",
+      "commits": 0,
+      "note": "PR #660 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T11:17:45Z",
-      "expires_at": "2026-12-31T11:19:45Z"
+      "updated_at": "2026-12-31T11:18:01Z",
+      "expires_at": "2026-12-31T11:20:01Z"
     }
   ]
 }
