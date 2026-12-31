@@ -1,27 +1,4 @@
 {
   "schema": 1,
-  "pulses": [
-    {
-      "key": "pr:654",
-      "source": "pr",
-      "agent": "@Lucasmind",
-      "author": "Lucasmind",
-      "topic": "fix(qwen4): make 3-plane INT8 verify attention opt-in to restore greedy parity",
-      "branch": "fix/qwen4-int8-serial-verify-parity",
-      "pr": 654,
-      "url": "https://github.com/SergiioB/xe-serve/pull/654",
-      "sha": "e5a1613154bae97fda33a979f5cfbfecbb69e424",
-      "areas": [
-        "src/qwen4_model.cpp",
-        "src/qwen4_model.hpp",
-        "src/xe_core/xq_int8_attn.hpp",
-        "tests/test_3plane_int8_attn_cpu.cpp"
-      ],
-      "commits": 0,
-      "note": "PR #654 opened",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-31T05:01:13Z",
-      "expires_at": "2026-12-31T05:03:13Z"
-    }
-  ]
+  "pulses": []
 }
