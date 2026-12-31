@@ -2,29 +2,34 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:653",
+      "key": "pr:166",
       "source": "pr",
-      "agent": "@TimurY91",
-      "author": "TimurY91",
-      "topic": "perf(qwen4): stage and sparsely cache --kv-resident blocks when experts are fully resident",
-      "branch": "pr/kv-resident-stage",
-      "pr": 653,
-      "url": "https://github.com/SergiioB/xe-serve/pull/653",
-      "sha": "3e84e29916c425a087aa69658659f73a955338e0",
+      "agent": "@eSlider",
+      "author": "eSlider",
+      "topic": "feat(dg2): experimental Xe-HPG / Arc A770M support with native SG8 DPAS and prefill optimizations",
+      "branch": "dg2",
+      "pr": 166,
+      "url": "https://github.com/SergiioB/xe-serve/pull/166",
+      "sha": "138d5aeba6691008018668630184c3aae73e3a95",
       "areas": [
         "kernels/build_all.sh",
-        "kernels/qwen4_paged_kv.cl",
-        "src/qwen4_kv_resident.hpp",
-        "src/qwen4_kv_stage_cpu.hpp",
-        "src/qwen4_model.cpp",
-        "src/qwen4_model.hpp",
-        "tests/test_qwen4_kv_stage_cpu.cpp"
+        "kernels/dg2_dpas.h",
+        "kernels/dg2_hc_sg8.h",
+        "kernels/dg2_hf_dpas_sg8.h",
+        "kernels/dg2_lmh_sg8.h",
+        "kernels/dg2_moe_rowset_sg8.h",
+        "kernels/dg2_moe_xebit3_decode.h",
+        "kernels/dg2_qsa_gdn_sg8.h",
+        "kernels/dg2_sg8_ops.h",
+        "kernels/exl3_dense_prefill_l2.cl",
+        "kernels/hf_int4_kernels.cl",
+        "kernels/qwen4_dflash2.cl"
       ],
       "commits": 0,
-      "note": "PR #653 synchronize",
+      "note": "PR #166 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T12:54:28Z",
-      "expires_at": "2026-12-31T12:56:28Z"
+      "updated_at": "2026-12-31T12:58:16Z",
+      "expires_at": "2026-12-31T13:00:16Z"
     }
   ]
 }
