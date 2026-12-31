@@ -2,6 +2,36 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "branch:main",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "Merge pull request #669 from SergiioB/fix/deepseek-v41-flash-exhaustive-bug-sweep",
+      "branch": "main",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/cb1a0dbd5b85a08468d151998583ada2e45ac568",
+      "sha": "cb1a0dbd5b85a08468d151998583ada2e45ac568",
+      "areas": [
+        "src/json_mini.hpp",
+        "src/nemochonk_model.cpp",
+        "src/pd_http_bridge.hpp",
+        "src/proto_common.hpp",
+        "src/qwen4_lora.hpp",
+        "src/qwen4_spatial_patch_cache.hpp",
+        "src/router_server.cpp",
+        "src/sampler.hpp",
+        "src/thinking_budget.hpp",
+        "src/tokenizer.cpp",
+        "src/update_check.hpp",
+        "src/xe_core/command_pipeline.hpp"
+      ],
+      "commits": 14,
+      "note": "Pushed 14 commit(s) to main",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-31T12:22:44Z",
+      "expires_at": "2026-12-31T12:24:44Z"
+    },
+    {
       "key": "pr:668",
       "source": "pr",
       "agent": "@SergiioB",
