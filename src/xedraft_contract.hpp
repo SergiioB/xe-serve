@@ -23,6 +23,7 @@
 #include <span>
 #include <sstream>
 #include <stdexcept>
+#include "env_num.hpp"
 #include <string>
 #include <vector>
 
@@ -316,10 +317,10 @@ inline uint64_t estimate_dflash_vram_reserve_bytes(const std::string& dflash_dir
     // (only the 4K ring is copied), so its reserve drops by default_compact_v * hidden bytes.
     if (root.has("dflash_config")) {
         uint64_t reserve = safetensors_bytes;
-        const char* hi = std::getenv("XE_DFLASH_HEAD_INPLACE");
+        const char* hi = env_str("XE_DFLASH_HEAD_INPLACE");
         const bool head_inplace = !(hi != nullptr && std::string(hi) == "0");
-        const char* cv = std::getenv("XE_DFLASH_COMPACT_V");
-        if (head_inplace && (cv == nullptr || cv[0] == '\0') &&
+        const char* cv = env_str("XE_DFLASH_COMPACT_V");
+        if (head_inplace && cv == nullptr &&
             root.has("hidden_size") && root.at("hidden_size").is_integral_number() &&
             root.has("vocab_size") && root.at("vocab_size").is_integral_number()) {
             const uint64_t H = (uint64_t)root.at("hidden_size").i64;
@@ -327,7 +328,7 @@ inline uint64_t estimate_dflash_vram_reserve_bytes(const std::string& dflash_dir
             const uint64_t compact_v = (V > 65536) ? 65536ULL : 0ULL;
             const uint64_t saved = compact_v * H;
             reserve = (reserve > saved) ? (reserve - saved) : 0ULL;
-            if (const char* cut = std::getenv("XE_DFLASH_RESERVE_CUT_MB")) {
+            if (const char* cut = env_str("XE_DFLASH_RESERVE_CUT_MB")) {
                 const uint64_t mb = (uint64_t)std::max(0, std::atoi(cut));
                 const uint64_t bytes = mb << 20;
                 reserve = (reserve > bytes) ? (reserve - bytes) : 0ULL;

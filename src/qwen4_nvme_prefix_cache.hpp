@@ -13,7 +13,9 @@
 #include "json_mini.hpp"
 #include "qwen4_gdn_state.hpp"
 #include "qwen4_kv_layout.hpp"
+#include "nvme_parallel_io.hpp"
 #include "qwen4_prefix_cache.hpp"
+#include "qwen4_xep3_io.hpp"
 
 #include <algorithm>
 #include <array>
@@ -31,6 +33,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -45,6 +48,9 @@
 
 #include <fcntl.h>
 #include <sys/file.h>
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -58,17 +64,11 @@ static_assert(std::endian::native == std::endian::little,
 // ---------------------------------------------------------------------------
 // 2. XEP3 v1 binary format constants & 4096-byte aligned header
 // ---------------------------------------------------------------------------
-inline constexpr size_t   kXep3Align      = 4096;
 inline constexpr uint32_t kXep3Magic      = 0x33504558u; // LE bytes 'X','E','P','3'
 inline constexpr uint16_t kXep3Version    = 1u;
 inline constexpr uint32_t kXep3MaxRanks   = 32u;
 inline constexpr uint8_t  kXep3FlagMtp    = 1u << 0;
 inline constexpr uint8_t  kXep3FlagDFlash = 1u << 1;
-inline constexpr size_t   kXep3IoChunk    = 4ULL << 20;  // 4 MiB aligned bounce buffer
-
-inline constexpr uint64_t xep3_align_up(uint64_t n) {
-    return (n + (kXep3Align - 1)) & ~static_cast<uint64_t>(kXep3Align - 1);
-}
 
 struct Xep3RankMeta {
     uint32_t len;                // Q4RankSnapshot::len
@@ -356,40 +356,6 @@ inline uint64_t compute_q4_model_identity_hash(const std::string& model_path,
 // ---------------------------------------------------------------------------
 namespace nvme_prefix_detail {
 
-struct AlignedBuf {
-    uint8_t* ptr = nullptr;
-    size_t cap = 0;
-
-    AlignedBuf() = default;
-    explicit AlignedBuf(size_t bytes) { alloc(bytes); }
-    ~AlignedBuf() { reset(); }
-    AlignedBuf(const AlignedBuf&) = delete;
-    AlignedBuf& operator=(const AlignedBuf&) = delete;
-    AlignedBuf(AlignedBuf&& o) noexcept : ptr(o.ptr), cap(o.cap) { o.ptr = nullptr; o.cap = 0; }
-    AlignedBuf& operator=(AlignedBuf&& o) noexcept {
-        if (this != &o) { reset(); ptr = o.ptr; cap = o.cap; o.ptr = nullptr; o.cap = 0; }
-        return *this;
-    }
-
-    void reset() noexcept {
-        if (ptr) xe_aligned_free(ptr);
-        ptr = nullptr;
-        cap = 0;
-    }
-
-    void alloc(size_t bytes) {
-        reset();
-        const size_t aligned = static_cast<size_t>(xep3_align_up(std::max<size_t>(bytes, kXep3Align)));
-        void* raw = nullptr;
-        const int rc = ::posix_memalign(&raw, kXep3Align, aligned);
-        if (rc != 0 || !raw) {
-            throw std::bad_alloc();
-        }
-        ptr = static_cast<uint8_t*>(raw);
-        cap = aligned;
-    }
-};
-
 inline uint64_t hash_images(std::span<const Qwen4ImageKey> images) {
     uint64_t h = 0xCBF29CE484222325ULL;
     auto mix = [&](const void* p, size_t n) {
@@ -485,13 +451,6 @@ inline uint32_t compute_header_crc32c(const Xep3FileHeader& hdr) {
     Xep3FileHeader copy = hdr;
     copy.header_crc32c = 0;
     return xe_crc32c(reinterpret_cast<const uint8_t*>(&copy), sizeof(copy));
-}
-
-inline bool all_zero(const uint8_t* p, size_t n) {
-    for (size_t i = 0; i < n; ++i) {
-        if (p[i] != 0) return false;
-    }
-    return true;
 }
 
 // Visit every payload byte of a Q4PrefixEntry in canonical deterministic order.
@@ -623,8 +582,62 @@ inline void visit_entry_payload(const Q4PrefixEntry& e, SinkFn&& sink,
 inline uint64_t estimate_entry_disk_bytes(const Q4PrefixEntry& e,
                                           uint64_t* payload_bytes_out = nullptr,
                                           std::array<uint64_t, kXep3MaxRanks>* rank_bytes_out = nullptr) {
-    uint64_t payload = 0;
-    visit_entry_payload(e, [&](const uint8_t*, size_t n) { payload += n; }, rank_bytes_out);
+    if (e.ranks.size() > kXep3MaxRanks) {
+        throw std::runtime_error("Fail-closed: Q4PrefixEntry rank count exceeds kXep3MaxRanks");
+    }
+    auto vec_bytes = [](const std::vector<uint8_t>& v) -> uint64_t {
+        return 8ULL + static_cast<uint64_t>(v.size());
+    };
+    auto vvec_bytes = [&](const std::vector<std::vector<uint8_t>>& vv) -> uint64_t {
+        uint64_t s = 4ULL;
+        for (const auto& v : vv) s += vec_bytes(v);
+        return s;
+    };
+    auto cow_bytes = [](const Q4CowBuf& cb) -> uint64_t {
+        size_t actual = 0;
+        for (const auto& blk : cb.blocks) {
+            if (blk) actual += blk->size();
+        }
+        if (actual != cb.total_bytes) {
+            throw std::runtime_error("Fail-closed: Q4CowBuf total_bytes mismatch during XEP3 serialization");
+        }
+        return 16ULL + static_cast<uint64_t>(cb.total_bytes);
+    };
+    auto vcow_bytes = [&](const std::vector<Q4CowBuf>& vc) -> uint64_t {
+        uint64_t s = 4ULL;
+        for (const auto& cb : vc) s += cow_bytes(cb);
+        return s;
+    };
+
+    uint64_t payload = static_cast<uint64_t>(e.tokens.size()) * sizeof(int32_t);
+    payload += static_cast<uint64_t>(e.images.size()) * (32ULL + 16ULL);
+    for (size_t r = 0; r < e.ranks.size(); ++r) {
+        const auto& rk = e.ranks[r];
+        const uint64_t r_bytes =
+            8ULL + // len(4) + has_mtp(1) + gdn_dtype(1) + pad(2)
+            vec_bytes(rk.ple_conv_ring) +
+            vvec_bytes(rk.S_state) +
+            vvec_bytes(rk.conv_ring) +
+            vcow_bytes(rk.k_cache) +
+            vcow_bytes(rk.v_cache) +
+            vcow_bytes(rk.k_scale) +
+            vcow_bytes(rk.v_scale) +
+            vvec_bytes(rk.k_sink) +
+            vvec_bytes(rk.v_sink) +
+            vvec_bytes(rk.idx_raw_k_ring) +
+            vcow_bytes(rk.idx_k_pool) +
+            cow_bytes(rk.mtp_k_cache) +
+            cow_bytes(rk.mtp_v_cache) +
+            cow_bytes(rk.mtp_k_scale) +
+            cow_bytes(rk.mtp_v_scale) +
+            vec_bytes(rk.mtp_k_sink) +
+            vec_bytes(rk.mtp_v_sink) +
+            vec_bytes(rk.mtp_idx_raw_k_ring) +
+            cow_bytes(rk.mtp_idx_k_pool);
+        if (rank_bytes_out) (*rank_bytes_out)[r] = r_bytes;
+        payload += r_bytes;
+    }
+    payload += vvec_bytes(e.df_k_cache) + vvec_bytes(e.df_v_cache);
     if (payload_bytes_out) *payload_bytes_out = payload;
     return xep3_align_up(kXep3Align + payload);
 }
@@ -667,174 +680,26 @@ inline bool read_exact_fd(int fd, uint8_t* buf, size_t n, int& err_out) {
     return true;
 }
 
-// Streaming 4096-aligned reader with incremental CRC32C and strict bounds checking.
-class AlignedPayloadReader {
-    int fd_ = -1;
-    uint64_t payload_total_ = 0;
-    uint64_t payload_consumed_ = 0;
-    uint64_t disk_remaining_ = 0;
-    uint32_t crc_ = 0;
-    AlignedBuf buf_;
-    size_t pos_ = 0;
-    size_t avail_ = 0;
-    bool io_failed_ = false;
-    bool corrupt_ = false;
-
-    bool refill() {
-        if (disk_remaining_ == 0) {
-            corrupt_ = true;
-            return false;
-        }
-        const size_t want = static_cast<size_t>(std::min<uint64_t>(disk_remaining_, buf_.cap));
-        int err = 0;
-        if (!read_exact_fd(fd_, buf_.ptr, want, err)) {
-            if (err != 0) io_failed_ = true;
-            else corrupt_ = true;
-            return false;
-        }
-        disk_remaining_ -= want;
-        pos_ = 0;
-        avail_ = want;
-        return true;
-    }
-
-public:
-    AlignedPayloadReader(int fd, uint64_t payload_bytes, uint64_t disk_payload_bytes)
-        : fd_(fd), payload_total_(payload_bytes), disk_remaining_(disk_payload_bytes) {
-        const size_t chunk = static_cast<size_t>(std::min<uint64_t>(
-            std::max<uint64_t>(disk_payload_bytes, kXep3Align), kXep3IoChunk));
-        buf_.alloc(chunk);
-    }
-
-    uint64_t remaining_payload() const { return payload_total_ - payload_consumed_; }
-    uint64_t consumed_payload() const { return payload_consumed_; }
-    bool io_failed() const { return io_failed_; }
-    bool corrupt() const { return corrupt_; }
-    uint32_t crc32c() const { return crc_; }
-
-    bool read_bytes(uint8_t* dst, size_t n) {
-        if (n > remaining_payload()) {
-            corrupt_ = true;
-            return false;
-        }
-        size_t off = 0;
-        while (off < n) {
-            if (pos_ == avail_) {
-                if (!refill()) return false;
-            }
-            const size_t take = std::min(n - off, avail_ - pos_);
-            const uint8_t* src = buf_.ptr + pos_;
-            crc_ = xe_crc32c(src, take, crc_);
-            if (dst) std::memcpy(dst + off, src, take);
-            pos_ += take;
-            off += take;
-            payload_consumed_ += take;
-        }
-        return true;
-    }
-
-    bool read_u8(uint8_t& v) { return read_bytes(&v, 1); }
-    bool read_u16(uint16_t& v) { return read_bytes(reinterpret_cast<uint8_t*>(&v), 2); }
-    bool read_u32(uint32_t& v) { return read_bytes(reinterpret_cast<uint8_t*>(&v), 4); }
-    bool read_i32(int32_t& v) { return read_bytes(reinterpret_cast<uint8_t*>(&v), 4); }
-    bool read_u64(uint64_t& v) { return read_bytes(reinterpret_cast<uint8_t*>(&v), 8); }
-
-    bool read_vec(std::vector<uint8_t>& out) {
-        uint64_t sz = 0;
-        if (!read_u64(sz) || sz > remaining_payload()) {
-            corrupt_ = true;
-            return false;
-        }
-        out.resize(static_cast<size_t>(sz));
-        return sz == 0 || read_bytes(out.data(), static_cast<size_t>(sz));
-    }
-
-    bool read_vec_of_vecs(std::vector<std::vector<uint8_t>>& out, size_t max_count = 1024) {
-        uint32_t cnt = 0;
-        if (!read_u32(cnt) || cnt > max_count) {
-            corrupt_ = true;
-            return false;
-        }
-        out.resize(cnt);
-        for (uint32_t i = 0; i < cnt; ++i) {
-            if (!read_vec(out[i])) return false;
-        }
-        return true;
-    }
-
-    bool read_cow(Q4CowBuf& out) {
-        uint64_t blk_bytes = 0;
-        uint64_t tot_bytes = 0;
-        if (!read_u64(blk_bytes) || !read_u64(tot_bytes) || tot_bytes > remaining_payload()) {
-            corrupt_ = true;
-            return false;
-        }
-        out.clear();
-        out.block_bytes = static_cast<size_t>(blk_bytes);
-        out.total_bytes = static_cast<size_t>(tot_bytes);
-        if (tot_bytes == 0) return true;
-        const size_t step = (blk_bytes > 0) ? static_cast<size_t>(blk_bytes) : static_cast<size_t>(tot_bytes);
-        const size_t n_blocks = static_cast<size_t>((tot_bytes + step - 1) / step);
-        if (n_blocks > 65536u) {
-            corrupt_ = true;
-            return false;
-        }
-        out.blocks.reserve(n_blocks);
-        size_t left = static_cast<size_t>(tot_bytes);
-        while (left > 0) {
-            const size_t len = std::min(step, left);
-            auto blk = std::make_shared<Q4PageBytes>(len);
-            if (!read_bytes(blk->data(), len)) return false;
-            out.blocks.push_back(std::move(blk));
-            left -= len;
-        }
-        return true;
-    }
-
-    bool read_vec_of_cow(std::vector<Q4CowBuf>& out, size_t max_count = 1024) {
-        uint32_t cnt = 0;
-        if (!read_u32(cnt) || cnt > max_count) {
-            corrupt_ = true;
-            return false;
-        }
-        out.resize(cnt);
-        for (uint32_t i = 0; i < cnt; ++i) {
-            if (!read_cow(out[i])) return false;
-        }
-        return true;
-    }
-
-    // Verify all trailing alignment padding bytes after payload_total_ are zero.
-    bool verify_zero_tail() {
-        if (payload_consumed_ != payload_total_) {
-            corrupt_ = true;
-            return false;
-        }
-        while (pos_ < avail_) {
-            if (buf_.ptr[pos_++] != 0) {
-                corrupt_ = true;
-                return false;
-            }
-        }
-        while (disk_remaining_ > 0) {
-            if (!refill()) return false;
-            if (!all_zero(buf_.ptr, avail_)) {
-                corrupt_ = true;
-                return false;
-            }
-            pos_ = avail_;
-        }
-        return true;
-    }
-};
-
-// Streaming 4096-aligned writer using a bounded bounce buffer.
+// Streaming 4096-aligned writer using a bounded bounce buffer with optional single-pass
+// L2-hot Castagnoli CRC32C over payload bytes [4096 .. 4096 + payload_bytes).
 class AlignedFileWriter {
+    static constexpr size_t kCrcStride = 256ULL << 10; // L2-hot contiguous CRC stripe
     int fd_ = -1;
     AlignedBuf buf_;
     size_t used_ = 0;
+    size_t crc_pos_ = 0;
+    uint64_t flushed_bytes_ = 0;
+    uint32_t payload_crc_ = 0;
+    bool hash_payload_ = false;
     int last_err_ = 0;
     bool ok_ = true;
+
+    void advance_crc() {
+        if (hash_payload_ && used_ > crc_pos_) {
+            payload_crc_ = xe_crc32c(buf_.ptr + crc_pos_, used_ - crc_pos_, payload_crc_);
+            crc_pos_ = used_;
+        }
+    }
 
     bool flush_buf() {
         if (used_ == 0) return true;
@@ -844,7 +709,9 @@ class AlignedFileWriter {
             ok_ = false;
             return false;
         }
+        flushed_bytes_ += used_;
         used_ = 0;
+        crc_pos_ = 0;
         return true;
     }
 
@@ -858,6 +725,15 @@ public:
     bool ok() const { return ok_; }
     int last_errno() const { return last_err_; }
 
+    // Reserve the 4096-byte header slot and begin hashing all subsequent payload bytes.
+    void begin_payload_with_header_slot() {
+        std::memset(buf_.ptr, 0, kXep3Align);
+        used_ = kXep3Align;
+        crc_pos_ = kXep3Align;
+        payload_crc_ = 0;
+        hash_payload_ = true;
+    }
+
     void write(const uint8_t* data, size_t n) {
         if (!ok_ || n == 0) return;
         size_t off = 0;
@@ -867,19 +743,46 @@ public:
             std::memcpy(buf_.ptr + used_, data + off, take);
             used_ += take;
             off += take;
+            if (hash_payload_ && (used_ - crc_pos_) >= kCrcStride) {
+                advance_crc();
+            }
             if (used_ == buf_.cap) {
+                advance_crc();
                 if (!flush_buf()) return;
             }
         }
     }
 
-    bool finish_aligned(bool do_fsync, bool drop_page_cache) {
+    // Finalize payload CRC32C strictly BEFORE tail zero-padding is appended.
+    uint32_t finalize_payload_crc() {
+        advance_crc();
+        hash_payload_ = false;
+        return payload_crc_;
+    }
+
+    // Finalize payload + header: zero-syscall in-buffer patch when unflushed (<= 16 MiB),
+    // or sequential tail flush followed by 4096-aligned offset-0 pwrite before fsync (> 16 MiB).
+    bool finish_with_header(const Xep3FileHeader& hdr, bool do_fsync, bool drop_page_cache) {
         if (!ok_) return false;
+        const bool in_buffer = (flushed_bytes_ == 0);
+        if (in_buffer) {
+            std::memcpy(buf_.ptr, &hdr, sizeof(hdr));
+        }
         if (used_ > 0) {
             const size_t aligned = static_cast<size_t>(xep3_align_up(used_));
             if (aligned > used_) std::memset(buf_.ptr + used_, 0, aligned - used_);
             used_ = aligned;
             if (!flush_buf()) return false;
+        }
+        if (!in_buffer) {
+            AlignedBuf hdr_page(kXep3Align);
+            std::memcpy(hdr_page.ptr, &hdr, sizeof(hdr));
+            int err = 0;
+            if (!nvme_io::pwrite_all(fd_, hdr_page.ptr, kXep3Align, 0, err)) {
+                last_err_ = err;
+                ok_ = false;
+                return false;
+            }
         }
         if (do_fsync) {
             if (::fsync(fd_) != 0) {
@@ -956,6 +859,7 @@ public:
         Q4KvLayout kv_layout{};
         uint64_t model_identity_hash = 0;
         uint64_t lru_tick = 0;
+        std::list<std::string>::iterator lru_it{};
     };
 
 private:
@@ -997,6 +901,9 @@ private:
     // On-disk index protected by index_mu_
     mutable std::mutex index_mu_;
     std::unordered_map<std::string, IndexEntry> index_;
+    std::list<std::string> lru_order_; // front = oldest (min lru_tick), back = newest
+    std::vector<std::pair<uint32_t, uint32_t>> active_len_counts_; // sorted (token_count, count)
+    std::unordered_map<uint64_t, std::vector<std::string>> by_tok_hash_; // token_hash_64 -> keys
     // Incompatible snapshots still consume the directory quota. They never
     // receive hits, so startup mtime order is sufficient for their entire life.
     // Keep them out of the lookup index and Cache-Miss Inspector.
@@ -1249,12 +1156,56 @@ private:
         return true;
     }
 
+    // Index maintenance helpers (must hold index_mu_).
+    void index_insert_locked(IndexEntry ie) {
+        if (auto prev = index_.find(ie.key); prev != index_.end()) {
+            index_erase_locked(prev);
+        }
+        lru_order_.push_back(ie.key);
+        ie.lru_it = std::prev(lru_order_.end());
+        auto lit = std::lower_bound(active_len_counts_.begin(), active_len_counts_.end(), ie.token_count,
+                                    [](const auto& p, uint32_t v) { return p.first < v; });
+        if (lit != active_len_counts_.end() && lit->first == ie.token_count) {
+            ++lit->second;
+        } else {
+            active_len_counts_.emplace(lit, ie.token_count, 1u);
+        }
+        by_tok_hash_[ie.token_hash_64].push_back(ie.key);
+        std::string k = ie.key;
+        index_.emplace(std::move(k), std::move(ie));
+    }
+
+    void index_touch_locked(std::unordered_map<std::string, IndexEntry>::iterator it) {
+        it->second.lru_tick = ++lru_tick_;
+        lru_order_.splice(lru_order_.end(), lru_order_, it->second.lru_it);
+    }
+
+    void index_erase_locked(std::unordered_map<std::string, IndexEntry>::iterator it) {
+        const auto& ie = it->second;
+        lru_order_.erase(ie.lru_it);
+        auto lit = std::lower_bound(active_len_counts_.begin(), active_len_counts_.end(), ie.token_count,
+                                    [](const auto& p, uint32_t v) { return p.first < v; });
+        if (lit != active_len_counts_.end() && lit->first == ie.token_count) {
+            if (--lit->second == 0) active_len_counts_.erase(lit);
+        }
+        if (auto bit = by_tok_hash_.find(ie.token_hash_64); bit != by_tok_hash_.end()) {
+            auto& keys = bit->second;
+            for (size_t i = 0; i < keys.size(); ++i) {
+                if (keys[i] == it->first) {
+                    keys[i] = std::move(keys.back());
+                    keys.pop_back();
+                    break;
+                }
+            }
+            if (keys.empty()) by_tok_hash_.erase(bit);
+        }
+        index_.erase(it);
+    }
+
     void evict_lru_locked(uint64_t bytes_needed) {
         if (bytes_needed > cfg_.max_bytes) return;
         while (cur_disk_bytes_ > cfg_.max_bytes - bytes_needed) {
-            auto oldest = std::min_element(index_.begin(), index_.end(), [](const auto& a, const auto& b) {
-                return a.second.lru_tick < b.second.lru_tick;
-            });
+            auto oldest = lru_order_.empty() ? index_.end() : index_.find(lru_order_.front());
             if (!inactive_.empty() &&
                 (oldest == index_.end() || inactive_.front().lru_tick < oldest->second.lru_tick)) {
                 if (!remove_file_locked(inactive_.front())) break;
@@ -1265,7 +1216,7 @@ private:
                 remember_dropped_locked(DroppedRecord{
                     victim.token_hash_64, victim.token_count, victim.has_mtp, victim.has_dflash,
                     victim.gdn_state_dtype, "tier3_evicted_by_quota"});
-                index_.erase(oldest);
+                index_erase_locked(oldest);
             }
             tier3_evictions_.fetch_add(1, std::memory_order_relaxed);
         }
@@ -1348,8 +1299,7 @@ private:
                 inactive_.push_back({std::move(ie.path), ie.disk_bytes, ie.lru_tick});
                 continue;
             }
-            std::string k = ie.key;
-            index_[std::move(k)] = std::move(ie);
+            index_insert_locked(std::move(ie));
         }
         evict_lru_locked(0);
         if (cur_disk_bytes_ > cfg_.max_bytes)
@@ -1362,20 +1312,14 @@ private:
 
         std::array<uint64_t, kXep3MaxRanks> rank_payload_bytes{};
         uint64_t payload_bytes = 0;
-        uint32_t payload_crc = 0;
+        uint64_t disk_bytes = 0;
         try {
-            nvme_prefix_detail::visit_entry_payload(
-                entry,
-                [&](const uint8_t* p, size_t n) {
-                    payload_bytes += n;
-                    payload_crc = xe_crc32c(p, n, payload_crc);
-                },
-                &rank_payload_bytes);
+            disk_bytes = nvme_prefix_detail::estimate_entry_disk_bytes(
+                entry, &payload_bytes, &rank_payload_bytes);
         } catch (const std::exception&) {
             return false;
         }
 
-        const uint64_t disk_bytes = xep3_align_up(kXep3Align + payload_bytes);
         if (disk_bytes > cfg_.max_bytes) {
             tier3_oversized_refusals_.fetch_add(1, std::memory_order_relaxed);
             std::lock_guard<std::mutex> lk(index_mu_);
@@ -1414,7 +1358,6 @@ private:
         hdr.tokens_bytes        = static_cast<uint64_t>(entry.tokens.size()) * sizeof(int32_t);
         hdr.rank_count          = static_cast<uint32_t>(entry.ranks.size());
         hdr.df_layer_count      = static_cast<uint32_t>(entry.df_k_cache.size());
-        hdr.payload_crc32c      = payload_crc;
         hdr.entry_key_hash      = key_hash;
         hdr.images_hash_64      = img_hash;
         hdr.created_ns          = static_cast<uint64_t>(
@@ -1428,7 +1371,6 @@ private:
             hdr.ranks[r].num_layers         = static_cast<uint16_t>(std::max(rk.S_state.size(), rk.k_cache.size()));
             hdr.ranks[r].rank_payload_bytes = rank_payload_bytes[r];
         }
-        hdr.header_crc32c = nvme_prefix_detail::compute_header_crc32c(hdr);
 
         // Enforce LRU disk quota BEFORE writing so disk usage never exceeds max_bytes + 1 in-flight file.
         {
@@ -1436,7 +1378,7 @@ private:
             auto existing = index_.find(key);
             if (existing != index_.end()) {
                 // Already persisted on disk (e.g. re-evicted after promotion): just refresh LRU.
-                existing->second.lru_tick = ++lru_tick_;
+                index_touch_locked(existing);
                 return true;
             }
             evict_lru_locked(disk_bytes);
@@ -1454,12 +1396,20 @@ private:
             const int fd = open_write_fd(tmp_path, used_direct);
             if (fd < 0) return false;
             nvme_prefix_detail::AlignedFileWriter writer(fd, disk_bytes);
-            writer.write(reinterpret_cast<const uint8_t*>(&hdr), sizeof(hdr));
-            if (writer.ok()) {
+            writer.begin_payload_with_header_slot();
+            bool serialized = true;
+            try {
                 nvme_prefix_detail::visit_entry_payload(
                     entry, [&](const uint8_t* p, size_t n) { writer.write(p, n); });
+            } catch (const std::exception&) {
+                serialized = false;
             }
-            const bool ok = writer.finish_aligned(cfg_.fsync_writes, !used_direct);
+            bool ok = false;
+            if (serialized && writer.ok()) {
+                hdr.payload_crc32c = writer.finalize_payload_crc();
+                hdr.header_crc32c = nvme_prefix_detail::compute_header_crc32c(hdr);
+                ok = writer.finish_with_header(hdr, cfg_.fsync_writes, !used_direct);
+            }
             const int werr = writer.last_errno();
             ::close(fd);
             if (!ok) {
@@ -1491,6 +1441,7 @@ private:
             if (prev != index_.end()) {
                 cur_disk_bytes_ = (cur_disk_bytes_ >= prev->second.disk_bytes)
                     ? (cur_disk_bytes_ - prev->second.disk_bytes) : 0;
+                index_erase_locked(prev);
             }
             IndexEntry ie;
             ie.key                 = key;
@@ -1510,7 +1461,7 @@ private:
             ie.model_identity_hash = cfg_.model_identity_hash;
             ie.lru_tick            = ++lru_tick_;
             cur_disk_bytes_ += disk_bytes;
-            index_[key] = std::move(ie);
+            index_insert_locked(std::move(ie));
             forget_dropped_locked(tok_hash, hdr.token_count, entry.has_mtp, entry.has_dflash, entry.gdn_state_dtype);
             evict_lru_locked(0);
         }
@@ -1599,6 +1550,11 @@ public:
 
     std::string entry_path_for_key(const std::string& key) const {
         return cfg_.dir + "/" + key + ".xep3";
+    }
+
+    bool has_persisted_key(const std::string& key) const {
+        std::lock_guard<std::mutex> lk(index_mu_);
+        return index_.find(key) != index_.end();
     }
 
     std::vector<std::string> list_indexed_paths() const {
@@ -1698,7 +1654,21 @@ public:
             return fail(NvmeLoadStatus::ModeMismatch);
         }
 
-        nvme_prefix_detail::AlignedPayloadReader reader(fd, hdr.payload_bytes, hdr.disk_bytes - kXep3Align);
+        const bool will_preload = hdr.payload_bytes >= nvme_io::kParallelMinBytes;
+        nvme_prefix_detail::AlignedPayloadReader reader(
+            fd, hdr.payload_bytes, hdr.disk_bytes - kXep3Align, will_preload);
+        nvme_prefix_detail::AlignedBuf preload;
+        if (will_preload) {
+            preload.alloc(static_cast<size_t>(hdr.disk_bytes - kXep3Align));
+            int perr = 0;
+            if (!nvme_io::parallel_pread_file(path, kXep3Align, hdr.disk_bytes - kXep3Align, preload.ptr,
+                                              used_direct, perr)) {
+                close_fd(fd, used_direct);
+                return fail(NvmeLoadStatus::IoError);
+            }
+            reader.set_preload(preload.ptr);
+            reader.set_crc(xe_crc32c(preload.ptr, static_cast<size_t>(hdr.payload_bytes), 0));
+        }
         auto entry = std::make_shared<Q4PrefixEntry>();
         entry->has_mtp = file_mtp;
         entry->mtp_next_token = nvme_prefix_detail::mtp_lookahead(hdr, file_layout);
@@ -1842,7 +1812,7 @@ public:
             std::lock_guard<std::mutex> lk(index_mu_);
             auto it = index_.find(key);
             if (it != index_.end()) {
-                it->second.lru_tick = ++lru_tick_;
+                index_touch_locked(it);
                 return true;
             }
         }
@@ -1897,57 +1867,68 @@ public:
             for (const auto& p : pending_) consider(p.entry);
         }
 
-        // 2. Collect strictly longer on-disk candidates from metadata index (~128 B/entry).
-        std::vector<IndexEntry> candidates;
+        // 2. Collect strictly longer distinct active lengths in (mem_best_len, prompt.size()).
+        std::vector<uint32_t> lengths;
         {
             std::lock_guard<std::mutex> lk(index_mu_);
-            for (const auto& [_, ie] : index_) {
-                if (ie.model_identity_hash != cfg_.model_identity_hash) continue;
-                if (ie.kv_layout != cfg_.kv_layout) continue;
-                if (ie.gdn_state_dtype != need_gdn_dtype) continue;
-                if (need_mtp && !ie.has_mtp) continue;
-                if (need_dflash && !ie.has_dflash) continue;
-                if (ie.token_count == 0 || ie.token_count >= prompt.size() || ie.token_count <= mem_best_len) continue;
-                if (need_mtp && (ie.mtp_next_token < 0 || ie.mtp_next_token != prompt[ie.token_count])) continue;
-                if (!q4_split_compatible(static_cast<int>(ie.token_count), ie.split_len, req_split)) continue;
-                if (!q4_image_prefix_boundary(requested, static_cast<int>(ie.token_count), need_mtp)) continue;
-                const auto req_imgs = q4_prefix_images(requested, static_cast<int>(ie.token_count));
-                if (req_imgs.size() != ie.image_count || nvme_prefix_detail::hash_images(req_imgs) != ie.images_hash_64) {
-                    continue;
-                }
-                candidates.push_back(ie);
+            const uint32_t lo = static_cast<uint32_t>(std::min<size_t>(mem_best_len, UINT32_MAX));
+            auto it = std::upper_bound(active_len_counts_.begin(), active_len_counts_.end(), lo,
+                                       [](uint32_t v, const auto& p) { return v < p.first; });
+            for (; it != active_len_counts_.end() && it->first < prompt.size(); ++it) {
+                lengths.push_back(it->first);
             }
         }
 
-        if (!candidates.empty()) {
-            // Single O(N) pass to compute exact FNV-1a hashes at all unique candidate lengths.
-            std::vector<uint32_t> lengths;
-            lengths.reserve(candidates.size());
-            for (const auto& c : candidates) lengths.push_back(c.token_count);
-            std::sort(lengths.begin(), lengths.end());
-            lengths.erase(std::unique(lengths.begin(), lengths.end()), lengths.end());
-
-            std::unordered_map<uint32_t, uint64_t> prefix_hashes;
-            prefix_hashes.reserve(lengths.size());
+        if (!lengths.empty()) {
+            // Single O(max_len) pass to compute exact FNV-1a hashes at active lengths only.
+            std::vector<uint64_t> prefix_hashes(lengths.size());
             uint64_t h = 1469598103934665603ULL;
             size_t li = 0;
             const uint32_t max_len = lengths.back();
             for (uint32_t i = 0; i < max_len; ++i) {
                 h = (h ^ static_cast<uint32_t>(prompt[i])) * 1099511628211ULL;
                 if (i + 1 == lengths[li]) {
-                    prefix_hashes[lengths[li]] = h;
-                    ++li;
+                    prefix_hashes[li++] = h;
                 }
             }
 
-            // Longest candidate first.
-            std::sort(candidates.begin(), candidates.end(),
-                      [](const IndexEntry& a, const IndexEntry& b) { return a.token_count > b.token_count; });
+            // Probe hash buckets longest-first under index_mu_; zero IndexEntry copies on miss.
+            std::vector<IndexEntry> candidates;
+            {
+                std::lock_guard<std::mutex> lk(index_mu_);
+                for (size_t idx = lengths.size(); idx-- > 0;) {
+                    const uint32_t L = lengths[idx];
+                    const auto bit = by_tok_hash_.find(prefix_hashes[idx]);
+                    if (bit == by_tok_hash_.end()) continue;
+                    const bool img_bound_ok = q4_image_prefix_boundary(requested, static_cast<int>(L), need_mtp);
+                    if (!img_bound_ok) continue;
+                    const auto req_imgs = q4_prefix_images(requested, static_cast<int>(L));
+                    uint64_t req_img_hash = 0;
+                    bool req_img_hashed = false;
+                    for (const auto& k : bit->second) {
+                        const auto it = index_.find(k);
+                        if (it == index_.end()) continue;
+                        const auto& ie = it->second;
+                        if (ie.token_count != L) continue;
+                        if (ie.model_identity_hash != cfg_.model_identity_hash) continue;
+                        if (ie.kv_layout != cfg_.kv_layout) continue;
+                        if (ie.gdn_state_dtype != need_gdn_dtype) continue;
+                        if (need_mtp && !ie.has_mtp) continue;
+                        if (need_dflash && !ie.has_dflash) continue;
+                        if (need_mtp && (ie.mtp_next_token < 0 || ie.mtp_next_token != prompt[L])) continue;
+                        if (!q4_split_compatible(static_cast<int>(L), ie.split_len, req_split)) continue;
+                        if (req_imgs.size() != ie.image_count) continue;
+                        if (!req_img_hashed) {
+                            req_img_hash = nvme_prefix_detail::hash_images(req_imgs);
+                            req_img_hashed = true;
+                        }
+                        if (req_img_hash != ie.images_hash_64) continue;
+                        candidates.push_back(ie);
+                    }
+                }
+            }
 
             for (const auto& cand : candidates) {
-                const auto hit = prefix_hashes.find(cand.token_count);
-                if (hit == prefix_hashes.end() || hit->second != cand.token_hash_64) continue;
-
                 NvmeLoadStatus status = NvmeLoadStatus::Ok;
                 uint64_t disk_bytes = 0;
                 auto loaded = load_entry_from_file(cand.path, need_gdn_dtype, &prompt, requested,
@@ -1956,7 +1937,7 @@ public:
                     {
                         std::lock_guard<std::mutex> lk(index_mu_);
                         auto it = index_.find(cand.key);
-                        if (it != index_.end()) it->second.lru_tick = ++lru_tick_;
+                        if (it != index_.end()) index_touch_locked(it);
                     }
                     tier3_hits_.fetch_add(1, std::memory_order_relaxed);
                     tier3_bytes_read_.fetch_add(disk_bytes, std::memory_order_relaxed);
@@ -1969,7 +1950,7 @@ public:
                         std::lock_guard<std::mutex> lk(index_mu_);
                         auto it = index_.find(cand.key);
                         if (it != index_.end() && remove_file_locked(it->second)) {
-                            index_.erase(it);
+                            index_erase_locked(it);
                         }
                         remember_dropped_locked(DroppedRecord{
                             cand.token_hash_64, cand.token_count, cand.has_mtp, cand.has_dflash,
@@ -2105,7 +2086,14 @@ public:
         }
         flush();
         std::lock_guard<std::mutex> lk(index_mu_);
-        std::erase_if(index_, [&](const auto& item) { return remove_file_locked(item.second); });
+        for (auto it = index_.begin(); it != index_.end();) {
+            if (remove_file_locked(it->second)) {
+                auto cur = it++;
+                index_erase_locked(cur);
+            } else {
+                ++it;
+            }
+        }
         std::erase_if(inactive_, [&](const auto& file) { return remove_file_locked(file); });
         dropped_.clear();
     }

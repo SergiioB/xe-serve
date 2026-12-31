@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "deepseek_v41_engram.hpp"
+#include "env_num.hpp"
 #include "platform_compat.hpp"
 #include "cpu_cache_info.hpp"
 #include "dsv41_engram_coalesce.hpp"
@@ -96,14 +97,7 @@ static int open_or_throw(const std::string& path, int flags, bool allow_fail) {
     return fd;
 }
 
-static bool engram_env_flag(const char* name, bool def) {
-    const char* e = std::getenv(name);
-    if (!e || !*e) return def;
-    const std::string es(e);
-    if (es == "0") return false;
-    if (es == "1") return true;
-    throw std::runtime_error(std::string("Fail-closed: ") + name + " must be 0 or 1 (got '" + es + "')");
-}
+static bool engram_env_flag(const char* name, bool def) { return env_01(name, def); }
 
 static Dsv41EngramGeometry engram_geometry_for(const DsEngramStore::Table& t) {
     Dsv41EngramGeometry g;
@@ -313,20 +307,21 @@ DsEngramStore::~DsEngramStore() {
 
 uint32_t DsEngramStore::take_slot() {
     if (next_free_ < cap_) return (uint32_t)next_free_++;
-    // evict the least recently used row of a sampled window (keeps eviction O(1) amortised)
+    // Evict the least recently used row of a sampled window, continuing from hand_ across misses.
+    // A start derived solely from clock_ (which only advances once per fetch()) leaves the 64-slot
+    // window full of current-call rows after 64 misses and degrades every later miss to an O(cap_) scan (#491).
     size_t best = 0;
     uint64_t bs = std::numeric_limits<uint64_t>::max();
     const size_t window = std::min<size_t>(cap_, 64);
-    const size_t start = (size_t)(clock_ * 2654435761ull) % cap_;
-    for (size_t i = 0; i < window; ++i) {
-        const size_t s = (start + i) % cap_;
+    if (hand_ >= cap_) hand_ = 0;
+    size_t scanned = 0;
+    for (; scanned < cap_ && (scanned < window || bs >= clock_); ++scanned) {
+        const size_t s = hand_;
+        if (++hand_ == cap_) hand_ = 0;
         if (stamp_[s] < bs) { bs = stamp_[s]; best = s; }
     }
-    if (bs >= clock_) {   // every sampled row is used by this call: find any older row
-        bs = std::numeric_limits<uint64_t>::max();
-        for (size_t s = 0; s < cap_; ++s) if (stamp_[s] < bs) { bs = stamp_[s]; best = s; }
-        if (bs >= clock_) throw std::runtime_error("Fail-closed: Engram row cache smaller than one forward call's distinct rows");
-    }
+    eviction_steps_ += scanned;
+    if (bs >= clock_) throw std::runtime_error("Fail-closed: Engram row cache smaller than one forward call's distinct rows");
     where_.erase(key_of_[best]);
     key_of_[best] = std::numeric_limits<uint64_t>::max();
     return (uint32_t)best;

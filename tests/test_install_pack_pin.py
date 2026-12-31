@@ -331,6 +331,8 @@ def test_igpu_targets_and_messages():
              ("Panther Lake", "--prefill-chunk to 8", "KERNEL_DEVS=lnl_m,ptl")),
             ("bmg_g31", "  [0] Intel Arc Pro B70 | pci=0xe220 | ip=20.2.0 | arch=bmg_g31 | VRAM=30.30 GiB",
              ("discrete Intel Arc Battlemage",)),
+            ("acm_g10", "  [0] Intel(R) Arc(TM) A770M Graphics | pci=0x5690 | ip=12.55.8 | arch=acm_g10 | VRAM=15.11 GiB",
+             ("Alchemist / DG2", "--dg2-kernels", "XE_ALLOW_KERNEL_SPILLS=1")),
         ):
             mock_bin = Path(td) / f"xe_{label}"
             mock_bin.write_text(f"#!/usr/bin/env bash\necho '{line}'\n")
@@ -341,10 +343,39 @@ def test_igpu_targets_and_messages():
                   f"install.sh report_gpu_detection() prints helpful output for {label}")
 
 
+def test_dual_os_release_bundle_contract():
+    rel_wf = (ROOT / ".github" / "workflows" / "release-bundle.yml").read_text()
+    ci_wf = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    ps_packer = ROOT / "tools" / "package_release_bundle.ps1"
+    check(ps_packer.is_file(), "tools/package_release_bundle.ps1 exists")
+    ps_text = ps_packer.read_text() if ps_packer.is_file() else ""
+    check("prebuilt-linux-x86_64:" in rel_wf, "release-bundle.yml defines prebuilt-linux-x86_64 job")
+    check("prebuilt-windows-x86_64:" in rel_wf, "release-bundle.yml defines prebuilt-windows-x86_64 job")
+    check("tools/package_release_bundle.sh" in rel_wf, "release-bundle.yml invokes Linux bundle packer")
+    check("tools/package_release_bundle.ps1" in rel_wf, "release-bundle.yml invokes Windows bundle packer")
+    check("-windows-x86_64.zip" in rel_wf and "-windows-x86_64.zip.sha256" in rel_wf,
+          "release-bundle.yml uploads Windows x86_64 zip and .sha256")
+    check(re.search(r'LEVEL_ZERO_WIN_SDK_SHA256:\s*"[0-9a-f]{64}"', rel_wf) is not None,
+          "release-bundle.yml pins 64-hex LEVEL_ZERO_WIN_SDK_SHA256")
+    check("KERNEL_STEMS" in ps_text and "OPTIONAL_KERNEL_STEMS" in ps_text and "SHA256SUMS" in ps_text,
+          "package_release_bundle.ps1 verifies install.sh stems and SHA256SUMS")
+    check("windows-msvc-build:" in ci_wf and "WINDOWS_MSVC_BUILD" in ci_wf,
+          "ci.yml gates windows-msvc-build inside CI Verdict")
+    check("dg2-kernels-linux-x86_64:" in rel_wf and "xe-serve-kernels-dg2-" in rel_wf,
+          "release-bundle.yml builds and uploads a separate optional DG2 kernel pack")
+    check("--dg2-kernels" in inst and "download_dg2_kernels()" in inst,
+          "install.sh offers the optional DG2 pack download flag")
+    dg2_wf = (ROOT / ".github" / "workflows" / "dg2-kernels.yml").read_text()
+    check("KERNEL_DEVS=acm_g10" in dg2_wf and "KERNEL_GATE_FREE_DEVS=acm_g10" in dg2_wf
+          and "continue-on-error: true" in dg2_wf,
+          "dg2-kernels.yml is a separate non-blocking acm_g10 ocloc workflow")
+
+
 test_symbol_gate()
 test_docker_uses_shared_gate()
 test_spv_selection_helper()
 test_igpu_targets_and_messages()
+test_dual_os_release_bundle_contract()
 
 print()
 if failures:

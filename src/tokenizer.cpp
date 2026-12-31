@@ -20,6 +20,10 @@
 
 namespace {
 
+// Largest accepted tokenizer id: id_to_token_ holds one string per id (about 64 MiB at this bound).
+// Real LLM vocabularies are below ~300k; reject malformed checkpoints before allocating from their id.
+constexpr int64_t kMaxTokenizerId = 2'000'000;
+
 // UTF-8 decoding helper: advances idx, returns Unicode codepoint (or 0xFFFD on bad byte)
 inline uint32_t utf8_next(std::string_view s, size_t& idx) {
     unsigned char b0 = (unsigned char)s[idx];
@@ -1128,12 +1132,14 @@ void Tokenizer::init_byte_level_tables() {
     for (int b = 174; b <= 255; ++b) direct[b] = true;
     uint32_t extra = 256;
     cp_to_byte_.clear();
+    cp_to_byte_lut_.fill(-1);
     for (int b = 0; b < 256; ++b) {
         uint32_t cp = direct[b] ? (uint32_t)b : extra++;
         std::string u;
         json_append_utf8(u, cp);
         byte_to_utf8_[b] = std::move(u);
         cp_to_byte_[cp] = (uint8_t)b;
+        if (cp < cp_to_byte_lut_.size()) cp_to_byte_lut_[cp] = static_cast<int16_t>(b);
     }
 }
 
@@ -1142,6 +1148,8 @@ bool Tokenizer::load(const std::string& model_dir) {
     gemma4_native_thinking_ = false;
     is_o11y_flash_ = false;
     o11y_template_unknown_sha256_.clear();
+    is_qwen38_flash_ = false;
+    qwen38_template_unknown_sha256_.clear();
     {
         // The O11y-1 Flash renderer is a C++ copy of one template revision: select it by the template's SHA-256.
         // A template that carries the O11y markers but another hash is refused at render time (fail-closed) instead
@@ -1158,13 +1166,21 @@ bool Tokenizer::load(const std::string& model_dir) {
                 tmpl = tc.at("chat_template").str;
             }
         }
-        const bool marked = tmpl.find("O11y-1 Flash") != std::string::npos ||
-                            tmpl.find("PromQL, LogQL or TraceQL") != std::string::npos;
-        if (marked) {
+        const bool marked_o11y = tmpl.find("O11y-1 Flash") != std::string::npos ||
+                                 tmpl.find("PromQL, LogQL or TraceQL") != std::string::npos;
+        const bool marked_qwen38 =
+            tmpl.find("Supported types are xhigh (default), medium, and low.") != std::string::npos ||
+            tmpl.find("Qwen3.8-Flash-Next") != std::string::npos;
+        if (marked_o11y || marked_qwen38) {
             const std::string got = xe2::sha256_hex(xe2::sha256_bytes(std::span<const uint8_t>(
                 reinterpret_cast<const uint8_t*>(tmpl.data()), tmpl.size())));
-            if (got == kO11yFlashChatTemplateSha256) is_o11y_flash_ = true;
-            else o11y_template_unknown_sha256_ = got;
+            if (marked_o11y) {
+                if (got == kO11yFlashChatTemplateSha256) is_o11y_flash_ = true;
+                else o11y_template_unknown_sha256_ = got;
+            } else {
+                if (got == kQwen38FlashNextChatTemplateSha256) is_qwen38_flash_ = true;
+                else qwen38_template_unknown_sha256_ = got;
+            }
         }
     }
     std::ifstream config_file(model_dir + "/config.json");
@@ -1224,7 +1240,11 @@ bool Tokenizer::load(const std::string& model_dir) {
                 while (sc.peek() != '}') {
                     std::string ak = sc.read_string();
                     sc.expect(':');
-                    if (ak == "id") at.id = (int32_t)sc.read_int();
+                    if (ak == "id") {
+                        const int64_t raw_id = sc.read_int();
+                        if (raw_id < 0 || raw_id > kMaxTokenizerId) return false;
+                        at.id = static_cast<int32_t>(raw_id);
+                    }
                     else if (ak == "content") at.content = sc.read_string();
                     else if (ak == "special") at.special = sc.read_bool();
                     else if (ak == "lstrip") at.lstrip = sc.read_bool();
@@ -1255,7 +1275,9 @@ bool Tokenizer::load(const std::string& model_dir) {
                     while (sc.peek() != '}') {
                         std::string tok = sc.read_string();
                         sc.expect(':');
-                        int32_t id = (int32_t)sc.read_int();
+                        const int64_t raw_id = sc.read_int();
+                        if (raw_id < 0 || raw_id > kMaxTokenizerId) return false;
+                        int32_t id = static_cast<int32_t>(raw_id);
                         max_id = std::max(max_id, id);
                         vocab_.emplace(std::move(tok), id);
                         if (sc.peek() == ',') sc.expect(',');
@@ -1396,6 +1418,7 @@ bool Tokenizer::load(const std::string& model_dir) {
         if (it != vocab_.end()) { bos_id_ = it->second; break; }
     }
 
+    build_decode_cache();
     loaded_ = true;
     return true;
 }
@@ -1440,9 +1463,15 @@ bool Tokenizer::load_tekken(const std::string& path) {
             while (sc.peek() != '}') {
                 std::string ck = sc.read_string();
                 sc.expect(':');
-                if (ck == "default_vocab_size") default_vocab_size = (int32_t)sc.read_int();
-                else if (ck == "default_num_special_tokens") default_num_special = (int32_t)sc.read_int();
-                else if (ck == "version") version_str = sc.read_string();
+                if (ck == "default_vocab_size") {
+                    const int64_t v = sc.read_int();
+                    if (v < 0 || v > kMaxTokenizerId) return false;
+                    default_vocab_size = static_cast<int32_t>(v);
+                } else if (ck == "default_num_special_tokens") {
+                    const int64_t v = sc.read_int();
+                    if (v < 0 || v > kMaxTokenizerId) return false;
+                    default_num_special = static_cast<int32_t>(v);
+                } else if (ck == "version") version_str = sc.read_string();
                 else sc.skip_value();
                 if (sc.peek() == ',') sc.expect(',');
             }
@@ -1473,8 +1502,11 @@ bool Tokenizer::load_tekken(const std::string& path) {
                     while (sc.peek() != '}') {
                         std::string sk = sc.read_string();
                         sc.expect(':');
-                        if (sk == "rank") rs.rank = (int32_t)sc.read_int();
-                        else if (sk == "token_str") rs.token_str = sc.read_string();
+                        if (sk == "rank") {
+                            const int64_t v = sc.read_int();
+                            if (v < 0 || v > kMaxTokenizerId) return false;
+                            rs.rank = static_cast<int32_t>(v);
+                        } else if (sk == "token_str") rs.token_str = sc.read_string();
                         else if (sk == "is_control") rs.is_control = sc.read_bool();
                         else sc.skip_value();
                         if (sc.peek() == ',') sc.expect(',');
@@ -1497,8 +1529,11 @@ bool Tokenizer::load_tekken(const std::string& path) {
                 while (sc.peek() != '}') {
                     std::string vk = sc.read_string();
                     sc.expect(':');
-                    if (vk == "rank") rank = (int32_t)sc.read_int();
-                    else if (vk == "token_bytes") b64 = sc.read_string();
+                    if (vk == "rank") {
+                        const int64_t v = sc.read_int();
+                        if (v < 0 || v > kMaxTokenizerId) return false;
+                        rank = static_cast<int32_t>(v);
+                    } else if (vk == "token_bytes") b64 = sc.read_string();
                     else sc.skip_value();
                     if (sc.peek() == ',') sc.expect(',');
                 }
@@ -1563,11 +1598,15 @@ bool Tokenizer::load_tekken(const std::string& path) {
     strip_leading_space_ = false;
     byte_fallback_ = false;
     bos_id_ = token_to_id("<s>");
+    build_decode_cache();
     loaded_ = true;
     return true;
 }
 
 bool Tokenizer::is_special_token(int32_t id) const {
+    if (id >= 0 && static_cast<size_t>(id) < is_special_vec_.size()) {
+        return is_special_vec_[static_cast<size_t>(id)] != 0;
+    }
     return special_ids_.count(id) > 0;
 }
 
@@ -1996,75 +2035,139 @@ std::vector<int32_t> Tokenizer::encode(const std::string& text, bool add_bos, bo
     return out;
 }
 
-std::string Tokenizer::decode_token_bytes(int32_t id, bool skip_special) const {
-    if (id < 0 || (size_t)id >= id_to_token_.size()) return "";
-    if (skip_special && special_ids_.count(id) > 0) return "";
-    const std::string& tok = id_to_token_[(size_t)id];
-    if (tok.empty()) return "";
-    // Special tokens (when skip_special==false) emit verbatim
-    if (special_ids_.count(id) > 0) return tok;
-    if (mode_ == Mode::TekkenV15) return tok;
+static bool is_complete_valid_utf8(std::string_view sv) noexcept {
+    const size_t n = sv.size();
+    size_t i = 0;
+    while (i < n) {
+        const unsigned char b0 = static_cast<unsigned char>(sv[i]);
+        if (b0 < 0x80) { ++i; continue; }
+        size_t need = 0;
+        if (b0 >= 0xC2 && b0 <= 0xDF) need = 2;
+        else if (b0 >= 0xE0 && b0 <= 0xEF) need = 3;
+        else if (b0 >= 0xF0 && b0 <= 0xF4) need = 4;
+        else return false;
+        if (i + need > n) return false;
+        for (size_t k = 1; k < need; ++k) {
+            if ((static_cast<unsigned char>(sv[i + k]) & 0xC0u) != 0x80u) return false;
+        }
+        const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+        if (need == 3 && ((b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 >= 0xA0))) return false;
+        if (need == 4 && ((b0 == 0xF0 && b1 < 0x90) || (b0 == 0xF4 && b1 >= 0x90))) return false;
+        i += need;
+    }
+    return true;
+}
 
-    if (mode_ == Mode::ByteLevelQwen2 || mode_ == Mode::ByteLevelGpt2 || mode_ == Mode::ByteLevelO200k || mode_ == Mode::ByteLevelDeepseek) {
-        std::string out;
-        out.reserve(tok.size());
-        size_t i = 0;
-        while (i < tok.size()) {
-            size_t start = i;
-            uint32_t cp = utf8_next(tok, i);
-            auto it = cp_to_byte_.find(cp);
-            if (it != cp_to_byte_.end()) {
-                out.push_back((char)it->second);
+void Tokenizer::build_decode_cache() {
+    const size_t V = id_to_token_.size();
+    is_special_vec_.assign(V, 0);
+    for (int32_t sid : special_ids_) {
+        if (sid >= 0 && static_cast<size_t>(sid) < V) is_special_vec_[static_cast<size_t>(sid)] = 1;
+    }
+    decoded_offsets_.resize(V + 1);
+    decoded_arena_.clear();
+    decoded_arena_.reserve(V * 8);
+    is_valid_utf8_vec_.assign(V, 0);
+
+    const bool is_bytelevel = (mode_ == Mode::ByteLevelQwen2 || mode_ == Mode::ByteLevelGpt2 ||
+                               mode_ == Mode::ByteLevelO200k || mode_ == Mode::ByteLevelDeepseek);
+    auto hex1 = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        return -1;
+    };
+
+    for (size_t id = 0; id < V; ++id) {
+        decoded_offsets_[id] = static_cast<uint32_t>(decoded_arena_.size());
+        const std::string& tok = id_to_token_[id];
+        if (tok.empty()) continue;
+        if (is_special_vec_[id] || mode_ == Mode::TekkenV15) {
+            decoded_arena_.append(tok);
+        } else if (is_bytelevel) {
+            size_t i = 0;
+            const size_t tn = tok.size();
+            while (i < tn) {
+                const unsigned char b0 = static_cast<unsigned char>(tok[i]);
+                if (b0 < 0x80) {
+                    const int16_t mapped = cp_to_byte_lut_[b0];
+                    decoded_arena_.push_back(mapped >= 0 ? static_cast<char>(mapped) : static_cast<char>(b0));
+                    ++i;
+                    continue;
+                }
+                const size_t start = i;
+                const uint32_t cp = utf8_next(tok, i);
+                if (cp < cp_to_byte_lut_.size() && cp_to_byte_lut_[cp] >= 0) {
+                    decoded_arena_.push_back(static_cast<char>(cp_to_byte_lut_[cp]));
+                } else {
+                    auto it = cp_to_byte_.find(cp);
+                    if (it != cp_to_byte_.end()) decoded_arena_.push_back(static_cast<char>(it->second));
+                    else decoded_arena_.append(tok, start, i - start);
+                }
+            }
+        } else if (byte_fallback_ && tok.size() == 6 && tok[0] == '<' && tok[1] == '0' && tok[2] == 'x' && tok[5] == '>') {
+            const int hi = hex1(tok[3]), lo = hex1(tok[4]);
+            if (hi >= 0 && lo >= 0) {
+                decoded_arena_.push_back(static_cast<char>((hi << 4) | lo));
             } else {
-                out.append(tok, start, i - start);
+                decoded_arena_.append(tok);
+            }
+        } else {
+            static constexpr char kMeta[3] = {'\xE2', '\x96', '\x81'};
+            size_t i = 0;
+            const size_t tn = tok.size();
+            while (i < tn) {
+                if (i + 3 <= tn && tok[i] == kMeta[0] && tok[i + 1] == kMeta[1] && tok[i + 2] == kMeta[2]) {
+                    decoded_arena_.push_back(' ');
+                    i += 3;
+                } else {
+                    decoded_arena_.push_back(tok[i++]);
+                }
             }
         }
-        return out;
+        const uint32_t off = decoded_offsets_[id];
+        const std::string_view sv(decoded_arena_.data() + off, decoded_arena_.size() - off);
+        is_valid_utf8_vec_[id] = is_complete_valid_utf8(sv) ? 1 : 0;
     }
+    decoded_offsets_[V] = static_cast<uint32_t>(decoded_arena_.size());
+}
 
-    // Metaspace / ReplaceSpace with optional <0xNN> byte_fallback
-    if (byte_fallback_ && tok.size() == 6 && tok[0] == '<' && tok[1] == '0' && tok[2] == 'x' && tok[5] == '>') {
-        auto hex1 = [](char c) -> int {
-            if (c >= '0' && c <= '9') return c - '0';
-            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-            return -1;
-        };
-        int hi = hex1(tok[3]), lo = hex1(tok[4]);
-        if (hi >= 0 && lo >= 0) {
-            return std::string(1, (char)((hi << 4) | lo));
-        }
-    }
-    static const std::string kMeta = "\xE2\x96\x81";
-    std::string out;
-    out.reserve(tok.size());
-    size_t i = 0;
-    while (i < tok.size()) {
-        if (i + 3 <= tok.size() && std::memcmp(tok.data() + i, kMeta.data(), 3) == 0) {
-            out.push_back(' ');
-            i += 3;
-        } else {
-            out.push_back(tok[i++]);
-        }
-    }
-    return out;
+std::string_view Tokenizer::decode_token_bytes_view(int32_t id, bool skip_special) const {
+    if (id < 0 || static_cast<size_t>(id) >= id_to_token_.size()) return {};
+    const size_t uid = static_cast<size_t>(id);
+    if (skip_special && is_special_vec_[uid]) return {};
+    const uint32_t off = decoded_offsets_[uid];
+    const uint32_t end = decoded_offsets_[uid + 1];
+    return std::string_view(decoded_arena_.data() + off, end - off);
+}
+
+std::string Tokenizer::decode_token_bytes(int32_t id, bool skip_special) const {
+    return std::string(decode_token_bytes_view(id, skip_special));
 }
 
 std::string Tokenizer::decode_token_raw(int32_t id, bool skip_special) const {
-    return decode_token_bytes(id, skip_special);
+    return std::string(decode_token_bytes_view(id, skip_special));
 }
 
 std::string Tokenizer::decode(const std::vector<int32_t>& ids, bool skip_special) const {
     std::string out;
-    for (int32_t id : ids) out += decode_token_bytes(id, skip_special);
+    out.reserve(ids.size() * 4);
+    for (int32_t id : ids) out.append(decode_token_bytes_view(id, skip_special));
     if (strip_leading_space_ && !out.empty() && out[0] == ' ') out.erase(0, 1);
     return out;
 }
 
 std::string Tokenizer::StreamDecoder::push(int32_t id) {
-    std::string chunk = tok_.decode_token_bytes(id, skip_special_);
+    const std::string_view chunk = tok_.decode_token_bytes_view(id, skip_special_);
     if (chunk.empty()) return "";
-    pending_bytes_ += chunk;
+    if (pending_bytes_.empty() &&
+        static_cast<size_t>(id) < tok_.is_valid_utf8_vec_.size() &&
+        tok_.is_valid_utf8_vec_[static_cast<size_t>(id)] &&
+        !(strip_initial_space_ && !first_emitted_ && tok_.strip_leading_space_ && chunk[0] == ' ')) {
+        first_emitted_ = true;
+        return std::string(chunk);
+    }
+    pending_bytes_.append(chunk);
     if (strip_initial_space_ && !first_emitted_ && tok_.strip_leading_space_ && !pending_bytes_.empty() && pending_bytes_[0] == ' ') {
         pending_bytes_.erase(0, 1);
     }
@@ -2072,6 +2175,7 @@ std::string Tokenizer::StreamDecoder::push(int32_t id) {
 
     static const char kRepl[4] = "\xEF\xBF\xBD"; // U+FFFD
     std::string ready;
+    ready.reserve(pending_bytes_.size());
     size_t i = 0;
     size_t n = pending_bytes_.size();
     while (i < n) {
@@ -2277,7 +2381,8 @@ bool Tokenizer::is_supported_role(const std::string& role) {
 
 bool Tokenizer::supports_tool_calling(const std::string& model_family) const {
     if (model_family == "inkling2_loop" || model_family == "inkling2") return false;
-    return model_family == "lfm3" || model_family == "gemma4" || model_family == "deepseek_v41" || model_family == "deepseek_v41_text" ||
+    return model_family == "minicpmo" || model_family == "minicpmo55" ||
+           model_family == "lfm3" || model_family == "hy_v4_flash" || model_family == "gemma4" || model_family == "deepseek_v41" || model_family == "deepseek_v41_text" ||
            model_family == "glm5_next" || model_family == "glm5_next_text" ||
            model_family == "nemotron_h" || model_family == "nemotron_h_cascade3" ||
            model_family == "nemochonk" || model_family == "nemochonk_text" || model_family == "mistral5" || model_family == "mistral_large5" ||
@@ -3063,6 +3168,125 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
         }
     };
 
+    if (model_family == "hy_v4_flash") {
+        // Tencent Hy4.1-flash official chat_template.jinja (HYTK = ':opensource').
+        static const std::string kStart  = "<\xEF\xBD\x9Chy_start:opensource\xEF\xBD\x9C>";
+        static const std::string kMid    = "<\xEF\xBD\x9Chy_middle:opensource\xEF\xBD\x9C>";
+        static const std::string kEnd    = "<\xEF\xBD\x9Chy_end:opensource\xEF\xBD\x9C>";
+        static const std::string kThinkB = "<think:opensource>";
+        static const std::string kThinkE = "</think:opensource>";
+        static const std::string kTcsB   = "<tool_calls:opensource>";
+        static const std::string kTcsE   = "</tool_calls:opensource>";
+        static const std::string kTcB    = "<tool_call:opensource>";
+        static const std::string kTcE    = "</tool_call:opensource>";
+        static const std::string kAkB    = "<arg_key:opensource>";
+        static const std::string kAkE    = "</arg_key:opensource>";
+        static const std::string kAvB    = "<arg_value:opensource>";
+        static const std::string kAvE    = "</arg_value:opensource>";
+        static const std::string kTrB    = "<tool_response:opensource>";
+        static const std::string kTrE    = "</tool_response:opensource>";
+        static const std::string kRMode  = "<\xEF\xBD\x9Creasoning_mode:opensource\xEF\xBD\x9C>";
+
+        const bool think_on = opt.enable_thinking && opt.effort != ThinkEffort::Off;
+        const std::string effort_str = think_on ? "high" : "no_think";
+        const bool has_tools = !opt.tools_json.empty();
+        const bool preserved_thinking = opt.preserve_thinking && has_tools;
+
+        auto render_tools_prompt = [&]() -> std::string {
+            std::string s = "# Tools\n\nYou may call one or more functions to assist with the user query."
+                            "\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+            for (size_t i = 0; i < opt.tools_json.size(); ++i) {
+                if (i > 0) s += '\n';
+                s += opt.tools_json[i];
+            }
+            s += "\n</tools>\n\nFor function call returns, you should first print " + kTcsB +
+                 "\nFor each function call, you should return object like:\n" +
+                 kTcB + "{function-name}" + kAkB + "{arg-key-1}" + kAkE + kAvB + "{arg-value-1}" + kAvE +
+                 kAkB + "{arg-key-2}" + kAkE + kAvB + "{arg-value-2}" + kAvE + "..." + kTcE +
+                 "\nAt the end of function call returns, you should print " + kTcsE;
+            return s;
+        };
+
+        const bool has_leading_system = !messages.empty() && messages[0].role == "system";
+        int last_user_idx = -1;
+        for (int i = 0; i < (int)messages.size(); ++i) {
+            if (messages[(size_t)i].role == "user") last_user_idx = i;
+        }
+
+        std::string out;
+        if (!has_leading_system) {
+            out += kStart + "system" + kMid;
+            if (has_tools) out += render_tools_prompt();
+            out += kRMode + "reasoning_effort:" + effort_str + kEnd;
+        }
+
+        for (size_t i = 0; i < messages.size(); ++i) {
+            const auto& m = messages[i];
+            if (m.role == "system") {
+                out += kStart + "system" + kMid;
+                if (i == 0) {
+                    if (has_tools) out += render_tools_prompt();
+                    if (has_tools && !m.content.empty()) out += "\n\n";
+                    out += m.content;
+                    out += kRMode + "reasoning_effort:" + effort_str;
+                } else {
+                    out += m.content;
+                }
+                out += kEnd;
+            } else if (m.role == "user") {
+                out += kStart + "user" + kMid + m.content + kEnd;
+            } else if (m.role == "assistant") {
+                out += kStart + "assistant" + kMid;
+                if (think_on && (preserved_thinking || (int)i > last_user_idx) && !m.reasoning.empty()) {
+                    out += kThinkB + m.reasoning + kThinkE + m.content;
+                } else {
+                    out += kThinkB + kThinkE + m.content;
+                }
+                if (!m.tool_calls.empty()) {
+                    out += kTcsB;
+                    for (const auto& tc : m.tool_calls) {
+                        out += kTcB + tc.name;
+                        try {
+                            JsonVal args;
+                            if (JsonParser::try_parse_strict(tc.arguments_json.empty() ? "{}" : tc.arguments_json,
+                                                             args, false, JsonParser::Order::All) &&
+                                args.type == JsonVal::Object) {
+                                for (const auto& k : args.key_order) {
+                                    const auto& v = args.obj.at(k);
+                                    out += kAkB + k + kAkE + kAvB;
+                                    out += (v.type == JsonVal::String) ? v.as_str() : json_stringify_py_ordered(v);
+                                    out += kAvE;
+                                }
+                            }
+                        } catch (...) {}
+                        out += kTcE;
+                    }
+                    out += kTcsE;
+                }
+                out += kEnd;
+            } else if (m.role == "tool") {
+                // Consecutive tool messages cluster into one hy_start..tool..hy_end turn
+                if (i == 0 || messages[i - 1].role != "tool") {
+                    out += kStart + "tool" + kMid;
+                }
+                out += kTrB + m.content + kTrE;
+                if (i + 1 == messages.size() || messages[i + 1].role != "tool") {
+                    out += kEnd;
+                }
+            } else {
+                out += kStart + m.role + kMid + m.content + kEnd;
+            }
+        }
+
+        const bool last_is_assistant = !messages.empty() && messages.back().role == "assistant";
+        if (opt.add_generation_prompt && !last_is_assistant) {
+            out += kStart + "assistant" + kMid + kThinkB;
+            if (!think_on) out += kThinkE;
+        }
+        spans.push_back(ChatSpan{std::move(out), true, -1, 0});
+        return;
+    }
+
     if (model_family == "lfm3") {
         // LiquidAI LFM3 chat_template.jinja: ChatML turns, an optional leading system turn whose tools live in
         // <tools> lines, assistant reasoning as <think>...</think>, and XML <function>/<parameter> tool calls.
@@ -3293,7 +3517,13 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
         return;
     }
 
-    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" || model_family == "qwen4") {
+    const bool qwen4_family = model_family == "qwen4_moe" || model_family == "qwen4_moe_text" ||
+                              model_family == "qwen4_exp" || model_family == "qwen4_exp_text" ||
+                              model_family == "qwen4";
+    const bool qwen38_template_family =
+        (model_family == "qwen4_exp" || model_family == "qwen4_exp_text") &&
+        (is_qwen38_flash_ || !qwen38_template_unknown_sha256_.empty());
+    if (qwen4_family && !qwen38_template_family) {
         // Matches Qwen/Qwen4-35B-A3B chat_template.jinja & encoding_qwen4.py byte-for-byte
         const char* effort_word = !thinking ? "off"
                                : (opt.effort == ThinkEffort::Low)   ? "low"
@@ -3374,11 +3604,7 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
             if (m.role == "assistant") {
                 // Assistant turn is "<think>{reasoning}</think>{content}{tool_calls}"; prior-turn
                 // reasoning is dropped only with preserve_thinking=false (kept from last user turn on).
-                sp("<|im_start|>assistant\n<think>");
-                if (opt.preserve_thinking || (int)i >= last_user) dt(py_strip(m.reasoning));
-                sp("</think>");
-                dt(py_strip(m.content));
-                for (const auto& tc : m.tool_calls) {
+                auto render_call = [&](const ChatToolCall& tc) {
                     sp("<tool_call>\n");
                     std::string body = "<function=" + tc.name + ">\n";
                     JsonVal args;
@@ -3397,6 +3623,40 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                     body += "</function>\n";
                     dt(body);
                     sp("</tool_call>");
+                };
+                sp("<|im_start|>assistant\n");
+                const bool keep_reasoning = opt.preserve_thinking || (int)i >= last_user;
+                if (!m.blocks.empty()) {
+                    size_t bi = 0;
+                    sp("<think>");
+                    if (bi < m.blocks.size() && m.blocks[bi].kind == ChatAssistantBlock::Kind::Thinking) {
+                        if (keep_reasoning) dt(m.blocks[bi].text);
+                        ++bi;
+                    }
+                    sp("</think>");
+                    std::vector<bool> rendered_tool(m.tool_calls.size(), false);
+                    for (; bi < m.blocks.size(); ++bi) {
+                        const auto& blk = m.blocks[bi];
+                        if (blk.kind == ChatAssistantBlock::Kind::Thinking) {
+                            sp("<think>");
+                            if (keep_reasoning) dt(blk.text);
+                            sp("</think>");
+                        } else if (blk.kind == ChatAssistantBlock::Kind::Text) {
+                            dt(blk.text);
+                        } else if (blk.kind == ChatAssistantBlock::Kind::ToolCall &&
+                                   blk.tool_index >= 0 && (size_t)blk.tool_index < m.tool_calls.size()) {
+                            rendered_tool[(size_t)blk.tool_index] = true;
+                            render_call(m.tool_calls[(size_t)blk.tool_index]);
+                        }
+                    }
+                    for (size_t tci = 0; tci < m.tool_calls.size(); ++tci)
+                        if (!rendered_tool[tci]) render_call(m.tool_calls[tci]);
+                } else {
+                    sp("<think>");
+                    if (keep_reasoning) dt(py_strip(m.reasoning));
+                    sp("</think>");
+                    dt(py_strip(m.content));
+                    for (const auto& tc : m.tool_calls) render_call(tc);
                 }
             } else if (m.role == "tool") {
                 sp("<|im_start|>tool\n");
@@ -3481,13 +3741,24 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
         sp("<|im_end|>\n");
     };
 
-    if (model_family == "qwen3_5" || model_family == "qwen3_5_text" || model_family == "qwen3_next") {
-        if (!o11y_template_unknown_sha256_.empty()) {
+    const bool o11y_family = model_family == "qwen3_5" || model_family == "qwen3_5_text" ||
+                             model_family == "qwen3_next";
+    if (o11y_family || qwen38_template_family) {
+        if (o11y_family && !o11y_template_unknown_sha256_.empty()) {
             throw std::invalid_argument("O11y-1 Flash chat template with SHA-256 " + o11y_template_unknown_sha256_ +
                                         " is not the supported revision " + kO11yFlashChatTemplateSha256 +
                                         "; refusing to render a possibly different prompt format (fail-closed)");
         }
-        if (is_o11y_flash_) {
+        if (qwen38_template_family && !qwen38_template_unknown_sha256_.empty()) {
+            throw std::invalid_argument("Qwen3.8-Flash-Next chat template with SHA-256 " +
+                                        qwen38_template_unknown_sha256_ + " is not the supported revision " +
+                                        kQwen38FlashNextChatTemplateSha256 +
+                                        "; refusing to render a possibly different prompt format (fail-closed)");
+        }
+        const bool use_o11y = o11y_family && is_o11y_flash_;
+        const bool use_qwen38 = qwen38_template_family && is_qwen38_flash_;
+        if (use_o11y || use_qwen38) {
+            const bool qwen38 = use_qwen38;
             // grafanalabs/o11y-1-flash chat_template.jinja (selected by the template's SHA-256). Token-level parity with
             // the template rendered by transformers is pinned in tests/test_qwen3_i8_and_o11y_cpu.cpp:
             //   - Qwen3.8 XML <function=...><parameter=...> tool preamble & calls
@@ -3584,32 +3855,51 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
 
             size_t num_sys = 0;
             std::string merged_system;
-            for (size_t i = 0; i < messages.size(); ++i) {
-                if (num_sys == i && (messages[i].role == "system" || messages[i].role == "developer")) {
-                    const bool has_img = std::ranges::any_of(messages[i].parts, [](const ChatContentPart& p) {
+            if (qwen38) {
+                // The checkpoint template only reads messages[0] as the system turn; later ones are rejected below.
+                if (!messages.empty() && messages[0].role == "system") {
+                    const bool has_img = std::ranges::any_of(messages[0].parts, [](const ChatContentPart& p) {
                         return p.kind == ChatContentPart::Kind::Image;
                     });
                     if (has_img) throw std::invalid_argument("System message cannot contain images.");
-                    const std::string sys_c = preview_trimmed(messages[i]);
-                    if (!sys_c.empty()) {
-                        if (!merged_system.empty()) merged_system.push_back('\n');
-                        merged_system += sys_c;
+                    merged_system = preview_trimmed(messages[0]);
+                    num_sys = 1;
+                }
+            } else {
+                for (size_t i = 0; i < messages.size(); ++i) {
+                    if (num_sys == i && (messages[i].role == "system" || messages[i].role == "developer")) {
+                        const bool has_img = std::ranges::any_of(messages[i].parts, [](const ChatContentPart& p) {
+                            return p.kind == ChatContentPart::Kind::Image;
+                        });
+                        if (has_img) throw std::invalid_argument("System message cannot contain images.");
+                        const std::string sys_c = preview_trimmed(messages[i]);
+                        if (!sys_c.empty()) {
+                            if (!merged_system.empty()) merged_system.push_back('\n');
+                            merged_system += sys_c;
+                        }
+                        ++num_sys;
                     }
-                    ++num_sys;
                 }
             }
 
             std::string reasoning_instructions;
             std::string o11y_instructions_block;
             if (thinking) {
-                o11y_instructions_block = kO11yFlashInstructions;
-                if (opt.effort == ThinkEffort::Low) {
-                    reasoning_instructions = kO11yLowSentence;
-                } else if (opt.effort == ThinkEffort::XHigh ||
-                           (opt.effort == ThinkEffort::High && opt.effort_explicit && !opt.is_medium_effort)) {
-                    reasoning_instructions = kQwen35XHighSentence;
+                if (qwen38) {
+                    // Qwen3.8 template: default xhigh, low, and medium (empty); API "high" aliases xhigh.
+                    if (opt.effort == ThinkEffort::Low) reasoning_instructions = kO11yLowSentence;
+                    else if (!(opt.effort == ThinkEffort::High && opt.is_medium_effort))
+                        reasoning_instructions = kQwen35XHighSentence;
+                } else {
+                    o11y_instructions_block = kO11yFlashInstructions;
+                    if (opt.effort == ThinkEffort::Low) {
+                        reasoning_instructions = kO11yLowSentence;
+                    } else if (opt.effort == ThinkEffort::XHigh ||
+                               (opt.effort == ThinkEffort::High && opt.effort_explicit && !opt.is_medium_effort)) {
+                        reasoning_instructions = kQwen35XHighSentence;
+                    }
+                    // Default (unspecified effort or explicit "medium") -> reasoning_instructions stays empty.
                 }
-                // Default (unspecified effort or explicit "medium") -> reasoning_instructions stays empty.
             }
 
             if (!opt.tools_json.empty()) {
@@ -3673,6 +3963,7 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
             }
 
             int last_query_index = (int)messages.size() - 1;
+            bool found_user_query = false;
             for (size_t rev = messages.size(); rev-- > 0;) {
                 if (messages[rev].role == "user") {
                     const std::string c = preview_trimmed(messages[rev]);
@@ -3681,14 +3972,19 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                                        c.compare(c.size() - 16, 16, "</tool_response>") == 0;
                     if (!is_tr) {
                         last_query_index = (int)rev;
+                        found_user_query = true;
                         break;
                     }
                 }
             }
+            // Prefix-cache helpers render the system/tools head alone (add_generation_prompt=false).
+            if (qwen38 && !found_user_query && opt.add_generation_prompt) {
+                throw std::invalid_argument("No user query found in messages.");
+            }
 
             for (size_t i = num_sys; i < messages.size(); ++i) {
                 const auto& m = messages[i];
-                if (m.role == "system" || m.role == "developer") {
+                if (m.role == "system" || (!qwen38 && m.role == "developer")) {
                     throw std::invalid_argument("System message must be at the beginning.");
                 } else if (m.role == "user") {
                     sp("<|im_start|>user\n");
@@ -4424,6 +4720,193 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
         return;
     }
 
+    if (model_family == "minicpmo" || model_family == "minicpmo55") {
+        auto emit_mcpo_content = [&](const ChatMessage& msg) {
+            if (msg.parts.empty()) {
+                dt(msg.content);
+                return;
+            }
+            image_msgs.push_back(&msg);
+            const int32_t img_s = token_to_id("<image>");
+            const int32_t unk_id = token_to_id("<unk>");
+            const int32_t img_e = token_to_id("</image>");
+            for (size_t pi = 0; pi < msg.parts.size(); ++pi) {
+                if (pi > 0) sp("\n");
+                const auto& part = msg.parts[pi];
+                if (part.kind == ChatContentPart::Kind::Text) {
+                    dt(part.text);
+                } else if (part.kind == ChatContentPart::Kind::Image) {
+                    if (img_s >= 0 && unk_id >= 0 && img_e >= 0) {
+                        spans.push_back({"<image>", true, img_s, 1});
+                        if (part.num_image_tokens > 0) {
+                            spans.push_back({"<unk>", true, unk_id, part.num_image_tokens});
+                        }
+                        spans.push_back({"</image>", true, img_e, 1});
+                    } else {
+                        sp("<image>");
+                        for (int k = 0; k < part.num_image_tokens; ++k) sp("<unk>");
+                        sp("</image>");
+                    }
+                }
+            }
+        };
+        auto mcpo_preview_trimmed = [](const ChatMessage& msg) -> std::string {
+            if (msg.parts.empty()) return py_strip(msg.content);
+            std::string raw;
+            for (size_t pi = 0; pi < msg.parts.size(); ++pi) {
+                if (pi > 0) raw += "\n";
+                if (msg.parts[pi].kind == ChatContentPart::Kind::Text) raw += msg.parts[pi].text;
+            }
+            return py_strip(raw);
+        };
+
+        size_t num_sys = 0;
+        std::string merged_system;
+        while (num_sys < messages.size() &&
+               (messages[num_sys].role == "system" || messages[num_sys].role == "developer")) {
+            const std::string piece = py_strip(messages[num_sys].content);
+            if (!piece.empty()) {
+                if (!merged_system.empty()) merged_system += "\n\n";
+                merged_system += piece;
+            }
+            ++num_sys;
+        }
+
+        const bool has_tools = !opt.tools_json.empty();
+        if (has_tools) {
+            sp("<|im_start|>system\n");
+            sp("# Tools\n\nYou have access to the following functions:\n\n<tools>\n");
+            for (const auto& tj : opt.tools_json) {
+                dt(tj + "\n");
+            }
+            std::string choice_note;
+            append_tool_choice_note(choice_note);
+            const std::string note_body = choice_note.empty() ? std::string() : choice_note.substr(2);
+            const std::string after_tools =
+                "</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+                "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+                "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n"
+                "</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n"
+                "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within "
+                "<tool_call></tool_call> XML tags\n"
+                "- Required parameters MUST be specified\n"
+                "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+                "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+                "</IMPORTANT>";
+            if (!note_body.empty()) {
+                sp(after_tools + "\n\n");
+                dt(note_body + (!merged_system.empty() ? "\n\n" : ""));
+            } else {
+                sp(after_tools + (!merged_system.empty() ? "\n\n" : ""));
+            }
+            if (!merged_system.empty()) dt(merged_system);
+            sp("<|im_end|>\n");
+        } else if (num_sys > 0) {
+            sp("<|im_start|>system\n");
+            if (!merged_system.empty()) dt(merged_system);
+            sp("<|im_end|>\n");
+        }
+
+        int last_query_index = (int)messages.size() - 1;
+        for (size_t rev = messages.size(); rev-- > num_sys;) {
+            if (messages[rev].role == "user") {
+                const std::string c = mcpo_preview_trimmed(messages[rev]);
+                const bool is_tr = c.size() >= 31 &&
+                                   c.compare(0, 15, "<tool_response>") == 0 &&
+                                   c.compare(c.size() - 16, 16, "</tool_response>") == 0;
+                if (!is_tr) {
+                    last_query_index = (int)rev;
+                    break;
+                }
+            }
+        }
+
+        for (size_t i = num_sys; i < messages.size(); ++i) {
+            const auto& m = messages[i];
+            const std::string role = (m.role == "developer") ? "system" : m.role;
+            if (role == "user") {
+                sp("<|im_start|>user\n");
+                emit_mcpo_content(m);
+                sp("<|im_end|>\n");
+            } else if (role == "assistant") {
+                std::string reasoning = py_strip(m.reasoning);
+                std::string content = py_strip(m.content);
+                if (reasoning.empty()) {
+                    const size_t close = content.find("</think>");
+                    if (close != std::string::npos) {
+                        std::string head = content.substr(0, close);
+                        const size_t open = head.rfind("<think>");
+                        if (open != std::string::npos) head = head.substr(open + 7);
+                        reasoning = py_strip(head);
+                        content = py_strip(content.substr(close + 8));
+                    }
+                }
+                if ((int)i > last_query_index && !reasoning.empty()) {
+                    sp("<|im_start|>assistant\n<think>\n");
+                    dt(reasoning + "\n");
+                    sp("</think>\n\n");
+                } else {
+                    sp("<|im_start|>assistant\n<think>\n\n</think>\n\n");
+                }
+                if (!content.empty()) {
+                    dt(content);
+                    if (!m.tool_calls.empty()) sp("\n\n");
+                }
+                for (size_t tci = 0; tci < m.tool_calls.size(); ++tci) {
+                    const auto& tc = m.tool_calls[tci];
+                    if (tc.name.empty()) {
+                        throw std::invalid_argument("Tool call is missing a function name.");
+                    }
+                    sp(tci == 0 ? "<tool_call>\n" : "\n<tool_call>\n");
+                    std::string body = "<function=" + tc.name + ">\n";
+                    body += tc.arguments_raw.empty()
+                                ? render_o11y_json_arguments(tc.arguments_json, tc.name, false)
+                                : render_o11y_json_arguments(tc.arguments_raw, tc.name, true);
+                    body += "</function>\n";
+                    dt(body);
+                    sp("</tool_call>");
+                }
+                sp("<|im_end|>\n");
+            } else if (role == "tool") {
+                if (i == num_sys || messages[i - 1].role != "tool") {
+                    sp("<|im_start|>user");
+                }
+                const std::string c = py_strip(m.content);
+                if (c.empty()) {
+                    sp("\n<tool_response>\n\n</tool_response>");
+                } else {
+                    sp("\n<tool_response>\n");
+                    dt(c);
+                    sp("\n</tool_response>");
+                }
+                if (i + 1 == messages.size() || messages[i + 1].role != "tool") {
+                    sp("<|im_end|>\n");
+                }
+            } else {
+                sp("<|im_start|>" + role + "\n");
+                dt(m.content);
+                sp("<|im_end|>\n");
+            }
+        }
+        if (add_gen) {
+            sp("<|im_start|>assistant\n");
+            if (thinking) {
+                sp("<think>\n");
+            } else {
+                sp("<think>\n\n</think>\n\n");
+                if (has_tools) {
+                    if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
+                        sp("<tool_call>\n");
+                        dt("<function=" + opt.tool_choice_name + ">\n");
+                    } else if (opt.tool_choice_mode == "required") {
+                        sp("<tool_call>\n");
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     // Generic Llama / Qwen2 / Qwen3 / Nanbeige / Mistral
     if (token_to_id("<|im_start|>") >= 0) {
         bool has_sys = false;
@@ -4603,8 +5086,15 @@ std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family,
         return "";
     }
     // With thinking on the template opens a reasoning block (render_chat_spans), which the model closes before any call.
-    if (opt.enable_thinking && opt.effort != ThinkEffort::Off && (model_family == "gemma4" || token_to_id("<think>") >= 0))
+    if (opt.enable_thinking && opt.effort != ThinkEffort::Off && (model_family == "gemma4" || model_family == "hy_v4_flash" || token_to_id("<think>") >= 0))
         return "";
+    if (model_family == "hy_v4_flash") {
+        if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
+            return "<tool_calls:opensource><tool_call:opensource>" + opt.tool_choice_name;
+        }
+        if (opt.tool_choice_mode == "required") return "<tool_calls:opensource>";
+        return "";
+    }
     if (model_family == "lfm3") {
         if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty())
             return "<tool_call>\n<function=" + opt.tool_choice_name + ">\n";
@@ -4626,6 +5116,7 @@ std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family,
         return prefix;
     }
     if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" || model_family == "qwen4" ||
+        model_family == "minicpmo" || model_family == "minicpmo55" ||
         model_family == "nemotron_h" || model_family == "nemotron_h_cascade3" ||
         (is_o11y_flash_ && (model_family == "qwen3_5" || model_family == "qwen3_5_text" || model_family == "qwen3_next"))) {
         if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
@@ -4746,6 +5237,18 @@ std::vector<int32_t> Tokenizer::encode_chat_with_prefix(
         }
     }
 
+    // NemoChonk renders the tools and model settings after the system prompt, right before the first user turn. They
+    // are the same for every conversation of a client, so they belong to the shareable prefix.
+    if (prefix_matches_spans &&
+        (model_family == "nemochonk" || model_family == "nemochonk_text" ||
+         model_family == "mistral5" || model_family == "mistral_large5") &&
+        messages[prefix_msg_count].role == "user" &&
+        std::none_of(messages.begin(), messages.begin() + (ptrdiff_t)prefix_msg_count,
+                     [](const ChatMessage& m) { return m.role == "user"; })) {
+        for (size_t i = head_spans.size(); i < spans.size() && !(spans[i].scaffold && spans[i].text == "[INST]"); ++i)
+            head_spans.push_back(spans[i]);
+    }
+
     size_t approx_bytes = 0;
     for (const auto& s : spans) approx_bytes += s.text.size() + (size_t)std::max(0, s.direct_count) * 4;
     std::vector<int32_t> out;
@@ -4835,6 +5338,9 @@ Tokenizer::ReasoningSplitter::ReasoningSplitter(const std::string& model_family,
     } else if (family_ == "inkling2_loop" || family_ == "inkling2") {
         start_tag_ = "<|content_thinking|>";
         end_tag_ = "<|content_text|>";
+    } else if (family_ == "hy_v4_flash") {
+        start_tag_ = "<think:opensource>";
+        end_tag_ = "</think:opensource>";
     } else if (family_ == "nemochonk" || family_ == "nemochonk_text" ||
                family_ == "mistral5" || family_ == "mistral_large5") {
         start_tag_ = "[THINK]";
@@ -4874,15 +5380,19 @@ size_t partial_tag_suffix(const std::string& text, const std::string& tag) {
 // Gemma-4 thought channels are structural control tokens, not literal text. Unlike the Qwen/DeepSeek
 // <think> contract, a later <|channel>thought block is a new reasoning block even after one has closed,
 // and orphaned <channel|> markers (including empty repeated blocks) must never reach content.
-ReasoningDelta Tokenizer::ReasoningSplitter::push_gemma4(int32_t id, const std::string& piece) {
+ReasoningDelta Tokenizer::ReasoningSplitter::push_gemma4(int32_t id, const std::string& piece, int token_units) {
     ReasoningDelta d;
     if (piece.empty()) return d;
+    const int units = std::max(0, token_units);
 
     if (in_thinking_ && tool_call_id_ >= 0 && id == tool_call_id_) {
         std::string reasoning = std::move(hold_);
         hold_.clear();
-        if (!hold_block_ || reasoning.find_first_not_of(" \t\r\n") != std::string::npos)
+        if (!hold_block_ || reasoning.find_first_not_of(" \t\r\n") != std::string::npos) {
+            if (!reasoning.empty()) reasoning_tokens_ += held_reasoning_tokens_;
             d.reasoning = std::move(reasoning);
+        }
+        held_reasoning_tokens_ = 0;
         d.content = piece;
         in_thinking_ = false;
         ended_by_tool_call_ = true;
@@ -4890,6 +5400,11 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_gemma4(int32_t id, const std::
         return d;
     }
 
+    const bool started_thinking = in_thinking_;
+    const size_t prev_size = hold_.size();
+    size_t think_prev_size = started_thinking ? prev_size : 0;
+    bool piece_credited = false;
+    int credited_now = 0;
     hold_ += piece;
     if (trim_nl_after_end_) {
         const size_t nz = hold_.find_first_not_of("\r\n");
@@ -4922,6 +5437,13 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_gemma4(int32_t id, const std::
             if (is_start) {
                 hold_.erase(0, start_tag_.size());
                 in_thinking_ = true;
+                think_prev_size = 0;
+                held_reasoning_tokens_ = 0;
+                if (!hold_.empty() && units > 0 && !piece_credited) {
+                    held_reasoning_tokens_ += units;
+                    credited_now = units;
+                    piece_credited = true;
+                }
                 continue;
             }
             // An unmatched close marker is structural noise (commonly an empty repeated block), not text.
@@ -4931,18 +5453,39 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_gemma4(int32_t id, const std::
 
         const size_t end = hold_.find(end_tag_);
         if (end == std::string::npos) {
+            if (started_thinking && !piece_credited && units > 0) {
+                held_reasoning_tokens_ += units;
+                credited_now = units;
+                piece_credited = true;
+            }
             if (!hold_block_) {
                 const size_t keep = partial_tag_suffix(hold_, end_tag_);
                 if (hold_.size() > keep) {
-                    d.reasoning += hold_.substr(0, hold_.size() - keep);
-                    hold_.erase(0, hold_.size() - keep);
+                    const size_t emit_n = hold_.size() - keep;
+                    d.reasoning += hold_.substr(0, emit_n);
+                    hold_.erase(0, emit_n);
+                    if (keep == 0 || emit_n > think_prev_size) {
+                        reasoning_tokens_ += held_reasoning_tokens_;
+                        held_reasoning_tokens_ = 0;
+                    } else {
+                        const int keep_units = std::min(held_reasoning_tokens_, credited_now);
+                        reasoning_tokens_ += (held_reasoning_tokens_ - keep_units);
+                        held_reasoning_tokens_ = keep_units;
+                    }
                 }
             }
             break;
         }
+        if (started_thinking && !piece_credited && units > 0 && end > prev_size && piece != end_tag_) {
+            held_reasoning_tokens_ += units;
+            piece_credited = true;
+        }
         const std::string reasoning = hold_.substr(0, end);
-        if (!hold_block_ || reasoning.find_first_not_of(" \t\r\n") != std::string::npos)
+        if (!hold_block_ || reasoning.find_first_not_of(" \t\r\n") != std::string::npos) {
+            if (!reasoning.empty()) reasoning_tokens_ += held_reasoning_tokens_;
             d.reasoning += reasoning;
+        }
+        held_reasoning_tokens_ = 0;
         hold_.erase(0, end + end_tag_.size());
         in_thinking_ = false;
         const size_t nz = hold_.find_first_not_of("\r\n");
@@ -4963,7 +5506,7 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_gemma4(int32_t id, const std::
 //   - to=commentary  -> d.content
 //   - to=user        -> d.content
 //   - to=<tool_name> -> d.content (carries <atem:function_calls> for downstream ATEM parser)
-ReasoningDelta Tokenizer::ReasoningSplitter::push_muse_glimmer(int32_t /*id*/, const std::string& piece) {
+ReasoningDelta Tokenizer::ReasoningSplitter::push_muse_glimmer(int32_t /*id*/, const std::string& piece, int token_units) {
     static const std::string kMsg = "<|message|>";
     static const std::string kEom = "<|eom|>";
     static const std::string kEot = "<|eot|>";
@@ -4971,6 +5514,12 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_muse_glimmer(int32_t /*id*/, c
 
     ReasoningDelta d;
     if (piece.empty()) return d;
+    const int units = std::max(0, token_units);
+    const bool started_self = (muse_state_ == MuseState::BodySelf);
+    const size_t prev_size = hold_.size();
+    size_t self_prev_size = started_self ? prev_size : 0;
+    bool piece_credited = false;
+    int credited_now = 0;
     hold_ += piece;
 
     for (;;) {
@@ -5022,6 +5571,13 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_muse_glimmer(int32_t /*id*/, c
             if (recipient == "self") {
                 muse_state_ = MuseState::BodySelf;
                 in_thinking_ = true;
+                self_prev_size = 0;
+                held_reasoning_tokens_ = 0;
+                if (!hold_.empty() && units > 0 && !piece_credited) {
+                    held_reasoning_tokens_ += units;
+                    credited_now = units;
+                    piece_credited = true;
+                }
             } else {
                 muse_state_ = MuseState::BodyContent;
                 in_thinking_ = false;
@@ -5035,20 +5591,45 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_muse_glimmer(int32_t /*id*/, c
         const size_t p_start = hold_.find(kStart);
         const size_t cut = std::min({p_eom, p_eot, p_start});
         if (cut == std::string::npos) {
+            if (muse_state_ == MuseState::BodySelf && started_self && !piece_credited && units > 0) {
+                held_reasoning_tokens_ += units;
+                credited_now = units;
+                piece_credited = true;
+            }
             const size_t keep = std::max({partial_tag_suffix(hold_, kEom),
                                           partial_tag_suffix(hold_, kEot),
                                           partial_tag_suffix(hold_, kStart)});
             if (hold_.size() > keep) {
                 const size_t emit_n = hold_.size() - keep;
-                if (muse_state_ == MuseState::BodySelf) d.reasoning.append(hold_, 0, emit_n);
-                else d.content.append(hold_, 0, emit_n);
+                if (muse_state_ == MuseState::BodySelf) {
+                    d.reasoning.append(hold_, 0, emit_n);
+                    if (keep == 0 || emit_n > self_prev_size) {
+                        reasoning_tokens_ += held_reasoning_tokens_;
+                        held_reasoning_tokens_ = 0;
+                    } else {
+                        const int keep_units = std::min(held_reasoning_tokens_, credited_now);
+                        reasoning_tokens_ += (held_reasoning_tokens_ - keep_units);
+                        held_reasoning_tokens_ = keep_units;
+                    }
+                } else {
+                    d.content.append(hold_, 0, emit_n);
+                }
                 hold_.erase(0, emit_n);
             }
             break;
         }
-        if (cut > 0) {
-            if (muse_state_ == MuseState::BodySelf) d.reasoning.append(hold_, 0, cut);
-            else d.content.append(hold_, 0, cut);
+        if (muse_state_ == MuseState::BodySelf) {
+            if (started_self && !piece_credited && units > 0 && cut > prev_size) {
+                held_reasoning_tokens_ += units;
+                piece_credited = true;
+            }
+            if (cut > 0) {
+                d.reasoning.append(hold_, 0, cut);
+                reasoning_tokens_ += held_reasoning_tokens_;
+            }
+            held_reasoning_tokens_ = 0;
+        } else if (cut > 0) {
+            d.content.append(hold_, 0, cut);
         }
         if (cut == p_eom) {
             hold_.erase(0, cut + kEom.size());
@@ -5064,11 +5645,12 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push_muse_glimmer(int32_t /*id*/, c
     return d;
 }
 
-ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t id, const std::string& piece) {
-    if (family_ == "gemma4") return push_gemma4(id, piece);
-    if (family_ == "muse_glimmer" || family_ == "muse_glimmer_text") return push_muse_glimmer(id, piece);
+ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t id, const std::string& piece, int token_units) {
+    if (family_ == "gemma4") return push_gemma4(id, piece, token_units);
+    if (family_ == "muse_glimmer" || family_ == "muse_glimmer_text") return push_muse_glimmer(id, piece, token_units);
     ReasoningDelta d;
     if (piece.empty()) return d;
+    const int units = std::max(0, token_units);
     if (seen_end_) {
         // The block already ended at a tool call; a close tag the model still emits is not content.
         if (ended_by_tool_call_ && piece == end_tag_) return d;
@@ -5090,8 +5672,11 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t id, const std::string&
         std::string reasoning = std::move(hold_);
         hold_.clear();
         // A held block that was blank ("<think>\n\n") carries no reasoning.
-        if (!hold_block_ || reasoning.find_first_not_of(" \t\r\n") != std::string::npos)
+        if (!hold_block_ || reasoning.find_first_not_of(" \t\r\n") != std::string::npos) {
+            if (!reasoning.empty()) reasoning_tokens_ += held_reasoning_tokens_;
             d.reasoning = std::move(reasoning);
+        }
+        held_reasoning_tokens_ = 0;
         d.content = piece;
         in_thinking_ = false;
         seen_end_ = true;
@@ -5100,6 +5685,9 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t id, const std::string&
     }
     const bool was_thinking = in_thinking_;
     const size_t prev_size = hold_.size();
+    size_t think_prev_size = was_thinking ? prev_size : 0;
+    bool piece_credited = false;
+    int credited_now = 0;
     hold_ += piece;
 
     if (!in_thinking_) {
@@ -5108,6 +5696,13 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t id, const std::string&
             d.content += hold_.substr(0, pos);
             hold_.erase(0, pos + start_tag_.size());
             in_thinking_ = true;
+            think_prev_size = 0;
+            held_reasoning_tokens_ = 0;
+            if (!hold_.empty() && units > 0) {
+                held_reasoning_tokens_ += units;
+                credited_now = units;
+                piece_credited = true;
+            }
         } else {
             // Check if hold_ ends with a prefix of start_tag_
             size_t keep = 0;
@@ -5126,10 +5721,35 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t id, const std::string&
         // Only the new piece, plus a partial tag just before it, can complete the end tag.
         const size_t from = (was_thinking && prev_size >= end_tag_.size()) ? prev_size - end_tag_.size() + 1 : 0;
         size_t pos = hold_.find(end_tag_, from);
+        if (id >= 0 && id == end_tag_id_ && !end_tag_.empty()) {
+            // The real close token always ends the block, even when the reasoning right before it
+            // ends with a backtick or quotes the tag.
+            pos = hold_.rfind(end_tag_);
+        } else if (pos != std::string::npos) {
+            // The model quotes the end tag inside its reasoning: `</think>`, "</think>" and
+            // '</think>' are prose about the tag, not the block's end. A spelling directly after a
+            // quote character never closes it. Spellings not directly after a quote still do, so a
+            // model that writes the close with ordinary tokens can still end the block.
+            while (pos != std::string::npos) {
+                const char prev = pos > 0 ? hold_[pos - 1] : last_out_;
+                if (prev != '`' && prev != '"' && prev != '\'') break;
+                pos = hold_.find(end_tag_, pos + end_tag_.size());
+            }
+        }
         if (pos != std::string::npos) {
+            if (was_thinking && !piece_credited && units > 0 && pos > prev_size &&
+                !(id >= 0 && id == end_tag_id_) && piece != end_tag_) {
+                held_reasoning_tokens_ += units;
+                credited_now = units;
+                piece_credited = true;
+            }
             std::string reasoning = hold_.substr(0, pos);
             // A held block that closed empty ("<think>\n\n</think>") carries no reasoning.
-            if (!hold_block_ || reasoning.find_first_not_of(" \t\r\n") != std::string::npos) d.reasoning += reasoning;
+            if (!hold_block_ || reasoning.find_first_not_of(" \t\r\n") != std::string::npos) {
+                if (!reasoning.empty()) reasoning_tokens_ += held_reasoning_tokens_;
+                d.reasoning += reasoning;
+            }
+            held_reasoning_tokens_ = 0;
             std::string after = hold_.substr(pos + end_tag_.size());
             size_t nz = 0;
             while (nz < after.size() && (after[nz] == '\n' || after[nz] == '\r')) ++nz;
@@ -5139,14 +5759,31 @@ ReasoningDelta Tokenizer::ReasoningSplitter::push(int32_t id, const std::string&
             in_thinking_ = false;
             seen_end_ = true;
             trim_nl_after_end_ = rem.empty();
-        } else if (!hold_block_) {
-            size_t keep = 0;
-            for (size_t k = std::min(hold_.size(), end_tag_.size() - 1); k > 0; --k) {
-                if (hold_.compare(hold_.size() - k, k, end_tag_, 0, k) == 0) { keep = k; break; }
+        } else {
+            if (was_thinking && !piece_credited && units > 0) {
+                held_reasoning_tokens_ += units;
+                credited_now = units;
+                piece_credited = true;
             }
-            if (hold_.size() > keep) {
-                d.reasoning += hold_.substr(0, hold_.size() - keep);
-                hold_.erase(0, hold_.size() - keep);
+            if (!hold_block_) {
+                size_t keep = 0;
+                for (size_t k = std::min(hold_.size(), end_tag_.size() - 1); k > 0; --k) {
+                    if (hold_.compare(hold_.size() - k, k, end_tag_, 0, k) == 0) { keep = k; break; }
+                }
+                if (hold_.size() > keep) {
+                    const size_t emit_n = hold_.size() - keep;
+                    d.reasoning += hold_.substr(0, emit_n);
+                    last_out_ = hold_[emit_n - 1];
+                    hold_.erase(0, emit_n);
+                    if (keep == 0 || emit_n > think_prev_size) {
+                        reasoning_tokens_ += held_reasoning_tokens_;
+                        held_reasoning_tokens_ = 0;
+                    } else {
+                        const int keep_units = std::min(held_reasoning_tokens_, credited_now);
+                        reasoning_tokens_ += (held_reasoning_tokens_ - keep_units);
+                        held_reasoning_tokens_ = keep_units;
+                    }
+                }
             }
         }
     }
@@ -5159,6 +5796,7 @@ ReasoningDelta Tokenizer::ReasoningSplitter::finish() {
         if (family_ == "muse_glimmer" || family_ == "muse_glimmer_text") {
             if (muse_state_ == MuseState::BodySelf) {
                 d.reasoning = std::move(hold_);
+                reasoning_tokens_ += held_reasoning_tokens_;
             } else if (muse_state_ == MuseState::BodyContent) {
                 d.content = std::move(hold_);
             } else {
@@ -5171,11 +5809,13 @@ ReasoningDelta Tokenizer::ReasoningSplitter::finish() {
                                           trimmed == "assistant";
                 if (!looks_header) d.content = std::move(hold_);
             }
+            held_reasoning_tokens_ = 0;
             hold_.clear();
             return d;
         }
         if (in_thinking_ && !hold_block_) {
             d.reasoning = std::move(hold_);
+            reasoning_tokens_ += held_reasoning_tokens_;
         } else if (in_thinking_) {
             // The model opened a block after the prompt closed reasoning and never closed it: with
             // reasoning off, this text is the answer.
@@ -5184,6 +5824,7 @@ ReasoningDelta Tokenizer::ReasoningSplitter::finish() {
         } else {
             d.content = std::move(hold_);
         }
+        held_reasoning_tokens_ = 0;
         hold_.clear();
     }
     return d;

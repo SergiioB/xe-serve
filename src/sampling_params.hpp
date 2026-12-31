@@ -53,6 +53,12 @@ struct SamplingParams {
         return it != logit_bias.end() && it->first == id && it->second <= -100.0f;
     }
     bool needs_cpu_selection() const { return temperature > 0.0f || has_penalties() || reports_logprobs(); }
+    // Penalties that can only lower a logit: a token outside a GPU top-K list then stays at or below the list's last
+    // raw value, so the penalized row can be certified from the list alone (PenalizedTopK).
+    bool penalties_only_lower() const {
+        return has_history_penalties() && logit_bias.empty() && presence_penalty >= 0.0f && frequency_penalty >= 0.0f &&
+               repetition_penalty >= 1.0f;
+    }
     bool uses_gpu_topk() const {
         return temperature > 0.0f && !has_penalties() && !reports_logprobs() && top_k > 0 && top_k <= 64;
     }
@@ -87,14 +93,25 @@ public:
         recent_[oldest_recent_] = token;
         if (++oldest_recent_ == recent_.size()) oldest_recent_ = 0;
     }
+    static float penalized(float logit, int count, const SamplingParams& p) {
+        if (!std::isfinite(logit)) return logit;
+        double v = logit;
+        v = v > 0.0 ? v / p.repetition_penalty : v * p.repetition_penalty;
+        if (count > 0) v -= p.presence_penalty + (double)p.frequency_penalty * count;
+        constexpr double limit = std::numeric_limits<float>::max();
+        return (float)std::clamp(v, -limit, limit);
+    }
+    // One token's logit after the history penalties: the value apply_to_logits() writes for it (logit_bias excluded).
+    float penalized_logit(int token, float logit, const SamplingParams& p) const {
+        const auto it = gen_counts_.find(token);
+        if (it != gen_counts_.end()) return penalized(logit, it->second, p);
+        if (p.repetition_penalty != 1.0f && repetition_seen_.contains(token)) return penalized(logit, 0, p);
+        return logit;
+    }
     void apply_to_logits(float* logits, int vocab, const SamplingParams& p) const {
         const auto adjust = [&](int token, int count) {
-            if (token < 0 || token >= vocab || !std::isfinite(logits[token])) return;
-            double v = logits[token];
-            v = v > 0.0 ? v / p.repetition_penalty : v * p.repetition_penalty;
-            if (count > 0) v -= p.presence_penalty + (double)p.frequency_penalty * count;
-            constexpr double limit = std::numeric_limits<float>::max();
-            logits[token] = (float)std::clamp(v, -limit, limit);
+            if (token < 0 || token >= vocab) return;
+            logits[token] = penalized(logits[token], count, p);
         };
         for (const auto& [token, count] : gen_counts_) adjust(token, count);
         if (p.repetition_penalty != 1.0f) {
@@ -110,6 +127,19 @@ public:
     }
 };
 
+// Explicit CLI filter tracking (#575). A model card (e.g. NemoChonk generation_config absent ->
+// min_p=0.005) supplies defaults; only filters actually passed on the command line may overwrite them.
+inline constexpr uint32_t kSamplingFilterMinP = 1u << 0;
+inline constexpr uint32_t kSamplingFilterPresencePenalty = 1u << 1;
+inline constexpr uint32_t kSamplingFilterFrequencyPenalty = 1u << 2;
+inline constexpr uint32_t kSamplingFilterRepetitionPenalty = 1u << 3;
+inline constexpr uint32_t kSamplingFilterPenaltyLastN = 1u << 4;
+inline constexpr uint32_t kSamplingFilterRepetitionGuard = 1u << 5;
+inline constexpr uint32_t kSamplingFilterRepetitionGuardWindow = 1u << 6;
+inline constexpr uint32_t kSamplingFilterMaxGenerationSeconds = 1u << 7;
+inline constexpr uint32_t kSamplingFilterLogitBias = 1u << 8;
+inline constexpr uint32_t kSamplingFilterAll = (1u << 9) - 1u;
+
 struct SamplingFilterOption {
     const char* json_name;
     std::string_view flag;
@@ -118,6 +148,7 @@ struct SamplingFilterOption {
     double maximum;
     bool exclusive_min;
     const char* interval;
+    uint32_t explicit_bit;
 
     bool accepts(double value) const {
         return std::isfinite(value) && value >= minimum && value <= maximum &&
@@ -126,10 +157,13 @@ struct SamplingFilterOption {
 };
 
 inline constexpr std::array sampling_filter_options{
-    SamplingFilterOption{"min_p", "--min-p", &SamplingParams::min_p, 0, 1, false, "[0, 1]"},
-    SamplingFilterOption{"presence_penalty", "--presence-penalty", &SamplingParams::presence_penalty, -2, 2, false, "[-2, 2]"},
-    SamplingFilterOption{"frequency_penalty", "--frequency-penalty", &SamplingParams::frequency_penalty, -2, 2, false, "[-2, 2]"},
-    SamplingFilterOption{"repetition_penalty", "--repetition-penalty", &SamplingParams::repetition_penalty, 0, 10, true, "(0, 10]"},
+    SamplingFilterOption{"min_p", "--min-p", &SamplingParams::min_p, 0, 1, false, "[0, 1]", kSamplingFilterMinP},
+    SamplingFilterOption{"presence_penalty", "--presence-penalty", &SamplingParams::presence_penalty, -2, 2, false, "[-2, 2]",
+                         kSamplingFilterPresencePenalty},
+    SamplingFilterOption{"frequency_penalty", "--frequency-penalty", &SamplingParams::frequency_penalty, -2, 2, false, "[-2, 2]",
+                         kSamplingFilterFrequencyPenalty},
+    SamplingFilterOption{"repetition_penalty", "--repetition-penalty", &SamplingParams::repetition_penalty, 0, 10, true, "(0, 10]",
+                         kSamplingFilterRepetitionPenalty},
 };
 
 inline const SamplingFilterOption* sampling_filter_for_flag(std::string_view flag) {
@@ -137,13 +171,18 @@ inline const SamplingFilterOption* sampling_filter_for_flag(std::string_view fla
     return it == sampling_filter_options.end() ? nullptr : &*it;
 }
 
-inline void copy_sampling_filters(const SamplingParams& from, SamplingParams& to) {
-    for (const auto& option : sampling_filter_options) to.*option.field = from.*option.field;
-    to.penalty_last_n = from.penalty_last_n;
-    to.repetition_guard = from.repetition_guard;
-    to.repetition_guard_window = from.repetition_guard_window;
-    to.max_generation_seconds = from.max_generation_seconds;
-    to.logit_bias = from.logit_bias;
+// Copy only filters selected in `explicit_mask` (default: all). Fields absent from the mask keep `to`'s
+// existing model-card value.
+inline void copy_sampling_filters(const SamplingParams& from, SamplingParams& to,
+                                  uint32_t explicit_mask = kSamplingFilterAll) {
+    for (const auto& option : sampling_filter_options) {
+        if (explicit_mask & option.explicit_bit) to.*option.field = from.*option.field;
+    }
+    if (explicit_mask & kSamplingFilterPenaltyLastN) to.penalty_last_n = from.penalty_last_n;
+    if (explicit_mask & kSamplingFilterRepetitionGuard) to.repetition_guard = from.repetition_guard;
+    if (explicit_mask & kSamplingFilterRepetitionGuardWindow) to.repetition_guard_window = from.repetition_guard_window;
+    if (explicit_mask & kSamplingFilterMaxGenerationSeconds) to.max_generation_seconds = from.max_generation_seconds;
+    if (explicit_mask & kSamplingFilterLogitBias) to.logit_bias = from.logit_bias;
 }
 
 } // namespace xe2

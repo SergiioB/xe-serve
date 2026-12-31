@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "inkling2_model.hpp"
+#include "loader_common.hpp"
 #include "llama_inkling2_exl3_helpers.hpp"
 #include "json_mini.hpp"
 #include <algorithm>
@@ -22,17 +23,6 @@ constexpr int QSIDE_R_OFF = 3072;
 constexpr int QSIDE_G_OFF = 3072 + 384;
 constexpr int QSIDE_S_OFF = 3072 + 384 + 3072;
 
-void check_tensor(const TensorView& tv, const std::string& name,
-                  const std::string& dtype, const std::vector<int64_t>& shape) {
-    if (tv.dtype != dtype) {
-        throw std::runtime_error("Inkling2 dtype mismatch for " + name +
-                                 ": got " + tv.dtype + " expected " + dtype);
-    }
-    if (tv.shape != shape) {
-        throw std::runtime_error("Inkling2 shape mismatch for " + name);
-    }
-}
-
 void check_e4m3_no_nan(const TensorView& tv, const std::string& name) {
     for (size_t i = 0; i < tv.nbytes; ++i) {
         if ((tv.data[i] & 0x7Fu) == 0x7Fu) {
@@ -48,19 +38,6 @@ void check_e8m0_no_ff(const TensorView& tv, const std::string& name) {
             throw std::runtime_error("Fail-closed E8M0 overflow/NaN scale (" + std::to_string((unsigned)tv.data[i]) +
                                      ") in " + name + " at byte " + std::to_string(i));
         }
-    }
-}
-
-void h2d_chunked(L0Runtime& l0, void* dst_dev, const void* src_host, size_t nbytes) {
-    constexpr size_t kChunk = 32ULL << 20;
-    const uint8_t* sp = static_cast<const uint8_t*>(src_host);
-    uint8_t* dp = static_cast<uint8_t*>(dst_dev);
-    size_t off = 0;
-    while (off < nbytes) {
-        const size_t len = std::min(kChunk, nbytes - off);
-        l0.h2d(dp + off, sp + off, len);
-        l0.sync();
-        off += len;
     }
 }
 
@@ -305,28 +282,43 @@ Inkling2Engine::Inkling2Engine(L0Runtime& l0,
     load_config(model_dir);
     load_kernels(kernel_dir);
 
+    SafetensorsStore st;
+    st.open_dir(model_dir);
+    const XeFitqDetectResult xf_det = detect_xefitq_format_or_throw(st);
+    cfg_.is_xefitq_v4 = (xf_det.tag == QuantFormatTag::XeFitqV4 || xf_det.tag == QuantFormatTag::XeFitqV4p1);
+
     std::unique_ptr<Exl3Config> ecfg;
-    if (cfg_.is_exl3) {
-        cfg_.exl3_prefill_dtype = parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE"));
+    if (cfg_.is_xefitq_v4) {
+        cfg_.exl3_prefill_dtype = parse_exl3_prefill_dtype(env_str("XE_EXL3_PREFILL_DTYPE"));
+        xefitq_state_ = std::make_unique<XeFitqV4EngineState>();
+        xefitq_state_->info.detect = xf_det;
+        xefitq_state_->info.num_layers = cfg_.num_layers;
+        xefitq_state_->info.layer_end = cfg_.num_layers;
+        xefitq_state_->env = read_xefitq_v4_env_flags();
+        xefitq_kernels_.try_load(l0_, kernel_dir);
+        xefitq_kernels_.require_loaded("Inkling2Engine");
+    } else if (cfg_.is_exl3) {
+        cfg_.exl3_prefill_dtype = parse_exl3_prefill_dtype(env_str("XE_EXL3_PREFILL_DTYPE"));
         ecfg = std::make_unique<Exl3Config>(Exl3Config::load_dir(model_dir));
         load_exl3_kernels(kernel_dir);
     }
 
     // Pre-upload fail-closed VRAM budget check (weights + KV + scratch)
     {
-        size_t est_weights = cfg_.is_exl3
-            ? (size_t)(((ecfg && ecfg->bits > 0.0) ? ecfg->bits : 4.0) / 4.0 * 13.5 * 1073741824.0)
-            : (size_t)(17.65 * 1073741824.0);
+        size_t est_weights = cfg_.is_xefitq_v4
+            ? (size_t)(13.5 * 1073741824.0)
+            : (cfg_.is_exl3
+                ? (size_t)(((ecfg && ecfg->bits > 0.0) ? ecfg->bits : 4.0) / 4.0 * 13.5 * 1073741824.0)
+                : (size_t)(17.65 * 1073741824.0));
         size_t est_kv = (size_t)num_slots_ *
                         (40ULL * (size_t)ring_cap_ + 8ULL * (size_t)max_seq_) * 8ULL * 128ULL * 2ULL * 2ULL;
         size_t est_scratch = 512ULL << 20;
         l0_.check_vram_budget(est_weights + est_kv + est_scratch, "Inkling-2-Mini (weights + KV + scratch)");
     }
 
-    SafetensorsStore st;
-    st.open_dir(model_dir);
+    const char* fmt_label = cfg_.is_xefitq_v4 ? "KroQ" : (cfg_.is_exl3 ? "EXL3-mul1" : "NVFP4/MXFP8");
     std::printf("[inkling2] Opened safetensors (%zu tensors, format=%s, slots=%d)\n",
-                st.num_tensors(), cfg_.is_exl3 ? "EXL3-mul1" : "NVFP4/MXFP8", num_slots_);
+                st.num_tensors(), fmt_label, num_slots_);
     upload_weights(st, ecfg.get());
     st.close_all();
     alloc_state_and_scratch();
@@ -422,9 +414,6 @@ void Inkling2Engine::load_kernels(const std::string& kernel_dir) {
     k_pair_rms_norm_      = l0_.get_kernel(mod_, "ink2_pair_rms_norm");
     k_blend_rms_norm_     = l0_.get_kernel(mod_, "ink2_blend_rms_norm");
     k_bf16_gemv_bf16_     = l0_.get_kernel(mod_, "ink2_bf16_gemv_bf16");
-    k_bf16_gemv_f32_      = l0_.get_kernel(mod_, "ink2_bf16_gemv_f32");
-    k_ctrl_down_bf16_     = l0_.get_kernel(mod_, "ink2_ctrl_down_bf16");
-    k_ctrl_up_f32_        = l0_.get_kernel(mod_, "ink2_ctrl_up_f32");
     k_nvfp4_w2_expert_    = l0_.get_kernel(mod_, "ink2_nvfp4_moe_w2_expert");
     k_moe_reduce_sconv_   = l0_.get_kernel(mod_, "ink2_moe_reduce_sconv");
     k_prologue_all_       = l0_.get_kernel(mod_, "ink2_attn_prologue_all");
@@ -439,7 +428,6 @@ void Inkling2Engine::load_kernels(const std::string& kernel_dir) {
     k_argmax_final_  = l0_.get_kernel(mod_, "ink2_argmax_final");
     k_ctrl_up_lane_  = l0_.get_kernel(mod_, "ink2_ctrl_up_lane");
     k_wo_xmx_k4_     = l0_.get_kernel(mod_, "ink2_bf16_xmx_bf16_32_k4");
-    k_sconv_attn_res_m1_  = l0_.get_kernel(mod_, "ink2_sconv_attn_res_m1");
     k_moe_red_sconv_ar_m1_= l0_.get_kernel(mod_, "ink2_moe_reduce_sconv_attnres_m1");
     k_msg_pair_rms_       = l0_.get_kernel(mod_, "ink2_msg_pair_rms");
     k_moe_group_routes_   = l0_.get_kernel(mod_, "ink2_moe_group_routes");
@@ -499,14 +487,10 @@ void Inkling2Engine::load_kernels(const std::string& kernel_dir) {
             k_attn_res_128_            = l0_.get_kernel(mod_dec128_, "ink2_attn_res");
             k_pair_rms_norm_128_       = l0_.get_kernel(mod_dec128_, "ink2_pair_rms_norm");
             k_blend_rms_norm_128_      = l0_.get_kernel(mod_dec128_, "ink2_blend_rms_norm");
-            k_bf16_gemv_f32_128_       = l0_.get_kernel(mod_dec128_, "ink2_bf16_gemv_f32");
-            k_ctrl_down_bf16_128_      = l0_.get_kernel(mod_dec128_, "ink2_ctrl_down_bf16");
-            k_ctrl_up_f32_128_         = l0_.get_kernel(mod_dec128_, "ink2_ctrl_up_f32");
             k_nvfp4_w2_expert_128_     = l0_.get_kernel(mod_dec128_, "ink2_nvfp4_moe_w2_expert");
             k_moe_reduce_sconv_128_    = l0_.get_kernel(mod_dec128_, "ink2_moe_reduce_sconv");
             k_prologue_all_128_        = l0_.get_kernel(mod_dec128_, "ink2_attn_prologue_all");
             k_attn_local_1pass_128_    = l0_.get_kernel(mod_dec128_, "ink2_rel_attn_local_1pass");
-            k_sconv_attn_res_m1_128_   = l0_.get_kernel(mod_dec128_, "ink2_sconv_attn_res_m1");
             k_moe_red_sconv_ar_m1_128_ = l0_.get_kernel(mod_dec128_, "ink2_moe_reduce_sconv_attnres_m1");
             k_msg_pair_rms_128_        = l0_.get_kernel(mod_dec128_, "ink2_msg_pair_rms");
             k_router_topk_128_         = l0_.get_kernel(mod_dec128_, "ink2_router_topk");
@@ -629,7 +613,6 @@ void Inkling2Engine::load_exl3_kernels(const std::string& kernel_dir) {
     // L2-strip dequant-once dense EXL3 prefill (kernels/exl3_dense_prefill_l2.cl; XE_EXL3_DENSE_STRIP=0 rolls back).
     exl3_dp_enabled_ = exl3_dp_parse_enable_env(std::getenv("XE_EXL3_DENSE_STRIP"));
     exl3_dp_int8_ = (cfg_.exl3_prefill_dtype == Exl3PrefillDtype::Int8) ||
-                    (cfg_.exl3_prefill_dtype == Exl3PrefillDtype::Int4) ||
                     (cfg_.exl3_prefill_dtype == Exl3PrefillDtype::Auto && kInk2Exl3DpAutoInt8);
     if (exl3_dp_enabled_) {
         exl3_dp_ = exl3_dp_load_kernels(l0_, kernel_dir, exl3_dp_int8_, k_exl3_in_f16_, k_exl3_in_i8_);
@@ -793,8 +776,41 @@ void Inkling2Engine::upload_weights(const SafetensorsStore& st, const Exl3Config
             lw.mlp_norm_w = upload_bf16_or_f16(l0_, t, p + "mlp_norm.weight", {D});
         }
 
-        // Attention projections: EXL3 (mul1) OR BF16 fused w_all_qkv + wo_ud
-        if (cfg_.is_exl3 && st.has(p + "attn.wq_du.trellis")) {
+        // Attention projections: XeFITQ v4.1 OR EXL3 (mul1) OR BF16 fused w_all_qkv + wo_ud
+        if (cfg_.is_xefitq_v4 && XeFitqV4Linear::has_layer(st, p + "attn.wq_du")) {
+            lw.attn_is_xefitq = true;
+            lw.wq_xefitq.load(l0_, st, nullptr, p + "attn.wq_du");
+            lw.wr_xefitq.load(l0_, st, nullptr, p + "attn.wr_du");
+            lw.wgate_attn_xefitq.load(l0_, st, nullptr, p + "attn.gate_attn");
+            lw.wk_xefitq.load(l0_, st, nullptr, p + "attn.wk_dv");
+            lw.wv_xefitq.load(l0_, st, nullptr, p + "attn.wv_dv");
+            lw.wo_xefitq.load(l0_, st, nullptr, p + "attn.wo_ud");
+            if (xefitq_state_) {
+                xefitq_state_->info.total_vram_bytes +=
+                    lw.wq_xefitq.total_vram_bytes() + lw.wr_xefitq.total_vram_bytes() +
+                    lw.wgate_attn_xefitq.total_vram_bytes() + lw.wk_xefitq.total_vram_bytes() +
+                    lw.wv_xefitq.total_vram_bytes() + lw.wo_xefitq.total_vram_bytes();
+            }
+
+            auto& ws = st.get(p + "attn.attn_sink_proj.weight");
+            lw.w_sink_bf16 = upload_bf16_or_f16(l0_, ws, p + "attn.attn_sink_proj.weight", {24, D});
+
+            if (!lw.is_local) {
+                auto& ksw = st.get(p + "attn.k_sconv.static_w");
+                auto& vsw = st.get(p + "attn.v_sconv.static_w");
+                auto& kwp = st.get(p + "attn.k_sconv.weight_proj");
+                auto& vwp = st.get(p + "attn.v_sconv.weight_proj");
+                lw.k_sconv_w = upload_bf16_or_f16(l0_, ksw, p + "attn.k_sconv.static_w", {4, 1024});
+                lw.v_sconv_w = upload_bf16_or_f16(l0_, vsw, p + "attn.v_sconv.static_w", {4, 1024});
+                lw.w_dk_bf16 = upload_bf16_or_f16(l0_, kwp, p + "attn.k_sconv.weight_proj", {32, D});
+                lw.w_dv_bf16 = upload_bf16_or_f16(l0_, vwp, p + "attn.v_sconv.weight_proj", {32, D});
+            } else {
+                auto& kw = st.get(p + "attn.k_sconv.weight");
+                auto& vw = st.get(p + "attn.v_sconv.weight");
+                lw.k_sconv_w = upload_bf16_or_f16(l0_, kw, p + "attn.k_sconv.weight", {1024, 1, 4});
+                lw.v_sconv_w = upload_bf16_or_f16(l0_, vw, p + "attn.v_sconv.weight", {1024, 1, 4});
+            }
+        } else if (cfg_.is_exl3 && st.has(p + "attn.wq_du.trellis")) {
             lw.attn_is_exl3 = true;
             ++n_exl3_attn;
             lw.qside_exl3 = load_ink2_exl3_linear(l0_, st, *ecfg,
@@ -1157,6 +1173,14 @@ void Inkling2Engine::alloc_state_and_scratch() {
             exl3_dp_scratch_.xhat  = exl3_xhat_;
         }
     }
+    if (cfg_.is_xefitq_v4) {
+        xefitq_x_h16_    = l0_.alloc_device((size_t)max_m_ * 3072 * sizeof(uint16_t), 64);
+        xefitq_a_i8_     = l0_.alloc_device((size_t)max_m_ * 3072, 64);
+        xefitq_sx_       = l0_.alloc_device((size_t)max_m_ * sizeof(float), 64);
+        xefitq_strip_bytes_ = 1024ULL * 3072ULL * sizeof(uint16_t);
+        xefitq_strip_    = l0_.alloc_device(xefitq_strip_bytes_, 64);
+        xefitq_part_out_ = l0_.alloc_device((size_t)max_m_ * 6528 * sizeof(uint16_t), 64);
+    }
 
     h_slot_toks_     = static_cast<int*>(l0_.alloc_host(32 * sizeof(int), 64));
     h_slot_pos_      = static_cast<int*>(l0_.alloc_host(32 * sizeof(int), 64));
@@ -1299,6 +1323,51 @@ void Inkling2Engine::launch_exl3_linear(const Ink2Exl3Linear& lin, void* x, void
                        exl3_part_out_, (size_t)part.N * 2, (size_t)part.N * 2, (size_t)M);
         }
     }
+}
+
+void Inkling2Engine::launch_xefitq_linear(const XeFitqV4Linear& lin, const void* x, void* out,
+                                          int M, int out_stride, int col_off) {
+    if (M <= 0 || !lin.valid()) return;
+    const XeFitqV4EnvFlags env = xefitq_state_ ? xefitq_state_->env : XeFitqV4EnvFlags{};
+    const int n_pad = static_cast<int>(lin.hdr.n_pad);
+    const int k_pad = static_cast<int>(lin.hdr.k_pad);
+    const int stride = (out_stride > 0) ? out_stride : n_pad;
+    const int use_suh = (lin.d_suh_bf16 != nullptr) ? 1 : 0;
+    const XeFitqV4Route route = select_xefitq_v4_route(M, lin.hdr, cfg_.exl3_prefill_dtype,
+                                                       /*is_gemma4_12b=*/false, env);
+    if (route == XeFitqV4Route::DecodeM1) {
+        void* dst = (col_off > 0) ? static_cast<void*>(static_cast<uint16_t*>(out) + col_off) : out;
+        xefitq_v4_launch_decode_m1_fused(l0_, xefitq_kernels_, lin, x, lin.d_suh_bf16, use_suh,
+                                         dst, xefitq_strip_, xefitq_strip_bytes_);
+        return;
+    }
+    if (route == XeFitqV4Route::ExactFp16) {
+        xefitq_v4_launch_prefill_fp16_exact(
+            l0_, xefitq_kernels_, lin, x, lin.d_suh_bf16, xefitq_x_h16_, xefitq_strip_,
+            xefitq_strip_bytes_, nullptr, out, M, stride, col_off, use_suh);
+        return;
+    }
+    const bool use_h128 = (lin.h_in == XeFitqV4HMode::H128);
+    xefitq_v4_launch_prefill_actq(l0_, xefitq_kernels_, x, lin.d_suh_bf16, xefitq_a_i8_, xefitq_sx_,
+                                  M, k_pad, use_h128, use_suh);
+    if (route == XeFitqV4Route::VerifyXmxM2_16) {
+        const bool need_d2d = (stride != n_pad) || (col_off != 0);
+        void* dst = need_d2d ? xefitq_part_out_ : out;
+        xefitq_v4_launch_verify_m2_16(l0_, xefitq_kernels_, lin, xefitq_a_i8_, xefitq_sx_, dst, M);
+        if (need_d2d) {
+            l0_.d2d_2d(out, (size_t)stride * 2, (size_t)col_off * 2,
+                       xefitq_part_out_, (size_t)n_pad * 2, (size_t)n_pad * 2, (size_t)M);
+        }
+        return;
+    }
+    xefitq_v4_launch_prefill_linear(
+        l0_, xefitq_kernels_, lin, xefitq_a_i8_, xefitq_sx_, xefitq_strip_, xefitq_strip_bytes_,
+        nullptr, out, M, stride, col_off, cfg_.exl3_prefill_dtype, /*is_gemma4_12b=*/false, env,
+        [&]() {
+            xefitq_v4_launch_prefill_fp16_exact(
+                l0_, xefitq_kernels_, lin, x, lin.d_suh_bf16, xefitq_x_h16_, xefitq_strip_,
+                xefitq_strip_bytes_, nullptr, out, M, stride, col_off, use_suh);
+        });
 }
 
 void Inkling2Engine::launch_exl3_moe(const Inkling2LayerWeights& lw, int M, bool prefill) {
@@ -1582,8 +1651,27 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
                        partial, lw.attn_norm_w, inputs_bf16_, D, eps);
         }
 
-        // Attention input projections: EXL3 (mul1) OR BF16 XMX fused
-        if (lw.attn_is_exl3) {
+        // Attention input projections: XeFITQ v4.1 OR EXL3 (mul1) OR BF16 XMX fused
+        if (lw.attn_is_xefitq) {
+            void* in_q = inputs_bf16_;
+            void* in_k = is_3in ? static_cast<void*>(static_cast<uint8_t*>(inputs_bf16_) + slot_bytes) : inputs_bf16_;
+            void* in_v = is_3in ? static_cast<void*>(static_cast<uint8_t*>(inputs_bf16_) + 2 * slot_bytes) : inputs_bf16_;
+            launch_xefitq_linear(lw.wq_xefitq, in_q, qside_buf_, M, QSIDE_N, 0);
+            launch_xefitq_linear(lw.wr_xefitq, in_q, qside_buf_, M, QSIDE_N, QSIDE_R_OFF);
+            launch_xefitq_linear(lw.wgate_attn_xefitq, in_q, qside_buf_, M, QSIDE_N, QSIDE_G_OFF);
+            l0_.launch(k_bf16_gemv_bf16_, 24 / 4, m_tiles, 1, 64, 1, 1,
+                       in_q, lw.w_sink_bf16, sink_tmp_buf_, M, 24, D);
+            l0_.d2d_2d(qside_buf_, (size_t)QSIDE_N * 2, (size_t)QSIDE_S_OFF * 2,
+                       sink_tmp_buf_, (size_t)24 * 2, (size_t)24 * 2, (size_t)M);
+            launch_xefitq_linear(lw.wk_xefitq, in_k, k_buf_, M);
+            launch_xefitq_linear(lw.wv_xefitq, in_v, v_buf_, M);
+            if (!lw.is_local) {
+                l0_.launch(k_bf16_gemv_bf16_, 32 / 4, m_tiles, 1, 64, 1, 1,
+                           in_k, lw.w_dk_bf16, dk_buf_, M, 32, D);
+                l0_.launch(k_bf16_gemv_bf16_, 32 / 4, m_tiles, 1, 64, 1, 1,
+                           in_v, lw.w_dv_bf16, dv_buf_, M, 32, D);
+            }
+        } else if (lw.attn_is_exl3) {
             void* in_q = inputs_bf16_;
             void* in_k = is_3in ? static_cast<void*>(static_cast<uint8_t*>(inputs_bf16_) + slot_bytes) : inputs_bf16_;
             void* in_v = is_3in ? static_cast<void*>(static_cast<uint8_t*>(inputs_bf16_) + 2 * slot_bytes) : inputs_bf16_;
@@ -1678,8 +1766,10 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
                        n_splits, QSIDE_N, QSIDE_G_OFF, QSIDE_S_OFF);
         }
 
-        // wo_ud: EXL3 OR BF16 XMX
-        if (lw.attn_is_exl3) {
+        // wo_ud: XeFITQ v4.1 OR EXL3 OR BF16 XMX
+        if (lw.attn_is_xefitq) {
+            launch_xefitq_linear(lw.wo_xefitq, attn_gated_buf_, attn_partial_buf_, M);
+        } else if (lw.attn_is_exl3) {
             project("wo_exl3", lw.wo_exl3, [&] { launch_exl3_linear(lw.wo_exl3, attn_gated_buf_, attn_partial_buf_, M); });
         } else if (M > 16) {
             l0_.launch(k_xmx_gemm_nt_, gemm_gx((uint32_t)(D / 32)), m64, 1, 64, 1, 1,
@@ -2073,7 +2163,26 @@ void Inkling2Engine::encode_slots_forward(int C) {
         }
 
         // Batched QKV across all C slots (reads weights ONCE!)
-        if (lw.attn_is_exl3) {
+        if (lw.attn_is_xefitq) {
+            void* in_q = inputs_bf16_;
+            void* in_k = is_3in ? static_cast<void*>(static_cast<uint8_t*>(inputs_bf16_) + slot_bytes) : inputs_bf16_;
+            void* in_v = is_3in ? static_cast<void*>(static_cast<uint8_t*>(inputs_bf16_) + 2 * slot_bytes) : inputs_bf16_;
+            launch_xefitq_linear(lw.wq_xefitq, in_q, qside_buf_, C, QSIDE_N, 0);
+            launch_xefitq_linear(lw.wr_xefitq, in_q, qside_buf_, C, QSIDE_N, QSIDE_R_OFF);
+            launch_xefitq_linear(lw.wgate_attn_xefitq, in_q, qside_buf_, C, QSIDE_N, QSIDE_G_OFF);
+            l0_.launch(k_bf16_gemv_bf16_, 24 / 4, m_tiles, 1, 64, 1, 1,
+                       in_q, lw.w_sink_bf16, sink_tmp_buf_, C, 24, D);
+            l0_.d2d_2d(qside_buf_, (size_t)QSIDE_N * 2, (size_t)QSIDE_S_OFF * 2,
+                       sink_tmp_buf_, (size_t)24 * 2, (size_t)24 * 2, (size_t)C);
+            launch_xefitq_linear(lw.wk_xefitq, in_k, k_buf_, C);
+            launch_xefitq_linear(lw.wv_xefitq, in_v, v_buf_, C);
+            if (!lw.is_local) {
+                l0_.launch(k_bf16_gemv_bf16_, 32 / 4, m_tiles, 1, 64, 1, 1,
+                           in_k, lw.w_dk_bf16, dk_buf_, C, 32, D);
+                l0_.launch(k_bf16_gemv_bf16_, 32 / 4, m_tiles, 1, 64, 1, 1,
+                           in_v, lw.w_dv_bf16, dv_buf_, C, 32, D);
+            }
+        } else if (lw.attn_is_exl3) {
             void* in_q = inputs_bf16_;
             void* in_k = is_3in ? static_cast<void*>(static_cast<uint8_t*>(inputs_bf16_) + slot_bytes) : inputs_bf16_;
             void* in_v = is_3in ? static_cast<void*>(static_cast<uint8_t*>(inputs_bf16_) + 2 * slot_bytes) : inputs_bf16_;
@@ -2145,7 +2254,9 @@ void Inkling2Engine::encode_slots_forward(int C) {
         }
 
         // Batched wo_ud across all C slots
-        if (lw.attn_is_exl3) {
+        if (lw.attn_is_xefitq) {
+            launch_xefitq_linear(lw.wo_xefitq, attn_gated_buf_, attn_partial_buf_, C);
+        } else if (lw.attn_is_exl3) {
             launch_exl3_linear(lw.wo_exl3, attn_gated_buf_, attn_partial_buf_, C);
         } else if (C > 16) {
             l0_.launch(k_xmx_gemm_nt_, gemm_gx((uint32_t)(D / 32)), m64, 1, 64, 1, 1,

@@ -215,8 +215,6 @@ struct Glm5NextPipelineOptions {
     Glm5NextOptions model;
 };
 
-class Glm5EpWorkers;
-
 class Glm5NextPipeline {
 public:
     explicit Glm5NextPipeline(const std::string& model_dir, const Glm5NextPipelineOptions& opt);
@@ -237,7 +235,7 @@ public:
                 bool capture_mtp = false, const std::function<bool()>& abort_fn = {});
     int prefill_from(const std::vector<int32_t>& prompt, int start_pos, int chunk, std::vector<float>* logits = nullptr,
                      bool capture_mtp = false, const std::function<bool()>& abort_fn = {},
-                     bool skip_output = false);
+                     bool skip_output = false, const std::function<bool(int)>& on_progress = {});
     PrefixSnap capture_prefix_snapshot();
     void restore_prefix_snapshot(const PrefixSnap& snap);
     // skip_logits: an intermediate prompt chunk (no LM head, returns -1); see Glm5NextModel::forward.
@@ -300,7 +298,7 @@ private:
     bool peer_p2p_ = false;
     bool ep_mode_ = false;
     Dsv41EpPeer ep_peer_;
-    std::unique_ptr<Glm5EpWorkers> ep_workers_;
+    std::unique_ptr<StageWorkerPool> ep_workers_;
 };
 
 } // namespace xe2

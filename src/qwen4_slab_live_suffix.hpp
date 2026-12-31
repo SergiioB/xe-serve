@@ -16,6 +16,7 @@
 // baseline prefill/capture/swap.
 
 #include "qwen4_slab_layout.hpp"
+#include "env_num.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -158,10 +159,10 @@ inline Q4SlabBatchSuffixEnv q4_slab_resolve_batch_suffix_env(const char* flag_ra
 }
 
 inline Q4SlabBatchSuffixEnv q4_slab_batch_suffix_env_from_env() {
-    return q4_slab_resolve_batch_suffix_env(std::getenv("XE_KV_SLAB_BATCH_SUFFIX"),
-                                            std::getenv("XE_KV_SLAB_BATCH_SUFFIX_CHUNK"),
-                                            std::getenv("XE_KV_SLAB_BATCH_SUFFIX_EXACT"),
-                                            std::getenv("XE_KV_SLAB_BATCH_SUFFIX_FAST_EXACT"));
+    return q4_slab_resolve_batch_suffix_env(env_str("XE_KV_SLAB_BATCH_SUFFIX"),
+                                            env_str("XE_KV_SLAB_BATCH_SUFFIX_CHUNK"),
+                                            env_str("XE_KV_SLAB_BATCH_SUFFIX_EXACT"),
+                                            env_str("XE_KV_SLAB_BATCH_SUFFIX_FAST_EXACT"));
 }
 
 struct Q4SlabBatchSuffixPlan {

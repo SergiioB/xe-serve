@@ -221,8 +221,12 @@ inline void q4_restore_segments_staged(const std::vector<Q4RestoreSegment>& segs
             stage_used = 0;
         }
     };
+    // Every buffer starts on its own 64-byte line of the stage. On Panther Lake (Arc B390), a copy whose source began
+    // inside a line shared with the previous buffer delivered wrong bytes up to the next 64-byte boundary.
+    auto align_stage = [&]() { stage_used = (stage_used + 63) & ~(size_t)63; };
     auto upload_vec = [&](void* dst, const std::vector<uint8_t>& src) {
         if (src.empty()) return;
+        align_stage();
         if (stage && stage_cap > 0 && src.size() <= stage_cap) {
             if (stage_used + src.size() > stage_cap) flush_stage();
             std::memcpy(stage + stage_used, src.data(), src.size());
@@ -235,6 +239,7 @@ inline void q4_restore_segments_staged(const std::vector<Q4RestoreSegment>& segs
     };
     auto upload_cow = [&](void* dst, const Q4CowBuf& src) {
         if (src.empty()) return;
+        align_stage();
         uint8_t* dst_u8 = static_cast<uint8_t*>(dst);
         size_t dst_off = 0;
         if (stage && stage_cap > 0) {

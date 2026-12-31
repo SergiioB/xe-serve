@@ -9,6 +9,7 @@
 // fail-closed gate, integer + fractional (2.5 / 3.5 bpw) super-tile repacker, and
 // embedding/matrix unpacker without a GPU.
 
+#include "prefill_precision.hpp"
 #include "xe_core/linear_desc.hpp"
 
 #include <algorithm>
@@ -16,10 +17,12 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include "host_util.hpp"
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -58,7 +61,10 @@ inline constexpr bool exl3_valid_bits2(int bits2) noexcept {
            bits2 == 8 || bits2 == 10 || bits2 == 12 || bits2 == 14 || bits2 == 16;
 }
 
-// Extended bitrate predicate including 1.5 bpw (bits2 = 3, used by DeepSeek-V4.1-Flash 1.68bpw EXL3).
+// Extended bitrate predicates including 1.0 and 1.5 bpw (bits2 = 2, 3; used by DeepSeek-V4.1-Flash 1.55-1.68bpw EXL3).
+inline constexpr bool exl3_valid_bits2_low(int bits2) noexcept {
+    return bits2 == 2 || bits2 == 3 || exl3_valid_bits2(bits2);
+}
 inline constexpr bool exl3_valid_bits2_with_b3(int bits2) noexcept {
     return bits2 == 3 || exl3_valid_bits2(bits2);
 }
@@ -114,39 +120,7 @@ inline constexpr size_t exl3_weight_bytes(int K, int N, int bits2) noexcept {
     return sizeof(uint32_t) * exl3_supertile_words(K, N, bits2) + sizeof(uint16_t) * (size_t(K) + N);
 }
 
-// =========================================================================
-// --exl3-prefill-dtype Policy (auto | int8 | fp16)
-// =========================================================================
-
-enum class Exl3PrefillDtype {
-    Auto = 0, // Routed MoE & Gemma-4: exact FP16 DPAS (Gemma-4 uses exact FP16 L2-strip at M >= 1536).
-              // Dense EXL3 on Qwen3 hybrid & Llama (exl3_dense_prefill_plan.hpp): INT8 L2-strip prefill for bits2 <= 10, exact FP16 above.
-    Int8 = 1, // Zero-Bias INT8 (W8 x g128 A8) for all bits2 <= 10 (K <= 5); exact FP16 for bits2 >= 12 and lm_head
-    Fp16 = 2, // Exact FP16 DPAS everywhere
-    Int4 = 3  // Opt-in 734 TOPS INT4xINT4 DPAS (K=64) L2-strip for dense projections bits2 <= 10 (falls back to Int8/Fp16 elsewhere)
-};
-
-inline const char* exl3_prefill_dtype_name(Exl3PrefillDtype d) noexcept {
-    switch (d) {
-        case Exl3PrefillDtype::Auto: return "auto";
-        case Exl3PrefillDtype::Int8: return "int8";
-        case Exl3PrefillDtype::Fp16: return "fp16";
-        case Exl3PrefillDtype::Int4: return "int4";
-    }
-    return "auto";
-}
-
-inline Exl3PrefillDtype parse_exl3_prefill_dtype(const char* raw) {
-    if (raw == nullptr || raw[0] == '\0' || std::strcmp(raw, "auto") == 0) {
-        return Exl3PrefillDtype::Auto;
-    }
-    if (std::strcmp(raw, "int8") == 0) return Exl3PrefillDtype::Int8;
-    if (std::strcmp(raw, "int4") == 0) return Exl3PrefillDtype::Int4;
-    if (std::strcmp(raw, "fp16") == 0) return Exl3PrefillDtype::Fp16;
-    throw std::runtime_error(
-        "Fail-closed: --exl3-prefill-dtype / XE_EXL3_PREFILL_DTYPE must be auto, int8, int4, or fp16 (got '" +
-        std::string(raw) + "')");
-}
+// Exl3PrefillDtype & PrefillPrecision policies live in prefill_precision.hpp (included above).
 
 inline constexpr bool exl3_prefill_uses_int8(Exl3PrefillDtype policy, int bits2,
                                              bool is_routed_moe, bool is_lm_head = false) noexcept {
@@ -159,7 +133,6 @@ inline constexpr bool exl3_prefill_uses_int8(Exl3PrefillDtype policy, int bits2,
         case Exl3PrefillDtype::Auto:
             return false;
         case Exl3PrefillDtype::Int8:
-        case Exl3PrefillDtype::Int4:
             return bits2 <= 10;
     }
     return false;
@@ -601,15 +574,19 @@ struct Exl3Config {
                             } else {
                                 ++sc.p;
                             }
-                            if (qfmt == "exl3") {
+                            static constexpr std::string_view kNgramStub = ".ple_embedding.ngram_embedding";
+                            const size_t ng_pos = base.find(kNgramStub);
+                            const bool is_ngram_sidecar = ng_pos != std::string::npos &&
+                                (ng_pos + kNgramStub.size() == base.size() || base[ng_pos + kNgramStub.size()] == '.');
+                            if (qfmt == "exl3" && !is_ngram_sidecar) {
                                 Exl3TensorMeta meta;
                                 meta.is_exl3 = true;
                                 const double b2_d = bpw * 2.0;
                                 const int b2 = static_cast<int>(std::llround(b2_d));
-                                if (bpw <= 0.0 || std::fabs(b2_d - static_cast<double>(b2)) > 1e-6 || !exl3_valid_bits2(b2)) {
+                                if (bpw <= 0.0 || std::fabs(b2_d - static_cast<double>(b2)) > 1e-6 || !exl3_valid_bits2_low(b2)) {
                                     throw std::runtime_error(
                                         "Fail-closed: unsupported EXL3 bits_per_weight=" + std::to_string(bpw) +
-                                        " at '" + base + "' (supported: 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0)");
+                                        " at '" + base + "' (supported: 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0)");
                                 }
                                 meta.bits2 = b2;
                                 if (has_mul1) {
@@ -731,15 +708,10 @@ inline void exl3_pack_supertile_slice_block(const uint16_t* raw_u16, int full_K,
     (void)full_K;
 }
 
-inline void exl3_pack_supertile_block(const uint16_t* raw_u16, int K, int N, int bits2,
-                                      int blk_begin, int blk_end, uint32_t* w_pack) {
-    exl3_pack_supertile_slice_block(raw_u16, K, N, bits2, 0, 0, N, blk_begin, blk_end, w_pack);
-}
-
 inline void exl3_pack_supertile_slice_into(const uint16_t* raw_u16, int full_K, int full_N, int bits2,
                                            int k_start, int k_len, int n_start, int n_len,
                                            uint32_t* w_pack, int num_threads = 1) {
-    if (!exl3_valid_bits2_with_b3(bits2)) {
+    if (!exl3_valid_bits2_low(bits2)) {
         throw std::runtime_error("Fail-closed: exl3_pack_supertile_slice unsupported bits2=" + std::to_string(bits2));
     }
     if (full_K <= 0 || (full_K & 127) != 0 || full_N <= 0 || (full_N & 15) != 0) {
@@ -777,7 +749,7 @@ inline void exl3_pack_supertile_slice_into(const uint16_t* raw_u16, int full_K, 
 inline void exl3_pack_supertile_slice(const uint16_t* raw_u16, int full_K, int full_N, int bits2,
                                       int k_start, int k_len, int n_start, int n_len,
                                       std::vector<uint32_t>& w_pack, int num_threads = 0) {
-    if (!exl3_valid_bits2_with_b3(bits2) || full_K <= 0 || (full_K & 127) != 0 || full_N <= 0 || (full_N & 15) != 0 ||
+    if (!exl3_valid_bits2_low(bits2) || full_K <= 0 || (full_K & 127) != 0 || full_N <= 0 || (full_N & 15) != 0 ||
         k_start < 0 || k_len <= 0 || (k_start & 127) != 0 || (k_len & 127) != 0 || k_start + k_len > full_K ||
         n_start < 0 || n_len <= 0 || (n_start & 15) != 0 || (n_len & 15) != 0 || n_start + n_len > full_N) {
         exl3_pack_supertile_slice_into(raw_u16, full_K, full_N, bits2, k_start, k_len, n_start, n_len, nullptr, 1);
@@ -907,7 +879,7 @@ inline void exl3_decode_tile16_fast(const uint16_t* tile, int nwords,
 // Decodes raw HF EXL3 trellis [K/16, N/16, 8*bits2] uint16 -> exact FP32 T[K, N] (pre-H128).
 inline void exl3_decode_raw_trellis_to_T(const uint16_t* raw_u16, int K, int N, int bits2,
                                          std::vector<float>& T_kn) {
-    if (!exl3_valid_bits2_with_b3(bits2) || K <= 0 || (K & 15) != 0 || N <= 0 || (N & 15) != 0) {
+    if (!exl3_valid_bits2_low(bits2) || K <= 0 || (K & 15) != 0 || N <= 0 || (N & 15) != 0) {
         throw std::runtime_error("Fail-closed: exl3_decode_raw_trellis_to_T invalid geometry/bits2");
     }
     const auto& lut  = exl3_mul1_lut();
@@ -1469,14 +1441,7 @@ inline uint32_t exl3_crc32c(const void* data, size_t len, uint32_t seed = 0u) no
     return ~crc;
 }
 
-inline uint64_t exl3_fnv1a64(uint64_t h, const void* data, size_t len) noexcept {
-    const uint8_t* p = static_cast<const uint8_t*>(data);
-    for (size_t i = 0; i < len; ++i) {
-        h ^= static_cast<uint64_t>(p[i]);
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
+inline uint64_t exl3_fnv1a64(uint64_t h, const void* data, size_t len) noexcept { return fnv1a64(data, len, h); }
 
 struct Exl3PackLayerDesc {
     uint64_t file_off = 0;
@@ -1499,10 +1464,8 @@ struct Exl3PackHeader {
     std::vector<Exl3PackLayerDesc> layers;
 };
 
-inline void exl3_pack_put_u16(uint8_t* dst, uint16_t v) noexcept { std::memcpy(dst, &v, 2); }
 inline void exl3_pack_put_u32(uint8_t* dst, uint32_t v) noexcept { std::memcpy(dst, &v, 4); }
 inline void exl3_pack_put_u64(uint8_t* dst, uint64_t v) noexcept { std::memcpy(dst, &v, 8); }
-inline uint16_t exl3_pack_get_u16(const uint8_t* src) noexcept { uint16_t v; std::memcpy(&v, src, 2); return v; }
 inline uint32_t exl3_pack_get_u32(const uint8_t* src) noexcept { uint32_t v; std::memcpy(&v, src, 4); return v; }
 inline uint64_t exl3_pack_get_u64(const uint8_t* src) noexcept { uint64_t v; std::memcpy(&v, src, 8); return v; }
 

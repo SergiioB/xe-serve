@@ -13,6 +13,7 @@
 #include "nemochonk_slot_rows.hpp"
 #include "sampler.hpp"
 #include "nc_dflash_tree.hpp"
+#include "nc_dflash_prefix.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -49,6 +50,7 @@ struct NemoChonkOptions {
     int slots = 1;                             // independent sequences (KV, recurrent and MTP state each); see activate_slot()
     int prefill_chunk = 0;                     // --prefill-chunk the pipeline prefills with (sizes the slot-mode scratch)
     bool mtp_disable = false;                  // --no-mtp: skip loading built-in MTP block
+    int tp_collective_i8 = -1;                 // --tp-collective-dtype: 1 int8, 0 bf16 (exact), -1 not given (int8)
     bool use_fp8_dense = true;                 // quantize qscale_weight BF16 linears to FP8 1x32 UE8M0 on load
     std::string moe_hot_profile;               // --moe-hot-profile: preload/save hottest VRAM+RAM experts (.nchp)
     bool verbose = false;
@@ -83,8 +85,6 @@ struct NemoChonkSlotRow {
     int32_t token = 0;
     int pos = 0;
 };
-// Steps above kNemoChonkRowChunk rows run their linear layers and routed experts in chunks of at most that many rows.
-constexpr int kNemoChonkMaxSlotRows = kNemoChonkSlotRowsMax;
 // One MTP draft for a slot: `hist` holds the tokens 0..pos, the pending token last.
 struct NemoChonkSlotDraft {
     int slot = 0;
@@ -166,6 +166,7 @@ public:
     void forward_slots_topk(const std::vector<NemoChonkSlotRow>& rows, std::vector<NemoChonkTopKRow>& out_rows);
     void forward_topk(const std::vector<int32_t>& tokens, int start_pos, NemoChonkStageState* io,
                       bool all_rows, std::vector<NemoChonkTopKRow>& out_rows);
+    bool regather_topk(int rows, float width, std::vector<NemoChonkTopKRow>& out_rows);
     void read_last_logits_row(int row, float* dst_shard);
     void read_top64_and_mass_rows(int rows, const float* temperatures, GpuTop64Mass* out);
     // Input-embedding overrides for prompt positions this stage embeds (sorted, non-overlapping spans).
@@ -186,8 +187,9 @@ public:
         std::vector<GdpSnap> gdp;
         std::vector<uint8_t> mtp_last_h;       // [dim] BF16 (last committed target hidden state)
         int mtp_kv_len = 0;
+        NcDraftPrefix draft;
         uint64_t bytes() const {
-            uint64_t b = mtp_last_h.size();
+            uint64_t b = mtp_last_h.size() + draft.data.size();
             for (const auto& g : gdp) b += g.state.size() + g.conv_ring.size();
             return b;
         }
@@ -201,13 +203,18 @@ public:
     // Maps the slot memory a forward writing positions below `tokens` needs (same rounding as the forward's own check),
     // without the make-room callback. --tp 2 reserves this way on both ranks before a parallel forward.
     bool reserve_slot_memory(int slot, int tokens);
-    // With several slots (non-EXL3) the forward scratch is allocated once at load for this many rows and never grows;
-    // 0 = it grows on demand (one slot, or EXL3 whose 3-tier reserve covers it).
+    // With several slots the forward scratch is allocated once at load for this many rows and never grows;
+    // 0 = it grows on demand (one slot).
     int scratch_rows_reserved() const;
     // First MTP draft of several slots in one pass. ok[i] is false when the slot has no hidden state to draft from.
     void mtp_propose_slots(const std::vector<NemoChonkSlotDraft>& reqs, std::vector<NemoChonkTopKRow>& out_rows, std::vector<bool>& ok);
     void rollback_slot(int slot, int keep_pos);
     void release_slot_memory(int slot);
+    // Whether the slot has memory for the KV rows of positions [0, tokens).
+    bool slot_prefix_mapped(int slot, int tokens) const;
+    // Copies those rows (every DSA layer and MTP: FP8 rows, indexer keys, key scales) to another slot on this GPU. The
+    // recurrent state is not part of it: restore a snapshot taken at `tokens` in the destination afterwards.
+    void copy_slot_prefix(int src, int dst, int tokens);
     void set_make_room(std::function<bool()> fn);
     int slot_memory_tokens() const;
     void restore_prefix_snapshot(const StagePrefixSnap& snap);
@@ -219,6 +226,9 @@ public:
     void dflash_sampling(float temperature, float min_p);
     void dflash_commit(int pos, int count);
     int dflash_propose(int anchor, int pos, int k, std::vector<int32_t>& out);
+    void dflash_predict_candidates(int anchor, int pos, int k, std::vector<NemoChonkTopKRow>& out_candidates);
+    NcDFlashTree dflash_propose_from_candidates(int anchor, int k, const std::vector<NemoChonkTopKRow>& candidates,
+                                                bool branch, float temperature, const NcDFlashDraw& draw = {});
     NcDFlashTree dflash_plan(int anchor, int pos, int k, bool branch, float temperature,
                              const NcDFlashDraw& draw = {});
     void tree_forward(int anchor, int pos, const NcDFlashTree& plan, std::vector<NemoChonkTopKRow>& rows);
@@ -255,6 +265,8 @@ public:
     int block_end() const { return be_; }
     bool is_last_stage() const { return be_ == cfg_.num_blocks(); }
     bool is_3tier() const;
+    // This stage may run the wide 3-tier prefill sweep (nc_wide_sweep_enabled).
+    bool wide_sweep_enabled() const;
     void save_hot_profile() const;
     std::string describe() const;
     std::string tier_stats() const;
@@ -281,9 +293,6 @@ struct NemoChonkPipelineOptions {
     NemoChonkOptions model;
 };
 
-class NemoChonkEpWorkers;
-class NemoChonkPpWorkers;
-
 class NemoChonkPipeline {
 public:
     explicit NemoChonkPipeline(const std::string& model_dir, const NemoChonkPipelineOptions& opt);
@@ -305,7 +314,7 @@ public:
                 bool capture_mtp = false, const std::function<bool()>& abort_fn = {});
     int prefill_from(const std::vector<int32_t>& prompt, int start_pos, int chunk, std::vector<float>* logits = nullptr,
                      bool capture_mtp = false, const std::function<bool()>& abort_fn = {},
-                     bool skip_output = false);
+                     bool skip_output = false, const std::function<bool(int)>& on_progress = {});
     PrefixSnap capture_prefix_snapshot();
     void restore_prefix_snapshot(const PrefixSnap& snap);
     int forward(const std::vector<int32_t>& tokens, int pos, std::vector<float>* logits = nullptr,
@@ -314,6 +323,7 @@ public:
     void forward_slots_topk(const std::vector<NemoChonkSlotRow>& rows, std::vector<NemoChonkTopKRow>& out_rows);
     void forward_topk(const std::vector<int32_t>& tokens, int pos, bool all_rows,
                       std::vector<NemoChonkTopKRow>& out_rows);
+    void regather_topk(int rows, float width, std::vector<NemoChonkTopKRow>& out_rows);
     void read_last_logits_row(int row, std::vector<float>& out_row);
     void read_top64_and_mass_rows(int rows, const float* temperatures, NemoChonkTop64MassRow* out);
     // Vision: replace the input embeddings of prompt positions (applied on every stage that embeds tokens).
@@ -329,6 +339,9 @@ public:
     void rollback_slot(int slot, int keep_pos);
     bool slot_memory_fits(int slot, int tokens);
     void release_slot_memory(int slot);
+    // On every rank; see NemoChonkModel. The caller holds the engine and checks both slots before copying.
+    bool slot_prefix_mapped(int slot, int tokens) const;
+    void copy_slot_prefix(int src, int dst, int tokens);
     // --tp 2 keeps the callback here and reserves on both ranks before every parallel forward: freeing a slot from
     // inside a rank's forward would synchronise the other rank's runtime mid-step.
     void set_make_room(std::function<bool()> fn);
@@ -338,17 +351,14 @@ public:
     int max_seq_len() const;
     int num_stages() const { return (int)stages_.size(); }
     bool has_dflash() const;
-    void dflash_sampling(float temperature, float min_p) { stages_[0]->dflash_sampling(temperature, min_p); }
+    int dflash_prefill_step(int chunk) const;
+    void dflash_sampling(float temperature, float min_p);
     void dflash_commit(int pos, int count);
     int dflash_propose(int anchor, int pos, int k, std::vector<int32_t>& out);
     NcDFlashTree dflash_plan(int anchor, int pos, int k, bool branch, float temperature,
-                             const NcDFlashDraw& draw = {}) {
-        return stages_[0]->dflash_plan(anchor, pos, k, branch, temperature, draw);
-    }
-    void tree_forward(int anchor, int pos, const NcDFlashTree& plan, std::vector<NemoChonkTopKRow>& rows) {
-        stages_[0]->tree_forward(anchor, pos, plan, rows);
-    }
-    void tree_commit(int pos, const NcDFlashTree& plan, int last) { stages_[0]->tree_commit(pos, plan, last); }
+                             const NcDFlashDraw& draw = {});
+    void tree_forward(int anchor, int pos, const NcDFlashTree& plan, std::vector<NemoChonkTopKRow>& rows);
+    void tree_commit(int pos, const NcDFlashTree& plan, int last);
     bool has_mtp() const;
     int mtp_propose(const std::vector<int32_t>& hist, int pos, int k, std::vector<int32_t>& out_drafts);
     int mtp_propose_sampled(const std::vector<int32_t>& hist, int pos, int k, const NemoChonkModel::MtpSampleFn& sample_fn,
@@ -390,8 +400,8 @@ private:
     int active_slot_ = 0;
     std::function<bool()> make_room_;          // --tp 2 with several slots (see set_make_room)
     Dsv41EpPeer ep_peer_;
-    std::unique_ptr<NemoChonkEpWorkers> ep_workers_;
-    std::unique_ptr<NemoChonkPpWorkers> pp_workers_;
+    std::unique_ptr<StageWorkerPool> ep_workers_;
+    std::unique_ptr<StageWorkerPool> pp_workers_;
 };
 
 } // namespace xe2

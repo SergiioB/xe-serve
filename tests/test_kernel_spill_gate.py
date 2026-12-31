@@ -77,6 +77,8 @@ for bad_label, bad_yaml in (
 # count is the guard that keeps the gate honest. It must stay in the script and it must be an equality.
 check('if len(stats) != exp_n:' in SCRIPT and 'DEV_EXPECTED_COUNTS.get((stem, dev), expected_n)' in SCRIPT,
       "kernel-count gate compares with != (not a lower bound)")
+check('relaxed_count = dev in GATE_FREE and stem != "qwen4_dg2_sg8"' in SCRIPT,
+      "shared-module counts are advisory on gate-free DG2 while qwen4_dg2_sg8 stays strict")
 check("KERNEL COUNT GATE FAILED" in SCRIPT, "kernel-count gate raises instead of warning")
 check("DISPATCHED KERNEL FILTER EMPTY" in SCRIPT,
       "a prefix filter that matches nothing raises instead of gating zero kernels")
