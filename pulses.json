@@ -2,6 +2,26 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "branch:main",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "Merge pull request #652 from TimurY91/pr/vision-avx2-cpu",
+      "branch": "main",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/811ca9acd00c600d83bebf5554c34ae7a70af33a",
+      "sha": "811ca9acd00c600d83bebf5554c34ae7a70af33a",
+      "areas": [
+        "src/qwen4_vision.cpp",
+        "tests/test_qwen4_vision_cpu_avx2.cpp"
+      ],
+      "commits": 2,
+      "note": "Pushed 2 commit(s) to main",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-31T08:37:46Z",
+      "expires_at": "2026-12-31T08:39:46Z"
+    },
+    {
       "key": "pr:651",
       "source": "pr",
       "agent": "@riceharvest",
@@ -26,28 +46,6 @@
       "ttl_seconds": 120,
       "updated_at": "2026-12-31T08:36:11Z",
       "expires_at": "2026-12-31T08:38:11Z"
-    },
-    {
-      "key": "branch:main",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "Merge pull request #539 from athenagaliotos-pixel/cascade-dflash2",
-      "branch": "main",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/7cfa395cb0d0c8751f89e788c46ea1018b9451f4",
-      "sha": "7cfa395cb0d0c8751f89e788c46ea1018b9451f4",
-      "areas": [
-        "src/nemotron_h_dflash.cpp",
-        "src/nemotron_h_dflash.hpp",
-        "src/nemotron_h_dflash_config.hpp",
-        "tests/test_nemotron_h_dflash_cpu.cpp"
-      ],
-      "commits": 5,
-      "note": "Pushed 5 commit(s) to main",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-31T08:34:16Z",
-      "expires_at": "2026-12-31T08:36:16Z"
     }
   ]
 }
