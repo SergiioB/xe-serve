@@ -2,26 +2,25 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:674",
+      "key": "pr:675",
       "source": "pr",
-      "agent": "@Lucasmind",
-      "author": "Lucasmind",
-      "topic": "fix(qwen4): opt-in, close the reasoning block when the model stops inside it",
-      "branch": "fix/qwen4-think-eos-close",
-      "pr": 674,
-      "url": "https://github.com/SergiioB/xe-serve/pull/674",
-      "sha": "f7113cae5c72201625c06e1fe99d2fab8e28fc70",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "Fix NemoChonk EXL3 pack cache leaving ~23 GiB host shared memory after exit",
+      "branch": "cursor/nemochonk-exl3-pack-cache-shm-9360",
+      "pr": 675,
+      "url": "https://github.com/SergiioB/xe-serve/pull/675",
+      "sha": "95d36e4c384aef3ca0e19cab277ea4c9b8d11f5a",
       "areas": [
-        "src/http_server.cpp",
-        "src/http_server.hpp",
-        "src/thinking_budget.hpp",
-        "tests/test_thinking_budget_cpu.cpp"
+        "src/nemochonk_exl3_pack_cache.hpp",
+        "src/nemochonk_model.cpp",
+        "tests/test_nemochonk_exl3_pack_cache_cpu.cpp"
       ],
       "commits": 0,
-      "note": "PR #674 opened",
+      "note": "PR #675 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T16:16:36Z",
-      "expires_at": "2026-12-31T16:18:36Z"
+      "updated_at": "2026-12-31T17:52:58Z",
+      "expires_at": "2026-12-31T17:54:58Z"
     }
   ]
 }
