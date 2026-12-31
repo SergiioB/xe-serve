@@ -3,6 +3,7 @@
 
 #include "qwen4_model.hpp"
 #include "qwen4_slab_capture.hpp"
+#include "qwen4_slab_restore.hpp"
 #include "qwen4_slab_vision.hpp"
 #include "qwen4_slab_live_suffix.hpp"
 #include "qwen4_kv_block_table.hpp"
@@ -3440,6 +3441,9 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
       slab_batch_exact_ = sb_env.exact_rows;
       slab_batch_fast_exact_ = sb_env.fast_exact_rows; }
     slab_batch_prefetch_ = env_switch("XE_SLAB_BATCH_PREFETCH", false);
+    { const auto rp_env = q4_slab_restore_pack_env_from_env();
+      slab_restore_fast_pack_ = rp_env.fast_pack;
+      slab_restore_pack_threads_ = rp_env.threads; }
     // VER-014 opt-in: XE_GDN_SSTATE=fp32 (default, untouched) or bf16 (2.0x smaller S_state storage/traffic,
     // FP32 internal recurrence accumulators, strict dtype-tagged snapshots & graph keys).
     gdn_state_dtype_ = parse_gdn_sstate_dtype(std::getenv("XE_GDN_SSTATE"));
@@ -14427,10 +14431,7 @@ void Qwen4Engine::slab_activate_from_snapshot(const Q4RankSnapshot& snap) {
     const size_t kbytes = (size_t)valid * (size_t)hkv * k_row().data;
     const size_t vbytes = (size_t)valid * (size_t)hkv * v_row().data;
     const size_t sbytes = (size_t)valid * (size_t)hkv * kv_scale_row();
-    std::vector<uint8_t> kflat(kbytes);
-    std::vector<uint8_t> vflat(vbytes);
-    std::vector<uint8_t> ksflat(sbytes);
-    std::vector<uint8_t> vsflat(sbytes);
+    std::vector<uint8_t> kflat, vflat, ksflat, vsflat;
     auto flatten = [&](const Q4CowBuf& cow, uint8_t* dst, size_t bytes, const char* what, int layer) {
         if (cow.total_bytes != bytes) {
             throw std::runtime_error("Fail-closed: KV slab snapshot " + std::string(what) + " byte size mismatch at layer " +
@@ -14456,27 +14457,46 @@ void Qwen4Engine::slab_activate_from_snapshot(const Q4RankSnapshot& snap) {
     uint64_t pack_blocks = 0;
     size_t hot_blocks_loaded = 0;
     double pack_ms = 0.0, fetch_ms = 0.0;
+    bool fast_packed = false;
+    if (slab_restore_fast_pack_) {
+        uint64_t fast_blocks = 0;
+        double fast_ms = 0.0;
+        if (q4_slab_fast_pack_snapshot_layers(snap, slab_qsa_layers_, slab_cold_, hkv, valid, max_seq_,
+                                              slab_restore_pack_threads_, &fast_blocks, &fast_ms)) {
+            fast_packed = true;
+            pack_blocks = fast_blocks;
+            pack_ms = fast_ms;
+        }
+    }
+    if (!fast_packed) {
+        kflat.resize(kbytes);
+        vflat.resize(vbytes);
+        ksflat.resize(sbytes);
+        vsflat.resize(sbytes);
+    }
     std::vector<Q4SlabCopyOp> ops;
     ops.reserve(1024);
     for (int l : slab_qsa_layers_) {
-        const auto tp0 = std::chrono::steady_clock::now();
-        flatten(snap.k_cache[(size_t)l], kflat.data(), kbytes, "k_cache", l);
-        flatten(snap.v_cache[(size_t)l], vflat.data(), vbytes, "v_cache", l);
-        flatten(snap.k_scale[(size_t)l], ksflat.data(), sbytes, "k_scale", l);
-        flatten(snap.v_scale[(size_t)l], vsflat.data(), sbytes, "v_scale", l);
         uint8_t* cold = slab_cold_[(size_t)l];
-        for (int g = 0; g < ng; ++g) {
-            const int tok0 = g * kQ4SlabBlockTokens;
-            const int n = std::min(kQ4SlabBlockTokens, valid - tok0);
-            q4_slab_pack_block(cold, hkv, g, tok0, n,
-                               reinterpret_cast<const int8_t*>(kflat.data()),
-                               reinterpret_cast<const int8_t*>(vflat.data()),
-                               reinterpret_cast<const float*>(ksflat.data()),
-                               reinterpret_cast<const float*>(vsflat.data()),
-                               (size_t)max_seq_);
-            ++pack_blocks;
+        if (!fast_packed) {
+            const auto tp0 = std::chrono::steady_clock::now();
+            flatten(snap.k_cache[(size_t)l], kflat.data(), kbytes, "k_cache", l);
+            flatten(snap.v_cache[(size_t)l], vflat.data(), vbytes, "v_cache", l);
+            flatten(snap.k_scale[(size_t)l], ksflat.data(), sbytes, "k_scale", l);
+            flatten(snap.v_scale[(size_t)l], vsflat.data(), sbytes, "v_scale", l);
+            for (int g = 0; g < ng; ++g) {
+                const int tok0 = g * kQ4SlabBlockTokens;
+                const int n = std::min(kQ4SlabBlockTokens, valid - tok0);
+                q4_slab_pack_block(cold, hkv, g, tok0, n,
+                                   reinterpret_cast<const int8_t*>(kflat.data()),
+                                   reinterpret_cast<const int8_t*>(vflat.data()),
+                                   reinterpret_cast<const float*>(ksflat.data()),
+                                   reinterpret_cast<const float*>(vsflat.data()),
+                                   (size_t)max_seq_);
+                ++pack_blocks;
+            }
+            pack_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
         }
-        pack_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
 
         const auto tf0 = std::chrono::steady_clock::now();
         ops.clear();
@@ -14518,12 +14538,13 @@ void Qwen4Engine::slab_activate_from_snapshot(const Q4RankSnapshot& snap) {
     std::fprintf(stderr,
                  "[kv-slab] activated from snapshot: tokens=%d (%d blocks/layer x %zu layers = %llu pack blocks), "
                  "cold store populated, loaded hottest %llu blocks (%d..%d groups/layer), fetch byte-exact check PASS "
-                 "(%llu checks, %llu failures) activation_ms=%.2f (pack=%.2f hotfetch+verify=%.2f) no_linear_kv=1 | %s\n",
+                 "(%llu checks, %llu failures) activation_ms=%.2f (pack=%.2f hotfetch+verify=%.2f) no_linear_kv=1 | %s%s\n",
                  valid, ng, slab_qsa_layers_.size(), (unsigned long long)pack_blocks,
                  (unsigned long long)hot_blocks_loaded, std::max(0, ng - slab_slots_), ng,
                  (unsigned long long)slab_stats_.fetch_exact_checks,
                  (unsigned long long)slab_stats_.fetch_exact_failures, act_ms, pack_ms, fetch_ms,
-                 slab_stats_.summary().c_str());
+                 slab_stats_.summary().c_str(),
+                 fast_packed ? " fast_pack=1" : "");
 }
 
 void Qwen4Engine::slab_export_to_linear() {
