@@ -20,6 +20,14 @@ optimizations (MoE, dense, HC, QSA, GDN), plus future-aware slab eviction and
 shared engine-handoff caches. All are opt-in, default off, and fail closed;
 flags are listed in `docs/CLI-REFERENCE.md` on those branches.
 
+Merged module counts (`kernels/build_all.sh` `DEV_EXPECTED_COUNTS`, static
+`gcc -E` count on this tree): `acm_g10` `qwen4_ops` / `qwen4_ops_decode128`
+197, `qwen4_moe_kernels` / `qwen4_moe_kernels_decode128` 97 / 86,
+`qwen4_i8_tiers` / `qwen4_i8_tiers_decode128` 59 / 46. The Xe2 targets are
+unchanged: `bmg_g21` / `bmg_g31` `qwen4_ops` / `qwen4_ops_decode128` 174 /
+127, `qwen4_moe_kernels` / `qwen4_moe_kernels_decode128` 89 / 72,
+`qwen4_i8_tiers` / `qwen4_i8_tiers_decode128` 60 / 39.
+
 The standalone GPU oracle harnesses (`tests/Dockerfile.*` +
 `tests/dg2_*_oracle*`) are split into a companion oracle branch/PR so this core
 DG2 integration PR stays reviewable; the oracle receipts below are retained
