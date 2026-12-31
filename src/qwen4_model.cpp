@@ -598,59 +598,6 @@ static void quantize_bf16_to_int8_rows(const uint16_t* src, int N, int K,
     for (auto& th : threads) th.join();
 }
 
-static void quantize_bf16_to_int8_g32(const uint16_t* src, int N, int K,
-                                      std::vector<int8_t>& out_q, std::vector<uint16_t>& out_s_g32) {
-    if ((N & 15) != 0 || (K & 31) != 0) {
-        throw std::runtime_error("Fail-closed BF16->INT8-g32 requires N % 16 == 0 and K % 32 == 0");
-    }
-    const int k32 = K / 32;
-    out_q.resize((size_t)N * K);
-    out_s_g32.resize((size_t)(N / 16) * k32 * 16);
-    int nthr = std::min(8, std::max(1, N / 64));
-    std::vector<std::thread> threads;
-    threads.reserve(nthr);
-    for (int t = 0; t < nthr; ++t) {
-        int r0 = (int)((int64_t)t * N / nthr);
-        int r1 = (int)((int64_t)(t + 1) * N / nthr);
-        threads.emplace_back([&, r0, r1]() {
-            for (int r = r0; r < r1; ++r) {
-                const uint16_t* row = src + (size_t)r * K;
-                int8_t* dst = out_q.data() + (size_t)r * K;
-                const int nb = r >> 4;
-                const int lane = r & 15;
-                for (int kb = 0; kb < k32; ++kb) {
-                    const uint16_t* grp = row + (size_t)kb * 32;
-                    float amax = 0.0f;
-                    for (int i = 0; i < 32; ++i) {
-                        uint32_t u = (uint32_t)grp[i] << 16;
-                        float v; std::memcpy(&v, &u, 4);
-                        float a = std::fabs(v);
-                        if (a > amax) amax = a;
-                    }
-                    float sc_f = std::max(amax, 1e-12f) / 127.0f;
-                    uint16_t sc_bf16 = f32_to_bf16_rn(sc_f);
-                    float sc_exact = bf16_to_f32_host(sc_bf16);
-                    if (sc_exact < 1e-12f) {
-                        sc_exact = 1e-12f;
-                        sc_bf16 = f32_to_bf16_rn(sc_exact);
-                    }
-                    out_s_g32[((size_t)nb * k32 + kb) * 16 + lane] = sc_bf16;
-                    float inv = 1.0f / sc_exact;
-                    for (int i = 0; i < 32; ++i) {
-                        uint32_t u = (uint32_t)grp[i] << 16;
-                        float v; std::memcpy(&v, &u, 4);
-                        int q = (int)std::lrintf(v * inv);
-                        if (q > 127) q = 127;
-                        else if (q < -127) q = -127;
-                        dst[(size_t)kb * 32 + i] = (int8_t)q;
-                    }
-                }
-            }
-        });
-    }
-    for (auto& th : threads) th.join();
-}
-
 static Q4Linear load_bf16_as_int8_linear(L0Runtime& l0, const SafetensorsStore& st, const std::string& key, int K, int N) {
     const auto& tv = st.get(key);
     if (tv.dtype == "F16") {
@@ -3122,25 +3069,6 @@ Q4Linear upload_bf16_rows_as_int8_vnni(L0Runtime& l0, const uint16_t* rows, int 
     return lin;
 }
 
-Q4Linear upload_bf16_rows_as_int8_g32_vnni(L0Runtime& l0, const uint16_t* rows, int N, int K) {
-    std::vector<int8_t> q;
-    std::vector<uint16_t> s_g32;
-    quantize_bf16_to_int8_g32(rows, N, K, q, s_g32);
-    Q4Linear lin;
-    lin.bits = 8;
-    lin.group_size = 32;  // runtime group-32 INT8 VNNI HC (q4_is_vnni_g32_i8)
-    lin.had_block = 0;
-    lin.K = K;
-    lin.N = N;
-    auto qv = i8tiers::i8_pack_vnni(q.data(), N, K);
-    lin.q_pack = l0.alloc_device(qv.size() * sizeof(uint32_t), 64);
-    lin.s_g32  = l0.alloc_device(s_g32.size() * sizeof(uint16_t), 64);
-    l0.h2d(lin.q_pack, qv.data(), qv.size() * sizeof(uint32_t));
-    l0.h2d(lin.s_g32,  s_g32.data(), s_g32.size() * sizeof(uint16_t));
-    l0.sync();
-    return lin;
-}
-
 namespace {
 
 struct Q4TpSpMoeState {
@@ -3329,7 +3257,7 @@ bool q4_tp_sp_moe_eligible(const L0Runtime& l0, const Qwen4Config& cfg, const Sa
     shape.use_int8_bf16_prefill = use_int8_bf16_prefill;
     shape.use_crht2b_idx = use_crht2b_idx;
     shape.is_exl3 = is_exl3;
-    shape.kv_asym_ratio12 = kv_layout.asymmetric() && (cfg.num_heads / std::max(1, cfg.num_kv_heads)) == 12;
+    shape.kv_asym_ratio12 = (kv_layout == kQ4KvLayoutKInt8VM4b) && (cfg.num_heads / std::max(1, cfg.num_kv_heads)) == 12;
     shape.gdn_sstate_bf16 = gdn_sstate_bf16;
     shape.has_shadow_lm_head = has_shadow_lm_head;
     shape.ue_device_count = ue_device_count;
@@ -3545,7 +3473,7 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
             shape.is_exl3 = is_exl3_;
             shape.has_lora = has_lora_;
             shape.lora_max_rank = lora_max_rank_;
-            shape.kv_asym_ratio12 = kv_layout_.asymmetric() &&
+            shape.kv_asym_ratio12 = (kv_layout_ == kQ4KvLayoutKInt8VM4b) &&
                                     (cfg_.num_heads / std::max(1, cfg_.num_kv_heads)) == 12;
             shape.gdn_sstate_bf16 = (gdn_state_dtype_ == GdnStateDtype::BF16);
             shape.has_shadow_lm_head = has_shadow_lm_head_;
@@ -6207,7 +6135,7 @@ int q4_sparse_verify_xmx_splits(int num_splits) {
 }
 
 int q4_sparse_verify_xmx_min_m_override() {
-    // 0 (unset) = auto via xe2::core::qsa_shared_verify_min_m (1 for XQ-I8 only, 2 for INT4/Manifold/k8v4/BF16).
+    // 0 (unset) = auto via xe2::core::qsa_shared_verify_min_m (2 for every format).
     return static_cast<int>(env_int("XE_QSA_SPARSE_XMX_MIN_M", 0, 1, 64));
 }
 
@@ -6617,7 +6545,8 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_idx_topk_collect_ = l0_.get_kernel(mod_q4_128_, "qwen4_qsa_topk512_collect");
     k_qsa_sparse_s1_ = l0_.get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1");
     use_shared_kv_verify_ = attn_xmx_ && !env_flag_on("XE_DISABLE_SHARED_KV_VERIFY") && !env_flag_on("XE_NO_QSA_SPARSE_XMX");
-    use_3plane_i8_attn_   = use_shared_kv_verify_ && !env_flag_on("XE_DISABLE_3PLANE_INT8_ATTN");
+    // Opt-in (=0): XQ-I8 rounds differently from the per-row FP32 INT8 kernels that serial, multi-slot and zero-copy use.
+    use_3plane_i8_attn_   = use_shared_kv_verify_ && !env_switch("XE_DISABLE_3PLANE_INT8_ATTN", true);
     q4_set_sparse_verify_xmx_kernel(
         this,
         use_shared_kv_verify_
@@ -6766,7 +6695,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
         }
     }
     if (kv_is_manifold()) {
-        const std::string bs = q4_kv_manifold_suffix(kv_layout_.k_quant);
+        const std::string bs = q4_kv_manifold_layout_suffix(kv_layout_);
         mod_kv_mf_     = l0_.load_module(kdir, "qwen4_kv_manifold", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
         mod_kv_mf_128_ = l0_.load_module(kdir, "qwen4_kv_manifold_decode128", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
         k_qkv_gate_rope_mf_  = l0_.try_get_kernel(mod_kv_mf_128_, "qwen4_qkv_gate_norm_rope_store_m" + bs);
@@ -6783,6 +6712,11 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
         }
         if (use_shared_kv_verify_) {
             k_qsa_sparse_verify_xmx_s1_mf_ = l0_.get_kernel(mod_kv_mf_, "qwen4_qsa_sparse_verify_xmx_s1_m" + bs);
+        }
+        if (kv_layout_.v_quant == Q4KvQuant::ManifoldS4d2b) {
+            // The online c_b* refinement is part of this layout's stored scale contract, not an optional extra:
+            // required load, so a pack without it fails closed instead of silently serving uncorrected V scales.
+            k_mf_val_coherence_s4d2_ = l0_.get_kernel(mod_kv_mf_128_, "qwen4_mf_value_coherence_p16_s4d2");
         }
         k_attn_dec_s2_mf_    = l0_.try_get_kernel(mod_kv_mf_128_, "qwen4_attn_gqa_stage2_mf");
         k_ms_qkv_rope_mf_    = l0_.try_get_kernel(mod_kv_mf_128_, "qwen4_ms_qkv_gate_rope_store_m" + bs);
@@ -13070,6 +13004,10 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             l0_.launch(k_qkv_gate_mrope_mf_, (uint32_t)(Hq + mf_kv_wgs), (uint32_t)M, 1, 16, 1, 1,
                        d_qkv_gate_, positions, d_mrope_pos_, d_inv_freq_, lw.q_norm, lw.k_norm,
                        d_q_, d_gate_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.k_sink, lw.v_sink, Hq, Hkv, cfg_.rms_norm_eps);
+            if (M >= 16 && k_mf_val_coherence_s4d2_ != nullptr) {
+                l0_.launch(k_mf_val_coherence_s4d2_, (uint32_t)(M / 16), (uint32_t)Hkv, 1, 256, 1, 1,
+                           d_qkv_gate_, positions, lw.v_cache, lw.v_scale, Hq, Hkv);
+            }
         } else if (kv_sym(Q4KvQuant::Int4)) {
             l0_.launch(k_qkv_gate_mrope_i4_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
                        d_qkv_gate_, positions, d_mrope_pos_, d_inv_freq_, lw.q_norm, lw.k_norm,
@@ -13093,6 +13031,10 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             l0_.launch(k_qkv_gate_rope_mf_, (uint32_t)(Hq + mf_kv_wgs), (uint32_t)M, 1, 16, 1, 1,
                        d_qkv_gate_, positions, d_inv_freq_, lw.q_norm, lw.k_norm,
                        d_q_, d_gate_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.k_sink, lw.v_sink, Hq, Hkv, cfg_.rms_norm_eps);
+            if (M >= 16 && k_mf_val_coherence_s4d2_ != nullptr) {
+                l0_.launch(k_mf_val_coherence_s4d2_, (uint32_t)(M / 16), (uint32_t)Hkv, 1, 256, 1, 1,
+                           d_qkv_gate_, positions, lw.v_cache, lw.v_scale, Hq, Hkv);
+            }
         } else if (kv_sym(Q4KvQuant::Int4)) {
             l0_.launch(k_qkv_gate_rope_i4_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
                        d_qkv_gate_, positions, d_inv_freq_, lw.q_norm, lw.k_norm,
@@ -21425,11 +21367,6 @@ bool Qwen4Engine::init_sam_tree_session(const int* prompt, int n_prompt) {
 
 bool Qwen4Engine::sam_tree_active() const noexcept {
     return sam_tree_ != nullptr && Qwen4SamTreeSession::env_enabled();
-}
-
-void Qwen4Engine::sync_sam_cost_model(const Qwen4VerifyCost& vc) {
-    if (!sam_tree_) return;
-    sam_tree_->cost_model() = qwen4_make_spec_cost_model(vc, cfg_.num_experts, cfg_.top_k);
 }
 
 void Qwen4Engine::observe_sam_tree_committed(int cur_tok, const int* accepted, int n_acc) noexcept {

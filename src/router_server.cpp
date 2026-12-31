@@ -2,6 +2,9 @@
 // Copyright 2026 xe-serve contributors
 
 #include "router_server.hpp"
+#if defined(XE_SERVE_REALTIME)
+#include "router_realtime.hpp"
+#endif
 
 #include "platform_compat.hpp"
 #include "platform_process.hpp"
@@ -26,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <random>
 #include <sstream>
 
@@ -395,6 +399,43 @@ std::string build_cors_allow_headers(const std::unordered_map<std::string, std::
     return echoed.empty() ? std::string(kRouterCorsDefaultHeaders) : echoed;
 }
 
+// Strict RFC 9112 chunk-size / Content-Length tokens: digits only, no sign or trailing junk, no overflow.
+bool parse_hex_size(std::string_view raw, size_t& out) {
+    if (raw.empty() || raw.size() > 16) return false;
+    size_t v = 0;
+    for (const unsigned char c : raw) {
+        unsigned d = 0;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10u;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10u;
+        else return false;
+        if (v > (std::numeric_limits<size_t>::max() >> 4)) return false;
+        v = (v << 4) | d;
+    }
+    out = v;
+    return true;
+}
+
+bool parse_chunk_size_line(std::string_view line, size_t& out) {
+    if (const size_t semi = line.find(';'); semi != std::string_view::npos) line = line.substr(0, semi);
+    while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
+    while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) line.remove_suffix(1);
+    return parse_hex_size(line, out);
+}
+
+bool parse_decimal_size(std::string_view raw, size_t& out) {
+    if (raw.empty()) return false;
+    size_t v = 0;
+    for (const unsigned char c : raw) {
+        if (c < '0' || c > '9') return false;
+        const unsigned d = c - '0';
+        if (v > (std::numeric_limits<size_t>::max() - d) / 10) return false;
+        v = v * 10 + d;
+    }
+    out = v;
+    return true;
+}
+
 bool read_http_request(int fd, const std::atomic<bool>& stop_flag,
                        ParsedHttpRequest& req, int& err_status, std::string& err_msg) {
     req = ParsedHttpRequest{};
@@ -443,6 +484,18 @@ bool read_http_request(int fd, const std::atomic<bool>& stop_flag,
         req.query = req.target.substr(qm + 1);
     }
 
+#if defined(XE_SERVE_REALTIME)
+    const bool live_path = req.path == "/v1/realtime" || req.path == "/v1/realtime/status";
+    if (live_path && header_end + 4 > kMaxHeaderBytes) {
+        err_status = 413;
+        err_msg = "request headers too large";
+        return false;
+    }
+    if (live_path && (!rem.empty() || req_line != req.method + " " + req.target + " HTTP/1.1")) {
+        err_msg = "expected an unpipelined HTTP/1.1 request";
+        return false;
+    }
+#endif
     if (first_eol != std::string::npos) {
         size_t pos = first_eol + 2;
         while (pos < head.size()) {
@@ -457,13 +510,53 @@ bool read_http_request(int fd, const std::atomic<bool>& stop_flag,
             }
             const std::string k = lower_ascii(trim_ascii(line.substr(0, colon)));
             const std::string v = trim_ascii(line.substr(colon + 1));
+#if defined(XE_SERVE_REALTIME)
+            if (live_path) {
+                if (!live::valid_header(line.substr(0, colon), line.substr(colon + 1))) {
+                    err_msg = "invalid realtime header";
+                    return false;
+                }
+                if (auto h = req.headers.find(k); h != req.headers.end()) {
+                    if (k == "host" || k == "origin" || k == "authorization" || k == "x-api-key" ||
+                        k == "upgrade" || k == "sec-websocket-key" || k == "sec-websocket-version" ||
+                        k == "content-length" || k == "transfer-encoding" || k == "x-xe-residency-key") {
+                        err_msg = "duplicate realtime header";
+                        return false;
+                    }
+                    // Only these lists participate in the upgrade. Other
+                    // repeated headers are ignored and never reach the worker.
+                    if (k == "connection" || k == "sec-websocket-protocol") h->second += "," + v;
+                    continue;
+                }
+            }
+#endif
+            if ((k == "content-length" || k == "transfer-encoding") && req.headers.contains(k)) {
+                err_msg = "duplicate " + k + " header";
+                return false;
+            }
             req.headers[k] = v;
         }
     }
 
     const auto cl_it = req.headers.find("content-length");
     const auto te_it = req.headers.find("transfer-encoding");
-    if (te_it != req.headers.end() && lower_ascii(te_it->second).find("chunked") != std::string::npos) {
+#if defined(XE_SERVE_REALTIME)
+    if (live_path && (te_it != req.headers.end() || req.headers.contains("expect") ||
+                      (cl_it != req.headers.end() && cl_it->second != "0") ||
+                      (req.headers.contains("authorization") && req.headers.contains("x-api-key")))) {
+        err_msg = "unexpected realtime body or conflicting authentication";
+        return false;
+    }
+#endif
+    if (te_it != req.headers.end() && cl_it != req.headers.end()) {
+        err_msg = "conflicting Transfer-Encoding and Content-Length";
+        return false;
+    }
+    if (te_it != req.headers.end() && lower_ascii(trim_ascii(te_it->second)) != "chunked") {
+        err_msg = "unsupported Transfer-Encoding";
+        return false;
+    }
+    if (te_it != req.headers.end()) {
         // Decode chunked request body up to kMaxBodyBytes.
         std::string decoded;
         size_t off = 0;
@@ -482,22 +575,20 @@ bool read_http_request(int fd, const std::atomic<bool>& stop_flag,
                 if (rem.size() > kMaxBodyBytes + 65536) { err_status = 413; err_msg = "body too large"; return false; }
             }
             const size_t crlf = rem.find("\r\n", off);
-            const std::string sz_str = trim_ascii(std::string_view(rem.data() + off, crlf - off));
             size_t chunk_sz = 0;
-            try {
-                chunk_sz = std::stoull(sz_str, nullptr, 16);
-            } catch (...) {
+            if (!parse_chunk_size_line(std::string_view(rem.data() + off, crlf - off), chunk_sz)) {
                 err_msg = "invalid chunk size";
                 return false;
             }
             off = crlf + 2;
             if (chunk_sz == 0) break;
-            if (decoded.size() + chunk_sz > kMaxBodyBytes) {
+            if (chunk_sz > kMaxBodyBytes || decoded.size() > kMaxBodyBytes - chunk_sz) {
                 err_status = 413;
                 err_msg = "request body too large";
                 return false;
             }
-            while (rem.size() - off < chunk_sz + 2) {
+            const size_t need_chunk = chunk_sz + 2; // chunk_sz <= kMaxBodyBytes, so no overflow
+            while (rem.size() - off < need_chunk) {
                 bool stopped = false;
                 if (!poll_readable_interruptible(fd, 30000, stop_flag, stopped)) {
                     if (stopped) err_status = 0;
@@ -509,15 +600,17 @@ bool read_http_request(int fd, const std::atomic<bool>& stop_flag,
                 if (n <= 0) { err_msg = "truncated chunked body"; return false; }
                 rem.append(buf, static_cast<size_t>(n));
             }
+            if (rem[off + chunk_sz] != '\r' || rem[off + chunk_sz + 1] != '\n') {
+                err_msg = "malformed chunk terminator";
+                return false;
+            }
             decoded.append(rem.data() + off, chunk_sz);
-            off += chunk_sz + 2;
+            off += need_chunk;
         }
         req.body = std::move(decoded);
     } else if (cl_it != req.headers.end()) {
         size_t need = 0;
-        try {
-            need = std::stoull(cl_it->second);
-        } catch (...) {
+        if (!parse_decimal_size(cl_it->second, need)) {
             err_msg = "invalid Content-Length";
             return false;
         }
@@ -688,16 +781,15 @@ bool proxy_http_request(int client_fd,
             const size_t crlf = chunk_raw_buf.find("\r\n", off);
             if (crlf == std::string::npos) break;
             std::string sz_s = trim_ascii(std::string_view(chunk_raw_buf.data() + off, crlf - off));
-            if (const size_t semi = sz_s.find(';'); semi != std::string::npos) sz_s.resize(semi);
-            try {
-                chunk_rem = std::stoull(sz_s, nullptr, 16);
-            } catch (...) {
+            size_t parsed_sz = 0;
+            if (!parse_chunk_size_line(sz_s, parsed_sz)) {
                 capture_overflow = true;
                 if (capture_response_body) capture_response_body->clear();
                 capture_json = false;
                 capture_sse = false;
                 break;
             }
+            chunk_rem = parsed_sz;
             off = crlf + 2;
             if (chunk_rem == 0) {
                 chunk_done = true;
@@ -821,10 +913,14 @@ public:
                           const RouterServerConfig& cfg,
                           std::string& error) const override {
         (void)cfg;
-        if (!validate_worker_args(canonical.args, error)) {
+        std::map<std::string, std::string> values;
+        if (!validate_worker_args(canonical.args, error, &values)) {
             error = "profile '" + canonical.id + "': " + error;
             return false;
         }
+#if defined(XE_SERVE_REALTIME)
+        if (!live::check_assets(canonical, error)) return false;
+#endif
         std::error_code ec;
         const std::filesystem::path model_path(canonical.model);
         if (!std::filesystem::exists(model_path, ec) || ec) {
@@ -841,16 +937,12 @@ public:
             return false;
         }
 
-        std::string base_meta_dir;
-        for (size_t i = 0; i + 1 < canonical.args.size(); ++i) {
-            if (canonical.args[i] == "--base-metadata") {
-                base_meta_dir = canonical.args[i + 1];
-            } else if (canonical.args[i] == "--config") {
-                std::error_code cec;
-                if (!std::filesystem::is_regular_file(canonical.args[i + 1], cec) || cec) {
-                    error = "profile '" + canonical.id + "' --config file not found: " + canonical.args[i + 1];
-                    return false;
-                }
+        const auto& base_meta_dir = values["--base-metadata"];
+        if (auto it = values.find("--config"); it != values.end()) {
+            std::error_code cec;
+            if (!std::filesystem::is_regular_file(it->second, cec) || cec) {
+                error = "profile '" + canonical.id + "' --config file not found: " + it->second;
+                return false;
             }
         }
         auto has_checkpoint_meta = [](const std::filesystem::path& dir) {
@@ -1921,13 +2013,16 @@ bool RouterServer::acquire_worker(const std::string& canonical_id,
     }
 }
 
-void RouterServer::release_worker(const std::string& canonical_id) {
+void RouterServer::release_worker(const std::string& canonical_id, RequestKind kind) {
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = workers_.find(canonical_id);
         if (it != workers_.end() && it->second.active_requests > 0) {
             --it->second.active_requests;
-            it->second.last_used_ms = now_ms();
+#if defined(XE_SERVE_REALTIME)
+            if (kind == RequestKind::Realtime) --it->second.realtime_connections;
+#endif
+            if (kind != RequestKind::Probe) it->second.last_used_ms = now_ms();
         }
     }
     cv_.notify_all();
@@ -2614,6 +2709,86 @@ void RouterServer::handle_client(int client_fd, std::string peer_addr) {
         send_json_response(client_fd, 200, cap, cfg_.cors_origin);
         return;
     }
+
+#if defined(XE_SERVE_REALTIME)
+    if (req.path == "/v1/realtime" || req.path == "/v1/realtime/status") {
+        const bool upgrade = req.path == "/v1/realtime";
+        auto reject = [&](int status, const char* code, const char* reason) {
+            if (stop_flag_.load(std::memory_order_relaxed)) return;
+            // Do not block a live worker pin or shutdown to send an HTTP
+            // error to a peer that may already have abandoned this upgrade.
+            int flags = ::fcntl(client_fd, F_GETFL, 0);
+            if (flags < 0 || ::fcntl(client_fd, F_SETFL, flags | O_NONBLOCK) < 0) return;
+            send_json_response(client_fd, status, make_api_error_body(false, code, reason),
+                               status == 403 ? std::string{} : cfg_.cors_origin);
+        };
+        if (req.method != "GET") return reject(405, "invalid_request", "Expected GET");
+        if (!realtime::allow_origin(req.headers, bound_port(), cfg_.cors_origin))
+            return reject(403, "forbidden", "Realtime origin not allowed");
+        realtime::Query query;
+        if (!realtime::parse_query(req.query, query) ||
+            (upgrade && !realtime::valid_upgrade(req.headers)) ||
+            (!upgrade && (query.contains("mode") || query.contains("ref_audio_lang") ||
+                          req.headers.contains("upgrade"))))
+            return reject(400, "invalid_request", "Invalid realtime upgrade or query");
+
+        // Resolve and reserve in a single critical section. Neither a status
+        // probe nor an upgrade loads a cold worker, reloads a stale profile
+        // or steals a GPU. A live conversation pins the worker like an SSE.
+        std::string canonical_id;
+        WorkerHandle handle;
+        int unavailable = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const auto* p = catalog_.find_canonical(query.contains("model") ? query.at("model")
+                                                                             : catalog_.default_model);
+            if (!p || !realtime_profile(*p)) {
+                unavailable = 404;
+            } else {
+                canonical_id = p->id;
+                auto it = workers_.find(canonical_id);
+                if (it == workers_.end() || it->second.removed || it->second.stale_spec ||
+                    it->second.phase != WorkerPhase::Ready || !spawner_->is_alive(it->second.handle)) {
+                    unavailable = 409;
+                } else if (upgrade && it->second.realtime_connections >= 2) {
+                    // One live call plus room for a protocol-level busy/1013.
+                    unavailable = 503;
+                } else {
+                    auto& slot = it->second;
+                    handle = slot.handle;
+                    ++slot.active_requests;
+                    if (upgrade) {
+                        ++slot.realtime_connections;
+                        slot.last_used_ms = now_ms();
+                    }
+                }
+            }
+        }
+        if (unavailable == 404) return reject(404, "model_not_found", "Unknown realtime profile");
+        if (unavailable == 409) return reject(409, "model_not_active", "Preload or activate the profile first");
+        if (unavailable) return reject(503, "worker_busy", "Too many realtime connections");
+        struct Pin {
+            RouterServer* self;
+            const std::string& id;
+            RequestKind kind;
+            ~Pin() { self->release_worker(id, kind); }
+        } pin{this, canonical_id, upgrade ? RequestKind::Realtime : RequestKind::Probe};
+        if (!upgrade) {
+            std::string err;
+            if (!proxy_http_request(client_fd, handle.port, handle.internal_api_key, "GET", req.path,
+                                    {}, {}, stop_flag_, nullptr, err))
+                reject(502, "upstream_error", "No response from the realtime worker");
+            return;
+        }
+        requests_total_.fetch_add(1, std::memory_order_relaxed);
+        SocketGuard worker(connect_loopback(handle.port, 1000));
+        auto request = live::upgrade_request(handle.port, handle.internal_api_key,
+                                             req.headers.at("sec-websocket-key"), query);
+        if (worker.fd < 0 || !live::proxy(client_fd, worker.fd, request, stop_flag_))
+            reject(502, "upstream_error", "Realtime upgrade failed");
+        return;
+    }
+#endif
 
     // Inference/tokenizer endpoints routed by `model` (and `previous_response_id` on `/v1/responses`).
     const bool is_inference =

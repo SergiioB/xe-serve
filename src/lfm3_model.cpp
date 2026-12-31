@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "lfm3_model.hpp"
+#include "host_util.hpp"
 #include "lfm3_dflash2.hpp"
 #include "loader_common.hpp"
 #include "int8_vnni_upload.hpp"
@@ -31,15 +32,7 @@ inline uint16_t lfm3_f32_to_bf16_rne(float f) noexcept {
     return static_cast<uint16_t>((u + bias) >> 16);
 }
 
-inline uint64_t lfm3_fnv1a64(const void* data, size_t nbytes) noexcept {
-    uint64_t h = 14695981039346656037ULL;
-    const auto* p = static_cast<const uint8_t*>(data);
-    for (size_t i = 0; i < nbytes; ++i) {
-        h ^= p[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
+inline uint64_t lfm3_fnv1a64(const void* data, size_t nbytes) noexcept { return fnv1a64(data, nbytes); }
 
 inline Exl3PrefillDtype lfm3_read_xefitq_prefill_policy() {
     const PrefillPrecision pp = parse_prefill_precision(env_str("XE_PREFILL_PRECISION"));
@@ -1301,7 +1294,7 @@ void Lfm3Engine::forward_batch(const int* tok_ids, const int* positions, int M,
     }
 
     if (use_graph_replay_ && !l0_.ts_enabled_ && M <= max_decode_batch_ && compute_lm_head) {
-        if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
+        l0_.sync_before_recorded_replay(imm_dirty_);
         for (int i = 0; i < M; ++i) {
             h_graph_tok_[i] = tok_ids[i];
             h_graph_pos_[i] = positions[i];

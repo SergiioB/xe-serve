@@ -585,6 +585,8 @@ private:
     ze_module_handle_t mod_exl3_128_ = nullptr;
     ze_kernel_handle_t k_exl3_in_f16_ = nullptr;
     ze_kernel_handle_t k_exl3_in_i8_ = nullptr;
+    ze_kernel_handle_t k_exl3_dense_dec_b2_ = nullptr;
+    ze_kernel_handle_t k_exl3_dense_pre_f16_b2_ = nullptr;
     ze_kernel_handle_t k_exl3_dense_dec_b3_ = nullptr;
     ze_kernel_handle_t k_exl3_dense_pre_f16_b3_ = nullptr;
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> k_exl3_dense_dec_{};
@@ -598,6 +600,7 @@ private:
     static constexpr int kGroupedMoeMaxRows = 16;   // EXL3_DENSE_DEC_BODY covers 1..16 rows per expert
     bool grouped_moe_ = true;
     ze_kernel_handle_t k_exl3_moe_rot_slab_ = nullptr;
+    ze_kernel_handle_t k_exl3_moe_dec_slab_b2_ = nullptr;
     ze_kernel_handle_t k_exl3_moe_dec_slab_b3_ = nullptr;
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> k_exl3_moe_dec_slab_{};
     // Grouped routed MoE for S > kGroupedMoeMaxRows (src/dsv41_moe_prefill_plan.hpp; XE_DSV41_GROUPED_PREFILL=0 keeps the
@@ -944,6 +947,7 @@ private:
     ze_kernel_handle_t try_K(const char* name);
     std::unordered_map<const char*, ze_kernel_handle_t> k_fast_;
     ze_kernel_handle_t k_fp8_xmx_ = nullptr;
+    ze_kernel_handle_t k_dsv41_fp8_xmx_512_ = nullptr;
     bool decode128_enable_ = true;
     bool fp8_xmx_enable_ = true;
     int fp8_xmx_min_m_ = 4;
@@ -1076,8 +1080,6 @@ struct DeepseekV41PipelineOptions {
     DeepseekV41Options model;            // per-stage options (layer range and host bytes are set per stage)
 };
 
-class Dsv41EpWorkers;
-
 class DeepseekV41Pipeline {
 public:
     DeepseekV41Pipeline(const std::string& model_dir, const DeepseekV41PipelineOptions& opt);
@@ -1097,10 +1099,6 @@ public:
     int slot_pos(int slot) const { return stages_.front()->slot_pos(slot); }
     void bind_slot(int slot);
     void reset_slot(int slot);
-    int prefill_slot_from(int slot, const std::vector<int32_t>& prompt, int start_pos, int chunk_size,
-                          std::vector<float>* logits, bool seed_dspark = false,
-                          std::function<bool()> should_abort = nullptr, bool skip_output = false,
-                          const std::function<bool(int)>& on_progress = {});
     std::vector<int32_t> forward_slots(const std::vector<DsSlotStep>& active, std::vector<float>* logits = nullptr);
     PrefixSnap capture_prefix_snapshot();
     void restore_prefix_snapshot(const PrefixSnap& snap);
@@ -1157,7 +1155,7 @@ private:
     void ep_parallel(std::function<void()> rank0_job, std::function<void()> rank1_job);
     bool ep_mode_ = false;
     Dsv41EpPeer ep_peer_;
-    std::unique_ptr<Dsv41EpWorkers> ep_workers_;
+    std::unique_ptr<StageWorkerPool> ep_workers_;
     bool peer_p2p_ = false;
     std::vector<std::unique_ptr<L0Runtime>> rts_;
     std::vector<std::unique_ptr<DeepseekV41Model>> stages_;

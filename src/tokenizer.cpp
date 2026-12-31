@@ -20,6 +20,10 @@
 
 namespace {
 
+// Largest accepted tokenizer id: id_to_token_ holds one string per id (about 64 MiB at this bound).
+// Real LLM vocabularies are below ~300k; reject malformed checkpoints before allocating from their id.
+constexpr int64_t kMaxTokenizerId = 2'000'000;
+
 // UTF-8 decoding helper: advances idx, returns Unicode codepoint (or 0xFFFD on bad byte)
 inline uint32_t utf8_next(std::string_view s, size_t& idx) {
     unsigned char b0 = (unsigned char)s[idx];
@@ -1128,12 +1132,14 @@ void Tokenizer::init_byte_level_tables() {
     for (int b = 174; b <= 255; ++b) direct[b] = true;
     uint32_t extra = 256;
     cp_to_byte_.clear();
+    cp_to_byte_lut_.fill(-1);
     for (int b = 0; b < 256; ++b) {
         uint32_t cp = direct[b] ? (uint32_t)b : extra++;
         std::string u;
         json_append_utf8(u, cp);
         byte_to_utf8_[b] = std::move(u);
         cp_to_byte_[cp] = (uint8_t)b;
+        if (cp < cp_to_byte_lut_.size()) cp_to_byte_lut_[cp] = static_cast<int16_t>(b);
     }
 }
 
@@ -1234,7 +1240,11 @@ bool Tokenizer::load(const std::string& model_dir) {
                 while (sc.peek() != '}') {
                     std::string ak = sc.read_string();
                     sc.expect(':');
-                    if (ak == "id") at.id = (int32_t)sc.read_int();
+                    if (ak == "id") {
+                        const int64_t raw_id = sc.read_int();
+                        if (raw_id < 0 || raw_id > kMaxTokenizerId) return false;
+                        at.id = static_cast<int32_t>(raw_id);
+                    }
                     else if (ak == "content") at.content = sc.read_string();
                     else if (ak == "special") at.special = sc.read_bool();
                     else if (ak == "lstrip") at.lstrip = sc.read_bool();
@@ -1265,7 +1275,9 @@ bool Tokenizer::load(const std::string& model_dir) {
                     while (sc.peek() != '}') {
                         std::string tok = sc.read_string();
                         sc.expect(':');
-                        int32_t id = (int32_t)sc.read_int();
+                        const int64_t raw_id = sc.read_int();
+                        if (raw_id < 0 || raw_id > kMaxTokenizerId) return false;
+                        int32_t id = static_cast<int32_t>(raw_id);
                         max_id = std::max(max_id, id);
                         vocab_.emplace(std::move(tok), id);
                         if (sc.peek() == ',') sc.expect(',');
@@ -1406,6 +1418,7 @@ bool Tokenizer::load(const std::string& model_dir) {
         if (it != vocab_.end()) { bos_id_ = it->second; break; }
     }
 
+    build_decode_cache();
     loaded_ = true;
     return true;
 }
@@ -1450,9 +1463,15 @@ bool Tokenizer::load_tekken(const std::string& path) {
             while (sc.peek() != '}') {
                 std::string ck = sc.read_string();
                 sc.expect(':');
-                if (ck == "default_vocab_size") default_vocab_size = (int32_t)sc.read_int();
-                else if (ck == "default_num_special_tokens") default_num_special = (int32_t)sc.read_int();
-                else if (ck == "version") version_str = sc.read_string();
+                if (ck == "default_vocab_size") {
+                    const int64_t v = sc.read_int();
+                    if (v < 0 || v > kMaxTokenizerId) return false;
+                    default_vocab_size = static_cast<int32_t>(v);
+                } else if (ck == "default_num_special_tokens") {
+                    const int64_t v = sc.read_int();
+                    if (v < 0 || v > kMaxTokenizerId) return false;
+                    default_num_special = static_cast<int32_t>(v);
+                } else if (ck == "version") version_str = sc.read_string();
                 else sc.skip_value();
                 if (sc.peek() == ',') sc.expect(',');
             }
@@ -1483,8 +1502,11 @@ bool Tokenizer::load_tekken(const std::string& path) {
                     while (sc.peek() != '}') {
                         std::string sk = sc.read_string();
                         sc.expect(':');
-                        if (sk == "rank") rs.rank = (int32_t)sc.read_int();
-                        else if (sk == "token_str") rs.token_str = sc.read_string();
+                        if (sk == "rank") {
+                            const int64_t v = sc.read_int();
+                            if (v < 0 || v > kMaxTokenizerId) return false;
+                            rs.rank = static_cast<int32_t>(v);
+                        } else if (sk == "token_str") rs.token_str = sc.read_string();
                         else if (sk == "is_control") rs.is_control = sc.read_bool();
                         else sc.skip_value();
                         if (sc.peek() == ',') sc.expect(',');
@@ -1507,8 +1529,11 @@ bool Tokenizer::load_tekken(const std::string& path) {
                 while (sc.peek() != '}') {
                     std::string vk = sc.read_string();
                     sc.expect(':');
-                    if (vk == "rank") rank = (int32_t)sc.read_int();
-                    else if (vk == "token_bytes") b64 = sc.read_string();
+                    if (vk == "rank") {
+                        const int64_t v = sc.read_int();
+                        if (v < 0 || v > kMaxTokenizerId) return false;
+                        rank = static_cast<int32_t>(v);
+                    } else if (vk == "token_bytes") b64 = sc.read_string();
                     else sc.skip_value();
                     if (sc.peek() == ',') sc.expect(',');
                 }
@@ -1573,11 +1598,15 @@ bool Tokenizer::load_tekken(const std::string& path) {
     strip_leading_space_ = false;
     byte_fallback_ = false;
     bos_id_ = token_to_id("<s>");
+    build_decode_cache();
     loaded_ = true;
     return true;
 }
 
 bool Tokenizer::is_special_token(int32_t id) const {
+    if (id >= 0 && static_cast<size_t>(id) < is_special_vec_.size()) {
+        return is_special_vec_[static_cast<size_t>(id)] != 0;
+    }
     return special_ids_.count(id) > 0;
 }
 
@@ -2006,75 +2035,139 @@ std::vector<int32_t> Tokenizer::encode(const std::string& text, bool add_bos, bo
     return out;
 }
 
-std::string Tokenizer::decode_token_bytes(int32_t id, bool skip_special) const {
-    if (id < 0 || (size_t)id >= id_to_token_.size()) return "";
-    if (skip_special && special_ids_.count(id) > 0) return "";
-    const std::string& tok = id_to_token_[(size_t)id];
-    if (tok.empty()) return "";
-    // Special tokens (when skip_special==false) emit verbatim
-    if (special_ids_.count(id) > 0) return tok;
-    if (mode_ == Mode::TekkenV15) return tok;
+static bool is_complete_valid_utf8(std::string_view sv) noexcept {
+    const size_t n = sv.size();
+    size_t i = 0;
+    while (i < n) {
+        const unsigned char b0 = static_cast<unsigned char>(sv[i]);
+        if (b0 < 0x80) { ++i; continue; }
+        size_t need = 0;
+        if (b0 >= 0xC2 && b0 <= 0xDF) need = 2;
+        else if (b0 >= 0xE0 && b0 <= 0xEF) need = 3;
+        else if (b0 >= 0xF0 && b0 <= 0xF4) need = 4;
+        else return false;
+        if (i + need > n) return false;
+        for (size_t k = 1; k < need; ++k) {
+            if ((static_cast<unsigned char>(sv[i + k]) & 0xC0u) != 0x80u) return false;
+        }
+        const unsigned char b1 = static_cast<unsigned char>(sv[i + 1]);
+        if (need == 3 && ((b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 >= 0xA0))) return false;
+        if (need == 4 && ((b0 == 0xF0 && b1 < 0x90) || (b0 == 0xF4 && b1 >= 0x90))) return false;
+        i += need;
+    }
+    return true;
+}
 
-    if (mode_ == Mode::ByteLevelQwen2 || mode_ == Mode::ByteLevelGpt2 || mode_ == Mode::ByteLevelO200k || mode_ == Mode::ByteLevelDeepseek) {
-        std::string out;
-        out.reserve(tok.size());
-        size_t i = 0;
-        while (i < tok.size()) {
-            size_t start = i;
-            uint32_t cp = utf8_next(tok, i);
-            auto it = cp_to_byte_.find(cp);
-            if (it != cp_to_byte_.end()) {
-                out.push_back((char)it->second);
+void Tokenizer::build_decode_cache() {
+    const size_t V = id_to_token_.size();
+    is_special_vec_.assign(V, 0);
+    for (int32_t sid : special_ids_) {
+        if (sid >= 0 && static_cast<size_t>(sid) < V) is_special_vec_[static_cast<size_t>(sid)] = 1;
+    }
+    decoded_offsets_.resize(V + 1);
+    decoded_arena_.clear();
+    decoded_arena_.reserve(V * 8);
+    is_valid_utf8_vec_.assign(V, 0);
+
+    const bool is_bytelevel = (mode_ == Mode::ByteLevelQwen2 || mode_ == Mode::ByteLevelGpt2 ||
+                               mode_ == Mode::ByteLevelO200k || mode_ == Mode::ByteLevelDeepseek);
+    auto hex1 = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        return -1;
+    };
+
+    for (size_t id = 0; id < V; ++id) {
+        decoded_offsets_[id] = static_cast<uint32_t>(decoded_arena_.size());
+        const std::string& tok = id_to_token_[id];
+        if (tok.empty()) continue;
+        if (is_special_vec_[id] || mode_ == Mode::TekkenV15) {
+            decoded_arena_.append(tok);
+        } else if (is_bytelevel) {
+            size_t i = 0;
+            const size_t tn = tok.size();
+            while (i < tn) {
+                const unsigned char b0 = static_cast<unsigned char>(tok[i]);
+                if (b0 < 0x80) {
+                    const int16_t mapped = cp_to_byte_lut_[b0];
+                    decoded_arena_.push_back(mapped >= 0 ? static_cast<char>(mapped) : static_cast<char>(b0));
+                    ++i;
+                    continue;
+                }
+                const size_t start = i;
+                const uint32_t cp = utf8_next(tok, i);
+                if (cp < cp_to_byte_lut_.size() && cp_to_byte_lut_[cp] >= 0) {
+                    decoded_arena_.push_back(static_cast<char>(cp_to_byte_lut_[cp]));
+                } else {
+                    auto it = cp_to_byte_.find(cp);
+                    if (it != cp_to_byte_.end()) decoded_arena_.push_back(static_cast<char>(it->second));
+                    else decoded_arena_.append(tok, start, i - start);
+                }
+            }
+        } else if (byte_fallback_ && tok.size() == 6 && tok[0] == '<' && tok[1] == '0' && tok[2] == 'x' && tok[5] == '>') {
+            const int hi = hex1(tok[3]), lo = hex1(tok[4]);
+            if (hi >= 0 && lo >= 0) {
+                decoded_arena_.push_back(static_cast<char>((hi << 4) | lo));
             } else {
-                out.append(tok, start, i - start);
+                decoded_arena_.append(tok);
+            }
+        } else {
+            static constexpr char kMeta[3] = {'\xE2', '\x96', '\x81'};
+            size_t i = 0;
+            const size_t tn = tok.size();
+            while (i < tn) {
+                if (i + 3 <= tn && tok[i] == kMeta[0] && tok[i + 1] == kMeta[1] && tok[i + 2] == kMeta[2]) {
+                    decoded_arena_.push_back(' ');
+                    i += 3;
+                } else {
+                    decoded_arena_.push_back(tok[i++]);
+                }
             }
         }
-        return out;
+        const uint32_t off = decoded_offsets_[id];
+        const std::string_view sv(decoded_arena_.data() + off, decoded_arena_.size() - off);
+        is_valid_utf8_vec_[id] = is_complete_valid_utf8(sv) ? 1 : 0;
     }
+    decoded_offsets_[V] = static_cast<uint32_t>(decoded_arena_.size());
+}
 
-    // Metaspace / ReplaceSpace with optional <0xNN> byte_fallback
-    if (byte_fallback_ && tok.size() == 6 && tok[0] == '<' && tok[1] == '0' && tok[2] == 'x' && tok[5] == '>') {
-        auto hex1 = [](char c) -> int {
-            if (c >= '0' && c <= '9') return c - '0';
-            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-            return -1;
-        };
-        int hi = hex1(tok[3]), lo = hex1(tok[4]);
-        if (hi >= 0 && lo >= 0) {
-            return std::string(1, (char)((hi << 4) | lo));
-        }
-    }
-    static const std::string kMeta = "\xE2\x96\x81";
-    std::string out;
-    out.reserve(tok.size());
-    size_t i = 0;
-    while (i < tok.size()) {
-        if (i + 3 <= tok.size() && std::memcmp(tok.data() + i, kMeta.data(), 3) == 0) {
-            out.push_back(' ');
-            i += 3;
-        } else {
-            out.push_back(tok[i++]);
-        }
-    }
-    return out;
+std::string_view Tokenizer::decode_token_bytes_view(int32_t id, bool skip_special) const {
+    if (id < 0 || static_cast<size_t>(id) >= id_to_token_.size()) return {};
+    const size_t uid = static_cast<size_t>(id);
+    if (skip_special && is_special_vec_[uid]) return {};
+    const uint32_t off = decoded_offsets_[uid];
+    const uint32_t end = decoded_offsets_[uid + 1];
+    return std::string_view(decoded_arena_.data() + off, end - off);
+}
+
+std::string Tokenizer::decode_token_bytes(int32_t id, bool skip_special) const {
+    return std::string(decode_token_bytes_view(id, skip_special));
 }
 
 std::string Tokenizer::decode_token_raw(int32_t id, bool skip_special) const {
-    return decode_token_bytes(id, skip_special);
+    return std::string(decode_token_bytes_view(id, skip_special));
 }
 
 std::string Tokenizer::decode(const std::vector<int32_t>& ids, bool skip_special) const {
     std::string out;
-    for (int32_t id : ids) out += decode_token_bytes(id, skip_special);
+    out.reserve(ids.size() * 4);
+    for (int32_t id : ids) out.append(decode_token_bytes_view(id, skip_special));
     if (strip_leading_space_ && !out.empty() && out[0] == ' ') out.erase(0, 1);
     return out;
 }
 
 std::string Tokenizer::StreamDecoder::push(int32_t id) {
-    std::string chunk = tok_.decode_token_bytes(id, skip_special_);
+    const std::string_view chunk = tok_.decode_token_bytes_view(id, skip_special_);
     if (chunk.empty()) return "";
-    pending_bytes_ += chunk;
+    if (pending_bytes_.empty() &&
+        static_cast<size_t>(id) < tok_.is_valid_utf8_vec_.size() &&
+        tok_.is_valid_utf8_vec_[static_cast<size_t>(id)] &&
+        !(strip_initial_space_ && !first_emitted_ && tok_.strip_leading_space_ && chunk[0] == ' ')) {
+        first_emitted_ = true;
+        return std::string(chunk);
+    }
+    pending_bytes_.append(chunk);
     if (strip_initial_space_ && !first_emitted_ && tok_.strip_leading_space_ && !pending_bytes_.empty() && pending_bytes_[0] == ' ') {
         pending_bytes_.erase(0, 1);
     }
@@ -2082,6 +2175,7 @@ std::string Tokenizer::StreamDecoder::push(int32_t id) {
 
     static const char kRepl[4] = "\xEF\xBF\xBD"; // U+FFFD
     std::string ready;
+    ready.reserve(pending_bytes_.size());
     size_t i = 0;
     size_t n = pending_bytes_.size();
     while (i < n) {
@@ -3153,8 +3247,10 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                     for (const auto& tc : m.tool_calls) {
                         out += kTcB + tc.name;
                         try {
-                            JsonVal args = JsonParser::parse(tc.arguments_json.empty() ? "{}" : tc.arguments_json);
-                            if (args.type == JsonVal::Object) {
+                            JsonVal args;
+                            if (JsonParser::try_parse_strict(tc.arguments_json.empty() ? "{}" : tc.arguments_json,
+                                                             args, false, JsonParser::Order::All) &&
+                                args.type == JsonVal::Object) {
                                 for (const auto& k : args.key_order) {
                                     const auto& v = args.obj.at(k);
                                     out += kAkB + k + kAkE + kAvB;

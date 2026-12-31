@@ -12,6 +12,9 @@
 #include "minicpmo55_manifest.hpp"
 #include "minicpmo55_talker.hpp"
 #include "minicpmo55_vision.hpp"
+#include "minicpmo55_voice.hpp"
+#include "cohere_asr.hpp"
+#include "silero_vad.hpp"
 #include "safetensors.hpp"
 #include "sampler_topk.hpp"
 
@@ -52,6 +55,8 @@ struct MiniCPMO55LoadOptions {
     bool load_vision = true;
     bool load_audio = false;
     bool load_talker = false;
+    std::string voice_file; // Optional, prepared by xe_prepare_minicpmo55_voice.py
+    std::string asr_dir, vad_file; // Optional microphone captions, loaded together
     bool allow_spills = false;
     bool verbose = true;
 };
@@ -78,7 +83,10 @@ public:
         return vram_bytes_ +
                (vision_ ? vision_->vram_bytes() : 0u) +
                (audio_ ? audio_->vram_bytes() : 0u) +
-               (talker_ ? talker_->vram_bytes() : 0u);
+               (talker_ ? talker_->vram_bytes() : 0u) +
+               (voice_ ? voice_->vram_bytes() : 0u) +
+               (asr_ ? asr_->vram_bytes() : 0u) +
+               (vad_ ? vad_->vram_bytes() : 0u);
     }
     bool has_vision() const noexcept { return vision_ != nullptr; }
     bool has_audio() const noexcept { return audio_ != nullptr; }
@@ -87,8 +95,14 @@ public:
     MiniCPMO55VisionEncoder* vision() noexcept { return vision_.get(); }
     MiniCPMO55AudioEncoder* audio() noexcept { return audio_.get(); }
     MiniCPMO55Talker* talker() noexcept { return talker_.get(); }
+    MiniCPMO55Voice* voice() noexcept { return voice_.get(); }
+    CohereAsrNano* asr() noexcept { return asr_.get(); }
+    SileroVad* vad() noexcept { return vad_.get(); }
 
     void reset_state();
+    // Discard the language context and output turn while the microphone
+    // encoder continues its independent 30-second rolling timeline.
+    void rollover_conversation();
 
     using PrefillChunkCallback = std::function<bool(int done_tokens, int total_tokens)>;
 
@@ -120,13 +134,6 @@ public:
 
     // Read raw FP32 {listen_logit, speak_logit} from the last logits row for duplex controllers.
     std::pair<float, float> read_last_listen_speak_logits();
-
-    // Binary listen/speak decision over the last logits row (exact FP32 softmax, p_speak > threshold).
-    MiniCPMO55LsDecision eval_last_listen_speak_decision(double threshold = 0.3,
-                                                         bool open_turn = false,
-                                                         bool turn_interrupted = false,
-                                                         int remaining_force_listen = 0,
-                                                         bool revised_open_turn_priority = false);
 
     // Exact host byte size of capture_kv_snapshot() at the current kv_cursor (checked before D2H).
     size_t estimated_kv_snapshot_bytes() const noexcept;
@@ -229,6 +236,11 @@ private:
     ze_kernel_handle_t k_bf16_gemm_fast_   = nullptr;
     ze_kernel_handle_t k_bf16_gemm_v2_     = nullptr;
     ze_kernel_handle_t k_bf16_lin_         = nullptr;
+    ze_kernel_handle_t k_bf16_actq_i8_     = nullptr;
+    ze_kernel_handle_t k_bf16_w_strip_i8_  = nullptr;
+    ze_kernel_handle_t k_i8_gemm_s8s8_     = nullptr;
+    bool use_int8_dense_prefill_           = false;
+    bool use_w4a8_moe_prefill_             = true;
 
     // GDN kernels
     ze_kernel_handle_t k_gdn_conv_         = nullptr;
@@ -257,7 +269,12 @@ private:
     ze_kernel_handle_t k_moe_build_wl_     = nullptr;
     ze_kernel_handle_t k_moe_w4_gu_wl_     = nullptr;
     ze_kernel_handle_t k_moe_w4_dn_wl_     = nullptr;
+    ze_kernel_handle_t k_moe_actq_g128_    = nullptr;
+    ze_kernel_handle_t k_moe_build_wl64_   = nullptr;
+    ze_kernel_handle_t k_moe_w4a8_gu_wl_   = nullptr;
+    ze_kernel_handle_t k_moe_w4a8_dn_wl_   = nullptr;
     ze_kernel_handle_t k_moe_reduce_       = nullptr;
+    ze_kernel_handle_t k_moe_reduce_v8_    = nullptr;
 
     // LM head + sampling kernels
     ze_kernel_handle_t k_lm_head_gemv_     = nullptr;
@@ -313,6 +330,15 @@ private:
     void* d_shared_silu_     = nullptr; // [kPrefillChunk, 512] BF16
     void* d_shared_out_      = nullptr; // [kPrefillChunk, 2048] BF16
     void* d_moe_h_           = nullptr; // [kPrefillChunk * 8, 512] BF16
+    void* d_moe_x_i8_        = nullptr; // [kPrefillChunk, 2048] INT8
+    void* d_moe_x_sc_        = nullptr; // [kPrefillChunk, 16] FP32
+    void* d_moe_h_i8_        = nullptr; // [kPrefillChunk * 8, 512] INT8
+    void* d_moe_h_sc_        = nullptr; // [kPrefillChunk * 8, 4] FP32
+    void* d_pre_ai8_         = nullptr; // [kPrefillChunk, 4096] INT8
+    void* d_pre_sx_          = nullptr; // [kPrefillChunk] FP32
+    void* d_pre_wi8_         = nullptr; // 16 MiB L2-resident weight strip INT8
+    void* d_pre_wsc_         = nullptr; // [16384] FP32
+    size_t pre_wi8_bytes_    = 0;
     void* d_moe_partials_    = nullptr; // [kPrefillChunk * 8, 2048] BF16
     void* d_mlp_out_         = nullptr; // [kPrefillChunk, 2048] BF16
     void* d_wl_slots_        = nullptr; // [kPrefillChunk * 8] int32
@@ -337,6 +363,9 @@ private:
     std::unique_ptr<MiniCPMO55VisionEncoder> vision_;
     std::unique_ptr<MiniCPMO55AudioEncoder> audio_;
     std::unique_ptr<MiniCPMO55Talker> talker_;
+    std::unique_ptr<MiniCPMO55Voice> voice_;
+    std::unique_ptr<CohereAsrNano> asr_;
+    std::unique_ptr<SileroVad> vad_;
 };
 
 } // namespace xe2

@@ -60,8 +60,8 @@ inline constexpr int kExl3CpuColdMaxRowsPerExpert = 16;
 inline constexpr int kExl3CpuColdMaxPairs = 256;
 
 inline constexpr bool exl3_cpu_cold_bits2_supported(int bits2) noexcept {
-    return bits2 == 4 || bits2 == 5 || bits2 == 6 || bits2 == 7 ||
-           bits2 == 8 || bits2 == 10 || bits2 == 12;
+    return bits2 == 2 || bits2 == 3 || bits2 == 4 || bits2 == 5 ||
+           bits2 == 6 || bits2 == 7 || bits2 == 8 || bits2 == 10 || bits2 == 12;
 }
 
 enum class Exl3CpuColdIsa {
@@ -173,7 +173,7 @@ struct Exl3CpuColdDecodeTable {
 inline const Exl3CpuColdDecodeTable& exl3_cpu_cold_decode_table(int bits2) {
     static const std::array<Exl3CpuColdDecodeTable, 13> tables = [] {
         std::array<Exl3CpuColdDecodeTable, 13> t{};
-        const int rates[] = {4, 5, 6, 7, 8, 10, 12};
+        const int rates[] = {2, 3, 4, 5, 6, 7, 8, 10, 12};
         for (int b : rates) {
             Exl3CpuColdDecodeTable& d = t[static_cast<size_t>(b)];
             d.bits2 = b;
@@ -310,7 +310,7 @@ static XE_EXL3_CPU_COLD_AVX2_TARGET void exl3_cpu_cold_projection_nblock_avx2_mu
     const uint16_t* __restrict__ svh,
     int K, int N, int nb,
     float* __restrict__ y_out_base) {
-    static_assert(Bits2 == 4 || Bits2 == 5 || Bits2 == 6 || Bits2 == 7 ||
+    static_assert(Bits2 == 2 || Bits2 == 3 || Bits2 == 4 || Bits2 == 5 || Bits2 == 6 || Bits2 == 7 ||
                   Bits2 == 8 || Bits2 == 10 || Bits2 == 12, "unsupported EXL3 bits2");
     constexpr int nwords = 4 * Bits2;
     constexpr int rpb = 2 * Bits2;
@@ -451,6 +451,8 @@ inline void exl3_cpu_cold_projection_nblock_multi(
 #if defined(XE_EXL3_CPU_COLD_HAS_AVX2_TARGET)
     if (isa == Exl3CpuColdIsa::Avx2) {
         switch (bits2) {
+            case 2:  exl3_cpu_cold_projection_nblock_avx2_multi<2>(x_rot_base, n_rows, w_pack, svh, K, N, nb, y_out_base); return;
+            case 3:  exl3_cpu_cold_projection_nblock_avx2_multi<3>(x_rot_base, n_rows, w_pack, svh, K, N, nb, y_out_base); return;
             case 4:  exl3_cpu_cold_projection_nblock_avx2_multi<4>(x_rot_base, n_rows, w_pack, svh, K, N, nb, y_out_base); return;
             case 5:  exl3_cpu_cold_projection_nblock_avx2_multi<5>(x_rot_base, n_rows, w_pack, svh, K, N, nb, y_out_base); return;
             case 6:  exl3_cpu_cold_projection_nblock_avx2_multi<6>(x_rot_base, n_rows, w_pack, svh, K, N, nb, y_out_base); return;
@@ -471,32 +473,6 @@ inline void exl3_cpu_cold_projection_nblock_multi(
     }
 }
 
-inline void exl3_cpu_cold_projection_nblock(
-    Exl3CpuColdIsa isa,
-    const float* x_rot,
-    const uint32_t* w_pack,
-    const uint16_t* svh,
-    int K, int N, int bits2, int nb,
-    float* y_out) {
-#if defined(XE_EXL3_CPU_COLD_HAS_AVX2_TARGET)
-    if (isa == Exl3CpuColdIsa::Avx2) {
-        switch (bits2) {
-            case 4:  exl3_cpu_cold_projection_nblock_avx2<4>(x_rot, w_pack, svh, K, N, nb, y_out); return;
-            case 5:  exl3_cpu_cold_projection_nblock_avx2<5>(x_rot, w_pack, svh, K, N, nb, y_out); return;
-            case 6:  exl3_cpu_cold_projection_nblock_avx2<6>(x_rot, w_pack, svh, K, N, nb, y_out); return;
-            case 7:  exl3_cpu_cold_projection_nblock_avx2<7>(x_rot, w_pack, svh, K, N, nb, y_out); return;
-            case 8:  exl3_cpu_cold_projection_nblock_avx2<8>(x_rot, w_pack, svh, K, N, nb, y_out); return;
-            case 10: exl3_cpu_cold_projection_nblock_avx2<10>(x_rot, w_pack, svh, K, N, nb, y_out); return;
-            case 12: exl3_cpu_cold_projection_nblock_avx2<12>(x_rot, w_pack, svh, K, N, nb, y_out); return;
-            default: break;
-        }
-    }
-#else
-    (void)isa;
-#endif
-    exl3_cpu_cold_projection_nblock_scalar(x_rot, w_pack, svh, K, N, bits2, nb, y_out);
-}
-
 // =========================================================================
 // Batch Task Descriptor
 // =========================================================================
@@ -504,7 +480,7 @@ inline void exl3_cpu_cold_projection_nblock(
 struct Exl3CpuColdTask {
     const uint8_t* slot = nullptr;   // base of one already-packed host expert slot
     std::array<size_t, 9> off{};     // byte offsets of [w1 w,suh,svh, w3 w,suh,svh, w2 w,suh,svh]
-    std::array<int, 3> bits2{};      // gate, up, down bits2 in {4,5,6,7,8,10,12}
+    std::array<int, 3> bits2{};      // gate, up, down bits2 in {2,3,4,5,6,7,8,10,12}
     int n_rows = 0;                  // token rows routed to this expert (1..16)
     int rows[kExl3CpuColdMaxRowsPerExpert] = {};
     float weights[kExl3CpuColdMaxRowsPerExpert] = {};

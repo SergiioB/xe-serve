@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "inkling2_model.hpp"
+#include "loader_common.hpp"
 #include "llama_inkling2_exl3_helpers.hpp"
 #include "json_mini.hpp"
 #include <algorithm>
@@ -22,17 +23,6 @@ constexpr int QSIDE_R_OFF = 3072;
 constexpr int QSIDE_G_OFF = 3072 + 384;
 constexpr int QSIDE_S_OFF = 3072 + 384 + 3072;
 
-void check_tensor(const TensorView& tv, const std::string& name,
-                  const std::string& dtype, const std::vector<int64_t>& shape) {
-    if (tv.dtype != dtype) {
-        throw std::runtime_error("Inkling2 dtype mismatch for " + name +
-                                 ": got " + tv.dtype + " expected " + dtype);
-    }
-    if (tv.shape != shape) {
-        throw std::runtime_error("Inkling2 shape mismatch for " + name);
-    }
-}
-
 void check_e4m3_no_nan(const TensorView& tv, const std::string& name) {
     for (size_t i = 0; i < tv.nbytes; ++i) {
         if ((tv.data[i] & 0x7Fu) == 0x7Fu) {
@@ -48,19 +38,6 @@ void check_e8m0_no_ff(const TensorView& tv, const std::string& name) {
             throw std::runtime_error("Fail-closed E8M0 overflow/NaN scale (" + std::to_string((unsigned)tv.data[i]) +
                                      ") in " + name + " at byte " + std::to_string(i));
         }
-    }
-}
-
-void h2d_chunked(L0Runtime& l0, void* dst_dev, const void* src_host, size_t nbytes) {
-    constexpr size_t kChunk = 32ULL << 20;
-    const uint8_t* sp = static_cast<const uint8_t*>(src_host);
-    uint8_t* dp = static_cast<uint8_t*>(dst_dev);
-    size_t off = 0;
-    while (off < nbytes) {
-        const size_t len = std::min(kChunk, nbytes - off);
-        l0.h2d(dp + off, sp + off, len);
-        l0.sync();
-        off += len;
     }
 }
 
@@ -437,9 +414,6 @@ void Inkling2Engine::load_kernels(const std::string& kernel_dir) {
     k_pair_rms_norm_      = l0_.get_kernel(mod_, "ink2_pair_rms_norm");
     k_blend_rms_norm_     = l0_.get_kernel(mod_, "ink2_blend_rms_norm");
     k_bf16_gemv_bf16_     = l0_.get_kernel(mod_, "ink2_bf16_gemv_bf16");
-    k_bf16_gemv_f32_      = l0_.get_kernel(mod_, "ink2_bf16_gemv_f32");
-    k_ctrl_down_bf16_     = l0_.get_kernel(mod_, "ink2_ctrl_down_bf16");
-    k_ctrl_up_f32_        = l0_.get_kernel(mod_, "ink2_ctrl_up_f32");
     k_nvfp4_w2_expert_    = l0_.get_kernel(mod_, "ink2_nvfp4_moe_w2_expert");
     k_moe_reduce_sconv_   = l0_.get_kernel(mod_, "ink2_moe_reduce_sconv");
     k_prologue_all_       = l0_.get_kernel(mod_, "ink2_attn_prologue_all");
@@ -454,7 +428,6 @@ void Inkling2Engine::load_kernels(const std::string& kernel_dir) {
     k_argmax_final_  = l0_.get_kernel(mod_, "ink2_argmax_final");
     k_ctrl_up_lane_  = l0_.get_kernel(mod_, "ink2_ctrl_up_lane");
     k_wo_xmx_k4_     = l0_.get_kernel(mod_, "ink2_bf16_xmx_bf16_32_k4");
-    k_sconv_attn_res_m1_  = l0_.get_kernel(mod_, "ink2_sconv_attn_res_m1");
     k_moe_red_sconv_ar_m1_= l0_.get_kernel(mod_, "ink2_moe_reduce_sconv_attnres_m1");
     k_msg_pair_rms_       = l0_.get_kernel(mod_, "ink2_msg_pair_rms");
     k_moe_group_routes_   = l0_.get_kernel(mod_, "ink2_moe_group_routes");
@@ -514,14 +487,10 @@ void Inkling2Engine::load_kernels(const std::string& kernel_dir) {
             k_attn_res_128_            = l0_.get_kernel(mod_dec128_, "ink2_attn_res");
             k_pair_rms_norm_128_       = l0_.get_kernel(mod_dec128_, "ink2_pair_rms_norm");
             k_blend_rms_norm_128_      = l0_.get_kernel(mod_dec128_, "ink2_blend_rms_norm");
-            k_bf16_gemv_f32_128_       = l0_.get_kernel(mod_dec128_, "ink2_bf16_gemv_f32");
-            k_ctrl_down_bf16_128_      = l0_.get_kernel(mod_dec128_, "ink2_ctrl_down_bf16");
-            k_ctrl_up_f32_128_         = l0_.get_kernel(mod_dec128_, "ink2_ctrl_up_f32");
             k_nvfp4_w2_expert_128_     = l0_.get_kernel(mod_dec128_, "ink2_nvfp4_moe_w2_expert");
             k_moe_reduce_sconv_128_    = l0_.get_kernel(mod_dec128_, "ink2_moe_reduce_sconv");
             k_prologue_all_128_        = l0_.get_kernel(mod_dec128_, "ink2_attn_prologue_all");
             k_attn_local_1pass_128_    = l0_.get_kernel(mod_dec128_, "ink2_rel_attn_local_1pass");
-            k_sconv_attn_res_m1_128_   = l0_.get_kernel(mod_dec128_, "ink2_sconv_attn_res_m1");
             k_moe_red_sconv_ar_m1_128_ = l0_.get_kernel(mod_dec128_, "ink2_moe_reduce_sconv_attnres_m1");
             k_msg_pair_rms_128_        = l0_.get_kernel(mod_dec128_, "ink2_msg_pair_rms");
             k_router_topk_128_         = l0_.get_kernel(mod_dec128_, "ink2_router_topk");

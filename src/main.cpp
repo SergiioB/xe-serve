@@ -83,6 +83,7 @@
 #include "muse_batch.hpp"
 #include "muse_glimmer_vision.hpp"
 #include "minicpmo55_model.hpp"
+#include "minicpmo55_realtime.hpp"
 #include "glm5_spec.hpp"
 #include "lineage_parking.hpp"
 #include "lineage_prefix_cache.hpp"
@@ -1575,7 +1576,7 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
         for (int i = 0; i < chunk; ++i) positions_buf[(size_t)i] = pos + i;
         engine.forward_batch(&prompt[(size_t)pos], positions_buf.data(), chunk, is_last ? prefill_out.data() : nullptr, is_last,
                              (is_last && do_sample) ? logits_host.data() : nullptr);
-        drafter.ingest_context(pos, chunk, 0);
+        drafter.ingest_prompt(pos, chunk, 0, n_prompt, nh_pc ? system_prefix_tokens : 0);
         if (is_last) {
             if (zw_unfiltered) {
                 first_tok = xe2::zero_wait_gumbel_host(logits_host.data(), vocab_size, sp.temperature, zw_key,
@@ -1657,11 +1658,11 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
         const int k_cap = xe2::nemotron_h_dflash_round_k(k_max, max_tokens, (int)gen.size(), engine.max_seq_, pos);
         const bool bo_blocked = (k_cap > 0 && spec_backoff.blocked());
-        const int k = bo_blocked ? 0 : spec_backoff.choose_k(k_cap);
+        int k = bo_blocked ? 0 : spec_backoff.choose_k(k_cap);
         if (bo_blocked) spec_backoff.tick();
         if (k > 0) {
             const auto td = now();
-            drafter.propose(cur_tok, pos, k, drafts.data());
+            k = drafter.propose(cur_tok, pos, k, drafts.data());
             draft_ms += ms_since(td);
         }
         const auto tv = now();
@@ -4138,7 +4139,7 @@ struct Qwen4FrameIngestRuntime {
             [this, enc](const xe2::FrameIngestJobSpec& spec, xe2::SpatialIngestResult& out, std::string& err) -> bool {
                 if (spec.is_raw) {
                     return spatial_cache.ingest_raw_frame(
-                        *enc, spec.session_id, spec.payload.data(), spec.width, spec.height,
+                        *enc, spec.session_id, spec.payload.data(), spec.payload.size(), spec.width, spec.height,
                         spec.stride_bytes, spec.fmt, spec.force_full, spec.sparse_delta, out, err);
                 }
                 auto emb = std::make_shared<std::vector<uint16_t>>();
@@ -4449,35 +4450,41 @@ public:
 
         bool enqueue_token(int tid) {
             if (cancelled.load(std::memory_order_relaxed) || xe2::serve_stop_requested()) return false;
-            std::lock_guard<std::mutex> lk(q_mu);
-            if (cancelled.load(std::memory_order_relaxed)) return false;
-            if (!guard_stop.empty()) return false;
-            // RFC #167 loop guards. Both only cut degenerate streams and free the slot:
-            // - a n-gram block (2..8 tokens) repeated 8 times in a row -> "repetition"
-            // - the wall-clock budget from admission to the last token -> "timeout"
-            const auto gs = session_guard.observe_token(tid);
-            if (gs != xe2::core::XeGuardStop::None) {
-                guard_stop = xe2::core::xe_guard_stop_reason(gs);
-                return false;
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                if (cancelled.load(std::memory_order_relaxed)) return false;
+                if (!guard_stop.empty()) return false;
+                // RFC #167 loop guards. Both only cut degenerate streams and free the slot:
+                // - a n-gram block (2..8 tokens) repeated 8 times in a row -> "repetition"
+                // - the wall-clock budget from admission to the last token -> "timeout"
+                const auto gs = session_guard.observe_token(tid);
+                if (gs != xe2::core::XeGuardStop::None) {
+                    guard_stop = xe2::core::xe_guard_stop_reason(gs);
+                    return false;
+                }
+                auto& item = tok_queue.emplace_back();
+                streamed_token = true;
+                item.id = tid;
+                if (const auto* report = sampler.logprobs(req.sampling)) item.logprobs = *report;
             }
-            auto& item = tok_queue.emplace_back();
-            streamed_token = true;
-            item.id = tid;
-            if (const auto* report = sampler.logprobs(req.sampling)) item.logprobs = *report;
             q_cv.notify_one();
             return true;
         }
         void finish_with_stats(const GenerateStats& st) {
-            std::lock_guard<std::mutex> lk(q_mu);
-            final_stats = st;
-            has_stats = true;
-            stream_closed = true;
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                final_stats = st;
+                has_stats = true;
+                stream_closed = true;
+            }
             q_cv.notify_one();
         }
         void finish_with_error(std::exception_ptr ep) {
-            std::lock_guard<std::mutex> lk(q_mu);
-            err = ep;
-            stream_closed = true;
+            {
+                std::lock_guard<std::mutex> lk(q_mu);
+                err = ep;
+                stream_closed = true;
+            }
             q_cv.notify_one();
         }
 
@@ -5937,6 +5944,7 @@ private:
                                                   engine_.max_seq_, j->cur_pos, 0);
         };
 
+        std::vector<int> mtp_tok_buf(std::max(prefill_chunk_, 16));
         while (true) {
             queue_stats_->set_free_slots(free_slots.size());
             std::vector<std::string> deferred_log; // --log-requests lines produced while mu_ is held
@@ -6313,7 +6321,6 @@ private:
             if (active.size() > 1) restore_mtp_after_batch = true;
             bool has_decoding = false, has_prefilling = false;
             for (auto& j : active) (j->prefilling ? has_prefilling : has_decoding) = true;
-            std::vector<int> mtp_tok_buf(std::max(prefill_chunk_, 16));
             const bool run_prefill = interleave_.prefill_now(has_prefilling, has_decoding);
             if (run_prefill) interleave_.on_prefill(has_decoding);
 
@@ -10790,7 +10797,8 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
                                     const xe2::MuseGlimmerVisionContext* vision = nullptr,
                                     const std::vector<int>* vision_cache_key = nullptr,
                                     MuseParkingLot* parking = nullptr,
-                                    int assistant_id = -1) {
+                                    int assistant_id = -1,
+                                    xe2::XeRamNgramPool* ngram_pool = nullptr) {
     SessionIO io = with_session_guard(io_in, sp, std::chrono::steady_clock::now());
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab = pipe.config().vocab_size;
@@ -10974,6 +10982,7 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         std::optional<xe2::MuseSpecPolicy> policy;
         if (xe2::MuseSpecPolicy::env_enabled()) {
             policy.emplace(spec_k_max);
+            if (ngram_pool && ngram_pool->enabled()) policy->set_ram_pool(ngram_pool);
             policy->observe(prompt.data(), prompt.size());
             policy->observe(tok);
         }
@@ -11006,6 +11015,10 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
             }
             pos = (int)kv_tokens.size();
             tok = gen.back();
+        }
+        if (policy && ngram_pool && ngram_pool->enabled() && !io.should_abort()) {
+            const auto& hist = policy->history_tokens();
+            if (hist.size() >= 5) ngram_pool->ingest_document(hist.data(), hist.size());
         }
     } else {
         std::vector<xe2::MuseGlimmerTopKRow> tk_rows;
@@ -11496,8 +11509,8 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
         //   XE_DSV41_SUFFIX_HYBRID (default 1): suffix index over the prompt and the committed stream.
         //   XE_DSV41_SOLOSPEC_EXT (default 1): echo memory learned from every verify row + the Jacobi carry, used for a
         //   long exact match, tail extension after a fully confident DSpark proposal and recycling after an early stop.
-        const bool use_suffix_hybrid = xe2::ds_env_switch("XE_DSV41_SUFFIX_HYBRID", std::getenv("XE_DSV41_SUFFIX_HYBRID"), true);
-        const bool use_solo_ext = xe2::ds_env_switch("XE_DSV41_SOLOSPEC_EXT", std::getenv("XE_DSV41_SOLOSPEC_EXT"), true);
+        const bool use_suffix_hybrid = xe2::env_01("XE_DSV41_SUFFIX_HYBRID", true);
+        const bool use_solo_ext = xe2::env_01("XE_DSV41_SOLOSPEC_EXT", true);
         xe2::SuffixDrafter suffix_drafter(3, 6);
         std::unique_ptr<xe2::DsEchoMemory> echo;
         if (use_suffix_hybrid) {
@@ -11802,10 +11815,12 @@ static void print_usage() {
         "           [--loop [DIR] [--loop-depth 2|3]] (experimental third-party Looped-Qwen4 add-on: layers 12-27 run 2-3x/tok;\n"
         "                                             T=3 ~half tok/s & +16.5 KiB VRAM/tok; install: xe-serve addon install loop)\n"
         "           [--vision <file_or_dir> | --no-vision] [--vision-residency auto|vram|ram] [--image <path>] [--base-metadata <dir>]\n"
+        "           [--minicpm-realtime [--minicpm-voice <voice.safetensors>]]\n"
+        "           [--minicpm-asr <cohere-nano-dir> --minicpm-vad <vad.safetensors>]\n"
         "           [--kernels <dir>] [--device 0] [--pp N|auto [--pp-split a[,b..]] [--devices csv|all|auto]] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
-        "           [--kv-quant bf16|int8|int4|manifold_2b|manifold_s4d2b|manifold_3b|manifold_4b|manifold_5b|k8v4] (full-attention KV cache, default bf16.\n"
+        "           [--kv-quant bf16|int8|int4|manifold_2b|manifold_s4d2b|manifold_3b|manifold_4b|manifold_4b_s4d2b|manifold_5b|k8v4] (full-attention KV cache, default bf16.\n"
         "                                       Qwen4 MoE: all modes, auto int8 with --moe-cache-slots at --max-seq >= 32768;\n"
-        "                                       int8 ~2.0x, k8v4 ~2.6x, manifold_5b ~3.1x, int4 ~3.6x, manifold_4b ~3.9x, manifold_3b ~5.1x, manifold_s4d2b/2b ~7.5x.\n"
+        "                                       int8 ~2.0x, k8v4 ~2.6x, manifold_5b ~3.1x, int4 ~3.6x, manifold_4b ~3.9x, manifold_4b_s4d2b/manifold_3b ~5.1x, manifold_s4d2b/2b ~7.5x.\n"
         "                                       k8v4 (alias asym): K=int8 / V=manifold_4b, 1M context on one 32 GB card.\n"
         "                                       --max-concurrent 1 and no vision only.\n"
         "                                       Qwen3.5/3.8 hybrid: bf16|int8; Llama/Qwen dense: bf16|int8)\n"
@@ -11913,6 +11928,9 @@ static void print_usage() {
         "  --ngram-residency auto|ram|nvme|mmap  Qwen4 MoE only: PLE table residency policy (default auto: RAM when table + 4 GiB margin +\n"
         "                                MoE reserve fit in MemAvailable, else NVMe; invalid values fail closed). Env: XE_NGRAM_RESIDENCY.\n"
         "  --ngram-cache-mb N            Qwen4 MoE only: NVMe PLE row-cache budget in MiB (16..16384, default 256). Env: XE_NGRAM_CACHE_MB.\n"
+        "  --ngram-ram-mb N              Host-RAM shared suffix/n-gram pool budget in MiB for speculative copy & tree branch fusion (0..16384,\n"
+        "                                default 256; 0 disables). Optional file persistence via XE_RAM_NGRAM_PERSIST=<path>.\n"
+        "  --ngram-seed-dir DIR          Pre-seed the host-RAM suffix/n-gram pool from source/text files under DIR (repeatable).\n"
         "  --prefix-cache-nvme-dir DIR   Opt-in Tier-3 NVMe prefix directory. Qwen4 uses XEP3 v1; Gemma-4, Llama/Qwen3, Inkling-2, and Muse\n"
         "                                Glimmer TP=2 multi-slot use XEB1 host-snapshot files (O_DIRECT with buffered fallback, CRC32C\n"
         "                                fail-closed reload). Completed RAM snapshots are checkpointed after a short idle window and stay hot\n"
@@ -12513,6 +12531,9 @@ static int run_main(int argc, char** original_argv) {
     std::string frame_socket_path; // --frame-socket <path>: optional AF_UNIX XEF1 binary frame ingest socket
     std::vector<std::string> cli_image_paths; // --image <path> for CLI multimodal chat
     std::string base_metadata_dir;            // --base-metadata <dir> (base metadata overlay for W4 bundles e.g. MiniCPM-o 5.5)
+    bool minicpm_realtime = false;
+    std::string minicpm_voice;
+    std::string minicpm_asr, minicpm_vad;
     std::string verify_vision_png;
     std::string verify_vision_ref;
     std::string dflash_vocab_map; // Qwen4 DFlash-2 compact draft head: raw int32 path, "auto", or "" (sidecar)
@@ -12521,6 +12542,8 @@ static int run_main(int argc, char** original_argv) {
     bool dflash_int4 = false; // --dflash-int4 / XE_MUSE_DFLASH_INT4=1 (RTN INT4 gs=256 for BF16 Muse drafters)
     std::string swarm_row_alloc_arg;  // --swarm-row-alloc uniform|dp; empty = environment/default
     std::string ngram_table_path;
+    int ngram_ram_mb = 256;
+    std::vector<std::string> ngram_seed_dirs;
     int mtp_k = 0;
     bool mtp_k_set = false;           // --mtp-k was given (glm5_next: 0 turns the draft block off)
     std::string mtp_weights_arg;      // --mtp-weights <dir>
@@ -12735,6 +12758,16 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--served-model-name") served_model_name = next_val(a, i);
         else if (a == "--model") model_dir = next_val(a, i);
         else if (a == "--base-metadata") base_metadata_dir = next_val(a, i);
+        else if (a == "--minicpm-realtime") minicpm_realtime = true;
+        else if (a == "--minicpm-asr" || a == "--minicpm-vad") {
+            std::string& path = a == "--minicpm-asr" ? minicpm_asr : minicpm_vad;
+            path = next_val(a, i);
+            if (path.empty()) throw std::runtime_error(a + " requires a nonempty path");
+        }
+        else if (a == "--minicpm-voice") {
+            minicpm_voice = next_val(a, i);
+            if (minicpm_voice.empty()) throw std::runtime_error("--minicpm-voice requires a prepared voice file");
+        }
         else if (a == "--kernels") { kernel_dir = next_val(a, i); explicit_kernels = true; }
         else if (a == "--device") { device_idx = parse_int(a, next_val(a, i)); device_set = true; }
         else if (a == "--tp") tp_size = parse_int(a, next_val(a, i));
@@ -12854,6 +12887,13 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--ngram-table") ngram_table_path = next_val(a, i);
         else if (a == "--ngram-residency") setenv("XE_NGRAM_RESIDENCY", next_val(a, i).c_str(), 1);
         else if (a == "--ngram-cache-mb") setenv("XE_NGRAM_CACHE_MB", next_val(a, i).c_str(), 1);
+        else if (a == "--ngram-ram-mb") {
+            ngram_ram_mb = parse_int(a, next_val(a, i));
+            if (ngram_ram_mb < 0 || ngram_ram_mb > 16384) {
+                throw std::runtime_error("--ngram-ram-mb must be 0..16384");
+            }
+        }
+        else if (a == "--ngram-seed-dir") ngram_seed_dirs.push_back(next_val(a, i));
         else if (a == "--mtp-k") { mtp_k = parse_int(a, next_val(a, i)); mtp_k_set = true; }
         else if (a == "--solospec") solospec_flag = true;
         else if (a == "--solospec-k") { solospec_k = parse_int(a, next_val(a, i)); solospec_k_set = true; }
@@ -13369,6 +13409,18 @@ static int run_main(int argc, char** original_argv) {
     const bool muse_glimmer_type = (model_type == "muse_glimmer" || model_type == "muse_glimmer_text");
     const bool hy41_type = (model_type == "hy_v4_flash");
     const bool minicpmo_type = (model_type == "minicpmo");
+    if (minicpm_realtime || !minicpm_voice.empty() || !minicpm_asr.empty() || !minicpm_vad.empty()) {
+        if (!minicpmo_type || !serve_mode || repl_mode || !minicpm_realtime)
+            throw std::runtime_error("MiniCPM realtime options require serve --minicpm-realtime and a minicpmo checkpoint");
+#if !defined(XE_SERVE_REALTIME)
+        throw std::runtime_error("Rebuild with -DXE_SERVE_REALTIME=ON to use --minicpm-realtime");
+#endif
+        if (!minicpm_voice.empty() && !fs::is_regular_file(minicpm_voice))
+            throw std::runtime_error("--minicpm-voice requires a prepared safetensors file");
+        if (minicpm_asr.empty() != minicpm_vad.empty() || (!minicpm_asr.empty() &&
+            (!fs::is_directory(minicpm_asr) || !fs::is_regular_file(minicpm_vad))))
+            throw std::runtime_error("Provide --minicpm-asr <checkpoint directory> and --minicpm-vad <prepared VAD file> together");
+    }
     if (!base_metadata_dir.empty()) {
         if (!minicpmo_type) {
             throw std::runtime_error("Fail-closed: --base-metadata is only supported on minicpmo checkpoints (got model_type=" + model_type + ")");
@@ -13882,7 +13934,11 @@ static int run_main(int argc, char** original_argv) {
         return 1;
     }
     if (model_type != "qwen3_5" && model_type != "qwen3_5_text" && !nemochonk_type && !dflash2_dir.empty()) {
-        std::fprintf(stderr, "Error: --dflash2 is supported on Qwen3.5/Qwen3.8 hybrid models and NemoChonk Nano EXL3 (got model_type=%s)\n", model_type.c_str());
+        if (muse_glimmer_type) {
+            std::fprintf(stderr, "Error: Muse Glimmer enables its DFlash-2 assistant with --dflash [assistant-dir], not --dflash2\n");
+        } else {
+            std::fprintf(stderr, "Error: --dflash2 is supported on Qwen3.5/Qwen3.8 hybrid models and NemoChonk Nano EXL3 (got model_type=%s)\n", model_type.c_str());
+        }
         return 1;
     }
     if (want_loop) {
@@ -14996,8 +15052,11 @@ static int run_main(int argc, char** original_argv) {
         mopt.max_seq = max_seq;
         if (prefill_chunk > 0) mopt.prefill_chunk = prefill_chunk;
         mopt.load_vision = !no_vision;
-        mopt.load_audio = xe2::env_flag_on("XE_MCPO_AUDIO");
-        mopt.load_talker = xe2::env_flag_on("XE_MCPO_TALKER");
+        mopt.load_audio = minicpm_realtime || xe2::env_flag_on("XE_MCPO_AUDIO");
+        mopt.load_talker = !minicpm_voice.empty() || xe2::env_flag_on("XE_MCPO_TALKER");
+        mopt.voice_file = minicpm_voice;
+        mopt.asr_dir = minicpm_asr;
+        mopt.vad_file = minicpm_vad;
         xe2::MiniCPMO55Engine engine(mopt);
         if (!cli_image_paths.empty() && !engine.has_vision()) {
             throw std::runtime_error("Fail-closed: --image on MiniCPM-o 5.5 requires vision weights (remove --no-vision)");
@@ -15017,6 +15076,10 @@ static int run_main(int argc, char** original_argv) {
             hc.drafter = "none";
             hc.prefix_cache = prefix_cache_enabled;
             hc.vision = engine.has_vision();
+#if defined(XE_SERVE_REALTIME)
+            if (minicpm_realtime)
+                xe2::configure_minicpmo55_realtime(hc, engine, tok, [&mcpo_pc] { mcpo_pc.clear_live(); });
+#endif
             if (engine.has_vision()) {
                 hc.vision_vram_mib = (int)std::lround((double)engine.vision()->vram_bytes() / (1024.0 * 1024.0));
                 const auto vcfg = engine.config().vision;
@@ -15467,6 +15530,40 @@ static int run_main(int argc, char** original_argv) {
                     return vp->probe_image(b, n, gh, gw, nt, e);
                 };
             }
+            xe2::XeRamNgramPool ngram_pool(eff_dflash_k > 0 ? ((size_t)ngram_ram_mb << 20) : 0ULL);
+            const std::string ngram_persist_path = xe2::env_string("XE_RAM_NGRAM_PERSIST");
+            uint64_t ngram_fp = 1469598103934665603ULL ^ (uint64_t)pipe.config().vocab_size;
+            for (unsigned char c : model_dir) { ngram_fp ^= c; ngram_fp *= 1099511628211ULL; }
+            if (ngram_pool.enabled()) {
+                bool loaded_persist = false;
+                if (!ngram_persist_path.empty()) {
+                    loaded_persist = ngram_pool.load_file(ngram_persist_path, ngram_fp);
+                }
+                size_t tot_files = 0, tot_toks = 0;
+                for (const auto& sdir : ngram_seed_dirs) {
+                    auto sr = ngram_pool.seed_directory(sdir, [&tok](const std::string& s) {
+                        return tok.encode(s, false, false);
+                    });
+                    tot_files += sr.files_seeded;
+                    tot_toks += sr.tokens_seeded;
+                }
+                if (loaded_persist || tot_files > 0) {
+                    std::printf("[ngram-ram] pool=%d MiB (%s, seeded %zu files / %zu tokens, stored=%zu tokens)\n",
+                                ngram_ram_mb, loaded_persist ? "restored persist" : "fresh",
+                                tot_files, tot_toks, ngram_pool.token_count());
+                }
+            }
+            struct NgramPersistGuard {
+                const xe2::XeRamNgramPool* pool;
+                std::string path;
+                uint64_t fp;
+                ~NgramPersistGuard() {
+                    if (pool && pool->enabled() && !path.empty() && pool->token_count() > 0) {
+                        (void)pool->save_file(path, fp);
+                    }
+                }
+            } ngram_persist_guard{&ngram_pool, ngram_persist_path, ngram_fp};
+
             if (muse_batch_mode) {
                 const bool zc_on = pipe.kv_zc_enabled();
                 hc.max_concurrent = max_concurrent;
@@ -15503,6 +15600,7 @@ static int run_main(int argc, char** original_argv) {
                 const bool park_en = pipe.tp2() && !zc_on &&
                     !(std::getenv("XE_MG_NO_RAM_PARK") && std::strcmp(std::getenv("XE_MG_NO_RAM_PARK"), "1") == 0);
                 xe2::muse_batch::RamBatchConfig ram_cfg;
+                if (ngram_pool.enabled()) ram_cfg.ngram_pool = &ngram_pool;
                 if (pipe.tp2() && !zc_on) {
                     ram_cfg.ram_cache = &ram_cache;
                     ram_cfg.enable_parking = park_en;
@@ -15625,7 +15723,8 @@ static int run_main(int argc, char** original_argv) {
                                          req.system_prefix_tokens, mg_think_open,
                                          has_vis ? &req_vctx : nullptr,
                                          keyed ? &req_cache_key : nullptr, mg_lot.enabled() ? &mg_lot : nullptr,
-                                         tok.token_to_id("assistant"));
+                                         tok.token_to_id("assistant"),
+                                         ngram_pool.enabled() ? &ngram_pool : nullptr);
                 return st;
             });
         }

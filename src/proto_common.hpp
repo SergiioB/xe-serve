@@ -15,6 +15,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include "host_util.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -47,8 +48,6 @@ struct UsageCounts {
 };
 
 // ---- JsonVal builders ------------------------------------------------------------------------
-
-inline JsonVal jv_null() { return JsonVal{}; }
 
 inline JsonVal jv_str(const std::string& s) {
     JsonVal v;
@@ -101,14 +100,7 @@ inline std::string jget_str(const JsonVal& o, const char* key, const std::string
 // ---- misc ------------------------------------------------------------------------------------
 
 // FNV-1a 64-bit: a stable, dependency-free digest for deterministic placeholder signatures.
-inline uint64_t fnv1a64(const std::string& s) {
-    uint64_t h = 1469598103934665603ULL;
-    for (unsigned char c : s) {
-        h ^= c;
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
+inline uint64_t fnv1a64(const std::string& s) noexcept { return xe2::fnv1a64(s.data(), s.size()); }
 
 inline std::string hex64(uint64_t v) {
     char buf[24];
@@ -238,12 +230,16 @@ inline bool parse_duration_seconds(const std::string& raw, double& out_seconds, 
         out_seconds = 0.0;
         return true;
     }
+    // Largest duration whose millisecond representation still fits in int64_t (idle-exit timers compute
+    // seconds * 1000 and cast to long long). Rejecting anything above this also rejects +inf from segment overflow.
+    constexpr double kMaxDurationSeconds = 9.0e15;
     // Plain numeric seconds (integer or decimal)
     {
         char* endp = nullptr;
         double v = std::strtod(s.c_str(), &endp);
         if (endp == s.c_str() + s.size()) {
             if (!std::isfinite(v) || v < 0.0) { err = "duration must be >= 0"; return false; }
+            if (v > kMaxDurationSeconds) { err = "duration is too large"; return false; }
             out_seconds = v;
             return true;
         }
@@ -274,6 +270,10 @@ inline bool parse_duration_seconds(const std::string& raw, double& out_seconds, 
         else if (unit == 'd') total += val * 86400.0;
         else {
             err = "unknown duration unit '" + std::string(1, unit) + "' in '" + raw + "' (use s, m, h, or d)";
+            return false;
+        }
+        if (!std::isfinite(total) || total > kMaxDurationSeconds) {
+            err = "duration is too large";
             return false;
         }
     }

@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -133,15 +134,6 @@ inline int muse_glimmer_reasoning_strength(const ChatTemplateOptions& opt) {
     return 512;
 }
 
-inline const char* muse_glimmer_reasoning_tier_name(const ChatTemplateOptions& opt) {
-    if (!opt.enable_thinking || opt.effort == ThinkEffort::Off) return "low";
-    if (!opt.effort_explicit) return "xhigh";
-    if (opt.effort == ThinkEffort::Low) return "low";
-    if (opt.effort == ThinkEffort::High && opt.is_medium_effort) return "medium";
-    if (opt.effort == ThinkEffort::High) return "high";
-    return "xhigh";
-}
-
 class Tokenizer {
     // One piece of a rendered chat prompt. `scaffold` text is template-owned and may contain
     // control tokens; request text (message content / reasoning) is encoded with special tokens
@@ -259,6 +251,8 @@ public:
                                                  const ChatTemplateOptions& opt) const;
     std::string decode(const std::vector<int32_t>& ids, bool skip_special = true) const;
     std::string decode_token_raw(int32_t id, bool skip_special = false) const;
+    // Zero-allocation O(1) view into the pre-decoded token byte arena (valid for the Tokenizer lifetime).
+    std::string_view decode_token_bytes_view(int32_t id, bool skip_special = false) const;
     bool is_special_token(int32_t id) const;
     int32_t token_to_id(const std::string& tok) const;
 
@@ -379,6 +373,13 @@ private:
     // GPT-2 ByteLevel tables
     std::array<std::string, 256> byte_to_utf8_;
     std::unordered_map<uint32_t, uint8_t> cp_to_byte_;
+    std::array<int16_t, 512> cp_to_byte_lut_{}; // direct O(1) LUT for all GPT-2 byte-level codepoints (0..323)
+
+    // Pre-decoded flat byte arena populated once at load() for O(1) zero-alloc token decoding & StreamDecoder.
+    std::vector<uint8_t> is_special_vec_;
+    std::vector<uint8_t> is_valid_utf8_vec_;
+    std::string decoded_arena_;
+    std::vector<uint32_t> decoded_offsets_;
 
     // Tekken v15 (tiktoken rank-based BPE) tables
     int32_t tekken_num_special_ = 0;
@@ -390,6 +391,7 @@ private:
 
     bool load_tekken(const std::string& path);
     void init_byte_level_tables();
+    void build_decode_cache();
     void run_bpe_nodes(BpeWorkspace& ws, std::vector<int32_t>& out) const;
     void bpe_encode_piece(std::string_view piece, BpeWorkspace& ws, std::vector<int32_t>& out) const;
     void bpe_encode_bytelevel_piece(std::string_view raw_piece, BpeWorkspace& ws, std::vector<int32_t>& out) const;
