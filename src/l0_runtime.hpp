@@ -180,6 +180,7 @@ public:
     bool                                        use_copy_queue_fences_ = false;
 
     std::vector<ze_module_handle_t> modules_;
+    std::unordered_map<ze_module_handle_t, std::string> module_stems_;
     std::unordered_map<std::string, ze_kernel_handle_t> kernels_;
     std::vector<ze_kernel_handle_t> cloned_kernels_;
     std::unordered_map<ze_kernel_handle_t, std::string> kernel_names_;
@@ -187,10 +188,14 @@ public:
         uint32_t spill_mem_size = 0;
         uint32_t private_mem_size = 0;
         uint32_t max_subgroup_size = 0;
+        uint32_t baseline_limit_bytes = 0;
+        bool baseline_allowed = false;
+        std::string module_stem;
     };
     std::unordered_map<ze_kernel_handle_t, KernelMemoryProps> kernel_mem_props_;
     size_t spilling_kernel_count_ = 0;
     bool allow_kernel_spills_ = false;
+    bool known_spill_baseline_reported_ = false;
     std::unordered_map<void*, size_t> device_allocs_;
     std::unordered_map<void*, size_t> host_allocs_;
     ZexImportExtPtrFn  zex_import_ext_ptr_  = nullptr;
@@ -708,7 +713,8 @@ private:
         ze_check(r, what.c_str());
         throw std::runtime_error(what);
     }
-    void register_kernel_props(ze_kernel_handle_t k, const std::string& name, bool optional_kernel);
+    void register_kernel_props(ze_kernel_handle_t k, ze_module_handle_t mod, const std::string& name,
+                               bool optional_kernel);
     void validate_kernel_dispatch(ze_kernel_handle_t k) const;
     void* alloc_device_impl(size_t bytes, size_t align, bool uncompressed);
     void* alloc_host_impl(size_t bytes, size_t align, uint32_t flags);

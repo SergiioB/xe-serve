@@ -740,6 +740,7 @@ ze_module_handle_t L0Runtime::load_module(const std::string& kernel_dir, const s
         if (test.good()) {
             try {
                 ze_module_handle_t mod = load_zebin(aot);
+                module_stems_[mod] = stem;
                 if (l0_debug) std::fprintf(stderr, "[L0] loaded native module %s\n", aot.c_str());
                 return mod;
             } catch (const std::exception& e) {
@@ -775,6 +776,7 @@ ze_module_handle_t L0Runtime::load_module(const std::string& kernel_dir, const s
             }
             const std::string spv_flags = l0_resolve_spirv_build_flags(stem, jit_build_flags);
             ze_module_handle_t mod = load_spirv(spv, spv_flags);
+            module_stems_[mod] = stem;
             if (l0_debug) std::fprintf(stderr, "[L0] loaded SPIR-V module %s\n", spv.c_str());
             return mod;
         }
@@ -801,7 +803,8 @@ void L0Runtime::check_vram_budget(size_t extra_bytes, const char* what) const {
     }
 }
 
-void L0Runtime::register_kernel_props(ze_kernel_handle_t k, const std::string& name, bool optional_kernel) {
+void L0Runtime::register_kernel_props(ze_kernel_handle_t k, ze_module_handle_t mod, const std::string& name,
+                                      bool optional_kernel) {
     ze_kernel_properties_t zprops{};
     zprops.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
     ze_result_t zr = zeKernelGetProperties(k, &zprops);
@@ -809,29 +812,63 @@ void L0Runtime::register_kernel_props(ze_kernel_handle_t k, const std::string& n
         zeKernelDestroy(k);
         ze_check(zr, ("zeKernelGetProperties(" + name + ")").c_str());
     }
-    KernelMemoryProps props{zprops.spillMemSize, zprops.privateMemSize, zprops.maxSubgroupSize};
+    std::string module_stem;
+    if (const auto mi = module_stems_.find(mod); mi != module_stems_.end()) module_stem = mi->second;
+    const uint32_t baseline_limit = kernel_spill_known_baseline_limit(arch_tag_, module_stem, name);
+    const bool baseline_allowed =
+        !allow_kernel_spills_ &&
+        kernel_spill_matches_known_baseline(arch_tag_, module_stem, name, zprops.spillMemSize);
+    KernelMemoryProps props;
+    props.spill_mem_size = zprops.spillMemSize;
+    props.private_mem_size = zprops.privateMemSize;
+    props.max_subgroup_size = zprops.maxSubgroupSize;
+    props.baseline_limit_bytes = baseline_limit;
+    props.baseline_allowed = baseline_allowed;
+    props.module_stem = module_stem;
     kernel_mem_props_[k] = props;
 
-    const KernelSpillCreateAction action = kernel_spill_create_action(props.spill_mem_size, optional_kernel,
-                                                                      allow_kernel_spills_);
+    const KernelSpillCreateAction action = kernel_spill_create_action(
+        props.spill_mem_size, optional_kernel, allow_kernel_spills_, baseline_allowed);
     if (props.spill_mem_size != 0) {
-        const char* policy = allow_kernel_spills_ ? "allowed by XE_ALLOW_KERNEL_SPILLS=1"
-                             : action == KernelSpillCreateAction::FailAtCreate ? "failing closed now"
-                             : "optional probe; failing closed before first dispatch";
-        std::fprintf(stderr,
-                     "[L0] kernel %s: spillMemSize=%u privateMemSize=%u maxSubgroupSize=%u "
-                     "(zero-spill contract violated; %s)\n",
-                     name.c_str(), props.spill_mem_size, props.private_mem_size, props.max_subgroup_size, policy);
-        if (action == KernelSpillCreateAction::FailAtCreate) {
-            char buf[512];
-            std::snprintf(buf, sizeof(buf),
-                          "zero-spill kernel contract violated for required kernel %s: spillMemSize=%u "
-                          "privateMemSize=%u maxSubgroupSize=%u (set XE_ALLOW_KERNEL_SPILLS=1 only for diagnostics)",
-                          name.c_str(), props.spill_mem_size, props.private_mem_size, props.max_subgroup_size);
-            zeKernelDestroy(k);
-            throw std::runtime_error(buf);
+        if (baseline_allowed) {
+            if (!known_spill_baseline_reported_) {
+                known_spill_baseline_reported_ = true;
+                std::fprintf(stderr,
+                             "[L0] acm_g10 known-spill baseline active: allowing compile-time Qwen4 known-spill "
+                             "kernels up to their exact .ze_info limits (unknown or larger spills still fail closed; "
+                             "XE_ALLOW_KERNEL_SPILLS=1 is diagnostic-only)\n");
+            }
+        } else {
+            const char* policy = allow_kernel_spills_ ? "allowed by XE_ALLOW_KERNEL_SPILLS=1"
+                                 : action == KernelSpillCreateAction::FailAtCreate ? "failing closed now"
+                                 : "optional probe; failing closed before first dispatch";
+            std::fprintf(stderr,
+                         "[L0] kernel %s: spillMemSize=%u privateMemSize=%u maxSubgroupSize=%u "
+                         "(zero-spill contract violated; %s)\n",
+                         name.c_str(), props.spill_mem_size, props.private_mem_size, props.max_subgroup_size, policy);
+            if (action == KernelSpillCreateAction::FailAtCreate) {
+                std::string msg = "zero-spill kernel contract violated for required kernel " + name;
+                if (!module_stem.empty()) msg += " (module " + module_stem + ")";
+                msg += ": spillMemSize=" + std::to_string(props.spill_mem_size) +
+                       " privateMemSize=" + std::to_string(props.private_mem_size) +
+                       " maxSubgroupSize=" + std::to_string(props.max_subgroup_size);
+                if (arch_tag_ == "acm_g10") {
+                    if (baseline_limit > 0) {
+                        msg += " exceeds acm_g10 Qwen4 known-spill baseline " +
+                               std::to_string(baseline_limit) + " B";
+                    } else {
+                        msg += " is not in the acm_g10 Qwen4 known-spill baseline";
+                    }
+                } else {
+                    msg += " (arch " + (arch_tag_.empty() ? std::string("spirv-jit") : arch_tag_) +
+                           " requires 0 spills)";
+                }
+                msg += " (set XE_ALLOW_KERNEL_SPILLS=1 only for diagnostics)";
+                zeKernelDestroy(k);
+                throw std::runtime_error(msg);
+            }
+            if (action == KernelSpillCreateAction::FailAtFirstDispatch) ++spilling_kernel_count_;
         }
-        if (action == KernelSpillCreateAction::FailAtFirstDispatch) ++spilling_kernel_count_;
     } else if (env_flag_on("XE_L0_KERNEL_PROPS")) {
         std::printf("[L0] kernel %s: spillMemSize=0 privateMemSize=%u maxSubgroupSize=%u\n",
                     name.c_str(), props.private_mem_size, props.max_subgroup_size);
@@ -841,15 +878,29 @@ void L0Runtime::register_kernel_props(ze_kernel_handle_t k, const std::string& n
 void L0Runtime::validate_kernel_dispatch(ze_kernel_handle_t k) const {
     if (allow_kernel_spills_ || spilling_kernel_count_ == 0) return;
     const auto it = kernel_mem_props_.find(k);
-    if (it == kernel_mem_props_.end() || !kernel_spill_blocks_dispatch(it->second.spill_mem_size, false)) return;
+    if (it == kernel_mem_props_.end() ||
+        !kernel_spill_blocks_dispatch(it->second.spill_mem_size, false, it->second.baseline_allowed)) {
+        return;
+    }
     const auto ni = kernel_names_.find(k);
     const std::string name = ni != kernel_names_.end() ? ni->second : "unknown";
-    char buf[512];
-    std::snprintf(buf, sizeof(buf),
-                  "zero-spill kernel contract violated before dispatching optional kernel %s: spillMemSize=%u "
-                  "privateMemSize=%u maxSubgroupSize=%u (set XE_ALLOW_KERNEL_SPILLS=1 only for diagnostics)",
-                  name.c_str(), it->second.spill_mem_size, it->second.private_mem_size, it->second.max_subgroup_size);
-    throw std::runtime_error(buf);
+    std::string msg = "zero-spill kernel contract violated before dispatching optional kernel " + name;
+    if (!it->second.module_stem.empty()) msg += " (module " + it->second.module_stem + ")";
+    msg += ": spillMemSize=" + std::to_string(it->second.spill_mem_size) +
+           " privateMemSize=" + std::to_string(it->second.private_mem_size) +
+           " maxSubgroupSize=" + std::to_string(it->second.max_subgroup_size);
+    if (arch_tag_ == "acm_g10") {
+        if (it->second.baseline_limit_bytes > 0) {
+            msg += " exceeds acm_g10 Qwen4 known-spill baseline " +
+                   std::to_string(it->second.baseline_limit_bytes) + " B";
+        } else {
+            msg += " is not in the acm_g10 Qwen4 known-spill baseline";
+        }
+    } else {
+        msg += " (arch " + (arch_tag_.empty() ? std::string("spirv-jit") : arch_tag_) + " requires 0 spills)";
+    }
+    msg += " (set XE_ALLOW_KERNEL_SPILLS=1 only for diagnostics)";
+    throw std::runtime_error(msg);
 }
 
 ze_kernel_handle_t L0Runtime::get_kernel(ze_module_handle_t mod, const std::string& name) {
@@ -857,9 +908,28 @@ ze_kernel_handle_t L0Runtime::get_kernel(ze_module_handle_t mod, const std::stri
     auto it = kernels_.find(key);
     if (it != kernels_.end()) {
         const auto pi = kernel_mem_props_.find(it->second);
-        if (!allow_kernel_spills_ && pi != kernel_mem_props_.end() && pi->second.spill_mem_size != 0) {
-            throw std::runtime_error("zero-spill kernel contract violated for required kernel " + name +
-                                     " (kernel was first obtained through an optional probe)");
+        if (pi != kernel_mem_props_.end() &&
+            kernel_spill_blocks_dispatch(pi->second.spill_mem_size, allow_kernel_spills_,
+                                         pi->second.baseline_allowed)) {
+            std::string msg = "zero-spill kernel contract violated for required kernel " + name +
+                              " (kernel was first obtained through an optional probe)";
+            if (!pi->second.module_stem.empty()) msg += " [module " + pi->second.module_stem + "]";
+            msg += ": spillMemSize=" + std::to_string(pi->second.spill_mem_size) +
+                   " privateMemSize=" + std::to_string(pi->second.private_mem_size) +
+                   " maxSubgroupSize=" + std::to_string(pi->second.max_subgroup_size);
+            if (arch_tag_ == "acm_g10") {
+                if (pi->second.baseline_limit_bytes > 0) {
+                    msg += " exceeds acm_g10 Qwen4 known-spill baseline " +
+                           std::to_string(pi->second.baseline_limit_bytes) + " B";
+                } else {
+                    msg += " is not in the acm_g10 Qwen4 known-spill baseline";
+                }
+            } else {
+                msg += " (arch " + (arch_tag_.empty() ? std::string("spirv-jit") : arch_tag_) +
+                       " requires 0 spills)";
+            }
+            msg += " (set XE_ALLOW_KERNEL_SPILLS=1 only for diagnostics)";
+            throw std::runtime_error(msg);
         }
         return it->second;
     }
@@ -872,7 +942,7 @@ ze_kernel_handle_t L0Runtime::get_kernel(ze_module_handle_t mod, const std::stri
         std::snprintf(hex, sizeof(hex), "0x%08x", (unsigned)r);
         throw std::runtime_error("zeKernelCreate failed for " + name + " (ze_result_t=" + hex + ")");
     }
-    register_kernel_props(k, name, false);
+    register_kernel_props(k, mod, name, false);
     kernels_[key] = k;
     kernel_names_[k] = name;
     return k;
@@ -888,7 +958,7 @@ ze_kernel_handle_t L0Runtime::try_get_kernel(ze_module_handle_t mod, const std::
     ze_result_t r = zeKernelCreate(mod, &kdesc, &k);
     if (r == ZE_RESULT_ERROR_INVALID_KERNEL_NAME) return nullptr;
     if (r != ZE_RESULT_SUCCESS) ze_check(r, ("zeKernelCreate(" + name + ")").c_str());
-    register_kernel_props(k, name, true);
+    register_kernel_props(k, mod, name, true);
     kernels_[key] = k;
     kernel_names_[k] = name;
     return k;
@@ -904,7 +974,7 @@ ze_kernel_handle_t L0Runtime::clone_kernel(ze_module_handle_t mod, const std::st
         std::snprintf(hex, sizeof(hex), "0x%08x", (unsigned)r);
         throw std::runtime_error("zeKernelCreate(clone) failed for " + name + " (ze_result_t=" + hex + ")");
     }
-    register_kernel_props(k, name, false);
+    register_kernel_props(k, mod, name, false);
     cloned_kernels_.push_back(k);
     kernel_names_[k] = name;
     return k;
