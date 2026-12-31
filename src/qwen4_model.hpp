@@ -260,6 +260,7 @@ struct Q4LayerWeights {
     Q4MoE exp_gate_up;              // [256, H -> 1024]; with EXL3: gate_proj [256, H -> 512]; with MoE cache: [K slots, ...]
     Q4MoE exp_exl3_up;              // Native EXL3 only: up_proj [256, H -> 512]
     Q4MoE exp_down;                 // [256, 512 -> H]; with a MoE cache: [K slots, ...] and E == K
+    Q4Frk1MoeLayer frk1_moe;        // Native Frank FRK1 NVFP4 / FP8-row MoE experts
     int moe_cache_idx = -1;         // index into Qwen4Engine::moe_classes_ when this layer's experts are cached, else -1
     int moe_local = 0;              // this layer's index inside that class (the planner's `layer`)
     int moe_layer = -1;             // model layer index (layer 0 marks the start of a forward call)
@@ -452,6 +453,8 @@ public:
     // OpenCL Modules & Kernels
     ze_module_handle_t mod_ops_ = nullptr;
     ze_module_handle_t mod_ops_128_ = nullptr;
+    Q4Frk1Kernels frk1_k_;
+    void launch_frk1_moe(const Q4LayerWeights& lw, void* x, void* out, int M, const void* ids_p);
     ze_module_handle_t mod_gdn_ = nullptr;
     ze_module_handle_t mod_q4_  = nullptr;
     ze_module_handle_t mod_q4_128_  = nullptr;

@@ -403,6 +403,25 @@ TARGETS = [
     ("xe_p2p_mailbox", "xe_p2p_mailbox.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
      5, True, None),
+    # Native Frank (FRK1) Qwen4 NVFP4 & FP8-row MoE kernels:
+    #   - qwen4_frk1_nvfp4: 256-GRF XMX DPAS bucketed prefill + all 11 kernels, 0-spill gated on bmg_g21 & bmg_g31.
+    #   - qwen4_frk1_nvfp4_decode128: 128-GRF high-occupancy decode + fused W2-reduce-shared + gather, 0-spill gated.
+    ("qwen4_frk1_nvfp4", "qwen4_frk1_nvfp4.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     9, True, None),
+    ("qwen4_frk1_nvfp4_decode128", "qwen4_frk1_nvfp4.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_FRK1_DECODE128_ONLY",
+     5, True, None),
+    # Native Frank (FRK1) Muse Glimmer 1.5 (30B) kernels (branchless Xe2 FP16-unpack E2M1/E4M3FN):
+    #   - muse_glimmer_frk1: 256-GRF XMX FP8-row/NVFP4 + all 11 kernels, 0-spill gated on bmg_g21 & bmg_g31.
+    #   - muse_glimmer_frk1_decode128: 128-GRF 2-row pipelined NVFP4/FP8 GEMV, fused QKV, L2-strip FP8/NVFP4,
+    #     Split-K BF16 SVD compensator, and native Zipf-MCKP LM head (9 kernels, 0-spill gated).
+    ("muse_glimmer_frk1", "muse_glimmer_frk1.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     11, True, None),
+    ("muse_glimmer_frk1_decode128", "muse_glimmer_frk1.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMG_FRK1_DECODE128_ONLY",
+     9, True, None),
 ]
 
 def ze_info_text(payload: bytes) -> str:

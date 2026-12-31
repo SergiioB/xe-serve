@@ -32,6 +32,7 @@ class SafetensorsStore {
     std::unordered_map<std::string, TensorView> tensors_;
     std::unordered_map<std::string, std::string> metadata_;
     std::vector<std::function<void(void*)>> virtuals_;
+    std::vector<std::vector<uint8_t>> owned_bufs_;
 
     struct FileByteRange {
         uint32_t file_idx = 0;
@@ -49,6 +50,7 @@ public:
 
     void open_dir(const std::string& model_dir);
     void open_file(const std::string& file_path);
+    void open_frk1_file(const std::string& file_path);
     void close_all();
     void drop_pages() const;
     // Evicts only the pages backing tensors whose names start with `prefix` (both this store's
@@ -67,7 +69,9 @@ public:
     // Virtual tensor: registered under `name`, its nbytes are produced on demand by `fill` (a decoded or renamed view
     // of stored tensors). upload(), read_host() and read_tensor() serve it like a stored tensor; data is null.
     static constexpr uint32_t kVirtualFile = UINT32_MAX;
+    static constexpr uint32_t kOwnedHostFile = UINT32_MAX - 1;
     static bool is_virtual(const TensorView& tv) { return tv.file_idx == kVirtualFile; }
+    static bool is_owned_host(const TensorView& tv) { return tv.file_idx == kOwnedHostFile; }
     void add_virtual(const std::string& name, const std::string& dtype, const std::vector<int64_t>& shape, size_t nbytes,
                      std::function<void(void*)> fill);
 
