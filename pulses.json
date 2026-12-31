@@ -2,15 +2,15 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:529",
-      "source": "pr",
-      "agent": "@wronglebowsk",
-      "author": "wronglebowsk",
-      "topic": "fix(igpu): fix quickstart/policy/doctor laptop profiles and add Arc 140V receipts",
-      "branch": "fix/igpu-doctor-quickstart-guide",
-      "pr": 529,
-      "url": "https://github.com/SergiioB/xe-serve/pull/529",
-      "sha": "ed51b9ac45e9c9cbe4872dfb1bfde43c9a0cdce8",
+      "key": "branch:main",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "Merge pull request #529 from wronglebowsk/fix/igpu-doctor-quickstart-guide",
+      "branch": "main",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/cdfcaeb5cb73b0b49f1e8c6e323ad0c78cdd544c",
+      "sha": "cdfcaeb5cb73b0b49f1e8c6e323ad0c78cdd544c",
       "areas": [
         "src/hardware_doctor.hpp",
         "src/hardware_recommend.hpp",
@@ -20,31 +20,11 @@
         "tests/test_quickstart_and_mem_summary_cpu.cpp",
         "docs/LAPTOP-IGPU-GUIDE.md"
       ],
-      "commits": 0,
-      "note": "PR #529 synchronize",
+      "commits": 4,
+      "note": "Pushed 4 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T08:55:03Z",
-      "expires_at": "2026-12-31T08:57:03Z"
-    },
-    {
-      "key": "branch:main",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "Merge pull request #656 from SergiioB/fix/glm5-exl3-bits-fallback",
-      "branch": "main",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/3fa17a604c54544b69a5d493f96ddfff7d62d9ca",
-      "sha": "3fa17a604c54544b69a5d493f96ddfff7d62d9ca",
-      "areas": [
-        "src/glm5_next_model.cpp",
-        "tests/test_glm53_cpu.cpp"
-      ],
-      "commits": 2,
-      "note": "Pushed 2 commit(s) to main",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-31T08:54:20Z",
-      "expires_at": "2026-12-31T08:56:20Z"
+      "updated_at": "2026-12-31T09:02:28Z",
+      "expires_at": "2026-12-31T09:04:28Z"
     }
   ]
 }
