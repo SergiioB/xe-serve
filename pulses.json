@@ -2,25 +2,32 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:main",
-      "source": "commit",
-      "agent": "@cursor[bot]",
-      "author": "cursor[bot]",
-      "topic": "fix: warn and disable optional tmpfs caches instead of aborting serve (#678)",
-      "branch": "main",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/5c75c81d846900e746499f5e95b9f353f4ef8a90",
-      "sha": "5c75c81d846900e746499f5e95b9f353f4ef8a90",
+      "key": "pr:670",
+      "source": "pr",
+      "agent": "@Danmoreng",
+      "author": "Danmoreng",
+      "topic": "fix(router): read inference and controller keys from the environment",
+      "branch": "feat/router-api-keys",
+      "pr": 670,
+      "url": "https://github.com/SergiioB/xe-serve/pull/670",
+      "sha": "d984243416bbda4776043014d1768a59c6634e9e",
       "areas": [
-        "src/qwen4_model.cpp",
-        "src/xe_host_cache.hpp",
-        "tests/test_xe_host_cache_cpu.cpp"
+        "src/api_key.hpp",
+        "src/env_num.hpp",
+        "src/platform_process.hpp",
+        "src/router_server.cpp",
+        "src/secret_args.hpp",
+        "tests/ratchet_baseline.json",
+        "tests/test_http_auth.py",
+        "tests/test_router_cpu.cpp",
+        "tests/test_secret_argv_mask.py",
+        "docs/ROUTER.md"
       ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to main",
+      "commits": 0,
+      "note": "PR #670 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T19:09:48Z",
-      "expires_at": "2026-12-31T19:11:48Z"
+      "updated_at": "2026-12-31T19:31:14Z",
+      "expires_at": "2026-12-31T19:33:14Z"
     }
   ]
 }
