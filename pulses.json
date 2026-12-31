@@ -28,38 +28,8 @@
       "commits": 0,
       "note": "PR #669 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T12:19:27Z",
-      "expires_at": "2026-12-31T12:21:27Z"
-    },
-    {
-      "key": "pr:663",
-      "source": "pr",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "perf(runtime): eliminate 21 host stalls, polling loops, and redundant GPU syncs across engines and schedulers",
-      "branch": "perf/moonshot-wait-hunter-100x",
-      "pr": 663,
-      "url": "https://github.com/SergiioB/xe-serve/pull/663",
-      "sha": "9f6d89d85524571cf9aabba2f21ff62f33a3075c",
-      "areas": [
-        "src/dense_batch_scheduler.hpp",
-        "src/dsv41_async_expert_prefetch.hpp",
-        "src/dsv41_engram_coalesce.hpp",
-        "src/dsv41_slot_pool.hpp",
-        "src/host_prefix_nvme.hpp",
-        "src/hy41_moe_async.hpp",
-        "src/hy41_tp.hpp",
-        "src/inkling2_prefix_cache.hpp",
-        "src/lfm3_model.cpp",
-        "src/live_repo_bitmask/index_cache.hpp",
-        "src/llama_model.cpp",
-        "src/muse_batch.hpp"
-      ],
-      "commits": 0,
-      "note": "PR #663 synchronize",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-31T12:18:13Z",
-      "expires_at": "2026-12-31T12:20:13Z"
+      "updated_at": "2026-12-31T12:21:13Z",
+      "expires_at": "2026-12-31T12:23:13Z"
     }
   ]
 }
