@@ -2,25 +2,34 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:main",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "fix(qwen4): refuse a tool call the model gives up for another one (#657)",
-      "branch": "main",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/c22b16e1d08aab5e4cea4330358274438b36e2de",
-      "sha": "c22b16e1d08aab5e4cea4330358274438b36e2de",
+      "key": "pr:648",
+      "source": "pr",
+      "agent": "@tuhochi",
+      "author": "tuhochi",
+      "topic": "fix(serving): enforce declared tool names and reject orphan controls across native tool formats",
+      "branch": "fix/nemochonk-orphan-args",
+      "pr": 648,
+      "url": "https://github.com/SergiioB/xe-serve/pull/648",
+      "sha": "137cfc627c9abbd2ef1f1144ebff67e7d487093a",
       "areas": [
         "src/http_server.cpp",
-        "tests/test_anthropic_tool_stream_cpu.cpp",
-        "tests/test_tool_call_abandoned_cpu.cpp"
+        "src/http_server.hpp",
+        "src/mistral_tool_constraint.hpp",
+        "src/nemochonk_model.cpp",
+        "src/nemochonk_slot_rows.hpp",
+        "src/sampler.hpp",
+        "src/sampling_params.hpp",
+        "src/structured_output.cpp",
+        "src/structured_output.hpp",
+        "tests/test_glm53_tools_cpu.cpp",
+        "tests/test_http_boundary_cpu.cpp",
+        "tests/test_inspect_and_templates.cpp"
       ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to main",
+      "commits": 0,
+      "note": "PR #648 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T10:34:56Z",
-      "expires_at": "2026-12-31T10:36:56Z"
+      "updated_at": "2026-12-31T10:42:48Z",
+      "expires_at": "2026-12-31T10:44:48Z"
     }
   ]
 }
