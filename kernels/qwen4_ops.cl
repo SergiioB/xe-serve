@@ -3281,9 +3281,11 @@ kernel void qwen4_hc_comb_norm_inj_bf16(
 typedef ushort q4o_ushort16 __attribute__((ext_vector_type(16)));
 typedef ushort q4o_ushort32 __attribute__((ext_vector_type(32)));
 typedef ushort q4o_ushort64 __attribute__((ext_vector_type(64)));
+#if !defined(XE_TARGET_DG2)
 q4o_ushort16 __builtin_IB_subgroup_block_read_flat_u16_m8k16v2(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
 q4o_ushort32 __builtin_IB_subgroup_block_read_flat_u16_m16k16v2(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
 q4o_ushort64 __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
+#endif
 #endif
 
 // 2c-v5. Wave 10B Strike 1: 1-stream-per-WG HC Part 1 (i8-only, 128-GRF, 0-spill -> 3 WGs/Xe-core = 60/64 SGs):
@@ -4132,6 +4134,109 @@ kernel void qwen4_hc_up_mix_fused_bf16(
     barrier(CLK_LOCAL_MEM_FENCE);
 
     int d_base = wg * 16 + sg * 4;
+#if defined(XE_TARGET_DG2)
+    // DG2 128-GRF (qwen4_ops_decode128) register-pressure variant: walk the 3 K_lr chunks
+    // outermost so only one weight/x uint4 chunk and the per-row partial sums are live at a
+    // time, then reduce and mix in the original M order. Arithmetic order per (m, s) is
+    // identical to DOT16_PAIR (chunk 0 -> chunk 1 -> chunk 2, same 8 fma order, one
+    // sub_group_reduce_add, same sigmoid/mix fma order), so outputs are bit-exact.
+    #define DOT16_CHUNK(XP, WP, ACC) { \
+        ACC = fma(as_float(((XP).x & 0xFFFFu) << 16), as_float(((WP).x & 0xFFFFu) << 16), ACC); \
+        ACC = fma(as_float((XP).x & 0xFFFF0000u),      as_float((WP).x & 0xFFFF0000u),      ACC); \
+        ACC = fma(as_float(((XP).y & 0xFFFFu) << 16), as_float(((WP).y & 0xFFFFu) << 16), ACC); \
+        ACC = fma(as_float((XP).y & 0xFFFF0000u),      as_float((WP).y & 0xFFFF0000u),      ACC); \
+        ACC = fma(as_float(((XP).z & 0xFFFFu) << 16), as_float(((WP).z & 0xFFFFu) << 16), ACC); \
+        ACC = fma(as_float((XP).z & 0xFFFF0000u),      as_float((WP).z & 0xFFFF0000u),      ACC); \
+        ACC = fma(as_float(((XP).w & 0xFFFFu) << 16), as_float(((WP).w & 0xFFFFu) << 16), ACC); \
+        ACC = fma(as_float((XP).w & 0xFFFF0000u),      as_float((WP).w & 0xFFFF0000u),      ACC); \
+    }
+
+    for (int di = 0; di < 4; ++di) {
+        int d = d_base + di;
+        if (d >= H) return;
+        if (M == 1) {
+            float mix = 0.0f;
+            for (int s = 0; s < 4; ++s) {
+                global const uint4* wv = (global const uint4*)(W_up + (long)(s * H + d) * K_lr);
+                float a = 0.0f;
+                #pragma unroll 1
+                for (int ch = 0; ch < 3; ++ch) {
+                    if (ch == 2 && !has3) break;
+                    const bool ok = (ch < 2) || (lane < 8);
+                    const uint4 wp = ok ? wv[lane + ch * 16] : (uint4)(0u);
+                    const uint4 x  = ok ? lr_slm[0][lane + ch * 16] : (uint4)(0u);
+                    DOT16_CHUNK(x, wp, a);
+                }
+                float sum = sub_group_reduce_add(a);
+                if (lane == 0) {
+                    float u = bf16_to_f32(f32_to_bf16(sum));
+                    mix = fma(1.0f / (1.0f + exp(-u)), bf16_to_f32(hn[(long)s * H + d]), mix);
+                }
+            }
+            if (lane == 0) mixed_out[d] = f32_to_bf16(mix * 0.25f);
+        } else {
+            float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
+            float m4 = 0.0f, m5 = 0.0f, m6 = 0.0f, m7 = 0.0f;
+            for (int s = 0; s < 4; ++s) {
+                global const uint4* wv = (global const uint4*)(W_up + (long)(s * H + d) * K_lr);
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+                #pragma unroll 1
+                for (int ch = 0; ch < 3; ++ch) {
+                    if (ch == 2 && !has3) break;
+                    const bool ok = (ch < 2) || (lane < 8);
+                    const uint4 wp = ok ? wv[lane + ch * 16] : (uint4)(0u);
+                    #define DO_DOT(MI, ACC) { \
+                        const uint4 x = ok ? lr_slm[MI][lane + ch * 16] : (uint4)(0u); \
+                        DOT16_CHUNK(x, wp, ACC); \
+                    }
+                    DO_DOT(0, a0);
+                    DO_DOT(1, a1);
+                    if (M > 2) DO_DOT(2, a2);
+                    if (M > 3) DO_DOT(3, a3);
+                    if (M > 4) {
+                        DO_DOT(4, a4);
+                        if (M > 5) DO_DOT(5, a5);
+                        if (M > 6) DO_DOT(6, a6);
+                        if (M > 7) DO_DOT(7, a7);
+                    }
+                    #undef DO_DOT
+                }
+                #define DO_MIX(MI, ACC, MIX) { \
+                    float sm = sub_group_reduce_add(ACC); \
+                    if (lane == 0) { \
+                        float u = bf16_to_f32(f32_to_bf16(sm)); \
+                        MIX = fma(1.0f / (1.0f + exp(-u)), bf16_to_f32(hn[(long)(MI) * (4 * H) + (long)s * H + d]), MIX); \
+                    } \
+                }
+                DO_MIX(0, a0, m0);
+                DO_MIX(1, a1, m1);
+                if (M > 2) DO_MIX(2, a2, m2);
+                if (M > 3) DO_MIX(3, a3, m3);
+                if (M > 4) {
+                    DO_MIX(4, a4, m4);
+                    if (M > 5) DO_MIX(5, a5, m5);
+                    if (M > 6) DO_MIX(6, a6, m6);
+                    if (M > 7) DO_MIX(7, a7, m7);
+                }
+                #undef DO_MIX
+            }
+            if (lane == 0) {
+                mixed_out[0L * H + d] = f32_to_bf16(m0 * 0.25f);
+                mixed_out[1L * H + d] = f32_to_bf16(m1 * 0.25f);
+                if (M > 2) mixed_out[2L * H + d] = f32_to_bf16(m2 * 0.25f);
+                if (M > 3) mixed_out[3L * H + d] = f32_to_bf16(m3 * 0.25f);
+                if (M > 4) {
+                    mixed_out[4L * H + d] = f32_to_bf16(m4 * 0.25f);
+                    if (M > 5) mixed_out[5L * H + d] = f32_to_bf16(m5 * 0.25f);
+                    if (M > 6) mixed_out[6L * H + d] = f32_to_bf16(m6 * 0.25f);
+                    if (M > 7) mixed_out[7L * H + d] = f32_to_bf16(m7 * 0.25f);
+                }
+            }
+        }
+    }
+    #undef DOT16_CHUNK
+#else
     #define DOT16_PAIR(XP0, XP1, XP2, WP0, WP1, WP2, OUT) {         float a = 0.0f;         a = fma(as_float((XP0.x & 0xFFFFu) << 16), as_float((WP0.x & 0xFFFFu) << 16), a);         a = fma(as_float(XP0.x & 0xFFFF0000u),      as_float(WP0.x & 0xFFFF0000u),      a);         a = fma(as_float((XP0.y & 0xFFFFu) << 16), as_float((WP0.y & 0xFFFFu) << 16), a);         a = fma(as_float(XP0.y & 0xFFFF0000u),      as_float(WP0.y & 0xFFFF0000u),      a);         a = fma(as_float((XP0.z & 0xFFFFu) << 16), as_float((WP0.z & 0xFFFFu) << 16), a);         a = fma(as_float(XP0.z & 0xFFFF0000u),      as_float(WP0.z & 0xFFFF0000u),      a);         a = fma(as_float((XP0.w & 0xFFFFu) << 16), as_float((WP0.w & 0xFFFFu) << 16), a);         a = fma(as_float(XP0.w & 0xFFFF0000u),      as_float(WP0.w & 0xFFFF0000u),      a);         a = fma(as_float((XP1.x & 0xFFFFu) << 16), as_float((WP1.x & 0xFFFFu) << 16), a);         a = fma(as_float(XP1.x & 0xFFFF0000u),      as_float(WP1.x & 0xFFFF0000u),      a);         a = fma(as_float((XP1.y & 0xFFFFu) << 16), as_float((WP1.y & 0xFFFFu) << 16), a);         a = fma(as_float(XP1.y & 0xFFFF0000u),      as_float(WP1.y & 0xFFFF0000u),      a);         a = fma(as_float((XP1.z & 0xFFFFu) << 16), as_float((WP1.z & 0xFFFFu) << 16), a);         a = fma(as_float(XP1.z & 0xFFFF0000u),      as_float(WP1.z & 0xFFFF0000u),      a);         a = fma(as_float((XP1.w & 0xFFFFu) << 16), as_float((WP1.w & 0xFFFFu) << 16), a);         a = fma(as_float(XP1.w & 0xFFFF0000u),      as_float(WP1.w & 0xFFFF0000u),      a);         if (has3) {             a = fma(as_float((XP2.x & 0xFFFFu) << 16), as_float((WP2.x & 0xFFFFu) << 16), a);             a = fma(as_float(XP2.x & 0xFFFF0000u),      as_float(WP2.x & 0xFFFF0000u),      a);             a = fma(as_float((XP2.y & 0xFFFFu) << 16), as_float((WP2.y & 0xFFFFu) << 16), a);             a = fma(as_float(XP2.y & 0xFFFF0000u),      as_float(WP2.y & 0xFFFF0000u),      a);             a = fma(as_float((XP2.z & 0xFFFFu) << 16), as_float((WP2.z & 0xFFFFu) << 16), a);             a = fma(as_float(XP2.z & 0xFFFF0000u),      as_float(WP2.z & 0xFFFF0000u),      a);             a = fma(as_float((XP2.w & 0xFFFFu) << 16), as_float((WP2.w & 0xFFFFu) << 16), a);             a = fma(as_float(XP2.w & 0xFFFF0000u),      as_float(WP2.w & 0xFFFF0000u),      a);         }         OUT = sub_group_reduce_add(a);     }
 
     for (int di = 0; di < 4; ++di) {
@@ -4189,6 +4294,7 @@ kernel void qwen4_hc_up_mix_fused_bf16(
         }
     }
     #undef DOT16_PAIR
+#endif
 }
 
 // 10b. QSA 8-Query Tile-Union Deduplication (Phase 0.6 measured u8_ratio=1.21-1.25x -> 6.5x KV BW cut!)

@@ -4,11 +4,18 @@ This fork adds an `acm_g10` target so the engine can run on DG2 silicon, which
 the upstream project does not support. Work in progress.
 
 > **DG2 runtime requirement (`acm_g10`)**: set `XE_ALLOW_KERNEL_SPILLS=1` in the
-> server environment. The legacy `qwen4_hc_up_mix_fused_bf16` kernel reports a
-> 448 B spill with the current IGC build on `acm_g10`, and the runtime fails
-> closed at kernel load without this diagnostic override. Battlemage
-> (`bmg_g21`, `bmg_g31`) release packs and the hard 0-spill gates remain
-> unchanged and do not need this switch.
+> server environment. `qwen4_hc_up_mix_fused_bf16` now reports 0 B spill on
+> `acm_g10` in both the 256-GRF `qwen4_ops` and 128-GRF `qwen4_ops_decode128`
+> modules (the old 448 B report was stale: before this fix current IGC reported
+> 512 B for `qwen4_hc_up_mix_fused_bf16` in the 128-GRF module, while 448 B is
+> `qwen4_hc_down_w8g32_a8_pre_m16_n256` in the 256-GRF module), but serving
+> still fails closed at load because other legacy required kernels spill. The
+> first blocker after `qwen4_hc_up_mix_fused_bf16` is `qwen4_i8_gemm_xmx_fast`
+> (3296 B in `qwen4_ops`, 10144 B in `qwen4_ops_decode128`), followed by
+> `qwen4_qsa_indexer_score_xmx_bf16` (4000 B) and
+> `qwen4_gdn_conv_silu_prefill_bf16` (1824 B); the switch remains required until
+> those are fixed. Battlemage (`bmg_g21`, `bmg_g31`) release packs and the hard
+> 0-spill gates remain unchanged and do not need this switch.
 
 **Related opt-in work on top of this DG2 base:** the stacked vision/slab branch
 adds opt-in `--vision-residency ram`, slab mRoPE/pointer-indexer kernels, and
@@ -122,11 +129,15 @@ not a speed claim): the merged branch matches the T14 baseline text SHA-256
   XeBit3 server loads its native `acm_g10` modules without SPIR-V fallback.
   The earlier 27-module pack passed a bare Level Zero load probe
   (`zeModuleCreate` + `zeModuleGetKernelNames`): 27/27 `ZE_RESULT_SUCCESS`.
-  Spills remain in FMA-shimmed / 2-D-shimmed and unported SG16 kernels
-  (representative: `qwen4_ops` 18/165 worst 18208 B, `qwen4_moe_kernels`
-  13/94 worst 22720 B, `qwen4_exl3` 99/114 worst 21408 B); they cost
-  throughput, not loading. The engine's zero-spill gate rejects them unless
-  `XE_ALLOW_KERNEL_SPILLS=1` is set (diagnostics switch).
+  `qwen4_hc_up_mix_fused_bf16` is 0 B spill in both Qwen4 modules on `acm_g10`
+  after the DG2 chunk-outer split and the Xe2 flat-block-read prototype guard.
+  Other legacy spills remain in FMA-shimmed / 2-D-shimmed and unported SG16
+  kernels (current `acm_g10`: `qwen4_ops` 28/197 worst 18208 B,
+  `qwen4_ops_decode128` 51/197 worst 26432 B; earlier representative counts
+  were `qwen4_moe_kernels` 13/94 worst 22720 B, `qwen4_exl3` 99/114 worst
+  21408 B); they cost throughput, not loading, and the runtime spill guard
+  rejects any required one unless `XE_ALLOW_KERNEL_SPILLS=1` is set
+  (diagnostics switch).
 - The server boots on an A770M and serves the HTTP API:
   ```
   $ curl -s http://127.0.0.1:8000/v1/models
