@@ -57,6 +57,7 @@
 #include "qwen4_slab_vision.hpp"
 #include "qwen4_slab_snapshot_cache.hpp"
 #include "qwen4_slab_snapshot.hpp"
+#include "qwen4_session_branches.hpp"
 #include "qwen4_vision.hpp"
 #include "frame_ingest.hpp"
 #include "webp_dynload.hpp"
@@ -10158,6 +10159,7 @@ public:
         int batch_suffix_chunk = 0;
         int slab_tokens = 32768;
         xe2::Q4SlabSnapshotCacheConfig snapshot_cache;
+        xe2::Q4SessionBranchConfig session_branches;
         bool snapshot_cache_capture_post = false;
         xe2::MoeCacheOptions moe_cache; // base reserve without the vision transient; baseline re-adds it
         xe2::Q4KvLayout kv_layout;
@@ -10259,6 +10261,19 @@ public:
                          cfg_.snapshot_cache.system_map, cfg_.snapshot_cache.max_m1_suffix,
                          snapshot_cache_->pinned_entries(), snapshot_cache_->disk_pinned_entries(),
                          cfg_.snapshot_cache.overlap_load ? 1 : 0, delta_log, vision_log);
+        }
+        if (cfg_.session_branches.enabled) {
+            if (!snapshot_cache_) {
+                throw std::runtime_error(
+                    "Fail-closed: XE_KV_SLAB_SNAPSHOT_CACHE_SESSION_BRANCHES=1 requires "
+                    "XE_KV_SLAB_SNAPSHOT_CACHE=1");
+            }
+            session_branches_ = std::make_unique<xe2::Q4SlabSessionBranches>(*snapshot_cache_,
+                                                                            cfg_.session_branches);
+            std::fprintf(stderr,
+                         "[kv-slab] snapshot session branches enabled: max_branches=%d async_disk=%d\n",
+                         cfg_.session_branches.max_branches,
+                         (snapshot_cache_ && cfg_.snapshot_cache.async_disk_write) ? 1 : 0);
         }
     }
     ~Qwen4InprocessHandoff() {
@@ -10425,6 +10440,7 @@ public:
                              exact_timing.load_wait_ms, exact_timing.overlap);
             }
             session_snapshot = snapshot_cache_ ? exact_snapshot : cached_snapshot_;
+            if (cache_match) observe_session_branch_restore(session_snapshot, "exact");
         }
 
         GenerateStats st;
@@ -10537,6 +10553,7 @@ private:
     std::string device_name_;
     std::shared_ptr<xe2::Q4SlabSnapshot> cached_snapshot_;
     std::unique_ptr<xe2::Q4SlabSnapshotCache> snapshot_cache_;
+    std::unique_ptr<xe2::Q4SlabSessionBranches> session_branches_;
     std::mutex mu_;
     std::atomic<uint64_t> vram_bytes_{0};
 
@@ -10741,12 +10758,34 @@ private:
                          snapshot_cache_->pinned_entries(), snapshot_cache_->disk_pinned_entries(),
                          (unsigned long long)snapshot_cache_->system_map_hits(),
                          (unsigned long long)snapshot_cache_->system_map_stores(), delta_log, vision_log);
+            if (session_branches_ && ok) {
+                const auto br = session_branches_->record_captured_snapshot(snap, /*persist_disk=*/false);
+                std::fprintf(stderr,
+                             "[kv-slab] snapshot session branch (%s): branch=%llu session=%llu parent=%llu "
+                             "from=%d to=%d active=%llu\n",
+                             source, (unsigned long long)br.branch_id,
+                             (unsigned long long)br.session_id, (unsigned long long)br.parent_id,
+                             br.from_pos, br.to_pos,
+                             (unsigned long long)session_branches_->active_branch_id());
+            }
             return ok;
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[kv-slab] snapshot cache store (%s) failed (best-effort): %s\n",
                          source, e.what());
             return false;
         }
+    }
+
+    void observe_session_branch_restore(const std::shared_ptr<xe2::Q4SlabSnapshot>& snap,
+                                        const char* branch) {
+        if (!session_branches_ || !snap) return;
+        const auto bid = session_branches_->observe_restore(snap);
+        std::fprintf(stderr,
+                     "[kv-slab] snapshot session branch restore (%s): branch=%llu session=%llu "
+                     "tokens=%zu active=%llu\n",
+                     branch, (unsigned long long)bid,
+                     (unsigned long long)session_branches_->session_id_of(bid), snap->tokens.size(),
+                     (unsigned long long)session_branches_->active_branch_id());
     }
 
     void validate_cached_snapshot_common(const xe2::Q4SlabSnapshot& snap, int expected_len,
@@ -11177,6 +11216,7 @@ private:
                                                     vision_lookup_keys, n_prompt);
                 }
                 session_snapshot = exact_snapshot ? exact_snapshot : cached_snapshot_;
+                observe_session_branch_restore(session_snapshot, "exact");
             } else if (branch == xe2::Q4SlabCacheBranch::LiveSuffix) {
                 live_prefix = plan.prefix_tokens;
                 if (vision_state_request) {
@@ -11239,6 +11279,7 @@ private:
                                                     vision_lookup_keys, live_prefix);
                     engine_->clear_vision_context();
                 }
+                observe_session_branch_restore(restore_snapshot, "restore_snapshot_suffix");
                 const auto tr0 = std::chrono::steady_clock::now();
                 engine_->restore_rank_snapshot(restore_snapshot->snap, restore_snapshot->tokens);
                 restore_snapshot_ms = std::chrono::duration<double, std::milli>(
@@ -11315,6 +11356,7 @@ private:
                 }
                 validate_cached_system_base_for_baseline_engine(*restore_snapshot, base_len,
                                                                 req.prompt_ids.data(), sys_split);
+                observe_session_branch_restore(restore_snapshot, "baseline_prefill_from_snapshot");
                 const auto tbr0 = std::chrono::steady_clock::now();
                 engine_->restore_rank_snapshot(restore_snapshot->snap, restore_snapshot->tokens);
                 const auto tbr1 = std::chrono::steady_clock::now();
@@ -18377,6 +18419,17 @@ static int run_main(int argc, char** original_argv) {
                        "(--vision-residency ram with discovered qwen4_vision.safetensors)");
         }
     }
+    const xe2::Q4SessionBranchEnv slab_session_branch_env = xe2::q4_session_branch_env_from_env();
+    if (slab_session_branch_env.branches.enabled) {
+        auto branch_fail = [&](const std::string& why) {
+            throw std::runtime_error(
+                "Fail-closed: XE_KV_SLAB_SNAPSHOT_CACHE_SESSION_BRANCHES: " + why);
+        };
+        if (!slab_snapshot_cache_env.cache.enabled) {
+            branch_fail("requires XE_KV_SLAB_SNAPSHOT_CACHE=1");
+        }
+        if (!slab_inprocess_handoff) branch_fail("requires XE_KV_SLAB_INPROCESS=1");
+    }
 
     // Qwen3 hybrid sessions, shared by the single-GPU path and --tp 2 (rank 0 of the group drives its peer).
     auto run_qwen3 = [&](xe2::Qwen3HybridEngine& engine, const auto& http_cfg) -> int {
@@ -18967,6 +19020,7 @@ static int run_main(int argc, char** original_argv) {
             hc.batch_suffix_chunk = slab_batch_suffix_env.chunk_tokens;
             hc.slab_tokens = 32768;
             hc.snapshot_cache = slab_snapshot_cache_env.cache;
+            hc.session_branches = slab_session_branch_env.branches;
             hc.snapshot_cache_capture_post = slab_snapshot_cache_env.capture_post;
             hc.moe_cache = moe_cache;
             hc.kv_layout = kv_layout;

@@ -1855,6 +1855,40 @@ public:
         return find_exact(tokens.data(), (int)tokens.size());
     }
 
+    // Exact content-key lookup (used by the explicit session/branch layer): returns the immutable RAM
+    // snapshot or loads the committed disk entry by key, sharing the existing LRU/dedup/budget rules.
+    std::shared_ptr<Q4SlabSnapshot> find_by_key(const std::string& key_hex) {
+        if (key_hex.size() != 64) {
+            throw std::runtime_error("Fail-closed: slab snapshot cache invalid content key");
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        auto mit = mem_map_.find(key_hex);
+        if (mit != mem_map_.end()) {
+            auto& snap = mit->second->snap;
+            if (!snap || slab_snapshot_cache_detail::snapshot_cache_key_hex_for_snapshot(*snap) != key_hex) {
+                throw std::runtime_error("Fail-closed: slab snapshot cache key/content mismatch");
+            }
+            touch_memory_locked(mit->second);
+            touch_disk_locked(key_hex);
+            note_system_map_hit_locked(*snap);
+            return snap;
+        }
+        if (!cfg_.dir.empty()) {
+            auto dit = disk_.find(key_hex);
+            if (dit != disk_.end()) {
+                auto snap = load_disk_entry_locked(key_hex);
+                if (!snap || slab_snapshot_cache_detail::snapshot_cache_key_hex_for_snapshot(*snap) != key_hex) {
+                    throw std::runtime_error("Fail-closed: slab snapshot cache disk key/content mismatch");
+                }
+                insert_memory_locked(key_hex, snap);
+                touch_disk_locked(key_hex);
+                note_system_map_hit_locked(*snap);
+                return snap;
+            }
+        }
+        return nullptr;
+    }
+
     // Longest strict cached prefix (prefix_len < n_prompt, prefix_len >= min_prefix_tokens).
     // Both origins are scanned; at equal length origin 0 (cold prefill) wins deterministically.
     PrefixMatch find_longest_prefix(const int32_t* prompt, int n_prompt, int min_prefix_tokens = 1) {
