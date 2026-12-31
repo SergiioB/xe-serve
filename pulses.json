@@ -10,7 +10,7 @@
       "branch": "cursor/host-cache-leak-gate-9360",
       "pr": 676,
       "url": "https://github.com/SergiioB/xe-serve/pull/676",
-      "sha": "0535d38770d5a052cbea2f5a007bc9f450c00650",
+      "sha": "eee95f87fb9a6931e086ff57d395c36a2c911b52",
       "areas": [
         "kernels/build_all.sh",
         "src/addons.hpp",
@@ -28,8 +28,8 @@
       "commits": 0,
       "note": "PR #676 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T18:03:02Z",
-      "expires_at": "2026-12-31T18:05:02Z"
+      "updated_at": "2026-12-31T18:25:39Z",
+      "expires_at": "2026-12-31T18:27:39Z"
     }
   ]
 }
