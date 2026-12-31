@@ -8058,12 +8058,21 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     }
 
     const int exl3_threads = std::max(1, std::min(16, (int)std::max(1u, std::thread::hardware_concurrency())));
+    const bool has_zipf_lmh = is_xefitq() &&
+        (!find_kroq_zipf_header_key(st, "lm_head").empty() ||
+         (!st.has("lm_head.weight") && !find_kroq_zipf_header_key(st, "model.language_model.embed_tokens").empty()));
+    if (has_zipf_lmh && tp_size_ > 1) {
+        // KRZ1 Zipf-MCKP lm_head rows are frequency-permuted across tiers (not vocab-contiguous).
+        // Host the full quantized Zipf head on rank 0; peer ranks hold an empty vocab shard (0 B VRAM).
+        vocab_start_ = (tp_rank_ == 0) ? 0 : cfg_.vocab_size;
+        vocab_local_ = (tp_rank_ == 0) ? cfg_.vocab_size : 0;
+    }
+
     // Vocab-Parallel target lm_head on GPU (Rank r holds [vocab_start_ .. vocab_start_ + vocab_local_)); last PP stage only
-    if (!pp_back()) {
-        // no lm_head on this stage
-    } else if (is_xefitq() && tp_size_ == 1 &&
-               (!find_kroq_zipf_header_key(st, "lm_head").empty() ||
-                (!st.has("lm_head.weight") && !find_kroq_zipf_header_key(st, "model.language_model.embed_tokens").empty()))) {
+    if (!pp_back() || vocab_local_ == 0) {
+        // no lm_head on this stage or empty vocab shard (e.g. KRZ1 Zipf TP peer rank)
+        if (has_zipf_lmh) use_int8_lmh_ = false;
+    } else if (has_zipf_lmh) {
         if (env_flag_on("XE_BF16_LMH")) {
             throw std::runtime_error(
                 "Fail-closed: --bf16-head is not supported on KroQ checkpoints with quantized KRZ1 lm_head "
@@ -20019,6 +20028,7 @@ void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, b
     certified_sparse_logits_active_ = false;
     const bool shadow_draft_ok = use_shadow_draft && has_shadow_lm_head_ && M >= 1 && M <= kQ4ExactVerifyRows;
     int eff_V = shadow_draft_ok ? lm_head_draft_.N : vocab_local_;
+    if (eff_V <= 0) return;
     if (tp_size_ > 1 && !use_shadow_draft) compute_topk = true;
     const size_t head_begin = l0_.ts_cursor_;
     bool certified_used = false;
@@ -24051,7 +24061,7 @@ void Qwen4Engine::finish_forward_batch_sync(int M, bool compute_lm_head, bool is
     }
     ue_finish_forward(M, is_verify);
     topk_ready_ = compute_lm_head;
-    if (compute_lm_head && dump_last_logits != nullptr) {
+    if (compute_lm_head && dump_last_logits != nullptr && vocab_local_ > 0) {
         int lm_M = is_verify ? M : 1;
         void* last_lg = static_cast<float*>(d_logits_) + (size_t)(lm_M - 1) * vocab_local_;
         ensure_full_logits_if_certified_m1();
@@ -25371,7 +25381,9 @@ void Qwen4TPGroup::merge_rank_topk(int rows, int* out_next_tokens) {
     const HostScope prof(HostPhase::TopkMerge);
     std::vector<Topk64Shard> shards;
     shards.reserve((size_t)tp_size_);
-    for (const auto& rk : ranks_) shards.push_back({rk->h_topk_val_, rk->h_topk_idx_, rk->vocab_start_});
+    for (const auto& rk : ranks_) {
+        if (rk->vocab_local_ > 0) shards.push_back({rk->h_topk_val_, rk->h_topk_idx_, rk->vocab_start_});
+    }
     merge_topk64(shards, rows, h_merged_topk_val_.data(), h_merged_topk_idx_.data(), out_next_tokens);
 }
 
@@ -25461,13 +25473,20 @@ void Qwen4TPGroup::read_all_logits(float* dst, int rows) {
         return;
     }
     // Every stage exists before the first copy is queued, then all ranks copy side by side.
-    for (auto& rk : ranks_) rk->ensure_logits_d2h_stage((size_t)rows * rk->vocab_local_);
     for (auto& rk : ranks_) {
-        rk->l0_.d2h(rk->logits_d2h_stage_.get(), rk->d_logits_, (size_t)rows * rk->vocab_local_ * sizeof(float));
+        if (rk->vocab_local_ > 0) rk->ensure_logits_d2h_stage((size_t)rows * rk->vocab_local_);
     }
-    for (auto& rk : ranks_) rk->l0_.sync();
+    for (auto& rk : ranks_) {
+        if (rk->vocab_local_ > 0) {
+            rk->l0_.d2h(rk->logits_d2h_stage_.get(), rk->d_logits_, (size_t)rows * rk->vocab_local_ * sizeof(float));
+        }
+    }
+    for (auto& rk : ranks_) {
+        if (rk->vocab_local_ > 0) rk->l0_.sync();
+    }
     for (auto& rk : ranks_) {
         const int vs = rk->vocab_start_, vl = rk->vocab_local_;
+        if (vl <= 0) continue;
         for (int m = 0; m < rows; ++m) {
             std::memcpy(dst + (size_t)m * V + vs, rk->logits_d2h_stage_.get() + (size_t)m * vl, (size_t)vl * sizeof(float));
         }
@@ -25486,8 +25505,12 @@ void Qwen4TPGroup::read_logits_row(int row, float* dst) {
         ranks_[0]->read_logits_row(row, dst);
         return;
     }
-    for (auto& rk : ranks_) rk->enqueue_logits_row(row, dst + rk->vocab_start_);
-    for (auto& rk : ranks_) rk->l0_.sync();
+    for (auto& rk : ranks_) {
+        if (rk->vocab_local_ > 0) rk->enqueue_logits_row(row, dst + rk->vocab_start_);
+    }
+    for (auto& rk : ranks_) {
+        if (rk->vocab_local_ > 0) rk->l0_.sync();
+    }
 }
 
 const void* Qwen4TPGroup::zero_wait_device_logits(int rows) {
