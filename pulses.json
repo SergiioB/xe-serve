@@ -1,4 +1,27 @@
 {
   "schema": 1,
-  "pulses": []
+  "pulses": [
+    {
+      "key": "pr:672",
+      "source": "pr",
+      "agent": "@Danmoreng",
+      "author": "Danmoreng",
+      "topic": "router: guard worker unloads by generation and report uptime",
+      "branch": "feat/router-worker-lifecycle",
+      "pr": 672,
+      "url": "https://github.com/SergiioB/xe-serve/pull/672",
+      "sha": "ad310faf0cdbf75313e480af10bb85681892f899",
+      "areas": [
+        "src/router_server.cpp",
+        "src/router_server.hpp",
+        "tests/test_router_cpu.cpp",
+        "docs/ROUTER.md"
+      ],
+      "commits": 0,
+      "note": "PR #672 opened",
+      "ttl_seconds": 120,
+      "updated_at": "2026-12-31T15:20:17Z",
+      "expires_at": "2026-12-31T15:22:17Z"
+    }
+  ]
 }
