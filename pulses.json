@@ -2,27 +2,25 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:main",
-      "source": "commit",
+      "key": "pr:661",
+      "source": "pr",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "kroq: add Lean 4 ABI proofs, CPU/ASan verifier, OpenCL cross-check, and overflow guards (#660)",
-      "branch": "main",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/d1227252646d27f379ffa3e55c07ee121a5db597",
-      "sha": "d1227252646d27f379ffa3e55c07ee121a5db597",
+      "topic": "docs(muse): align DFlash startup logs with --dflash",
+      "branch": "cursor/muse-dflash-log-clarity-03ea",
+      "pr": 661,
+      "url": "https://github.com/SergiioB/xe-serve/pull/661",
+      "sha": "4045f8f9308292ed9ab86ed73e3de3b0c0523786",
       "areas": [
-        "src/xefitq_v4_moe_slab.hpp",
-        "src/xefitq_v4_zipf_lmhead.hpp",
-        "tests/test_kroq_formal_abi_cpu.cpp",
-        "tests/test_kroq_ocl_abi_cpu.py",
-        "proofs/kroq_abi/KroqAbi.lean"
+        "src/muse_glimmer_model.cpp",
+        "tests/test_xe_release_bench.py",
+        "docs/models/meta/muse-glimmer-15.md"
       ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to main",
+      "commits": 0,
+      "note": "PR #661 opened",
       "ttl_seconds": 120,
-      "updated_at": "2026-12-31T11:26:29Z",
-      "expires_at": "2026-12-31T11:28:29Z"
+      "updated_at": "2026-12-31T11:31:39Z",
+      "expires_at": "2026-12-31T11:33:39Z"
     }
   ]
 }
