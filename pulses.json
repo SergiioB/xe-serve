@@ -1,35 +1,4 @@
 {
   "schema": 1,
-  "pulses": [
-    {
-      "key": "pr:648",
-      "source": "pr",
-      "agent": "@tuhochi",
-      "author": "tuhochi",
-      "topic": "fix(serving): enforce declared tool names and reject orphan controls across native tool formats",
-      "branch": "fix/nemochonk-orphan-args",
-      "pr": 648,
-      "url": "https://github.com/SergiioB/xe-serve/pull/648",
-      "sha": "6478753d53264e20f80e17c2e872da36b1027016",
-      "areas": [
-        "src/http_server.cpp",
-        "src/http_server.hpp",
-        "src/mistral_tool_constraint.hpp",
-        "src/nemochonk_model.cpp",
-        "src/nemochonk_model.hpp",
-        "src/nemochonk_slot_rows.hpp",
-        "src/sampler.hpp",
-        "src/sampling_params.hpp",
-        "src/structured_output.cpp",
-        "src/structured_output.hpp",
-        "tests/test_glm53_tools_cpu.cpp",
-        "tests/test_http_boundary_cpu.cpp"
-      ],
-      "commits": 0,
-      "note": "PR #648 ready_for_review",
-      "ttl_seconds": 120,
-      "updated_at": "2026-12-31T13:37:54Z",
-      "expires_at": "2026-12-31T13:39:54Z"
-    }
-  ]
+  "pulses": []
 }
