@@ -934,6 +934,28 @@ void SafetensorsStore::open_frk1_file(const std::string& path) {
                 ++registered_exp;
                 continue;
             }
+            if ((mode_name == "MODE_C_SLAB" || mode_name == "MODE_C_TRELLIS_3B") &&
+                bmap.count("slab_payload") && bmap.count("row_scales")) {
+                const TensorView v_p = mk_blob_view(bmap["slab_payload"]);
+                const TensorView v_s = mk_blob_view(bmap["row_scales"]);
+                const int n16 = (has_em && tm.at("extra_meta").has("n16")) ? (int)tm.at("extra_meta").at("n16").as_int() : 48;
+                const int magic = (has_em && tm.at("extra_meta").has("magic")) ? (int)tm.at("extra_meta").at("magic").as_int() : 0x3600;
+                const int stride = (has_em && tm.at("extra_meta").has("slab_stride_bytes"))
+                                       ? (int)tm.at("extra_meta").at("slab_stride_bytes").as_int()
+                                       : (v_p.shape.size() >= 2 ? (int)v_p.shape[1] : (int)v_p.nbytes);
+                const int unpadded = (has_em && tm.at("extra_meta").has("unpadded_expert_bytes"))
+                                         ? (int)tm.at("extra_meta").at("unpadded_expert_bytes").as_int()
+                                         : stride;
+                tensors_[name + ".frk1_mc_payload"] = v_p;
+                tensors_[name + ".frk1_mc_scales"]  = v_s;
+                metadata_[name + ".frk1_mode"]      = "mode_c";
+                metadata_[name + ".frk1_mc_n16"]    = std::to_string(n16);
+                metadata_[name + ".frk1_mc_stride"] = std::to_string(stride);
+                metadata_[name + ".frk1_mc_meta"]   = std::to_string(n16) + "," + std::to_string(stride) + "," +
+                                                      std::to_string(unpadded) + "," + std::to_string(magic);
+                ++registered_exp;
+                continue;
+            }
         }
 
         // 3. Non-expert tensors -> direct mmap view for raw, or zero-copy lazy virtuals
@@ -1043,6 +1065,34 @@ void SafetensorsStore::open_frk1_file(const std::string& path) {
                 frk1::decode_zipf_mckp_vocab_to_bf16(
                     v_rows, v_hid, perm_p, o0, o1, o2, t0w_p, t0s_p, t0_fp8,
                     t1p_p, t1s_p, sg_f, t1_nv, t1_gs, reinterpret_cast<uint16_t*>(dst_v));
+            });
+            ++decoded_non_exp;
+        } else if ((mode_name == "MODE_C_SLAB" || mode_name == "MODE_C_TRELLIS_3B") &&
+                   bmap.count("slab_payload") && bmap.count("row_scales")) {
+            const TensorView v_p = mk_blob_view(bmap["slab_payload"]);
+            const TensorView v_s = mk_blob_view(bmap["row_scales"]);
+            const int n16 = (has_em && tm.at("extra_meta").has("n16")) ? (int)tm.at("extra_meta").at("n16").as_int() : 48;
+            const int magic = (has_em && tm.at("extra_meta").has("magic")) ? (int)tm.at("extra_meta").at("magic").as_int() : 0x3600;
+            const int stride = (has_em && tm.at("extra_meta").has("slab_stride_bytes"))
+                                   ? (int)tm.at("extra_meta").at("slab_stride_bytes").as_int()
+                                   : (v_p.shape.size() >= 2 ? (int)v_p.shape[1] : (int)v_p.nbytes);
+            const int unpadded = (has_em && tm.at("extra_meta").has("unpadded_expert_bytes"))
+                                     ? (int)tm.at("extra_meta").at("unpadded_expert_bytes").as_int()
+                                     : stride;
+            tensors_[name + ".frk1_mc_payload"] = v_p;
+            tensors_[name + ".frk1_mc_scales"]  = v_s;
+            metadata_[name + ".frk1_mode"]      = "mode_c";
+            metadata_[name + ".frk1_mc_n16"]    = std::to_string(n16);
+            metadata_[name + ".frk1_mc_stride"] = std::to_string(stride);
+            metadata_[name + ".frk1_mc_meta"]   = std::to_string(n16) + "," + std::to_string(stride) + "," +
+                                                  std::to_string(unpadded) + "," + std::to_string(magic);
+            const uint8_t*  p_ptr = v_p.data;
+            const uint16_t* s_ptr = reinterpret_cast<const uint16_t*>(v_s.data);
+            const size_t rows = (size_t)lshape[0];
+            const size_t cols = nelems / std::max<size_t>(1, rows);
+            const size_t stride_sz = (size_t)stride;
+            add_virtual(name, "BF16", lshape, nelems * 2, [p_ptr, s_ptr, rows, cols, n16, stride_sz](void* dst_v) {
+                frk1::decode_mode_c_to_bf16(p_ptr, s_ptr, rows, cols, n16, stride_sz, reinterpret_cast<uint16_t*>(dst_v));
             });
             ++decoded_non_exp;
         } else if (mode_name == "MODE_N_INT4_G128" && bmap.count("w_packed") && bmap.count("w_scales")) {

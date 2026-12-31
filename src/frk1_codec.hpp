@@ -190,5 +190,90 @@ inline void decode_zipf_mckp_vocab_to_bf16(
     });
 }
 
+// Mode-C 0x3600 (2.50..3.50 bpw, n16 in {40..56} step 2) zero-SLM Horner cubic decoder.
+static inline std::array<uint32_t, 8> mode_c_radices(int n8) {
+    switch (n8) {
+        case 20: return {6, 6, 6, 6, 6, 5, 5, 5};
+        case 21: return {6, 6, 6, 6, 6, 6, 6, 6};
+        case 22: return {7, 7, 7, 7, 7, 6, 6, 6};
+        case 23: return {7, 7, 7, 7, 7, 7, 7, 7};
+        case 24: return {8, 8, 8, 8, 8, 8, 8, 8};
+        case 25: return {9, 9, 9, 9, 9, 8, 8, 8};
+        case 26: return {10, 10, 10, 9, 9, 9, 9, 9};
+        case 27: return {11, 11, 10, 10, 10, 10, 10, 10};
+        case 28: return {12, 12, 11, 11, 11, 11, 11, 11};
+        default: throw std::runtime_error("Unsupported Mode-C n8=" + std::to_string(n8));
+    }
+}
+
+static inline int8_t horner_0x3600_decode_int8(uint32_t code, uint32_t radix) noexcept {
+    const float u = (2.0f * (float)code / (float)(radix - 1u)) - 1.0f;
+    const float v = u * (54.0f + 73.0f * (u * u));
+    int q = (int)std::nearbyint(v);
+    if (q < -127) q = -127;
+    if (q > 127) q = 127;
+    return (int8_t)q;
+}
+
+static inline uint32_t mode_c_read_word(const uint8_t* slab, size_t bit_pos, int n8, size_t slab_bytes) noexcept {
+    const size_t bo = bit_pos >> 3;
+    const uint32_t sh = (uint32_t)(bit_pos & 7u);
+    const uint32_t b0 = (bo < slab_bytes) ? (uint32_t)slab[bo] : 0u;
+    const uint32_t b1 = (bo + 1 < slab_bytes) ? (uint32_t)slab[bo + 1] : 0u;
+    const uint32_t b2 = (bo + 2 < slab_bytes) ? (uint32_t)slab[bo + 2] : 0u;
+    const uint32_t b3 = (bo + 3 < slab_bytes) ? (uint32_t)slab[bo + 3] : 0u;
+    const uint32_t lo = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    const uint32_t mask = (1u << (uint32_t)n8) - 1u;
+    if (n8 <= 24 || sh == 0u) return (lo >> sh) & mask;
+    const uint32_t b4 = (bo + 4 < slab_bytes) ? (uint32_t)slab[bo + 4] : 0u;
+    return ((lo >> sh) | (b4 << (32u - sh))) & mask;
+}
+
+inline void decode_mode_c_to_bf16(const uint8_t* slab, const uint16_t* row_scales_fp16,
+                                  size_t rows, size_t cols, int n16, size_t slab_stride,
+                                  uint16_t* dst) {
+    const int n8 = n16 >> 1;
+    const auto radices = mode_c_radices(n8);
+    const size_t n_blk8 = cols >> 3;
+    float lut[8][12]{};
+    for (int i = 0; i < 8; ++i) {
+        for (uint32_t c = 0; c < radices[(size_t)i]; ++c) {
+            lut[i][c] = (float)horner_0x3600_decode_int8(c, radices[(size_t)i]) * (1.0f / 127.0f);
+        }
+    }
+    for (size_t r = 0; r < rows; ++r) {
+        const float sc = fp16_to_f32(row_scales_fp16[r]);
+        uint16_t* dr = dst + r * cols;
+        for (size_t b = 0; b < n_blk8; ++b) {
+            const size_t bit_pos = (r * n_blk8 + b) * (size_t)n8;
+            uint32_t rem = mode_c_read_word(slab, bit_pos, n8, slab_stride);
+            uint16_t* db = dr + b * 8;
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t rad = radices[(size_t)i];
+                const uint32_t code = rem % rad;
+                rem /= rad;
+                db[i] = f32_to_bf16_rn(lut[i][code] * sc);
+            }
+        }
+    }
+}
+
 } // namespace frk1
+
+enum class Q4Frk1MoeFmt : uint8_t { Nvfp4 = 0, Fp8Row = 1, ModeC = 2 };
+
+struct Q4Frk1MoeLayer {
+    bool active = false;
+    Q4Frk1MoeFmt gu_fmt = Q4Frk1MoeFmt::Nvfp4, dn_fmt = Q4Frk1MoeFmt::Nvfp4;
+    void* gu_w = nullptr; void* gu_s = nullptr;
+    size_t gu_w_bytes = 0, gu_s_bytes = 0;
+    float gu_sg = 1.0f;
+    int gu_n16 = 0, gu_slab_stride = 0;
+    void* dn_w = nullptr; void* dn_s = nullptr;
+    size_t dn_w_bytes = 0, dn_s_bytes = 0;
+    float dn_sg = 1.0f;
+    int dn_n16 = 0, dn_slab_stride = 0;
+    int E = 0, I = 0, H = 0;
+};
+
 } // namespace xe2

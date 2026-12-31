@@ -2,7 +2,7 @@
 // Copyright 2026 xe-serve contributors
 // Native Intel Xe2 (bmg_g21 / bmg_g31) OpenCL kernels for Frank (FRK1) Muse Glimmer 1.5 (30B).
 // Branchless high-MBU Xe2 vector unpack (verified bit-exact on Battlemage bmg_g21 / bmg_g31):
-//   - 128-GRF decode & strip (muse_glimmer_frk1_decode128, -DMG_FRK1_DECODE128_ONLY, 9 kernels, 0-spill gated):
+//   - 128-GRF decode & strip (muse_glimmer_frk1_decode128, -DMG_FRK1_DECODE128_ONLY, 11 kernels, 0-spill gated):
 //       1. mg_frk1_nvfp4_gemv_2r_bf16       (2-row/SG 2-stage pipelined NVFP4 GEMV -> BF16)
 //       2. mg_frk1_fp8_gemv_2r_bf16         (2-row/SG 2-stage pipelined FP8-row GEMV -> BF16)
 //       3. mg_frk1_fp8_qkv_gemv_bf16        (1-launch fused FP8-row Q+K+V GEMV -> d_q, d_k, d_v at M=1)
@@ -12,9 +12,11 @@
 //       7. mg_frk1_comp_b_add_bf16          (Vectorized 4-col/thread unroll-4 SLM-reduced SVD B^T-add)
 //       8. mg_frk1_fp8_lmhead_perm_f32      (Native Zipf Tier-0 FP8-row LM head -> perm-scattered FP32 + softcap)
 //       9. mg_frk1_nvfp4_lmhead_perm_f32    (Native Zipf Tier-1 NVFP4 LM head -> perm-scattered FP32 + softcap)
-//   - 256-GRF XMX DPAS (muse_glimmer_frk1, all 11 kernels, 0-spill gated):
-//      10. mg_frk1_fp8_xmx_m16_bf16         (Direct register-unpack M<=64 FP8-row BF16 XMX GEMM)
-//      11. mg_frk1_nvfp4_xmx_m16_bf16       (Direct register-unpack M<=64 NVFP4 BF16 XMX GEMM)
+//      10. mg_frk1_mc_gemv_2r_bf16          (2-row/SG Mode-C 0x3600 dense 2D GEMV -> BF16 for compact/)
+//      11. mg_frk1_mc_strip_dequant_bf16    (L2-strip dequant-once Mode-C 0x3600 -> VNNI BF16 for dp_gemm_bf16)
+//   - 256-GRF XMX DPAS (muse_glimmer_frk1, all 13 kernels, 0-spill gated):
+//      12. mg_frk1_fp8_xmx_m16_bf16         (Direct register-unpack M<=64 FP8-row BF16 XMX GEMM)
+//      13. mg_frk1_nvfp4_xmx_m16_bf16       (Direct register-unpack M<=64 NVFP4 BF16 XMX GEMM)
 
 #pragma OPENCL FP_CONTRACT OFF
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
@@ -105,6 +107,120 @@ inline float mgf_e2m1_dot8(uint pk, float8 x) {
 // Branchless 8-weight FP8 E4M3FN dot product (scaled by 2^-8).
 inline float mgf_e4m3_dot8(uint w0, uint w1, float8 x) {
     return mgf_dot8(convert_float8(xe2_e4m3_u32x2_to_h8(w0, w1)), x);
+}
+
+// Mode-C 0x3600 (n16 in {40..56} step 2, n8 = n16/2 in [20..28]) zero-SLM helpers.
+inline float mgf_mc_horner(uint code, float inv_rm1) {
+    const float u = fma((float)code, 2.0f * inv_rm1, -1.0f);
+    return rint(u * fma(73.0f, u * u, 54.0f));
+}
+
+inline uint mgf_mc_read_word(__global const uchar* slab, long bit_pos, int n8, int slab_stride) {
+    const long bo = bit_pos >> 3;
+    const uint sh = (uint)(bit_pos & 7L);
+    const uint b0 = (uint)slab[bo];
+    const uint b1 = (bo + 1 < slab_stride) ? (uint)slab[bo + 1] : 0u;
+    const uint b2 = (bo + 2 < slab_stride) ? (uint)slab[bo + 2] : 0u;
+    const uint b3 = (bo + 3 < slab_stride) ? (uint)slab[bo + 3] : 0u;
+    const uint lo = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    const uint mask = (1u << (uint)n8) - 1u;
+    if (n8 <= 24 || sh == 0u) return (lo >> sh) & mask;
+    const uint b4 = (bo + 4 < slab_stride) ? (uint)slab[bo + 4] : 0u;
+    return ((lo >> sh) | (b4 << (32u - sh))) & mask;
+}
+
+inline void mgf_mc_params(int n8, uint* r_hi, uint* r_lo, int* k_hi) {
+    if      (n8 == 20) { *r_hi = 6u;  *r_lo = 5u;  *k_hi = 5; }
+    else if (n8 == 21) { *r_hi = 6u;  *r_lo = 6u;  *k_hi = 8; }
+    else if (n8 == 22) { *r_hi = 7u;  *r_lo = 6u;  *k_hi = 5; }
+    else if (n8 == 23) { *r_hi = 7u;  *r_lo = 7u;  *k_hi = 8; }
+    else if (n8 == 24) { *r_hi = 8u;  *r_lo = 8u;  *k_hi = 8; }
+    else if (n8 == 25) { *r_hi = 9u;  *r_lo = 8u;  *k_hi = 5; }
+    else if (n8 == 26) { *r_hi = 10u; *r_lo = 9u;  *k_hi = 3; }
+    else if (n8 == 27) { *r_hi = 11u; *r_lo = 10u; *k_hi = 2; }
+    else               { *r_hi = 12u; *r_lo = 11u; *k_hi = 2; }
+}
+
+inline float mgf_mc_dot8(uint w, int n8, float8 x) {
+    if (n8 == 24) {
+        const float inv = 1.0f / 7.0f;
+        float d0 = mgf_mc_horner((w      ) & 7u, inv) * x.s0;
+        float d1 = mgf_mc_horner((w >>  3) & 7u, inv) * x.s1;
+        d0 = fma(mgf_mc_horner((w >>  6) & 7u, inv), x.s2, d0);
+        d1 = fma(mgf_mc_horner((w >>  9) & 7u, inv), x.s3, d1);
+        d0 = fma(mgf_mc_horner((w >> 12) & 7u, inv), x.s4, d0);
+        d1 = fma(mgf_mc_horner((w >> 15) & 7u, inv), x.s5, d1);
+        d0 = fma(mgf_mc_horner((w >> 18) & 7u, inv), x.s6, d0);
+        d1 = fma(mgf_mc_horner((w >> 21) & 7u, inv), x.s7, d1);
+        return d0 + d1;
+    }
+    if (n8 == 22) {
+        const float inv7 = 1.0f / 6.0f, inv6 = 1.0f / 5.0f;
+        uint q;
+        q = w / 7u; float d0 = mgf_mc_horner(w - q * 7u, inv7) * x.s0; w = q;
+        q = w / 7u; float d1 = mgf_mc_horner(w - q * 7u, inv7) * x.s1; w = q;
+        q = w / 7u; d0 = fma(mgf_mc_horner(w - q * 7u, inv7), x.s2, d0); w = q;
+        q = w / 7u; d1 = fma(mgf_mc_horner(w - q * 7u, inv7), x.s3, d1); w = q;
+        q = w / 7u; d0 = fma(mgf_mc_horner(w - q * 7u, inv7), x.s4, d0); w = q;
+        q = w / 6u; d1 = fma(mgf_mc_horner(w - q * 6u, inv6), x.s5, d1); w = q;
+        q = w / 6u; d0 = fma(mgf_mc_horner(w - q * 6u, inv6), x.s6, d0); w = q;
+        d1 = fma(mgf_mc_horner(w % 6u, inv6), x.s7, d1);
+        return d0 + d1;
+    }
+    uint r_hi, r_lo; int k_hi;
+    mgf_mc_params(n8, &r_hi, &r_lo, &k_hi);
+    const float inv_hi = 1.0f / (float)(r_hi - 1u);
+    const float inv_lo = 1.0f / (float)(r_lo - 1u);
+    const float xv[8] = {x.s0, x.s1, x.s2, x.s3, x.s4, x.s5, x.s6, x.s7};
+    float d0 = 0.0f, d1 = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint rad = (i < k_hi) ? r_hi : r_lo;
+        const float inv = (i < k_hi) ? inv_hi : inv_lo;
+        const uint q = w / rad;
+        const uint c = w - q * rad;
+        w = q;
+        if ((i & 1) == 0) d0 = fma(mgf_mc_horner(c, inv), xv[i], d0);
+        else              d1 = fma(mgf_mc_horner(c, inv), xv[i], d1);
+    }
+    return d0 + d1;
+}
+
+inline float8 mgf_mc_unpack8_f32(uint w, int n8) {
+    if (n8 == 24) {
+        const float inv = 1.0f / 7.0f;
+        return (float8)(
+            mgf_mc_horner((w      ) & 7u, inv), mgf_mc_horner((w >>  3) & 7u, inv),
+            mgf_mc_horner((w >>  6) & 7u, inv), mgf_mc_horner((w >>  9) & 7u, inv),
+            mgf_mc_horner((w >> 12) & 7u, inv), mgf_mc_horner((w >> 15) & 7u, inv),
+            mgf_mc_horner((w >> 18) & 7u, inv), mgf_mc_horner((w >> 21) & 7u, inv));
+    }
+    if (n8 == 22) {
+        const float inv7 = 1.0f / 6.0f, inv6 = 1.0f / 5.0f;
+        uint q;
+        q = w / 7u; const float v0 = mgf_mc_horner(w - q * 7u, inv7); w = q;
+        q = w / 7u; const float v1 = mgf_mc_horner(w - q * 7u, inv7); w = q;
+        q = w / 7u; const float v2 = mgf_mc_horner(w - q * 7u, inv7); w = q;
+        q = w / 7u; const float v3 = mgf_mc_horner(w - q * 7u, inv7); w = q;
+        q = w / 7u; const float v4 = mgf_mc_horner(w - q * 7u, inv7); w = q;
+        q = w / 6u; const float v5 = mgf_mc_horner(w - q * 6u, inv6); w = q;
+        q = w / 6u; const float v6 = mgf_mc_horner(w - q * 6u, inv6); w = q;
+        return (float8)(v0, v1, v2, v3, v4, v5, v6, mgf_mc_horner(w % 6u, inv6));
+    }
+    uint r_hi, r_lo; int k_hi;
+    mgf_mc_params(n8, &r_hi, &r_lo, &k_hi);
+    const float inv_hi = 1.0f / (float)(r_hi - 1u);
+    const float inv_lo = 1.0f / (float)(r_lo - 1u);
+    float fv[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint rad = (i < k_hi) ? r_hi : r_lo;
+        const float inv = (i < k_hi) ? inv_hi : inv_lo;
+        const uint q = w / rad;
+        fv[i] = mgf_mc_horner(w - q * rad, inv);
+        w = q;
+    }
+    return (float8)(fv[0], fv[1], fv[2], fv[3], fv[4], fv[5], fv[6], fv[7]);
 }
 
 // ============================================================================
@@ -957,6 +1073,136 @@ __kernel void mg_frk1_nvfp4_lmhead_perm_f32(
                 if (rem > 3) Logits[(long)(m0 + 3) * (long)V_local + (long)v1] = mgf_softcap(r13, out_mult, softcap);
             }
         }
+    }
+}
+
+// ============================================================================
+// 10. 2-Row/SG Mode-C 0x3600 Dense 2D GEMV -> BF16 (128-GRF, 0-spill)
+// Matches frank/mode_c.py bit-for-bit (n16 in {40..56} step 2, 0 SLM LUTs).
+// Grid: (ceil(N / 16), 1, 1), Local: (128, 1, 1) (8 SGs x 2 rows = 16 rows/WG)
+// ============================================================================
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void mg_frk1_mc_gemv_2r_bf16(
+    __global const ushort* restrict X,
+    __global const uchar*  restrict W,
+    __global const half*   restrict S,
+    __global ushort*       restrict Y,
+    const int M, const int K, const int N,
+    const int n16, const int slab_stride
+) {
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int n0   = ((int)get_group_id(0) * 8 + sg) * 2;
+    if (n0 >= N) return;
+    const int n1      = n0 + 1;
+    const bool has_n1 = (n1 < N);
+    const int n1_s    = has_n1 ? n1 : n0;
+
+    const int n_blk8 = K >> 3;
+    const int n8     = n16 >> 1;
+    const long r0_w0 = (long)n0   * (long)n_blk8;
+    const long r1_w0 = (long)n1_s * (long)n_blk8;
+    const float sc0  = convert_float(S[n0])   * (1.0f / 127.0f);
+    const float sc1  = convert_float(S[n1_s]) * (1.0f / 127.0f);
+
+    if (M == 1) {
+        __global const uint4* x_ptr = (__global const uint4*)X;
+        float acc0 = 0.0f, acc1 = 0.0f;
+        for (int b = lane; b < n_blk8; b += 16) {
+            const uint w0 = mgf_mc_read_word(W, (r0_w0 + (long)b) * (long)n8, n8, slab_stride);
+            const uint w1 = mgf_mc_read_word(W, (r1_w0 + (long)b) * (long)n8, n8, slab_stride);
+            const float8 xv = mgf_unpack_bf16_8(x_ptr[b]);
+            acc0 += mgf_mc_dot8(w0, n8, xv);
+            acc1 += mgf_mc_dot8(w1, n8, xv);
+        }
+        const float v0 = sub_group_reduce_add(acc0) * sc0;
+        const float v1 = sub_group_reduce_add(acc1) * sc1;
+        if (lane == 0) {
+            Y[n0] = mgf_f32_to_bf16(v0);
+            if (has_n1) Y[n1] = mgf_f32_to_bf16(v1);
+        }
+        return;
+    }
+
+    for (int m = 0; m < M; ++m) {
+        __global const uint4* x_ptr = (__global const uint4*)(X + (long)m * (long)K);
+        float acc0 = 0.0f, acc1 = 0.0f;
+        for (int b = lane; b < n_blk8; b += 16) {
+            const uint w0 = mgf_mc_read_word(W, (r0_w0 + (long)b) * (long)n8, n8, slab_stride);
+            const uint w1 = mgf_mc_read_word(W, (r1_w0 + (long)b) * (long)n8, n8, slab_stride);
+            const float8 xv = mgf_unpack_bf16_8(x_ptr[b]);
+            acc0 += mgf_mc_dot8(w0, n8, xv);
+            acc1 += mgf_mc_dot8(w1, n8, xv);
+        }
+        const float v0 = sub_group_reduce_add(acc0) * sc0;
+        const float v1 = sub_group_reduce_add(acc1) * sc1;
+        if (lane == 0) {
+            const long row_o = (long)m * (long)N;
+            Y[row_o + n0] = mgf_f32_to_bf16(v0);
+            if (has_n1) Y[row_o + n1] = mgf_f32_to_bf16(v1);
+        }
+    }
+}
+
+// ============================================================================
+// 11. L2-Strip Dequant-Once Mode-C 0x3600 -> VNNI BF16 (128-GRF, 0-spill)
+// Matches exact W_strip[n_cnt/16][K/16][8][16] layout of mg_nvfp4_strip_dequant_bf16!
+// Grid: (ceil(n_cnt / 64), K / 128, 1), Local: (64, 1, 1)
+// ============================================================================
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void mg_frk1_mc_strip_dequant_bf16(
+    __global const uchar* restrict W,
+    __global const half*  restrict S,
+    __global uint*        restrict W_strip,
+    const int n_begin, const int n_cnt, const int K,
+    const int n16, const int slab_stride
+) {
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int nt     = (int)get_group_id(0) * 4 + sg;
+    const int nt_tot = n_cnt >> 4;
+    if (nt >= nt_tot) return;
+
+    const int G      = K >> 7;
+    const int kb_tot = K >> 4;
+    const int n_blk8 = K >> 3;
+    const int n8     = n16 >> 1;
+    const int n0     = n_begin + nt * 16;
+    const int blk_l  = lane >> 1;
+    const int p0     = (lane & 1) << 2;
+    const int g_step = (int)get_num_groups(1);
+    const float sc_lane = convert_float(S[n0 + lane]) * (1.0f / 127.0f);
+
+    __global uint* wt = W_strip + (long)nt * (long)kb_tot * 128L;
+    __local uint s_T[4][8][8][17];
+
+    for (int g = (int)get_group_id(1); g < G; g += g_step) {
+        const long ku = ((long)g << 4) + (long)lane;
+        #pragma unroll 1
+        for (int r = 0; r < 16; ++r) {
+            const long w_idx = (long)(n0 + r) * (long)n_blk8 + ku;
+            const uint word  = mgf_mc_read_word(W, w_idx * (long)n8, n8, slab_stride);
+            const float sc   = sub_group_broadcast(sc_lane, (uint)r);
+            const float8 wf  = mgf_mc_unpack8_f32(word, n8) * sc;
+            const uint4 q    = as_uint4(intel_convert_bfloat168_as_ushort8(wf));
+            s_T[sg][blk_l][p0 + 0][r] = q.x;
+            s_T[sg][blk_l][p0 + 1][r] = q.y;
+            s_T[sg][blk_l][p0 + 2][r] = q.z;
+            s_T[sg][blk_l][p0 + 3][r] = q.w;
+        }
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+        const int kb_base = g << 3;
+        #pragma unroll 1
+        for (int b = 0; b < 8; ++b) {
+            __global uint* dst = wt + (long)(kb_base + b) * 128L;
+            #pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                dst[p * 16 + lane] = s_T[sg][b][p][lane];
+            }
+        }
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
     }
 }
 

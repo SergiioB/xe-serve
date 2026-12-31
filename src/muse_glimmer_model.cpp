@@ -78,6 +78,7 @@ enum class MuseFrk1Kind : uint8_t {
     None = 0,
     Fp8Row = 1,
     ZipfLmHead = 2,
+    ModeC = 3,
 };
 
 struct MuseLinear {
@@ -111,9 +112,12 @@ struct MuseLinear {
     size_t zipf_t0_s_bytes = 0;
     size_t zipf_t1_p_bytes = 0;
     size_t zipf_t1_s_bytes = 0;
+    int mc_n16 = 0;
+    int mc_slab_stride = 0;
     bool is_xefitq() const noexcept { return xefitq_id >= 0; }
     bool is_frk1_fp8() const noexcept { return frk1_kind == MuseFrk1Kind::Fp8Row; }
     bool is_frk1_zipf() const noexcept { return frk1_kind == MuseFrk1Kind::ZipfLmHead; }
+    bool is_frk1_mc() const noexcept { return frk1_kind == MuseFrk1Kind::ModeC; }
 };
 
 // One allocation for weights, scales and offsets, in this order and sized by w_bytes / sc_bytes / off_bytes.
@@ -618,6 +622,54 @@ MuseLinear load_muse_linear(L0Runtime& rt, const SafetensorsStore& st, Safetenso
                 L0Runtime::DmaUnwindGuard guard(rt);
                 rt.h2d(lin.w_dev, sl_w.data(), lin.w_bytes); // h2d-batch-synced
                 rt.h2d(lin.sc_dev, tv_s.data + (size_t)row_off * sizeof(float), lin.sc_bytes); // h2d-batch-synced
+                rt.sync();
+            }
+            lin.weight_bytes = lin.w_bytes + lin.sc_bytes;
+            weight_vram_acc += lin.weight_bytes;
+            return lin;
+        }
+        // 4. Native FRK1 Mode-C 0x3600 dense 2D linear (compact/, 2.50..3.50 bpw, zero-SLM Horner decode)
+        if (st.has(wkey + ".frk1_mc_payload") && st.has(wkey + ".frk1_mc_scales")) {
+            if ((full_k % 32) != 0 || col_off != 0 || local_k != full_k) {
+                throw std::runtime_error("MuseGlimmer FRK1: Mode-C requires full K divisible by 32 for '" + base_name + "'");
+            }
+            const auto& md = st.metadata();
+            const TensorView& tv_p = st.get(wkey + ".frk1_mc_payload");
+            const TensorView& tv_s = st.get(wkey + ".frk1_mc_scales");
+            const int n16 = md.count(wkey + ".frk1_mc_n16") ? std::stoi(md.at(wkey + ".frk1_mc_n16")) : 48;
+            const int n8  = n16 >> 1;
+            const int full_stride = md.count(wkey + ".frk1_mc_stride")
+                                        ? std::stoi(md.at(wkey + ".frk1_mc_stride"))
+                                        : (int)tv_p.nbytes;
+            if (tv_s.nbytes != (size_t)full_n * sizeof(uint16_t)) {
+                throw std::runtime_error("MuseGlimmer FRK1: Mode-C row_scales byte-size mismatch for '" + base_name + "'");
+            }
+            lin.fmt = MuseQuantFormat::BF16;
+            lin.frk1_kind = MuseFrk1Kind::ModeC;
+            lin.mc_n16 = n16;
+            if (row_off == 0 && local_n == full_n) {
+                lin.mc_slab_stride = full_stride;
+                lin.w_bytes  = tv_p.nbytes;
+                lin.sc_bytes = tv_s.nbytes;
+                alloc_linear_weights(rt, lin);
+                stream.upload(st, tv_p, lin.w_dev);
+                stream.upload(st, tv_s, lin.sc_dev);
+            } else {
+                if ((full_k % 64) != 0) {
+                    throw std::runtime_error("MuseGlimmer FRK1: Mode-C row-slice requires K divisible by 64 for '" + base_name + "'");
+                }
+                const size_t row_bytes = ((size_t)(full_k >> 3) * (size_t)n8) >> 3;
+                const size_t loc_bytes = (size_t)local_n * row_bytes;
+                const size_t loc_stride = ((loc_bytes + 4095u) / 4096u) * 4096u;
+                lin.mc_slab_stride = (int)loc_stride;
+                lin.w_bytes  = loc_stride;
+                lin.sc_bytes = (size_t)local_n * sizeof(uint16_t);
+                alloc_linear_weights(rt, lin);
+                std::vector<uint8_t> sl_w(loc_stride, 0);
+                std::memcpy(sl_w.data(), tv_p.data + (size_t)row_off * row_bytes, loc_bytes);
+                L0Runtime::DmaUnwindGuard guard(rt);
+                rt.h2d(lin.w_dev, sl_w.data(), loc_stride); // h2d-batch-synced
+                rt.h2d(lin.sc_dev, tv_s.data + (size_t)row_off * sizeof(uint16_t), lin.sc_bytes); // h2d-batch-synced
                 rt.sync();
             }
             lin.weight_bytes = lin.w_bytes + lin.sc_bytes;
@@ -1987,6 +2039,8 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_frk1_comp_b_add_bf16 = nullptr;
     ze_kernel_handle_t k_frk1_fp8_lmhead_perm_f32 = nullptr;
     ze_kernel_handle_t k_frk1_nvfp4_lmhead_perm_f32 = nullptr;
+    ze_kernel_handle_t k_frk1_mc_gemv_2r_bf16 = nullptr;
+    ze_kernel_handle_t k_frk1_mc_strip_dequant_bf16 = nullptr;
     void* d_frk1_comp_h = nullptr;
     size_t frk1_comp_h_bytes = 0;
     int frk1_max_comp_rank = 0;
@@ -2678,6 +2732,8 @@ struct MuseGlimmerModel::Impl {
         k_frk1_comp_b_add_bf16          = rt->get_kernel(mod_frk1_128, "mg_frk1_comp_b_add_bf16");
         k_frk1_fp8_lmhead_perm_f32      = rt->get_kernel(mod_frk1_128, "mg_frk1_fp8_lmhead_perm_f32");
         k_frk1_nvfp4_lmhead_perm_f32    = rt->get_kernel(mod_frk1_128, "mg_frk1_nvfp4_lmhead_perm_f32");
+        k_frk1_mc_gemv_2r_bf16          = rt->get_kernel(mod_frk1_128, "mg_frk1_mc_gemv_2r_bf16");
+        k_frk1_mc_strip_dequant_bf16    = rt->get_kernel(mod_frk1_128, "mg_frk1_mc_strip_dequant_bf16");
         k_frk1_fp8_xmx_m16_bf16         = rt->get_kernel(mod_frk1_256, "mg_frk1_fp8_xmx_m16_bf16");
         k_frk1_nvfp4_xmx_m16_bf16       = rt->get_kernel(mod_frk1_256, "mg_frk1_nvfp4_xmx_m16_bf16");
     }
@@ -4740,6 +4796,30 @@ struct MuseGlimmerModel::Impl {
         }
     }
 
+    // L2-Strip Dequant-Once helper for FRK1 Mode-C 0x3600 -> VNNI BF16 XMX (M > 1, K % 128 == 0, N % 16 == 0).
+    void launch_frk1_mc_l2strip_bf16(const MuseLinear& lin, void* x, void* y, int M) {
+        const int K = lin.K;
+        const int N = lin.N;
+        const size_t a_panel_bytes = (size_t)std::min(M, 512) * (size_t)K * sizeof(uint16_t);
+        const size_t avail = (q4_l2_target_bytes > a_panel_bytes) ? (q4_l2_target_bytes - a_panel_bytes) : q4_strip_min_bytes;
+        const size_t strip_budget = std::max(q4_strip_min_bytes, std::min(q4_strip_cap_bytes, avail));
+        int strip_n = (int)(strip_budget / ((size_t)K * sizeof(uint16_t)));
+        strip_n = std::max(128, (strip_n / 128) * 128);
+        const uint32_t gy_dq = (uint32_t)(K / 128);
+        for (int nb = 0; nb < N; nb += strip_n) {
+            const int nc = std::min(strip_n, N - nb);
+            rt->launch(k_frk1_mc_strip_dequant_bf16, ceil_div_u32(nc, 64), gy_dq, 1, 64, 1, 1,
+                       lin.w_dev, lin.sc_dev, d_q4_strip, nb, nc, K, lin.mc_n16, lin.mc_slab_stride);
+            if (M <= 768 && nc <= 768) {
+                rt->launch(k_nvfp4_dp_gemm_bf16_sm, ceil_div_u32(nc, 128), ceil_div_u32(M, 64), 1, 128, 1, 1,
+                           x, d_q4_strip, y, M, nc, K, N, nb);
+            } else {
+                rt->launch(k_nvfp4_dp_gemm_bf16, ceil_div_u32(nc, 128), ceil_div_u32(M, 128), 1, 256, 1, 1,
+                           x, d_q4_strip, y, M, nc, K, N, nb);
+            }
+        }
+    }
+
     // Apply closed-form FRK1 BF16 SVD linear compensator: Y[m, col_off..col_off+N] += scale * (X[m, :] @ A^T) @ B_T.
     void launch_frk1_comp_apply(const MuseLayerWeights::Frk1CompProj& c, const void* x, void* y,
                                 int M, int dst_stride, int col_off) {
@@ -4877,6 +4957,14 @@ struct MuseGlimmerModel::Impl {
                 } else {
                     rt->launch(k_q4_gemm_xmx_bf16, ceil_div_u32(N, 64), ceil_div_u32(M, 32), 1, 64, 1, 1,
                                x, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
+                }
+            } else if (lin.is_frk1_mc()) {
+                const bool aligned_128 = (K % 128) == 0 && (N % 16) == 0;
+                if (M == 1 || !aligned_128 || !allow_xmx) {
+                    rt->launch(k_frk1_mc_gemv_2r_bf16, ceil_div_u32(N, 16), 1, 1, 128, 1, 1,
+                               x, lin.w_dev, lin.sc_dev, y, M, K, N, lin.mc_n16, lin.mc_slab_stride);
+                } else {
+                    launch_frk1_mc_l2strip_bf16(lin, x, y, M);
                 }
             } else if (lin.is_frk1_fp8()) {
                 const bool aligned_32  = (K % 32) == 0 && (N % 16) == 0;

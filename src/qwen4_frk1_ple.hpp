@@ -28,25 +28,15 @@
 
 namespace xe2 {
 
-struct Q4Frk1MoeLayer {
-    bool active = false, gu_is_fp8 = false, dn_is_fp8 = false;
-    void* gu_w = nullptr;
-    void* gu_s = nullptr;
-    size_t gu_w_bytes = 0, gu_s_bytes = 0;
-    float gu_sg = 1.0f;
-    void* dn_w = nullptr;
-    void* dn_s = nullptr;
-    size_t dn_w_bytes = 0, dn_s_bytes = 0;
-    float dn_sg = 1.0f;
-    int E = 0, I = 0, H = 0;
-};
-
 struct Q4Frk1Kernels {
     ze_module_handle_t mod = nullptr, mod_128 = nullptr;
-    ze_kernel_handle_t nvfp4_w13 = nullptr, nvfp4_w2_red_sh = nullptr;
-    ze_kernel_handle_t fp8_w13 = nullptr, fp8_w2_red_sh = nullptr, gather_x = nullptr;
+    ze_kernel_handle_t nvfp4_w13 = nullptr, nvfp4_w2_red_sh = nullptr, nvfp4_w2 = nullptr;
+    ze_kernel_handle_t fp8_w13 = nullptr, fp8_w2_red_sh = nullptr, fp8_w2 = nullptr;
+    ze_kernel_handle_t mc_w13 = nullptr, mc_w2_red_sh = nullptr, mc_w2 = nullptr;
+    ze_kernel_handle_t gather_x = nullptr;
     ze_kernel_handle_t nvfp4_w13_xmx = nullptr, nvfp4_w2_xmx = nullptr;
     ze_kernel_handle_t fp8_w13_xmx = nullptr, fp8_w2_xmx = nullptr;
+    ze_kernel_handle_t mc_w13_xmx = nullptr, mc_w2_xmx = nullptr;
 };
 
 struct Qwen4Frk1PleShard {
