@@ -13,6 +13,7 @@
 #include <vector>
 
 struct JsonVal;
+struct ChatTemplateOptions;
 class Tokenizer;
 
 namespace xe2 {
@@ -72,6 +73,8 @@ public:
                      std::shared_ptr<const StructuredVocabulary> vocabulary, bool starts_in_thinking,
                      std::string_view thinking_end = "</think>", int thinking_start = -1,
                      std::shared_ptr<LiveRepoConstraintRuntime> live_repo = nullptr);
+    StructuredOutput(const Tokenizer& tokenizer, std::shared_ptr<const StructuredVocabulary> vocabulary,
+                     const JsonVal& tools, const ChatTemplateOptions& options, const std::string& family);
     ~StructuredOutput();
 
     // The grammar position. Valid only for the object that saved it.
@@ -98,6 +101,7 @@ public:
     bool prefix_is_valid(std::string_view text);
     bool complete() const;
     bool is_thinking() const;
+    bool can_try_unmasked_topk() const;
     // Returns true when thinking is active AND none of the top-k candidate tokens are blocked by
     // EOS or an invalid post-delimiter JSON suffix. When true, sampling directly from GPU top-k
     // is mathematically identical to masking the full vocabulary first.

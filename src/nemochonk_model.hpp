@@ -367,7 +367,7 @@ public:
     int mtp_propose_sampled_topk(const std::vector<int32_t>& hist, int pos, int k,
                                  const NemoChonkModel::MtpTopKSampleFn& sample_fn,
                                  std::vector<int32_t>& out_drafts, std::vector<std::vector<int>>& out_q_ids,
-                                 std::vector<std::vector<float>>& out_q_probs);
+                                 std::vector<std::vector<float>>& out_q_probs, bool seeded_chain = false);
     std::string mtp_stats() const;
     std::string describe() const;
     std::string tier_stats() const;

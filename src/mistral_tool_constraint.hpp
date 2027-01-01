@@ -29,6 +29,7 @@ public:
     MistralToolConstraint(const Tokenizer& tok, std::shared_ptr<const StructuredVocabulary> vocab,
                           const JsonVal& chat_tools, const ChatTemplateOptions& opt);
 
+    int args_id() const { return args_id_; }
     int opener() const { return open_id_; }
     bool active() const { return node_ >= 0 || arguments_ != nullptr; }
     void mask(float* logits, int size, const std::set<int>& eos);

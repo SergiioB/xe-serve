@@ -257,6 +257,7 @@ void with_server(const Tokenizer& tok, const std::function<void(int)>& body) {
     cfg.model_family = "glm5_next";
     cfg.max_seq = 1 << 16;
     cfg.default_thinking = false;
+    cfg.constrain_native_tools = true;
     int exit_code = -1;
     std::thread server([&] {
         exit_code = run_openai_http_server(cfg, tok, [](const GenerateRequest& r, TokenCallback cb) { return g_backend.run(r, cb); });
@@ -313,6 +314,20 @@ void test_http(const Tokenizer& tok) {
               "chat: parallel GLM XML calls become tool_calls", plain);
         {
             std::lock_guard lock(g_backend.mu);
+            auto& g = g_backend.last.structured;
+            check(bool(g), "native grammar attached to the HTTP request");
+            if (g) {
+                const int candidate[] = {kArgKey, kToolCall};
+                const float scores[] = {100.f, 1.f};
+                check(!g->thinking_topk_unblocked(scores, candidate, 2, {kEnd}), "orphan key blocks compact draw");
+                check(g->thinking_topk_unblocked(scores + 1, candidate + 1, 1, {kEnd}), "call start keeps compact draw");
+                for (int id : tok.encode(kWeatherXml + kSearchXml, false, true)) {
+                    const auto mask = g->prepare_gpu_bitmask({kEnd}, -1, tok.vocab_size());
+                    check(mask.bitmask_words[id / 32] & (1u << (id % 32)), "native GLM token allowed");
+                    g->accept(id);
+                }
+                check(g->complete(), "second GLM call returns to text");
+            }
             check(g_backend.last.thinking_tool_call_id == kToolCall, "chat: <tool_call> can terminate GLM reasoning");
         }
         check(has(last_prompt(tok), "<|system|>\n# Tools\n\nYou may call one or more functions"), "chat: the prompt carries the tools");

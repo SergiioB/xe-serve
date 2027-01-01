@@ -839,12 +839,14 @@ void test_sampling_ranges(int port) {
         const auto resp = request(port, "/v1/responses", std::string(R"({"input":"a","top_p":)") + ok + "}");
         check(status_of(resp) == "HTTP/1.1 200 OK", std::string("top_p ") + ok + " is accepted", resp);
     }
+    check(!g_backend.last.sampling.explicit_seed, "generated seeds leave the default sampler active");
     // The highest probability is below 1%. Rounding top_p=0 up to 0.01 admits a second token.
     for (int k : {0, 150}) {
         const auto resp = request(port, "/v1/completions",
             R"({"prompt":"a","temperature":1,"top_p":0,"seed":42,"top_k":)" + std::to_string(k) + "}");
         check(status_of(resp) == "HTTP/1.1 200 OK", "top_p=0 with a wide nucleus is accepted", resp);
         const auto sp = g_backend.last.sampling;
+        check(sp.explicit_seed && sp.seed == 42, "an explicit seed equal to the default is still explicit");
         check(sp.top_p == 0.0f && sp.top_k == k, "zero top_p preserves explicit top_k");
         xe2::Sampler sampler(sp, {});
         float logits[200] = {};
@@ -1300,6 +1302,14 @@ void test_mistral_tools(int port, const Tokenizer& tok, bool constrained) {
         check(has(status_of(ok), " 200 ") && has(ok, c.call) && has(ok, R"("name":"edit")") && has(ok, "fixture") &&
                   !has(ok, "[TOOL_CALLS]") && !has(ok, "[ARGS]") && (!stream || has(ok, c.done)),
               label + " returns a complete edit", ok);
+        const auto orphan = send("write_stdin[ARGS]{}");
+        check(!has(orphan, c.call) && !has(orphan, "[ARGS]") &&
+                  (stream ? has(orphan, c.error) : has(status_of(orphan), " 500 ")),
+              label + " rejects an orphan control before publication", orphan);
+        const auto example_text = send("write_stdin[ARGS]{}", "", false);
+        check(has(status_of(example_text), " 200 ") && !has(example_text, c.call) && !has(example_text, c.error) &&
+                  (stream || has(example_text, "write_stdin[ARGS]{}")),
+              label + " keeps literal example text inert", example_text);
         const auto failed = send(bad);
         check(clean(failed) && (stream ? has(status_of(failed), " 200 ") && has(failed, c.error) && !has(failed, c.done) &&
                                           (!responses || has(failed, R"("code":"invalid_tool_call")"))

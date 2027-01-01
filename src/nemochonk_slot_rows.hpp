@@ -145,6 +145,21 @@ inline bool nc_slot_step_drafts(size_t writers) {
 
 // Deciding whether to submit a proposal must be independent of the draw
 // from q. Otherwise verification against q uses the wrong proposal law.
+// Only the explicitly seeded TP2 verifier can ignore the proposal law.
+inline bool nc_seeded_chain(bool coupled, bool tp2, int k, bool compact, bool exact_draft) {
+    return coupled && tp2 && k == 3 && compact && !exact_draft;
+}
+
+// Top-K proposals are sorted by descending probability. Extra rows pay off
+// only when the target is likely to follow the entire proposed prefix.
+inline bool nc_extend_seeded_chain(const std::vector<std::vector<float>>& probs) {
+    if (probs.empty() || probs.size() > 2 || probs[0].empty()) return false;
+    const float first = probs[0][0];
+    if (!(first >= 0.75f && first <= 1.f)) return false;
+    if (probs.size() == 1) return true;
+    return !probs[1].empty() && probs[1][0] <= 1.f && first * probs[1][0] >= 0.85f;
+}
+
 inline bool nc_confident_proposal(const std::vector<float>& probs, float threshold) {
     return !probs.empty() && *std::max_element(probs.begin(), probs.end()) >= threshold;
 }
@@ -242,6 +257,7 @@ struct NcStepOutput {
     std::array<std::vector<float>, 2> full;
     float min_p = 0.0f, temperature = 1.0f, top_p = 1.0f;
     int top_k = 0;
+    int idle_veto = -1;  // A single excluded control can change the Top-K or Min-P cutoff.
     bool keep_full = false;  // a tool grammar masks these rows: certification of the unmasked row is not enough
     int shared = 0, draft_rows = 0, fallbacks = 0;
 
@@ -254,7 +270,10 @@ struct NcStepOutput {
         for (auto& v : full) v.clear();
         for (int i = 0; i <= drafts; ++i) {
             rows[i] = batch[first + i];
-            if (keep_full ||
+            const auto& row = rows[i];
+            const bool veto_present = idle_veto >= 0 &&
+                std::find(row.idx, row.idx + row.count, idle_veto) != row.idx + row.count;
+            if (keep_full || veto_present ||
                 ((min_p > 0.0f || top_k > 0) && !nc_row_certified(rows[i], min_p, temperature, top_k))) {
                 read((int)first + i, full[i]);
                 ++fallbacks;
@@ -355,8 +374,13 @@ inline std::string nc_slots_residency_error(int slots, bool exl3, bool tier_acti
     return {};
 }
 
-// Whether EXL3 experts may skip the tier when all of them fit in VRAM. One slot does by default, several slots only with
-// XE_NC_X3_SLOT_RESIDENT=1 (`slot_opt_in`). XE_NC_X3_TIER=1 (`force_tier`) always keeps the tier.
+// Keep the TP2 expert path and prefill chunking consistent across slot counts.
+// This is a preference only. The loader still checks kernels, scratch and VRAM.
+inline bool nc_exl3_slot_resident_default(int tp_size) {
+    return tp_size == 2;
+}
+
+// XE_NC_X3_TIER=1 always keeps the tier.
 inline bool nc_exl3_can_reside(bool resident_kernels, int slots, bool slot_opt_in, bool force_tier) {
     return resident_kernels && !force_tier && (slots <= 1 || slot_opt_in);
 }

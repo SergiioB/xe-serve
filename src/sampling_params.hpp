@@ -39,6 +39,8 @@ struct SamplingParams {
     static constexpr size_t kMaxLogitBias = 1024;
     std::vector<std::pair<int32_t, float>> logit_bias; // sorted, unique token IDs
 
+    bool explicit_seed = false; // Distinguish reproducible requests from server-generated seeds.
+
     bool reports_logprobs() const { return logprob_top >= 0; }
     bool has_history_penalties() const {
         return presence_penalty != 0.0f || frequency_penalty != 0.0f || repetition_penalty != 1.0f;

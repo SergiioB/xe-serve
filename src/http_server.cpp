@@ -53,6 +53,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace {
 
@@ -1141,8 +1142,8 @@ bool parse_dsml_invoke(std::string_view body, const std::unordered_map<std::stri
 class ToolCallStreamParser {
 public:
     explicit ToolCallStreamParser(const std::unordered_map<std::string, ToolParamSchema>& schemas,
-                                  ToolFormat format = ToolFormat::Qwen)
-        : schemas_(schemas), format_(format),
+                                  ToolFormat format = ToolFormat::Qwen, std::string forced_name = {})
+        : schemas_(schemas), forced_name_(std::move(forced_name)), format_(format),
           open_(format == ToolFormat::Gemma ? "<|tool_call>" : format == ToolFormat::GemmaLegacy ? "<|call>" : format == ToolFormat::Hy41 ? "<tool_call:opensource>" : "<tool_call>"),
           close_(format == ToolFormat::Gemma ? "<tool_call|>" : format == ToolFormat::GemmaLegacy ? "<call|>" : format == ToolFormat::Hy41 ? "</tool_call:opensource>" : "</tool_call>") {
         if (format_ == ToolFormat::MistralV15) open_ = "[TOOL_CALLS]";
@@ -1168,6 +1169,27 @@ public:
 
     // Test seam: frame calls by control-token IDs without a Tokenizer (the state use_control_tokens sets).
     void use_control_token_ids(int32_t open_id, int32_t close_id) { open_id_ = open_id; close_id_ = close_id; }
+
+    // Check native controls only. Ordinary bytes spelling a tag are still
+    // handled by the format parser. A stop string can delay the opener.
+    bool accept_control(std::string_view tag) {
+        if (format_ == ToolFormat::DeepSeekDsml || format_ == ToolFormat::MuseAtem)
+            return true; // DSML shares a marker across tags. ATEM uses ordinary text.
+        if (tag == open_) {
+            pending_open_ = true;
+            return true;
+        }
+        if (format_ == ToolFormat::Hy41 && tag == "<tool_calls:opensource>") {
+            hy_block_ = true;
+            return true;
+        }
+        if (format_ == ToolFormat::Hy41 && tag == "</tool_calls:opensource>")
+            return std::exchange(hy_block_, false);
+        if (tag == close_ || tag == "[ARGS]" || tag == "[CALL_ID]" ||
+            tag == xe2::gemma_quote || tag.starts_with("<arg_") || tag.starts_with("</arg_"))
+            return in_call_ || pending_open_;
+        return false;
+    }
 
     bool invalid_call() const { return invalid_call_; }
     const std::string& invalid_call_text() const { return invalid_call_text_; }
@@ -1196,17 +1218,15 @@ public:
         ToolParseOut out;
         // A leading malformed Mistral call stays fail-closed; once a valid call has been parsed,
         // malformed siblings are recovered instead of latching and dropping later calls.
-        if (text.empty() || (invalid_call_ && next_index_ == 0)) return out;
+        if (text.empty() || (format_ == ToolFormat::MistralV15 && invalid_call_ && next_index_ == 0)) return out;
         if (format_ == ToolFormat::MuseAtem) {
             auto mo = muse_parser_->push(text);
             out.content = std::move(mo.content);
             for (auto& mc : mo.calls) {
                 ParsedToolCall tc;
-                tc.index = next_index_++;
-                tc.id = make_tool_call_id();
                 tc.name = std::move(mc.name);
                 tc.arguments_json = std::move(mc.arguments_json);
-                out.calls.push_back(std::move(tc));
+                add_call(out, std::move(tc));
             }
             return out;
         }
@@ -1246,6 +1266,7 @@ public:
                     }
                     hold_.erase(0, pos + open_.size());
                     in_call_ = true;
+                    pending_open_ = false;
                     literal_call_ = literal;
                     qwen_close_scan_ = 0;
                     pending_end_ = 0;
@@ -1291,6 +1312,7 @@ public:
                         if (!gap.empty() && !is_all_ascii_ws(gap)) add_text(out, gap);
                         hold_.erase(0, pos + open_.size());
                         in_call_ = true;
+                        pending_open_ = false;
                         literal_call_ = false;
                         pending_end_ = 0;
                         qwen_close_scan_ = 0;
@@ -1298,8 +1320,6 @@ public:
                         else {
                             ParsedToolCall tc;
                             if (parse_tool_call_body(body, schemas_, tc)) {
-                                tc.index = next_index_++;
-                                tc.id = make_tool_call_id();
                                 add_call(out, std::move(tc));
                             }
                         }
@@ -1348,8 +1368,6 @@ public:
                         : format_ == ToolFormat::Hy41 ? parse_hy41_tool_call_body(body, schemas_, tc)
                                                      : parse_tool_call_body(body, schemas_, tc);
                     if (valid) {
-                        tc.index = next_index_++;
-                        tc.id = make_tool_call_id();
                         add_call(out, std::move(tc));
                     } else {
                         add_text(out, open_ + body + close_);
@@ -1370,11 +1388,9 @@ public:
             out.content = std::move(mo.content);
             for (auto& mc : mo.calls) {
                 ParsedToolCall tc;
-                tc.index = next_index_++;
-                tc.id = make_tool_call_id();
                 tc.name = std::move(mc.name);
                 tc.arguments_json = std::move(mc.arguments_json);
-                out.calls.push_back(std::move(tc));
+                add_call(out, std::move(tc));
             }
             return out;
         }
@@ -1400,12 +1416,8 @@ public:
                 end_stream(hold_, out, /*framed=*/false);
             } else if (format_ == ToolFormat::Qwen && parse_xml_tool_call(ascii_trim(hold_), schemas_, tc, /*framed=*/false)) {
                 // Recover only a complete XML function when the model omitted the outer closing tag.
-                tc.index = next_index_++;
-                tc.id = make_tool_call_id();
                 add_call(out, std::move(tc));
             } else if (pending_end_ && parse_tool_call_body(hold_.substr(0, pending_end_ - close_.size()), schemas_, tc)) {
-                tc.index = next_index_++;
-                tc.id = make_tool_call_id();
                 add_call(out, std::move(tc));
                 hold_.erase(0, pending_end_);
                 pending_end_ = 0;
@@ -1431,7 +1443,20 @@ private:
         if (stream_ && !text.empty()) out.events.push_back({ToolStreamEvent::Text, text, {}, false});
     }
 
+    // All formats, including recovered EOF calls, enter here before an
+    // index is consumed or a protocol adapter sees a function name.
+    bool begin_call(ParsedToolCall& tc) {
+        if (!schemas_.contains(tc.name) || (!forced_name_.empty() && tc.name != forced_name_)) {
+            invalid_call_ = true;
+            return false;
+        }
+        tc.index = next_index_++;
+        if (tc.id.empty()) tc.id = make_tool_call_id();
+        return true;
+    }
+
     void add_call(ToolParseOut& out, ParsedToolCall tc) {
+        if (!begin_call(tc)) return;
         if (stream_) out.events.push_back({ToolStreamEvent::Call, "", tc, false});
         out.calls.push_back(std::move(tc));
     }
@@ -1469,11 +1494,10 @@ private:
             if (gt == body.npos) return;
             std::string name = ascii_trim(body.substr(at + fn_open.size(), gt - at - fn_open.size()));
             if (!schemas_.contains(name)) return;
-            started_ = true;
             stream_call_ = ParsedToolCall{};
-            stream_call_.index = next_index_++;
-            stream_call_.id = make_tool_call_id();
             stream_call_.name = std::move(name);
+            if (!begin_call(stream_call_)) return;
+            started_ = true;
             sent_.clear();
             scan_ = gt + 1;
             out.events.push_back({ToolStreamEvent::Start, "", stream_call_, false});
@@ -1549,9 +1573,7 @@ private:
             if (ic != std::string::npos && ikind == TagMatch::Full && (cc == std::string::npos || ic < cc)) {
                 ParsedToolCall tc;
                 if (parse_dsml_invoke(std::string_view(hold_).substr(0, ic), schemas_, tc)) {
-                    tc.index = next_index_++;
-                    tc.id = make_tool_call_id();
-                    out.calls.push_back(std::move(tc));
+                    add_call(out, std::move(tc));
                 } else {
                     out.content += (block_out_ == 0 ? open_ : "") + hold_.substr(0, iend);
                 }
@@ -1710,6 +1732,7 @@ private:
         }
         if (open_id_ >= 0) (void)find_control(open_, next_pos);
         hold_.erase(0, next_pos + open_.size());
+        pending_open_ = false;
         in_call_ = true;
         return true;
     }
@@ -1724,6 +1747,7 @@ private:
                     std::string pre = hold_.substr(0, pos);
                     if (!pre.empty() && !(next_index_ > 0 && is_all_ascii_ws(pre))) out.content += pre;
                     hold_.erase(0, pos + kCalls.size());
+                    pending_open_ = false;
                     in_call_ = true;
                     continue;
                 }
@@ -1781,11 +1805,10 @@ private:
                       parsed.type == JsonVal::Object;
             if (ok) {
                 ParsedToolCall tc;
-                tc.index = next_index_++;
-                tc.id = call_id.empty() ? make_tool_call_id() : std::move(call_id);
+                tc.id = std::move(call_id);
                 tc.name = std::move(name_raw);
                 tc.arguments_json = json_stringify_ordered(parsed);
-                out.calls.push_back(std::move(tc));
+                add_call(out, std::move(tc));
                 hold_.erase(0, json_end);
                 in_call_ = false;
                 continue;
@@ -1867,10 +1890,13 @@ private:
     size_t visible_bytes_ = 0, received_bytes_ = 0, next_control_ = 0;
     std::vector<size_t> control_ends_;
     const std::unordered_map<std::string, ToolParamSchema>& schemas_;
+    const std::string forced_name_;
     ToolFormat format_;
     std::string open_, close_; // DSML: open_ is the calls tag as the model wrote it, with the whitespace before it
     bool in_call_ = false;
     bool literal_call_ = false; // control mode: the open call was framed by literal <tool_call> text, not a control token
+    bool pending_open_ = false;
+    bool hy_block_ = false;
     bool invalid_call_ = false;
     std::string invalid_call_text_; // raw malformed call fragment, surfaced only when valid siblings exist
     std::string hold_;
@@ -2446,7 +2472,8 @@ bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& de
             return false;
         }
     }
-    if (body.has("seed") && body.at("seed").type == JsonVal::Number) {
+    s.explicit_seed = body.has("seed") && body.at("seed").type == JsonVal::Number;
+    if (s.explicit_seed) {
         s.seed = (uint64_t)body.at("seed").as_int((int64_t)defaults.seed);
     } else {
         auto now = std::chrono::high_resolution_clock::now().time_since_epoch().count();
@@ -3012,7 +3039,9 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                 tool_format_for(cfg.model_family, tok) == ToolFormat::MistralV15;
             if (format.grammar && (p.tools_enabled || !greq.stop_strings.empty()))
                 throw std::invalid_argument("structured response_format cannot be combined with tools or stop strings");
-            if (format.grammar || constrain_tools) {
+            const bool native_tools = cfg.constrain_native_tools && p.tools_enabled &&
+                tool_format_for(cfg.model_family, tok) != ToolFormat::MistralV15;
+            if (format.grammar || constrain_tools || native_tools) {
                 std::call_once(vocab_cache->once, [&] {
                     vocab_cache->vocab = xe2::build_structured_vocabulary(tok);
                 });
@@ -3020,6 +3049,9 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             if (constrain_tools) {
                 greq.mistral_tools = std::make_shared<xe2::MistralToolConstraint>(
                     tok, vocab_cache->vocab, jbody.at("tools"), p.chat_opt);
+            } else if (native_tools) {
+                greq.structured = std::make_shared<xe2::StructuredOutput>(
+                    tok, vocab_cache->vocab, jbody.at("tools"), p.chat_opt, cfg.model_family);
             } else if (format.grammar) {
                 const bool inkling = cfg.model_family == "inkling2" || cfg.model_family == "inkling2_loop";
                 const int thinking_start = is_chat && inkling && p.chat_opt.enable_thinking &&
@@ -3122,7 +3154,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     std::optional<xe2::StopLogprobBuffer> stop_reports;
     if (sink.logprobs && stop_filter.active()) stop_reports.emplace(*sink.logprobs);
     const ToolFormat tool_format = tool_format_for(cfg.model_family, tok);
-    ToolCallStreamParser tool_parser(p.tool_schemas, tool_format);
+    ToolCallStreamParser tool_parser(p.tool_schemas, tool_format, p.chat_opt.tool_choice_name);
     tool_parser.stream_calls(static_cast<bool>(sink.on_tool_start));
 
     auto emit_delta = [&](const ReasoningDelta& d) -> bool {
@@ -3221,6 +3253,8 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
         const std::string tc_prefill = tok.chat_tool_choice_prefill(cfg.model_family, p.chat_opt);
         if (!tc_prefill.empty()) {
             mistral_body = tool_format == ToolFormat::MistralV15;
+            if (tool_format == ToolFormat::Hy41 && tc_prefill.starts_with("<tool_calls:opensource>"))
+                tool_parser.accept_control("<tool_calls:opensource>");
             const ToolParseOut opened = tool_parser.push(tc_prefill);
             if (tool_parser.streams_calls()) emit_tool_out(opened);
         }
@@ -3310,6 +3344,12 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
             if (tok.is_special_token(tid) && !keep_reason && !keep_tool) {
                 return true;
             }
+            if (keep_tool && tok.is_special_token(tid) && !tool_parser.accept_control(raw_tok)) {
+                r.failed = true;
+                r.error_code = "invalid_tool_call";
+                r.error = "Unexpected tool control outside a call.";
+                return false;
+            }
             if (keep_reason || keep_tool) {
                 // P2-9: Flush pending UTF-8 bytes from StreamDecoder BEFORE the control tag!
                 if (is_chat) {
@@ -3343,6 +3383,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     p.greq.abort_probe = nullptr;
     p.greq.on_prompt_progress = nullptr;
 
+    if (r.failed) return r;
     if (stop_filter.stopped()) r.stats.finish_reason = "stop";
 
     if (!r.client_disconnected && !tool_loop_triggered) {

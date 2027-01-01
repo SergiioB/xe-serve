@@ -329,6 +329,21 @@ static void test_chunks() {
 // A token-conditioned gate would yield 60/40 here even though p is uniform.
 // Draw from q=(0.8, 0.2) with the actual sampler and verify against p=(0.5, 0.5).
 static void test_sampled_proposal_gate() {
+    CHECK(nc_seeded_chain(true, true, 3, true, false));
+    CHECK(!nc_seeded_chain(false, true, 3, true, false));
+    CHECK(!nc_seeded_chain(true, false, 3, true, false));
+    CHECK(!nc_seeded_chain(true, true, 2, true, false));
+    CHECK(!nc_seeded_chain(true, true, 3, false, false));
+    CHECK(!nc_seeded_chain(true, true, 3, true, true));
+    CHECK(!nc_extend_seeded_chain({}));
+    CHECK(!nc_extend_seeded_chain({{}}));
+    CHECK(!nc_extend_seeded_chain({{.74f, .26f}}));
+    CHECK(nc_extend_seeded_chain({{.75f, .25f}}));
+    CHECK(!nc_extend_seeded_chain({{.9f}, {.9f}}));
+    CHECK(nc_extend_seeded_chain({{1.f}, {.85f}}));
+    CHECK(!nc_extend_seeded_chain({{1.f}, {}}));
+    CHECK(!nc_extend_seeded_chain({{1.f}, {1.f}, {1.f}}));
+
     CHECK(nc_confident_proposal({0.8f, 0.2f}, 0.5f));
     CHECK(nc_confident_proposal({0.2f, 0.8f}, 0.5f));
     CHECK(nc_confident_proposal({0.5f, 0.5f}, 0.5f));
@@ -385,6 +400,7 @@ static void test_draft_policy() {
     struct Row {
         int count = 2;
         float val[2] = {-0.5f, 0.0f};
+        int idx[2] = {1, 2};
         float tail_bound = -8.0f;
     } row;
     CHECK(nc_row_certified(row, .005f, 1.f));
@@ -436,6 +452,18 @@ static void test_draft_policy() {
     right.keep_full = false;
     right.capture(batch, 2, 1, read);
     CHECK(right.full[0].empty());
+
+    // A masked peak can invalidate a previously certified target or bonus.
+    // Save only the affected row before another writer reuses the device buffer.
+    right.idle_veto = 4;
+    batch[3].tail_bound = -8.f;
+    batch[3].idx[1] = 4;
+    right.capture(batch, 2, 1, read);
+    CHECK(right.full[0].empty() && right.full[1] == std::vector<float>{3.f});
+    right.capture(batch, 3, 0, read);
+    CHECK(right.full[0] == std::vector<float>{3.f} && right.full[1].empty());
+    left.capture(batch, 3, 0, read);
+    CHECK(left.full[0].empty());
 
     // T=2 admits -8.5 below the GPU gather margin of 8, even with Min-P .005.
     batch[0].count = 1;
@@ -504,7 +532,10 @@ static void test_config_gate() {
     CHECK(nc_slots_residency_error(4, false, false).empty());
     CHECK(!nc_slots_residency_error(4, false, true).empty());
 
-    // EXL3 without the tier: one slot by default, several only on request, never without the kernels or when forced off.
+    // A fitting TP2 configuration keeps the solo path when adding slots.
+    CHECK(nc_exl3_slot_resident_default(2));
+    CHECK(!nc_exl3_slot_resident_default(1));
+    CHECK(nc_exl3_can_reside(true, 4, nc_exl3_slot_resident_default(2), false));
     CHECK(nc_exl3_can_reside(true, 1, false, false));
     CHECK(!nc_exl3_can_reside(true, 4, false, false));
     CHECK(nc_exl3_can_reside(true, 4, true, false));

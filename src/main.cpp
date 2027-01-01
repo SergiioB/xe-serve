@@ -7026,7 +7026,7 @@ private:
             int full_rows_needed = 0;
             for (int m = 0; m < M; ++m) {
                 const auto& jm = active[dec_indices[m]];
-                const bool can_think_topk = jm->req.structured && jm->req.structured->is_thinking() &&
+                const bool can_think_topk = jm->req.structured && jm->req.structured->can_try_unmasked_topk() &&
                                             jm->req.sampling.uses_gpu_topk();
                 const bool can_m1_nucleus = kHasGpuNucleus && (M == 1) && jm->full_vocab && !jm->req.structured &&
                                             xe2::Sampler::nucleus_from_topk_ok(jm->req.sampling);
@@ -7064,7 +7064,7 @@ private:
                     tok = j->thinking_budget.apply_step(tok);
                     if (j->req.structured) j->req.structured->accept(tok);
                 } else if (j->req.sampling.needs_cpu_selection() || j->req.structured) {
-                    const bool can_think_topk = j->req.structured && j->req.structured->is_thinking() &&
+                    const bool can_think_topk = j->req.structured && j->req.structured->can_try_unmasked_topk() &&
                                                 j->req.sampling.uses_gpu_topk();
                     const bool can_m1_nucleus = kHasGpuNucleus && (M == 1) && j->full_vocab && !j->req.structured &&
                                                 xe2::Sampler::nucleus_from_topk_ok(j->req.sampling);
@@ -8190,7 +8190,7 @@ static int run_qwen4_session(EngineT& engine,
                                    (int)last_accepted_toks.size(), true, nullptr, false, false);
             int next_tok = 0;
             const auto t_ser0 = solospec ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            const bool think_topk = io.structured && io.structured->is_thinking() && sp.uses_gpu_topk();
+            const bool think_topk = io.structured && io.structured->can_try_unmasked_topk() && sp.uses_gpu_topk();
             const bool gpu_filtered = !use_gpu_topk && !gpu_nucleus && !think_topk && gpu_filter_dev &&
                                       gpu_filter_dev->available() && gpu_filter_plan.fits() &&
                                       xe2::engine_can_gpu_filter_logits(engine, sp, want_gpu_filter);
@@ -9949,7 +9949,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
     // Prompt checkpoints include the draft even for turns that decode without
     // speculation. Generated rows may not have corresponding committed taps.
     const bool need_spec_prefix = df || want_mtp;
-    const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr || (tools && want_mtp);
+    const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr || tools != nullptr;
     const bool want_logits = do_sample || tool_tail || !dump_logits_path.empty();
     xe2::Glm5SpecPlan plan;
     plan.mode = xe2::Glm5SoloMode::Off;
@@ -10079,7 +10079,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
     auto pick_target = [&](int argmax) {
         return budgeted_token(io, [&] {
             if (!do_sample && !tool_tail) return argmax;
-            if (tools && tools->active()) tools->mask(logits.data(), vocab, eos_ids);
+            if (tools) tools->mask(logits.data(), vocab, eos_ids);
             return xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids);
         });
     };
@@ -10128,7 +10128,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         // The proposal must retain exactly the distribution it was drawn from.
         // Only filter target candidates. Re-certify using the original tail
         // bound since a veto of the peak can lower the Min-P threshold.
-        if (tools && tools->active()) {
+        if (tools) {
             row.count = tools->filter_candidates(row.val, row.idx, row.count, vocab, eos_ids);
         }
         return topk_row_is_exact(row);
@@ -10136,7 +10136,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
     const bool share_min_p = gpu_topk_eligible && sp.top_k == 0 && sp.min_p > 0.0f &&
                              (pipe.num_stages() == 1 || pipe.tp2()) && xe2::env_flag_on("XE_NC_SHARED_MIN_P");
     // Unmasked nucleus masses do not certify a masked distribution.
-    const bool gpu_nucleus = do_sample && !io.structured && !io.thinking_budget && !(tools && want_mtp) &&
+    const bool gpu_nucleus = do_sample && !io.structured && !io.thinking_budget && !tools &&
                              xe2::Sampler::nucleus_from_topk_ok(sp) && sp.min_p == 0.0f;
     bool shares_steps = turn && !tool_tail && (gpu_topk_eligible ? (bounded_k || share_min_p)
                                                                : (gpu_nucleus || (!do_sample && !io.thinking_budget)));
@@ -10153,6 +10153,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         if (shares_steps) shared_round = !turn->alone();
         else if (turn) turn->yield();
         step_output.keep_full = tools && tools->active();
+        step_output.idle_veto = tools && !step_output.keep_full ? tools->args_id() : -1;
     };
     if (gpu_topk_eligible) {
         step_output.top_k = sp.top_k;
@@ -10179,7 +10180,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             shared_has_picked = false;
             return shared_picked;
         }
-        if (tools && tools->active()) {
+        if (tools) {
             if (certify_target(shared_rows[0])) return pick_shared(shared_rows[0]);
             auto& full = step_output.full[0];
             if (full.size() != (size_t)vocab) throw std::logic_error("missing shared target logits");
@@ -10365,7 +10366,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         };
         std::vector<float> masked;
         auto masked_row = [&](const float* row) -> const float* {
-            if (!tools || !tools->active()) return row;
+            if (!tools) return row;
             masked.assign(row, row + vocab);
             tools->mask(masked.data(), vocab, eos_ids);
             ++tool_full;
@@ -10400,7 +10401,15 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             kv_tokens.resize((size_t)at);
             for (int32_t id : t) kv_tokens.push_back((int)id);
         };
-        // Rejection sampling over the k draft rows, then the bonus row; same order of RNG draws as glm5_spec_decode.
+        // For a client-supplied seed, draw once per committed target position.
+        // Drafts preview those same draws. Rejection sampling remains the default
+        // for unseeded requests, which do not require serial stream identity.
+        const bool coupled = want_mtp && sp.explicit_seed && sp.temperature > 0.0f;
+        const bool seeded_chain = xe2::nc_seeded_chain(coupled, pipe.tp2(), mtp_k, gpu_topk_eligible,
+                                                       xe2::env_flag_on("XE_NC_EXACT_MTP_DRAFT"));
+        // The confidence gate already shortens weak chains. Avoid a second,
+        // multi-token cooldown after consecutive misses.
+        if (seeded_chain) cfg.mtp_backoff = xe2::Glm5SpecBackoff(5, 0, 0);
         auto verify_rows = [&](const int* drafts, int k, int& out_acc, int& out_bonus, auto&& accept, auto&& bonus) {
             out_acc = 0;
             for (int d = 0; d < k; ++d) {
@@ -10424,19 +10433,20 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                                            std::vector<std::vector<float>>& q_probs) {
                     if (shared_round) return shared_propose(hist, p, out_d, &q_ids, &q_probs);
                     if (turn && !turn->mtp_allowed()) return 0;
-                    // Rejection sampling is exact for any proposal distribution q as long as q is the one drawn from,
-                    // so avoid full-vocab D2H + sync stalls on MTP draft rows whenever the GPU top-K gather is non-empty.
+                    // Seeded verification draws from the target independently of the proposal.
+                    // Unseeded rejection sampling must keep the actual draw from q.
                     const bool exact_mtp_draft = std::getenv("XE_NC_EXACT_MTP_DRAFT") != nullptr &&
                                                  std::string(std::getenv("XE_NC_EXACT_MTP_DRAFT")) == "1";
                     auto sample_tk = [&](const xe2::NemoChonkTopKRow& row, std::vector<int>& ids, std::vector<float>& probs) {
                         if (row.count > 0 && (!exact_mtp_draft || topk_row_is_exact(row))) {
-                            return sampler.sample_topk_with_probs(row.val, row.idx, row.count, sp, ids, probs);
+                            const int draw = sampler.sample_topk_with_probs(row.val, row.idx, row.count, sp, ids, probs);
+                            return seeded_chain && !ids.empty() ? ids.front() : draw;
                         }
                         std::vector<float> full_row;
                         pipe.read_last_logits_row(0, full_row);
                         return sampler.sample_with_probs(full_row.data(), vocab, sp, ids, probs);
                     };
-                    return pipe.mtp_propose_sampled_topk(hist, p, k_req, sample_tk, out_d, q_ids, q_probs);
+                    return pipe.mtp_propose_sampled_topk(hist, p, k_req, sample_tk, out_d, q_ids, q_probs, seeded_chain);
                 };
                 cfg.serial_sample_fast = [&](const std::vector<int32_t>& t, int at) -> int {
                     if (shared_round) {
@@ -10474,6 +10484,10 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                     verify_rows(drafts, k, out_acc, out_bonus, [&](int d, int& repl) {
                         bool ok = false;
                         if (certify_target(rows[(size_t)d])) {
+                            if (coupled) {
+                                const auto& row = rows[(size_t)d];
+                                return sampler.verify_draft_token_topk(row.val, row.idx, row.count, drafts[d], sp, repl);
+                            }
                             ok = sampler.verify_draft_token_dist_topk(
                                 rows[(size_t)d].val, rows[(size_t)d].idx, rows[(size_t)d].count,
                                 drafts[d], q_ids[(size_t)d].data(), q_probs[(size_t)d].data(),
@@ -10482,6 +10496,8 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                             if (from_shared) full_row.swap(step_output.full[(size_t)d]);
                             else pipe.read_last_logits_row(d, full_row);
                             if (full_row.size() != (size_t)vocab) throw std::logic_error("missing shared target logits");
+                            if (coupled)
+                                return sampler.verify_draft_token(masked_row(full_row.data()), vocab, drafts[d], sp, repl);
                             ok = sampler.verify_draft_token_dist(
                                 masked_row(full_row.data()), vocab, drafts[d], q_ids[(size_t)d].data(),
                                 q_probs[(size_t)d].data(), (int)q_ids[(size_t)d].size(), sp, repl);
@@ -10524,6 +10540,14 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                     std::vector<float> full_row;
                     verify_rows(drafts, k, out_acc, out_bonus, [&](int d, int& repl) {
                         const auto& mr = mass[(size_t)d];
+                        if (coupled) {
+                            if (!(mr.is_tp2 ? sampler.sample_nucleus_from_tp2_topk(mr.s0, mr.v0, mr.s1, mr.v1, sp, repl)
+                                            : sampler.sample_nucleus_from_topk(mr.s0, mr.v0, sp, repl))) {
+                                pipe.read_last_logits_row(d, full_row);
+                                repl = sampler.sample_one(full_row.data(), vocab, sp);
+                            }
+                            return repl == drafts[d];
+                        }
                         const auto& ids = q_ids[(size_t)d];
                         const auto& probs = q_probs[(size_t)d];
                         bool ok = false;
@@ -10572,6 +10596,8 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             }
             cfg.verify_dist = [&](const float* row, int draft_tok, const int* q_ids, const float* q_probs,
                                   int n_q, int& repl) {
+                if (coupled)
+                    return verify_tool(draft_tok, sampler.verify_draft_token(masked_row(row), vocab, draft_tok, sp, repl));
                 return verify_tool(draft_tok, sampler.verify_draft_token_dist(
                     masked_row(row), vocab, draft_tok, q_ids, q_probs, n_q, sp, repl));
             };
@@ -10607,6 +10633,11 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                 };
             }
         }
+        if (coupled) {
+            cfg.mtp_propose_dist = [&, propose = std::move(cfg.mtp_propose_dist)](auto&&... args) {
+                return sampler.preview_draft_draws([&] { return propose(args...); });
+            };
+        }
         spec_stats = xe2::glm5_spec_decode(target, drafter, pick, emit, cfg, prompt, gen, hit_eos, first_argmax);
         steps = (int)spec_stats.steps();
     } else {
@@ -10626,10 +10657,11 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             } else if (gpu_topk_eligible) {
                 pipe.forward_topk({(int32_t)tok}, pos, false, tk_rows);
                 kv_tokens.push_back(prev);
-                if (!tk_rows.empty() && topk_row_is_exact(tk_rows[0])) {
+                if (!tk_rows.empty() && certify_target(tk_rows[0])) {
                     tok = sampler.sample_from_topk(tk_rows[0].val, tk_rows[0].idx, tk_rows[0].count, sp);
                 } else {
                     pipe.read_last_logits_row(0, logits);
+                    if (tools) tools->mask(logits.data(), vocab, eos_ids);
                     tok = sampler.sample_one(logits.data(), vocab, sp);
                 }
             } else if (gpu_nucleus) {
@@ -12648,6 +12680,7 @@ static int run_main(int argc, char** original_argv) {
     float cli_temp = 0.0f, cli_top_p = 1.0f;
     int cli_top_k = 0;
     uint64_t seed = 42;
+    bool explicit_seed = false;
     xe2::SamplingParams cli_sampling;
     uint32_t cli_sampling_explicit = 0; // bitmask of sampling filters actually passed on the CLI (#575)
 
@@ -13003,7 +13036,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--temp") { cli_temp = parse_f32(a, next_val(a, i)); set_temp = true; }
         else if (a == "--top-p") { cli_top_p = parse_f32(a, next_val(a, i)); set_top_p = true; }
         else if (a == "--top-k") { cli_top_k = parse_int(a, next_val(a, i)); set_top_k = true; }
-        else if (a == "--seed") seed = parse_u64(a, next_val(a, i));
+        else if (a == "--seed") { seed = parse_u64(a, next_val(a, i)); explicit_seed = true; }
         else if (a == "--greedy") force_greedy = true;
         else if (a == "--print-tokens") print_token_ids = true;
         else if (a == "--no-graph") { no_graph = true; setenv("XE_NO_GRAPH", "1", 1); }
@@ -14331,6 +14364,7 @@ static int run_main(int argc, char** original_argv) {
     xe2::SamplingParams sp = load_model_card_sampling(meta_dir);
     const int model_card_top_k = sp.top_k;
     sp.seed = seed;
+    sp.explicit_seed = explicit_seed;
     xe2::copy_sampling_filters(cli_sampling, sp, cli_sampling_explicit);
     if (force_greedy) { sp.temperature = 0.0f; sp.top_p = 1.0f; sp.top_k = 0; }
     else {
@@ -14717,7 +14751,9 @@ static int run_main(int argc, char** original_argv) {
         d.thinking_budget_message = thinking_budget_message;
         d.api_key = api_key;
         d.idle_exit_seconds = idle_exit_seconds;
-        return build_http_server_config(d, device_name, alloc_bytes, engine_max_seq);
+        auto config = build_http_server_config(d, device_name, alloc_bytes, engine_max_seq);
+        config.constrain_native_tools = xe2::env_flag_on("XE_NATIVE_TOOL_GRAMMAR");
+        return config;
     };
 
     // Serving body shared by the tensor-parallel and pipeline-parallel groups: both expose the surface the Qwen4

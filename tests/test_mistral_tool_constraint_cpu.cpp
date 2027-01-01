@@ -7,6 +7,7 @@
 #include "nemochonk_slot_rows.hpp"
 #include "sampler.hpp"
 #include "structured_output.hpp"
+#include "structured_speculative.hpp"
 #include "tokenizer.hpp"
 
 #include <algorithm>
@@ -88,6 +89,70 @@ int main() {
     const int end = tok.token_to_id("</s>");
     const std::set<int> eos{end};
     std::vector<float> logits(tok.vocab_size());
+    // Native sampling: byte-level fixtures exercise split markers, overlapping
+    // names, checkpoints, request isolation and GPU/CPU selection parity.
+    ChatTemplateOptions native_opt;
+    native_opt.tools_json = {"{}"};
+    native_opt.enable_thinking = false;
+    auto feed_native = [&](xe2::StructuredOutput& g, const std::string& text) {
+        for (int id : tok.encode(text, false, false)) {
+            const auto view = g.prepare_gpu_bitmask(eos);
+            assert(view.kind == xe2::GrammarGpuMaskView::Kind::Bitmask);
+            assert(view.bitmask_words[id / 32] & (1u << (id % 32)));
+            g.accept(id);
+        }
+    };
+    auto native_case = [&](const std::string& family, const std::string& prefix, const std::string& tail) {
+        xe2::StructuredOutput g(tok, vocab, tools, native_opt, family);
+        assert(g.can_try_unmasked_topk());
+        feed_native(g, "hello" + prefix);
+        const auto initial = g.save_state();
+        assert(!g.complete() && !g.can_try_unmasked_topk());
+        std::fill(logits.begin(), logits.end(), 0.f);
+        logits[byte_base + 'z'] = 100;
+        g.mask(logits.data(), (int)logits.size(), eos);
+        assert(!std::isfinite(logits[byte_base + 'z']) && !std::isfinite(logits[end]));
+        assert(std::isfinite(logits[byte_base + 'e']));
+        // The rejected proposal must not consume its following draft rows.
+        xe2::Sampler sampler(1337);
+        xe2::SamplingParams sp;
+        sp.temperature = 0.f;
+        const int draft[] = {byte_base + 'e', byte_base + 'z'};
+        std::vector<float> rows(logits.size() * 3, -100.f);
+        rows[draft[0]] = 10.f;
+        rows[logits.size() + draft[1]] = 100.f;
+        rows[logits.size() + byte_base + 'd'] = 10.f;
+        auto verdict = xe2::verify_structured_draft_tokens(sampler, rows.data(), (int)logits.size(),
+                                                          draft, 2, sp, g, eos);
+        assert(verdict.accepted == 1 && verdict.bonus == byte_base + 'd');
+        feed_native(g, "itor" + tail);
+        assert(g.complete() && g.can_try_unmasked_topk());
+        g.restore_state(initial);
+        feed_native(g, "edit" + tail);
+        assert(g.complete());
+        auto forced = native_opt;
+        forced.tool_choice_mode = "function";
+        forced.tool_choice_name = "edit";
+        xe2::StructuredOutput sibling(tok, vocab, tools, forced, family);
+        assert(!sibling.complete());
+        feed_native(sibling, tail.substr(tok.chat_tool_choice_prefill(family, forced).size() - prefix.size() - 4));
+        assert(sibling.complete());
+        feed_native(sibling, prefix + "edit");
+        assert(!sibling.prefix_is_valid("or"));
+        if (family == "gemma4") assert(!sibling.prefix_is_valid("{x:]}"));
+        if (family == "qwen3_5") assert(!sibling.prefix_is_valid("\", \"arguments\": ["));
+        assert(g.complete());
+    };
+    native_case("qwen4", "<tool_call>\n<function=", ">\n<parameter=path>x</parameter>\n</function>\n</tool_call>");
+    native_case("qwen3_5", "<tool_call>\n{\"name\": \"", "\", \"arguments\": {\"path\":\"a\"}}\n</tool_call>");
+    native_case("glm5_next", "<tool_call>", "<arg_key>x</arg_key><arg_value>y</arg_value></tool_call>");
+    native_case("hy_v4_flash", "<tool_calls:opensource><tool_call:opensource>",
+                "</tool_call:opensource></tool_calls:opensource>");
+    native_case("deepseek_v41", "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"",
+                "\">\n<｜DSML｜ parameter name=\"x\" string=\"true\">y</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>");
+    native_case("muse_glimmer", "<atem:function_calls>\n<atem:invoke name=\"",
+                "\">\n<atem:parameter name=\"x\">value</atem:parameter>\n</atem:invoke>\n</atem:function_calls>");
+    native_case("gemma4", "<|tool_call>call:", "{x:[<|\"|>}<|\"|>]}<tool_call|>");
     auto allowed = [&](MistralToolConstraint& c, int id) {
         std::fill(logits.begin(), logits.end(), 0.0f);
         logits.at(id) = 100.0f; // Even the highest-scoring token must obey the constraint.
@@ -117,6 +182,38 @@ int main() {
     opt.tool_choice_mode = "auto";
     MistralToolConstraint c(tok, vocab, tools, opt);
     assert(c.opener() == open && !c.active());
+    // A bare tool name is ordinary text. It cannot introduce native arguments.
+    feed(c, "write_stdin");
+    assert(!allowed(c, args) && allowed(c, end) && allowed(c, open));
+    {
+        bool rejected = false;
+        try { c.accept(args); } catch (const std::runtime_error&) { rejected = true; }
+        assert(rejected && !c.active());
+
+        // The draft can still propose the control. Only the target is masked.
+        xe2::SamplingParams sp;
+        sp.temperature = 1.f;
+        sp.min_p = 0.005f;
+        const float q = 1.f;
+        for (bool full : {false, true}) {
+            xe2::Sampler sampler(1337);
+            int replacement = -1;
+            float scores[] = {50.f, 1.f};
+            int ids[] = {args, open};
+            const int n = c.filter_candidates(scores, ids, 2, (int)logits.size(), eos);
+            assert(n == 1 && ids[0] == open && scores[0] == 1.f);
+            std::fill(logits.begin(), logits.end(), -100.f);
+            logits[args] = 50.f;
+            logits[open] = 1.f;
+            c.mask(logits.data(), (int)logits.size(), eos);
+            const bool ok = full
+                ? sampler.verify_draft_token_dist(logits.data(), (int)logits.size(), args, &args, &q, 1, sp, replacement)
+                : sampler.verify_draft_token_dist_topk(scores, ids, n, args, &args, &q, 1, sp, replacement);
+            assert(!ok && replacement == open && !c.active());
+        }
+    }
+    feed(c, "[ARGS]{}");  // Literal bytes remain legal.
+    assert(!c.active());
     feed(c, "Literal [TOOL_CALLS]edit[ARGS]{}");
     assert(!c.active() && allowed(c, end));
     feed(c, "[THINK]plan[TOOL_CALLS]", true);
@@ -162,7 +259,7 @@ int main() {
     feed(c, "}]");
     assert(!allowed(c, end) && !allowed(c, byte_base + '}')); // Missing root path.
     feed(c, R"(,"path":"a"})");
-    assert(!c.active() && allowed(c, end) && allowed(c, open));
+    assert(!c.active() && allowed(c, end) && allowed(c, open) && !allowed(c, args));
 
     // Reversing the usual field order is legal, including in a nested object.
     feed(c, "[TOOL_CALLS]edit[ARGS]", true);
@@ -275,6 +372,8 @@ int main() {
     named.accept(close_and_comma);
     feed(named, R"("path":"b"})");
     assert(!named.active() && allowed(named, end));
+    feed(named, "[TOOL_CALLS]edit", true);
+    assert(allowed(named, args) && !allowed(named, byte_base + 'o')); // "editor" is declared but not selected.
 
     // A named choice without a matching declaration cannot start unconstrained.
     opt.tool_choice_name = "missing";
