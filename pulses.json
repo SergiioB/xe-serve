@@ -2,34 +2,29 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:691",
-      "source": "pr",
+      "key": "branch:main",
+      "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "chore: remove remaining Wave A dead C++ functions and unused fields",
-      "branch": "pr/deadcode-wave-a",
-      "pr": 691,
-      "url": "https://github.com/SergiioB/xe-serve/pull/691",
-      "sha": "e42e58ea6864efeca36fb7fa8dc502c18f5c5134",
+      "topic": "feat(hesitation): add opt-in multilingual HesitationDampener v4.1 (EN + ES) (#690)",
+      "branch": "main",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/d60c9d7902d466955e42d82e595172501613695d",
+      "sha": "d60c9d7902d466955e42d82e595172501613695d",
       "areas": [
-        "src/adaptive_wait.hpp",
-        "src/deepseek_v41_model.hpp",
-        "src/dsv41_ep.hpp",
-        "src/exl3_cpu_cold_moe.hpp",
-        "src/frame_ingest.hpp",
-        "src/gemma4_dflash.hpp",
-        "src/glm5_next_engine.cpp",
-        "src/hy41_dfly.hpp",
-        "src/hy41_engram.hpp",
-        "src/hy41_exl3.hpp",
-        "src/hy41_gpu_route.hpp",
-        "src/hy41_moe_async.hpp"
+        "src/anthropic_api.hpp",
+        "src/cli_config.hpp",
+        "src/hesitation_dampener.hpp",
+        "src/http_server.cpp",
+        "src/http_server.hpp",
+        "src/responses_api.hpp",
+        "tests/test_hesitation_dampener_cpu.cpp"
       ],
-      "commits": 0,
-      "note": "PR #691 opened",
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2027-01-01T23:03:43Z",
-      "expires_at": "2027-01-01T23:05:43Z"
+      "updated_at": "2027-01-01T23:10:35Z",
+      "expires_at": "2027-01-01T23:12:35Z"
     }
   ]
 }
