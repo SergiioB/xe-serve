@@ -305,8 +305,9 @@ void test_strict_prefill_exact_policy() {
                             "must be 0 or 1"));
     clear();
 
-    // Wiring contract: Qwen4Engine must consume the policy and gate the Wave 10B/EXL3 prefill
-    // fusions that are not row-invariant across the <64 vs >=64 tail-chunk threshold.
+    // Wiring contract: Qwen4Engine must consume the policy and gate only the newer upstream
+    // Wave 10B/EXL3 prefill fusions that are not row-invariant across the <64 vs >=64 tail-chunk
+    // threshold; recovered 53df bit-exact opt-ins stay enabled in strict mode.
     std::ifstream in("src/qwen4_model.cpp");
     CHECK(in.good());
     const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -317,6 +318,28 @@ void test_strict_prefill_exact_policy() {
     CHECK(src.find("!slab_strict_prefill_exact_ && g32_hc") != std::string::npos);
     CHECK(src.find("!slab_strict_prefill_exact_ && !no_qsa_2d") != std::string::npos);
     CHECK(src.find("!slab_strict_prefill_exact_ && !no_qsa_sparse_2d") != std::string::npos);
+    CHECK(src.find("const bool fuse_out_exl3_actq = (!slab_strict_prefill_exact_") != std::string::npos);
+    CHECK(src.find("if (!exact_m1 && !slab_strict_prefill_exact_ && M > kMaxSingleVerifyM && !has_sh_down_lora") != std::string::npos);
+    CHECK(src.find("} else if (!exact_m1 && !slab_strict_prefill_exact_ && M > kMaxSingleVerifyM && !has_sh_down_lora") != std::string::npos);
+    // Recovered 53df opt-ins are NOT disabled by slab_strict_prefill_exact_.
+    CHECK(src.find("if (dense_m64_v2 && !exact_m1 && mr >= 64 &&") != std::string::npos);
+    CHECK(src.find("const bool recur_fix_geom = (k_gdn_wy_recur_fix_ != nullptr &&") != std::string::npos);
+    CHECK(src.find("ze_kernel_handle_t k_wy_prep = (k_gdn_wy_prep_slim_ != nullptr)") != std::string::npos);
+    CHECK(src.find("const bool wy_prep_fix_geom = (fresh_prefill &&") != std::string::npos);
+    CHECK(src.find("if (!hist_done && fresh_prefill_active_ && k_idx_topk512_fused_ != nullptr &&") != std::string::npos);
+    CHECK(src.find("const bool qsa_prefill_ctx = qsa_qhoist &&") != std::string::npos);
+    CHECK(src.find("const bool qsa_prefill_bal = qsa_qhoist &&") != std::string::npos);
+    CHECK(src.find("const bool idx_full = !idx_kpack && idx_dg2 &&") != std::string::npos);
+    CHECK(src.find("explicit FreshPrefillScope(bool& f)") != std::string::npos);
+    CHECK(src.find("const bool apack_partial_ok = !resident_moe &&") != std::string::npos);
+    CHECK(src.find("if (!moe_apack_fused_ ||") != std::string::npos);
+    CHECK(src.find("const ze_kernel_handle_t gu_pk_k =") != std::string::npos);
+    CHECK(src.find("!slab_strict_prefill_exact_ && mr >= 64") == std::string::npos);
+    CHECK(src.find("fresh_prefill_active_, !slab_strict_prefill_exact_") == std::string::npos);
+    CHECK(src.find("fresh_prefill_active_ && !slab_strict_prefill_exact_") == std::string::npos);
+    CHECK(src.find("qsa_qhoist && !slab_strict_prefill_exact_") == std::string::npos);
+    CHECK(src.find("if (slab_strict_prefill_exact_ || !moe_apack_fused_") == std::string::npos);
+    CHECK(src.find("apack_opt_ok") == std::string::npos);
 }
 
 void test_slab_only_opt_env_handoff_policy() {

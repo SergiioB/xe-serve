@@ -154,7 +154,9 @@ for frag in ("qwen4_qsa_rope_cos_sin_table_m1",
     check(f'"{frag}"' in BUILD, f"decode128 spill-coverage tuple includes {frag}")
 check('"qwen4_silu_mul_bf16_par"' in BUILD, "decode128 spill-coverage tuple includes silu_par")
 
-# 5. Strict prefix+suffix parity policy gates Wave10B and the recovered fresh-prefill opt-ins.
+# 5. Strict prefix+suffix parity policy gates only newer upstream non-row-invariant
+# prefill fusions (Wave 10B GDN/QSA/HC + EXL3 shared-MLP row ActQ); recovered 53df
+# bit-exact prefill opt-ins stay enabled in strict mode.
 check("q4_slab_prefix_suffix_exact_required" in SLAB and "slab_strict_prefill_exact_" in CPP,
       "strict prefix+suffix policy wired into Qwen4Engine")
 for frag in (
@@ -164,10 +166,41 @@ for frag in (
     "!slab_strict_prefill_exact_ && g32_hc",
     "!slab_strict_prefill_exact_ && !no_qsa_2d",
     "!slab_strict_prefill_exact_ && !no_qsa_sparse_2d",
-    "fresh_prefill_active_, !slab_strict_prefill_exact_",
-    "fresh_prefill_active_ && !slab_strict_prefill_exact_ && k_idx_topk512_fused_ != nullptr",
+    "const bool fuse_out_exl3_actq = (!slab_strict_prefill_exact_",
+    "if (!exact_m1 && !slab_strict_prefill_exact_ && M > kMaxSingleVerifyM && !has_sh_down_lora",
+    "} else if (!exact_m1 && !slab_strict_prefill_exact_ && M > kMaxSingleVerifyM && !has_sh_down_lora",
 ):
-    check(frag in CPP, f"strict prefill gate: {frag}")
+    check(frag in CPP, f"strict upstream prefill gate: {frag}")
+for frag in (
+    "if (dense_m64_v2 && !exact_m1 && mr >= 64 &&",
+    "const bool recur_fix_geom = (k_gdn_wy_recur_fix_ != nullptr &&",
+    "ze_kernel_handle_t k_wy_prep = (k_gdn_wy_prep_slim_ != nullptr)",
+    "const bool wy_prep_fix_geom = (fresh_prefill &&",
+    "if (!hist_done && fresh_prefill_active_ && k_idx_topk512_fused_ != nullptr &&",
+    "const bool qsa_prefill_ctx = qsa_qhoist &&",
+    "const bool qsa_prefill_bal = qsa_qhoist &&",
+    "const bool idx_full = !idx_kpack && idx_dg2 &&",
+    "explicit FreshPrefillScope(bool& f)",
+    "const bool apack_partial_ok = !resident_moe &&",
+    "if (!moe_apack_fused_ ||",
+    "const ze_kernel_handle_t gu_pk_k =",
+    "(k_moe_w3a8_gu_silu_i512_pk_r64_ != nullptr)",
+):
+    check(frag in CPP, f"recovered 53df opt-in enabled in strict mode: {frag}")
+for frag in (
+    "!slab_strict_prefill_exact_ && mr >= 64",
+    "!slab_strict_prefill_exact_ && k_gdn_wy_recur_fix_",
+    "!slab_strict_prefill_exact_ && k_gdn_wy_prep_slim_",
+    "fresh_prefill && !slab_strict_prefill_exact_",
+    "fresh_prefill_active_ && !slab_strict_prefill_exact_ && k_idx_topk512_fused_",
+    "qsa_qhoist && !slab_strict_prefill_exact_",
+    "idx_dg2 && !slab_strict_prefill_exact_",
+    "fresh_prefill_active_, !slab_strict_prefill_exact_",
+    "!slab_strict_prefill_exact_ && !resident_moe",
+    "if (slab_strict_prefill_exact_ || !moe_apack_fused_",
+    "apack_opt_ok",
+):
+    check(frag not in CPP, f"overbroad strict gate removed: {frag}")
 
 # 6. Recovered decode/slab kernel source invariants and generated macro kernels.
 for frag in (

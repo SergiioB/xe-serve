@@ -3559,8 +3559,8 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
           q4_slab_prefix_suffix_exact_required(live_suffix_env, sb_env, (int)system_map_env);
       if (slab_strict_prefill_exact_) {
           std::fprintf(stderr,
-                       "[Qwen4] prefix+suffix exact mode: using legacy prefill GDN/QSA/HC/EXL3 kernels "
-                       "(non-row-invariant prefill fusions disabled)\n");
+                       "[Qwen4] prefix+suffix exact mode: disabling newer upstream non-row-invariant prefill "
+                       "fusions (Wave 10B/EXL3); recovered 53df opt-in prefill kernels remain enabled\n");
       }
     }
     slab_batch_prefetch_ = env_switch("XE_SLAB_BATCH_PREFETCH", false);
@@ -12150,7 +12150,7 @@ void Qwen4Engine::launch_linear(const Q4Linear& lin, void* x, void* out, int M, 
                 }
                 int gy_mreuse = 0;
                 if (dense_mreuse && (lin.K & 255) == 0 && mr >= 32) {
-                    if (dense_m64_v2 && !exact_m1 && !slab_strict_prefill_exact_ && mr >= 64 &&
+                    if (dense_m64_v2 && !exact_m1 && mr >= 64 &&
                         (lin.N & 127) == 0 && k_dense_x4_i8_sg8_m64n128_v2_pf_ != nullptr) {
                         // Opt-in XE_DENSE_M64_PREFETCH=1 (kernel loaded only when set):
                         // same 64x128 tile/grid/local/SLM, bit-exact 1-ahead weight-word
@@ -14014,13 +14014,13 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
                               !w10b_prefill_dg2 && Hv >= 24 && k_recur_4v != nullptr;
     ze_kernel_handle_t k_recur = (!no_wy_recur_v2 && k_gdn_wy_recur_v2_ != nullptr)
                                  ? k_gdn_wy_recur_v2_ : k_gdn_wy_recur_;
-    const bool recur_fix_geom = (!slab_strict_prefill_exact_ && k_gdn_wy_recur_fix_ != nullptr &&
+    const bool recur_fix_geom = (k_gdn_wy_recur_fix_ != nullptr &&
                                  gdn_state_dtype_ == GdnStateDtype::F32 &&
                                  l0_.arch_tag_ == "acm_g10" && Hv == 32 &&
                                  cfg_.gdn_k_head_dim == 128 && cfg_.gdn_v_head_dim == 128);
     // Opt-in strict 0/1 (XE_GDN_WY_SLIM=1, DG2 only): 31264 B SLM kernel so 2 WGs
     // can reside per Xe-core; bit-exact with qwen4_gdn_wy_prep_c64.
-    ze_kernel_handle_t k_wy_prep = (!slab_strict_prefill_exact_ && k_gdn_wy_prep_slim_ != nullptr)
+    ze_kernel_handle_t k_wy_prep = (k_gdn_wy_prep_slim_ != nullptr)
                                    ? k_gdn_wy_prep_slim_ : k_gdn_wy_prep_;
 
     for (int t0 = 0; t0 < M; t0 += sub) {
@@ -14053,7 +14053,7 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
                        d_qkv_conv_, static_cast<uint16_t*>(d_ab_) + (size_t)t0 * ab_stride,
                        lw.A_log, lw.dt_bias,
                        d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_, ms, Hk, Hv, ab_stride);
-            const bool wy_prep_fix_geom = (fresh_prefill && !slab_strict_prefill_exact_ &&
+            const bool wy_prep_fix_geom = (fresh_prefill &&
                                            k_gdn_wy_prep_fixed_ != nullptr &&
                                            ms == 512 && n_chunks == 8 && Hk == 16 && Hv == 32 &&
                                            cfg_.gdn_k_head_dim == 128 && cfg_.gdn_v_head_dim == 128);
@@ -15547,7 +15547,7 @@ void Qwen4Engine::launch_qsa_topk512(void* scores, void* positions, void* sel, i
     if (hist_done && hist_groups <= 0) {
         throw std::runtime_error("Fail-closed: QSA top-512 fused score histogram requires the split hist route");
     }
-    if (!hist_done && fresh_prefill_active_ && !slab_strict_prefill_exact_ && k_idx_topk512_fused_ != nullptr &&
+    if (!hist_done && fresh_prefill_active_ && k_idx_topk512_fused_ != nullptr &&
         hist_groups == 1 && rows > 0) {
         l0_.launch(k_idx_topk512_fused_, (uint32_t)rows, 1, 1, 256, 1, 1,
                    scores, positions, sel, score_stride);
@@ -15607,12 +15607,12 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
     const float scale = 1.0f / std::sqrt((float)D);
     const bool qsa_qhoist = env_flag_default_on("XE_QSA_QHOIST") && l0_.arch_tag_ == "acm_g10" &&
                             k_qsa_xmx_pre_v2_i8_qh_ != nullptr;
-    const bool qsa_prefill_ctx = qsa_qhoist && !slab_strict_prefill_exact_ &&
+    const bool qsa_prefill_ctx = qsa_qhoist &&
                                  k_qsa_xmx_pre_v2_i8_qh_bal_ctx_ != nullptr &&
                                  !exact_m1 && !slab_decode_step_ && !slab_call && !slab_batch_call &&
                                  !cache_only && M > step_decode_rows_ &&
                                  (M & 7) == 0 && Hq == 16 && Hkv == 2;
-    const bool qsa_prefill_bal = qsa_qhoist && !slab_strict_prefill_exact_ &&
+    const bool qsa_prefill_bal = qsa_qhoist &&
                                  k_qsa_xmx_pre_v2_i8_qh_bal_ != nullptr &&
                                  !exact_m1 && !slab_decode_step_ && !slab_call && !slab_batch_call &&
                                  !cache_only && M > step_decode_rows_;
@@ -16328,7 +16328,7 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                 const bool idx_dg2 = (l0_.arch_tag_ == "acm_g10");
                 const uint32_t nb4_gy = (uint32_t)((qm + (idx_dg2 ? 7 : 15)) / (idx_dg2 ? 8 : 16));
                 const uint32_t nb4_lx = idx_dg2 ? 64u : 128u;
-                const bool idx_full = !idx_kpack && idx_dg2 && !slab_strict_prefill_exact_ &&
+                const bool idx_full = !idx_kpack && idx_dg2 &&
                                       k_idx_score_xmx_nb4_full_ != nullptr &&
                                       !exact_m1 && !slab_decode_step_ && !slab_call && !slab_batch_call &&
                                       !cache_only && (score_stride & 63) == 0;
@@ -21730,9 +21730,9 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
     struct FreshPrefillScope {
         bool& flag;
         bool prev;
-        FreshPrefillScope(bool& f, bool enabled) : flag(f), prev(f) { f = enabled; }
+        explicit FreshPrefillScope(bool& f) : flag(f), prev(f) { f = true; }
         ~FreshPrefillScope() { flag = prev; }
-    } fresh_prefill_scope(fresh_prefill_active_, !slab_strict_prefill_exact_);
+    } fresh_prefill_scope(fresh_prefill_active_);
 
     std::vector<int> cand_len;
     for (int off = 0; off < n_tokens;) {
@@ -22738,7 +22738,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                     const int I_exp = ed.K;
                     const bool fused_w3_gu = !is_exl3_ && moe_w3a8_fused_gu_ok(eg, ed, I_exp, use_t128);
                     static const bool moe_apack = env_switch("XE_MOE_APACK", true);
-                    const bool apack_partial_ok = !slab_strict_prefill_exact_ && !resident_moe &&
+                    const bool apack_partial_ok = !resident_moe &&
                         moe_apack_partial_ && mcp != nullptr &&
                         moe_canary_base_ < 0 && mcp->S > 0 && eg.E == mcp->S;
                     const bool apack_ok = moe_apack && (resident_moe || apack_partial_ok) && fused_w3_gu && !use_rowset &&
@@ -22757,7 +22757,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                                (size_t)pad_rows * (size_t)ed.K <= pack_dn_scratch;
                     };
                     auto sw_apack_fused = [&](int sw_idx) -> bool {
-                        if (slab_strict_prefill_exact_ || !moe_apack_fused_ ||
+                        if (!moe_apack_fused_ ||
                             k_moe_pack_a8_fused_pk_ == nullptr) return false;
                         if (!sw_apack_ok(sw_idx)) return false;
                         const auto& sw = subwaves[(size_t)sw_idx];
@@ -22898,13 +22898,12 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                                 }
                                 // GU actq8 epilogue writes the down packed-A layout directly into d_moe_xi8_
                                 // (d_moe_xi8_ was only needed as the gather source, consumed by packg above).
-                                const bool apack_opt_ok = !slab_strict_prefill_exact_;
                                 const ze_kernel_handle_t gu_pk_k =
-                                    (apack_opt_ok && k_moe_w3a8_gu_silu_i512_pk_r64_ != nullptr)
+                                    (k_moe_w3a8_gu_silu_i512_pk_r64_ != nullptr)
                                         ? k_moe_w3a8_gu_silu_i512_pk_r64_ : k_moe_w3a8_gu_silu_i512_pk_;
                                 const bool dn_n256 = (ed.N & 255) == 0 && ed.N >= 256;
                                 const ze_kernel_handle_t dn_pk_k =
-                                    (apack_opt_ok && dn_n256 && k_moe_w3a8_tile128_r32_pk_ash_ != nullptr)
+                                    (dn_n256 && k_moe_w3a8_tile128_r32_pk_ash_ != nullptr)
                                         ? k_moe_w3a8_tile128_r32_pk_ash_ : k_moe_w3a8_tile128_r32_pk_;
                                 l0_.launch(gu_pk_k, (uint32_t)(sw.ntiles * 2), 1u, 1u, 256u, 1u, 1u,
                                            d_exp_out_, d_moe_sx_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
