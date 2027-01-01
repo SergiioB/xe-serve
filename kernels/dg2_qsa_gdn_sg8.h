@@ -3487,3 +3487,81 @@ kernel void qwen4_qsa_indexer_score_exact_bf16(
     sum += fmax(a3, 0.0f);
     scores_out[(long)m * score_stride + g] = sum * 0.08838834764831845f;
 }
+
+// Opt-in DG2 fused decode indexer score + level-0 histogram (XE_QSA_IDX_SCORE_HIST=1).
+// Same grid/local and bit-identical score arithmetic/store as qwen4_qsa_indexer_score_exact_bf16.
+// Additionally accumulates one level-0 histogram count per scored group (key bits 30..20, same
+// qsa_key sign-bit rule as qwen4_qsa_topk512_hist) into ghist[row, 2048]. The host dispatches this
+// only when qwen4_qsa_topk_hist_groups(row, stride) > 0, and skips the separate _hist launch.
+// Rows with comp <= 4096 are excluded from the histogram exactly like _hist; select takes the
+// whole-row path for them and never touches ghist. The ghist row is zero on entry (select
+// re-zeroes every row the histogram route reads).
+__attribute__((reqd_work_group_size(64, 1, 1)))
+kernel void qwen4_qsa_indexer_score_exact_hist_bf16(
+    global const ushort* restrict iq_in,
+    global const ushort* restrict k_pool,
+    global const int*    restrict positions,
+    global float*        restrict scores_out,
+    global uint*         restrict ghist,
+    const int M,
+    const int score_stride
+) {
+    local uint q_slm[4 * 128];
+    const int lid = (int)get_local_id(0);
+    const int m = (int)get_group_id(1);
+    if (m >= M) return;
+    const int g_base = (int)get_group_id(0) * 64;
+    const int comp = (positions[m] + 1) >> 2;
+    const int lim = min(comp, score_stride);
+    if (g_base >= lim) return;
+
+    const uint4 qv = ((global const uint4*)(iq_in + (long)m * 512))[lid];
+    q_slm[lid * 8 + 0] = (qv.x & 0xffffu) << 16;
+    q_slm[lid * 8 + 1] = qv.x & 0xffff0000u;
+    q_slm[lid * 8 + 2] = (qv.y & 0xffffu) << 16;
+    q_slm[lid * 8 + 3] = qv.y & 0xffff0000u;
+    q_slm[lid * 8 + 4] = (qv.z & 0xffffu) << 16;
+    q_slm[lid * 8 + 5] = qv.z & 0xffff0000u;
+    q_slm[lid * 8 + 6] = (qv.w & 0xffffu) << 16;
+    q_slm[lid * 8 + 7] = qv.w & 0xffff0000u;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int g = g_base + lid;
+    if (g >= lim) return;
+    local const uint* q0u = q_slm + 0 * 128;
+    local const uint* q1u = q_slm + 1 * 128;
+    local const uint* q2u = q_slm + 2 * 128;
+    local const uint* q3u = q_slm + 3 * 128;
+    global const uint* kp  = (global const uint*)(k_pool + (long)g * 128);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    #pragma unroll 8
+    for (int w = 0; w < 64; ++w) {
+        const uint kw = kp[w];
+        const float k0 = as_float((kw & 0xffffu) << 16);
+        const float k1 = as_float(kw & 0xffff0000u);
+        const int d = w * 2;
+        const float q00 = as_float(q0u[d]), q01 = as_float(q0u[d + 1]);
+        const float q10 = as_float(q1u[d]), q11 = as_float(q1u[d + 1]);
+        const float q20 = as_float(q2u[d]), q21 = as_float(q2u[d + 1]);
+        const float q30 = as_float(q3u[d]), q31 = as_float(q3u[d + 1]);
+        a0 = fma(k0, q00, a0);
+        a1 = fma(k0, q10, a1);
+        a2 = fma(k0, q20, a2);
+        a3 = fma(k0, q30, a3);
+        a0 = fma(k1, q01, a0);
+        a1 = fma(k1, q11, a1);
+        a2 = fma(k1, q21, a2);
+        a3 = fma(k1, q31, a3);
+    }
+    float sum = fmax(a0, 0.0f);
+    sum += fmax(a1, 0.0f);
+    sum += fmax(a2, 0.0f);
+    sum += fmax(a3, 0.0f);
+    const float score = sum * 0.08838834764831845f;
+    scores_out[(long)m * score_stride + g] = score;
+    if (comp > 4096) {
+        const uint bits = as_uint(score);
+        const uint key = (bits & 0x80000000u) ? 0u : bits;
+        atomic_add(ghist + (long)m * 2048 + (key >> 20), 1u);
+    }
+}

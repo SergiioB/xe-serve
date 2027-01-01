@@ -39,6 +39,14 @@ flags = [
     "XE_HC_UP_PRE_M32", "XE_HC_DOWN_PRE_N64", "XE_HC_DOWN_PRE_M64",
     "XE_MOE_GU_R64", "XE_MOE_DN_ASH", "XE_MOE_X3_BLK", "XE_MOE_X3_UNPACK",
     "XE_LMH_M1_DC_PF", "XE_HC_COMB_M1", "XE_SILU_MUL_PAR",
+    "XE_QKV_SLAB_PACKED", "XE_QKV_SLAB_TRIG", "XE_QKV_SLAB_TRIG4",
+    "XE_QKV_SLAB_FIX", "XE_QKV_SLAB_TRIGTAB", "XE_QSA_QK_POOL_TRIGTAB",
+    "XE_QSA_SLAB_ATTN_FAST", "XE_QSA_SLAB_ATTN_GEOM", "XE_QSA_SLAB_ATTN_GEOM2",
+    "XE_QSA_IDX_SCORE_HIST", "XE_QSA_TOPK_SELECT_256", "XE_QSA_TOPK_HIST_FAST",
+    "XE_QSA_TOPK_COLLECT_V2", "XE_ROUTER_ROWS4_EXACT", "XE_GDN_M1_STATE_PF",
+    "XE_GDN_M1_CORE_PF2", "XE_GDN_M1_UNPACK", "XE_X4_M1_FIX",
+    "XE_HC_M1_PREFETCH", "XE_HC_M1_FIX", "XE_HC_DOWN_XSLM",
+    "XE_HC_UP_NOROT", "XE_HC_TAIL_FUSE",
 ]
 for flag in flags:
     check(f'env_switch("{flag}", false)' in CPP, f"{flag} parsed with strict env_switch default false")
@@ -52,6 +60,27 @@ check("Fail-closed: XE_HC_COMB_M1=1 requires W8A16 g32 HC at H=2048/hc_lowrank=2
       "HC_COMB_M1 geometry guard")
 check('mod_i8_tiers_, "qwen4_hc_down_w8g32_pre_m64n64_fix"' in CPP,
       "HC_DOWN_PRE_M64 loads the 0-spill 256-GRF module")
+for frag in (
+    "XE_QKV_SLAB_TRIG=1 requires XE_QKV_SLAB_PACKED=1",
+    "XE_QKV_SLAB_TRIG4=1 requires XE_QKV_SLAB_PACKED=1",
+    "XE_QKV_SLAB_FIX=1 requires XE_QKV_SLAB_PACKED=1",
+    "XE_QKV_SLAB_FIX=1 requires DG2/acm_g10",
+    "XE_QKV_SLAB_TRIG4=1 requires DG2/acm_g10",
+    "XE_QKV_SLAB_TRIG=1 requires DG2/acm_g10",
+    "XE_QKV_SLAB_TRIGTAB=1 requires DG2/acm_g10",
+    "XE_QSA_QK_POOL_TRIGTAB=1 requires DG2/acm_g10",
+    "XE_QSA_QK_POOL_TRIGTAB=1 requires rotary_dim=64",
+    "XE_QSA_SLAB_ATTN_GEOM2 requires exact Qwen4 M=1 Hq=16 Hkv=2 gqa=8 sp_splits=32 slab decode",
+    "XE_QSA_SLAB_ATTN_GEOM requires exact Qwen4 M=1 Hq=16 Hkv=2 gqa=8 sp_splits=32 slab decode",
+    "XE_QKV_SLAB_TRIGTAB requires exact Qwen4 M=1 Hq=16 Hkv=2 slab decode",
+    "XE_HC_M1_PREFETCH=1 requires W8A16 g32 HC at H=2048/hc_lowrank=256",
+    "XE_HC_M1_FIX=1 requires W8A16 g32 HC at H=2048/hc_lowrank=256",
+    "XE_HC_DOWN_XSLM=1 requires W8A16 g32 HC at H=2048/hc_lowrank=256",
+    "XE_HC_UP_NOROT=1 requires W8A16 g32 HC at H=2048/hc_lowrank=256",
+    "XE_GDN_M1_STATE_PF=1 requires XE_GDN_SSTATE=fp32",
+    "XE_GDN_M1_CORE_PF2=1 requires XE_GDN_SSTATE=fp32",
+):
+    check(frag in CPP, f"fail-closed guard: {frag}")
 
 # 3. Kernel definitions and subgroup annotations.
 kernels = {
@@ -78,6 +107,27 @@ kernels = {
     "qwen4_moe_x3_down_red_prerot_fast_blk": MOE,
     "qwen4_moe_x3_gu_silu_prerot_fast_blk_fu": MOE,
     "qwen4_moe_x3_down_red_prerot_fast_blk_fu": MOE,
+    "qwen4_gdn_decode_core_m1_pf": OPS,
+    "qwen4_gdn_decode_core_m1_pf2": OPS,
+    "qwen4_router_gemv_topk8_m1_rows4": OPS,
+    "qwen4_qsa_sparse_attn_stage1_i8_slab_fast": OPS,
+    "qwen4_qsa_sparse_attn_stage1_i8_slab_geom": OPS,
+    "qwen4_qsa_sparse_attn_stage1_i8_slab_geom2": OPS,
+    "qwen4_qkv_gate_norm_rope_store_i8_v2_slab_fix": OPS,
+    "qwen4_qkv_gate_norm_rope_store_i8_v2_slab_tab": OPS,
+    "qwen4_qkv_gate_norm_rope_store_i8_v2_slab_trig": OPS,
+    "qwen4_qkv_gate_norm_rope_store_i8_v2_slab_trig4": OPS,
+    "qwen4_qsa_rope_cos_sin_table_m1": OPS,
+    "qwen4_qsa_indexer_qk_pool_tab_bf16": OPS,
+    "qwen4_qsa_topk512_hist_fast": OPS,
+    "qwen4_qsa_topk512_collect_v2": OPS,
+    "qwen4_hc_down_w8g32_dec_sk4_m1_pf": HC,
+    "qwen4_hc_up_w8g32_dec_fast_sk4_m1_pf": HC,
+    "qwen4_hc_down_w8g32_dec_sk4_m1_fix": HC,
+    "qwen4_hc_up_w8g32_dec_fast_sk4_m1_fix": HC,
+    "qwen4_hc_down_w8g32_dec_sk4_m1_xslm": HC,
+    "qwen4_hc_up_w8g32_dec_fast_sk4_m1_nr": HC,
+    "qwen4_qsa_indexer_score_exact_hist_bf16": QGD,
 }
 for name, src in kernels.items():
     marker = f"kernel void {name}("
@@ -85,19 +135,23 @@ for name, src in kernels.items():
     if marker in src:
         idx = src.index(marker)
         pre = src[max(0, idx - 120):idx + len(marker)]
-        check(("intel_reqd_sub_group_size" in pre) or ("HC_DG2_SG8" in pre) or ("T6O_SG8" in pre) or ("T6_LMH_SG8" in pre),
-              f"kernel {name} has SG annotation")
+        check(("intel_reqd_sub_group_size" in pre) or ("reqd_work_group_size" in pre) or ("HC_DG2_SG8" in pre) or ("T6O_SG8" in pre) or ("T6_LMH_SG8" in pre),
+              f"kernel {name} has SG/group annotation")
 
 # 4. Build counts and prefix filter.
 for stem, count in (
-    ("qwen4_ops", 202), ("qwen4_ops_decode128", 202),
+    ("qwen4_ops", 220), ("qwen4_ops_decode128", 220),
     ("qwen4_moe_kernels", 104), ("qwen4_moe_kernels_decode128", 92),
-    ("qwen4_i8_tiers", 64), ("qwen4_i8_tiers_decode128", 51),
+    ("qwen4_i8_tiers", 70), ("qwen4_i8_tiers_decode128", 57),
 ):
     check(f'("{stem}", "acm_g10"): {count},' in BUILD, f"acm_g10 count {stem}={count}")
 check('("qwen4_dg2_sg8", "qwen4_dg2_sg8.cl",\n'
       '     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",\n'
-      '     21, True, None)' in BUILD, "acm_g10 count qwen4_dg2_sg8=21")
+      '     22, True, None)' in BUILD, "acm_g10 count qwen4_dg2_sg8=22")
+for frag in ("qwen4_qsa_rope_cos_sin_table_m1",
+             "qwen4_hc_down_w8g32_dec_sk4_m1_fix",
+             "qwen4_hc_down_w8g32_dec_sk4_m1_xslm"):
+    check(f'"{frag}"' in BUILD, f"decode128 spill-coverage tuple includes {frag}")
 check('"qwen4_silu_mul_bf16_par"' in BUILD, "decode128 spill-coverage tuple includes silu_par")
 
 # 5. Strict prefix+suffix parity policy gates Wave10B and the recovered fresh-prefill opt-ins.
@@ -111,11 +165,36 @@ for frag in (
     "!slab_strict_prefill_exact_ && !no_qsa_2d",
     "!slab_strict_prefill_exact_ && !no_qsa_sparse_2d",
     "fresh_prefill_active_, !slab_strict_prefill_exact_",
-    "if (fresh_prefill_active_ && !slab_strict_prefill_exact_ && k_idx_topk512_fused_ != nullptr",
+    "fresh_prefill_active_ && !slab_strict_prefill_exact_ && k_idx_topk512_fused_ != nullptr",
 ):
     check(frag in CPP, f"strict prefill gate: {frag}")
 
-# 6. Header budget.
+# 6. Recovered decode/slab kernel source invariants and generated macro kernels.
+for frag in (
+    "if ((pos & 3) == 3)",
+    "Q4_SF_PREFETCH_TOKEN",
+    "Q4_SF_LOAD_STAGE",
+    "qsa_hist_level0_fast",
+    "qsa_find_desc_global",
+    "local uint sg_tmp[2][16]",
+):
+    check(frag in OPS, f"recovered kernel invariant present: {frag}")
+check("atomic_add(ghist + (long)m * 2048 + (key >> 20), 1u)" in QGD,
+      "recovered fused score+hist atomic invariant present")
+for frag in (
+    "q4o_unpack_k16_bf16_plus16_fu",
+    "DEFINE_T6O_X4_M1C2_FU(qwen4_x4_bf16_dpas_m1c2_sk16_n1_fu, 16, 1)",
+    "DEFINE_T6O_X4_M1C2_FU(qwen4_x4_bf16_dpas_m1c2_sk4_n2_fu,   4, 4)",
+    "DEFINE_T6O_X4_M1_FU_FIX(qwen4_x4_bf16_dpas_m1_sk4_n2_fu_shdn, 4, 4, 2048, 512)",
+    "DEFINE_T6O_X4_M1_FU_FIX(qwen4_x4_bf16_dpas_m1_sk4_n2_fu_qkvg, 4, 4, 9216, 2048)",
+):
+    check(frag in OPS, f"recovered X4 macro/helper present: {frag}")
+check("local uint  X_slm[1024]" in HC and "local ushort A_slm[320]" in HC,
+      "recovered HC xslm/nr SLM layouts present")
+check("Fail-closed: XE_HC_TAIL_FUSE=1 requires DG2/acm_g10" in CPP,
+      "tail fuse fail-closed DG2 guard")
+
+# 7. Header budget.
 lines = len(HPP.splitlines())
 check(lines <= 2673, f"qwen4_model.hpp budget {lines} <= 2673")
 

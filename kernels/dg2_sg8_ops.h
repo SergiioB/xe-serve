@@ -981,6 +981,85 @@ T6O_SG8 kernel void NAME(                                                       
     }                                                                                     \
 }
 
+// Fixed-shape M=1 general XeBit4 fast-unpack variants (XE_X4_M1_FIX=1) for
+// the two remaining Qwen4 decode shapes that take the C1 path:
+//   shared down_proj [2048, 512] and QSA qkv_gate_proj [9216, 2048].
+// Same grid/local, SLM, K-order, DPAS pairs, fma/SLM-sum and epilogue as
+// DEFINE_T6O_X4_M1; nibble->BF16 uses q4o_unpack_k16_bf16_plus16_fu
+// (bit-identical) and exact N/K remove bounds predicates and runtime strides.
+// Both N values are exact multiples of WGN*8 so every lane column is valid.
+#define DEFINE_T6O_X4_M1_FU_FIX(NAME, KSPLIT, WGN, FN, FK)                                               \
+T6O_SG8 kernel void NAME(                                                                 \
+    global const ushort* X_rot,                                                           \
+    global const uint*   W_base,                                                          \
+    global const ushort* U_base,                                                          \
+    global const float*  D_base,                                                          \
+    global const float*  B_base,                                                          \
+    global ushort*       C_base,                                                          \
+    const int M, const int N, const int K                                                 \
+) {                                                                                       \
+    (void)M;                                                                              \
+    local float slm[(KSPLIT)][(WGN)][8];                                                  \
+    const int lane = (int)get_sub_group_local_id();                                       \
+    const int sg = (int)get_sub_group_id();                                               \
+    const int ks = sg % (KSPLIT);                                                         \
+    const int wn = sg / (KSPLIT);                                                         \
+    const int col_base = ((int)get_group_id(0) * (WGN) + wn) * 8;                         \
+    const int col = col_base + lane;                                                      \
+    const int n_kb = (FK) >> 6;                                                           \
+    const int8 b_m24 = (int8)(0xC1C0C1C0);                                                \
+    float acc = 0.0f;                                                                     \
+    {                                                                                     \
+        __attribute__((opencl_unroll_hint(1)))                                            \
+        for (int kb = ks; kb < n_kb; kb += (KSPLIT)) {                                    \
+            const long w_base = ((long)kb * 8) * (FN) + col;                              \
+            uint w[8];                                                                    \
+            _Pragma("unroll")                                                             \
+            for (int r = 0; r < 8; ++r) w[r] = W_base[w_base + (long)r * (FN)];           \
+            const uint u4 = (uint)U_base[(long)kb * (FN) + col];                          \
+            const int kbase = kb << 6;                                                    \
+            _Pragma("unroll")                                                             \
+            for (int g = 0; g < 4; ++g) {                                                 \
+                const float sc = (float)(((u4 >> (4 * g)) & 0xFu) + 1u);                  \
+                const int8 b = q4o_unpack_k16_bf16_plus16_fu(w[2 * g], w[2 * g + 1]);     \
+                const int a = t6o_a_pair(X_rot, kbase + g * 16, lane);                    \
+                float d = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b_m24, 0.0f);       \
+                d = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, d);                    \
+                acc = fma(sc, d, acc);                                                    \
+            }                                                                             \
+        }                                                                                 \
+    }                                                                                     \
+    slm[ks][wn][lane] = acc;                                                              \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                         \
+    if (ks == 0) {                                                                        \
+        float sum = 0.0f;                                                                 \
+        _Pragma("unroll")                                                                 \
+        for (int k = 0; k < (KSPLIT); ++k) sum += slm[k][wn][lane];                       \
+        const float dc = D_base[col];                                                     \
+        const float bc = (B_base != 0) ? B_base[col] : 0.0f;                              \
+        C_base[col] = intel_convert_bfloat16_as_ushort(fma(sum, dc, bc));                 \
+    }                                                                                     \
+}
+
+// Bit-exact fast unpack for DG2 M=1 dense: same BF16(16+nibble) bits as
+// q4o_unpack_k16_bf16_plus16 with one multiply + one bitselect per output dword.
+inline int8 q4o_unpack_k16_bf16_plus16_fu(const uint wa, const uint wb) {
+    const uint base = 0x41804180u;
+    const uint mask = 0x00780078u;
+    const uint nib  = 0x00000F0Fu;
+    const uint mul  = 0x00000808u;
+    return as_int8((uint8)(
+        bitselect(base, (wa & nib) * mul, mask),
+        bitselect(base, ((wa >> 16) & nib) * mul, mask),
+        bitselect(base, ((wa >> 4) & nib) * mul, mask),
+        bitselect(base, ((wa >> 20) & nib) * mul, mask),
+        bitselect(base, (wb & nib) * mul, mask),
+        bitselect(base, ((wb >> 16) & nib) * mul, mask),
+        bitselect(base, ((wb >> 4) & nib) * mul, mask),
+        bitselect(base, ((wb >> 20) & nib) * mul, mask)
+    ));
+}
+
 // M=1, C adjacent columns per lane (C=2 / C=4). Bit-exact with
 // DEFINE_T6O_X4_M1: each lane loads C adjacent q_pack words per row with one
 // 64-bit/128-bit global load (8 lanes = 64 B / 128 B contiguous per send),
@@ -1049,6 +1128,91 @@ T6O_SG8 kernel void NAME(                                                       
                 acc0 = fma(sc0, d0, acc0);                                                \
                 const float sc1 = (float)(((u1 >> (4 * g)) & 0xFu) + 1u);                 \
                 const int8 b1 = q4o_unpack_k16_bf16_plus16(w1[2 * g], w1[2 * g + 1]);     \
+                float d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b_m24, 0.0f);      \
+                d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b1, d1);                 \
+                acc1 = fma(sc1, d1, acc1);                                                \
+            }                                                                             \
+            w_off += w_kb_step;                                                           \
+            u_off += u_kb_step;                                                           \
+            x_off += x_kb_step;                                                           \
+        }                                                                                 \
+    }                                                                                     \
+    slm[ks][wn][0][lane] = acc0;                                                          \
+    slm[ks][wn][1][lane] = acc1;                                                          \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                         \
+    if (ks == 0 && col < N) {                                                             \
+        _Pragma("unroll")                                                                 \
+        for (int j = 0; j < 2; ++j) {                                                     \
+            float sum = 0.0f;                                                             \
+            _Pragma("unroll")                                                             \
+            for (int k = 0; k < (KSPLIT); ++k) sum += slm[k][wn][j][lane];                \
+            const int c = col + j;                                                        \
+            const float dc = D_base[c];                                                   \
+            const float bc = (B_base != 0) ? B_base[c] : 0.0f;                            \
+            C_base[c] = intel_convert_bfloat16_as_ushort(fma(sum, dc, bc));              \
+        }                                                                                 \
+    }                                                                                     \
+}
+
+// Fast-unpack C2 variant: identical signature, SLM layout, DPAS/fma/SLM-sum order and
+// epilogue to DEFINE_T6O_X4_M1C2; only the nibble->BF16 unpack sequence changes.
+#define DEFINE_T6O_X4_M1C2_FU(NAME, KSPLIT, WGN)                                             \
+T6O_SG8 kernel void NAME(                                                                 \
+    global const ushort* X_rot,                                                           \
+    global const uint*   W_base,                                                          \
+    global const ushort* U_base,                                                          \
+    global const float*  D_base,                                                          \
+    global const float*  B_base,                                                          \
+    global ushort*       C_base,                                                          \
+    const int M, const int N, const int K                                                 \
+) {                                                                                       \
+    (void)M;                                                                              \
+    local float slm[(KSPLIT)][(WGN)][2][8];                                               \
+    const int lane = (int)get_sub_group_local_id();                                       \
+    const int sg = (int)get_sub_group_id();                                               \
+    const int ks = sg % (KSPLIT);                                                         \
+    const int wn = sg / (KSPLIT);                                                         \
+    const int col_base = ((int)get_group_id(0) * (WGN) + wn) * 16;                        \
+    const int col = col_base + lane * 2;                                                  \
+    const int n_kb = K >> 6;                                                              \
+    const int8 b_m24 = (int8)(0xC1C0C1C0);                                                \
+    float acc0 = 0.0f;                                                                    \
+    float acc1 = 0.0f;                                                                    \
+    const bool lane_ok = (col < N);                                                       \
+    const int col_safe = lane_ok ? col : 0;                                               \
+    if (col_base < N) {                                                                   \
+        const int w_row = N;                                                              \
+        int w_off = (ks * 8) * N + col_safe;                                              \
+        const int w_kb_step = 8 * (KSPLIT) * N;                                           \
+        int u_off = ks * N + col_safe;                                                    \
+        const int u_kb_step = (KSPLIT) * N;                                               \
+        global const uint* X32 = (global const uint*)X_rot;                               \
+        int x_off = ks * 32 + lane;                                                       \
+        const int x_kb_step = (KSPLIT) * 32;                                              \
+        __attribute__((opencl_unroll_hint(1)))                                            \
+        for (int kb = ks; kb < n_kb; kb += (KSPLIT)) {                                    \
+            uint w0[8], w1[8];                                                            \
+            int off = w_off;                                                              \
+            _Pragma("unroll")                                                             \
+            for (int r = 0; r < 8; ++r) {                                                 \
+                const uint2 v = *((global const uint2*)(W_base + off));                   \
+                w0[r] = v.x;                                                              \
+                w1[r] = v.y;                                                              \
+                off += w_row;                                                             \
+            }                                                                             \
+            const uint u2w = *((global const uint*)(U_base + u_off));                     \
+            const uint u0 = u2w & 0xFFFFu;                                                \
+            const uint u1 = u2w >> 16;                                                    \
+            _Pragma("unroll")                                                             \
+            for (int g = 0; g < 4; ++g) {                                                 \
+                const int a = as_int(X32[x_off + g * 8]);                                 \
+                const float sc0 = (float)(((u0 >> (4 * g)) & 0xFu) + 1u);                 \
+                const int8 b0 = q4o_unpack_k16_bf16_plus16_fu(w0[2 * g], w0[2 * g + 1]);     \
+                float d0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b_m24, 0.0f);      \
+                d0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b0, d0);                 \
+                acc0 = fma(sc0, d0, acc0);                                                \
+                const float sc1 = (float)(((u1 >> (4 * g)) & 0xFu) + 1u);                 \
+                const int8 b1 = q4o_unpack_k16_bf16_plus16_fu(w1[2 * g], w1[2 * g + 1]);     \
                 float d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b_m24, 0.0f);      \
                 d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b1, d1);                 \
                 acc1 = fma(sc1, d1, acc1);                                                \
@@ -1311,8 +1475,12 @@ T6O_SG8 kernel void NAME(                                                       
 
 DEFINE_T6O_X4_M1(qwen4_x4_bf16_dpas_m1_sk16_n1, 16, 1)
 DEFINE_T6O_X4_M1(qwen4_x4_bf16_dpas_m1_sk4_n2,   4, 4)
+DEFINE_T6O_X4_M1_FU_FIX(qwen4_x4_bf16_dpas_m1_sk4_n2_fu_shdn, 4, 4, 2048, 512)
+DEFINE_T6O_X4_M1_FU_FIX(qwen4_x4_bf16_dpas_m1_sk4_n2_fu_qkvg, 4, 4, 9216, 2048)
 DEFINE_T6O_X4_M1C2(qwen4_x4_bf16_dpas_m1c2_sk16_n1, 16, 1)
 DEFINE_T6O_X4_M1C2(qwen4_x4_bf16_dpas_m1c2_sk4_n2,   4, 4)
+DEFINE_T6O_X4_M1C2_FU(qwen4_x4_bf16_dpas_m1c2_sk16_n1_fu, 16, 1)
+DEFINE_T6O_X4_M1C2_FU(qwen4_x4_bf16_dpas_m1c2_sk4_n2_fu,   4, 4)
 DEFINE_T6O_X4_M1C4(qwen4_x4_bf16_dpas_m1c4_sk16_n1, 16, 1)
 DEFINE_T6O_X4_M8(qwen4_x4_bf16_dpas_m4_sk16_n1, 16, 1)
 DEFINE_T6O_X4_M8(qwen4_x4_bf16_dpas_m4_sk4_n2,   4, 4)
@@ -1867,6 +2035,169 @@ kernel void qwen4_qsa_topk512_select_fused(
             o_run  += sub_group_reduce_add(s);
         }
     }
+}
+
+// Opt-in DG2 fast level-0 histogram for QSA top-512 (XE_QSA_TOPK_HIST_FAST=1).
+// Same signature/grid/local, SLM (8192 B) and exact bin counts as qwen4_qsa_topk512_hist;
+// a 1024-group batch window at or past g1 is skipped uniformly (all lanes of a workgroup
+// agree), removing the dead loads and sub-group shuffles of 7/8 windows on decode slices.
+// Partial-tail windows still pass 0xFFFFFFFF for groups >= g1 exactly like the baseline.
+inline void qsa_hist_level0_fast(local uint* hist, global const float* row, const int g0, const int g1, const int aligned4) {
+    const int lid = (int)get_local_id(0);
+    for (int i0 = g0; i0 < g1; i0 += 1024 * QSA_ROW_BATCH) {
+        uint4 v[QSA_ROW_BATCH];
+        const int nvalid = min(QSA_ROW_BATCH, (g1 - i0 + 1023) >> 10);
+        #pragma unroll
+        for (int u = 0; u < QSA_ROW_BATCH; ++u) {
+            if (u < nvalid) v[u] = qsa_row_load4(row, i0 + u * 1024 + lid * 4, g1, aligned4);
+        }
+        #pragma unroll
+        for (int u = 0; u < QSA_ROW_BATCH; ++u) {
+            if (u < nvalid) {
+                const int i = i0 + u * 1024 + lid * 4;
+                qsa_hist1(hist, (i + 0 < g1) ? (qsa_key(v[u].x) >> 20) : 0xFFFFFFFFu);
+                qsa_hist1(hist, (i + 1 < g1) ? (qsa_key(v[u].y) >> 20) : 0xFFFFFFFFu);
+                qsa_hist1(hist, (i + 2 < g1) ? (qsa_key(v[u].z) >> 20) : 0xFFFFFFFFu);
+                qsa_hist1(hist, (i + 3 < g1) ? (qsa_key(v[u].w) >> 20) : 0xFFFFFFFFu);
+            }
+        }
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_qsa_topk512_hist_fast(
+    global const float* restrict scores,     // [M, score_stride]
+    global const int*   restrict positions,  // [M]
+    global uint*        restrict ghist,      // [M, 2048]
+    const int score_stride
+) {
+    const int m   = (int)get_group_id(1);
+    const int lid = (int)get_local_id(0);
+    const int comp_g = (positions[m] + 1) >> 2;
+    if (comp_g <= 4096) return;
+    const int chunk = qsa_slice_len(comp_g, (int)get_num_groups(0));
+    const int g0 = (int)get_group_id(0) * chunk;
+    if (g0 >= comp_g) return;
+    const int g1 = min(g0 + chunk, comp_g);
+    global const float* row = scores + (long)m * score_stride;
+
+    local uint hist[2048];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) hist[i * 256 + lid] = 0u;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    qsa_hist_level0_fast(hist, row, g0, g1, (score_stride & 3) == 0);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    global uint* gh = ghist + (long)m * 2048;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint c = hist[i * 256 + lid];
+        if (c != 0u) atomic_add(gh + i * 256 + lid, c);
+    }
+}
+
+// Opt-in DG2 top-512 candidate collection v2 (XE_QSA_TOPK_COLLECT_V2=1).
+// Same grid/local, slice geometry, prefix rule and ascending per-slice candidate order as
+// qwen4_qsa_topk512_collect. It reads the finished ghist row directly in the descending scan
+// (dropping the 8 KiB SLM histogram copy and its barrier) and double-buffers sg_tmp so the
+// per-iteration trailing barrier is not needed. Resulting cand_g / cand_cnt are bit-identical.
+inline void qsa_find_desc_global(global const uint* hist, const int per, const uint need,
+                                 local uint* sg_tmp, local uint* res) {
+    const int lid = (int)get_local_id(0);
+    const int sg = lid >> 4, lane = lid & 15;
+    const int bs = 256 * per - 1 - lid * per;
+    uint sum = 0u;
+    for (int k = 0; k < per; ++k) sum += hist[bs - k];
+    const uint in_sg = sub_group_scan_exclusive_add(sum);
+    if (lane == 15) sg_tmp[sg] = in_sg + sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        const uint v = sg_tmp[lane];
+        sg_tmp[lane] = sub_group_scan_exclusive_add(v);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const uint acc = sg_tmp[sg] + in_sg;
+    if (acc < need && acc + sum >= need) {
+        uint cur = acc;
+        for (int k = 0; k < per; ++k) {
+            const uint c = hist[bs - k];
+            if (cur + c >= need) {
+                res[0] = (uint)(bs - k);
+                res[1] = cur;
+                res[2] = cur + c;
+                break;
+            }
+            cur += c;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_qsa_topk512_collect_v2(
+    global const float* restrict scores,
+    global const int*   restrict positions,
+    global const uint*  restrict ghist,
+    global int*         restrict cand_g,
+    global uint*        restrict cand_cnt,
+    const int score_stride
+) {
+    const int m    = (int)get_group_id(1);
+    const int c    = (int)get_group_id(0);
+    const int nc   = (int)get_num_groups(0);
+    const int lid  = (int)get_local_id(0);
+    const int sg   = lid >> 4;
+    const int lane = lid & 15;
+    const int comp_g = (positions[m] + 1) >> 2;
+    if (comp_g <= 4096) return;
+
+    local uint sg_tmp[2][16];
+    local uint res[3];
+    local uint tot;
+    if (lid == 0) { res[0] = 0u; res[1] = 0u; res[2] = 0u; }
+    global const uint* gh = ghist + (long)m * 2048;
+    qsa_find_desc_global(gh, 8, 512u, sg_tmp[0], res);
+    const uint prefix = res[0] << 20;
+    if (res[2] > 2048u) return;
+
+    const long ci = (long)m * nc + c;
+    const int chunk = qsa_slice_len(comp_g, nc);
+    const int g0 = c * chunk;
+    if (g0 >= comp_g) {
+        if (lid == 0) cand_cnt[ci] = 0u;
+        return;
+    }
+    const int g1 = min(g0 + chunk, comp_g);
+    global const float* row = scores + (long)m * score_stride;
+    const int aligned4 = (score_stride & 3) == 0;
+    global int* dst = cand_g + ci * 2048;
+    uint run = 0u;
+    int buf = 0;
+    for (int i0 = g0; i0 < g1; i0 += 1024) {
+        const int i = i0 + lid * 4;
+        const uint4 v = qsa_row_load4(row, i, g1, aligned4);
+        const uint h0 = (uint)(i + 0 < g1 && qsa_key(v.x) >= prefix), h1 = (uint)(i + 1 < g1 && qsa_key(v.y) >= prefix);
+        const uint h2 = (uint)(i + 2 < g1 && qsa_key(v.z) >= prefix), h3 = (uint)(i + 3 < g1 && qsa_key(v.w) >= prefix);
+        const uint cnt = h0 + h1 + h2 + h3;
+        const uint in_sg = sub_group_scan_exclusive_add(cnt);
+        local uint* st = sg_tmp[buf];
+        if (lane == 15) st[sg] = in_sg + cnt;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg == 0) {
+            const uint sv = st[lane];
+            const uint ex = sub_group_scan_exclusive_add(sv);
+            st[lane] = ex;
+            if (lane == 15) tot = ex + sv;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        uint o = run + st[sg] + in_sg;
+        if (h0) { if (o < 2048u) dst[o] = i + 0; ++o; }
+        if (h1) { if (o < 2048u) dst[o] = i + 1; ++o; }
+        if (h2) { if (o < 2048u) dst[o] = i + 2; ++o; }
+        if (h3) { if (o < 2048u) dst[o] = i + 3; ++o; }
+        run += tot;
+        buf ^= 1;
+    }
+    if (lid == 0) cand_cnt[ci] = min(run, 2048u);
 }
 
 #endif // XE_TARGET_DG2

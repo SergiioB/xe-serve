@@ -455,7 +455,7 @@ public:
     bool slab_batch_enabled_ = false, slab_batch_step_ = false; // opt-in XE_KV_SLAB_BATCH_SUFFIX chunked suffix
     bool slab_batch_exact_ = false, slab_batch_fast_exact_ = false; // strict exact rows: M<=8 / any-chunk FAST_EXACT
     bool slab_strict_prefill_exact_ = false; // prefix+suffix stack: disable non-row-invariant prefill fusions
-    bool slab_batch_prefetch_ = false; int slab_batch_pos0_ = 0, slab_batch_M_ = 0; bool moe_apack_partial_ = false; bool moe_apack_fused_ = false; bool fresh_prefill_active_ = false; bool hc_comb_pre_fix_ = false; bool hc_up_pre_m32_ = false; bool hc_down_pre_m64_ = false; // prefetch/first position; moe_apack_partial_/fused_: XE_MOE_APACK_PARTIAL/FUSED
+    bool slab_batch_prefetch_ = false; int slab_batch_pos0_ = 0, slab_batch_M_ = 0; bool moe_apack_partial_ = false; bool moe_apack_fused_ = false; bool fresh_prefill_active_ = false; bool hc_comb_pre_fix_ = false; bool hc_up_pre_m32_ = false; bool hc_down_pre_m64_ = false; bool qkv_slab_packed_ = false; bool qkv_slab_trig4_ = false; bool qkv_slab_fix_ = false; bool qkv_slab_trigtab_ = false; bool qk_pool_trigtab_ = false; bool qsa_slab_attn_fast_ = false; bool qsa_slab_attn_geom_ = false; bool qsa_slab_attn_geom2_ = false; bool qsa_idx_score_hist_ = false; bool qsa_topk_select_256_ = false; bool qsa_topk_hist_fast_ = false; bool qsa_topk_collect_v2_ = false; bool router_rows4_exact_ = false; bool gdn_m1_state_pf_ = false; bool gdn_m1_core_pf2_ = false; bool gdn_m1_unpack_ = false; bool x4_m1_fix_ = false; bool hc_m1_prefetch_ = false; bool hc_m1_fix_ = false; bool hc_down_xslm_ = false; bool hc_up_norot_ = false; bool hc_tail_fuse_ = false; // prefetch/first position; moe_apack_partial_/fused_: XE_MOE_APACK_PARTIAL/FUSED; recovered 53df opt-in decode/slab flags
     bool slab_restore_fast_pack_ = false; int slab_restore_pack_threads_ = 4; // opt-in XE_KV_SLAB_RESTORE_FAST_PACK/PACK_THREADS
     void* d_slab_tail_slot_ = nullptr; // [1] I32 device staging for the eager store kernel
     void* d_slab_sel_slots_ = nullptr; // [1, 513] I32 device args for the slab attention kernel
@@ -482,9 +482,9 @@ public:
     uint8_t* h_slab_verify_ = nullptr; // pinned byte-exact fetch verification block
     size_t slab_pinned_bytes_ = 0;
     size_t slab_device_bytes_ = 0;
-    ze_kernel_handle_t k_qkv_gate_rope_i8_v2_slab_ = nullptr;
+    ze_kernel_handle_t k_qkv_gate_rope_i8_v2_slab_ = nullptr, k_qkv_gate_rope_i8_v2_slab_trig_ = nullptr, k_qkv_gate_rope_i8_v2_slab_trig4_ = nullptr, k_qkv_gate_rope_i8_v2_slab_fix_ = nullptr, k_qkv_gate_rope_i8_v2_slab_tab_ = nullptr, k_qsa_rope_tab_ = nullptr;
     ze_kernel_handle_t k_qkv_gate_mrope_i8_v2_slab_ = nullptr;
-    ze_kernel_handle_t k_qsa_sparse_s1_i8_slab_ = nullptr;
+    ze_kernel_handle_t k_qsa_sparse_s1_i8_slab_ = nullptr, k_qsa_sparse_s1_i8_slab_fast_ = nullptr, k_qsa_sparse_s1_i8_slab_geom_ = nullptr, k_qsa_sparse_s1_i8_slab_geom2_ = nullptr;
     void slab_validate_config();
     void slab_alloc();
     void slab_reset_working_state();
@@ -761,7 +761,7 @@ public:
     ze_kernel_handle_t k_idx_score_xmx_nb4_ = nullptr, k_idx_score_xmx_nb4_full_ = nullptr; // prefill variant + opt-in XE_QSA_IDX_FULL=1 fixed/full-tile
     ze_kernel_handle_t k_idx_kpool_pack_      = nullptr; // T13 DG2 indexer K_pool 8x8 transpose (XE_IDX_KPACK=1)
     ze_kernel_handle_t k_idx_score_xmx_nb4_pk_= nullptr; // T13 DG2 indexer score from packed K_pool
-    ze_kernel_handle_t k_idx_score_exact_     = nullptr; // DG2 SG8 SIMT bit-exact decode indexer score
+    ze_kernel_handle_t k_idx_score_exact_     = nullptr, k_idx_score_exact_hist_ = nullptr; // DG2 SG8 SIMT bit-exact decode indexer score (+opt-in fused hist)
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ar_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_inj_moered10_ar_ = nullptr;
@@ -852,7 +852,7 @@ public:
     ze_kernel_handle_t k_moe_x3_dn_bf16_xmx_grp_routed_ = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_bf16_xmx_grp_routed_m16_ = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_bf16_xmx_grp_routed_m16_ = nullptr;
-    ze_kernel_handle_t k_moe_x3_plan_wide16_ = nullptr, k_moe_x3_plan_wide16_fast_ = nullptr, k_moe_x3_gu_wide16_ = nullptr, k_moe_x3_dn_wide16_ = nullptr, k_moe_x3_red_exact_ = nullptr; bool moe_x3_wide_exact_ = false; bool moe_wide_plan_fast_ = false; void* d_moe_wide_plan_ = nullptr; int moe_wide_max_chunks_ = 0; bool moe_x3_wide_exact_ok(const Q4LayerWeights& lw, int M, bool exact_m1, int offload_phase) const; ze_kernel_handle_t k_hc_down_w8g32_dec_sk4_m16_wide_ = nullptr, k_hc_up_w8g32_dec_fast_sk4_m16_wide_ = nullptr; bool hc_wide_exact_ = false; bool hc_wide_exact_ok(const Q4HyperConn& hc, int M, bool exact_m1, bool ar_in, bool moe_red_in) const; ze_kernel_handle_t k_x4_bf16_dpas_m16_wide_sk16_ = nullptr, k_x4_bf16_dpas_m16_wide_sk4_ = nullptr; bool dense_wide_exact_ = false; // XE_MOE_X3_WIDE_EXACT=1 wide exact XeBit3 MoE + XE_HC_WIDE_EXACT=1 wide exact HC + XE_DENSE_WIDE_EXACT=1 wide exact XeBit4 dense
+    ze_kernel_handle_t k_moe_x3_plan_wide16_ = nullptr, k_moe_x3_plan_wide16_fast_ = nullptr, k_moe_x3_gu_wide16_ = nullptr, k_moe_x3_dn_wide16_ = nullptr, k_moe_x3_red_exact_ = nullptr; bool moe_x3_wide_exact_ = false; bool moe_wide_plan_fast_ = false; void* d_moe_wide_plan_ = nullptr; int moe_wide_max_chunks_ = 0; bool moe_x3_wide_exact_ok(const Q4LayerWeights& lw, int M, bool exact_m1, int offload_phase) const; ze_kernel_handle_t k_hc_down_w8g32_dec_sk4_m16_wide_ = nullptr, k_hc_up_w8g32_dec_fast_sk4_m16_wide_ = nullptr, k_hc_down_w8g32_dec_sk4_m1_pf_ = nullptr, k_hc_up_w8g32_dec_fast_sk4_m1_pf_ = nullptr, k_hc_down_w8g32_dec_sk4_m1_fix_ = nullptr, k_hc_up_w8g32_dec_fast_sk4_m1_fix_ = nullptr, k_hc_down_w8g32_dec_sk4_m1_xslm_ = nullptr, k_hc_up_w8g32_dec_fast_sk4_m1_nr_ = nullptr; bool hc_wide_exact_ = false; bool hc_wide_exact_ok(const Q4HyperConn& hc, int M, bool exact_m1, bool ar_in, bool moe_red_in) const; ze_kernel_handle_t k_x4_bf16_dpas_m16_wide_sk16_ = nullptr, k_x4_bf16_dpas_m16_wide_sk4_ = nullptr; bool dense_wide_exact_ = false; // XE_MOE_X3_WIDE_EXACT=1 wide exact XeBit3 MoE + XE_HC_WIDE_EXACT=1 wide exact HC + XE_DENSE_WIDE_EXACT=1 wide exact XeBit4 dense
     ze_kernel_handle_t k_moe_x4_gu_had128_fast_         = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_had128_bf16_xmx_grp_routed_ = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_had128_sh_           = nullptr;
@@ -869,9 +869,9 @@ public:
     bool ple_fast_gemv_ = true;  // XE_PLE_FAST_GEMV (default 1): see launch_ple_linear
     bool use_xmx_dense_ = true; // XE_QWEN4_XMX_DENSE (default 1; =0 disables): native BF16 XMX DPAS on pre-rotated XeBit4 dense projections (M=1..16)
     ze_kernel_handle_t k_x4_bf16_dpas_m1_sk16_  = nullptr;
-    ze_kernel_handle_t k_x4_bf16_dpas_m1_sk4_   = nullptr;
-    ze_kernel_handle_t k_x4_bf16_dpas_m1c2_sk16_ = nullptr;
-    ze_kernel_handle_t k_x4_bf16_dpas_m1c2_sk4_  = nullptr;
+    ze_kernel_handle_t k_x4_bf16_dpas_m1_sk4_   = nullptr, k_x4_bf16_dpas_m1_sk4_fu_shdn_ = nullptr, k_x4_bf16_dpas_m1_sk4_fu_qkvg_ = nullptr;
+    ze_kernel_handle_t k_x4_bf16_dpas_m1c2_sk16_ = nullptr, k_x4_bf16_dpas_m1c2_sk16_fu_ = nullptr;
+    ze_kernel_handle_t k_x4_bf16_dpas_m1c2_sk4_  = nullptr, k_x4_bf16_dpas_m1c2_sk4_fu_ = nullptr;
     ze_kernel_handle_t k_x4_bf16_dpas_m1c4_sk16_ = nullptr;
     ze_kernel_handle_t k_x4_bf16_dpas_m4_sk16_  = nullptr;
     ze_kernel_handle_t k_x4_bf16_dpas_m4_sk4_   = nullptr;
@@ -942,7 +942,7 @@ public:
     ze_kernel_handle_t k_router_from_lg_ = nullptr;
     ze_kernel_handle_t k_router_group_m8_ = nullptr;
     ze_kernel_handle_t k_router_group_m16_ = nullptr;
-    ze_kernel_handle_t k_router_gemv_m1_ = nullptr, k_router_gemv_m1_rows_ = nullptr;
+    ze_kernel_handle_t k_router_gemv_m1_ = nullptr, k_router_gemv_m1_rows_ = nullptr, k_router_gemv_m1_rows4_ = nullptr;
     ze_kernel_handle_t k_router_gemv_grp_m4_ = nullptr;
     ze_kernel_handle_t k_router_gemv_grp_m8_ = nullptr;
     ze_kernel_handle_t k_router_gemv_grp_m16_ = nullptr;
@@ -966,14 +966,14 @@ public:
     ze_kernel_handle_t k_gdn_step_pipe_= nullptr;
     ze_kernel_handle_t k_gdn_step_m8_  = nullptr;
     ze_kernel_handle_t k_gdn_conv_m8_  = nullptr;
-    ze_kernel_handle_t k_gdn_core_m1_ = nullptr;
+    ze_kernel_handle_t k_gdn_core_m1_ = nullptr, k_gdn_core_m1_pf_ = nullptr, k_gdn_core_m1_pf2_ = nullptr;
     ze_kernel_handle_t k_gdn_core_m1_rows_ = nullptr, k_gdn_core_m1_exl3_ = nullptr;
     ze_kernel_handle_t k_gdn_core_m4_  = nullptr;
     ze_kernel_handle_t k_gdn_core_m8_  = nullptr;
     bool use_gdn_fast_m8_ = true; // XE_GDN_FAST_M8 (default 1; =0 disables): 128-GRF bit-exact SLM GDN recurrence + 2D conv for M=2..16
     ze_kernel_handle_t k_idx_qk_prep_ = nullptr;
     ze_kernel_handle_t k_idx_pool_ = nullptr;
-    ze_kernel_handle_t k_idx_qk_pool_ = nullptr;
+    ze_kernel_handle_t k_idx_qk_pool_ = nullptr, k_idx_qk_pool_tab_ = nullptr;
     ze_kernel_handle_t k_idx_qk_mrope_ = nullptr;
     ze_kernel_handle_t k_idx_pool_mrope_ = nullptr;
     ze_kernel_handle_t k_idx_pool_mrope_ptr_ = nullptr;
@@ -992,8 +992,8 @@ public:
     size_t idx_pool_code_bytes_per_group() const noexcept { return use_crht2b_idx_ ? 32u : ((size_t)cfg_.indexer_head_dim * 2u); }
     size_t idx_pool_rms_bytes_per_group()  const noexcept { return use_crht2b_idx_ ? 2u : 0u; }
     size_t idx_pool_bytes_per_group()      const noexcept { return idx_pool_code_bytes_per_group() + idx_pool_rms_bytes_per_group(); }
-    ze_kernel_handle_t k_idx_topk512_ = nullptr, k_idx_topk512_fused_ = nullptr;
-    ze_kernel_handle_t k_idx_topk_hist_ = nullptr;
+    ze_kernel_handle_t k_idx_topk512_ = nullptr, k_idx_topk512_fused_ = nullptr, k_idx_topk512_256_ = nullptr;
+    ze_kernel_handle_t k_idx_topk_hist_ = nullptr, k_idx_topk_hist_fast_ = nullptr;
     ze_kernel_handle_t k_idx_topk_collect_ = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_ = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_g12_ = nullptr;
@@ -1104,7 +1104,7 @@ public:
     int  exl3_draft_cols_ = 0;
     Q4Linear lm_head_draft_;         // [2048 -> V] XeBit4 shadow draft head (lossless MTP!)
     Q4HyperConn final_mixer_;
-    void* d_inv_freq_ = nullptr;
+    void* d_inv_freq_ = nullptr; void* d_rope_tab_ = nullptr;
     void* d_dummy_ = nullptr;
     std::vector<Q4LayerWeights> layers_;
     // Optional Looped-Qwen4-35B-A3B extra pass states (16*(T-1) instances aliasing layers_[12..27] weights)
@@ -2411,7 +2411,7 @@ private:
                            int dst_stride, int col_offset, float scale);
     void launch_lora_qkv(const Q4LayerWeights& lw, const void* x, int M);
     // QSA top-512 over `rows` score rows of `score_stride` floats (the stride the score kernel used).
-    void launch_qsa_topk512(void* scores, void* positions, void* sel, int rows, int score_stride);
+    void launch_qsa_topk512(void* scores, void* positions, void* sel, int rows, int score_stride, bool hist_done = false);
     void launch_lora_gdn_in(const Q4LayerWeights& lw, const void* x, int M);
     void launch_lora_gdn_ab(const Q4LayerWeights& lw, const void* x, int M);
     void launch_lora_attn_out(const Q4LayerWeights& lw, void* out, int M);

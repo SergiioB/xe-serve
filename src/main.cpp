@@ -18311,6 +18311,22 @@ static int run_main(int argc, char** original_argv) {
         }
         if (kv_unified_flag != 0) slab_fail("requires --no-kv-unified (static KV / 131K snapshot handoff prototype)");
     }
+    if (xe2::q4_slab_parse_tokens_env(xe2::env_str("XE_KV_SLAB_TOKENS")) <= 0) {
+        auto require_slab_tokens = [&](const char* flag, const char* err) {
+            const char* v = xe2::env_str(flag);
+            if (v != nullptr && std::strcmp(v, "1") == 0)
+                throw std::runtime_error(err);
+        };
+        require_slab_tokens("XE_QSA_SLAB_ATTN_FAST", "Fail-closed: XE_QSA_SLAB_ATTN_FAST requires XE_KV_SLAB_TOKENS");
+        require_slab_tokens("XE_QSA_SLAB_ATTN_GEOM", "Fail-closed: XE_QSA_SLAB_ATTN_GEOM requires XE_KV_SLAB_TOKENS");
+        require_slab_tokens("XE_QSA_SLAB_ATTN_GEOM2", "Fail-closed: XE_QSA_SLAB_ATTN_GEOM2 requires XE_KV_SLAB_TOKENS");
+        require_slab_tokens("XE_QKV_SLAB_PACKED", "Fail-closed: XE_QKV_SLAB_PACKED requires XE_KV_SLAB_TOKENS");
+        require_slab_tokens("XE_QKV_SLAB_TRIG", "Fail-closed: XE_QKV_SLAB_TRIG requires XE_KV_SLAB_TOKENS");
+        require_slab_tokens("XE_QKV_SLAB_TRIG4", "Fail-closed: XE_QKV_SLAB_TRIG4 requires XE_KV_SLAB_TOKENS");
+        require_slab_tokens("XE_QKV_SLAB_FIX", "Fail-closed: XE_QKV_SLAB_FIX requires XE_KV_SLAB_TOKENS");
+        require_slab_tokens("XE_QKV_SLAB_TRIGTAB", "Fail-closed: XE_QKV_SLAB_TRIGTAB requires XE_KV_SLAB_TOKENS");
+        require_slab_tokens("XE_QSA_QK_POOL_TRIGTAB", "Fail-closed: XE_QSA_QK_POOL_TRIGTAB requires XE_KV_SLAB_TOKENS");
+    }
     if (slab_inprocess_handoff) {
         auto inproc_fail = [&](const std::string& why) {
             throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS long-context in-process handoff: " + why);

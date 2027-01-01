@@ -186,6 +186,7 @@ TARGETS = [
          "qwen4_bf16_gemv",
          "qwen4_gdn_norm_", "qwen4_attn_gate_mul_", "qwen4_gdn_prep_", "qwen4_gdn_step_pipelined", "qwen4_gdn_conv_silu_prefill", "qwen4_gdn_conv_commit_ring_bf16",
          "qwen4_qsa_indexer_qk",
+         "qwen4_qsa_rope_cos_sin_table_m1",
          "qwen4_qsa_topk512", "qwen4_qsa_sparse_attn_stage1", "qwen4_router_",
          "qwen4_qkv_gate_norm_rope_store_i8", "qwen4_qkv_gate_norm_mrope_store_i8",
          "qwen4_attn_gqa_i8_d256", "qwen4_qsa_sparse_attn_stage1_i8",
@@ -204,10 +205,11 @@ TARGETS = [
     # + 6 recovered 53df837c prefill kernels: qwen4_gdn_wy_prep_c64_slim,
     # qwen4_gdn_wy_prep_c64_slim_fix, qwen4_gdn_wy_recur_c64_fix,
     # qwen4_qsa_xmx_prefill_v2_i8_qh_bal, qwen4_qsa_xmx_prefill_v2_i8_qh_bal_ctx,
-    # qwen4_qsa_indexer_score_xmx_bf16_nb4_full.
+    # qwen4_qsa_indexer_score_xmx_bf16_nb4_full
+    # + 1 recovered 53df837c fused score+hist qwen4_qsa_indexer_score_exact_hist_bf16.
     ("qwen4_dg2_sg8", "qwen4_dg2_sg8.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     21, True, None),
+     22, True, None),
     # Packed INT4 QSA KV cache (--kv-quant int4): XMX prefill + split-K verify from 256-GRF, store/decode from 128-GRF.
     ("qwen4_kv_int4", "qwen4_kv_int4.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
@@ -290,6 +292,9 @@ TARGETS = [
          "qwen4_hc_down_w8g32_pre_s16", "qwen4_hc_down_w8g32_pre_n64", "qwen4_hc_up_w8g32_pre_v3",
          "qwen4_hc_down_w8g32_pre_m32n32_v2",
          "qwen4_hc_down_w8g32_pre_m32n64_v2", "qwen4_hc_down_w8g32_pre_m64n64_fix",
+         "qwen4_hc_down_w8g32_dec_sk4_m1_pf", "qwen4_hc_up_w8g32_dec_fast_sk4_m1_pf",
+         "qwen4_hc_down_w8g32_dec_sk4_m1_fix", "qwen4_hc_up_w8g32_dec_fast_sk4_m1_fix",
+         "qwen4_hc_down_w8g32_dec_sk4_m1_xslm", "qwen4_hc_up_w8g32_dec_fast_sk4_m1_nr",
      )),
     # Batched multi-slot pointer-table decode (kernels/qwen4_multislot.cl): one launch per step for all
     # concurrent slots. Pure 128-GRF decode kernels, so every kernel is on the all-kernel 0-spill gate.
@@ -472,8 +477,11 @@ DEV_EXPECTED_COUNTS = {
     # new Battlemage kernels do not desync DG2; qwen4_dg2_sg8 stays strict below.
     # + 3 recovered 53df837c kernels in dg2_sg8_ops.h: qwen4_silu_mul_bf16_par,
     #   qwen4_hc_comb_norm_inj_m1_bf16, qwen4_qsa_topk512_select_fused.
-    ("qwen4_ops", "acm_g10"): 202,
-    ("qwen4_ops_decode128", "acm_g10"): 202,
+    # + 18 recovered 53df837c decode/slab kernels: GDN core pf/pf2, router rows4,
+    #   slab attention fast/geom/geom2, slab store fix/trig/trig4/tab + shared RoPE
+    #   table + qk_pool tab, topk hist_fast/collect_v2, X4 fast-unpack C2/FIX variants.
+    ("qwen4_ops", "acm_g10"): 220,
+    ("qwen4_ops_decode128", "acm_g10"): 220,
     # T13/T15 DG2 W3A8 tile/pack variants (both GRF builds) + upstream v0.18 verify kernels
     # + 5 DG2 SG8 wide-batch exact XeBit3 MoE kernels (qwen4_moe_x3_{plan,plan_wide16_fast,gu,dn,reduce}*)
     # + upstream NemotronH nh_moe_relu2_had128_actq8 (both GRF builds).
@@ -484,8 +492,9 @@ DEV_EXPECTED_COUNTS = {
     # T13/T14 DG2 HC traffic kernels + upstream m16/m32_n160 kernels
     # + 2 DG2 SG8 wide exact W8G32 HC kernels (down/up m16_wide, XE_HC_WIDE_EXACT=1).
     # + 1 recovered 53df837c M=1 dual-column prefetch lm_head (qwen4_i8_lm_head_row_w8a16_dc_pf).
-    ("qwen4_i8_tiers", "acm_g10"): 64,
-    ("qwen4_i8_tiers_decode128", "acm_g10"): 51,
+    # + 6 recovered 53df837c M=1 HC decode kernels: down/up pf + fix, down xslm, up nr.
+    ("qwen4_i8_tiers", "acm_g10"): 70,
+    ("qwen4_i8_tiers_decode128", "acm_g10"): 57,
 }
 
 import concurrent.futures
