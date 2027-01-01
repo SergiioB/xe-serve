@@ -15,7 +15,10 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -255,6 +258,66 @@ void test_batch_suffix_env_and_plan() {
     }, "Fail-closed"));
 }
 
+void test_strict_prefill_exact_policy() {
+    const Q4SlabBatchSuffixEnv off{};
+    const Q4SlabBatchSuffixEnv fast{true, 128, false, false};
+    const Q4SlabBatchSuffixEnv exact{true, 8, true, false};
+    const Q4SlabBatchSuffixEnv fast_exact{true, 2048, false, true};
+
+    // Default serving (all opt-in stack flags off) keeps the default fused prefill kernels.
+    CHECK(!q4_slab_prefix_suffix_exact_required(false, off, 0));
+    // Non-exact batch suffix mode alone makes no strict prefix+suffix promise.
+    CHECK(!q4_slab_prefix_suffix_exact_required(false, fast, 0));
+    // Live suffix, strict batch suffix rows, and system-map prefix restore all route to legacy
+    // prefill kernels so cached-prefix state stays consistent with cold full-prompt prefill.
+    CHECK(q4_slab_prefix_suffix_exact_required(true, off, 0));
+    CHECK(q4_slab_prefix_suffix_exact_required(false, off, 1));
+    CHECK(q4_slab_prefix_suffix_exact_required(false, exact, 0));
+    CHECK(q4_slab_prefix_suffix_exact_required(false, fast_exact, 0));
+
+    auto clear = [] {
+        ::unsetenv("XE_KV_SLAB_LIVE_SUFFIX");
+        ::unsetenv("XE_KV_SLAB_BATCH_SUFFIX");
+        ::unsetenv("XE_KV_SLAB_BATCH_SUFFIX_CHUNK");
+        ::unsetenv("XE_KV_SLAB_BATCH_SUFFIX_EXACT");
+        ::unsetenv("XE_KV_SLAB_BATCH_SUFFIX_FAST_EXACT");
+        ::unsetenv("XE_KV_SLAB_SNAPSHOT_CACHE_SYSTEM_MAP");
+    };
+    clear();
+    CHECK(!q4_slab_prefix_suffix_exact_required_from_env());
+    ::setenv("XE_KV_SLAB_LIVE_SUFFIX", "1", 1);
+    CHECK(q4_slab_prefix_suffix_exact_required_from_env());
+    clear();
+    ::setenv("XE_KV_SLAB_BATCH_SUFFIX", "1", 1);
+    CHECK(!q4_slab_prefix_suffix_exact_required_from_env());
+    ::setenv("XE_KV_SLAB_BATCH_SUFFIX_FAST_EXACT", "1", 1);
+    CHECK(q4_slab_prefix_suffix_exact_required_from_env());
+    ::setenv("XE_KV_SLAB_BATCH_SUFFIX_FAST_EXACT", "0", 1);
+    ::setenv("XE_KV_SLAB_BATCH_SUFFIX_EXACT", "1", 1);
+    CHECK(q4_slab_prefix_suffix_exact_required_from_env());
+    clear();
+    ::setenv("XE_KV_SLAB_SNAPSHOT_CACHE_SYSTEM_MAP", "1", 1);
+    CHECK(q4_slab_prefix_suffix_exact_required_from_env());
+    clear();
+    ::setenv("XE_KV_SLAB_LIVE_SUFFIX", "true", 1);
+    CHECK(throws_containing([] { (void)q4_slab_prefix_suffix_exact_required_from_env(); },
+                            "must be 0 or 1"));
+    clear();
+
+    // Wiring contract: Qwen4Engine must consume the policy and gate the Wave 10B/EXL3 prefill
+    // fusions that are not row-invariant across the <64 vs >=64 tail-chunk threshold.
+    std::ifstream in("src/qwen4_model.cpp");
+    CHECK(in.good());
+    const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(src.find("q4_slab_prefix_suffix_exact_required(") != std::string::npos);
+    CHECK(src.find("!slab_strict_prefill_exact_ && !use_conv_wy_fuse") != std::string::npos);
+    CHECK(src.find("!slab_strict_prefill_exact_ && !no_gdn_norm_pipe") != std::string::npos);
+    CHECK(src.find("!slab_strict_prefill_exact_ && !no_wy_recur_v2") != std::string::npos);
+    CHECK(src.find("!slab_strict_prefill_exact_ && g32_hc") != std::string::npos);
+    CHECK(src.find("!slab_strict_prefill_exact_ && !no_qsa_2d") != std::string::npos);
+    CHECK(src.find("!slab_strict_prefill_exact_ && !no_qsa_sparse_2d") != std::string::npos);
+}
+
 void test_selection_tile_plan() {
     auto make_sel = [](int rows, std::vector<int32_t> base) {
         std::vector<int32_t> out((size_t)rows * kQ4SlabSelGroups, -1);
@@ -333,6 +396,7 @@ int main() {
     test_env_parse();
     test_live_and_snapshot_plan();
     test_batch_suffix_env_and_plan();
+    test_strict_prefill_exact_policy();
     test_selection_tile_plan();
     std::printf("test_qwen4_slab_live_suffix_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

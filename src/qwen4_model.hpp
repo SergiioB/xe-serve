@@ -454,6 +454,7 @@ public:
     int  slab_step_pos_ = -1;          // host position of the current slab decode step (M=1)
     bool slab_batch_enabled_ = false, slab_batch_step_ = false; // opt-in XE_KV_SLAB_BATCH_SUFFIX chunked suffix
     bool slab_batch_exact_ = false, slab_batch_fast_exact_ = false; // strict exact rows: M<=8 / any-chunk FAST_EXACT
+    bool slab_strict_prefill_exact_ = false; // prefix+suffix stack: disable non-row-invariant prefill fusions
     bool slab_batch_prefetch_ = false; int slab_batch_pos0_ = 0, slab_batch_M_ = 0; // prefetch: overlap next tile BCS with current attention; first position / rows of a batched slab step
     bool slab_restore_fast_pack_ = false; int slab_restore_pack_threads_ = 4; // opt-in XE_KV_SLAB_RESTORE_FAST_PACK/PACK_THREADS
     void* d_slab_tail_slot_ = nullptr; // [1] I32 device staging for the eager store kernel

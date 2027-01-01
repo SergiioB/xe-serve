@@ -165,6 +165,28 @@ inline Q4SlabBatchSuffixEnv q4_slab_batch_suffix_env_from_env() {
                                             env_str("XE_KV_SLAB_BATCH_SUFFIX_FAST_EXACT"));
 }
 
+// Prefix+suffix continuation (live suffix, strict batched suffix rows, or a restored system-map
+// prefix) restores a cached prefix and computes only the suffix on the slab engine. Newer
+// default-ON prefill-only fused kernels (Wave 10B GDN conv+qkab/kbf16/4v at M>=64, QSA 2D, HC
+// i8hn, EXL3 shared-MLP row ActQ) switch arithmetic at row-count thresholds; when a cached
+// prefix tail chunk is shorter than 64 rows and the cold prompt tail crosses that threshold,
+// cached prefix+suffix diverges far beyond the legacy prefill-vs-slab rounding. Route these
+// opt-in stacks through the legacy prefill kernels the deployed stack used; default serving
+// leaves the fused prefill kernels enabled.
+inline bool q4_slab_prefix_suffix_exact_required(bool live_suffix_enabled,
+                                                 const Q4SlabBatchSuffixEnv& batch_env,
+                                                 int snapshot_system_map) {
+    return live_suffix_enabled || snapshot_system_map > 0 ||
+           (batch_env.enabled && (batch_env.exact_rows || batch_env.fast_exact_rows));
+}
+
+inline bool q4_slab_prefix_suffix_exact_required_from_env() {
+    const bool live = q4_slab_parse_live_suffix_env(env_str("XE_KV_SLAB_LIVE_SUFFIX"));
+    const Q4SlabBatchSuffixEnv batch = q4_slab_batch_suffix_env_from_env();
+    const long long system_map = env_int("XE_KV_SLAB_SNAPSHOT_CACHE_SYSTEM_MAP", 0, 0, 256);
+    return q4_slab_prefix_suffix_exact_required(live, batch, (int)system_map);
+}
+
 struct Q4SlabBatchSuffixPlan {
     bool use_batch = false;
     int chunk_tokens = 0; // 0 when falling back to the M=1 replay path

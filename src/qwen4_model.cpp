@@ -3439,7 +3439,17 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
     { const auto sb_env = q4_slab_batch_suffix_env_from_env();
       slab_batch_enabled_ = sb_env.enabled;
       slab_batch_exact_ = sb_env.exact_rows;
-      slab_batch_fast_exact_ = sb_env.fast_exact_rows; }
+      slab_batch_fast_exact_ = sb_env.fast_exact_rows;
+      const bool live_suffix_env = q4_slab_parse_live_suffix_env(env_str("XE_KV_SLAB_LIVE_SUFFIX"));
+      const long long system_map_env = env_int("XE_KV_SLAB_SNAPSHOT_CACHE_SYSTEM_MAP", 0, 0, 256);
+      slab_strict_prefill_exact_ =
+          q4_slab_prefix_suffix_exact_required(live_suffix_env, sb_env, (int)system_map_env);
+      if (slab_strict_prefill_exact_) {
+          std::fprintf(stderr,
+                       "[Qwen4] prefix+suffix exact mode: using legacy prefill GDN/QSA/HC/EXL3 kernels "
+                       "(non-row-invariant prefill fusions disabled)\n");
+      }
+    }
     slab_batch_prefetch_ = env_switch("XE_SLAB_BATCH_PREFETCH", false);
     { const auto rp_env = q4_slab_restore_pack_env_from_env();
       slab_restore_fast_pack_ = rp_env.fast_pack;
@@ -12924,7 +12934,8 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
             const bool allow_g32_a8 = want_hc_g32_a8 || (hc.down_proj.N == 320);
             const bool g32_a8_sub = g32_hc && !no_hc_g32_fast && allow_g32_a8 &&
                                     (exl3_prefill_dtype_ != Exl3PrefillDtype::Fp16 || use_hc_w8a8_pre_);
-            const bool g32_i8hn_sub = g32_hc && !no_hc_g32_fast && !no_hc_w10b_i8hn &&
+            const bool g32_i8hn_sub = !slab_strict_prefill_exact_ && g32_hc && !no_hc_g32_fast &&
+                                      !no_hc_w10b_i8hn &&
                                       (exl3_prefill_dtype_ != Exl3PrefillDtype::Fp16 || use_hc_w8a8_pre_) &&
                                       H <= 4096 && (H & 127) == 0 && (int)hc_thr == H / 8 &&
                                       (hc.down_proj.K & 255) == 0 && (cfg_.hc_lowrank & 63) == 0 &&
@@ -13345,7 +13356,8 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
     // and 30 exl3_input_had128_actq_row launches, 0-ULP bit-exact).
     static const bool no_gdn_exl3_actq = env_flag_on("XE_NO_GDN_EXL3_ACTQ");
     static const bool dense_auto_i8    = !env_flag_on("XE_NO_EXL3_DENSE_AUTO_I8");
-    const bool fuse_out_exl3_actq = (!has_gdn_out_lora && !fuse_out_actq8 && !no_gdn_exl3_actq &&
+    const bool fuse_out_exl3_actq = (!slab_strict_prefill_exact_ && !has_gdn_out_lora && !fuse_out_actq8 &&
+                                     !no_gdn_exl3_actq &&
                                      lw.gdn_out_proj.is_exl3 && lw.gdn_out_proj.exl3_parts.size() == 1 &&
                                      cfg_.gdn_v_head_dim == 128 && Hv <= 32 &&
                                      (Hv * 128) == lw.gdn_out_proj.K && M > kMaxSingleVerifyM &&
@@ -13372,7 +13384,7 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
                                    cfg_.gdn_k_head_dim == 128 && cfg_.gdn_v_head_dim == 128 &&
                                    Hk > 0 && Hv > 0 && (Hv % Hk) == 0 &&
                                    (in_stride & 31) == 0 && (c_qkv & 31) == 0);
-    const bool use_conv_qkab_fuse = (!use_conv_wy_fuse && !no_gdn_conv_qkab_fuse &&
+    const bool use_conv_qkab_fuse = (!slab_strict_prefill_exact_ && !use_conv_wy_fuse && !no_gdn_conv_qkab_fuse &&
                                      w10b_gdn.k_gdn_conv_pre_qkab != nullptr &&
                                      w10b_gdn.k_gdn_wy_prep_kbf16 != nullptr &&
                                      cfg_.gdn_k_head_dim == 128 && cfg_.gdn_v_head_dim == 128 &&
@@ -13382,14 +13394,15 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
     const bool gdn_out_uses_bf16_had =
         (gdn_out_is_i8_had || ((!use_dpas_m1_ || use_xmx_dense_) && lw.gdn_out_proj.bits == 4)) &&
         (Hv * cfg_.gdn_v_head_dim) == lw.gdn_out_proj.K && !env_flag_on("XE_NO_D1B");
-    const bool pipe_norm_bf16 = (!no_gdn_norm_pipe && !has_gdn_out_lora &&
+    const bool pipe_norm_bf16 = (!slab_strict_prefill_exact_ && !no_gdn_norm_pipe && !has_gdn_out_lora &&
                                  !fuse_out_actq8 && !fuse_out_exl3_actq && !fuse_out_kroq_actq && !fuse_out_kroq_g128 &&
                                  !gdn_out_uses_bf16_had && k_gdn_norm_sig_ != nullptr &&
                                  cfg_.gdn_v_head_dim == 128);
     ze_kernel_handle_t k_recur_4v = (gdn_state_dtype_ == GdnStateDtype::BF16)
                                     ? w10b_gdn.k_gdn_wy_recur_bf16s_v2_4v
                                     : w10b_gdn.k_gdn_wy_recur_v2_4v;
-    const bool use_recur_4v = !no_wy_recur_v2 && !no_wy_recur_4v && Hv >= 24 && k_recur_4v != nullptr;
+    const bool use_recur_4v = !slab_strict_prefill_exact_ && !no_wy_recur_v2 && !no_wy_recur_4v && Hv >= 24 &&
+                              k_recur_4v != nullptr;
     ze_kernel_handle_t k_recur = (!no_wy_recur_v2 && k_gdn_wy_recur_v2_ != nullptr)
                                  ? k_gdn_wy_recur_v2_ : k_gdn_wy_recur_;
 
@@ -14812,10 +14825,10 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
     static const bool no_qsa_2d        = env_flag_on("XE_NO_QSA_2D");
     static const bool no_qsa_sparse_2d = env_flag_on("XE_NO_QSA_SPARSE_2D");
     const bool kv_is_plain_bf16 = !kv_asym() && !kv_is_manifold() && !kv_sym(Q4KvQuant::Int4) && !kv_sym(Q4KvQuant::Int8);
-    const bool want_qsa_2d_dense = !no_qsa_2d && !any_g12 && D == 256 && kv_is_plain_bf16 &&
-        w10b_qsa.k_qsa_xmx_pre_dense_2d != nullptr;
-    const bool want_qsa_2d_sparse = !no_qsa_sparse_2d && !any_g12 && D == 256 && kv_is_plain_bf16 &&
-        w10b_qsa.k_qsa_xmx_pre_sparse_2d != nullptr;
+    const bool want_qsa_2d_dense = !slab_strict_prefill_exact_ && !no_qsa_2d && !any_g12 && D == 256 &&
+        kv_is_plain_bf16 && w10b_qsa.k_qsa_xmx_pre_dense_2d != nullptr;
+    const bool want_qsa_2d_sparse = !slab_strict_prefill_exact_ && !no_qsa_sparse_2d && !any_g12 && D == 256 &&
+        kv_is_plain_bf16 && w10b_qsa.k_qsa_xmx_pre_sparse_2d != nullptr;
     auto launch_qsa_2d_dense = [&](void* q, int* pos, void* o, int rows) {
         const uint32_t t8 = (uint32_t)((rows + 7) / 8);
         const uint32_t n_hb = (uint32_t)((gqa + 3) / 4);
@@ -15802,7 +15815,8 @@ void Qwen4Engine::launch_dense_mlp(const Q4LayerWeights& lw, void* x, void* out,
     static const bool dense_auto_i8   = !env_flag_on("XE_NO_EXL3_DENSE_AUTO_I8");
     const bool use_sh_128 = (I <= 2048 && exl3_sk_.prefill.prep_silu_gu_i8_row_128 != nullptr);
     const bool use_sh_256 = (I > 2048 && I <= 18432 && exl3_sk_.prefill.prep_silu_gu_i8_row != nullptr);
-    if (!exact_m1 && M > kMaxSingleVerifyM && !has_sh_down_lora && !no_sh_exl3_actq &&
+    if (!exact_m1 && !slab_strict_prefill_exact_ && M > kMaxSingleVerifyM && !has_sh_down_lora &&
+        !no_sh_exl3_actq &&
         lw.sh_down.is_exl3 && lw.sh_down.exl3_parts.size() == 1 && (I & 127) == 0 && (use_sh_128 || use_sh_256) &&
         exl3_loaded_ && exl3_sk_.prefill.ready() && exl3_sk_.prefill.row_i8_enabled &&
         d_xi8_ != nullptr && d_exl3_sx_ != nullptr && d_exl3_xhat_ != nullptr &&
@@ -16653,7 +16667,8 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         l0_.launch(k_silu_mul_fwht128_actq_, (uint32_t)M, 1, 1, (uint32_t)((I_shared / 128) * 16), 1, 1,
                    d_sh_gu_, shd_signs, d_xi8_, d_sx_, I_shared);
         launch_linear(lw.sh_down, d_sh_act_, d_sh_out_, M, nullptr, exact_m1, d_xi8_, d_sx_);
-    } else if (!exact_m1 && M > kMaxSingleVerifyM && !has_sh_down_lora && !env_flag_on("XE_NO_SH_EXL3_ACTQ") &&
+    } else if (!exact_m1 && !slab_strict_prefill_exact_ && M > kMaxSingleVerifyM && !has_sh_down_lora &&
+               !env_flag_on("XE_NO_SH_EXL3_ACTQ") &&
                lw.sh_down.is_exl3 && lw.sh_down.exl3_parts.size() == 1 && (I_shared & 127) == 0 &&
                ((I_shared <= 2048 && exl3_sk_.prefill.prep_silu_gu_i8_row_128 != nullptr) ||
                 (I_shared > 2048 && I_shared <= 18432 && exl3_sk_.prefill.prep_silu_gu_i8_row != nullptr)) &&
