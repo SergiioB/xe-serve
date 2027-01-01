@@ -260,6 +260,7 @@ struct Q4LayerWeights {
     Q4MoE exp_gate_up;              // [256, H -> 1024]; with EXL3: gate_proj [256, H -> 512]; with MoE cache: [K slots, ...]
     Q4MoE exp_exl3_up;              // Native EXL3 only: up_proj [256, H -> 512]
     Q4MoE exp_down;                 // [256, 512 -> H]; with a MoE cache: [K slots, ...] and E == K
+    Q4Frk1MoeLayer frk1_moe;        // Native Frank FRK1 NVFP4 / FP8-row MoE experts
     int moe_cache_idx = -1;         // index into Qwen4Engine::moe_classes_ when this layer's experts are cached, else -1
     int moe_local = 0;              // this layer's index inside that class (the planner's `layer`)
     int moe_layer = -1;             // model layer index (layer 0 marks the start of a forward call)
@@ -452,16 +453,10 @@ public:
     // OpenCL Modules & Kernels
     ze_module_handle_t mod_ops_ = nullptr;
     ze_module_handle_t mod_ops_128_ = nullptr;
-    ze_module_handle_t mod_gdn_ = nullptr;
-    ze_module_handle_t mod_q4_  = nullptr;
-    ze_module_handle_t mod_q4_128_  = nullptr;
-    ze_module_handle_t mod_q4m_ = nullptr;
-    ze_module_handle_t mod_q4m128_ = nullptr;
-    ze_module_handle_t mod_dpas_ = nullptr;
-    ze_module_handle_t mod_dec_  = nullptr;
-    ze_module_handle_t mod_x3_   = nullptr;
-    ze_module_handle_t mod_x3_128_ = nullptr;
-    ze_module_handle_t mod_vis_ = nullptr, mod_p2p_mbox_ = nullptr;
+    Q4Frk1Kernels frk1_k_;
+    void launch_frk1_moe(const Q4LayerWeights& lw, void* x, void* out, int M, const void* ids_p);
+    ze_module_handle_t mod_gdn_ = nullptr, mod_q4_ = nullptr, mod_q4_128_ = nullptr, mod_q4m_ = nullptr, mod_q4m128_ = nullptr;
+    ze_module_handle_t mod_dpas_ = nullptr, mod_dec_ = nullptr, mod_x3_ = nullptr, mod_x3_128_ = nullptr, mod_vis_ = nullptr, mod_p2p_mbox_ = nullptr;
 
     // Packed INT4 KV cache (qwen4_kv_int4.cl), loaded only for --kv-quant int4.
     // Store and decode kernels come from the 128-GRF build, the XMX prefill from the 256-GRF build.
@@ -1502,10 +1497,7 @@ public:
     void ue_reset_forward();
     void ue_enqueue_popcount_clear();
     void ue_finish_forward(int M, bool is_verify);
-    int*  h_slot_ids_ = nullptr;          // pinned [P_max]
-    int*  h_moe_perm_ = nullptr;          // pinned [P_max] prefill: sorted row -> pair
-    int*  h_moe_tiles_ = nullptr;         // pinned [max_tiles * 3] prefill: (slot, start, len)
-    int*  h_moe_nt_ = nullptr;            // pinned [64] prefill: tiles per wave
+    int* h_slot_ids_ = nullptr, *h_moe_perm_ = nullptr, *h_moe_inv_perm_ = nullptr, *h_moe_tiles_ = nullptr, *h_moe_nt_ = nullptr;
     std::vector<MoeWave> moe_waves_;
     MoeRouteDump moe_route_dump_;         // XE_MOE_ROUTE_DUMP=<path>: router ids per decode step and layer (off: one bool test per layer)
     // --moe-kv-lend: the slab of class moe_lend_class_ is elastic; the lender sizes the slots borrowed from the unified KV pool.
@@ -2000,6 +1992,7 @@ private:
                                        bool all_f16, bool use_t32,
                                        int sg_slot, int su_slot, int sd_slot);
     void moe_cache_prefill_exl3(const Q4LayerWeights& lw, void* x, int M, int I);
+    void moe_cache_prefill_frk1(const Q4LayerWeights& lw, void* x, void* out, int M);
     // Tile GEMM kernel of one XeBit3 / XeBit4 routed projection. The bucket pass emits a single
     // tile size for both projections, so a tile is only used when each projection has a kernel
     // for it.

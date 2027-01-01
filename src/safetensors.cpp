@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "safetensors.hpp"
+#include "frk1_codec.hpp"
 #include "json_mini.hpp"
 #include "xefitq_v4_format.hpp"
 #ifndef XE_SAFETENSORS_CPU_ONLY
@@ -209,6 +210,11 @@ void SafetensorsStore::H2DStream::upload(const SafetensorsStore& st, const Tenso
         l0_.sync();
         return;
     }
+    if (is_owned_host(tv)) {
+        l0_.h2d(dst_dev, tv.data, tv.nbytes);
+        l0_.sync();
+        return;
+    }
     if (tv.file_idx >= st.num_files()) {
         throw std::runtime_error("H2DStream::upload: tensor file index out of range");
     }
@@ -244,6 +250,10 @@ void SafetensorsStore::H2DStream::read_host(const SafetensorsStore& st, const Te
     if (dst_host == nullptr) throw std::invalid_argument("H2DStream::read_host: null destination");
     if (is_virtual(tv)) {
         st.virtual_fill(tv)(dst_host);
+        return;
+    }
+    if (is_owned_host(tv)) {
+        std::memcpy(dst_host, tv.data, tv.nbytes);
         return;
     }
     if (tv.file_idx >= st.num_files()) throw std::runtime_error("H2DStream::read_host: tensor file index out of range");
@@ -282,6 +292,10 @@ void SafetensorsStore::read_tensor(const TensorView& tv, void* dst_host) const {
     if (dst_host == nullptr) throw std::invalid_argument("read_tensor: null destination");
     if (is_virtual(tv)) {
         virtual_fill(tv)(dst_host);
+        return;
+    }
+    if (is_owned_host(tv)) {
+        std::memcpy(dst_host, tv.data, tv.nbytes);
         return;
     }
     if (tv.file_idx >= files_.size()) throw std::runtime_error("read_tensor: tensor file index out of range");
@@ -440,6 +454,7 @@ void SafetensorsStore::close_all() {
     tensors_.clear();
     metadata_.clear();
     virtuals_.clear();
+    owned_bufs_.clear();
 }
 
 const std::function<void(void*)>& SafetensorsStore::virtual_fill(const TensorView& tv) const {
@@ -569,6 +584,21 @@ void SafetensorsStore::open_dir(const std::string& model_dir) {
         shards.push_back(model_dir + "/model.safetensors");
     } else if (::access((model_dir + "/consolidated.safetensors").c_str(), R_OK) == 0) {
         shards.push_back(model_dir + "/consolidated.safetensors");
+    } else if (::access((model_dir + "/model.frk1").c_str(), R_OK) == 0) {
+        open_frk1_file(model_dir + "/model.frk1");
+        if (::access((model_dir + "/mtp.safetensors").c_str(), R_OK) == 0) {
+            bool has_mtp_in_frk1 = false;
+            for (const auto& kv : tensors_) {
+                if (kv.first.rfind("mtp.", 0) == 0 || kv.first.rfind("mtp_", 0) == 0) {
+                    has_mtp_in_frk1 = true;
+                    break;
+                }
+            }
+            if (!has_mtp_in_frk1) {
+                open_file(model_dir + "/mtp.safetensors");
+            }
+        }
+        return;
     } else {
         shards.push_back(model_dir + "/model.safetensors");
     }
@@ -791,6 +821,370 @@ void SafetensorsStore::open_dir(const std::string& model_dir) {
                      std::chrono::duration<double, std::milli>(t2 - t1).count(),
                      tensors_.size());
     }
+}
+
+void SafetensorsStore::open_frk1_file(const std::string& path) {
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) throw std::runtime_error("Cannot open FRK1 container: " + path);
+#if defined(_WIN32)
+    struct _stat64 st{};
+    if (_fstat64(fd, &st) != 0) { close(fd); throw std::runtime_error("fstat failed: " + path); }
+#else
+    struct stat st{};
+    if (fstat(fd, &st) != 0) { close(fd); throw std::runtime_error("fstat failed: " + path); }
+#endif
+    const size_t fsz = (size_t)st.st_size;
+    if (fsz < 88) { close(fd); throw std::runtime_error("Truncated FRK1 (<88 B): " + path); }
+    void* base = mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (base == MAP_FAILED) { close(fd); throw std::runtime_error("mmap failed: " + path); }
+    madvise(base, fsz, MADV_RANDOM);
+    const uint32_t file_idx = (uint32_t)files_.size();
+    files_.push_back({path, fd, base, fsz});
+
+    const uint8_t* ptr = static_cast<const uint8_t*>(base);
+    static constexpr uint8_t kMagic[8] = {'F','R','K','1',0,1,0,0};
+    if (std::memcmp(ptr, kMagic, 8) != 0) {
+        throw std::runtime_error("Invalid FRK1 magic in " + path);
+    }
+    uint64_t hlen = 0;
+    std::memcpy(&hlen, ptr + 8, 8);
+    if (hlen == 0 || 88 + hlen > fsz) {
+        throw std::runtime_error("Corrupt FRK1 header length in " + path);
+    }
+    JsonVal hdr = JsonParser::parse(reinterpret_cast<const char*>(ptr + 88), (size_t)hlen);
+    uint64_t align = hdr.has("payload_alignment") ? (uint64_t)hdr.at("payload_alignment").as_int() : 4096ULL;
+    if (align == 0) align = 128ULL;
+    const uint64_t payload_base = ((88ULL + hlen + align - 1ULL) / align) * align;
+
+    metadata_["frk1_format"] = "1";
+    metadata_["frk1_path"] = path;
+
+    auto map_dtype = [](const std::string& dt) -> std::string {
+        if (dt == "bfloat16") return "BF16";
+        if (dt == "float32") return "F32";
+        if (dt == "float16") return "F16";
+        if (dt == "uint8") return "U8";
+        if (dt == "int32") return "I32";
+        if (dt == "int64") return "I64";
+        return "U8";
+    };
+
+    const auto& arr = hdr.at("tensors").arr;
+    size_t decoded_non_exp = 0, registered_exp = 0, registered_ple = 0;
+    for (const auto& tm : arr) {
+        const std::string name = tm.at("name").as_str();
+        if (name.rfind("model.visual.", 0) == 0 || name.rfind("mtp.", 0) == 0) continue;
+        const std::string mode_name = tm.at("mode_name").as_str();
+        const double s_global = tm.has("s_global") ? tm.at("s_global").as_double(1.0) : 1.0;
+        std::vector<int64_t> lshape;
+        for (const auto& d : tm.at("logical_shape").arr) lshape.push_back(d.as_int());
+        std::unordered_map<std::string, const JsonVal*> bmap;
+        for (const auto& b : tm.at("blobs").arr) bmap[b.at("name").as_str()] = &b;
+        const bool has_em = tm.has("extra_meta") && tm.at("extra_meta").type == JsonVal::Object;
+        const uint64_t rot_seed =
+            (tm.has("rot_seed") && tm.at("rot_seed").type == JsonVal::Number)
+                ? (uint64_t)tm.at("rot_seed").as_int()
+                : ((has_em && tm.at("extra_meta").has("rot_seed") &&
+                    tm.at("extra_meta").at("rot_seed").type == JsonVal::Number)
+                       ? (uint64_t)tm.at("extra_meta").at("rot_seed").as_int()
+                       : 0ULL);
+        const std::string storage = (has_em && tm.at("extra_meta").has("storage"))
+                                        ? tm.at("extra_meta").at("storage").as_str()
+                                        : "";
+        size_t nelems = 1;
+        for (int64_t d : lshape) nelems *= (size_t)d;
+        const size_t cols = lshape.empty() ? 0 : (size_t)lshape.back();
+        const size_t rows = (cols > 0) ? (nelems / cols) : 0;
+
+        auto mk_blob_view = [&](const JsonVal* b) -> TensorView {
+            TensorView tv;
+            const uint64_t off = payload_base + (uint64_t)b->at("rel_offset").as_int();
+            tv.data = ptr + off;
+            tv.nbytes = (size_t)b->at("nbytes").as_int();
+            tv.dtype = map_dtype(b->at("dtype").as_str());
+            for (const auto& d : b->at("shape").arr) tv.shape.push_back(d.as_int());
+            tv.file_idx = file_idx;
+            tv.file_off = off;
+            return tv;
+        };
+
+        if (name.size() > 18 &&
+            (name.ends_with(".layer_multipliers") || name.ends_with(".ngram_heads_offsets") ||
+             name.ends_with(".ngram_heads_vocab_sizes"))) {
+            // Preserve exact int64 PLE hash metadata if present; skip lossy BF16-cast copies.
+            if (!tm.at("blobs").arr.empty() && tm.at("blobs").arr[0].at("dtype").as_str() == "int64") {
+                TensorView tv = mk_blob_view(&tm.at("blobs").arr[0]);
+                tv.shape = lshape;
+                tensors_[name] = std::move(tv);
+            }
+            continue;
+        }
+
+        // 1. PLE GateRQ 4-bit shards -> zero-copy mmap views
+        if (name.find("ngram_embedding.shard_") != std::string::npos) {
+            if (bmap.count("w_packed") && bmap.count("w_scales")) {
+                tensors_[name + ".frk1_w_packed"] = mk_blob_view(bmap["w_packed"]);
+                tensors_[name + ".frk1_w_scales"] = mk_blob_view(bmap["w_scales"]);
+                ++registered_ple;
+            }
+            continue;
+        }
+
+        // 2. 3D Routed MoE experts (.mlp.experts.* or .feed_forward.experts.*) -> zero-copy packed mmap views for direct GPU upload
+        if (name.find(".experts.") != std::string::npos) {
+            if (mode_name == "MODE_N_NVFP4" && bmap.count("w_packed") && bmap.count("w_scales")) {
+                tensors_[name + ".frk1_w_packed"] = mk_blob_view(bmap["w_packed"]);
+                tensors_[name + ".frk1_w_scales"] = mk_blob_view(bmap["w_scales"]);
+                metadata_[name + ".frk1_mode"] = "nvfp4";
+                metadata_[name + ".frk1_s_global"] = std::to_string(s_global);
+                metadata_[name + ".frk1_rows"] = std::to_string(rows);
+                metadata_[name + ".frk1_cols"] = std::to_string(cols);
+                ++registered_exp;
+                continue;
+            }
+            if ((mode_name == "MODE_M_MXFP4_H32" || mode_name == "MODE_M_MXFP6_H32") &&
+                bmap.count("w_packed") && bmap.count("w_scales")) {
+                const bool is_6b = (mode_name == "MODE_M_MXFP6_H32");
+                tensors_[name + ".frk1_w_packed"] = mk_blob_view(bmap["w_packed"]);
+                tensors_[name + ".frk1_w_scales"] = mk_blob_view(bmap["w_scales"]);
+                metadata_[name + ".frk1_mode"] = is_6b ? "mxfp6_h32" : "mxfp4_h32";
+                metadata_[name + ".frk1_rot_seed"] = std::to_string(rot_seed);
+                metadata_[name + ".frk1_rows"] = std::to_string(rows);
+                metadata_[name + ".frk1_cols"] = std::to_string(cols);
+                ++registered_exp;
+                continue;
+            }
+            if (storage == "linear_compensator" && bmap.count("a_weight") && bmap.count("b_weight")) {
+                tensors_[name + ".frk1_comp_a"] = mk_blob_view(bmap["a_weight"]);
+                tensors_[name + ".frk1_comp_b"] = mk_blob_view(bmap["b_weight"]);
+                const double sc = (has_em && tm.at("extra_meta").has("scale"))
+                                      ? tm.at("extra_meta").at("scale").as_double(s_global)
+                                      : s_global;
+                metadata_[name + ".frk1_comp_scale"] = std::to_string(sc);
+                ++decoded_non_exp;
+                continue;
+            }
+            if (storage == "fp8_row" && bmap.count("w_fp8") && bmap.count("w_scales")) {
+                tensors_[name + ".frk1_w_fp8"] = mk_blob_view(bmap["w_fp8"]);
+                tensors_[name + ".frk1_w_scales"] = mk_blob_view(bmap["w_scales"]);
+                metadata_[name + ".frk1_mode"] = "fp8_row";
+                metadata_[name + ".frk1_rows"] = std::to_string(rows);
+                metadata_[name + ".frk1_cols"] = std::to_string(cols);
+                ++registered_exp;
+                continue;
+            }
+            if ((mode_name == "MODE_C_SLAB" || mode_name == "MODE_C_TRELLIS_3B") &&
+                bmap.count("slab_payload") && bmap.count("row_scales")) {
+                const TensorView v_p = mk_blob_view(bmap["slab_payload"]);
+                const TensorView v_s = mk_blob_view(bmap["row_scales"]);
+                const int n16 = (has_em && tm.at("extra_meta").has("n16")) ? (int)tm.at("extra_meta").at("n16").as_int() : 48;
+                const int magic = (has_em && tm.at("extra_meta").has("magic")) ? (int)tm.at("extra_meta").at("magic").as_int() : 0x3600;
+                const int stride = (has_em && tm.at("extra_meta").has("slab_stride_bytes"))
+                                       ? (int)tm.at("extra_meta").at("slab_stride_bytes").as_int()
+                                       : (v_p.shape.size() >= 2 ? (int)v_p.shape[1] : (int)v_p.nbytes);
+                const int unpadded = (has_em && tm.at("extra_meta").has("unpadded_expert_bytes"))
+                                         ? (int)tm.at("extra_meta").at("unpadded_expert_bytes").as_int()
+                                         : stride;
+                tensors_[name + ".frk1_mc_payload"] = v_p;
+                tensors_[name + ".frk1_mc_scales"]  = v_s;
+                metadata_[name + ".frk1_mode"]      = "mode_c";
+                metadata_[name + ".frk1_mc_n16"]    = std::to_string(n16);
+                metadata_[name + ".frk1_mc_stride"] = std::to_string(stride);
+                metadata_[name + ".frk1_mc_meta"]   = std::to_string(n16) + "," + std::to_string(stride) + "," +
+                                                      std::to_string(unpadded) + "," + std::to_string(magic);
+                metadata_[name + ".frk1_rows"] = std::to_string(rows);
+                metadata_[name + ".frk1_cols"] = std::to_string(cols);
+                ++registered_exp;
+                continue;
+            }
+        }
+
+        // 3. Non-expert tensors -> direct mmap view for raw, or zero-copy lazy virtuals
+        //    (avoids eager multi-GB CPU decode when open_dir is called for census/inspection!)
+        if (storage == "raw" && !tm.at("blobs").arr.empty()) {
+            const JsonVal* b0 = &tm.at("blobs").arr[0];
+            TensorView tv = mk_blob_view(b0);
+            tv.shape = lshape;
+            // Lazily convert FP32 linear weights/routers to BF16 while preserving genuine FP32 tensors.
+            const bool keep_f32 =
+                (name.find("A_log") != std::string::npos) ||
+                (name.find("dt_bias") != std::string::npos) ||
+                (name.find("attn_res") != std::string::npos) ||
+                (name.find("cross_pass") != std::string::npos) ||
+                (name.find("router_biases") != std::string::npos) ||
+                (name.find("qscale_weight") != std::string::npos) ||
+                (name.find("_amax") != std::string::npos) ||
+                (name.find("_denominator") != std::string::npos) ||
+                (name.size() >= 5 && name.compare(name.size() - 5, 5, ".bias") == 0);
+            if (tv.dtype == "F32" && !keep_f32) {
+                const uint8_t* src_raw = tv.data;
+                const size_t n = tv.nbytes / 4;
+                add_virtual(name, "BF16", lshape, n * 2, [src_raw, n](void* dst_v) {
+                    const float* src_f = reinterpret_cast<const float*>(src_raw);
+                    uint16_t* dst_b = reinterpret_cast<uint16_t*>(dst_v);
+                    for (size_t i = 0; i < n; ++i) dst_b[i] = frk1::f32_to_bf16_rn(src_f[i]);
+                });
+                continue;
+            }
+            tensors_[name] = std::move(tv);
+            continue;
+        }
+
+        if (storage == "linear_compensator" && bmap.count("a_weight") && bmap.count("b_weight")) {
+            tensors_[name + ".frk1_comp_a"] = mk_blob_view(bmap["a_weight"]);
+            tensors_[name + ".frk1_comp_b"] = mk_blob_view(bmap["b_weight"]);
+            const double sc = (has_em && tm.at("extra_meta").has("scale"))
+                                  ? tm.at("extra_meta").at("scale").as_double(s_global)
+                                  : s_global;
+            metadata_[name + ".frk1_comp_scale"] = std::to_string(sc);
+            ++decoded_non_exp;
+            continue;
+        }
+
+        if (storage == "fp8_row" && bmap.count("w_fp8") && bmap.count("w_scales")) {
+            const TensorView v_w = mk_blob_view(bmap["w_fp8"]);
+            const TensorView v_s = mk_blob_view(bmap["w_scales"]);
+            // Expose zero-copy raw FP8 + FP32 row scales so Qwen4Engine can load dense=8b W8A16 INT8
+            // and HC INT8-g32 directly from mmap with zero BF16 intermediate!
+            tensors_[name + ".frk1_w_fp8"]    = v_w;
+            tensors_[name + ".frk1_w_scales"] = v_s;
+            const uint8_t* w_ptr = v_w.data;
+            const float*   s_ptr = reinterpret_cast<const float*>(v_s.data);
+            const size_t rows = (size_t)lshape[0];
+            const size_t cols = nelems / std::max<size_t>(1, rows);
+            add_virtual(name, "BF16", lshape, nelems * 2, [w_ptr, s_ptr, rows, cols](void* dst_v) {
+                frk1::decode_fp8_row_to_bf16(w_ptr, s_ptr, rows, cols, reinterpret_cast<uint16_t*>(dst_v));
+            });
+            ++decoded_non_exp;
+        } else if (mode_name == "MODE_N_NVFP4" && bmap.count("w_packed") && bmap.count("w_scales")) {
+            const TensorView v_p = mk_blob_view(bmap["w_packed"]);
+            const TensorView v_s = mk_blob_view(bmap["w_scales"]);
+            tensors_[name + ".frk1_w_packed"] = v_p;
+            tensors_[name + ".frk1_w_scales"] = v_s;
+            metadata_[name + ".frk1_s_global"] = std::to_string(s_global);
+            const uint8_t* p_ptr = v_p.data;
+            const uint8_t* s_ptr = v_s.data;
+            const float sg_f = (float)s_global;
+            const size_t rows = (size_t)lshape[0];
+            const size_t cols = nelems / std::max<size_t>(1, rows);
+            add_virtual(name, "BF16", lshape, nelems * 2, [p_ptr, s_ptr, sg_f, rows, cols](void* dst_v) {
+                frk1::decode_nvfp4_to_bf16(p_ptr, s_ptr, sg_f, rows, cols, reinterpret_cast<uint16_t*>(dst_v));
+            });
+            ++decoded_non_exp;
+        } else if (mode_name == "ZIPF_MCKP_VOCAB") {
+            const auto& em = tm.at("extra_meta");
+            const auto& offs = em.at("tier_offsets").arr;
+            const size_t o0 = (size_t)offs[0].as_int();
+            const size_t o1 = (size_t)offs[1].as_int();
+            const size_t o2 = (size_t)offs[2].as_int();
+            const bool t0_fp8 = em.has("tier0_dtype") && em.at("tier0_dtype").as_str() == "fp8";
+            const bool t1_nv  = !em.has("tier1_mode") || em.at("tier1_mode").as_str() == "nvfp4";
+            const size_t t1_gs = em.has("tier1_group_size") ? (size_t)em.at("tier1_group_size").as_int() : 16;
+            const TensorView v_perm = mk_blob_view(bmap["perm"]);
+            const TensorView v_t0w  = mk_blob_view(bmap["tier0_weight"]);
+            const bool has_t0s = bmap.count("tier0_scales") > 0;
+            const bool has_t1p = bmap.count("tier1_packed") > 0;
+            const bool has_t1s = bmap.count("tier1_scales") > 0;
+            const TensorView v_t0s = has_t0s ? mk_blob_view(bmap["tier0_scales"]) : TensorView{};
+            const TensorView v_t1p = has_t1p ? mk_blob_view(bmap["tier1_packed"]) : TensorView{};
+            const TensorView v_t1s = has_t1s ? mk_blob_view(bmap["tier1_scales"]) : TensorView{};
+            if (has_t0s && has_t1p && has_t1s && o0 == 0 && o1 > 0 && o2 > o1) {
+                tensors_[name + ".frk1_zipf_perm"] = v_perm;
+                tensors_[name + ".frk1_zipf_t0_w"] = v_t0w;
+                tensors_[name + ".frk1_zipf_t0_s"] = v_t0s;
+                tensors_[name + ".frk1_zipf_t1_p"] = v_t1p;
+                tensors_[name + ".frk1_zipf_t1_s"] = v_t1s;
+                metadata_[name + ".frk1_zipf_n0"] = std::to_string(o1 - o0);
+                metadata_[name + ".frk1_zipf_n1"] = std::to_string(o2 - o1);
+                metadata_[name + ".frk1_zipf_t0_fp8"] = t0_fp8 ? "1" : "0";
+                metadata_[name + ".frk1_zipf_t1_nvfp4"] = t1_nv ? "1" : "0";
+                metadata_[name + ".frk1_s_global"] = std::to_string(s_global);
+            }
+            const int32_t* perm_p = reinterpret_cast<const int32_t*>(v_perm.data);
+            const uint8_t* t0w_p  = v_t0w.data;
+            const float*   t0s_p  = has_t0s ? reinterpret_cast<const float*>(v_t0s.data) : nullptr;
+            const uint8_t* t1p_p  = has_t1p ? v_t1p.data : nullptr;
+            const uint8_t* t1s_p  = has_t1s ? v_t1s.data : nullptr;
+            const size_t v_rows = (size_t)lshape[0];
+            const size_t v_hid  = (size_t)lshape[1];
+            const float  sg_f   = (float)s_global;
+            add_virtual(name, "BF16", lshape, nelems * 2,
+                        [v_rows, v_hid, perm_p, o0, o1, o2, t0w_p, t0s_p, t0_fp8, t1p_p, t1s_p, sg_f, t1_nv, t1_gs](void* dst_v) {
+                frk1::decode_zipf_mckp_vocab_to_bf16(
+                    v_rows, v_hid, perm_p, o0, o1, o2, t0w_p, t0s_p, t0_fp8,
+                    t1p_p, t1s_p, sg_f, t1_nv, t1_gs, reinterpret_cast<uint16_t*>(dst_v));
+            });
+            ++decoded_non_exp;
+        } else if ((mode_name == "MODE_C_SLAB" || mode_name == "MODE_C_TRELLIS_3B") &&
+                   bmap.count("slab_payload") && bmap.count("row_scales")) {
+            const TensorView v_p = mk_blob_view(bmap["slab_payload"]);
+            const TensorView v_s = mk_blob_view(bmap["row_scales"]);
+            const int n16 = (has_em && tm.at("extra_meta").has("n16")) ? (int)tm.at("extra_meta").at("n16").as_int() : 48;
+            const int magic = (has_em && tm.at("extra_meta").has("magic")) ? (int)tm.at("extra_meta").at("magic").as_int() : 0x3600;
+            const int stride = (has_em && tm.at("extra_meta").has("slab_stride_bytes"))
+                                   ? (int)tm.at("extra_meta").at("slab_stride_bytes").as_int()
+                                   : (v_p.shape.size() >= 2 ? (int)v_p.shape[1] : (int)v_p.nbytes);
+            const int unpadded = (has_em && tm.at("extra_meta").has("unpadded_expert_bytes"))
+                                     ? (int)tm.at("extra_meta").at("unpadded_expert_bytes").as_int()
+                                     : stride;
+            tensors_[name + ".frk1_mc_payload"] = v_p;
+            tensors_[name + ".frk1_mc_scales"]  = v_s;
+            metadata_[name + ".frk1_mode"]      = "mode_c";
+            metadata_[name + ".frk1_mc_n16"]    = std::to_string(n16);
+            metadata_[name + ".frk1_mc_stride"] = std::to_string(stride);
+            metadata_[name + ".frk1_mc_meta"]   = std::to_string(n16) + "," + std::to_string(stride) + "," +
+                                                  std::to_string(unpadded) + "," + std::to_string(magic);
+            const uint8_t*  p_ptr = v_p.data;
+            const uint16_t* s_ptr = reinterpret_cast<const uint16_t*>(v_s.data);
+            const size_t rows = (size_t)lshape[0];
+            const size_t cols = nelems / std::max<size_t>(1, rows);
+            const size_t stride_sz = (size_t)stride;
+            add_virtual(name, "BF16", lshape, nelems * 2, [p_ptr, s_ptr, rows, cols, n16, stride_sz](void* dst_v) {
+                frk1::decode_mode_c_to_bf16(p_ptr, s_ptr, rows, cols, n16, stride_sz, reinterpret_cast<uint16_t*>(dst_v));
+            });
+            ++decoded_non_exp;
+        } else if ((mode_name == "MODE_M_MXFP4_H32" || mode_name == "MODE_M_MXFP6_H32") &&
+                   bmap.count("w_packed") && bmap.count("w_scales")) {
+            const bool is_6b = (mode_name == "MODE_M_MXFP6_H32");
+            const TensorView v_p = mk_blob_view(bmap["w_packed"]);
+            const TensorView v_s = mk_blob_view(bmap["w_scales"]);
+            tensors_[name + ".frk1_w_packed"] = v_p;
+            tensors_[name + ".frk1_w_scales"] = v_s;
+            metadata_[name + ".frk1_mode"] = is_6b ? "mxfp6_h32" : "mxfp4_h32";
+            metadata_[name + ".frk1_rot_seed"] = std::to_string(rot_seed);
+            const uint8_t* p_ptr = v_p.data;
+            const uint8_t* s_ptr = v_s.data;
+            add_virtual(name, "BF16", lshape, nelems * 2, [p_ptr, s_ptr, rows, cols, rot_seed, is_6b](void* dst_v) {
+                if (is_6b) {
+                    frk1::decode_mxfp6_h32_to_bf16(p_ptr, s_ptr, (int64_t)rot_seed, rows, cols,
+                                                   reinterpret_cast<uint16_t*>(dst_v));
+                } else {
+                    frk1::decode_mxfp4_h32_to_bf16(p_ptr, s_ptr, (int64_t)rot_seed, rows, cols,
+                                                   reinterpret_cast<uint16_t*>(dst_v));
+                }
+            });
+            ++decoded_non_exp;
+        } else if (mode_name == "MODE_N_INT4_G128" && bmap.count("w_packed") && bmap.count("w_scales")) {
+            const TensorView v_p = mk_blob_view(bmap["w_packed"]);
+            const TensorView v_s = mk_blob_view(bmap["w_scales"]);
+            const uint8_t*  p_ptr = v_p.data;
+            const uint16_t* s_ptr = reinterpret_cast<const uint16_t*>(v_s.data);
+            const size_t rows = (size_t)lshape[0];
+            const size_t cols = nelems / std::max<size_t>(1, rows);
+            const size_t gs = tm.has("group_size") ? (size_t)tm.at("group_size").as_int() : 128;
+            add_virtual(name, "BF16", lshape, nelems * 2, [p_ptr, s_ptr, rows, cols, gs](void* dst_v) {
+                uint16_t* dst = reinterpret_cast<uint16_t*>(dst_v);
+                for (size_t r = 0; r < rows; ++r) {
+                    frk1::decode_int4_uint4b8_row_to_bf16(
+                        p_ptr + r * (cols >> 1), s_ptr + r * (cols / gs), cols, gs, dst + r * cols);
+                }
+            });
+            ++decoded_non_exp;
+        }
+    }
+    std::fprintf(stderr, "[FRK1] Opened %s (%.2f GiB): %zu spine lazy/zero-copy, %zu expert slabs zero-copy, %zu PLE shards\n",
+                 path.c_str(), (double)fsz / (1024.0 * 1024.0 * 1024.0),
+                 decoded_non_exp, registered_exp, registered_ple);
 }
 
 void SafetensorsStore::open_file(const std::string& path) {

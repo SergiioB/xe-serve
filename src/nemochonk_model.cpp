@@ -3,6 +3,7 @@
 
 #include "nemochonk_model.hpp"
 #include "auto_profile.hpp"
+#include "frk1_codec.hpp"
 #include "host_util.hpp"
 #include "platform_compat.hpp"
 #include "nc_dflash.hpp"
@@ -16,6 +17,7 @@
 #include "nemochonk_memory.hpp"
 #include "safetensors.hpp"
 #include "vram_reserve.hpp"
+#include "xe_host_cache.hpp"
 #include "xe_core/command_pipeline.hpp"
 #include "xe_core/tp_prefill_overlap.hpp"
 #include "xefitq_v4_moe_dispatch.hpp"
@@ -8594,10 +8596,131 @@ NemoChonkValidateReport NemoChonkModel::validate(const std::string& model_dir) {
 
 namespace {
 
+struct Frk1NcDiskCacheWriter {
+    int fd = -1;
+    uint32_t file_idx = 0;
+    uint64_t cur_off = 0;
+    std::string path;
+
+    void ensure_open(const std::string& model_dir, int rank, uint32_t next_idx) {
+        if (fd >= 0) return;
+        file_idx = next_idx;
+        const std::string cand = model_dir + "/.xe-frk1-mxfp4-r" + std::to_string(rank) + ".bin";
+        fd = ::open(cand.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0) {
+            path = cand;
+        } else {
+            const std::string cache_root = xe_user_cache_root();
+            const std::string disk_dir = (!cache_root.empty() && xe_ensure_disk_dir(cache_root)) ? cache_root : std::string();
+            if (disk_dir.empty()) {
+                throw std::runtime_error("NemoChonk FRK1: cannot open MXFP4 3-tier disk cache file");
+            }
+            const std::string fallback =
+                disk_dir + "/xe-frk1-mxfp4-" + std::to_string((long)::getpid()) + "-r" + std::to_string(rank) + ".bin";
+            fd = ::open(fallback.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+            if (fd < 0) throw std::runtime_error("NemoChonk FRK1: cannot open MXFP4 3-tier cache file");
+            path = fallback;
+        }
+    }
+
+    uint64_t append_aligned(const void* data, size_t nbytes) {
+        const uint64_t off = (cur_off + 4095ULL) & ~4095ULL;
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        size_t rem = nbytes;
+        uint64_t woff = off;
+        while (rem > 0) {
+            ssize_t w = ::pwrite(fd, p, rem, (off_t)woff);
+            if (w <= 0) throw std::runtime_error("NemoChonk FRK1: pwrite failed on MXFP4 cache file");
+            p += w;
+            woff += (uint64_t)w;
+            rem -= (size_t)w;
+        }
+        cur_off = off + nbytes;
+        return off;
+    }
+
+    void finalize(ExpertTierPool& tier) {
+        if (fd < 0) return;
+        const uint64_t end_off = (cur_off + 4095ULL) & ~4095ULL;
+        if (end_off > cur_off) {
+            const uint8_t z = 0;
+            (void)::pwrite(fd, &z, 1, (off_t)(end_off - 1ULL));
+        }
+        ::fsync(fd);
+        ::close(fd);
+        fd = -1;
+        int rfd = ::open(path.c_str(), O_RDONLY);
+        if (rfd < 0) throw std::runtime_error("NemoChonk FRK1: cannot reopen MXFP4 cache file");
+        int dfd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+        tier.shard_fds.push_back(rfd);
+        tier.shard_direct_fds.push_back(dfd);
+    }
+
+    ~Frk1NcDiskCacheWriter() {
+        if (fd >= 0) ::close(fd);
+    }
+};
+
+void nc_decode_frk1_expert_slice_f32(const SafetensorsStore& st, const std::string& base, const std::string& mode,
+                                     size_t row0, size_t n_rows, size_t cols, float* dst_f32) {
+    if (n_rows == 0) return;
+    if (mode == "nvfp4") {
+        const auto& wp = st.get(base + ".frk1_w_packed");
+        const auto& ws = st.get(base + ".frk1_w_scales");
+        const float sg = std::stof(st.metadata().at(base + ".frk1_s_global"));
+        if ((row0 + n_rows) * (cols >> 1) > wp.nbytes || (row0 + n_rows) * (cols >> 4) > ws.nbytes) {
+            throw std::runtime_error("NemoChonk FRK1 nvfp4 slice out of bounds at " + base);
+        }
+        frk1::decode_nvfp4_to_f32(wp.data + row0 * (cols >> 1), ws.data + row0 * (cols >> 4),
+                                  sg, n_rows, cols, dst_f32);
+    } else if (mode == "mxfp4_h32") {
+        const auto& wp = st.get(base + ".frk1_w_packed");
+        const auto& ws = st.get(base + ".frk1_w_scales");
+        const int64_t seed = (int64_t)std::stoull(st.metadata().at(base + ".frk1_rot_seed"));
+        if ((row0 + n_rows) * (cols >> 1) > wp.nbytes || (row0 + n_rows) * (cols >> 5) > ws.nbytes) {
+            throw std::runtime_error("NemoChonk FRK1 mxfp4_h32 slice out of bounds at " + base);
+        }
+        frk1::decode_mxfp4_h32_to_f32(wp.data + row0 * (cols >> 1), ws.data + row0 * (cols >> 5),
+                                      seed, n_rows, cols, dst_f32);
+    } else if (mode == "mxfp6_h32") {
+        const auto& wp = st.get(base + ".frk1_w_packed");
+        const auto& ws = st.get(base + ".frk1_w_scales");
+        const int64_t seed = (int64_t)std::stoull(st.metadata().at(base + ".frk1_rot_seed"));
+        if ((row0 + n_rows) * ((cols * 3) >> 2) > wp.nbytes || (row0 + n_rows) * (cols >> 5) > ws.nbytes) {
+            throw std::runtime_error("NemoChonk FRK1 mxfp6_h32 slice out of bounds at " + base);
+        }
+        frk1::decode_mxfp6_h32_to_f32(wp.data + row0 * ((cols * 3) >> 2), ws.data + row0 * (cols >> 5),
+                                      seed, n_rows, cols, dst_f32);
+    } else if (mode == "fp8_row") {
+        const auto& wf = st.get(base + ".frk1_w_fp8");
+        const auto& ws = st.get(base + ".frk1_w_scales");
+        if ((row0 + n_rows) * cols > wf.nbytes || (row0 + n_rows) * sizeof(float) > ws.nbytes) {
+            throw std::runtime_error("NemoChonk FRK1 fp8_row slice out of bounds at " + base);
+        }
+        const float* sc = reinterpret_cast<const float*>(ws.data) + row0;
+        frk1::decode_fp8_row_to_f32(wf.data + row0 * cols, sc, n_rows, cols, dst_f32);
+    } else if (mode == "mode_c") {
+        const auto& wp = st.get(base + ".frk1_mc_payload");
+        const auto& ws = st.get(base + ".frk1_mc_scales");
+        const int n16 = std::stoi(st.metadata().at(base + ".frk1_mc_n16"));
+        const size_t stride = (size_t)std::stoull(st.metadata().at(base + ".frk1_mc_stride"));
+        const size_t total_rows = ws.nbytes / sizeof(uint16_t);
+        const size_t n_slabs = (wp.shape.size() >= 2 && wp.shape[0] > 0) ? (size_t)wp.shape[0] : 1u;
+        const size_t rows_per_slab = (n_slabs > 0) ? (total_rows / n_slabs) : total_rows;
+        const uint16_t* sc = reinterpret_cast<const uint16_t*>(ws.data);
+        frk1::decode_mode_c_slice_to_f32(wp.data, wp.nbytes, sc, total_rows, row0, n_rows,
+                                         rows_per_slab, cols, n16, stride, dst_f32);
+    } else {
+        throw std::runtime_error("Unsupported NemoChonk FRK1 expert mode '" + mode + "' at " + base);
+    }
+}
+
 void load_moe_experts_or_disk(L0Runtime& rt, SafetensorsStore& st, SafetensorsStore::H2DStream& stream,
                               const NemoChonkConfig& cfg, const NemoChonkOptions& opt,
                               const std::string& prefix, MoeLayerWeights& moe, bool resident,
-                              uint64_t& weight_vram_bytes) {
+                              uint64_t& weight_vram_bytes,
+                              const std::string& model_dir = {}, Frk1NcDiskCacheWriter* frk1_cache = nullptr,
+                              uint32_t next_tier_fd_idx = 0) {
     const int E = cfg.num_experts;
     const int I = cfg.expert_hidden_dim;
     const int L = cfg.expert_latent_dim;
@@ -8612,6 +8735,152 @@ void load_moe_experts_or_disk(L0Runtime& rt, SafetensorsStore& st, SafetensorsSt
     moe.local_E = dsv41_ep_local_count(E, ep_rk, ep_sz);
     moe.slot_map_dev = rt.alloc_device((size_t)E * sizeof(int32_t));
     weight_vram_bytes += (size_t)E * sizeof(int32_t);
+
+    const bool legacy_per_expert = st.has(prefix + "experts.0.w1.weight");
+    if (!legacy_per_expert) {
+        const std::string ff_p = prefix + "feed_forward.experts.";
+        const std::string ex_p = prefix + "experts.";
+        const bool has_ff = st.metadata().count(ff_p + "w1.weight.frk1_mode") || st.has(ff_p + "w1.weight");
+        const std::string epfx = has_ff ? ff_p : ex_p;
+        const std::string b1 = epfx + "w1.weight";
+        const std::string b2 = epfx + "w2.weight";
+        auto mode_of = [&](const std::string& b) -> std::string {
+            auto it = st.metadata().find(b + ".frk1_mode");
+            return (it == st.metadata().end()) ? std::string("raw") : it->second;
+        };
+        auto zero_copy_mxfp4 = [&](const std::string& b, const std::string& mode) -> bool {
+            if (mode != "mxfp4_h32") return false;
+            auto it = st.metadata().find(b + ".frk1_rot_seed");
+            return it != st.metadata().end() && std::stoull(it->second) == 0ULL;
+        };
+        const std::string m1 = mode_of(b1);
+        const std::string m2 = mode_of(b2);
+        const bool zc1 = zero_copy_mxfp4(b1, m1);
+        const bool zc2 = zero_copy_mxfp4(b2, m2);
+        const int n_repack_thr = std::min<int>(16, std::max(1, (int)std::thread::hardware_concurrency()));
+        const TensorView* tw1_v = zc1 ? &st.get(b1 + ".frk1_w_packed") : nullptr;
+        const TensorView* ts1_v = zc1 ? &st.get(b1 + ".frk1_w_scales") : nullptr;
+        const TensorView* tw2_v = zc2 ? &st.get(b2 + ".frk1_w_packed") : nullptr;
+        const TensorView* ts2_v = zc2 ? &st.get(b2 + ".frk1_w_scales") : nullptr;
+        if (resident) {
+            moe.w1_u8 = rt.alloc_device((size_t)moe.local_E * w1_b);
+            moe.w1_sc_u8 = rt.alloc_device((size_t)moe.local_E * w1s_b);
+            moe.w2_u8 = rt.alloc_device((size_t)moe.local_E * w2_b);
+            moe.w2_sc_u8 = rt.alloc_device((size_t)moe.local_E * w2s_b);
+            weight_vram_bytes += (size_t)moe.local_E * (w1_b + w1s_b + w2_b + w2s_b);
+            std::vector<int32_t> smap((size_t)E, -1);
+            std::vector<int> owned;
+            owned.reserve((size_t)moe.local_E);
+            for (int e = 0; e < E; ++e) {
+                if (!dsv41_ep_owns(e, ep_rk, ep_sz)) continue;
+                smap[(size_t)e] = (int)owned.size();
+                owned.push_back(e);
+            }
+            if (!zc1) {
+                std::vector<uint8_t> pk1_all(owned.size() * w1_b);
+                std::vector<uint8_t> sc1_all(owned.size() * w1s_b);
+                frk1::repack_experts_to_mxfp4_parallel(
+                    (int)owned.size(), (size_t)I, (size_t)L, n_repack_thr,
+                    [&](int le, float* ftmp) {
+                        const int e = owned[(size_t)le];
+                        nc_decode_frk1_expert_slice_f32(st, b1, m1, (size_t)e * (size_t)I, (size_t)I, (size_t)L, ftmp);
+                    },
+                    pk1_all.data(), sc1_all.data());
+                L0Runtime::DmaUnwindGuard guard(rt);
+                rt.h2d(moe.w1_u8, pk1_all.data(), pk1_all.size()); // h2d-batch-synced
+                rt.h2d(moe.w1_sc_u8, sc1_all.data(), sc1_all.size()); // h2d-batch-synced
+                rt.sync();
+            } else {
+                for (size_t le = 0; le < owned.size(); ++le) {
+                    const int e = owned[le];
+                    L0Runtime::DmaUnwindGuard guard(rt);
+                    rt.h2d(static_cast<uint8_t*>(moe.w1_u8) + le * w1_b, tw1_v->data + (size_t)e * w1_b, w1_b);
+                    rt.h2d(static_cast<uint8_t*>(moe.w1_sc_u8) + le * w1s_b, ts1_v->data + (size_t)e * w1s_b, w1s_b);
+                    rt.sync();
+                }
+            }
+            if (!zc2) {
+                std::vector<uint8_t> pk2_all(owned.size() * w2_b);
+                std::vector<uint8_t> sc2_all(owned.size() * w2s_b);
+                frk1::repack_experts_to_mxfp4_parallel(
+                    (int)owned.size(), (size_t)L, (size_t)I, n_repack_thr,
+                    [&](int le, float* ftmp) {
+                        const int e = owned[(size_t)le];
+                        nc_decode_frk1_expert_slice_f32(st, b2, m2, (size_t)e * (size_t)L, (size_t)L, (size_t)I, ftmp);
+                    },
+                    pk2_all.data(), sc2_all.data());
+                L0Runtime::DmaUnwindGuard guard(rt);
+                rt.h2d(moe.w2_u8, pk2_all.data(), pk2_all.size()); // h2d-batch-synced
+                rt.h2d(moe.w2_sc_u8, sc2_all.data(), sc2_all.size()); // h2d-batch-synced
+                rt.sync();
+            } else {
+                for (size_t le = 0; le < owned.size(); ++le) {
+                    const int e = owned[le];
+                    L0Runtime::DmaUnwindGuard guard(rt);
+                    rt.h2d(static_cast<uint8_t*>(moe.w2_u8) + le * w2_b, tw2_v->data + (size_t)e * w2_b, w2_b);
+                    rt.h2d(static_cast<uint8_t*>(moe.w2_sc_u8) + le * w2s_b, ts2_v->data + (size_t)e * w2s_b, w2s_b);
+                    rt.sync();
+                }
+            }
+            L0Runtime::DmaUnwindGuard guard(rt);
+            rt.h2d(moe.slot_map_dev, smap.data(), smap.size() * sizeof(int32_t));
+            rt.sync();
+        } else {
+            moe.disk.resize((size_t)E);
+            if (!zc1 || !zc2) {
+                if (!frk1_cache) throw std::runtime_error("NemoChonk FRK1: missing disk cache writer for 3-tier MoE");
+                frk1_cache->ensure_open(model_dir, ep_rk, next_tier_fd_idx);
+            }
+            std::vector<uint8_t> pk1_all, sc1_all, pk2_all, sc2_all;
+            if (!zc1) {
+                pk1_all.resize((size_t)E * w1_b);
+                sc1_all.resize((size_t)E * w1s_b);
+                frk1::repack_experts_to_mxfp4_parallel(
+                    E, (size_t)I, (size_t)L, n_repack_thr,
+                    [&](int e, float* ftmp) {
+                        nc_decode_frk1_expert_slice_f32(st, b1, m1, (size_t)e * (size_t)I, (size_t)I, (size_t)L, ftmp);
+                    },
+                    pk1_all.data(), sc1_all.data());
+            }
+            if (!zc2) {
+                pk2_all.resize((size_t)E * w2_b);
+                sc2_all.resize((size_t)E * w2s_b);
+                frk1::repack_experts_to_mxfp4_parallel(
+                    E, (size_t)L, (size_t)I, n_repack_thr,
+                    [&](int e, float* ftmp) {
+                        nc_decode_frk1_expert_slice_f32(st, b2, m2, (size_t)e * (size_t)L, (size_t)L, (size_t)I, ftmp);
+                    },
+                    pk2_all.data(), sc2_all.data());
+            }
+            for (int e = 0; e < E; ++e) {
+                ExpertDiskLoc loc{};
+                if (zc1) {
+                    loc.w1_fidx = tw1_v->file_idx;
+                    loc.w1s_fidx = ts1_v->file_idx;
+                    loc.w1_off = tw1_v->file_off + (uint64_t)e * w1_b;
+                    loc.w1s_off = ts1_v->file_off + (uint64_t)e * w1s_b;
+                } else {
+                    loc.w1_fidx = frk1_cache->file_idx;
+                    loc.w1s_fidx = frk1_cache->file_idx;
+                    loc.w1_off = frk1_cache->append_aligned(pk1_all.data() + (size_t)e * w1_b, w1_b);
+                    loc.w1s_off = frk1_cache->append_aligned(sc1_all.data() + (size_t)e * w1s_b, w1s_b);
+                }
+                if (zc2) {
+                    loc.w2_fidx = tw2_v->file_idx;
+                    loc.w2s_fidx = ts2_v->file_idx;
+                    loc.w2_off = tw2_v->file_off + (uint64_t)e * w2_b;
+                    loc.w2s_off = ts2_v->file_off + (uint64_t)e * w2s_b;
+                } else {
+                    loc.w2_fidx = frk1_cache->file_idx;
+                    loc.w2s_fidx = frk1_cache->file_idx;
+                    loc.w2_off = frk1_cache->append_aligned(pk2_all.data() + (size_t)e * w2_b, w2_b);
+                    loc.w2s_off = frk1_cache->append_aligned(sc2_all.data() + (size_t)e * w2s_b, w2s_b);
+                }
+                moe.disk[(size_t)e] = loc;
+            }
+        }
+        return;
+    }
 
     if (resident) {
         moe.w1_u8 = rt.alloc_device((size_t)moe.local_E * w1_b);
@@ -10004,16 +10273,21 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
         }
     }
 
+    Frk1NcDiskCacheWriter frk1_disk_cache;
+    const uint32_t next_tier_fd_idx = (uint32_t)d.tier.shard_fds.size();
     if (x3 && all_resident) d.x3_load_experts_resident(st, load_mtp);
     else if (x3) d.x3_load_experts(st, load_mtp);
     for (auto& b : d.blocks) {
         if (x3 || d.xefitq || b.spec.ffn != NemoChonkFfnKind::ShortcutMoe) continue;
         const std::string fp = "layers." + std::to_string(b.spec.ffn_sublayer) + ".";
-        load_moe_experts_or_disk(rt, st, stream, cfg, opt, fp, b.moe, all_resident, d.weight_vram_bytes);
+        load_moe_experts_or_disk(rt, st, stream, cfg, opt, fp, b.moe, all_resident, d.weight_vram_bytes,
+                                 model_dir, &frk1_disk_cache, next_tier_fd_idx);
     }
     if (load_mtp && !x3 && !d.xefitq) {
-        load_moe_experts_or_disk(rt, st, stream, cfg, opt, "mtp_layers.0.", d.mtp.moe, all_resident, d.weight_vram_bytes);
+        load_moe_experts_or_disk(rt, st, stream, cfg, opt, "mtp_layers.0.", d.mtp.moe, all_resident,
+                                 d.weight_vram_bytes, model_dir, &frk1_disk_cache, next_tier_fd_idx);
     }
+    frk1_disk_cache.finalize(d.tier);
     if (d.tier.active && !x3 && !opt.moe_hot_profile.empty()) {
         std::unordered_map<int, const std::vector<ExpertDiskLoc>*> layer_disks;
         for (const auto& b : d.blocks) {
