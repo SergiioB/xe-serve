@@ -14959,6 +14959,9 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                                          : (g_q4_qsa_override_stride > 0 ? g_q4_qsa_override_stride : bucket_score_stride(bucket));
             const int q_end = sparse_q_off + sparse_m;
             const int q_tile = qwen4_idx_q_tile(M, M > step_decode_rows_, score_stride);
+            const Q4IdxScorePath zc_score_path =
+                qwen4_idx_score_path(M, step_decode_rows_, exact_m1, false,
+                                     k_idx_score_xmx_nb4_ != nullptr, score_stride);
             for (int q0 = sparse_q_off; q0 < q_end; q0 += q_tile) {
                 const int qm = std::min(q_tile, q_end - q0);
                 void* iq_tile  = static_cast<uint16_t*>(d_idx_q_) + (size_t)q0 * cfg_.idx_q_dim();
@@ -14972,10 +14975,10 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                         l0_.launch(k_idx_crht2b_score_, (uint32_t)((score_stride + 127) / 128), (uint32_t)qm, 1, 128, 1, 1,
                                    d_idx_q_i8_, d_idx_q_scale_, d_idx_q_bias_,
                                    lw.idx_k_pool, lw.idx_k_rms, pos_tile, d_idx_scores_, score_stride);
-                    } else if (M > step_decode_rows_ && k_idx_score_xmx_nb4_ != nullptr) {
+                    } else if (zc_score_path == Q4IdxScorePath::Nb4) {
                         l0_.launch(k_idx_score_xmx_nb4_, (uint32_t)((score_stride + 255) / 256), (uint32_t)((qm + 15) / 16), 1, 128, 1, 1,
                                    iq_tile, lw.idx_k_pool, pos_tile, d_idx_scores_, qm, score_stride);
-                    } else if (M > step_decode_rows_ || score_stride >= 1024) {
+                    } else if (zc_score_path != Q4IdxScorePath::F32) {
                         l0_.launch(k_idx_score_xmx_, (uint32_t)((score_stride + 63) / 64), (uint32_t)((qm + 15) / 16), 1, 128, 1, 1,
                                    iq_tile, lw.idx_k_pool, pos_tile, d_idx_scores_, qm, score_stride);
                     } else {
@@ -15183,10 +15186,20 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
         l0_.launch(k_idx_qk_prep_, idx_heads, (uint32_t)m_idx, 1, 64, 1, 1,
                    d_idx_qk_, positions, d_inv_freq_, lw.idx_q_ln, d_idx_q_, lw.idx_raw_k_ring,
                    m_idx, cfg_.rms_norm_eps);
-    } else if (m_idx <= 60 && k_idx_qk_pool_ != nullptr) {
-        l0_.launch(k_idx_qk_pool_, idx_heads, (uint32_t)m_idx, 1, 64, 1, 1,
-                   d_idx_qk_, d_inv_freq_, lw.idx_q_ln, lw.idx_k_ln,
-                   d_idx_q_, lw.idx_raw_k_ring, lw.idx_k_pool, positions, m_idx, cfg_.rms_norm_eps);
+    } else if (qwen4_idx_pool_use_fused_rows(m_idx, exact_m1, tree_idx_split, k_idx_qk_pool_ != nullptr)) {
+        // The fused pool+Q/K kernel uses a two-level Q norm reduction, unlike qk_prep's explicit
+        // four-term sum, so strict exact rows keep it. Slices of <=60 rows keep the raw-K ring
+        // read [pos0-3..pos0-1] disjoint from the slice's writes [pos0..pos0+mr-1] mod 64.
+        const size_t idx_qk_row = (size_t)cfg_.idx_qk_dim();
+        const size_t idx_q_row = (size_t)cfg_.idx_q_dim();
+        for (int r0 = 0; r0 < m_idx; r0 += kQ4IdxFusedPoolMaxRows) {
+            const int mr = std::min(kQ4IdxFusedPoolMaxRows, m_idx - r0);
+            l0_.launch(k_idx_qk_pool_, idx_heads, (uint32_t)mr, 1, 64, 1, 1,
+                       static_cast<uint16_t*>(d_idx_qk_) + (size_t)r0 * idx_qk_row,
+                       d_inv_freq_, lw.idx_q_ln, lw.idx_k_ln,
+                       static_cast<uint16_t*>(d_idx_q_) + (size_t)r0 * idx_q_row,
+                       lw.idx_raw_k_ring, lw.idx_k_pool, positions + r0, mr, cfg_.rms_norm_eps);
+        }
     } else {
         l0_.launch(k_idx_pool_, pool_wgs, 1, 1, 64, 1, 1,
                    d_idx_qk_, lw.idx_raw_k_ring, d_inv_freq_, lw.idx_k_ln, lw.idx_k_pool,
@@ -15328,7 +15341,11 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
         // Keep [q_tile, score_stride] FP32 inside B70's 24 MiB L2 (<= 12 MiB) so topk512 hits L2. At an 8K context a
         // prefill launch covers 1536 rows (was 128): 12x fewer launches, each row computed exactly as before.
         const int q_tile = qwen4_idx_q_tile(M, M > step_decode_rows_, score_stride);
-        const bool idx_nb4 = (M > step_decode_rows_ && k_idx_score_xmx_nb4_ != nullptr);
+        const Q4IdxScorePath idx_score_path =
+            qwen4_idx_score_path(M, step_decode_rows_, exact_m1,
+                                 k_idx_score_exact_ != nullptr,
+                                 k_idx_score_xmx_nb4_ != nullptr, score_stride);
+        const bool idx_nb4 = (idx_score_path == Q4IdxScorePath::Nb4);
         const int idx_max_groups = (int)((max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio);
         const int idx_kpack_cap = ((idx_max_groups + 31) / 32) * 32;
         const int idx_gs = ((score_stride + 31) / 32) * 32;
@@ -15353,7 +15370,7 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                 l0_.launch(k_idx_crht2b_score_, (uint32_t)((score_stride + 127) / 128), (uint32_t)qm, 1, 128, 1, 1,
                            d_idx_q_i8_, d_idx_q_scale_, d_idx_q_bias_,
                            lw.idx_k_pool, lw.idx_k_rms, pos_tile, d_idx_scores_, score_stride);
-            } else if (idx_nb4) {
+            } else if (idx_score_path == Q4IdxScorePath::Nb4) {
                 // Prefill: each subgroup reuses one Q load for 32 groups (4x fewer Q reads per score), same score bits.
                 // DG2 SG8 build: 8 queries per WG (8 SG8 = 64 threads); Xe2 SG16 keeps 16 queries / 128 threads.
                 const bool idx_dg2 = (l0_.arch_tag_ == "acm_g10");
@@ -15366,10 +15383,10 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                     l0_.launch(k_idx_score_xmx_nb4_, (uint32_t)((score_stride + 255) / 256), nb4_gy, 1, nb4_lx, 1, 1,
                                iq_tile, lw.idx_k_pool, pos_tile, d_idx_scores_, qm, score_stride);
                 }
-            } else if (k_idx_score_exact_ != nullptr && M <= step_decode_rows_ && score_stride >= 1024) {
+            } else if (idx_score_path == Q4IdxScorePath::Exact) {
                 l0_.launch(k_idx_score_exact_, (uint32_t)((score_stride + 63) / 64), (uint32_t)qm, 1, 64, 1, 1,
                            iq_tile, lw.idx_k_pool, pos_tile, d_idx_scores_, qm, score_stride);
-            } else if (M > step_decode_rows_ || score_stride >= 1024) {
+            } else if (idx_score_path == Q4IdxScorePath::Xmx) {
                 l0_.launch(k_idx_score_xmx_, (uint32_t)((score_stride + 63) / 64), (uint32_t)((qm + 15) / 16), 1, 128, 1, 1,
                            iq_tile, lw.idx_k_pool, pos_tile, d_idx_scores_, qm, score_stride);
             } else {
@@ -15476,6 +15493,14 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                                d_q_, slab_dev_[(size_t)layer_id], d_slab_sel_slots_, positions,
                                d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
                 }
+            }
+            // Combine the split-K partials into d_attn_out_ for both recorded and eager slab decode.
+            if (kv_is_manifold() && k_attn_dec_s2_mf_ != nullptr) {
+                l0_.launch(k_attn_dec_s2_mf_, (uint32_t)Hq, (uint32_t)M, 1, 256, 1, 1,
+                           d_mid_o_, d_mid_ml_, d_attn_out_, Hq, D, sp_splits);
+            } else {
+                l0_.launch(k_attn_dec_s2_, (uint32_t)Hq, (uint32_t)M, 1, 256, 1, 1,
+                           d_mid_o_, d_mid_ml_, d_attn_out_, Hq, D, sp_splits);
             }
         } else if (!launch_qsa_shared_verify(
                        d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.k_sink, lw.v_sink,

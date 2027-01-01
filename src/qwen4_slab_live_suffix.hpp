@@ -66,8 +66,11 @@ inline bool q4_slab_parse_batch_suffix_exact_env(const char* raw) {
 // Strict opt-in env: unset/empty/0 => false, 1 => true, anything else fails closed.
 // FAST_EXACT enables the M=1-order exact-row path for fast-mode chunks of any
 // size (2..2048): dense/bf16/HC/MoE/PLE calls run existing <=16-row M-invariant
-// slices and the batched exact-row router/GDN kernels (when the pack provides
-// them; serial per-row fallback otherwise). Strict logprob parity, opt-in only.
+// slices, the batched exact-row router/GDN kernels (when the pack provides them;
+// serial per-row fallback otherwise), and QSA indexer scoring uses the same
+// exact FMA-order kernel plus fused pool/Q-norm slices as serial M=1 (never the
+// nb4 prefill shortcut or qk_prep's different Q-norm sum, which can flip rare
+// top-512 selections). Strict logprob parity, opt-in only.
 inline bool q4_slab_parse_batch_suffix_fast_exact_env(const char* raw) {
     if (raw == nullptr || raw[0] == '\0' || std::strcmp(raw, "0") == 0) return false;
     if (std::strcmp(raw, "1") == 0) return true;

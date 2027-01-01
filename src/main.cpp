@@ -11505,11 +11505,11 @@ private:
                              bp.chunk_tokens, bp.chunks);
                 if (bp.use_batch && bp.exact_rows) {
                     std::fprintf(stderr,
-                                 "[kv-slab] batch suffix exact-row mode: chunk=%d (M<=%d M-invariant decode kernels; strict logprob parity candidate)\n",
+                                 "[kv-slab] batch suffix exact-row mode: chunk=%d (M<=%d M-invariant decode kernels + exact indexer score/pool rows; strict logprob parity)\n",
                                  bp.chunk_tokens, xe2::kQ4SlabBatchSuffixExactRows);
                 } else if (bp.use_batch && cfg_.batch_suffix_fast_exact) {
                     std::fprintf(stderr,
-                                 "[kv-slab] batch suffix fast exact-row mode: chunk=%d (M=1-order exact slices + batched exact router/GDN rows; strict logprob parity)\n",
+                                 "[kv-slab] batch suffix fast exact-row mode: chunk=%d (M=1-order exact slices + batched exact router/GDN rows + exact indexer score/pool rows; strict logprob parity)\n",
                                  bp.chunk_tokens);
                 }
             }
@@ -18361,11 +18361,11 @@ static int run_main(int argc, char** original_argv) {
             batch_fail("requires graph replay ON (do not pass --no-graph or XE_SERVE_PROFILE=1)");
         if (slab_batch_suffix_env.exact_rows) {
             std::fprintf(stderr,
-                         "[kv-slab] batch suffix exact-row mode: chunk=%d (M<=%d M-invariant decode kernels; suffix rows bit-exact vs serial M=1 on the restored prefix; cold full-prompt prefill still uses separate prefill kernels)\n",
+                         "[kv-slab] batch suffix exact-row mode: chunk=%d (M<=%d M-invariant decode kernels + exact indexer score/pool rows; suffix rows bit-exact vs serial M=1 on the restored prefix; cold full-prompt prefill still uses separate prefill kernels)\n",
                          slab_batch_suffix_env.chunk_tokens, xe2::kQ4SlabBatchSuffixExactRows);
         } else if (slab_batch_suffix_env.fast_exact_rows) {
             std::fprintf(stderr,
-                         "[kv-slab] batch suffix fast exact-row mode: chunk=%d (M=1-order exact slices + batched exact router/GDN rows; suffix rows bit-exact vs serial M=1 on the restored prefix; cold full-prompt prefill still uses separate prefill kernels)\n",
+                         "[kv-slab] batch suffix fast exact-row mode: chunk=%d (M=1-order exact slices + batched exact router/GDN rows + exact indexer score/pool rows; suffix rows bit-exact vs serial M=1 on the restored prefix; cold full-prompt prefill still uses separate prefill kernels)\n",
                          slab_batch_suffix_env.chunk_tokens);
         } else {
             std::fprintf(stderr,
