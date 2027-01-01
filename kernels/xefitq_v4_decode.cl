@@ -6662,6 +6662,18 @@ __kernel void xefitq_v4_zipf_rot_x_m1_h2(
     }
 }
 
+// A pair of lanes shares five words. Carry the previous 16 bits across the tile seam.
+inline uint3 v4_zipf_k5_window(__global const uint *tw, const int lane) {
+    const int off = (lane >> 1) * 5 + ((lane & 1) << 1);
+    const uint2 r = vload2(0, tw + off);
+    const uint z = tw[off + 2];
+    const uint prev = v4_shfl_prev_u32(z, sub_group_broadcast(z, 15u), lane);
+    const uint w0 = (lane & 1) ? rotate(r.x, 16u) : ((prev & 0xffff0000u) | (r.x & 0xffffu));
+    const uint w1 = (lane & 1) ? rotate(r.y, 16u) : ((r.x & 0xffff0000u) | (r.y & 0xffffu));
+    const uint w2 = (lane & 1) ? rotate(z, 16u) : ((r.y & 0xffff0000u) | (z & 0xffffu));
+    return (uint3)(w0, w1, w2);
+}
+
 __attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(256, 1, 1)))
 __kernel void xefitq_v4_zipf_lmhead_k5_m1_h2(
     __global const float *__restrict X_rot_f32,
@@ -6681,15 +6693,6 @@ __kernel void xefitq_v4_zipf_lmhead_k5_m1_h2(
     const int n_pairs = n_tiles >> 1;
     const size_t row_stride = (size_t)n_tiles * 40u;
 
-    const uint sb      = (lane == 0) ? (80u * 16u - 16u) : ((uint)lane * 80u - 16u);
-    const uint u0_i    = sb >> 5;
-    const uint u1_i    = select(u0_i + 1u, 0u, u0_i + 1u == 40u);
-    const uint u2_i    = select(u1_i + 1u, 0u, u1_i + 1u == 40u);
-    const uint u3_i    = select(u2_i + 1u, 0u, u2_i + 1u == 40u);
-    const uint boff    = sb & 31u;
-    const uint rsh     = (32u - boff) & 31u;
-    const uint nz_mask = (uint)(-(int)(boff != 0u));
-
     __attribute__((opencl_unroll_hint(1)))
     for (int r = 0; r < H2Z_ROWS_PER_SG; ++r) {
         const int lrow = wg_row0 + sg * H2Z_ROWS_PER_SG + r;
@@ -6701,20 +6704,17 @@ __kernel void xefitq_v4_zipf_lmhead_k5_m1_h2(
             const int ti = ph << 1;
             __global const uint *twA = tw_row + (size_t)ti * 40u;
             __global const uint *twB = twA + 40u;
-            const uint a0 = rotate(twA[u0_i], 16u), a1 = rotate(twA[u1_i], 16u);
-            const uint a2 = rotate(twA[u2_i], 16u), a3 = rotate(twA[u3_i], 16u);
-            const uint b0 = rotate(twB[u0_i], 16u), b1 = rotate(twB[u1_i], 16u);
-            const uint b2 = rotate(twB[u2_i], 16u), b3 = rotate(twB[u3_i], 16u);
+            const uint3 wa = v4_zipf_k5_window(twA, lane);
+            const uint3 wb = v4_zipf_k5_window(twB, lane);
             __global const float *xpA = X_rot_f32 + (size_t)ti * 256u + (size_t)(lane * 16);
-            V4_ZIPF_K5_DOT(a0, a1, a2, a3, boff, rsh, nz_mask, xpA,       a);
-            V4_ZIPF_K5_DOT(b0, b1, b2, b3, boff, rsh, nz_mask, xpA + 256, a);
+            V4_ZIPF_K5_DOT(wa.x, wa.y, wa.z, 0u, 0u, 0u, 0u, xpA,       a);
+            V4_ZIPF_K5_DOT(wb.x, wb.y, wb.z, 0u, 0u, 0u, 0u, xpA + 256, a);
         }
         if (n_tiles & 1) {
             const int ti = n_tiles - 1;
             __global const uint *tw = tw_row + (size_t)ti * 40u;
-            const uint a0 = rotate(tw[u0_i], 16u), a1 = rotate(tw[u1_i], 16u);
-            const uint a2 = rotate(tw[u2_i], 16u), a3 = rotate(tw[u3_i], 16u);
-            V4_ZIPF_K5_DOT(a0, a1, a2, a3, boff, rsh, nz_mask, X_rot_f32 + (size_t)ti * 256u + (size_t)(lane * 16), a);
+            const uint3 wa = v4_zipf_k5_window(tw, lane);
+            V4_ZIPF_K5_DOT(wa.x, wa.y, wa.z, 0u, 0u, 0u, 0u, X_rot_f32 + (size_t)ti * 256u + (size_t)(lane * 16), a);
         }
         const float dot = sub_group_reduce_add(a);
         if (lane == 0) {

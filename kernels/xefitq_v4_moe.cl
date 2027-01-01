@@ -127,6 +127,27 @@ inline float xm_fwht16_fast(float x, const uint m1, const uint m2, const uint m4
     return x;
 }
 
+inline void xm_fwht8_rows(float v[8]) {
+    #pragma unroll
+    for (int j = 0; j < 8; j += 2) {
+        const float a = v[j], b = v[j + 1];
+        v[j] = a + b;
+        v[j + 1] = a - b;
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; j += 4) {
+        const float a0 = v[j], a1 = v[j + 1], b0 = v[j + 2], b1 = v[j + 3];
+        v[j] = a0 + b0; v[j + 2] = a0 - b0;
+        v[j + 1] = a1 + b1; v[j + 3] = a1 - b1;
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float a = v[j], b = v[j + 4];
+        v[j] = (a + b) * XM_INV_SQRT128;
+        v[j + 4] = (a - b) * XM_INV_SQRT128;
+    }
+}
+
 inline void xm_fwht128_sg16(float v[8], const int lane) {
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
@@ -148,24 +169,7 @@ inline void xm_fwht128_sg16(float v[8], const int lane) {
         const float o = sub_group_shuffle_xor(v[j], 8);
         v[j] = (lane & 8) ? (o - v[j]) : (v[j] + o);
     }
-    #pragma unroll
-    for (int j = 0; j < 8; j += 2) {
-        const float a = v[j], b = v[j + 1];
-        v[j] = a + b;
-        v[j + 1] = a - b;
-    }
-    #pragma unroll
-    for (int j = 0; j < 8; j += 4) {
-        const float a0 = v[j], a1 = v[j + 1], b0 = v[j + 2], b1 = v[j + 3];
-        v[j] = a0 + b0; v[j + 2] = a0 - b0;
-        v[j + 1] = a1 + b1; v[j + 3] = a1 - b1;
-    }
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const float a = v[j], b = v[j + 4];
-        v[j] = (a + b) * XM_INV_SQRT128;
-        v[j + 4] = (a - b) * XM_INV_SQRT128;
-    }
+    xm_fwht8_rows(v);
 }
 
 inline float xm_h8_row(const float s0, const float s1, const float s2, const float s3,
@@ -10868,15 +10872,15 @@ inline void h2m_accum_kblk_nat_2acc(
         __global const uint *tw = (__global const uint *)w_base + ((size_t)tk0 * (size_t)tiles_n + (size_t)tn) * 24u;
         const int odd_l = lane & 1;
         const int p3    = (lane >> 1) * 3 + odd_l;
-        uint r0 = tw[p3], r1 = tw[p3 + 1]; tw += tk_stride;
+        uint2 r = vload2(0, tw + p3); tw += tk_stride;
         __attribute__((opencl_unroll_hint(1)))
         for (int p = 0; p < p_lim; ++p) {
-            uint n0 = r0, n1 = r1;
-            if (p + 1 < p_lim) { n0 = tw[p3]; n1 = tw[p3 + 1]; tw += tk_stride; }
-            const uint u0 = odd_l ? (r0 >> 16)     : (r0 & 0xFFFFu);
-            const uint u1 = odd_l ? (r1 & 0xFFFFu) : (r0 >> 16);
-            const uint u2 = odd_l ? (r1 >> 16)     : (r1 & 0xFFFFu);
-            r0 = n0; r1 = n1;
+            uint2 nxt = r;
+            if (p + 1 < p_lim) { nxt = vload2(0, tw + p3); tw += tk_stride; }
+            const uint u0 = odd_l ? (r.x >> 16)  : (r.x & 0xFFFFu);
+            const uint u1 = odd_l ? (r.y & 0xFFFFu) : (r.x >> 16);
+            const uint u2 = odd_l ? (r.y >> 16)  : (r.y & 0xFFFFu);
+            r = nxt;
             const uint up  = h2m_shfl_prev_u32(u2, lane);
             const uint hi  = (up << 16) | u0;
             const uint mid = (u0 << 16) | u1;
@@ -10893,16 +10897,16 @@ inline void h2m_accum_kblk_nat_2acc(
         __global const uint *tw = (__global const uint *)w_base + ((size_t)tk0 * (size_t)tiles_n + (size_t)tn) * 40u;
         const int odd_l = lane & 1;
         const int p5    = (lane >> 1) * 5 + (odd_l << 1);
-        uint r0 = tw[p5], r1 = tw[p5 + 1], r2 = tw[p5 + 2]; tw += tk_stride;
+        uint2 r01 = vload2(0, tw + p5); uint r2 = tw[p5 + 2]; tw += tk_stride;
         __attribute__((opencl_unroll_hint(1)))
         for (int p = 0; p < p_lim; ++p) {
-            uint n0 = r0, n1 = r1, n2 = r2;
-            if (p + 1 < p_lim) { n0 = tw[p5]; n1 = tw[p5 + 1]; n2 = tw[p5 + 2]; tw += tk_stride; }
+            uint2 n01 = r01; uint n2 = r2;
+            if (p + 1 < p_lim) { n01 = vload2(0, tw + p5); n2 = tw[p5 + 2]; tw += tk_stride; }
             const uint p2 = h2m_shfl_prev_u32(r2, lane);
-            const uint w0 = odd_l ? rotate(r0, 16u) : ((p2 & 0xFFFF0000u) | (r0 & 0xFFFFu));
-            const uint w1 = odd_l ? rotate(r1, 16u) : ((r0 & 0xFFFF0000u) | (r1 & 0xFFFFu));
-            const uint w2 = odd_l ? rotate(r2, 16u) : ((r1 & 0xFFFF0000u) | (r2 & 0xFFFFu));
-            r0 = n0; r1 = n1; r2 = n2;
+            const uint w0 = odd_l ? rotate(r01.x, 16u) : ((p2 & 0xFFFF0000u) | (r01.x & 0xFFFFu));
+            const uint w1 = odd_l ? rotate(r01.y, 16u) : ((r01.x & 0xFFFF0000u) | (r01.y & 0xFFFFu));
+            const uint w2 = odd_l ? rotate(r2, 16u) : ((r01.y & 0xFFFF0000u) | (r2 & 0xFFFFu));
+            r01 = n01; r2 = n2;
             const uint m1 = (w0 << 16) | (w1 >> 16);
             const uint m2 = (w1 << 16) | (w2 >> 16);
             H2M_NAT_ACC16_2ACC(
@@ -10930,18 +10934,22 @@ inline void h2m_accum_kblk_nat_2acc(
         const uint nz_m  = (uint)(-(int)(boff != 0u));
         const size_t tk_stride = (size_t)tiles_n * (size_t)n32;
         __global const uint *tw = (__global const uint *)w_base + ((size_t)tk0 * (size_t)tiles_n + (size_t)tn) * (size_t)n32;
-        uint r0 = tw[u0_i], r1 = tw[u1_i], r2 = tw[u2_i], r3 = need3 ? tw[u3_i] : 0u;
-        tw += tk_stride;
+        // For 56+ bits, the final lane starts at least three words before the tile end.
+        // At 40 bits the middle pair can wrap, so retain circular indexing there.
+        uint r0 = tw[u0_i], r3 = need3 ? tw[u3_i] : 0u;
+        uint2 r12 = total_u16 == 40u ? (uint2)(tw[u1_i], tw[u2_i]) : vload2(0, tw + u1_i);
         __attribute__((opencl_unroll_hint(1)))
         for (int p = 0; p < p_lim; ++p) {
-            uint n0 = r0, n1 = r1, n2 = r2, n3 = r3;
+            uint n0 = r0, n3 = r3;
+            uint2 n12 = r12;
             if (p + 1 < p_lim) {
-                n0 = tw[u0_i]; n1 = tw[u1_i]; n2 = tw[u2_i];
-                if (need3) n3 = tw[u3_i];
                 tw += tk_stride;
+                n0 = tw[u0_i];
+                n12 = total_u16 == 40u ? (uint2)(tw[u1_i], tw[u2_i]) : vload2(0, tw + u1_i);
+                if (need3) n3 = tw[u3_i];
             }
-            const uint x0 = rotate(r0, 16u), x1 = rotate(r1, 16u), x2 = rotate(r2, 16u), x3 = need3 ? rotate(r3, 16u) : 0u;
-            r0 = n0; r1 = n1; r2 = n2; r3 = n3;
+            const uint x0 = rotate(r0, 16u), x1 = rotate(r12.x, 16u), x2 = rotate(r12.y, 16u), x3 = need3 ? rotate(r3, 16u) : 0u;
+            r0 = n0; r12 = n12; r3 = n3;
             const uint w0 = (x0 << boff) | ((x1 >> rsh) & nz_m);
             const uint w1 = (x1 << boff) | ((x2 >> rsh) & nz_m);
             const uint w2 = need3 ? ((x2 << boff) | ((x3 >> rsh) & nz_m)) : (x2 << boff);
@@ -11147,7 +11155,10 @@ __kernel void xefitq_v4_moe_grouped_m1_gateup_silu_prerot_h2(
         const float uf = xm_bf16_to_f32(xm_f32_to_bf16_rne(u_val));
         const float act_bf16_f = xm_bf16_to_f32(xm_f32_to_bf16_rne((gf / (1.0f + exp(-gf))) * uf));
         const float suh_val = (d_usuh != 0) ? h2m_suh_f32(suh_d[gn], d_usuh) : 1.0f;
-        slm_red[1][c128] = act_bf16_f * suh_val;
+        // Run the lane butterflies on eight subgroups before the handoff to SG0.
+        float v = act_bf16_f * suh_val;
+        if (d_hin == 2 || d_hin == 1) v = xm_fwht16_lane(v, lane);
+        slm_red[1][c128] = (d_hin == 1) ? v * XM_INV_SQRT16 : v;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -11155,12 +11166,7 @@ __kernel void xefitq_v4_moe_grouped_m1_gateup_silu_prerot_h2(
         float v[8];
         #pragma unroll
         for (int j = 0; j < 8; ++j) v[j] = slm_red[1][(j << 4) + lane];
-        if (d_hin == 2) {
-            xm_fwht128_sg16(v, lane);
-        } else if (d_hin == 1) {
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) v[j] = xm_fwht16_lane(v[j], lane) * XM_INV_SQRT16;
-        }
+        if (d_hin == 2) xm_fwht8_rows(v);
         const half8 hv = (half8)(
             (half)v[0], (half)v[1], (half)v[2], (half)v[3],
             (half)v[4], (half)v[5], (half)v[6], (half)v[7]);

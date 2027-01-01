@@ -4327,6 +4327,7 @@ struct NemoChonkModel::Impl {
                                ((L & 127) == 0) && ((I & 127) == 0);
         int resident_layers = 0;
         for (size_t li = 0; li < n_layers; ++li) {
+            auto& stage_moe = nc_kroq_stage_moe(blocks, mtp, bb, xf_moe_layer_tags_.at(li));
             const XeFitqMoeExpertShape& shape = xf_moe_slabs_[li].shape;
             const bool zero_pad = (shape.raw_payload_bytes() % kMoeIoAlign) == 0;
             const XeFitqMoeEpPlan ep_plan = plan_xefitq_moe_ep(
@@ -4523,14 +4524,8 @@ struct NemoChonkModel::Impl {
                 std::vector<uint8_t>().swap(xf_moe_host_[li]);
                 std::vector<uint16_t>().swap(xf_moe_h_suh_[li]);
                 std::vector<uint16_t>().swap(xf_moe_h_svh_[li]);
-                const int tag = xf_moe_layer_tags_[li];
-                if (tag >= 0 && tag < (int)blocks.size() && blocks[(size_t)tag].spec.moe_idx >= 0) {
-                    blocks[(size_t)tag].moe.resident = true;
-                    blocks[(size_t)tag].moe.local_E = E_loc;
-                } else if (tag < 0 && mtp.loaded) {
-                    mtp.moe.resident = true;
-                    mtp.moe.local_E = E_loc;
-                }
+                stage_moe.resident = true;
+                stage_moe.local_E = E_loc;
                 ++resident_layers;
             } catch (...) {
                 if (resident) { try { rt->free_device(resident, host.size()); } catch (...) {} }
@@ -8559,16 +8554,6 @@ NemoChonkValidateReport NemoChonkModel::validate(const std::string& model_dir) {
     if (is_xf) {
         if (cfg.exl3_mul1) throw std::runtime_error("NemoChonk: checkpoint cannot mix EXL3 and KroQ");
         cfg.kroq_v1 = true;
-        const auto stage_layers = nc_exl3_stage_moe_layers(cfg, 0, cfg.num_blocks(), cfg.has_mtp);
-        std::vector<std::string> moe_prefixes;
-        for (const auto& sl : stage_layers) {
-            if (nc_xefitq_has_linear(st, nc_exl3_expert_base(sl.hf_prefix, 0) + "w1")) {
-                moe_prefixes.push_back(sl.hf_prefix);
-            }
-        }
-        if (!moe_prefixes.empty()) {
-            (void)nc_xefitq_expert_layouts(st, cfg, moe_prefixes);
-        }
     }
     if (cfg.exl3_mul1 && !is_xf) nc_exl3_attach_dense(st, cfg);
     std::vector<NemoChonkTensorInfo> infos;
@@ -8578,6 +8563,10 @@ NemoChonkValidateReport NemoChonkModel::validate(const std::string& model_dir) {
     }
     NemoChonkValidateReport rep;
     rep.schema = nemochonk_validate_schema(cfg, infos);
+    if (is_xf) {
+        const auto stage = nc_kroq_stage_moe_layers(cfg, 0, cfg.num_blocks(), rep.schema.has_mtp);
+        (void)nc_xefitq_expert_layouts(st, cfg, stage.prefixes);
+    }
     char buf[256];
     std::snprintf(buf, sizeof(buf),
                   "nemochonk dim=%d blocks=%d (gdp=%d dsa=%d moe=%d dense=%d) E=%d topk=%d text=%.2fGiB mtp=%.2fGiB",
@@ -9606,23 +9595,12 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     const size_t I = (size_t)cfg.expert_hidden_dim;
     const size_t L = (size_t)cfg.expert_latent_dim;
     if (d.xefitq) {
-        const auto stage_layers = nc_exl3_stage_moe_layers(cfg, d.bb, d.be, load_mtp);
-        std::vector<std::string> moe_prefixes;
-        for (const auto& sl : stage_layers) {
-            if (nc_xefitq_has_linear(st, nc_exl3_expert_base(sl.hf_prefix, 0) + "w1")) {
-                moe_prefixes.push_back(sl.hf_prefix);
-            }
-        }
-        if (!moe_prefixes.empty()) {
-            d.xf_moe_slabs_ = nc_xefitq_expert_layouts(st, cfg, moe_prefixes);
+        auto stage = nc_kroq_stage_moe_layers(cfg, d.bb, d.be, load_mtp);
+        if (!stage.prefixes.empty()) {
+            d.xf_moe_slabs_ = nc_xefitq_expert_layouts(st, cfg, stage.prefixes);
             d.xf_moe_meta_.resize(d.xf_moe_slabs_.size());
-            d.xf_moe_prefixes_ = moe_prefixes;
-            d.xf_moe_layer_tags_.clear();
-            for (const auto& sl : stage_layers) {
-                if (nc_xefitq_has_linear(st, nc_exl3_expert_base(sl.hf_prefix, 0) + "w1")) {
-                    d.xf_moe_layer_tags_.push_back(sl.layer_tag);
-                }
-            }
+            d.xf_moe_prefixes_ = std::move(stage.prefixes);
+            d.xf_moe_layer_tags_ = std::move(stage.tags);
             if (d.xf_moe_layer_tags_.size() != d.xf_moe_slabs_.size()) {
                 throw std::runtime_error("Fail-closed: NemoChonk KroQ MoE layer tag/layout count mismatch");
             }

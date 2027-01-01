@@ -3802,6 +3802,7 @@ struct Qwen4Engine::XeFitqState {
     };
     MoeFoldedSh moe_folded_sh;
     ze_kernel_handle_t k_pair_m1_k4 = nullptr;
+    ze_kernel_handle_t k_quad_splitk_epi = nullptr;
     ze_kernel_handle_t k_pair_m1_k3 = nullptr;
     ze_kernel_handle_t k_triple_m1_k4 = nullptr;
     ze_kernel_handle_t k_triple_m1_k3 = nullptr;
@@ -4715,6 +4716,7 @@ void Qwen4Engine::init_xefitq(const SafetensorsStore& st, const std::string& ker
     xf->moe_w10b.load(l0_, xf->kernels);
     if (xf->kernels.mod_decode != nullptr) {
         xf->k_pair_m1_k4 = l0_.get_kernel(xf->kernels.mod_decode, "xefitq_v4_pair_dec_m1_k4");
+        xf->k_quad_splitk_epi = l0_.get_kernel(xf->kernels.mod_decode, "xefitq_v4_quad_splitk_h128_epilogue");
         xf->k_pair_m1_k3 = l0_.get_kernel(xf->kernels.mod_decode, "xefitq_v4_pair_dec_m1_k3");
         xf->k_triple_m1_k4 = l0_.get_kernel(xf->kernels.mod_decode, "xefitq_v4_triple_dec_m1_k4");
         xf->k_triple_m1_k3 = l0_.get_kernel(xf->kernels.mod_decode, "xefitq_v4_triple_dec_m1_k3");
@@ -5457,9 +5459,24 @@ bool Qwen4Engine::launch_xefitq_linear(const Q4Linear& lin, void* x, void* out, 
                                (int)c.hdr.n_pad, (int)c.hdr.n_out, (int)a.hdr.k_pad,
                                qwen4_xefitq_h_out_mode(a), ks_a, ks_b, ks_c, xr_stride);
                 }
-                qwen4_xefitq_m1_splitk_epilogue(l0_, k, a, partial_a, out, parts[0].col_offset, ks_a);
-                qwen4_xefitq_m1_splitk_epilogue(l0_, k, b, partial_b, out, parts[1].col_offset, ks_b);
-                qwen4_xefitq_m1_splitk_epilogue(l0_, k, c, partial_c, out, parts[2].col_offset, ks_c);
+                if ((ks_a > 1) + (ks_b > 1) + (ks_c > 1) >= 2) {
+                    // The fourth projection has no groups. Unsplit projections already wrote their output.
+                    const uint32_t egx = (ks_a > 1 ? a.hdr.n_pad >> 7 : 0u) +
+                                         (ks_b > 1 ? b.hdr.n_pad >> 7 : 0u) +
+                                         (ks_c > 1 ? c.hdr.n_pad >> 7 : 0u);
+                    l0_.launch(xefitq_->k_quad_splitk_epi, egx, 1u, 1u, 128u, 1u, 1u,
+                               partial_a, partial_b, partial_c, static_cast<float*>(nullptr),
+                               a.d_svh_f16, b.d_svh_f16, c.d_svh_f16, static_cast<void*>(nullptr),
+                               out_a, out_b, out_c, static_cast<uint16_t*>(nullptr),
+                               (int)a.hdr.n_pad, (int)a.hdr.n_out, ks_a,
+                               (int)b.hdr.n_pad, (int)b.hdr.n_out, ks_b,
+                               (int)c.hdr.n_pad, (int)c.hdr.n_out, ks_c,
+                               0, 0, 1, qwen4_xefitq_h_out_mode(a));
+                } else {
+                    qwen4_xefitq_m1_splitk_epilogue(l0_, k, a, partial_a, out, parts[0].col_offset, ks_a);
+                    qwen4_xefitq_m1_splitk_epilogue(l0_, k, b, partial_b, out, parts[1].col_offset, ks_b);
+                    qwen4_xefitq_m1_splitk_epilogue(l0_, k, c, partial_c, out, parts[2].col_offset, ks_c);
+                }
                 apply_sidecar_lora();
                 return true;
             }
