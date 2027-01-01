@@ -122,7 +122,13 @@ struct Inkling2LayerWeights {
     void* gate_w = nullptr;        // BF16 [128, 2304]
     void* gate_bias = nullptr;     // F32  [128]
 
-    // NVFP4 / MXFP8 MoE weights
+    // NVFP4 / MXFP8 / FRK1 Mode-C MoE weights
+    bool is_frk1_mc = false;
+    bool mc_interleave_gu = false;
+    int mc_w13_n16 = 0;
+    int mc_w13_stride = 0;
+    int mc_w2_n16 = 0;
+    int mc_w2_stride = 0;
     void* w13_w = nullptr;
     void* w13_s = nullptr;
     void* w13_outer = nullptr;
@@ -193,6 +199,14 @@ public:
     ze_module_handle_t mod_xe2_ = nullptr;
     ze_module_handle_t mod_exl3_ = nullptr;
     ze_module_handle_t mod_exl3_128_ = nullptr;
+    ze_module_handle_t mod_frk1_ = nullptr;
+    ze_module_handle_t mod_frk1_128_ = nullptr;
+    ze_kernel_handle_t k_frk1_mc_w13_ = nullptr;
+    ze_kernel_handle_t k_frk1_mc_w13_128_ = nullptr;
+    ze_kernel_handle_t k_frk1_mc_w2_ = nullptr;
+    ze_kernel_handle_t k_frk1_mc_w2_128_ = nullptr;
+    ze_kernel_handle_t k_frk1_mc_w13_xmx_ = nullptr;
+    ze_kernel_handle_t k_frk1_mc_w2_xmx_ = nullptr;
     ze_kernel_handle_t k_topk_s1_ = nullptr;
     ze_kernel_handle_t k_topk_s2_ = nullptr;
     ze_kernel_handle_t k_mass_s1_ = nullptr;
@@ -457,9 +471,11 @@ public:
     void restore_slot_prefix(int slot, const Ink2SlotPrefix& snap);
 
 private:
+    std::string kernel_dir_;
     void load_config(const std::string& model_dir);
     void load_kernels(const std::string& kernel_dir);
     void load_exl3_kernels(const std::string& kernel_dir);
+    void load_frk1_mc_kernels();
     void upload_weights(const SafetensorsStore& st, const Exl3Config* ecfg);
     void alloc_state_and_scratch();
     void pre_record_m1_graph();

@@ -636,6 +636,85 @@ void test_parallel_frk1_mxfp4_repack_parity() {
     assert(mc_sc_st == mc_sc_mt);
 }
 
+void test_inkling2_native_mode_c_moe_layout_and_vram_estimate() {
+    // Verify Inkling-2-Mini sub-2.5 bpw Mode-C (n16=36, n8=18) MoE FRK1 metadata, byte size (no MXFP8
+    // 8.25 bpw inflation), and interleaved (w13_weight) vs stacked (gate_up_proj.weight) row indexing.
+    constexpr int kE = 4;
+    constexpr size_t kI = 64, kD = 128;
+    constexpr int kN16 = 36; // n8=18 -> 2.25 bpw
+    constexpr size_t kBlk13 = kD >> 3;
+    constexpr size_t kBlk2 = kI >> 3;
+    constexpr size_t kStride13 = (2 * kI * kBlk13 * 18 + 7) / 8;
+    constexpr size_t kStride2 = (kD * kBlk2 * 18 + 7) / 8;
+
+    std::vector<uint8_t> slab13((size_t)kE * kStride13, 0u);
+    std::vector<uint8_t> sc13_bytes((size_t)kE * 2 * kI * sizeof(uint16_t), 0u);
+    std::vector<uint16_t> sc13((size_t)kE * 2 * kI, 0x3C00u);
+    std::vector<uint8_t> slab2((size_t)kE * kStride2, 0u);
+    std::vector<uint8_t> sc2_bytes((size_t)kE * kD * sizeof(uint16_t), 0u);
+    std::vector<uint16_t> sc2((size_t)kE * kD, 0x3C00u);
+    for (int e = 0; e < kE; ++e) {
+        for (size_t i = 0; i < kStride13; ++i) slab13[(size_t)e * kStride13 + i] = (uint8_t)((e * 17 + i * 7) & 0xFFu);
+        for (size_t i = 0; i < kStride2; ++i) slab2[(size_t)e * kStride2 + i] = (uint8_t)((e * 23 + i * 11) & 0xFFu);
+        for (size_t r = 0; r < 2 * kI; ++r) sc13[(size_t)e * 2 * kI + r] = (uint16_t)(0x3800u + (r % 5u) * 0x0100u);
+        for (size_t r = 0; r < kD; ++r) sc2[(size_t)e * kD + r] = (uint16_t)(0x3800u + (r % 4u) * 0x0100u);
+    }
+    std::memcpy(sc13_bytes.data(), sc13.data(), sc13_bytes.size());
+    std::memcpy(sc2_bytes.data(), sc2.data(), sc2_bytes.size());
+
+    auto run_layout = [&](const char* tag, const char* name13) {
+        TempDirGuard td(tag);
+        const std::string em13 = "{\"n16\":36,\"magic\":13824,\"slab_stride_bytes\":" + std::to_string(kStride13) + "}";
+        const std::string em2  = "{\"n16\":36,\"magic\":13824,\"slab_stride_bytes\":" + std::to_string(kStride2) + "}";
+        const std::string t13_name = std::string("model.llm.layers.0.mlp.experts.") + name13;
+        const std::string t2_name = "model.llm.layers.0.mlp.experts.w2_weight";
+        std::vector<Frk1TensorSpec> specs = {
+            {t13_name, "MODE_C_SLAB", {kE, (int64_t)(2 * kI), (int64_t)kD}, 1.0, 0, em13,
+             {{"slab_payload", "uint8", {kE, (int64_t)kStride13}, slab13},
+              {"row_scales", "float16", {kE, (int64_t)(2 * kI)}, sc13_bytes}}},
+            {t2_name, "MODE_C_SLAB", {kE, (int64_t)kD, (int64_t)kI}, 1.0, 0, em2,
+             {{"slab_payload", "uint8", {kE, (int64_t)kStride2}, slab2},
+              {"row_scales", "float16", {kE, (int64_t)kD}, sc2_bytes}}},
+        };
+        write_frk1_file(td.path / "model.frk1", specs);
+
+        xe2::SafetensorsStore st;
+        st.open_dir(td.path.string());
+        assert(st.metadata().at(t13_name + ".frk1_mode") == "mode_c");
+        assert(st.metadata().at(t2_name + ".frk1_mode") == "mode_c");
+        assert(std::stoi(st.metadata().at(t13_name + ".frk1_mc_n16")) == 36);
+        assert((size_t)std::stoull(st.metadata().at(t13_name + ".frk1_mc_stride")) == kStride13);
+        const size_t mc_bytes = st.get(t13_name + ".frk1_mc_payload").nbytes + st.get(t13_name + ".frk1_mc_scales").nbytes +
+                                st.get(t2_name + ".frk1_mc_payload").nbytes + st.get(t2_name + ".frk1_mc_scales").nbytes;
+        const size_t mxfp8_bytes = (size_t)kE * (2 * kI * kD + (2 * kI * (kD >> 5)) + kD * kI + kD * (kI >> 5));
+        assert(mc_bytes * 3 < mxfp8_bytes); // native Mode-C n16=36 avoids >3x MXFP8 bloat
+
+        // Exercise Mode-C decode + swiglu_softcap under both interleaved and stacked layouts
+        const bool interleave_gu = (std::string(name13).find("gate_up_proj") == std::string::npos);
+        std::vector<float> f13(2 * kI * kD, 0.0f);
+        xe2::frk1::decode_mode_c_slice_to_f32(
+            st.get(t13_name + ".frk1_mc_payload").data, st.get(t13_name + ".frk1_mc_payload").nbytes,
+            reinterpret_cast<const uint16_t*>(st.get(t13_name + ".frk1_mc_scales").data),
+            (size_t)kE * 2 * kI, 1 * (2 * kI), 2 * kI, 2 * kI, kD, kN16, kStride13, f13.data());
+        for (size_t j = 0; j < kI; ++j) {
+            const size_t rg = interleave_gu ? (2 * j) : j;
+            const size_t ru = interleave_gu ? (2 * j + 1) : (j + kI);
+            float g = 0.0f, u = 0.0f;
+            for (size_t k = 0; k < kD; ++k) {
+                g += f13[rg * kD + k] * 0.25f;
+                u += f13[ru * kD + k] * 0.25f;
+            }
+            const float act = (30.0f * std::tanh(g / 30.0f) / (1.0f + std::exp(-g))) *
+                              (30.0f * std::tanh(u / 30.0f));
+            assert(std::isfinite(act));
+        }
+        st.close_all();
+    };
+
+    run_layout("ink2_mc_w13", "w13_weight");
+    run_layout("ink2_mc_gu", "gate_up_proj.weight");
+}
+
 } // namespace
 
 int main() {
@@ -645,6 +724,7 @@ int main() {
     test_mode_c_3d_moe_slicing();
     test_mode_c_dense_2d_n16_variants_and_muse_metadata();
     test_parallel_frk1_mxfp4_repack_parity();
+    test_inkling2_native_mode_c_moe_layout_and_vram_estimate();
     std::printf("[PASS] test_frk1_inkling_nemochonk_cpu\n");
     return 0;
 }

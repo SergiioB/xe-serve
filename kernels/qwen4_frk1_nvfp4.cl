@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 xe-serve contributors
 // Native Intel Xe2 (bmg_g21 / bmg_g31) OpenCL kernels for Frank (FRK1) Qwen4 MoE:
-//   - 128-GRF decode (qwen4_frk1_nvfp4_decode128, -DQWEN4_FRK1_DECODE128_ONLY, 10 kernels):
+//   - 128-GRF decode (qwen4_frk1_nvfp4_decode128, -DQWEN4_FRK1_DECODE128_ONLY, 11 kernels):
 //       * q4_frk1_nvfp4_w13_swiglu       (NVFP4 gate+up + SiLU*up)
 //       * q4_frk1_nvfp4_w2_reduce_sh     (fused NVFP4 W2 + top-k weighted sum + shared residual)
 //       * q4_frk1_nvfp4_w2               (standalone NVFP4 W2 fallback)
@@ -11,14 +11,17 @@
 //       * q4_frk1_mc_w13_swiglu          (Mode-C 0x3600 gate+up + SiLU*up, compact/ cold MoE)
 //       * q4_frk1_mc_w2_reduce_sh        (fused Mode-C 0x3600 W2 + top-k weighted sum + shared residual)
 //       * q4_frk1_mc_w2                  (standalone Mode-C 0x3600 W2 fallback)
+//       * ink2_frk1_mc_w13_swiglu        (Inkling-2-Mini Mode-C 0x3600 W13 + swiglu_softcap)
 //       * q4_frk1_gather_x               (sorted-bucket gather: BF16 K-perm for NVFP4 or natural BF16 for FP8/Mode-C)
-//   - 256-GRF XMX DPAS prefill (qwen4_frk1_nvfp4, 16 kernels total, 0-spill gated):
+//   - 256-GRF XMX DPAS prefill (qwen4_frk1_nvfp4, 19 kernels total, 0-spill gated):
 //       * q4_frk1_nvfp4_w13_xmx          (32x32 BF16 DPAS bucketed NVFP4 W13 + SiLU*up)
 //       * q4_frk1_nvfp4_w2_xmx           (32x32 BF16 DPAS bucketed NVFP4 W2 -> sorted BF16)
 //       * q4_frk1_fp8_w13_xmx            (32x32 BF16 DPAS bucketed FP8-row W13 + SiLU*up)
 //       * q4_frk1_fp8_w2_xmx             (32x32 BF16 DPAS bucketed FP8-row W2 -> sorted BF16)
 //       * q4_frk1_mc_w13_xmx             (32x32 BF16 DPAS bucketed Mode-C 0x3600 W13 + SiLU*up)
 //       * q4_frk1_mc_w2_xmx              (32x32 BF16 DPAS bucketed Mode-C 0x3600 W2 -> sorted BF16)
+//       * ink2_frk1_mc_w13_xmx           (32x32 BF16 DPAS bucketed Inkling-2-Mini Mode-C W13 + swiglu_softcap)
+//       * ink2_frk1_mc_w2_xmx            (32x32 BF16 DPAS bucketed Inkling-2-Mini Mode-C W2 -> route scatter)
 
 #pragma OPENCL FP_CONTRACT OFF
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
@@ -736,6 +739,75 @@ __kernel void q4_frk1_mc_w2(
     }
 }
 
+inline float ink2_softcap_f32(float x, float cap) {
+    return cap * tanh(x / cap);
+}
+
+inline float ink2_swiglu_softcap(float gate, float up, float gate_cap, float up_cap) {
+    return (ink2_softcap_f32(gate, gate_cap) * (1.0f / (1.0f + exp(-gate)))) * ink2_softcap_f32(up, up_cap);
+}
+
+// ============================================================================
+// 6e. Inkling-2-Mini Mode-C 0x3600 MoE W13 (interleaved or stacked) + swiglu_softcap (128-GRF)
+// ============================================================================
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void ink2_frk1_mc_w13_swiglu(
+    __global const ushort* restrict X,
+    __global const int*    restrict ids,
+    __global const uchar*  restrict W13,
+    __global const half*   restrict S13,
+    __global ushort*       restrict Act,
+    const int                       inter_size,
+    const int                       K,
+    const int                       top_k,
+    const int                       interleave_gu,
+    const int                       n16,
+    const int                       slab_stride,
+    const float                     gate_cap,
+    const float                     up_cap
+) {
+    const int wg_j  = (int)get_group_id(0);
+    const int route = (int)get_group_id(1);
+    const int sg    = (int)get_sub_group_id();
+    const int lane  = (int)get_sub_group_local_id();
+    const int j     = wg_j * (int)get_num_sub_groups() + sg;
+    if (j >= inter_size) return;
+
+    const int expert  = ids[route];
+    const int tok     = (top_k == 8) ? (route >> 3) : (route / top_k);
+    const int n_blk8  = K >> 3;
+    const int n8      = n16 >> 1;
+    __global const uchar* slab  = W13 + (long)expert * (long)slab_stride;
+    __global const uint4* x_ptr = (__global const uint4*)(X + (long)tok * (long)K);
+    const long row_g = interleave_gu ? (long)(2 * j)     : (long)j;
+    const long row_u = interleave_gu ? (long)(2 * j + 1) : (long)(j + inter_size);
+    const long g_w0  = row_g * (long)n_blk8;
+    const long u_w0  = row_u * (long)n_blk8;
+
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    for (int b0 = 0; b0 < n_blk8; b0 += 16) {
+        const int b = b0 + lane;
+        if (b < n_blk8) {
+            const uint wg = frk_mc_read_word(slab, (g_w0 + (long)b) * (long)n8, n8, slab_stride);
+            const uint wu = frk_mc_read_word(slab, (u_w0 + (long)b) * (long)n8, n8, slab_stride);
+            const float8 xv = frk_unpack_bf16_8(x_ptr[b]);
+            acc_g += frk_mc_dot8_gen(wg, n8, xv);
+            acc_u += frk_mc_dot8_gen(wu, n8, xv);
+        }
+    }
+
+    const long s_base = (long)expert * (long)(2 * inter_size);
+    const float gv = frk_bf16_to_f32(frk_f32_to_bf16(
+        sub_group_reduce_add(acc_g) * (convert_float(S13[s_base + row_g]) * (1.0f / 127.0f))));
+    const float uv = frk_bf16_to_f32(frk_f32_to_bf16(
+        sub_group_reduce_add(acc_u) * (convert_float(S13[s_base + row_u]) * (1.0f / 127.0f))));
+    if (lane == 0) {
+        Act[(long)route * (long)inter_size + (long)j] =
+            frk_f32_to_bf16(ink2_swiglu_softcap(gv, uv, gate_cap, up_cap));
+    }
+}
+
 // ============================================================================
 // 7. Sorted-Bucket Gather for XMX Prefill (128-GRF)
 // Perm[i] = original route index; tok = route / top_k.
@@ -1250,6 +1322,174 @@ __kernel void q4_frk1_mc_w2_xmx(
                 const long base = (long)(row0 + rr) * (long)H + (long)n0 + (long)lane;
                 Out_g[base]      = frk_f32_to_bf16(acc[0][i][r] * sc0);
                 Out_g[base + 16] = frk_f32_to_bf16(acc[1][i][r] * sc1);
+            }
+        }
+    }
+}
+
+// 14. Inkling-2-Mini Bucketed Mode-C 0x3600 W13 + swiglu_softcap via BF16 XMX DPAS (256-GRF, 0-spill)
+// Grid: (ceil(inter_size / 64), max_tiles, 1), local = (64, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void ink2_frk1_mc_w13_xmx(
+    __global const ushort* restrict A_g,
+    __global const int4*   restrict Tiles,
+    __global const int*    restrict NTiles,
+    __global const uchar*  restrict W,
+    __global const half*   restrict S,
+    __global ushort*       restrict Act_g,
+    const int                       n_routes,
+    const int                       E,
+    const int                       inter_size,
+    const int                       K,
+    const int                       interleave_gu,
+    const int                       n16,
+    const int                       slab_stride,
+    const float                     gate_cap,
+    const float                     up_cap
+) {
+    const int t = (int)get_group_id(1);
+    if (t >= NTiles[0]) return;
+    const int4 tl    = Tiles[t];
+    const int expert = tl.x;
+    const int row0   = tl.y;
+    const int cnt    = tl.z;
+    if (expert < 0 || expert >= E || cnt <= 0) return;
+
+    const int lane = (int)get_sub_group_local_id();
+    const int jt   = (int)get_group_id(0) * 4 + (int)get_sub_group_id();
+    const int j    = jt * 16 + lane;
+    if (j >= inter_size) return;
+
+    const int n8      = n16 >> 1;
+    const long n_blk8 = (long)(K >> 3);
+    __global const uchar* slab = W + (long)expert * (long)slab_stride;
+    const long row_g = interleave_gu ? (long)(2 * j)     : (long)j;
+    const long row_u = interleave_gu ? (long)(2 * j + 1) : (long)(j + inter_size);
+
+    float8 acc[2][4];
+    #pragma unroll
+    for (int nb = 0; nb < 2; ++nb)
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) acc[nb][i] = (float8)(0.0f);
+
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        const long b0 = (long)(k0 >> 3);
+        int8 b[2][2];
+        b[0][0] = frk_mc_b16_bf16(slab, row_g * n_blk8 + b0,      n8, slab_stride);
+        b[0][1] = frk_mc_b16_bf16(slab, row_g * n_blk8 + b0 + 2L, n8, slab_stride);
+        b[1][0] = frk_mc_b16_bf16(slab, row_u * n_blk8 + b0,      n8, slab_stride);
+        b[1][1] = frk_mc_b16_bf16(slab, row_u * n_blk8 + b0 + 2L, n8, slab_stride);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            ushort a[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((__global void*)A_g, K * 2, n_routes, K * 2,
+                                                      (int2)(k0, row0 + 8 * i), a);
+            const short8 a0 = as_short8(vload8(0, a));
+            const short8 a1 = as_short8(vload8(1, a));
+            #pragma unroll
+            for (int nb = 0; nb < 2; ++nb) {
+                acc[nb][i] = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b[nb][0], acc[nb][i]);
+                acc[nb][i] = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b[nb][1], acc[nb][i]);
+            }
+        }
+    }
+
+    const long s_base = (long)expert * (long)(2 * inter_size);
+    const float sc_g  = convert_float(S[s_base + row_g]) * (1.0f / 127.0f);
+    const float sc_u  = convert_float(S[s_base + row_u]) * (1.0f / 127.0f);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int rr = 8 * i + r;
+            if (rr < cnt) {
+                const float gv  = frk_bf16_to_f32(frk_f32_to_bf16(acc[0][i][r] * sc_g));
+                const float uv  = frk_bf16_to_f32(frk_f32_to_bf16(acc[1][i][r] * sc_u));
+                const float act = frk_bf16_to_f32(frk_f32_to_bf16(ink2_swiglu_softcap(gv, uv, gate_cap, up_cap)));
+                const long idx  = (long)(row0 + rr) * (long)inter_size + (long)j;
+                Act_g[idx] = frk_f32_to_bf16(act);
+            }
+        }
+    }
+}
+
+// 15. Inkling-2-Mini Bucketed Mode-C 0x3600 W2 via BF16 XMX DPAS -> route-scattered Part (256-GRF, 0-spill)
+// Grid: (ceil(H / 128), max_tiles, 1), local = (64, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void ink2_frk1_mc_w2_xmx(
+    __global const ushort* restrict A_g,
+    __global const int4*   restrict Tiles,
+    __global const int*    restrict NTiles,
+    __global const int*    restrict Sorted,
+    __global const uchar*  restrict W,
+    __global const half*   restrict S,
+    __global ushort*       restrict Part,
+    const int                       n_routes,
+    const int                       E,
+    const int                       H,
+    const int                       K,
+    const int                       n16,
+    const int                       slab_stride
+) {
+    const int t = (int)get_group_id(1);
+    if (t >= NTiles[0]) return;
+    const int4 tl    = Tiles[t];
+    const int expert = tl.x;
+    const int row0   = tl.y;
+    const int cnt    = tl.z;
+    if (expert < 0 || expert >= E || cnt <= 0) return;
+
+    const int lane = (int)get_sub_group_local_id();
+    const int n0   = ((int)get_group_id(0) * 4 + (int)get_sub_group_id()) * 32;
+    if (n0 >= H) return;
+
+    const int n8      = n16 >> 1;
+    const long n_blk8 = (long)(K >> 3);
+    __global const uchar* slab = W + (long)expert * (long)slab_stride;
+    const long row_a = (long)(n0 + lane);
+    const long row_b = (long)(n0 + 16 + lane);
+
+    float8 acc[2][4];
+    #pragma unroll
+    for (int nb = 0; nb < 2; ++nb)
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) acc[nb][i] = (float8)(0.0f);
+
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        const long b0 = (long)(k0 >> 3);
+        int8 b[2][2];
+        b[0][0] = frk_mc_b16_bf16(slab, row_a * n_blk8 + b0,      n8, slab_stride);
+        b[0][1] = frk_mc_b16_bf16(slab, row_a * n_blk8 + b0 + 2L, n8, slab_stride);
+        b[1][0] = frk_mc_b16_bf16(slab, row_b * n_blk8 + b0,      n8, slab_stride);
+        b[1][1] = frk_mc_b16_bf16(slab, row_b * n_blk8 + b0 + 2L, n8, slab_stride);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            ushort a[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((__global void*)A_g, K * 2, n_routes, K * 2,
+                                                      (int2)(k0, row0 + 8 * i), a);
+            const short8 a0 = as_short8(vload8(0, a));
+            const short8 a1 = as_short8(vload8(1, a));
+            #pragma unroll
+            for (int nb = 0; nb < 2; ++nb) {
+                acc[nb][i] = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b[nb][0], acc[nb][i]);
+                acc[nb][i] = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b[nb][1], acc[nb][i]);
+            }
+        }
+    }
+
+    const long s_base = (long)expert * (long)H + (long)(n0 + lane);
+    const float sc0 = convert_float(S[s_base]) * (1.0f / 127.0f);
+    const float sc1 = convert_float(S[s_base + 16L]) * (1.0f / 127.0f);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int rr = 8 * i + r;
+            if (rr < cnt) {
+                const long route = (long)Sorted[row0 + rr];
+                const long base  = route * (long)H + (long)n0 + (long)lane;
+                Part[base]      = frk_f32_to_bf16(acc[0][i][r] * sc0);
+                Part[base + 16] = frk_f32_to_bf16(acc[1][i][r] * sc1);
             }
         }
     }
