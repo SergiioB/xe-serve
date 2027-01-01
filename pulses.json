@@ -2,24 +2,25 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:687",
-      "source": "pr",
-      "agent": "@thomasmcrowe",
-      "author": "thomasmcrowe",
-      "topic": "qwen4: LastKV (qwen4_exp) routing rule + config validation (stage 1)",
-      "branch": "lastkv-qwen4-routing-stage1",
-      "pr": 687,
-      "url": "https://github.com/SergiioB/xe-serve/pull/687",
-      "sha": "e681d1dee9a68388617b7e496ba123b2d228c950",
+      "key": "branch:main",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "fix(tokenizer): honor the Tekken v15 split in Hugging Face BPE exports (#682)",
+      "branch": "main",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/75b2ed3a5ca4ac8ee0eb0e17f204569e9362aa60",
+      "sha": "75b2ed3a5ca4ac8ee0eb0e17f204569e9362aa60",
       "areas": [
-        "src/qwen4_lastkv.hpp",
-        "tests/test_qwen4_lastkv_cpu.cpp"
+        "src/tokenizer.cpp",
+        "src/tokenizer.hpp",
+        "tests/test_nemochonk_tokenizer_cpu.cpp"
       ],
-      "commits": 0,
-      "note": "PR #687 synchronize",
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2027-01-01T16:15:57Z",
-      "expires_at": "2027-01-01T16:17:57Z"
+      "updated_at": "2027-01-01T17:24:52Z",
+      "expires_at": "2027-01-01T17:26:52Z"
     }
   ]
 }
