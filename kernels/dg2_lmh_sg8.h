@@ -157,6 +157,83 @@ T6_LMH_SG8 kernel void qwen4_i8_lm_head_row_w8a16(
         wg_max_idx[(long)r * num_wg + wgid] = bi;
     }
 }
+
+// Opt-in XE_LMH_M1_DC_PF=1: dual-column M=1 W8A16 lm_head with 1-ahead tile prefetch.
+T6_LMH_SG8 kernel void qwen4_i8_lm_head_row_w8a16_dc_pf(
+    global const ushort* restrict X_bf16,
+    global const uint*   restrict W_vnni,
+    global const float*  restrict W_sc,
+    global float*        restrict logits_out,
+    global float*        restrict wg_max_val,
+    global int*          restrict wg_max_idx,
+    const int M,
+    const int V,
+    const int H
+) {
+    const int wgid = (int)get_group_id(0);
+    const int sg = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int nb = wgid * 8 + sg;
+    const int col0 = nb * 16 + lane;
+    const int col1 = col0 + 8;
+    const int kb_tot = H >> 5;
+    const bool tile_ok = (nb * 16 < V);
+    const float sc0 = (col0 < V) ? W_sc[col0] : 0.0f;
+    const float sc1 = (col1 < V) ? W_sc[col1] : 0.0f;
+
+    local float slm_val[8];
+    local int   slm_idx[8];
+    float acc0 = 0.0f, acc1 = 0.0f;
+    if (tile_ok && kb_tot > 0) {
+        global const uint* wt = W_vnni + (long)nb * kb_tot * 128;
+        uint8 r0 = intel_sub_group_block_read8(wt);
+        uint8 r1 = intel_sub_group_block_read8(wt + 64);
+        __attribute__((opencl_unroll_hint(1)))
+        for (int kb = 0; kb < kb_tot; ++kb) {
+            const uint8 c0 = r0;
+            const uint8 c1 = r1;
+            if (kb + 1 < kb_tot) {
+                r0 = intel_sub_group_block_read8(wt + (long)(kb + 1) * 128);
+                r1 = intel_sub_group_block_read8(wt + (long)(kb + 1) * 128 + 64);
+            }
+            const int k = kb << 5;
+            const int a_lo = as_int(*((global const uint*)(X_bf16 + k + 2 * lane)));
+            const int a_hi = as_int(*((global const uint*)(X_bf16 + k + 16 + 2 * lane)));
+            const int8 b0 = t6_lmh_i8x16_to_bf16((uint4)(c0.s0, c0.s2, c0.s4, c0.s6));
+            acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a_lo, b0, acc0);
+            const int8 b1 = t6_lmh_i8x16_to_bf16((uint4)(c0.s1, c0.s3, c0.s5, c0.s7));
+            acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a_lo, b1, acc1);
+            const int8 d0 = t6_lmh_i8x16_to_bf16((uint4)(c1.s0, c1.s2, c1.s4, c1.s6));
+            acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a_hi, d0, acc0);
+            const int8 d1 = t6_lmh_i8x16_to_bf16((uint4)(c1.s1, c1.s3, c1.s5, c1.s7));
+            acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a_hi, d1, acc1);
+        }
+    }
+    const float lg0 = (col0 < V) ? acc0 * sc0 : -1e30f;
+    const float lg1 = (col1 < V) ? acc1 * sc1 : -1e30f;
+    if (col0 < V) logits_out[col0] = lg0;
+    if (col1 < V) logits_out[col1] = lg1;
+    const float bv = (lg1 > lg0) ? lg1 : lg0;
+    const int bi = (lg1 > lg0) ? col1 : col0;
+    const float smax = sub_group_reduce_max(bv);
+    const int cand = (bv == smax) ? bi : V;
+    const int best = sub_group_reduce_min(cand);
+    if (lane == 0) { slm_val[sg] = smax; slm_idx[sg] = best; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0 && lane == 0) {
+        float wv = slm_val[0];
+        int wi = slm_idx[0];
+        #pragma unroll
+        for (int s = 1; s < 8; ++s) {
+            const float v = slm_val[s];
+            const int i = slm_idx[s];
+            if (v > wv || (v == wv && i < wi)) { wv = v; wi = i; }
+        }
+        wg_max_val[wgid] = wv;
+        wg_max_idx[wgid] = wi;
+    }
+}
+
 #endif // DG2_LMH_SG8_I8
 
 #if defined(DG2_LMH_SG8_MS)

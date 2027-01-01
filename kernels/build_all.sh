@@ -192,7 +192,7 @@ TARGETS = [
          "qwen4_qsa_sparse_attn_stage1_i8_slab", "qwen4_qkv_gate_norm_rope_store_i8_v2_slab",
          "qwen4_moe_reduce", "qwen4_lm_head_i8_", "qwen4_tp_", "qwen4_ep_",
          "qwen4_topk64_", "qwen4_actq8_rows", "qwen4_i8_vnni_dpas_m8",
-         "qwen4_x4_bf16_dpas_", "qwen4_gdn_step_m8", "qwen4_gdn_conv_silu_m8", "qwen4_gdn_decode_core_m1",
+         "qwen4_x4_bf16_dpas_", "qwen4_silu_mul_bf16_par", "qwen4_gdn_step_m8", "qwen4_gdn_conv_silu_m8", "qwen4_gdn_decode_core_m1",
          "qwen4_gdn_core_m4", "qwen4_gdn_core_m8", "qwen4_ue_",
          "qwen4_bf16_pack_sg8", "qwen4_bf16_gemm_sg8_t32", "qwen4_bf16_gemm_sg8_t64",
          "qwen4_bf16_gemm_sg8_t8", "qwen4_bf16_gemm_sg8_m64n64", "qwen4_actq_i8_pack_sg8",
@@ -200,10 +200,14 @@ TARGETS = [
      )),
     # DG2-only SG8 native-DPAS kernels (QSA/GDN/W4A8 prompt GEMM + T7 XeBit3 row-set MoE),
     # isolated from qwen4_ops/hf_int4. 15 = 6 + 5 T7 row-set + 3 T13 (QSA hoisted-Q prefill,
-    # indexer K_pool pack, indexer packed score) + 1 T18 qwen4_qsa_indexer_score_exact_bf16.
+    # indexer K_pool pack, indexer packed score) + 1 T18 qwen4_qsa_indexer_score_exact_bf16;
+    # + 6 recovered 53df837c prefill kernels: qwen4_gdn_wy_prep_c64_slim,
+    # qwen4_gdn_wy_prep_c64_slim_fix, qwen4_gdn_wy_recur_c64_fix,
+    # qwen4_qsa_xmx_prefill_v2_i8_qh_bal, qwen4_qsa_xmx_prefill_v2_i8_qh_bal_ctx,
+    # qwen4_qsa_indexer_score_xmx_bf16_nb4_full.
     ("qwen4_dg2_sg8", "qwen4_dg2_sg8.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     15, True, None),
+     21, True, None),
     # Packed INT4 QSA KV cache (--kv-quant int4): XMX prefill + split-K verify from 256-GRF, store/decode from 128-GRF.
     ("qwen4_kv_int4", "qwen4_kv_int4.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
@@ -285,6 +289,7 @@ TARGETS = [
          "qwen4_hc_down_w8g32_dec_sk", "qwen4_hc_up_w8g32_dec_fast_sk",
          "qwen4_hc_down_w8g32_pre_s16", "qwen4_hc_down_w8g32_pre_n64", "qwen4_hc_up_w8g32_pre_v3",
          "qwen4_hc_down_w8g32_pre_m32n32_v2",
+         "qwen4_hc_down_w8g32_pre_m32n64_v2", "qwen4_hc_down_w8g32_pre_m64n64_fix",
      )),
     # Batched multi-slot pointer-table decode (kernels/qwen4_multislot.cl): one launch per step for all
     # concurrent slots. Pure 128-GRF decode kernels, so every kernel is on the all-kernel 0-spill gate.
@@ -465,17 +470,22 @@ DEV_EXPECTED_COUNTS = {
     # and the opt-in wide exact XeBit4 dense / BF16 GEMV kernels).
     # Under KERNEL_GATE_FREE_DEVS=acm_g10, shared-module counts are advisory so
     # new Battlemage kernels do not desync DG2; qwen4_dg2_sg8 stays strict below.
-    ("qwen4_ops", "acm_g10"): 197,
-    ("qwen4_ops_decode128", "acm_g10"): 197,
+    # + 3 recovered 53df837c kernels in dg2_sg8_ops.h: qwen4_silu_mul_bf16_par,
+    #   qwen4_hc_comb_norm_inj_m1_bf16, qwen4_qsa_topk512_select_fused.
+    ("qwen4_ops", "acm_g10"): 202,
+    ("qwen4_ops_decode128", "acm_g10"): 202,
     # T13/T15 DG2 W3A8 tile/pack variants (both GRF builds) + upstream v0.18 verify kernels
     # + 5 DG2 SG8 wide-batch exact XeBit3 MoE kernels (qwen4_moe_x3_{plan,plan_wide16_fast,gu,dn,reduce}*)
     # + upstream NemotronH nh_moe_relu2_had128_actq8 (both GRF builds).
-    ("qwen4_moe_kernels", "acm_g10"): 97,
-    ("qwen4_moe_kernels_decode128", "acm_g10"): 86,
+    # + 6 recovered 53df837c kernels: MoE GU r64 (256-GRF only), shared-A down ash,
+    #   and X3 block-load / fast-unpack gu+down (both GRF builds).
+    ("qwen4_moe_kernels", "acm_g10"): 104,
+    ("qwen4_moe_kernels_decode128", "acm_g10"): 92,
     # T13/T14 DG2 HC traffic kernels + upstream m16/m32_n160 kernels
     # + 2 DG2 SG8 wide exact W8G32 HC kernels (down/up m16_wide, XE_HC_WIDE_EXACT=1).
-    ("qwen4_i8_tiers", "acm_g10"): 59,
-    ("qwen4_i8_tiers_decode128", "acm_g10"): 46,
+    # + 1 recovered 53df837c M=1 dual-column prefetch lm_head (qwen4_i8_lm_head_row_w8a16_dc_pf).
+    ("qwen4_i8_tiers", "acm_g10"): 64,
+    ("qwen4_i8_tiers_decode128", "acm_g10"): 51,
 }
 
 import concurrent.futures

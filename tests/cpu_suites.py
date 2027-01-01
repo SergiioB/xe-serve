@@ -456,6 +456,8 @@ SUITES = [
     py("test_quantize_qwen4_xebit_cpu", "py-torch"),  # startup log line, expert chunk flags, chunk-size invariance
     py("test_xedraft_trainer_cpu", "py-torch"),  # tools/xedraft drafter, trainer and exporter
     py("test_quantize_o11y_flash_cpu", "py-torch"),
+    py("test_qwen4_recovered_perf_cpu"),  # recovered 53df837c DG2 prefill/decode opt-in gates
+
 ]
 
 # Suites that are in tests/ but are not run here, each with the reason. A reason that starts with KNOWN FAILING
