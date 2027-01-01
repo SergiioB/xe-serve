@@ -7872,9 +7872,6 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     layers_.resize(cfg_.num_layers);
     const int H = cfg_.hidden_size;
     Exl3LoadWorkerPool frk1_pool(exl3_threads);
-    const bool frk1_dense_bf16 = env_flag_on("XE_FRK1_DENSE_BF16");
-    const char* frk1_dense_env = env_str("XE_FRK1_DENSE_MODE");
-    const bool frk1_dense_had128 = !(frk1_dense_env != nullptr && std::string(frk1_dense_env) == "g128");
     auto load_linear_auto = [&](const std::vector<std::string>& prefixes, int expected_K, int expected_N) -> Q4Linear {
         if (is_frk1_model && (expected_K & 127) == 0 && (expected_N & 15) == 0 &&
             host_signs_by_k_.find(expected_K) != host_signs_by_k_.end()) {
