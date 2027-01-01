@@ -1,4 +1,30 @@
 {
   "schema": 1,
-  "pulses": []
+  "pulses": [
+    {
+      "key": "pr:686",
+      "source": "pr",
+      "agent": "@Danmoreng",
+      "author": "Danmoreng",
+      "topic": "fix(nemochonk): synchronize MTP before reusing a generated prefix",
+      "branch": "fix/nemochonk-mtp-prefix-sync",
+      "pr": 686,
+      "url": "https://github.com/SergiioB/xe-serve/pull/686",
+      "sha": "7bea1705523624b4f146c1bf7ae6431dc7e7e809",
+      "areas": [
+        "src/glm5_spec.hpp",
+        "src/nemochonk_model.cpp",
+        "src/nemochonk_model.hpp",
+        "src/nemochonk_slot_rows.hpp",
+        "tests/test_glm5_spec_cpu.cpp",
+        "tests/test_nemochonk_mtp_live.py",
+        "tests/test_nemochonk_slot_rows_cpu.cpp"
+      ],
+      "commits": 0,
+      "note": "PR #686 opened",
+      "ttl_seconds": 120,
+      "updated_at": "2027-01-01T10:59:05Z",
+      "expires_at": "2027-01-01T11:01:05Z"
+    }
+  ]
 }
