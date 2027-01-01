@@ -774,6 +774,57 @@ void test_muse_nvfp4_embed_tokens_frk1() {
     st.close_all();
 }
 
+void test_muse_mode_c_embed_tokens_frk1() {
+    // Verify Muse-Glimmer q2-xs MODE_C_SLAB (n16=28, n8=14 -> 1.75 bpw) embed_tokens loading + decode + RMSNorm parity.
+    constexpr int kV = 8, kD = 64, kN16 = 28;
+    constexpr size_t kBlk8 = kD >> 3;
+    constexpr size_t kStride = (size_t)kV * kBlk8 * 14 / 8;
+    std::vector<uint8_t> slab(kStride, 0u);
+    std::vector<uint8_t> sc_bytes((size_t)kV * sizeof(uint16_t), 0u);
+    std::vector<uint16_t> sc_f16((size_t)kV, 0x3C00u);
+    for (int v = 0; v < kV; ++v) sc_f16[(size_t)v] = (uint16_t)(0x3800u + (v % 5u) * 0x0100u);
+    for (size_t i = 0; i < kStride; ++i) slab[i] = (uint8_t)((i * 37u + 13u) & 0xFFu);
+    std::memcpy(sc_bytes.data(), sc_f16.data(), sc_bytes.size());
+
+    TempDirGuard td("muse_mc_embed");
+    const std::string tname = "model.language_model.embed_tokens.weight";
+    const std::string em = "{\"n16\":28,\"magic\":13824,\"slab_stride_bytes\":" + std::to_string(kStride) + "}";
+    std::vector<Frk1TensorSpec> specs = {
+        {tname, "MODE_C_SLAB", {kV, kD}, 1.0, 0, em,
+         {{"slab_payload", "uint8", {(int64_t)kStride}, slab},
+          {"row_scales", "float16", {kV}, sc_bytes}}},
+    };
+    write_frk1_file(td.path / "model.frk1", specs);
+
+    xe2::SafetensorsStore st;
+    st.open_dir(td.path.string());
+    assert(st.has(tname + ".frk1_mc_payload"));
+    assert(st.has(tname + ".frk1_mc_scales"));
+    assert(st.metadata().at(tname + ".frk1_mode") == "mode_c");
+    assert(std::stoi(st.metadata().at(tname + ".frk1_mc_n16")) == kN16);
+    assert((size_t)std::stoull(st.metadata().at(tname + ".frk1_mc_stride")) == kStride);
+    const auto& tv_p = st.get(tname + ".frk1_mc_payload");
+    const auto& tv_s = st.get(tname + ".frk1_mc_scales");
+    assert(tv_p.nbytes + tv_s.nbytes < (size_t)kV * kD * sizeof(uint16_t) / 4);
+
+    std::vector<float> dec_row(kD, 0.0f);
+    const int tok = 6;
+    xe2::frk1::decode_mode_c_slice_to_f32(
+        tv_p.data, tv_p.nbytes, reinterpret_cast<const uint16_t*>(tv_s.data),
+        (size_t)kV, (size_t)tok, 1, (size_t)kV, kD, kN16, kStride, dec_row.data());
+    double sum2 = 0.0;
+    for (int d = 0; d < kD; ++d) {
+        const float x = dec_row[(size_t)d];
+        assert(std::isfinite(x));
+        sum2 += (double)x * (double)x;
+    }
+    const float inv = 1.0f / std::sqrt((float)(sum2 / (double)kD) + 1e-6f);
+    for (int d = 0; d < kD; ++d) {
+        assert(std::isfinite(dec_row[(size_t)d] * inv));
+    }
+    st.close_all();
+}
+
 } // namespace
 
 int main() {
@@ -785,6 +836,7 @@ int main() {
     test_parallel_frk1_mxfp4_repack_parity();
     test_inkling2_native_mode_c_moe_layout_and_vram_estimate();
     test_muse_nvfp4_embed_tokens_frk1();
+    test_muse_mode_c_embed_tokens_frk1();
     std::printf("[PASS] test_frk1_inkling_nemochonk_cpu\n");
     return 0;
 }

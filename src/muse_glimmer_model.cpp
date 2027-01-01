@@ -2052,6 +2052,7 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_frk1_mc_gemv_2r_bf16 = nullptr;
     ze_kernel_handle_t k_frk1_mc_strip_dequant_bf16 = nullptr;
     ze_kernel_handle_t k_frk1_nvfp4_embed_bf16 = nullptr;
+    ze_kernel_handle_t k_frk1_mode_c_embed_bf16 = nullptr;
     void* d_frk1_comp_h = nullptr;
     size_t frk1_comp_h_bytes = 0;
     int frk1_max_comp_rank = 0;
@@ -2746,6 +2747,7 @@ struct MuseGlimmerModel::Impl {
         k_frk1_mc_gemv_2r_bf16          = rt->get_kernel(mod_frk1_128, "mg_frk1_mc_gemv_2r_bf16");
         k_frk1_mc_strip_dequant_bf16    = rt->get_kernel(mod_frk1_128, "mg_frk1_mc_strip_dequant_bf16");
         k_frk1_nvfp4_embed_bf16         = rt->get_kernel(mod_frk1_128, "mg_frk1_nvfp4_embed_bf16");
+        k_frk1_mode_c_embed_bf16        = rt->get_kernel(mod_frk1_128, "mg_frk1_mode_c_embed_bf16");
         k_frk1_fp8_xmx_m16_bf16         = rt->get_kernel(mod_frk1_256, "mg_frk1_fp8_xmx_m16_bf16");
         k_frk1_nvfp4_xmx_m16_bf16       = rt->get_kernel(mod_frk1_256, "mg_frk1_nvfp4_xmx_m16_bf16");
     }
@@ -5422,6 +5424,11 @@ struct MuseGlimmerModel::Impl {
             rt->launch(k_frk1_nvfp4_embed_bf16, (uint32_t)M, 1, 1, 256, 1, 1,
                        embed_tokens.w_dev, embed_tokens.sc_dev, embed_tokens.sc2,
                        ids_dev, out_dev, M, D, an, cfg.rms_norm_eps);
+        } else if (embed_tokens.is_frk1_mc()) {
+            rt->launch(k_frk1_mode_c_embed_bf16, (uint32_t)M, 1, 1, 256, 1, 1,
+                       embed_tokens.w_dev, embed_tokens.sc_dev, ids_dev, out_dev,
+                       M, D, embed_tokens.mc_n16, embed_tokens.mc_slab_stride,
+                       an, cfg.rms_norm_eps);
         } else if (embed_tokens.fmt == MuseQuantFormat::BF16 && embed_tokens.frk1_kind == MuseFrk1Kind::None) {
             rt->launch(k_bf16_embed, (uint32_t)M, 1, 1, 256, 1, 1,
                        embed_tokens.w_dev, ids_dev, out_dev, M, D, an, cfg.rms_norm_eps);
@@ -5473,6 +5480,7 @@ struct MuseGlimmerModel::Impl {
         std::string pfx = "model.";
         if (st.has("model.language_model.embed_tokens.weight") ||
             st.has("model.language_model.embed_tokens.weight.frk1_w_packed") ||
+            st.has("model.language_model.embed_tokens.weight.frk1_mc_payload") ||
             st.has("model.language_model.embed_tokens.weight_packed") ||
             !find_muse_zipf_header_key(st, "model.language_model.embed_tokens").empty() ||
             XeFitqV4Linear::has_layer(st, "model.language_model.layers.0.self_attn.q_proj") ||
@@ -5576,8 +5584,9 @@ struct MuseGlimmerModel::Impl {
             embed_tokens = load_lin(pfx + "embed_tokens", cfg.vocab_size, D, 0, cfg.vocab_size, 0, D,
                                     XeFitqV4ShardAxis::None, /*transpose_q4_scales=*/false,
                                     /*host_resident=*/env_flag_on("XE_EMBED_HOST"));
-            if (embed_tokens.fmt == MuseQuantFormat::NVFP4 && embed_tokens.frk1_kind == MuseFrk1Kind::None &&
-                k_frk1_nvfp4_embed_bf16 == nullptr) {
+            if (((embed_tokens.fmt == MuseQuantFormat::NVFP4 && embed_tokens.frk1_kind == MuseFrk1Kind::None) &&
+                 k_frk1_nvfp4_embed_bf16 == nullptr) ||
+                (embed_tokens.is_frk1_mc() && k_frk1_mode_c_embed_bf16 == nullptr)) {
                 load_frk1_kernels();
             }
         }

@@ -2,7 +2,7 @@
 // Copyright 2026 xe-serve contributors
 // Native Intel Xe2 (bmg_g21 / bmg_g31) OpenCL kernels for Frank (FRK1) Muse Glimmer 1.5 (30B).
 // Branchless high-MBU Xe2 vector unpack (verified bit-exact on Battlemage bmg_g21 / bmg_g31):
-//   - 128-GRF decode & strip (muse_glimmer_frk1_decode128, -DMG_FRK1_DECODE128_ONLY, 12 kernels, 0-spill gated):
+//   - 128-GRF decode & strip (muse_glimmer_frk1_decode128, -DMG_FRK1_DECODE128_ONLY, 13 kernels, 0-spill gated):
 //       1. mg_frk1_nvfp4_gemv_2r_bf16       (2-row/SG 2-stage pipelined NVFP4 GEMV -> BF16)
 //       2. mg_frk1_fp8_gemv_2r_bf16         (2-row/SG 2-stage pipelined FP8-row GEMV -> BF16)
 //       3. mg_frk1_fp8_qkv_gemv_bf16        (1-launch fused FP8-row Q+K+V GEMV -> d_q, d_k, d_v at M=1)
@@ -15,9 +15,10 @@
 //      10. mg_frk1_mc_gemv_2r_bf16          (2-row/SG Mode-C 0x3600 dense 2D GEMV -> BF16 for compact/)
 //      11. mg_frk1_mc_strip_dequant_bf16    (L2-strip dequant-once Mode-C 0x3600 -> VNNI BF16 for dp_gemm_bf16)
 //      12. mg_frk1_nvfp4_embed_bf16         (Native FRK1 NVFP4 embed_tokens gather + optional RMSNorm -> BF16)
-//   - 256-GRF XMX DPAS (muse_glimmer_frk1, all 14 kernels, 0-spill gated):
-//      13. mg_frk1_fp8_xmx_m16_bf16         (Direct register-unpack M<=64 FP8-row BF16 XMX GEMM)
-//      14. mg_frk1_nvfp4_xmx_m16_bf16       (Direct register-unpack M<=64 NVFP4 BF16 XMX GEMM)
+//      13. mg_frk1_mode_c_embed_bf16        (Native FRK1 Mode-C 0x3600 embed_tokens gather + optional RMSNorm -> BF16)
+//   - 256-GRF XMX DPAS (muse_glimmer_frk1, all 15 kernels, 0-spill gated):
+//      14. mg_frk1_fp8_xmx_m16_bf16         (Direct register-unpack M<=64 FP8-row BF16 XMX GEMM)
+//      15. mg_frk1_nvfp4_xmx_m16_bf16       (Direct register-unpack M<=64 NVFP4 BF16 XMX GEMM)
 
 #pragma OPENCL FP_CONTRACT OFF
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
@@ -1288,6 +1289,72 @@ __kernel void mg_frk1_nvfp4_embed_bf16(
         const float8 hi   = convert_float8(xe2_e2m1_u32_to_h8(pw.y)) * eff_s;
         dv[2 * g]     = as_uint4(intel_convert_bfloat168_as_ushort8(lo));
         dv[2 * g + 1] = as_uint4(intel_convert_bfloat168_as_ushort8(hi));
+    }
+}
+
+// ============================================================================
+// 13. Native FRK1 Mode-C 0x3600 Embed Gather (+ Optional Weightless RMSNorm) -> BF16 (128-GRF, 0-spill)
+// Reads Mode-C packed slab [V, D/8 * n8 bits] + FP16 row_scales [V] -> BF16 [M, D].
+// Grid: (M, 1, 1), Local: (256, 1, 1)
+// ============================================================================
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void mg_frk1_mode_c_embed_bf16(
+    __global const uchar* restrict W,
+    __global const half*  restrict S,
+    __global const int*   restrict ids,
+    __global ushort*      restrict out,
+    const int M, const int D, const int n16, const int slab_stride,
+    const int apply_norm, const float eps
+) {
+    const int m = (int)get_group_id(0);
+    if (m >= M) return;
+    const int tid = (int)get_local_id(0);
+    const int id  = ids[m];
+    __global ushort* dst = out + (long)m * (long)D;
+
+    if (id < 0) {
+        for (int d = tid; d < D; d += 256) dst[d] = (ushort)0;
+        return;
+    }
+
+    const int n_blk8 = D >> 3;
+    const int n8     = n16 >> 1;
+    const long r_w0  = (long)id * (long)n_blk8;
+    const float sc   = convert_float(S[id]) * (1.0f / 127.0f);
+    __global uint4* dv = (__global uint4*)dst;
+
+    if (!apply_norm) {
+        for (int b = tid; b < n_blk8; b += 256) {
+            const uint w   = mgf_mc_read_word(W, (r_w0 + (long)b) * (long)n8, n8, slab_stride);
+            const float8 f = mgf_mc_unpack8_f32(w, n8) * sc;
+            dv[b] = as_uint4(intel_convert_bfloat168_as_ushort8(f));
+        }
+        return;
+    }
+
+    float sum2 = 0.0f;
+    for (int b = tid; b < n_blk8; b += 256) {
+        const uint w   = mgf_mc_read_word(W, (r_w0 + (long)b) * (long)n8, n8, slab_stride);
+        const float8 f = mgf_mc_unpack8_f32(w, n8) * sc;
+        sum2 += dot(f.lo, f.lo) + dot(f.hi, f.hi);
+    }
+
+    __local float sg_red[16];
+    const float sgs = sub_group_reduce_add(sum2);
+    if (get_sub_group_local_id() == 0) sg_red[get_sub_group_id()] = sgs;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (tid < 16) {
+        const float tot = sub_group_reduce_add(sg_red[tid]);
+        if (tid == 0) sg_red[0] = rsqrt(tot / (float)D + eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float sc_norm = sc * sg_red[0];
+
+    for (int b = tid; b < n_blk8; b += 256) {
+        const uint w   = mgf_mc_read_word(W, (r_w0 + (long)b) * (long)n8, n8, slab_stride);
+        const float8 f = mgf_mc_unpack8_f32(w, n8) * sc_norm;
+        dv[b] = as_uint4(intel_convert_bfloat168_as_ushort8(f));
     }
 }
 
