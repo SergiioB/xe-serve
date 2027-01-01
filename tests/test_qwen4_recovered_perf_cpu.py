@@ -58,8 +58,8 @@ for flag in flags:
           f"{flag} has fail-closed DG2 guard")
 check("Fail-closed: XE_HC_COMB_M1=1 requires W8A16 g32 HC at H=2048/hc_lowrank=256" in CPP,
       "HC_COMB_M1 geometry guard")
-check('mod_i8_tiers_, "qwen4_hc_down_w8g32_pre_m64n64_fix"' in CPP,
-      "HC_DOWN_PRE_M64 loads the 0-spill 256-GRF module")
+check('mod_i8_tiers128_, "qwen4_hc_down_w8g32_pre_m64n64_fix"' in CPP,
+      "HC_DOWN_PRE_M64 loads the 0-spill 128-GRF decode128 module")
 for frag in (
     "XE_QKV_SLAB_TRIG=1 requires XE_QKV_SLAB_PACKED=1",
     "XE_QKV_SLAB_TRIG4=1 requires XE_QKV_SLAB_PACKED=1",
@@ -224,6 +224,9 @@ for frag in (
     check(frag in OPS, f"recovered X4 macro/helper present: {frag}")
 check("local uint  X_slm[1024]" in HC and "local ushort A_slm[320]" in HC,
       "recovered HC xslm/nr SLM layouts present")
+check("#pragma unroll\n    for (int pass = 0; pass < 4; ++pass)" in HC and
+      "#pragma unroll 1\n    for (int pass = 0; pass < 4; ++pass)" not in HC,
+      "HC_DOWN_PRE_M64 four-pass reduction is fully unrolled (0-spill 128-GRF)")
 check("Fail-closed: XE_HC_TAIL_FUSE=1 requires DG2/acm_g10" in CPP,
       "tail fuse fail-closed DG2 guard")
 

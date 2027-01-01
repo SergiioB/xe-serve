@@ -2726,7 +2726,10 @@ HC_DG2_SG8 kernel void qwen4_hc_down_w8g32_pre_m64n64_fix(
     }
 
     local float* red = (local float*)slm_buf;
-    #pragma unroll 1
+    // Keep the four passes fully unrolled so g is compile-time and acc[] stays
+    // in registers (unroll 1 spills acc[] to private memory at 128 GRF and the
+    // 256-GRF build hangs on DG2).
+    #pragma unroll
     for (int pass = 0; pass < 4; ++pass) {
         const int rp = pass >> 1;
         const int np = pass & 1;

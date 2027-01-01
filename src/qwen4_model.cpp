@@ -7691,9 +7691,9 @@ void Qwen4Engine::load_i8_tier_kernels() {
     }
     if (hc_down_pre_m64_) {
         if (!t6_dg2_) {
-            throw std::runtime_error("Fail-closed: XE_HC_DOWN_PRE_M64=1 requires DG2/acm_g10 (qwen4_i8_tiers module)");
+            throw std::runtime_error("Fail-closed: XE_HC_DOWN_PRE_M64=1 requires DG2/acm_g10 (qwen4_i8_tiers_decode128 module)");
         }
-        k_hc_down_w8g32_pre_m64n64_fix_ = l0_.get_kernel(mod_i8_tiers_, "qwen4_hc_down_w8g32_pre_m64n64_fix");
+        k_hc_down_w8g32_pre_m64n64_fix_ = l0_.get_kernel(mod_i8_tiers128_, "qwen4_hc_down_w8g32_pre_m64n64_fix");
     }
     k_hc_down_w8g32_a8_pre_m32_n256_ = l0_.try_get_kernel(mod_i8_tiers_, "qwen4_hc_down_w8g32_a8_pre_m32_n256");
     k_hc_down_w8g32_a8_pre_m32_n320_ = l0_.try_get_kernel(mod_i8_tiers_, "qwen4_hc_down_w8g32_a8_pre_m32_n320");
