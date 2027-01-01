@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -90,7 +91,13 @@ public:
         }
     }
 
+    // Follows an open block without ever forcing it closed (see arm_eos_close).
+    static ThinkingBudget unlimited(const ReasoningBlock& block, int tool_call_id = -1) {
+        return ThinkingBudget(std::numeric_limits<int>::max(), true, block, tool_call_id);
+    }
+
     bool enabled() const { return phase_ != Phase::Disabled; }
+    bool limited() const { return enabled() && budget_ != std::numeric_limits<int>::max(); }
     Phase phase() const { return phase_; }
     int budget() const { return budget_; }
     int thinking_tokens() const { return thinking_tokens_; }
@@ -119,6 +126,19 @@ public:
         if (force_seq_.empty()) return close_id_;
         if (injected_once_ && force_idx_ == 0) return close_id_;
         return force_idx_ < force_seq_.size() ? force_seq_[force_idx_] : close_id_;
+    }
+
+    // XE_THINK_EOS_CLOSES: a stop token inside the open block becomes the close token, so the model goes on to write its
+    // answer instead of ending the turn with everything in the reasoning and nothing visible. Only for sessions that
+    // take all their tokens through settle() and apply_verify().
+    void arm_eos_close(const std::set<int>& eos_ids) { eos_ids_ = eos_ids; }
+    bool stops_inside(int tok) const { return phase_ == Phase::InThink && close_id_ >= 0 && eos_ids_.count(tok) > 0; }
+
+    // Counts a token selected outside step() and returns the token to emit: `tok`, or the close token (see above).
+    int settle(int tok) {
+        if (stops_inside(tok)) tok = close_id_;
+        on_token(tok);
+        return tok;
     }
 
     void on_token(int tok) {
@@ -188,13 +208,18 @@ public:
                 bonus = consume_forced();
                 return;
             }
+            if (stops_inside(draft_toks[d])) {
+                n_acc = d;
+                bonus = settle(draft_toks[d]);
+                return;
+            }
             on_token(draft_toks[d]);
         }
         if (must_force_close()) {
             bonus = consume_forced();
             return;
         }
-        on_token(bonus);
+        bonus = settle(bonus);
     }
 
 private:
@@ -230,6 +255,7 @@ private:
     std::vector<int> force_seq_;
     size_t force_idx_ = 0;
     bool injected_once_ = false;
+    std::set<int> eos_ids_; // empty = not armed
 };
 
 // The serve-path half of the rule for whether a request's budget can be honoured (request_thinking_budget in

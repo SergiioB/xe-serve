@@ -334,6 +334,8 @@ struct SessionIO {
     xe2::StructuredOutput* structured = nullptr;
     // This session's copy of the request's budget; null = no budget. Shared so a copied SessionIO counts once.
     std::shared_ptr<xe2::ThinkingBudget> thinking_budget;
+    // GenerateRequest::thinking_eos_close; null = off. Sessions that support it adopt it, the others ignore it.
+    std::shared_ptr<xe2::ThinkingBudget> thinking_eos_close;
     // Per-session repetition + wall-clock guard (RFC #167), shared across all 10 engines.
     std::shared_ptr<xe2::core::XeSessionGuard> guard;
     std::function<void()> on_generated_token;
@@ -377,6 +379,7 @@ static SessionIO make_server_io(const GenerateRequest& req, TokenCallback cb, Ge
     io.cache_read_tokens = req.cache_read_tokens;
     if (req.on_prompt_progress) io.prompt_progress = std::make_shared<xe2::PromptProgressReporter>(req.on_prompt_progress);
     if (req.thinking_budget.enabled()) io.thinking_budget = std::make_shared<xe2::ThinkingBudget>(req.thinking_budget);
+    if (req.thinking_eos_close.enabled()) io.thinking_eos_close = std::make_shared<xe2::ThinkingBudget>(req.thinking_eos_close);
     if (req.sampling.repetition_guard || req.sampling.max_generation_seconds > 0.0f) {
         io.guard = std::make_shared<xe2::core::XeSessionGuard>(
             xe2::core::XeSessionGuardConfig{req.sampling.repetition_guard, req.sampling.repetition_guard_window,
@@ -7265,6 +7268,12 @@ static int run_qwen4_session(EngineT& engine,
         pc_on ? prefix_cache : nullptr, n_prompt, cached_tokens, system_prefix_tokens, snapshot_fits);
     if (live_state) live_state->invalidate();
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
+    // Without MTP, --solospec and --suffix-draft have verify paths that a budget turns off: leave those alone.
+    if (io.thinking_eos_close && stop_on_eos && !io.structured && !sp.reports_logprobs() &&
+        (use_mtp_early || (solospec_k == 0 && suffix_k == 0))) {
+        if (!io.thinking_budget) io.thinking_budget = io.thinking_eos_close;
+        io.thinking_budget->arm_eos_close(eos_ids);
+    }
     const int vocab_size = engine.cfg_.vocab_size;
     const bool do_sample = (sp.needs_cpu_selection() || io.structured != nullptr);
     const bool use_gpu_topk = sp.uses_gpu_topk() && !io.structured;
@@ -7371,7 +7380,7 @@ static int run_qwen4_session(EngineT& engine,
                     } else {
                         first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
                     }
-                    if (io.thinking_budget) io.thinking_budget->on_token(first_tok);
+                    if (io.thinking_budget) first_tok = io.thinking_budget->settle(first_tok);
                 }
                 break;
             }
@@ -7486,7 +7495,7 @@ static int run_qwen4_session(EngineT& engine,
                 } else {
                     first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
                 }
-                if (io.thinking_budget) io.thinking_budget->on_token(first_tok);
+                if (io.thinking_budget) first_tok = io.thinking_budget->settle(first_tok);
             }
             if (eats64 != nullptr) eats64->set_last_target((uint32_t)first_tok);
             if (use_mtp) {
@@ -7535,7 +7544,7 @@ static int run_qwen4_session(EngineT& engine,
     }
     const bool sampled_suffix_off = xe2::env_flag_on("XE_NO_SAMPLED_SUFFIX");
     const bool allow_suffix = suffix_k > 0 && (!do_sample || !sampled_suffix_off) &&
-                              !io.structured && !io.thinking_budget && !sp.reports_logprobs();
+                              !io.structured && !(io.thinking_budget && io.thinking_budget->limited()) && !sp.reports_logprobs();
     std::optional<xe2::SuffixDrafter> mtp_suffix;
     if (allow_suffix && (use_mtp || !solospec)) {
         mtp_suffix.emplace(2, 5);
@@ -7957,7 +7966,7 @@ static int run_qwen4_session(EngineT& engine,
                             next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
                         }
                     }
-                    if (io.thinking_budget) io.thinking_budget->on_token(next_tok);
+                    if (io.thinking_budget) next_tok = io.thinking_budget->settle(next_tok);
                 }
                 if (live_state && live_state->valid) live_state->tokens.push_back(cur_tok);
                 last_accepted_toks = {next_tok};
@@ -8252,7 +8261,7 @@ static int run_qwen4_session(EngineT& engine,
                     }
                     if (!gpu_filtered) gpu_filter_plan.push_generated(next_tok);
                 }
-                if (io.thinking_budget) io.thinking_budget->on_token(next_tok);
+                if (io.thinking_budget) next_tok = io.thinking_budget->settle(next_tok);
             }
             if (eats64 != nullptr) eats64->set_last_target((uint32_t)next_tok);
             if (solospec) {

@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "http_server.hpp"
+#include "env_num.hpp"
 #include "model_residency.hpp"
 #include "thinking_budget.hpp"
 #include "qwen4_vision.hpp"
@@ -3004,6 +3005,11 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
     }
     if (!request_thinking_budget(tok, cfg.model_family, prompt_reasoning, req_think_budget, cfg.thinking_budget_enforced,
                                  greq.thinking_budget, e.message, greq.thinking_tool_call_id, req_think_budget_msg)) return false;
+    // Qwen4 sometimes writes the whole answer inside the reasoning block and stops there (seen with "Only code" prompts).
+    if (cfg.model_family.rfind("qwen4_moe", 0) == 0 && prompt_reasoning == PromptReasoning::Open && greq.thinking_close_id >= 0 &&
+        xe2::env_flag_on("XE_THINK_EOS_CLOSES")) {
+        greq.thinking_eos_close = xe2::ThinkingBudget::unlimited(tok.reasoning_block(cfg.model_family), greq.thinking_tool_call_id);
+    }
     if (vocab_cache) {
         const bool starts_in_thinking = prompt_reasoning == PromptReasoning::Open;
         try {

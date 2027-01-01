@@ -72,6 +72,9 @@ struct GenerateRequest {
     // Opt-in hard token budget for reasoning blocks (RFC #24), in its starting state; Disabled = uncapped.
     // Built by request_thinking_budget. Each session works on its own copy.
     xe2::ThinkingBudget thinking_budget;
+    // XE_THINK_EOS_CLOSES: an unlimited budget for sessions that turn a stop inside the open block into its close
+    // token; Disabled = off. Separate from thinking_budget, so sessions without support are unaffected.
+    xe2::ThinkingBudget thinking_eos_close;
     int thinking_close_id = -1;
     // Tool requests on <think> families: the <tool_call> token, which also ends a reasoning block; -1 = none.
     int thinking_tool_call_id = -1;

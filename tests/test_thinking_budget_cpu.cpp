@@ -320,6 +320,45 @@ int main() {
             check(sampler.sample_one(next, 5, p) == 1, "discarded forced row never enters penalty history");
         }
 
+        // XE_THINK_EOS_CLOSES: a stop token inside the open block becomes the close token
+        {
+            constexpr int STOP = 900;
+            using TB = xe2::ThinkingBudget;
+            xe2::ReasoningBlock block;
+            block.close_id = CLOSE;
+            auto armed = [&](TB b) { b.arm_eos_close({STOP}); return b; };
+            TB b = armed(TB::unlimited(block));
+            check(b.enabled() && !b.limited() && TB(8, true, -1, CLOSE).limited() && !TB().limited(), "eos-close: unlimited is not a limit");
+            check(b.settle(5) == 5 && b.settle(STOP) == CLOSE, "eos-close: a stop inside the block becomes CLOSE");
+            check(b.phase() == TB::Phase::Closed && b.settle(STOP) == STOP, "eos-close: a stop after the block still ends the turn");
+            check(!b.must_force_close(), "eos-close: the unlimited budget never forces");
+            b = TB::unlimited(block);
+            check(b.settle(STOP) == STOP, "eos-close: off in sessions that do not arm it");
+            b = armed(TB::unlimited(block, /*tool_call_id=*/901));
+            check(b.settle(901) == 901 && b.settle(STOP) == STOP, "eos-close: a stop after a tool call still ends the turn");
+            {
+                b = armed(TB::unlimited(block));
+                const int d[] = {5, STOP, 7}; int n = 3, bonus = 8;
+                b.apply_verify(d, n, bonus);
+                check(n == 1 && bonus == CLOSE && b.phase() == TB::Phase::Closed, "eos-close: an accepted draft stop is cut and replaced");
+            }
+            {
+                b = armed(TB::unlimited(block));
+                const int d[] = {5, 6}; int n = 2, bonus = STOP;
+                b.apply_verify(d, n, bonus);
+                check(n == 2 && bonus == CLOSE, "eos-close: a stop as the bonus token is replaced");
+            }
+            {
+                b = armed(TB::unlimited(block));
+                const int d[] = {CLOSE, 6}; int n = 2, bonus = STOP;
+                b.apply_verify(d, n, bonus);
+                check(n == 2 && bonus == STOP, "eos-close: a stop after a drafted CLOSE is kept");
+            }
+            b = armed(TB(2, true, -1, CLOSE));
+            b.settle(5);
+            check(b.settle(STOP) == CLOSE && !b.must_force_close(), "eos-close: works together with a real budget");
+        }
+
         // parse_thinking_budget_message validation
         {
             std::string msg, err;
