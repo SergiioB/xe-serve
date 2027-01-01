@@ -2,23 +2,34 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:main",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "fix(muse): launch mg_top64_s1_strided_f32 with required local=64 on BF16 lm_head XMX path (#680)",
-      "branch": "main",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/c80a33c5812d7738744bc55139fbf041340c74da",
-      "sha": "c80a33c5812d7738744bc55139fbf041340c74da",
+      "key": "pr:681",
+      "source": "pr",
+      "agent": "@riceharvest",
+      "author": "riceharvest",
+      "topic": "feat(quant): add native Frank (FRK1) support for Qwen4-35B-A3B and Muse-Glimmer-1.5-30B",
+      "branch": "feat/frk1-quant",
+      "pr": 681,
+      "url": "https://github.com/SergiioB/xe-serve/pull/681",
+      "sha": "79a18485fee1df21c510c0dfd7e248b2482ddeff",
       "areas": [
-        "src/muse_glimmer_model.cpp"
+        "kernels/build_all.sh",
+        "kernels/muse_glimmer_frk1.cl",
+        "kernels/qwen4_frk1_nvfp4.cl",
+        "src/frk1_codec.hpp",
+        "src/inkling2_model.cpp",
+        "src/inkling2_model.hpp",
+        "src/muse_glimmer_model.cpp",
+        "src/nemochonk_config.hpp",
+        "src/nemochonk_model.cpp",
+        "src/qwen4_frk1_ple.hpp",
+        "src/qwen4_model.cpp",
+        "src/qwen4_model.hpp"
       ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to main",
+      "commits": 0,
+      "note": "PR #681 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2027-01-01T09:15:48Z",
-      "expires_at": "2027-01-01T09:17:48Z"
+      "updated_at": "2027-01-01T10:43:45Z",
+      "expires_at": "2027-01-01T10:45:45Z"
     }
   ]
 }
