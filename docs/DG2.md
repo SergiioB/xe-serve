@@ -28,16 +28,25 @@ pinned system-base checkpoints); the strict suffix branch adds batched
 exact-row suffix ingestion, wide exact DG2 MoE/HC/dense/BF16 GEMV kernels,
 M=1 decode kernels (HC, router, indexer, lm_head, GDN, QSA) and fresh-prefill
 optimizations (MoE, dense, HC, QSA, GDN), plus future-aware slab eviction and
-shared engine-handoff caches. All are opt-in, default off, and fail closed;
-flags are listed in `docs/CLI-REFERENCE.md` on those branches.
+shared engine-handoff caches. Host-side batched-slab suffix opt-ins
+(`XE_SLAB_BATCH_FUTURE_EVICT`, `XE_SLAB_BATCH_EARLY_FIRST`,
+`XE_SLAB_BATCH_PRETOUCH`, `XE_SLAB_BATCH_HOST_FAST`,
+`XE_SLAB_BATCH_TILE_PIPELINE`) and `XE_MIRROR_BCS` keep strict default-off
+fail-closed parsing; the in-process handoff shares the pinned routed-expert
+MoE mirror, packed INT8 host artifacts, PLE/embed tables and dense raw weight
+cache across engine swaps, and `XE_MIRROR_BCS=1` uploads resident slab experts
+from the shared mirror over the Level-Zero copy engine. All are opt-in, default
+off, and fail closed; flags are listed in `docs/CLI-REFERENCE.md`.
 
 Merged module counts (`kernels/build_all.sh` `DEV_EXPECTED_COUNTS`, static
 `gcc -E` count on this tree): `acm_g10` `qwen4_ops` / `qwen4_ops_decode128`
-197, `qwen4_moe_kernels` / `qwen4_moe_kernels_decode128` 97 / 86,
-`qwen4_i8_tiers` / `qwen4_i8_tiers_decode128` 59 / 46. The Xe2 targets are
-unchanged: `bmg_g21` / `bmg_g31` `qwen4_ops` / `qwen4_ops_decode128` 174 /
-127, `qwen4_moe_kernels` / `qwen4_moe_kernels_decode128` 89 / 72,
-`qwen4_i8_tiers` / `qwen4_i8_tiers_decode128` 60 / 39.
+220 / 220, `qwen4_moe_kernels` / `qwen4_moe_kernels_decode128` 104 / 92,
+`qwen4_i8_tiers` / `qwen4_i8_tiers_decode128` 70 / 57, `qwen4_dg2_sg8` 22
+(the 53df837c opt-in kernel set plus this branch's baseline kernels). The Xe2
+targets (`bmg_g21` / `bmg_g31`) are unchanged: `qwen4_ops` 174,
+`qwen4_ops_decode128` 127, `qwen4_moe_kernels` 89,
+`qwen4_moe_kernels_decode128` 72, `qwen4_i8_tiers` 60,
+`qwen4_i8_tiers_decode128` 39.
 
 The standalone GPU oracle harnesses (`tests/Dockerfile.*` +
 `tests/dg2_*_oracle*`) are split into a companion oracle branch/PR so this core

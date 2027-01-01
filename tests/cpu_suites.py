@@ -457,6 +457,7 @@ SUITES = [
     py("test_xedraft_trainer_cpu", "py-torch"),  # tools/xedraft drafter, trainer and exporter
     py("test_quantize_o11y_flash_cpu", "py-torch"),
     py("test_qwen4_recovered_perf_cpu"),  # recovered 53df837c DG2 prefill/decode opt-in gates
+    py("test_qwen4_host_slab_opt_cpu"),  # recovered 53df837c host/slab/suffix/swap opt-in gates
 
 ]
 

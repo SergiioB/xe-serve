@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 xe-serve contributors
 
+#include <unordered_set>
 #include "addons.hpp"
 #include "agent_launcher.hpp"
 #include "auto_profile.hpp"
@@ -10563,6 +10564,10 @@ private:
     Config cfg_;
     std::unique_ptr<xe2::L0Runtime> l0_;
     std::unique_ptr<xe2::Qwen4Engine> engine_;
+    std::shared_ptr<xe2::Q4MoeSharedMirror> shared_moe_mirror_;
+    std::unordered_set<void*> shared_mirror_ptrs_;
+    std::shared_ptr<xe2::Q4SharedHostArtifacts> shared_host_artifacts_ =
+        std::make_shared<xe2::Q4SharedHostArtifacts>();
     bool slab_engine_ = false;
     std::unique_ptr<xe2::L0Runtime> vision_l0_;
     std::unique_ptr<xe2::Qwen4VisionEncoder> vision_enc_;
@@ -11617,25 +11622,53 @@ private:
     void destroy_engine() {
         engine_.reset();
         l0_.reset();
+        shared_moe_mirror_.reset();
+        shared_mirror_ptrs_.clear();
+        shared_host_artifacts_ = std::make_shared<xe2::Q4SharedHostArtifacts>();
         slab_engine_ = false;
         clear_active_vision();
         vram_bytes_.store(0, std::memory_order_relaxed);
     }
 
+    void capture_shared_mirror_from_engine() {
+        if (shared_moe_mirror_ || !engine_) return;
+        const auto& view = engine_->moe_shared_mirror_view();
+        if (view.empty()) return;
+        shared_moe_mirror_ = std::make_shared<xe2::Q4MoeSharedMirror>(view);
+        for (const auto& layer : shared_moe_mirror_->layers) {
+            for (const auto& t : layer) {
+                if (t.ptr) shared_mirror_ptrs_.insert(t.ptr);
+            }
+        }
+        std::fprintf(stderr,
+                     "[kv-slab] in-process handoff: captured pinned MoE host mirror for reuse (%.2f GiB, %zu pointers)\n",
+                     shared_moe_mirror_->total_bytes() / 1073741824.0, shared_mirror_ptrs_.size());
+    }
+
     void construct_engine(bool slab) {
-        engine_.reset();
-        l0_.reset();
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool had_engine = engine_ != nullptr;
+        capture_shared_mirror_from_engine();
+        if (engine_) engine_.reset();
         slab_engine_ = false;
         clear_active_vision();
         vram_bytes_.store(0, std::memory_order_relaxed);
-        const auto t0 = std::chrono::steady_clock::now();
-        l0_ = std::make_unique<xe2::L0Runtime>(cfg_.device_idx);
-        if (l0_->arch_tag_.empty() && !cfg_.force_spirv) {
-            throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS device is not a supported discrete Intel Arc target");
+        if (had_engine && l0_) {
+            l0_->reset_for_new_engine(shared_mirror_ptrs_);
+            l0_->force_spirv_ = cfg_.force_spirv;
+            device_name_ = l0_->device_name_;
+        } else {
+            l0_.reset();
+            l0_ = std::make_unique<xe2::L0Runtime>(cfg_.device_idx);
+            if (l0_->arch_tag_.empty() && !cfg_.force_spirv) {
+                throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS device is not a supported discrete Intel Arc target");
+            }
+            l0_->force_spirv_ = cfg_.force_spirv;
+            device_name_ = l0_->device_name_;
         }
-        l0_->force_spirv_ = cfg_.force_spirv;
-        device_name_ = l0_->device_name_;
         const std::string slab_val = slab ? std::to_string(cfg_.slab_tokens) : "0";
+        const bool had_host_artifacts = shared_host_artifacts_ && shared_host_artifacts_->total_bytes() > 0;
+        const size_t host_artifacts_before = shared_host_artifacts_ ? shared_host_artifacts_->packed_i8.size() : 0;
         xe2::MoeCacheOptions moe_cache = cfg_.moe_cache;
         // The vision transient reserve belongs to the baseline prefill engine only; the slab
         // all256 decode engine keeps the historical reserve so experts + graph replay stay unchanged.
@@ -11646,7 +11679,17 @@ private:
             engine_ = std::make_unique<xe2::Qwen4Engine>(
                 *l0_, cfg_.kernel_dir, cfg_.model_dir, cfg_.ngram_table_path, cfg_.max_seq, cfg_.chunk,
                 0, 1, nullptr, moe_cache, cfg_.kv_layout, 0, -1, cfg_.kv_unified, cfg_.kv_pool_bytes,
-                cfg_.req_decode_batch);
+                cfg_.req_decode_batch, 0, 1, nullptr, false, -1, 0, 0, shared_moe_mirror_.get(),
+                shared_host_artifacts_.get());
+        }
+        capture_shared_mirror_from_engine();
+        if (shared_host_artifacts_ && shared_host_artifacts_->total_bytes() > 0) {
+            std::fprintf(stderr,
+                         "[kv-slab] in-process handoff: %s packed INT8 host artifacts (%.2f GiB, %zu matrices%s)\n",
+                         had_host_artifacts ? "reused" : "cached",
+                         shared_host_artifacts_->total_bytes() / 1073741824.0,
+                         shared_host_artifacts_->packed_i8.size(),
+                         had_host_artifacts ? (", +" + std::to_string(shared_host_artifacts_->packed_i8.size() - host_artifacts_before) + " new").c_str() : "");
         }
         if (cfg_.no_graph) engine_->use_graph_replay_ = false;
         if (vision_enc_ && vision_enc_->cfg_.out_hidden_size != engine_->cfg_.hidden_size) {
@@ -11669,13 +11712,11 @@ private:
 
     void ensure_baseline() {
         if (engine_ && !slab_engine_) return;
-        destroy_engine();
         construct_engine(false);
     }
 
     void ensure_slab() {
         if (engine_ && slab_engine_) return;
-        destroy_engine();
         construct_engine(true);
     }
 };
@@ -18278,6 +18319,32 @@ static int run_main(int argc, char** original_argv) {
     const bool slab_inprocess_handoff = xe2::env_flag_on("XE_KV_SLAB_INPROCESS");
     const bool slab_live_suffix = xe2::q4_slab_parse_live_suffix_env(xe2::env_str("XE_KV_SLAB_LIVE_SUFFIX"));
     const xe2::Q4SlabBatchSuffixEnv slab_batch_suffix_env = xe2::q4_slab_batch_suffix_env_from_env();
+    {
+        auto env_is_1 = [](const char* flag) {
+            const char* v = xe2::env_str(flag);
+            return v != nullptr && std::strcmp(v, "1") == 0;
+        };
+        if (env_is_1("XE_SLAB_BATCH_FUTURE_EVICT") && !slab_batch_suffix_env.enabled) {
+            throw std::runtime_error("Fail-closed: XE_SLAB_BATCH_FUTURE_EVICT requires XE_KV_SLAB_BATCH_SUFFIX=1");
+        }
+        if (env_is_1("XE_SLAB_BATCH_EARLY_FIRST") && !slab_batch_suffix_env.enabled) {
+            throw std::runtime_error("Fail-closed: XE_SLAB_BATCH_EARLY_FIRST requires XE_KV_SLAB_BATCH_SUFFIX=1");
+        }
+        if (env_is_1("XE_SLAB_BATCH_PRETOUCH") && !slab_batch_suffix_env.enabled) {
+            throw std::runtime_error("Fail-closed: XE_SLAB_BATCH_PRETOUCH requires XE_KV_SLAB_BATCH_SUFFIX=1");
+        }
+        if (env_is_1("XE_SLAB_BATCH_HOST_FAST") && !slab_batch_suffix_env.enabled) {
+            throw std::runtime_error("Fail-closed: XE_SLAB_BATCH_HOST_FAST requires XE_KV_SLAB_BATCH_SUFFIX=1");
+        }
+        if (env_is_1("XE_SLAB_BATCH_TILE_PIPELINE")) {
+            if (!slab_batch_suffix_env.enabled) {
+                throw std::runtime_error("Fail-closed: XE_SLAB_BATCH_TILE_PIPELINE requires XE_KV_SLAB_BATCH_SUFFIX=1");
+            }
+            if (!env_is_1("XE_SLAB_BATCH_PREFETCH")) {
+                throw std::runtime_error("Fail-closed: XE_SLAB_BATCH_TILE_PIPELINE requires XE_SLAB_BATCH_PREFETCH=1");
+            }
+        }
+    }
     const char* slab_post_export_env = xe2::env_str("XE_KV_SLAB_POST_SNAPSHOT_EXPORT");
     const std::string slab_post_export_path = slab_post_export_env ? slab_post_export_env : "";
     const bool slab_post_export = !slab_post_export_path.empty();

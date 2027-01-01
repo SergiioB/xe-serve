@@ -141,6 +141,17 @@ struct Q4SlabLayerState {
     std::vector<int32_t> free_slots;
     int tail_slot = -1;
     int tail_group = -1;
+    // Optional batch-suffix future-aware (Belady) eviction buckets: higher bucket = farther
+    // next tile use; the last bucket is "never used again". Only resident, unprotected slots
+    // are linked; unlinked slots fall back to LRU.
+    bool priority_mode = false;
+    int priority_buckets = 0;
+    std::vector<int32_t> bucket_prev;
+    std::vector<int32_t> bucket_next;
+    std::vector<int32_t> slot_bucket;
+    std::vector<int32_t> bucket_head;
+    std::vector<int32_t> bucket_tail;
+    std::vector<int32_t> group_bucket;
 };
 
 class Q4SlabBlockCache {
@@ -169,6 +180,8 @@ public:
             for (int s = num_slots - 1; s >= 0; --s) st.free_slots.push_back(s);
             st.tail_slot = -1;
             st.tail_group = -1;
+            st.priority_mode = false;
+            st.priority_buckets = 0;
         }
     }
 
@@ -191,6 +204,14 @@ public:
         for (int s = num_slots_ - 1; s >= 0; --s) st.free_slots.push_back(s);
         st.tail_slot = -1;
         st.tail_group = -1;
+        st.priority_mode = false;
+        st.priority_buckets = 0;
+        st.bucket_prev.clear();
+        st.bucket_next.clear();
+        st.slot_bucket.clear();
+        st.bucket_head.clear();
+        st.bucket_tail.clear();
+        st.group_bucket.clear();
     }
 
     void reset_all() {
@@ -327,6 +348,56 @@ public:
         for (int slot : row_slots) {
             check_slot(slot);
             st.pinned[(size_t)slot] = 0;
+            if (st.priority_mode) bucket_link_if_evictable(st, slot);
+        }
+    }
+
+    // Future-aware batch-suffix eviction: bucket b holds resident evictable slots whose group
+    // next appears in tile b (bucket_count-1 = never again). alloc_slot evicts from the highest
+    // non-empty bucket. Slots stay on the regular LRU lists as well for fallback + hit tracking.
+    void begin_priority_eviction(int layer, int bucket_count, const std::vector<int32_t>& group_buckets) {
+        check_layer(layer);
+        if (bucket_count < 1 || (int)group_buckets.size() != num_groups_)
+            throw std::invalid_argument("Q4SlabBlockCache::begin_priority_eviction: bad arguments");
+        auto& st = layers_[(size_t)layer];
+        if (st.priority_mode) end_priority_eviction(layer);
+        st.priority_buckets = bucket_count;
+        st.bucket_prev.assign((size_t)num_slots_, -1);
+        st.bucket_next.assign((size_t)num_slots_, -1);
+        st.slot_bucket.assign((size_t)num_slots_, -1);
+        st.bucket_head.assign((size_t)bucket_count, -1);
+        st.bucket_tail.assign((size_t)bucket_count, -1);
+        st.group_bucket = group_buckets;
+        st.priority_mode = true;
+        for (int slot = 0; slot < num_slots_; ++slot) bucket_link_if_evictable(st, slot);
+    }
+
+    void end_priority_eviction(int layer) {
+        check_layer(layer);
+        auto& st = layers_[(size_t)layer];
+        st.priority_mode = false;
+        st.priority_buckets = 0;
+        st.bucket_prev.clear();
+        st.bucket_next.clear();
+        st.slot_bucket.clear();
+        st.bucket_head.clear();
+        st.bucket_tail.clear();
+        st.group_bucket.clear();
+    }
+
+    void update_group_bucket(int layer, int group, int bucket) {
+        check_layer(layer);
+        check_group(group);
+        auto& st = layers_[(size_t)layer];
+        if (!st.priority_mode) return;
+        if (bucket < 0 || bucket >= st.priority_buckets)
+            throw std::out_of_range("Q4SlabBlockCache::update_group_bucket: bucket out of range");
+        if (st.group_bucket[(size_t)group] == bucket) return;
+        st.group_bucket[(size_t)group] = bucket;
+        const int slot = st.group_slot[(size_t)group];
+        if (slot >= 0 && st.slot_bucket[(size_t)slot] >= 0) {
+            bucket_unlink(st, slot);
+            bucket_link_if_evictable(st, slot);
         }
     }
 
@@ -345,6 +416,7 @@ public:
             if (st.slot_group[(size_t)s] < 0 || st.pinned[(size_t)s]) continue;
             if (!st.temp_pinned[(size_t)s]) {
                 st.temp_pinned[(size_t)s] = 1;
+                if (st.priority_mode && st.slot_bucket[(size_t)s] >= 0) bucket_unlink(st, s);
                 ++extra;
             }
         }
@@ -360,6 +432,7 @@ public:
             if (s < 0) continue;
             check_slot(s);
             st.temp_pinned[(size_t)s] = 0;
+            if (st.priority_mode) bucket_link_if_evictable(st, s);
         }
     }
 
@@ -408,11 +481,25 @@ public:
         ++stats.tail_writes;
     }
 
+    // Move every resident slot selected by a tile to MRU once before mapping that tile's rows.
+    void touch_groups(int layer, const int* groups, int count) {
+        check_layer(layer);
+        if (!groups || count < 0) throw std::invalid_argument("Q4SlabBlockCache::touch_groups: bad arguments");
+        auto& st = layers_[(size_t)layer];
+        for (int i = 0; i < count; ++i) {
+            const int g = groups[i];
+            if (g < 0 || g >= num_groups_) continue;
+            const int slot = st.group_slot[(size_t)g];
+            if (slot >= 0) touch(layer, slot);
+        }
+    }
+
     // Map baseline sel_groups[512] (-1 padding) to slab slots in sel_slots[513];
     // sel_slots[512] = tail_slot. The tail slot is pinned (never evicted during
     // this selection) and touched MRU at the end.
     void map_selected(int layer, const int* sel_groups, int n_groups, int tail_slot,
-                      std::vector<Q4SlabCopyOp>& ops, int* sel_slots, Q4SlabStats& stats) {
+                      std::vector<Q4SlabCopyOp>& ops, int* sel_slots, Q4SlabStats& stats,
+                      bool touch_hits = true) {
         if (n_groups != kQ4SlabSelGroups)
             throw std::invalid_argument("Q4SlabBlockCache::map_selected: expected 512 groups");
         if (!sel_groups || !sel_slots) throw std::invalid_argument("Q4SlabBlockCache::map_selected: null pointer");
@@ -432,7 +519,7 @@ public:
             int slot = st.group_slot[(size_t)g];
             if (slot >= 0) {
                 ++stats.hits;
-                touch(layer, slot);
+                if (touch_hits) touch(layer, slot);
                 sel_slots[i] = slot;
             } else {
                 ++stats.misses;
@@ -446,6 +533,51 @@ public:
                 sel_slots[i] = slot;
             }
         }
+        sel_slots[kQ4SlabSelGroups] = tail_slot;
+        touch(layer, tail_slot);
+    }
+
+    // Validated fast mapping for the batched suffix tile path (planner already checked every row's
+    // complete-group bounds): same per-row/group iteration order, tail touches, stats updates and
+    // slot allocation/store side effects as map_selected, but bounds-check branch is unsigned and
+    // all per-row hit counters are accumulated once per row instead of per selected entry.
+    void map_selected_validated(int layer, const int* sel_groups, int tail_slot,
+                                std::vector<Q4SlabCopyOp>& ops, int* sel_slots, Q4SlabStats& stats,
+                                bool touch_hits = true) {
+        if (!sel_groups || !sel_slots) throw std::invalid_argument("Q4SlabBlockCache::map_selected_validated: null pointer");
+        check_layer(layer);
+        check_slot(tail_slot);
+        auto& st = layers_[(size_t)layer];
+        if (st.slot_group[(size_t)tail_slot] < 0)
+            throw std::logic_error("Q4SlabBlockCache::map_selected_validated: tail slot is free");
+        touch(layer, tail_slot);
+        uint64_t row_hits = 0;
+        for (int i = 0; i < kQ4SlabSelGroups; ++i) {
+            const int g = sel_groups[i];
+            if (g == -1) {
+                sel_slots[i] = -1;
+                continue;
+            }
+            if ((unsigned)g >= (unsigned)num_groups_)
+                throw std::out_of_range("Q4SlabBlockCache::map_selected_validated: group out of range");
+            int slot = st.group_slot[(size_t)g];
+            if (slot >= 0) {
+                ++row_hits;
+                if (touch_hits) touch(layer, slot);
+                sel_slots[i] = slot;
+            } else {
+                ++stats.misses;
+                slot = alloc_slot(layer, tail_slot, ops, stats);
+                st.group_slot[(size_t)g] = slot;
+                st.slot_group[(size_t)slot] = g;
+                st.dirty[(size_t)slot] = 0;
+                ops.push_back({slot, g, false});
+                ++stats.fetches;
+                touch(layer, slot);
+                sel_slots[i] = slot;
+            }
+        }
+        stats.hits += row_hits;
         sel_slots[kQ4SlabSelGroups] = tail_slot;
         touch(layer, tail_slot);
     }
@@ -504,6 +636,43 @@ private:
             throw std::out_of_range("Q4SlabBlockCache: slot out of range");
     }
 
+    void bucket_unlink(Q4SlabLayerState& st, int slot) {
+        const int b = st.slot_bucket[(size_t)slot];
+        if (b < 0) return;
+        const int prev = st.bucket_prev[(size_t)slot];
+        const int next = st.bucket_next[(size_t)slot];
+        if (prev >= 0) st.bucket_next[(size_t)prev] = next;
+        else st.bucket_head[(size_t)b] = next;
+        if (next >= 0) st.bucket_prev[(size_t)next] = prev;
+        else st.bucket_tail[(size_t)b] = prev;
+        st.bucket_prev[(size_t)slot] = -1;
+        st.bucket_next[(size_t)slot] = -1;
+        st.slot_bucket[(size_t)slot] = -1;
+    }
+
+    void bucket_link(Q4SlabLayerState& st, int slot, int bucket) {
+        st.slot_bucket[(size_t)slot] = bucket;
+        st.bucket_prev[(size_t)slot] = -1;
+        st.bucket_next[(size_t)slot] = st.bucket_head[(size_t)bucket];
+        if (st.bucket_head[(size_t)bucket] >= 0)
+            st.bucket_prev[(size_t)st.bucket_head[(size_t)bucket]] = slot;
+        else
+            st.bucket_tail[(size_t)bucket] = slot;
+        st.bucket_head[(size_t)bucket] = slot;
+    }
+
+    void bucket_link_if_evictable(Q4SlabLayerState& st, int slot) {
+        if (!st.priority_mode || slot < 0 || slot >= num_slots_) return;
+        if (st.slot_bucket[(size_t)slot] >= 0) return;
+        const int g = st.slot_group[(size_t)slot];
+        if (g < 0 || st.pinned[(size_t)slot] || st.temp_pinned[(size_t)slot]) return;
+        if (g >= (int)st.group_bucket.size()) return;
+        int b = st.group_bucket[(size_t)g];
+        if (b < 0) b = 0;
+        if (b >= st.priority_buckets) b = st.priority_buckets - 1;
+        bucket_link(st, slot, b);
+    }
+
     void touch(int layer, int slot) {
         auto& st = layers_[(size_t)layer];
         check_slot(slot);
@@ -522,6 +691,7 @@ private:
         else st.lru_tail = slot;
         st.lru_head = slot;
         st.in_lru[(size_t)slot] = 1;
+        if (st.priority_mode) bucket_link_if_evictable(st, slot);
     }
 
     int alloc_slot(int layer, int pinned_slot, std::vector<Q4SlabCopyOp>& ops, Q4SlabStats& stats) {
@@ -531,11 +701,30 @@ private:
             st.free_slots.pop_back();
             return slot;
         }
-        // Evict the least recently used slot that is not pinned.
-        int victim = st.lru_tail;
-        while (victim >= 0 && (victim == pinned_slot || st.pinned[(size_t)victim] ||
-                               st.temp_pinned[(size_t)victim]))
-            victim = st.lru_prev[(size_t)victim];
+        int victim = -1;
+        if (st.priority_mode) {
+            for (int b = st.priority_buckets - 1; b >= 0 && victim < 0; --b) {
+                int s = st.bucket_tail[(size_t)b];
+                while (s >= 0) {
+                    const int prev = st.bucket_prev[(size_t)s];
+                    if (!(s == pinned_slot || st.pinned[(size_t)s] || st.temp_pinned[(size_t)s])) {
+                        victim = s;
+                        break;
+                    }
+                    bucket_unlink(st, s);
+                    s = prev;
+                }
+                if (victim >= 0) bucket_unlink(st, victim);
+            }
+        }
+        if (victim < 0) {
+            // Evict the least recently used slot that is not pinned.
+            victim = st.lru_tail;
+            while (victim >= 0 && (victim == pinned_slot || st.pinned[(size_t)victim] ||
+                                   st.temp_pinned[(size_t)victim]))
+                victim = st.lru_prev[(size_t)victim];
+            if (victim >= 0 && st.priority_mode) bucket_unlink(st, victim);
+        }
         if (victim < 0) {
             throw std::runtime_error("Fail-closed: KV slab cache has no evictable slot (capacity " +
                                      std::to_string(num_slots_) + " blocks); sparse decode needs >= 513 slots");

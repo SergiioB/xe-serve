@@ -24,6 +24,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace xe2 {
@@ -400,6 +401,10 @@ public:
     static bool can_access_peer(const L0Runtime& a, const L0Runtime& b);
     explicit L0Runtime(int device_idx = 0, ze_context_handle_t shared_ctx = nullptr);
     ~L0Runtime();
+    // Release every GPU-side object/device allocation and all non-kept host allocations on this same context,
+    // then recreate the immediate compute list + replay queue for a new engine. Kept host allocations (e.g. a
+    // handoff-owned pinned MoE mirror) stay allocated and owned by this runtime across the engine swap.
+    void reset_for_new_engine(const std::unordered_set<void*>& keep_host_ptrs);
 
     L0Runtime(const L0Runtime&) = delete;
     L0Runtime& operator=(const L0Runtime&) = delete;
@@ -717,6 +722,7 @@ private:
                                bool optional_kernel);
     void validate_kernel_dispatch(ze_kernel_handle_t k) const;
     void* alloc_device_impl(size_t bytes, size_t align, bool uncompressed);
+    bool release_gpu_and_hosts(const std::unordered_set<void*>* keep_host_ptrs);
     void* alloc_host_impl(size_t bytes, size_t align, uint32_t flags);
     template <class Poll, class Wait> ze_result_t host_wait(Poll&& poll, Wait&& wait); // poll() / wait(timeout_ns)
     template <class Wait> ze_result_t host_wait(Wait&& wait); // wait(timeout_ns) -> ze_result_t

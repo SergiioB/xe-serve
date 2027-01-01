@@ -522,6 +522,178 @@ void test_cache_temp_pin_prefetch() {
     CHECK(cache.slot_for_group(0, 5) == s1);
 }
 
+
+void test_priority_eviction_buckets() {
+    Q4SlabBlockCache cache;
+    cache.init(/*num_layers=*/1, /*slots=*/6, /*groups=*/12);
+    Q4SlabStats st;
+    std::vector<Q4SlabCopyOp> ops;
+    std::vector<int> sel((size_t)kQ4SlabSelSlots, -1);
+    auto map_one = [&](int g, int tail_slot = 0) {
+        std::vector<int> grp((size_t)kQ4SlabSelGroups, -1);
+        grp[0] = g;
+        ops.clear();
+        cache.map_selected(0, grp.data(), kQ4SlabSelGroups, tail_slot, ops, sel.data(), st);
+        return ops;
+    };
+
+    // Pin group 0 as the batch tail, then fill the other four free slots with groups 1..4.
+    const int tail = cache.prepare_tail(0, 0, /*fresh_group=*/true, ops, st);
+    CHECK(tail == 0);
+    for (int g = 1; g <= 4; ++g) {
+        auto o = map_one(g);
+        CHECK(o.size() == 1 && !o[0].flush && o[0].group == g);
+    }
+    const int s1 = cache.slot_for_group(0, 1);
+    const int s2 = cache.slot_for_group(0, 2);
+    const int s3 = cache.slot_for_group(0, 3);
+    const int s4 = cache.slot_for_group(0, 4);
+    CHECK(s1 >= 0 && s2 >= 0 && s3 >= 0 && s4 >= 0);
+    CHECK(cache.slot_for_group(0, 5) == -1);
+
+    // Bucket 0 = next tile use, higher = farther future, last = never again.
+    std::vector<int32_t> gb((size_t)12, 4);
+    gb[1] = 1; gb[2] = 4; gb[3] = 0; gb[4] = 2; gb[5] = 3;
+    for (int g = 6; g < 12; ++g) gb[(size_t)g] = 0;
+    cache.begin_priority_eviction(0, /*bucket_count=*/5, gb);
+    CHECK(throws_containing([&] { cache.begin_priority_eviction(0, 0, gb); }, "bad arguments"));
+    CHECK(throws_containing([&] { cache.begin_priority_eviction(0, 5, std::vector<int32_t>(3, 0)); },
+                            "bad arguments"));
+    CHECK(throws_containing([&] { cache.update_group_bucket(0, 0, 5); }, "bucket out of range"));
+    CHECK(throws_containing([&] { cache.update_group_bucket(0, 99, 0); }, "group out of range"));
+
+    // The last free slot takes group 5 (bucket 3); no eviction yet.
+    auto o5 = map_one(5);
+    CHECK(o5.size() == 1 && o5[0].group == 5);
+    CHECK(cache.slot_for_group(0, 5) >= 0 && st.evictions == 0);
+
+    // Full cache: group 6 must evict the highest bucket (group 2, never again), not LRU group 1.
+    auto o6 = map_one(6);
+    CHECK(o6.size() == 1 && o6[0].slot == s2 && o6[0].group == 6);
+    CHECK(cache.slot_for_group(0, 2) == -1 && cache.slot_for_group(0, 6) == s2);
+    CHECK(cache.slot_for_group(0, 1) == s1);
+    CHECK(st.evictions == 1);
+
+    // Moving group 1 to the never bucket makes it the next victim ahead of bucket 2/3.
+    cache.update_group_bucket(0, 1, 4);
+    auto o7 = map_one(7);
+    CHECK(o7.size() == 1 && o7[0].slot == s1 && o7[0].group == 7);
+    CHECK(cache.slot_for_group(0, 1) == -1 && cache.slot_for_group(0, 7) == s1);
+
+    // Temp-pinned in-flight slots are unlinked from priority buckets and survive eviction.
+    const int pins[2] = {s4, cache.slot_for_group(0, 5)};
+    CHECK(cache.pin_temp_slots(0, pins, 2) == 2);
+    auto o8 = map_one(8);
+    CHECK(o8.size() == 1 && o8[0].slot == s3 && o8[0].group == 8);
+    CHECK(cache.slot_for_group(0, 3) == -1);
+    CHECK(cache.slot_for_group(0, 4) == s4);
+    CHECK(cache.slot_for_group(0, 5) == pins[1]);
+
+    // Unpinning relinks the slots at their buckets: group 5 (bucket 3) goes before group 4 (bucket 2).
+    cache.unpin_temp_slots(0, pins, 2);
+    auto o9 = map_one(9);
+    CHECK(o9.size() == 1 && o9[0].slot == pins[1] && o9[0].group == 9);
+    CHECK(cache.slot_for_group(0, 5) == -1);
+    CHECK(cache.slot_for_group(0, 9) == pins[1]);
+    auto o10 = map_one(10);
+    CHECK(o10.size() == 1 && o10[0].slot == s4 && o10[0].group == 10);
+    CHECK(cache.slot_for_group(0, 4) == -1);
+    CHECK(cache.slot_for_group(0, 10) == s4);
+
+    // Releasing the batch tail pin relinks the tail group at its bucket (never), making it the victim.
+    const std::vector<int> tail_rows(1, tail);
+    cache.release_batch_pins(0, tail_rows);
+    auto o11 = map_one(11, s4);
+    CHECK(o11.size() == 1 && o11[0].slot == tail && o11[0].group == 11);
+    CHECK(cache.slot_for_group(0, 0) == -1 && cache.slot_for_group(0, 11) == tail);
+
+    // Ending priority mode falls back to normal LRU eviction and ignores bucket updates.
+    cache.end_priority_eviction(0);
+    cache.update_group_bucket(0, 11, 0);
+    auto of = map_one(2);
+    CHECK(of.size() == 1 && of[0].group == 2);
+    CHECK(cache.slot_for_group(0, 2) >= 0);
+
+    // Re-begin replaces an active policy cleanly and end restores LRU.
+    cache.begin_priority_eviction(0, 5, gb);
+    cache.begin_priority_eviction(0, 5, gb);
+    cache.end_priority_eviction(0);
+    auto og = map_one(3);
+    CHECK(og.size() == 1 && og[0].group == 3);
+    CHECK(cache.slot_for_group(0, 3) >= 0);
+}
+
+void test_touch_groups_and_no_touch() {
+    Q4SlabBlockCache cache;
+    cache.init(/*num_layers=*/1, /*slots=*/3, /*groups=*/8);
+    Q4SlabStats st;
+    std::vector<Q4SlabCopyOp> ops;
+    std::vector<int> sel((size_t)kQ4SlabSelSlots, -1);
+    const int tail = cache.prepare_tail(0, 0, /*fresh_group=*/true, ops, st);
+    auto map_one = [&](int g, bool touch_hits = true) {
+        std::vector<int> grp((size_t)kQ4SlabSelGroups, -1);
+        grp[0] = g;
+        ops.clear();
+        cache.map_selected(0, grp.data(), kQ4SlabSelGroups, tail, ops, sel.data(), st, touch_hits);
+        return ops;
+    };
+    map_one(1);
+    map_one(2);
+    // Current LRU tail is group 1; touch_groups moves it to MRU, so group 2 becomes the next victim.
+    const int g1 = 1;
+    cache.touch_groups(0, &g1, 1);
+    auto o3 = map_one(3);
+    CHECK(o3.size() == 1 && o3[0].group == 3);
+    CHECK(cache.slot_for_group(0, 1) >= 0 && cache.slot_for_group(0, 2) == -1);
+    // touch_hits=false on a resident hit must not change LRU recency: group 1 is LRU and is
+    // evicted by group 4; with touch_hits=true the hit would move to MRU and group 3 would go.
+    map_one(1, /*touch_hits=*/false);
+    auto o4 = map_one(4, /*touch_hits=*/false);
+    CHECK(o4.size() == 1 && o4[0].group == 4);
+    CHECK(cache.slot_for_group(0, 1) == -1 && cache.slot_for_group(0, 3) >= 0);
+    CHECK(throws_containing([&] { cache.touch_groups(0, nullptr, 1); }, "bad arguments"));
+}
+
+void test_validated_map_parity() {
+    // map_selected_validated must preserve exact slot/ops/stats/LRU/bucket behavior of map_selected
+    // for the same planned selector rows (including padding, duplicates, misses, evictions and pins).
+    Q4SlabBlockCache a, b;
+    a.init(1, /*slots=*/8, /*groups=*/24);
+    b.init(1, /*slots=*/8, /*groups=*/24);
+    Q4SlabStats sa, sb;
+    std::mt19937 rng(20261226u);
+    std::vector<int> rows_tail_a, rows_tail_b;
+    std::vector<Q4SlabCopyOp> tail_a, tail_b;
+    a.prepare_batch_tail(0, 0, 4, rows_tail_a, tail_a, sa);
+    b.prepare_batch_tail(0, 0, 4, rows_tail_b, tail_b, sb);
+    CHECK(tail_a.size() == tail_b.size());
+    std::vector<int> sel((size_t)kQ4SlabSelGroups), slots_a((size_t)kQ4SlabSelSlots), slots_b((size_t)kQ4SlabSelSlots);
+    for (int row = 0; row < 6; ++row) {
+        for (int i = 0; i < kQ4SlabSelGroups; ++i) {
+            const uint32_t r = rng() % 100;
+            sel[(size_t)i] = (r < 10) ? -1 : (int)(rng() % (uint32_t)(8 + row));
+        }
+        std::vector<Q4SlabCopyOp> oa, ob;
+        a.map_selected(0, sel.data(), kQ4SlabSelGroups, rows_tail_a[0], oa, slots_a.data(), sa, row % 2 == 0);
+        b.map_selected_validated(0, sel.data(), rows_tail_a[0], ob, slots_b.data(), sb, row % 2 == 0);
+        CHECK(oa.size() == ob.size());
+        for (size_t k = 0; k < oa.size() && k < ob.size(); ++k) {
+            CHECK(oa[k].slot == ob[k].slot && oa[k].group == ob[k].group && oa[k].flush == ob[k].flush);
+        }
+        CHECK(slots_a == slots_b);
+        CHECK(sa.hits == sb.hits && sa.misses == sb.misses && sa.evictions == sb.evictions &&
+              sa.fetches == sb.fetches && sa.flushes == sb.flushes);
+        for (int i = 0; i < 8; ++i) CHECK(a.slot_for_group(0, i) == b.slot_for_group(0, i));
+    }
+    // Malformed group still fails closed.
+    std::vector<int> bad((size_t)kQ4SlabSelGroups, -1);
+    bad[7] = 24;
+    std::vector<Q4SlabCopyOp> bo;
+    std::vector<int> bs((size_t)kQ4SlabSelSlots, -1);
+    CHECK(throws_containing([&] { b.map_selected_validated(0, bad.data(), rows_tail_b[0], bo, bs.data(), sb); },
+                            "group out of range"));
+}
+
 }  // namespace
 
 int main() {
@@ -529,6 +701,9 @@ int main() {
     test_cache_lru_and_tail();
     test_batch_tail_prepare_pin_and_release();
     test_cache_temp_pin_prefetch();
+    test_priority_eviction_buckets();
+    test_touch_groups_and_no_touch();
+    test_validated_map_parity();
     test_pack_fetch_unpack_roundtrip();
     std::printf("%s (%d checks, %d failed)\n", g_fail == 0 ? "ALL PASS" : "FAIL", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

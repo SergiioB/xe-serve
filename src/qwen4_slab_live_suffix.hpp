@@ -237,11 +237,13 @@ struct Q4SlabSelTile {
 
 inline std::vector<Q4SlabSelTile> q4_slab_plan_selection_tiles(
         const int32_t* sel_groups, int rows, int pos0, int num_groups,
-        int num_slots, int pinned_slots, int max_tile_rows = 0) {
+        int num_slots, int pinned_slots, int max_tile_rows = 0,
+        std::vector<std::vector<int>>* tile_groups_out = nullptr) {
     if (rows < 0 || pos0 < 0 || num_groups <= 0 || num_slots <= 0 || pinned_slots < 0 ||
         pinned_slots >= num_slots) {
         throw std::runtime_error("Fail-closed: slab selection tile invalid geometry");
     }
+    if (tile_groups_out) tile_groups_out->clear();
     if (rows == 0) return {};
     if (sel_groups == nullptr) {
         throw std::runtime_error("Fail-closed: slab selection tile null sel_groups");
@@ -250,24 +252,6 @@ inline std::vector<Q4SlabSelTile> q4_slab_plan_selection_tiles(
     if (budget <= 0) {
         throw std::runtime_error("Fail-closed: slab selection tile has no free slot budget after " +
                                  std::to_string(pinned_slots) + " pinned slots");
-    }
-    for (int m = 0; m < rows; ++m) {
-        const int pos = pos0 + m;
-        if (pos < 0 || pos / 4 >= num_groups) {
-            throw std::runtime_error("Fail-closed: slab selection tile row position out of range");
-        }
-        const int complete_groups = (pos + 1) >> 2;
-        const int32_t* row = sel_groups + (size_t)m * kQ4SlabSelGroups;
-        for (int i = 0; i < kQ4SlabSelGroups; ++i) {
-            const int g = row[i];
-            if (g == -1) continue;
-            if (g < 0 || g >= complete_groups || g >= num_groups) {
-                throw std::runtime_error("Fail-closed: slab batch sel_groups out of range at row " +
-                                         std::to_string(m) + " index " + std::to_string(i) +
-                                         " (group " + std::to_string(g) + ", complete " +
-                                         std::to_string(complete_groups) + ")");
-            }
-        }
     }
     std::vector<Q4SlabSelTile> tiles;
     std::vector<int> stamp((size_t)num_groups, -1);
@@ -279,13 +263,27 @@ inline std::vector<Q4SlabSelTile> q4_slab_plan_selection_tiles(
         int end = row;
         std::vector<int> added;
         added.reserve(kQ4SlabSelGroups);
+        std::vector<int> tile_unique;
+        if (tile_groups_out) tile_unique.reserve(kQ4SlabSelGroups * 2);
         while (end < rows && (max_tile_rows <= 0 || end - row < max_tile_rows)) {
+            const int pos = pos0 + end;
+            if (pos < 0 || pos / 4 >= num_groups) {
+                throw std::runtime_error("Fail-closed: slab batch row position out of range");
+            }
+            const int complete_groups = (pos + 1) >> 2;
             added.clear();
             const int32_t* sel = sel_groups + (size_t)end * kQ4SlabSelGroups;
             bool overflow = false;
             for (int i = 0; i < kQ4SlabSelGroups; ++i) {
                 const int g = sel[i];
-                if (g < 0 || stamp[(size_t)g] == tile_stamp) continue;
+                if (g == -1) continue;
+                if (g < 0 || g >= complete_groups || g >= num_groups) {
+                    throw std::runtime_error("Fail-closed: slab batch sel_groups out of range at row " +
+                                             std::to_string(end) + " index " + std::to_string(i) +
+                                             " (group " + std::to_string(g) + ", complete " +
+                                             std::to_string(complete_groups) + ")");
+                }
+                if (stamp[(size_t)g] == tile_stamp) continue;
                 if (distinct + (int)added.size() >= budget) {
                     overflow = true;
                     break;
@@ -298,6 +296,7 @@ inline std::vector<Q4SlabSelTile> q4_slab_plan_selection_tiles(
                 break;
             }
             distinct += (int)added.size();
+            if (tile_groups_out) tile_unique.insert(tile_unique.end(), added.begin(), added.end());
             ++end;
         }
         if (end == row) {
@@ -305,6 +304,7 @@ inline std::vector<Q4SlabSelTile> q4_slab_plan_selection_tiles(
                 "Fail-closed: slab batch row selects more groups than the tile slot budget");
         }
         tiles.push_back({row, end - row, distinct});
+        if (tile_groups_out) tile_groups_out->push_back(std::move(tile_unique));
         row = end;
     }
     return tiles;

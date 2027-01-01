@@ -47,6 +47,7 @@
 #include "qwen4_vision.hpp"
 #include "safetensors.hpp"
 #include "qwen4_qsa_score_stride.hpp"
+#include "qwen4_shared_artifacts.hpp"
 #include "qwen4_verify_rows.hpp"
 #include "qwen4_qsa_topk.hpp"
 #include "qwen4_slab_engine.hpp"
@@ -455,7 +456,7 @@ public:
     bool slab_batch_enabled_ = false, slab_batch_step_ = false; // opt-in XE_KV_SLAB_BATCH_SUFFIX chunked suffix
     bool slab_batch_exact_ = false, slab_batch_fast_exact_ = false; // strict exact rows: M<=8 / any-chunk FAST_EXACT
     bool slab_strict_prefill_exact_ = false; // prefix+suffix stack: disable non-row-invariant prefill fusions
-    bool slab_batch_prefetch_ = false; int slab_batch_pos0_ = 0, slab_batch_M_ = 0; bool moe_apack_partial_ = false; bool moe_apack_fused_ = false; bool fresh_prefill_active_ = false; bool hc_comb_pre_fix_ = false; bool hc_up_pre_m32_ = false; bool hc_down_pre_m64_ = false; bool qkv_slab_packed_ = false; bool qkv_slab_trig4_ = false; bool qkv_slab_fix_ = false; bool qkv_slab_trigtab_ = false; bool qk_pool_trigtab_ = false; bool qsa_slab_attn_fast_ = false; bool qsa_slab_attn_geom_ = false; bool qsa_slab_attn_geom2_ = false; bool qsa_idx_score_hist_ = false; bool qsa_topk_select_256_ = false; bool qsa_topk_hist_fast_ = false; bool qsa_topk_collect_v2_ = false; bool router_rows4_exact_ = false; bool gdn_m1_state_pf_ = false; bool gdn_m1_core_pf2_ = false; bool gdn_m1_unpack_ = false; bool x4_m1_fix_ = false; bool hc_m1_prefetch_ = false; bool hc_m1_fix_ = false; bool hc_down_xslm_ = false; bool hc_up_norot_ = false; bool hc_tail_fuse_ = false; // prefetch/first position; moe_apack_partial_/fused_: XE_MOE_APACK_PARTIAL/FUSED; recovered 53df opt-in decode/slab flags
+    bool slab_batch_prefetch_ = false; int slab_batch_pos0_ = 0, slab_batch_M_ = 0; bool slab_batch_future_evict_ = false; bool slab_batch_early_first_ = false; bool slab_batch_pretouch_ = false; bool slab_batch_tile_pipeline_ = false; bool slab_batch_host_fast_ = false; bool mirror_bcs_ = false; bool moe_apack_partial_ = false; bool moe_apack_fused_ = false; bool fresh_prefill_active_ = false; bool hc_comb_pre_fix_ = false; bool hc_up_pre_m32_ = false; bool hc_down_pre_m64_ = false; bool qkv_slab_packed_ = false; bool qkv_slab_trig4_ = false; bool qkv_slab_fix_ = false; bool qkv_slab_trigtab_ = false; bool qk_pool_trigtab_ = false; bool qsa_slab_attn_fast_ = false; bool qsa_slab_attn_geom_ = false; bool qsa_slab_attn_geom2_ = false; bool qsa_idx_score_hist_ = false; bool qsa_topk_select_256_ = false; bool qsa_topk_hist_fast_ = false; bool qsa_topk_collect_v2_ = false; bool router_rows4_exact_ = false; bool gdn_m1_state_pf_ = false; bool gdn_m1_core_pf2_ = false; bool gdn_m1_unpack_ = false; bool x4_m1_fix_ = false; bool hc_m1_prefetch_ = false; bool hc_m1_fix_ = false; bool hc_down_xslm_ = false; bool hc_up_norot_ = false; bool hc_tail_fuse_ = false; // prefetch/first position; moe_apack_partial_/fused_: XE_MOE_APACK_PARTIAL/FUSED; recovered 53df opt-in decode/slab flags
     bool slab_restore_fast_pack_ = false; int slab_restore_pack_threads_ = 4; // opt-in XE_KV_SLAB_RESTORE_FAST_PACK/PACK_THREADS
     void* d_slab_tail_slot_ = nullptr; // [1] I32 device staging for the eager store kernel
     void* d_slab_sel_slots_ = nullptr; // [1, 513] I32 device args for the slab attention kernel
@@ -465,12 +466,12 @@ public:
     int* h_slab_sel_slots_ = nullptr;
     int* h_slab_sel_groups_ = nullptr; // pinned readback of d_idx_sel_ (512 I32)
     void* d_slab_batch_tail_slots_ = nullptr; void* d_slab_batch_sel_slots_ = nullptr; // batch device staging
-    int* h_slab_batch_tail_slots_ = nullptr; int* h_slab_batch_sel_groups_ = nullptr; int* h_slab_batch_sel_slots_ = nullptr;
+    int* h_slab_batch_tail_slots_ = nullptr; int* h_slab_batch_sel_groups_ = nullptr; int* h_slab_batch_sel_slots_ = nullptr; int* h_slab_batch_sel_slots_alt_ = nullptr; int* h_slab_batch_first_sel_groups_ = nullptr; // alt sel bank for XE_SLAB_BATCH_TILE_PIPELINE
     std::vector<int> slab_batch_row_tail_slots_; // host [slab_batch_M_] per-layer tail slots
     L0Runtime::EventPoolHandle slab_event_pool_;
     std::vector<ze_event_handle_t> slab_ev_req_;   // [Q] selector D2H request events
     std::vector<ze_event_handle_t> slab_ev_ready_; // [Q] BCS ready events waited by recorded slab attention
-    ze_event_handle_t slab_ev_tail_ready_ = nullptr;
+    ze_event_handle_t slab_ev_tail_ready_ = nullptr; ze_event_handle_t slab_ev_first_sel_ = nullptr; ze_event_handle_t slab_ev_full_sel_ = nullptr; ze_event_handle_t slab_ev_tile_[2] = {nullptr, nullptr}; // 2-bank tile completion events (XE_SLAB_BATCH_TILE_PIPELINE)
     ze_command_list_handle_t slab_bcs_cl_ = nullptr; // engine-owned BCS immediate list refreshed at activation
     bool slab_recording_ = false;      // enqueue_step_body is recording a slab M=1 graph (no cache/BCS side effects)
     bool slab_graph_poisoned_ = false; // event-gated replay failed/timed out; fail closed until process restart
@@ -495,8 +496,8 @@ public:
     void slab_export_to_linear();
     int slab_prepare_tail(int layer_id);
     void slab_prepare_batch_tail(int layer_id);
-    void slab_run_batch_attention(int layer_id, int M, int Hq, int sp_splits);
-    int slab_batch_attention_splits(int M, int Hq) const;
+    void slab_run_batch_attention(int layer_id, int M, int Hq, int sp_splits, int early_first_rows = 0);
+    int slab_batch_attention_splits(int M, int Hq) const; int slab_batch_tile_row_cap(int M, int Hq, int sp_splits) const;
     void slab_enqueue_copy_ops(int layer_id, const std::vector<Q4SlabCopyOp>& ops, ze_event_handle_t final_signal = nullptr);
     std::vector<int> slab_map_selected_and_copy(int layer_id, const int* sel_groups, int tail_slot);
     ze_command_list_handle_t get_or_record_slab_m1_graph(int bucket, bool compute_topk, bool mrope);
@@ -1610,6 +1611,7 @@ public:
     MoeCacheOptions moe_opt_;
     std::string model_dir_;               // checkpoint directory (binds the --moe-hot-profile identity)
     std::vector<MoeClass> moe_classes_;
+    const Q4MoeSharedMirror* shared_moe_mirror_ = nullptr; Q4MoeSharedMirror moe_shared_mirror_view_; Q4SharedHostArtifacts* shared_host_artifacts_ = nullptr; // handoff-owned borrowed artifacts
     std::vector<std::vector<uint8_t*>> moe_host_;        // [model layer][tensor]: pinned expert-major mirror
     std::vector<std::vector<MoeTensorRef>> moe_tensors_; // [model layer][tensor]
     int moe_canary_base_ = -1;            // >= 0 only inside the >4 GiB canary: expert e is read from slot base + e
@@ -1796,10 +1798,12 @@ public:
                 int max_decode_batch = 8,
                 int ep_rank = 0, int ep_size = 1, Dsv41EpPeer* ep_peer = nullptr,
                 bool defer_tp_moe = false, int force_sp_moe = -1, uint64_t plan_total_vram_bytes = 0,
-                int fixed_max_batch = 0);
+                int fixed_max_batch = 0, const Q4MoeSharedMirror* shared_moe_mirror = nullptr, Q4SharedHostArtifacts* shared_host_artifacts = nullptr);
     ~Qwen4Engine();
     Qwen4Engine(const Qwen4Engine&) = delete;
     Qwen4Engine& operator=(const Qwen4Engine&) = delete;
+    const Q4MoeSharedMirror& moe_shared_mirror_view() const { return moe_shared_mirror_view_; }
+    const std::vector<uint16_t>& embed_tokens() const { return (shared_host_artifacts_ && shared_host_artifacts_->embed_tokens && !shared_host_artifacts_->embed_tokens->empty()) ? *shared_host_artifacts_->embed_tokens : h_embed_tokens_; } Qwen4PleTable& ngram() { return (shared_host_artifacts_ && shared_host_artifacts_->ngram) ? *shared_host_artifacts_->ngram : ngram_table_; } const Qwen4PleTable& ngram() const { return (shared_host_artifacts_ && shared_host_artifacts_->ngram) ? *shared_host_artifacts_->ngram : ngram_table_; }
 
     int moe_slots_ = 0;                   // total slots over all classes (0: every expert resident)
     bool moe_stock_resident_ = false;      // all experts loaded in the stock monolithic layout (moe_slots_ == 0)

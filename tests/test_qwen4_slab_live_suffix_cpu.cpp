@@ -359,7 +359,31 @@ void test_selection_tile_plan() {
     CHECK(tiles[0].row0 == 0 && tiles[0].rows == 2 && tiles[0].distinct_groups == 2);
     CHECK(tiles[1].row0 == 2 && tiles[1].rows == 2 && tiles[1].distinct_groups == 2);
 
-    // A single row exceeding the slot budget fails closed.
+    // Fused planner returns each tile's unique selected groups (no duplicates, in row order).
+    {
+        std::vector<std::vector<int>> tg;
+        auto t = q4_slab_plan_selection_tiles(distinct.data(), 3, pos0, 4096, 3, 0, 0, &tg);
+        CHECK(t.size() == 2 && tg.size() == 2);
+        CHECK((tg[0] == std::vector<int>{0, 1, 2}));
+        CHECK((tg[1] == std::vector<int>{2, 3}));
+        std::vector<std::vector<int>> tg2;
+        auto t2 = q4_slab_plan_selection_tiles(same.data(), 4, pos0, 4096, 8192, 0, /*max_tile_rows=*/2, &tg2);
+        CHECK(t2.size() == 2 && tg2.size() == 2);
+        CHECK((tg2[0] == std::vector<int>{0, 1}) && (tg2[1] == std::vector<int>{0, 1}));
+        // rows == 0 clears any previous output.
+        std::vector<std::vector<int>> stale = {{7}};
+        CHECK(q4_slab_plan_selection_tiles(sel.data(), 0, pos0, 4096, 8192, 0, 0, &stale).empty());
+        CHECK(stale.empty());
+    }
+
+    // A single row exceeding the slot budget fails closed (even if a malformed group follows the overflow).
+    {
+        std::vector<int32_t> over((size_t)kQ4SlabSelGroups, -1);
+        over[0] = 0; over[1] = 1; over[2] = 2; over[3] = 9999;
+        CHECK(throws_containing([&] {
+            (void)q4_slab_plan_selection_tiles(over.data(), 1, pos0, 4096, /*num_slots=*/2, 0);
+        }, "budget"));
+    }
     std::vector<int32_t> wide((size_t)kQ4SlabSelGroups, -1);
     for (int i = 0; i < 4; ++i) wide[(size_t)i] = i;
     CHECK(throws_containing([&] {

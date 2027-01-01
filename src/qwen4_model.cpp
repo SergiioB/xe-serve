@@ -551,6 +551,40 @@ static Q4MoE peek_q4_moe_for_cache(const SafetensorsStore& st, const std::string
 // Resident routed experts use the same bounded-RAM streaming uploader as the dense weight path.
 using MoeLoadStage = SafetensorsStore::H2DStream;
 
+// Upload one resident routed projection from the handoff-owned pinned host mirror (same bytes as the mirror build).
+static Q4MoE load_q4_moe_from_shared_mirror(L0Runtime& l0, const SafetensorsStore& st, const std::string& prefix,
+                                            int E, int K, int N, const Q4MoeSharedMirror& mirror,
+                                            int layer_abs, bool use_bcs = false, bool sync_now = true) {
+    if (st.has(prefix + ".i8_weight")) {
+        throw std::runtime_error("Fail-closed: shared MoE mirror does not support INT8 routed experts (" + prefix + ")");
+    }
+    Q4MoE m = q4_moe_meta(st, prefix, E, K, N);
+    auto upload = [&](const std::string& name, size_t nbytes, void*& dst) {
+        const auto* e = mirror.find(layer_abs, name);
+        if (!e || !e->ptr || e->bytes != nbytes) {
+            throw std::runtime_error("Fail-closed: shared MoE mirror entry missing/mismatched for " + name);
+        }
+        dst = l0.alloc_device(nbytes, 64);
+        if (use_bcs) l0.h2d_bcs(dst, e->ptr, nbytes, nullptr);
+        else l0.h2d(dst, e->ptr, nbytes);
+    };
+    const auto& tvq = st.get(prefix + ".q_pack");
+    const auto& tvu = st.get(prefix + ".u_pack");
+    const auto& tvd = st.get(prefix + ".d_row");
+    upload(prefix + ".q_pack", tvq.nbytes, m.q_pack);
+    upload(prefix + ".u_pack", tvu.nbytes, m.u_pack);
+    upload(prefix + ".d_row",  tvd.nbytes, m.d_row);
+    if (st.has(prefix + ".bias_corr")) {
+        const auto& tvb = st.get(prefix + ".bias_corr");
+        upload(prefix + ".bias_corr", tvb.nbytes, m.bias_corr);
+    }
+    if (sync_now) {
+        if (use_bcs) l0.sync_bcs();
+        else l0.sync();
+    }
+    return m;
+}
+
 Q4MoE load_q4_moe(L0Runtime& l0, const SafetensorsStore& st, const std::string& prefix, int E, int K, int N,
                   const i8tiers::I8TierTable& i8, MoeLoadStage* load_stage = nullptr) {
     if (st.has(prefix + ".i8_weight")) return load_i8_moe(l0, st, prefix, E, K, N, i8);
@@ -616,6 +650,53 @@ static void quantize_bf16_to_int8_rows(const uint16_t* src, int N, int K,
         });
     }
     for (auto& th : threads) th.join();
+}
+
+static Q4Linear upload_bf16_rows_as_int8_vnni_cached(L0Runtime& l0, const uint16_t* rows, int N, int K,
+                                                     const std::string& cache_key, Q4SharedHostArtifacts* cache) {
+    if (cache && !cache_key.empty()) {
+        const size_t q_words = (size_t)(N >> 4) * (size_t)(K >> 5) * 128u;
+        const Q4SharedPackedI8* e = cache->find(cache_key, 1, K, N);
+        if (!e || e->q_words.size() != q_words || e->s_f32.size() != (size_t)N || !e->s_u16.empty()) {
+            std::vector<int8_t> q;
+            std::vector<float> sc;
+            quantize_bf16_to_int8_rows(rows, N, K, q, sc);
+            Q4SharedPackedI8 ne;
+            ne.kind = 1; ne.K = K; ne.N = N;
+            ne.q_words = i8tiers::i8_pack_vnni(q.data(), N, K);
+            ne.s_f32 = std::move(sc);
+            auto ins = cache->packed_i8.insert_or_assign(cache_key, std::move(ne));
+            e = &ins.first->second;
+        }
+        Q4Linear lin;
+        lin.bits = 8;
+        lin.group_size = 0;
+        lin.had_block = 0;
+        lin.K = K;
+        lin.N = N;
+        lin.q_pack = l0.alloc_device(e->q_words.size() * sizeof(uint32_t), 64);
+        lin.d_row  = l0.alloc_device(e->s_f32.size() * sizeof(float), 64);
+        l0.h2d(lin.q_pack, e->q_words.data(), e->q_words.size() * sizeof(uint32_t));
+        l0.h2d(lin.d_row,  e->s_f32.data(), e->s_f32.size() * sizeof(float));
+        l0.sync();
+        return lin;
+    }
+    std::vector<int8_t> q;
+    std::vector<float> sc;
+    quantize_bf16_to_int8_rows(rows, N, K, q, sc);
+    Q4Linear lin;
+    lin.bits = 8;
+    lin.group_size = 0;
+    lin.had_block = 0;
+    lin.K = K;
+    lin.N = N;
+    auto qv = i8tiers::i8_pack_vnni(q.data(), N, K);
+    lin.q_pack = l0.alloc_device(qv.size() * sizeof(uint32_t), 64);
+    lin.d_row  = l0.alloc_device(sc.size() * sizeof(float), 64);
+    l0.h2d(lin.q_pack, qv.data(), qv.size() * sizeof(uint32_t));
+    l0.h2d(lin.d_row,  sc.data(), sc.size() * sizeof(float));
+    l0.sync();
+    return lin;
 }
 
 static Q4Linear load_bf16_as_int8_linear(L0Runtime& l0, const SafetensorsStore& st, const std::string& key, int K, int N) {
@@ -865,7 +946,8 @@ static void quantize_bf16_to_int8_g32(const uint16_t* src, int N, int K,
 
 static Q4Linear load_bf16_as_int8_g32_linear(L0Runtime& l0, const SafetensorsStore& st, const std::string& key, int K, int N,
                                              Exl3LoadWorkerPool* pool = nullptr,
-                                             HcPinnedStage* stage = nullptr, int slot = 0, bool defer_sync = false) {
+                                             HcPinnedStage* stage = nullptr, int slot = 0, bool defer_sync = false,
+                                             Q4SharedHostArtifacts* artifacts = nullptr) {
     const auto& tv = st.get(key);
     const uint16_t* rows = nullptr;
     std::vector<uint16_t> f16_tmp;
@@ -882,10 +964,34 @@ static Q4Linear load_bf16_as_int8_g32_linear(L0Runtime& l0, const SafetensorsSto
     if (l0.arch_tag_ == "acm_g10") {
         // DG2 SG8 HC kernels read the [N/8, K/32, 8, 8] VNNI tile order,
         // not the Xe2 [N/16, K/32, 8, 16] order produced by quantize_bf16_to_int8_g32_vnni_into().
-        std::vector<int8_t> q((size_t)N * (size_t)K);
-        std::vector<uint16_t> sv(s_elems);
-        quantize_bf16_to_int8_g32(rows, N, K, q, sv);
-        auto qv = i8tiers::i8_pack_vnni_sg8(q.data(), N, K);
+        const Q4SharedPackedI8* e = artifacts ? artifacts->find(key, 2, K, N) : nullptr;
+        if (!e || e->q_words.size() != q_words || e->s_u16.size() != s_elems || !e->s_f32.empty()) {
+            std::vector<int8_t> q((size_t)N * (size_t)K);
+            std::vector<uint16_t> sv(s_elems);
+            quantize_bf16_to_int8_g32(rows, N, K, q, sv);
+            auto qv = i8tiers::i8_pack_vnni_sg8(q.data(), N, K);
+            if (artifacts) {
+                Q4SharedPackedI8 ne;
+                ne.kind = 2; ne.K = K; ne.N = N;
+                ne.q_words = std::move(qv);
+                ne.s_u16 = std::move(sv);
+                auto ins = artifacts->packed_i8.insert_or_assign(key, std::move(ne));
+                e = &ins.first->second;
+            } else {
+                Q4Linear lin;
+                lin.bits = 8;
+                lin.group_size = 32;
+                lin.had_block = 0;
+                lin.K = K;
+                lin.N = N;
+                lin.q_pack = l0.alloc_device(q_words * sizeof(uint32_t), 64);
+                lin.s_g32  = l0.alloc_device(s_elems * sizeof(uint16_t), 64);
+                l0.h2d(lin.q_pack, qv.data(), q_words * sizeof(uint32_t));
+                l0.h2d(lin.s_g32,  sv.data(), s_elems * sizeof(uint16_t));
+                l0.sync();
+                return lin;
+            }
+        }
         Q4Linear lin;
         lin.bits = 8;
         lin.group_size = 32;
@@ -894,8 +1000,8 @@ static Q4Linear load_bf16_as_int8_g32_linear(L0Runtime& l0, const SafetensorsSto
         lin.N = N;
         lin.q_pack = l0.alloc_device(q_words * sizeof(uint32_t), 64);
         lin.s_g32  = l0.alloc_device(s_elems * sizeof(uint16_t), 64);
-        l0.h2d(lin.q_pack, qv.data(), q_words * sizeof(uint32_t));
-        l0.h2d(lin.s_g32,  sv.data(), s_elems * sizeof(uint16_t));
+        l0.h2d(lin.q_pack, e->q_words.data(), q_words * sizeof(uint32_t));
+        l0.h2d(lin.s_g32,  e->s_u16.data(), s_elems * sizeof(uint16_t));
         l0.sync();
         return lin;
     }
@@ -3063,7 +3169,9 @@ void* upload_as_f32_slice(L0Runtime& l0, const SafetensorsStore& st, const std::
 }
 
 Q4Linear load_bf16_as_int8_linear_slice(L0Runtime& l0, const SafetensorsStore& st,
-                                        const std::string& key, int K, int row_start, int row_len) {
+                                        const std::string& key, int K, int row_start, int row_len,
+                                        Q4SharedHostArtifacts* artifacts = nullptr,
+                                        const std::string& cache_key = "") {
     const auto& tv = st.get(key);
     if (row_start < 0 || row_len < 0 || (size_t)(row_start + row_len) * (size_t)K * 2 > tv.nbytes) {
         throw std::runtime_error("Fail-closed BF16->INT8 slice out of bounds for " + key);
@@ -3073,11 +3181,11 @@ Q4Linear load_bf16_as_int8_linear_slice(L0Runtime& l0, const SafetensorsStore& s
         const size_t cnt = (size_t)row_len * (size_t)K;
         std::vector<uint16_t> bf16_buf(cnt);
         for (size_t i = 0; i < cnt; ++i) bf16_buf[i] = f32_to_bf16_rn(exl3_f16_to_f32(src[i]));
-        return upload_bf16_rows_as_int8_vnni(l0, bf16_buf.data(), row_len, K);
+        return upload_bf16_rows_as_int8_vnni_cached(l0, bf16_buf.data(), row_len, K, cache_key, artifacts);
     }
     if (tv.dtype != "BF16") throw std::runtime_error("Fail-closed BF16->INT8 slice dtype for " + key);
     const uint16_t* src = reinterpret_cast<const uint16_t*>(tv.data) + (size_t)row_start * (size_t)K;
-    return upload_bf16_rows_as_int8_vnni(l0, src, row_len, K);
+    return upload_bf16_rows_as_int8_vnni_cached(l0, src, row_len, K, cache_key, artifacts);
 }
 
 static Q4Linear load_q4_linear_sliced(L0Runtime& l0, const SafetensorsStore& st, const std::string& p, int K, int full_N, int slice_N) {
@@ -3118,13 +3226,14 @@ static Q4Linear load_q4_linear_sliced(L0Runtime& l0, const SafetensorsStore& st,
 Q4HyperConn load_hc(L0Runtime& l0, const SafetensorsStore& st, const std::string& pfx,
                     int hc_dim, int hc_lr, bool has_inject, bool use_int8_hc, bool use_hc_g32,
                     const i8tiers::I8TierTable& i8, SafetensorsStore::H2DStream* stream = nullptr,
-                    Exl3LoadWorkerPool* pool = nullptr, HcPinnedStage* hc_stage = nullptr) {
+                    Exl3LoadWorkerPool* pool = nullptr, HcPinnedStage* hc_stage = nullptr,
+                    Q4SharedHostArtifacts* artifacts = nullptr) {
     Q4HyperConn hc;
     hc.hc_norm   = upload_bf16(l0, st, pfx + ".hc_norm.weight", (size_t)hc_dim, stream);
     if (use_int8_hc && st.has(pfx + ".input_mix_weight_down.weight") && st.has(pfx + ".input_mix_weight_up.weight")) {
         if (use_hc_g32) {
-            hc.down_proj = load_bf16_as_int8_g32_linear(l0, st, pfx + ".input_mix_weight_down.weight", hc_dim, hc_lr, pool, hc_stage, 0, hc_stage != nullptr);
-            hc.up_proj   = load_bf16_as_int8_g32_linear(l0, st, pfx + ".input_mix_weight_up.weight",   hc_lr,  hc_dim, pool, hc_stage, 1, hc_stage != nullptr);
+            hc.down_proj = load_bf16_as_int8_g32_linear(l0, st, pfx + ".input_mix_weight_down.weight", hc_dim, hc_lr, pool, hc_stage, 0, hc_stage != nullptr, artifacts);
+            hc.up_proj   = load_bf16_as_int8_g32_linear(l0, st, pfx + ".input_mix_weight_up.weight",   hc_lr,  hc_dim, pool, hc_stage, 1, hc_stage != nullptr, artifacts);
             if (hc_stage) l0.sync();
         } else {
             hc.down_proj = load_bf16_as_int8_linear(l0, st, pfx + ".input_mix_weight_down.weight", hc_dim, hc_lr);
@@ -3401,7 +3510,8 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
                          const MoeCacheOptions& moe_cache, Q4KvLayout kv_layout, int layer_begin, int layer_end,
                          bool kv_unified, size_t kv_pool_bytes, int max_decode_batch,
                          int ep_rank, int ep_size, Dsv41EpPeer* ep_peer, bool defer_tp_moe,
-                         int force_sp_moe, uint64_t plan_total_vram_bytes, int fixed_max_batch)
+                         int force_sp_moe, uint64_t plan_total_vram_bytes, int fixed_max_batch,
+                         const Q4MoeSharedMirror* shared_moe_mirror, Q4SharedHostArtifacts* shared_host_artifacts)
     : l0_(l0), max_seq_(max_seq), max_batch_(max_batch), max_decode_batch_(std::clamp(max_decode_batch, 8, 32)),
       tp_rank_(tp_rank), tp_size_(tp_size), kv_layout_(kv_layout),
       kv_unified_(kv_unified), kv_pool_bytes_(kv_pool_bytes), kernel_dir_(kernel_dir),
@@ -3414,6 +3524,9 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
     defer_tp_moe_ = defer_tp_moe;
     force_sp_moe_ = force_sp_moe;
     plan_total_vram_bytes_ = plan_total_vram_bytes;
+    shared_moe_mirror_ = shared_moe_mirror;
+    shared_host_artifacts_ = shared_host_artifacts;
+    if (shared_moe_mirror_ != nullptr) moe_shared_mirror_view_ = *shared_moe_mirror_;
     if (!q4_ep_size_supported(ep_size_)) {
         throw std::runtime_error("Fail-closed: --ep must be 1, 2, or 4 (got " + std::to_string(ep_size_) + ")");
     }
@@ -3451,8 +3564,14 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
       }
     }
     slab_batch_prefetch_ = env_switch("XE_SLAB_BATCH_PREFETCH", false);
+    slab_batch_future_evict_ = env_switch("XE_SLAB_BATCH_FUTURE_EVICT", false);
+    slab_batch_early_first_ = env_switch("XE_SLAB_BATCH_EARLY_FIRST", false);
+    slab_batch_pretouch_ = env_switch("XE_SLAB_BATCH_PRETOUCH", false);
+    slab_batch_tile_pipeline_ = env_switch("XE_SLAB_BATCH_TILE_PIPELINE", false);
+    slab_batch_host_fast_ = env_switch("XE_SLAB_BATCH_HOST_FAST", false);
     moe_apack_partial_ = env_switch("XE_MOE_APACK_PARTIAL", false);
     moe_apack_fused_ = env_switch("XE_MOE_APACK_FUSED", false);
+    mirror_bcs_ = env_switch("XE_MIRROR_BCS", false);
     hc_comb_pre_fix_ = env_switch("XE_HC_COMB_PRE_FIX", false);
     hc_up_pre_m32_ = env_switch("XE_HC_UP_PRE_M32", false);
     hc_down_pre_m64_ = env_switch("XE_HC_DOWN_PRE_M64", false);
@@ -6421,6 +6540,10 @@ Qwen4Engine::~Qwen4Engine() {
             slab_ev_req_.clear();
             slab_ev_ready_.clear();
             slab_ev_tail_ready_ = nullptr;
+            slab_ev_first_sel_ = nullptr;
+            slab_ev_full_sel_ = nullptr;
+            slab_ev_tile_[0] = nullptr;
+            slab_ev_tile_[1] = nullptr;
             l0_.destroy_event_pool(slab_event_pool_);
         }
     }
@@ -7965,7 +8088,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         }
     }
     init_xefitq(st, kernel_dir_);
-    SafetensorsStore::H2DStream weight_stream(l0_);
+    SafetensorsStore::H2DStream weight_stream(l0_, shared_host_artifacts_ ? &shared_host_artifacts_->dense_raw : nullptr);
 
     // Load the host N-gram PLE table. Flat XE4NGR1 files remain the lowest-latency path;
     // ngram_embedding.safetensors is the native zero-conversion EXL3 sidecar (row128/row160,
@@ -7985,7 +8108,16 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
                                  " (pass --ngram-table <path>)");
     }
     const bool ng_exl3 = Qwen4PleTable::is_exl3_sidecar(ng_p);
-    if (tp_rank_ == 0 && pp_front()) {
+    Qwen4PleTable* ng_tbl = &ngram_table_;
+    bool ng_cached = false;
+    if (shared_host_artifacts_) {
+        if (!shared_host_artifacts_->ngram) shared_host_artifacts_->ngram = std::make_shared<Qwen4PleTable>();
+        ng_tbl = shared_host_artifacts_->ngram.get();
+        ng_cached = shared_host_artifacts_->ngram_loaded && ng_tbl->table_bytes() > 0;
+    }
+    if (ng_cached) {
+        // Handoff-owned table already loaded and mlocked by the previous engine.
+    } else if (tp_rank_ == 0 && pp_front()) {
         // The routed-expert mirror competes with the n-gram table for host RAM. The experts move MBs per miss, the table moves
         // 62-130 B rows (and runs from NVMe with coalesced io_uring + LRU on tight hosts), so with the cache on `auto` keeps the table in RAM only when both fit.
         size_t ngram_ram_reserve = 0;
@@ -7997,21 +8129,22 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
             ngram_ram_reserve = (size_t)(routed + (4ULL << 30));
         }
         if (ng_exl3) {
-            ngram_table_.load_exl3_sidecar(ng_p, cfg_.eos_token_id, "", ngram_ram_reserve, -1, defer_tp_moe_);
+            ng_tbl->load_exl3_sidecar(ng_p, cfg_.eos_token_id, "", ngram_ram_reserve, -1, defer_tp_moe_);
         } else {
-            ngram_table_.load_flat(ng_p, /*require_mlock=*/true, "", 256, ngram_ram_reserve);
+            ng_tbl->load_flat(ng_p, /*require_mlock=*/true, "", 256, ngram_ram_reserve);
         }
     } else if (ng_exl3) {
-        ngram_table_.load_exl3_sidecar(ng_p, cfg_.eos_token_id, "nvme", 0, 0);
+        ng_tbl->load_exl3_sidecar(ng_p, cfg_.eos_token_id, "nvme", 0, 0);
     } else {
         const auto geo = Qwen4NgramTable::peek_geometry(ng_p);
-        ngram_table_.close();
-        ngram_table_.flat.format = Qwen4NgramTable::peek_format(ng_p);
-        ngram_table_.flat.num_heads = geo.num_heads;
-        ngram_table_.flat.heads_per_ngram = geo.heads_per_ngram;
-        ngram_table_.flat.head_dim = geo.head_dim;
+        ng_tbl->close();
+        ng_tbl->flat.format = Qwen4NgramTable::peek_format(ng_p);
+        ng_tbl->flat.num_heads = geo.num_heads;
+        ng_tbl->flat.heads_per_ngram = geo.heads_per_ngram;
+        ng_tbl->flat.head_dim = geo.head_dim;
     }
-    ngram_table_.check_geometry(cfg_.ple_embed_dim, cfg_.heads_per_ngram, cfg_.ngram_size);
+    ng_tbl->check_geometry(cfg_.ple_embed_dim, cfg_.heads_per_ngram, cfg_.ngram_size);
+    if (shared_host_artifacts_ && ng_tbl == shared_host_artifacts_->ngram.get()) shared_host_artifacts_->ngram_loaded = true;
 
     // Precompute Hadamard signs for every projection-input width the checkpoint can reference.
     // The rotations are block-local (normally 128-wide), so the sign vector itself need not be a
@@ -8057,7 +8190,14 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         }
         ~AsyncEmbedReader() { if (th.joinable()) th.join(); }
     } async_emb;
-    if (tp_rank_ == 0 && pp_front()) {
+    bool embed_cached = false;
+    std::vector<uint16_t>* embed_dst = &h_embed_tokens_;
+    if (shared_host_artifacts_) {
+        if (!shared_host_artifacts_->embed_tokens) shared_host_artifacts_->embed_tokens = std::make_shared<std::vector<uint16_t>>();
+        embed_dst = shared_host_artifacts_->embed_tokens.get();
+        embed_cached = !embed_dst->empty();
+    }
+    if (!embed_cached && tp_rank_ == 0 && pp_front()) {
         if (is_exl3_ && st.has("model.language_model.embed_tokens.trellis")) {
             const auto& tr = st.get("model.language_model.embed_tokens.trellis");
             if (tr.dtype != "I16" || tr.shape.size() != 2 || tr.shape[0] != cfg_.vocab_size) {
@@ -8081,22 +8221,22 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
             } else {
                 throw std::runtime_error("Fail-closed EXL3 embed_tokens.signs dtype: " + sg.dtype);
             }
-            h_embed_tokens_.resize((size_t)cfg_.vocab_size * cfg_.hidden_size);
+            embed_dst->resize((size_t)cfg_.vocab_size * cfg_.hidden_size);
             exl3_unpack_embed_tokens_bf16(reinterpret_cast<const uint16_t*>(tr.data),
                                           cfg_.vocab_size, (int)tr.shape[1],
                                           signs_f32.data(), cfg_.hidden_size,
-                                          h_embed_tokens_.data());
+                                          embed_dst->data());
         } else {
             const auto& emb_tv = st.get("model.language_model.embed_tokens.weight");
             if (emb_tv.dtype == "F16") {
-                h_embed_tokens_ = tensor_to_bf16_vec(emb_tv, "model.language_model.embed_tokens.weight",
+                *embed_dst = tensor_to_bf16_vec(emb_tv, "model.language_model.embed_tokens.weight",
                                                      (size_t)cfg_.vocab_size * cfg_.hidden_size);
             } else if (emb_tv.dtype == "BF16" && emb_tv.nbytes == (size_t)cfg_.vocab_size * cfg_.hidden_size * 2) {
-                h_embed_tokens_.resize((size_t)cfg_.vocab_size * cfg_.hidden_size);
+                embed_dst->resize((size_t)cfg_.vocab_size * cfg_.hidden_size);
                 const TensorView* tv_ptr = &emb_tv;
-                async_emb.th = std::thread([this, &st, tv_ptr, &async_emb]() {
+                async_emb.th = std::thread([this, &st, tv_ptr, &async_emb, embed_dst]() {
                     try {
-                        st.read_tensor(*tv_ptr, h_embed_tokens_.data());
+                        st.read_tensor(*tv_ptr, embed_dst->data());
                     } catch (...) {
                         async_emb.err = std::current_exception();
                     }
@@ -8197,7 +8337,10 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         lm_head_exl3_ = load_exl3_linear_col_slices(l0_, st, exl3_cfg, {{"lm_head", vocab_start_, vocab_local_}}, cfg_.hidden_size, exl3_threads);
         use_int8_lmh_ = false;
     } else if (use_int8_lmh_) {
-        auto lmi = load_bf16_as_int8_linear_slice(l0_, st, "lm_head.weight", cfg_.hidden_size, vocab_start_, vocab_local_);
+        const std::string lm_cache_key = "lm_head.weight@" + std::to_string(vocab_start_) + ":" +
+                                         std::to_string(vocab_local_) + ":" + std::to_string(cfg_.hidden_size);
+        auto lmi = load_bf16_as_int8_linear_slice(l0_, st, "lm_head.weight", cfg_.hidden_size, vocab_start_, vocab_local_,
+                                                  shared_host_artifacts_, lm_cache_key);
         lm_head_i8_w_  = lmi.q_pack;
         lm_head_i8_sc_ = lmi.d_row;
         if (!env_flag_on("XE_LEGACY_W8A8_LMH")) i8_tiers_needed_ = true;
@@ -8230,7 +8373,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     const int I_moe = cfg_.moe_intermediate_size;
     const int I_sh = cfg_.shared_expert_intermediate_size;
     // Final HC mixer
-    if (pp_back()) final_mixer_ = load_hc(l0_, st, "model.language_model.hyper_connection_mixer", hc_dim, hc_lr, false, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream);
+    if (pp_back()) final_mixer_ = load_hc(l0_, st, "model.language_model.hyper_connection_mixer", hc_dim, hc_lr, false, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream, nullptr, nullptr, shared_host_artifacts_);
 
     // Large routed tensors stream through two pinned banks; O_DIRECT reads overlap the other bank's H2D.
     std::unique_ptr<MoeLoadStage> moe_load_stage;
@@ -8441,13 +8584,13 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         lw.is_linear = cfg_.is_linear[l];
         std::string lp = "model.language_model.layers." + std::to_string(l);
 
-        lw.attn_hc = load_hc(l0_, st, lp + ".attn_hyper_connection", hc_dim, hc_lr, true, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream, &exl3_moe_pipe.workers, &hc_stage);
-        lw.mlp_hc  = load_hc(l0_, st, lp + ".mlp_hyper_connection",  hc_dim, hc_lr, true, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream, &exl3_moe_pipe.workers, &hc_stage);
+        lw.attn_hc = load_hc(l0_, st, lp + ".attn_hyper_connection", hc_dim, hc_lr, true, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream, &exl3_moe_pipe.workers, &hc_stage, shared_host_artifacts_);
+        lw.mlp_hc  = load_hc(l0_, st, lp + ".mlp_hyper_connection",  hc_dim, hc_lr, true, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream, &exl3_moe_pipe.workers, &hc_stage, shared_host_artifacts_);
         const auto t_p2 = prof_load ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
         if (l == cfg_.ple_layer_idx) {
             lw.has_ple = true;
-            bool fold_had128 = (ngram_table_.uses_int4_had128());
+            bool fold_had128 = (ngram().uses_int4_had128());
             if (is_exl3_ && st.has(lp + ".ple.key_proj.trellis")) {
                 lw.ple_key_proj = upload_exl3_unpacked_bf16(l0_, st, exl3_cfg, lp + ".ple.key_proj", ple_dim, hc_dim, fold_had128);
             } else if (fold_had128) {
@@ -8754,7 +8897,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     // cfg_.has_mtp / mtp_src were resolved above before the SP-MoE VRAM budget (#535 H1).
     if (cfg_.has_mtp && tp_rank_ == 0) {
         // Final PP stage did not load host embed_tokens at stage 0; load it here (host RAM only) for MTP token lookup.
-        if (h_embed_tokens_.empty()) {
+        if (embed_dst->empty()) {
             if (is_exl3_ && st.has("model.language_model.embed_tokens.trellis")) {
                 const auto& tr = st.get("model.language_model.embed_tokens.trellis");
                 if (tr.dtype != "I16" || tr.shape.size() != 2 || tr.shape[0] != cfg_.vocab_size) {
@@ -8778,19 +8921,19 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
                 } else {
                     throw std::runtime_error("Fail-closed EXL3 embed_tokens.signs dtype: " + sg.dtype);
                 }
-                h_embed_tokens_.resize((size_t)cfg_.vocab_size * cfg_.hidden_size);
+                embed_dst->resize((size_t)cfg_.vocab_size * cfg_.hidden_size);
                 exl3_unpack_embed_tokens_bf16(reinterpret_cast<const uint16_t*>(tr.data),
                                               cfg_.vocab_size, (int)tr.shape[1],
                                               signs_f32.data(), cfg_.hidden_size,
-                                              h_embed_tokens_.data());
+                                              embed_dst->data());
             } else {
                 const auto& emb_tv = st.get("model.language_model.embed_tokens.weight");
                 if (emb_tv.dtype == "F16") {
-                    h_embed_tokens_ = tensor_to_bf16_vec(emb_tv, "model.language_model.embed_tokens.weight",
+                    *embed_dst = tensor_to_bf16_vec(emb_tv, "model.language_model.embed_tokens.weight",
                                                          (size_t)cfg_.vocab_size * cfg_.hidden_size);
                 } else if (emb_tv.dtype == "BF16" && emb_tv.nbytes == (size_t)cfg_.vocab_size * cfg_.hidden_size * 2) {
-                    h_embed_tokens_.resize((size_t)cfg_.vocab_size * cfg_.hidden_size);
-                    st.read_tensor(emb_tv, h_embed_tokens_.data());
+                    embed_dst->resize((size_t)cfg_.vocab_size * cfg_.hidden_size);
+                    st.read_tensor(emb_tv, embed_dst->data());
                 } else {
                     throw std::runtime_error("Fail-closed embed_tokens shape/dtype mismatch (PP final-stage MTP)");
                 }
@@ -8812,12 +8955,12 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         };
         mtp_fc_emb_       = load_mtp_linear_auto({"mtp.fc_embedding"}, H, H);
         mtp_fc_hid_       = load_mtp_linear_auto({"mtp.fc_hidden"}, H, H);
-        mtp_mixer_        = load_hc(l0_, mst, "mtp.hyper_connection_mixer", hc_dim, hc_lr, false, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream);
+        mtp_mixer_        = load_hc(l0_, mst, "mtp.hyper_connection_mixer", hc_dim, hc_lr, false, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream, nullptr, nullptr, shared_host_artifacts_);
 
         std::string mp = "mtp.layers.0";
         mtp_layer_.is_linear     = false;
-        mtp_layer_.attn_hc       = load_hc(l0_, mst, mp + ".attn_hyper_connection", hc_dim, hc_lr, true, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream);
-        mtp_layer_.mlp_hc        = load_hc(l0_, mst, mp + ".mlp_hyper_connection",  hc_dim, hc_lr, true, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream);
+        mtp_layer_.attn_hc       = load_hc(l0_, mst, mp + ".attn_hyper_connection", hc_dim, hc_lr, true, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream, nullptr, nullptr, shared_host_artifacts_);
+        mtp_layer_.mlp_hc        = load_hc(l0_, mst, mp + ".mlp_hyper_connection",  hc_dim, hc_lr, true, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream, nullptr, nullptr, shared_host_artifacts_);
         mtp_layer_.qkv_gate_proj = load_mtp_linear_auto({mp + ".self_attn.q_proj", mp + ".self_attn.k_proj", mp + ".self_attn.v_proj"}, H, qsa_qkvg_dim);
         mtp_layer_.attn_o_proj   = load_mtp_linear_auto({mp + ".self_attn.o_proj"}, qsa_q_dim, H);
         mtp_layer_.q_norm        = upload_bf16(l0_, mst, mp + ".self_attn.q_norm.weight", cfg_.head_dim);
@@ -11308,8 +11451,8 @@ void Qwen4Engine::prefetch_next_chunk(PrefillPrefetchHint hint, int M, bool is_v
             // for exact validation even if a different job is admitted between chunks.
             if (scheduler_ple_hint_)
                 prefetch_inputs_.assign(next_toks - std::min(2, hint.next_pos0), next_toks + hint.next_M);
-            ngram_table_.gather_batch_with_embeds(hint.full_prompt, hint.next_pos0, hint.next_M, dst_ple,
-                                                  h_embed_tokens_.data(), cfg_.hidden_size,
+            ngram().gather_batch_with_embeds(hint.full_prompt, hint.next_pos0, hint.next_M, dst_ple,
+                                                  embed_tokens().data(), cfg_.hidden_size,
                                                   dst_emb, dst_pos);
             prefetch_ready_bank_ = dst_bank;
             prefetch_pos0_ = hint.next_pos0;
@@ -11357,8 +11500,8 @@ void Qwen4Engine::gather_host_inputs(const int* tok_ids, int pos0, int M, bool c
             if (tid < 0 || tid >= cfg_.vocab_size) throw std::runtime_error("Token ID out of range");
             token_history_[pos0 + m] = tid;
         }
-        ngram_table_.gather_batch_with_embeds(token_history_.data(), pos0, M, h_ple_stage_,
-                                              h_embed_tokens_.data(), cfg_.hidden_size,
+        ngram().gather_batch_with_embeds(token_history_.data(), pos0, M, h_ple_stage_,
+                                              embed_tokens().data(), cfg_.hidden_size,
                                               h_emb_stage_, h_pos_stage_);
         if (!commit_hist) {
             token_history_.resize((size_t)pos0);
@@ -11370,15 +11513,15 @@ void Qwen4Engine::gather_host_inputs(const int* tok_ids, int pos0, int M, bool c
         for (int m = 0; m < M; ++m) {
             int tid = tok_ids[m];
             if (tid < 0 || tid >= cfg_.vocab_size) throw std::runtime_error("Token ID out of range");
-            const uint16_t* src_emb = h_embed_tokens_.data() + (size_t)tid * cfg_.hidden_size;
+            const uint16_t* src_emb = embed_tokens().data() + (size_t)tid * cfg_.hidden_size;
             std::memcpy(h_emb_stage_ + (size_t)m * cfg_.hidden_size, src_emb, (size_t)cfg_.hidden_size * 2);
             h_pos_stage_[m] = (m < fork_idx) ? (pos0 + m) : (pos0 + 1 + (m - fork_idx));
         }
         for (int m = 0; m < fork_idx; ++m) token_history_[pos0 + m] = tok_ids[m];
-        ngram_table_.gather_batch(token_history_.data(), pos0, fork_idx, h_ple_stage_);
+        ngram().gather_batch(token_history_.data(), pos0, fork_idx, h_ple_stage_);
         token_history_[pos0 + 1] = tok_ids[fork_idx];
         token_history_[pos0 + 2] = tok_ids[fork_idx + 1];
-        ngram_table_.gather_batch(token_history_.data(), pos0 + 1, 2,
+        ngram().gather_batch(token_history_.data(), pos0 + 1, 2,
                                   h_ple_stage_ + (size_t)fork_idx * cfg_.ple_embed_dim);
         if (!commit_hist) token_history_.resize((size_t)pos0);
         return;
@@ -11388,7 +11531,7 @@ void Qwen4Engine::gather_host_inputs(const int* tok_ids, int pos0, int M, bool c
         if (tid < 0 || tid >= cfg_.vocab_size) throw std::runtime_error("Token ID out of range");
         int pos = pos0 + m;
         token_history_[pos] = tid;
-        const uint16_t* src_emb = h_embed_tokens_.data() + (size_t)tid * cfg_.hidden_size;
+        const uint16_t* src_emb = embed_tokens().data() + (size_t)tid * cfg_.hidden_size;
         if (!vision_ctx_.spans.empty()) {
             for (const auto& sp : vision_ctx_.spans) {
                 if (pos >= sp.prompt_pos && pos < sp.prompt_pos + sp.num_tokens && sp.embeds_bf16) {
@@ -11406,7 +11549,7 @@ void Qwen4Engine::gather_host_inputs(const int* tok_ids, int pos0, int M, bool c
             std::copy(rp.begin(), rp.end(), h_mrope_stage_ + m * 3);
         }
     }
-    ngram_table_.gather_batch(token_history_.data(), pos0, M, h_ple_stage_);
+    ngram().gather_batch(token_history_.data(), pos0, M, h_ple_stage_);
     if (!commit_hist) {
         token_history_.resize((size_t)pos0);
     }
@@ -14090,7 +14233,6 @@ void Qwen4Engine::launch_lora_shared_down(const Q4LayerWeights& lw, void* dst, i
 
 void Qwen4Engine::slab_validate_config() {
     if (slab_tokens_ <= 0) {
-        if (qsa_slab_attn_fast_) throw std::runtime_error("Fail-closed: XE_QSA_SLAB_ATTN_FAST requires XE_KV_SLAB_TOKENS");
         if (qsa_slab_attn_geom_) throw std::runtime_error("Fail-closed: XE_QSA_SLAB_ATTN_GEOM requires XE_KV_SLAB_TOKENS");
         if (qsa_slab_attn_geom2_) throw std::runtime_error("Fail-closed: XE_QSA_SLAB_ATTN_GEOM2 requires XE_KV_SLAB_TOKENS");
         if (qkv_slab_packed_) throw std::runtime_error("Fail-closed: XE_QKV_SLAB_PACKED requires XE_KV_SLAB_TOKENS");
@@ -14125,6 +14267,18 @@ void Qwen4Engine::slab_validate_config() {
     }
     slab_long_context_ = max_seq_ > 8192;
     slab_enabled_ = true;
+    if (slab_batch_future_evict_ && !slab_batch_enabled_)
+        throw std::runtime_error("Fail-closed: XE_SLAB_BATCH_FUTURE_EVICT requires XE_KV_SLAB_BATCH_SUFFIX=1");
+    if (slab_batch_early_first_ && !slab_batch_enabled_)
+        throw std::runtime_error("Fail-closed: XE_SLAB_BATCH_EARLY_FIRST requires XE_KV_SLAB_BATCH_SUFFIX=1");
+    if (slab_batch_pretouch_ && !slab_batch_enabled_)
+        throw std::runtime_error("Fail-closed: XE_SLAB_BATCH_PRETOUCH requires XE_KV_SLAB_BATCH_SUFFIX=1");
+    if (slab_batch_tile_pipeline_ && !slab_batch_enabled_)
+        throw std::runtime_error("Fail-closed: XE_SLAB_BATCH_TILE_PIPELINE requires XE_KV_SLAB_BATCH_SUFFIX=1");
+    if (slab_batch_tile_pipeline_ && !slab_batch_prefetch_)
+        throw std::runtime_error("Fail-closed: XE_SLAB_BATCH_TILE_PIPELINE requires XE_SLAB_BATCH_PREFETCH=1");
+    if (slab_batch_host_fast_ && !slab_batch_enabled_)
+        throw std::runtime_error("Fail-closed: XE_SLAB_BATCH_HOST_FAST requires XE_KV_SLAB_BATCH_SUFFIX=1");
     if (slab_batch_enabled_) {
         if (!slab_long_context_)
             throw std::runtime_error("Fail-closed: XE_KV_SLAB_BATCH_SUFFIX requires long-context slab mode (max_seq > 8192)");
@@ -14183,7 +14337,8 @@ void Qwen4Engine::slab_alloc() {
     const size_t vs_bytes = ks_bytes;
     const size_t small_host = 64 + (size_t)Q * sizeof(int) +
                               (size_t)kQ4SlabSelSlots * sizeof(int) + (size_t)kQ4SlabSelGroups * sizeof(int) +
-                              batch_tail_bytes + batch_sel_groups_bytes + batch_sel_slots_bytes;
+                              batch_tail_bytes + batch_sel_groups_bytes + batch_sel_slots_bytes + batch_sel_groups_bytes +
+                              (slab_batch_tile_pipeline_ ? batch_sel_slots_bytes : 0);
     const size_t pinned_need = cold_bytes + k_lin_bytes + v_lin_bytes + ks_bytes + vs_bytes + block + small_host + 4096;
     struct rlimit rl{};
     if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
@@ -14238,15 +14393,24 @@ void Qwen4Engine::slab_alloc() {
         d_slab_batch_sel_slots_ = l0_.alloc_device(batch_sel_slots_bytes, 64);
         h_slab_batch_tail_slots_ = static_cast<int*>(l0_.alloc_host_cached(batch_tail_bytes, 64));
         h_slab_batch_sel_groups_ = static_cast<int*>(l0_.alloc_host_cached(batch_sel_groups_bytes, 64));
+        h_slab_batch_first_sel_groups_ = static_cast<int*>(l0_.alloc_host_cached(batch_sel_groups_bytes, 64));
         h_slab_batch_sel_slots_ = static_cast<int*>(l0_.alloc_host_cached(batch_sel_slots_bytes, 64));
+        if (slab_batch_tile_pipeline_) {
+            h_slab_batch_sel_slots_alt_ = static_cast<int*>(l0_.alloc_host_cached(batch_sel_slots_bytes, 64));
+            if (h_slab_batch_sel_slots_alt_ == nullptr)
+                throw std::runtime_error("Fail-closed: KV slab batch tile pipeline host staging allocation failed");
+            std::memset(h_slab_batch_sel_slots_alt_, 0, batch_sel_slots_bytes);
+        }
         std::memset(h_slab_batch_tail_slots_, 0, batch_tail_bytes);
         std::memset(h_slab_batch_sel_groups_, 0, batch_sel_groups_bytes);
+        std::memset(h_slab_batch_first_sel_groups_, 0, batch_sel_groups_bytes);
         std::memset(h_slab_batch_sel_slots_, 0, batch_sel_slots_bytes);
     }
     slab_pinned_bytes_ += 64 + (size_t)Q * sizeof(int) +
                           (size_t)kQ4SlabSelSlots * sizeof(int) + (size_t)kQ4SlabSelGroups * sizeof(int) +
                           k_lin_bytes + v_lin_bytes + ks_bytes + vs_bytes + block +
-                          batch_tail_bytes + batch_sel_groups_bytes + batch_sel_slots_bytes;
+                          batch_tail_bytes + batch_sel_groups_bytes + batch_sel_slots_bytes + batch_sel_groups_bytes +
+                          (slab_batch_tile_pipeline_ ? batch_sel_slots_bytes : 0);
     std::memset(h_slab_tail_slot_, 0, 64);
     std::memset(h_slab_tail_slots_, 0, Q * sizeof(int));
     std::memset(h_slab_sel_slots_, 0, (size_t)kQ4SlabSelSlots * sizeof(int));
@@ -14260,7 +14424,11 @@ void Qwen4Engine::slab_alloc() {
         pinned_ptrs.insert(pinned_ptrs.end(), {
             static_cast<void*>(h_slab_batch_tail_slots_),
             static_cast<void*>(h_slab_batch_sel_groups_),
+            static_cast<void*>(h_slab_batch_first_sel_groups_),
             static_cast<void*>(h_slab_batch_sel_slots_)});
+        if (h_slab_batch_sel_slots_alt_ != nullptr) {
+            pinned_ptrs.push_back(static_cast<void*>(h_slab_batch_sel_slots_alt_));
+        }
     }
     if (!slab_long_context_) {
         pinned_ptrs.insert(pinned_ptrs.end(), {
@@ -14275,7 +14443,7 @@ void Qwen4Engine::slab_alloc() {
     // request event and one BCS ready event, plus tail-slot upload ready. Allocated through the scoped
     // L0Runtime event-pool helper so pool scope/rollback rules stay centralized.
     {
-        const uint32_t n_ev = (uint32_t)(2 * Q + 1);
+        const uint32_t n_ev = (uint32_t)(2 * Q + 5);
         try {
             slab_event_pool_ = l0_.create_event_pool(n_ev, L0Runtime::EventScope::HostVisible);
         } catch (const std::exception& e) {
@@ -14287,7 +14455,11 @@ void Qwen4Engine::slab_alloc() {
             const ze_event_handle_t ev = slab_event_pool_.at(i);
             if (i < (uint32_t)Q) slab_ev_req_[i] = ev;
             else if (i < (uint32_t)(2 * Q)) slab_ev_ready_[(size_t)i - Q] = ev;
-            else slab_ev_tail_ready_ = ev;
+            else if (i == (uint32_t)(2 * Q)) slab_ev_tail_ready_ = ev;
+            else if (i == (uint32_t)(2 * Q + 1)) slab_ev_first_sel_ = ev;
+            else if (i == (uint32_t)(2 * Q + 2)) slab_ev_full_sel_ = ev;
+            else if (i == (uint32_t)(2 * Q + 3)) slab_ev_tile_[0] = ev;
+            else slab_ev_tile_[1] = ev;
         }
     }
     vram_static_kv_bytes_ += slab_device_bytes_;
@@ -14298,7 +14470,7 @@ void Qwen4Engine::slab_alloc() {
                  Q, (double)slab_device_bytes_ / 1048576.0, slab_slots_, slab_block_bytes_,
                  (double)(cold_bytes) / 1048576.0, slab_num_groups_, slab_block_bytes_,
                  (double)(slab_pinned_bytes_ - cold_bytes) / 1048576.0, (double)slab_device_bytes_ / 1048576.0,
-                 (size_t)(2 * Q + 1),
+                 (size_t)(2 * Q + 5),
                  slab_long_context_ ? " | long-context snapshot handoff: linear device KV skipped, linear host staging skipped" : "");
 }
 
@@ -14444,7 +14616,15 @@ int Qwen4Engine::slab_batch_attention_splits(int M, int Hq) const {
     return mid_slots_ >= (size_t)Hq * (size_t)splits ? splits : 0;
 }
 
-void Qwen4Engine::slab_run_batch_attention(int layer_id, int M, int Hq, int sp_splits) {
+int Qwen4Engine::slab_batch_tile_row_cap(int M, int Hq, int sp_splits) const {
+    if (M <= 0 || Hq <= 0 || sp_splits <= 0) return 0;
+    const size_t mid_rows_cap = mid_slots_ / ((size_t)Hq * (size_t)sp_splits);
+    if (mid_rows_cap < 1) return 0;
+    const int max_tile_rows = (int)std::min<size_t>(mid_rows_cap, (size_t)M);
+    return (slab_batch_prefetch_ && max_tile_rows > 48) ? 48 : max_tile_rows;
+}
+
+void Qwen4Engine::slab_run_batch_attention(int layer_id, int M, int Hq, int sp_splits, int early_first_rows) {
     if (!slab_active_ || !slab_long_context_ || !slab_batch_enabled_ || !slab_batch_step_ ||
         !slab_decode_step_ || slab_recording_) {
         throw std::runtime_error("Fail-closed: KV slab batch attention in invalid state");
@@ -14456,7 +14636,7 @@ void Qwen4Engine::slab_run_batch_attention(int layer_id, int M, int Hq, int sp_s
         throw std::runtime_error("Fail-closed: KV slab batch attention invalid geometry");
     }
     if (d_slab_batch_sel_slots_ == nullptr || h_slab_batch_sel_groups_ == nullptr ||
-        h_slab_batch_sel_slots_ == nullptr) {
+        h_slab_batch_sel_slots_ == nullptr || h_slab_batch_first_sel_groups_ == nullptr) {
         throw std::runtime_error("Fail-closed: KV slab batch selection staging is not allocated");
     }
     if (slab_bcs_cl_ == nullptr || slab_ev_tail_ready_ == nullptr) {
@@ -14474,14 +14654,11 @@ void Qwen4Engine::slab_run_batch_attention(int layer_id, int M, int Hq, int sp_s
     // that the next tile's selections usually fit in the remaining slab slots and its BCS fetch can
     // run concurrently with the current tile's attention kernel.
     const int tile_row_cap = (slab_batch_prefetch_ && max_tile_rows > 48) ? 48 : max_tile_rows;
+    const bool early = early_first_rows > 0;
+    if (early && (early_first_rows > M || slab_ev_first_sel_ == nullptr || slab_ev_full_sel_ == nullptr)) {
+        throw std::runtime_error("Fail-closed: KV slab batch early-first selection event/staging missing");
+    }
     const size_t sel_groups_bytes = (size_t)M * (size_t)kQ4SlabSelGroups * sizeof(int);
-    l0_.drain_deferred();
-    l0_.d2h(h_slab_batch_sel_groups_, d_idx_sel_, sel_groups_bytes);
-    l0_.sync();
-    const int pinned = slab_cache_.pinned_count(layer_id);
-    const std::vector<Q4SlabSelTile> tiles = q4_slab_plan_selection_tiles(
-        reinterpret_cast<const int32_t*>(h_slab_batch_sel_groups_), M, slab_batch_pos0_,
-        slab_num_groups_, slab_slots_, pinned, tile_row_cap);
     const int Hkv = qsa_hkv_local_;
     const int D = cfg_.head_dim;
     if (Hq % Hkv != 0) {
@@ -14489,13 +14666,20 @@ void Qwen4Engine::slab_run_batch_attention(int layer_id, int M, int Hq, int sp_s
     }
     const int gqa = Hq / Hkv;
     const float scale = 1.0f / std::sqrt((float)D);
-    for (const Q4SlabSelTile& tile : tiles) {
-        if (tile.row0 < 0 || tile.rows <= 0 || tile.row0 + tile.rows > M ||
-            tile.rows > tile_row_cap) {
-            throw std::logic_error("KV slab batch attention tile plan out of range");
-        }
+    const bool pipeline = slab_batch_tile_pipeline_;
+    if (pipeline && (!slab_batch_prefetch_ || h_slab_batch_sel_slots_alt_ == nullptr ||
+                     slab_ev_tile_[0] == nullptr || slab_ev_tile_[1] == nullptr)) {
+        throw std::runtime_error("Fail-closed: KV slab batch tile pipeline staging/events missing");
     }
-    auto map_tile = [&](const Q4SlabSelTile& tile, int* out_slots) {
+    if (pipeline) {
+        // The previous QSA layer's tail prep synced the main list, so both temporary tile events are idle.
+        l0_.event_host_reset(slab_ev_tile_[0]);
+        l0_.event_host_reset(slab_ev_tile_[1]);
+    }
+    int* host_sel_banks[2] = {h_slab_batch_sel_slots_,
+                              pipeline ? h_slab_batch_sel_slots_alt_ : h_slab_batch_sel_slots_};
+    auto map_tile_from = [&](const Q4SlabSelTile& tile, const int* sel_base, int* out_slots,
+                             bool touch_hits = true) {
         std::vector<Q4SlabCopyOp> ops;
         std::fill(out_slots, out_slots + (size_t)tile.rows * kQ4SlabSelSlots, -1);
         for (int local = 0; local < tile.rows; ++local) {
@@ -14507,10 +14691,15 @@ void Qwen4Engine::slab_run_batch_attention(int layer_id, int M, int Hq, int sp_s
                 throw std::runtime_error("Fail-closed: KV slab batch row tail slot/group mismatch at row " +
                                          std::to_string(row));
             }
-            const int* sel_g = h_slab_batch_sel_groups_ + (size_t)row * kQ4SlabSelGroups;
+            const int* sel_g = sel_base + (size_t)row * kQ4SlabSelGroups;
             int* sel_s = out_slots + (size_t)local * kQ4SlabSelSlots;
-            slab_cache_.map_selected(layer_id, sel_g, kQ4SlabSelGroups, tail_slot, ops, sel_s,
-                                     slab_stats_);
+            if (slab_batch_host_fast_) {
+                slab_cache_.map_selected_validated(layer_id, sel_g, tail_slot, ops, sel_s,
+                                                   slab_stats_, touch_hits);
+            } else {
+                slab_cache_.map_selected(layer_id, sel_g, kQ4SlabSelGroups, tail_slot, ops, sel_s,
+                                         slab_stats_, touch_hits);
+            }
         }
         return ops;
     };
@@ -14525,9 +14714,10 @@ void Qwen4Engine::slab_run_batch_attention(int layer_id, int M, int Hq, int sp_s
     };
     const ze_kernel_handle_t slab_s1 = (qsa_slab_attn_fast_ && k_qsa_sparse_s1_i8_slab_fast_ != nullptr)
         ? k_qsa_sparse_s1_i8_slab_fast_ : k_qsa_sparse_s1_i8_slab_;
-    auto launch_tile = [&](const Q4SlabSelTile& tile) {
+    auto launch_tile = [&](const Q4SlabSelTile& tile, int bank) {
+        if (bank < 0 || bank > 1) throw std::logic_error("KV slab batch tile bank out of range");
         slab_host_dma_fence();
-        l0_.h2d(d_slab_batch_sel_slots_, h_slab_batch_sel_slots_,
+        l0_.h2d(d_slab_batch_sel_slots_, host_sel_banks[bank],
                 (size_t)tile.rows * kQ4SlabSelSlots * sizeof(int));
         void* qptr = static_cast<uint16_t*>(d_q_) + (size_t)tile.row0 * (size_t)Hq * (size_t)D;
         int* posptr = static_cast<int*>(d_positions_) + tile.row0;
@@ -14540,82 +14730,288 @@ void Qwen4Engine::slab_run_batch_attention(int layer_id, int M, int Hq, int sp_s
         }
         l0_.launch(k_attn_dec_s2_, (uint32_t)Hq, (uint32_t)tile.rows, 1u, 256u, 1u, 1u,
                    d_mid_o_, d_mid_ml_, outptr, Hq, D, sp_splits);
+        if (pipeline) l0_.ccs_barrier_signal(slab_ev_tile_[bank]);
+    };
+    bool bank_busy[2] = {false, false};
+    auto wait_tile_bank = [&](int bank) {
+        if (!pipeline || !bank_busy[bank]) return;
+        if (!l0_.event_host_wait(slab_ev_tile_[bank], 10ULL * 1000ULL * 1000ULL * 1000ULL)) {
+            throw std::runtime_error("Fail-closed: KV slab batch tile completion event timeout");
+        }
+        l0_.event_host_reset(slab_ev_tile_[bank]);
+        bank_busy[bank] = false;
+    };
+    auto launch_tile_banked = [&](const Q4SlabSelTile& tile, int bank) {
+        if (pipeline && bank_busy[bank]) {
+            throw std::logic_error("KV slab batch tile pipeline host bank still busy");
+        }
+        launch_tile(tile, bank);
+        if (pipeline) bank_busy[bank] = true;
+    };
+    int pinned = -1;
+    Q4SlabSelTile early_tile{};
+    std::vector<std::vector<int>> early_tile_groups;
+    bool early_launched = false;
+    if (early) {
+        // The caller queued the first rows' selector D2H right after the first indexer chunk and the
+        // full-batch selector D2H after the remaining chunks. Map/fetch/launch tile 0 while the GPU is
+        // still running the remaining indexer chunks; the BCS wait overlaps that compute.
+        if (!l0_.event_host_wait(slab_ev_first_sel_, 10ULL * 1000ULL * 1000ULL * 1000ULL)) {
+            throw std::runtime_error("Fail-closed: KV slab batch early selector copy timeout");
+        }
+        l0_.event_host_reset(slab_ev_first_sel_);
+        pinned = slab_cache_.pinned_count(layer_id);
+        const std::vector<Q4SlabSelTile> early_tiles = q4_slab_plan_selection_tiles(
+            reinterpret_cast<const int32_t*>(h_slab_batch_first_sel_groups_), early_first_rows,
+            slab_batch_pos0_, slab_num_groups_, slab_slots_, pinned, tile_row_cap, &early_tile_groups);
+        if (early_tiles.empty()) {
+            throw std::runtime_error("Fail-closed: KV slab batch early-first produced no tile");
+        }
+        early_tile = early_tiles[0];
+        if (early_tile.row0 != 0 || early_tile.rows <= 0 || early_tile.rows > early_first_rows ||
+            early_tile.rows > tile_row_cap || early_tile_groups.size() != early_tiles.size()) {
+            throw std::logic_error("KV slab batch early-first tile plan out of range");
+        }
+        if (slab_batch_pretouch_) {
+            slab_cache_.touch_groups(layer_id, early_tile_groups[0].data(), (int)early_tile_groups[0].size());
+        }
+        auto ops = map_tile_from(early_tile, h_slab_batch_first_sel_groups_, host_sel_banks[0],
+                                 !slab_batch_pretouch_);
+        wait_copy_ops(ops);
+        launch_tile_banked(early_tile, 0);
+        early_launched = true;
+        if (!l0_.event_host_wait(slab_ev_full_sel_, 10ULL * 1000ULL * 1000ULL * 1000ULL)) {
+            throw std::runtime_error("Fail-closed: KV slab batch full selector copy timeout");
+        }
+        l0_.event_host_reset(slab_ev_full_sel_);
+    } else {
+        l0_.drain_deferred();
+        l0_.d2h(h_slab_batch_sel_groups_, d_idx_sel_, sel_groups_bytes);
+        l0_.sync();
+    }
+    if (pinned < 0) pinned = slab_cache_.pinned_count(layer_id);
+    std::vector<std::vector<int>> tile_groups;
+    const std::vector<Q4SlabSelTile> tiles = q4_slab_plan_selection_tiles(
+        reinterpret_cast<const int32_t*>(h_slab_batch_sel_groups_), M, slab_batch_pos0_,
+        slab_num_groups_, slab_slots_, pinned, tile_row_cap, &tile_groups);
+    for (const Q4SlabSelTile& tile : tiles) {
+        if (tile.row0 < 0 || tile.rows <= 0 || tile.row0 + tile.rows > M ||
+            tile.rows > tile_row_cap) {
+            throw std::logic_error("KV slab batch attention tile plan out of range");
+        }
+    }
+    if (early_launched) {
+        if (tiles.empty() || tiles[0].row0 != early_tile.row0 || tiles[0].rows != early_tile.rows ||
+            tiles[0].distinct_groups != early_tile.distinct_groups) {
+            throw std::logic_error("KV slab batch early-first tile plan mismatch");
+        }
+    }
+    // Opt-in future-aware (Belady) eviction over the planned tile sequence: each resident slot
+    // gets a bucket equal to the next tile that selects its group (last bucket = never again);
+    // alloc_slot evicts from the highest bucket. Only slot choice changes; fetched bytes and
+    // per-row arithmetic are identical.
+    const bool use_future_evict = slab_batch_future_evict_ && tiles.size() > 1 && tiles.size() <= 64;
+    std::vector<uint64_t> future_mask;
+    int future_never_bucket = 0;
+    struct PriorityEvictGuard {
+        Q4SlabBlockCache* cache = nullptr;
+        int layer = -1;
+        bool active = false;
+        ~PriorityEvictGuard() { if (active) cache->end_priority_eviction(layer); }
+    } future_guard;
+    if (use_future_evict) {
+        future_never_bucket = (int)tiles.size();
+        if (tile_groups.size() != tiles.size()) {
+            throw std::logic_error("KV slab batch tile group lists missing");
+        }
+        future_mask.assign((size_t)slab_num_groups_, 0);
+        for (size_t t = 0; t < tiles.size(); ++t) {
+            const uint64_t bit = 1ULL << t;
+            for (int g : tile_groups[t]) future_mask[(size_t)g] |= bit;
+        }
+        const auto first_bit = [](uint64_t m) -> int {
+            int b = 0;
+            while ((m & 1ULL) == 0) { m >>= 1; ++b; }
+            return b;
+        };
+        std::vector<int32_t> gb((size_t)slab_num_groups_, future_never_bucket);
+        for (int g = 0; g < slab_num_groups_; ++g) {
+            if (future_mask[(size_t)g]) gb[(size_t)g] = first_bit(future_mask[(size_t)g]);
+        }
+        slab_cache_.begin_priority_eviction(layer_id, future_never_bucket + 1, gb);
+        future_guard.cache = &slab_cache_;
+        future_guard.layer = layer_id;
+        future_guard.active = true;
+    }
+    auto advance_tile_priority = [&](int t) {
+        if (!use_future_evict || t < 0 || t >= (int)tiles.size()) return;
+        const uint64_t bit = 1ULL << (unsigned)t;
+        for (int g : tile_groups[(size_t)t]) {
+            future_mask[(size_t)g] &= ~bit;
+            const uint64_t m = future_mask[(size_t)g];
+            int nb = future_never_bucket;
+            if (m) {
+                nb = 0;
+                uint64_t x = m;
+                while ((x & 1ULL) == 0) { x >>= 1; ++nb; }
+            }
+            slab_cache_.update_group_bucket(layer_id, g, nb);
+        }
     };
     if (tiles.empty()) return;
 
-    // First tile: GPU is idle, prepare and launch normally.
-    {
-        auto ops = map_tile(tiles[0], h_slab_batch_sel_slots_);
+    auto map_tile_at = [&](size_t ti, int* out_slots) {
+        if (ti >= tiles.size() || ti >= tile_groups.size()) {
+            throw std::logic_error("KV slab batch tile index/groups out of range");
+        }
+        if (slab_batch_pretouch_) {
+            slab_cache_.touch_groups(layer_id, tile_groups[ti].data(), (int)tile_groups[ti].size());
+        }
+        return map_tile_from(tiles[ti], h_slab_batch_sel_groups_, out_slots, !slab_batch_pretouch_);
+    };
+    if (!early_launched) {
+        auto ops = map_tile_at(0, host_sel_banks[0]);
         wait_copy_ops(ops);
-        launch_tile(tiles[0]);
+        launch_tile_banked(tiles[0], 0);
     }
 
     std::vector<int> prefetch_slots;
-    std::vector<uint8_t> current_used;
+    std::vector<int> current_used;
     std::vector<int> seen;
+    std::vector<int> prev_slots;
+    std::vector<int> slot_seen;
+    int slot_epoch = 0, current_epoch = 0;
     if (slab_batch_prefetch_) {
         prefetch_slots.resize((size_t)tile_row_cap * kQ4SlabSelSlots, -1);
-        current_used.resize((size_t)slab_slots_, 0);
-        seen.assign((size_t)slab_num_groups_, -1);
+        current_used.assign((size_t)slab_slots_, 0);
+        slot_seen.assign((size_t)slab_slots_, 0);
+        prev_slots.reserve((size_t)slab_slots_);
+        if (!use_future_evict) seen.assign((size_t)slab_num_groups_, -1);
     }
     int prefetch_stamp = 0;
     for (size_t ti = 1; ti < tiles.size(); ++ti) {
+        advance_tile_priority((int)ti - 1);
         const Q4SlabSelTile& prev = tiles[ti - 1];
         const Q4SlabSelTile& tile = tiles[ti];
         bool prefetched = false;
         if (slab_batch_prefetch_) {
-            const int prev_slot_count = prev.rows * kQ4SlabSelSlots;
-            const int extra = slab_cache_.pin_temp_slots(layer_id, h_slab_batch_sel_slots_, prev_slot_count);
-            const int total_pinned = slab_cache_.pinned_count(layer_id) + extra;
+            const int bank = pipeline ? (int)(ti & 1) : 0;
+            const int prev_bank = pipeline ? (int)((ti - 1) & 1) : 0;
+            if (pipeline) wait_tile_bank(bank); // tile ti-2 completion: its bank and slots are now idle
+            ++slot_epoch;
+            if (slot_epoch == INT_MAX) { std::fill(slot_seen.begin(), slot_seen.end(), 0); slot_epoch = 1; }
+            prev_slots.clear();
+            if (slab_batch_host_fast_) {
+                // Exact union of the previous tile's selected slots + row tail slots from the planner's
+                // unique group list (no 48x513 row scan; same set as the mapped sel_slots array).
+                const std::vector<int>& pg = (ti == 1 && early_launched) ? early_tile_groups[0]
+                                                                         : tile_groups[ti - 1];
+                for (int g : pg) {
+                    const int s = slab_cache_.slot_for_group(layer_id, g);
+                    if (s >= 0 && slot_seen[(size_t)s] != slot_epoch) {
+                        slot_seen[(size_t)s] = slot_epoch;
+                        prev_slots.push_back(s);
+                    }
+                }
+                for (int row = prev.row0; row < prev.row0 + prev.rows; ++row) {
+                    const int s = slab_batch_row_tail_slots_[(size_t)row];
+                    if (s >= 0 && slot_seen[(size_t)s] != slot_epoch) {
+                        slot_seen[(size_t)s] = slot_epoch;
+                        prev_slots.push_back(s);
+                    }
+                }
+            } else {
+                const int prev_slot_count = prev.rows * kQ4SlabSelSlots;
+                const int* prev_src = host_sel_banks[prev_bank];
+                for (int i = 0; i < prev_slot_count; ++i) {
+                    const int s = prev_src[i];
+                    if (s >= 0 && slot_seen[(size_t)s] != slot_epoch) {
+                        slot_seen[(size_t)s] = slot_epoch;
+                        prev_slots.push_back(s);
+                    }
+                }
+            }
+            const int extra = slab_cache_.pin_temp_slots(layer_id, prev_slots.data(), (int)prev_slots.size());
+            const int total_pinned = pinned + extra;
             bool can_prefetch = false;
             if (total_pinned <= slab_slots_) {
-                std::fill(current_used.begin(), current_used.end(), 0);
-                for (int i = 0; i < prev_slot_count; ++i) {
-                    const int s = h_slab_batch_sel_slots_[i];
-                    if (s >= 0) current_used[(size_t)s] = 1;
-                }
-                const int stamp = ++prefetch_stamp;
+                ++current_epoch;
+                if (current_epoch == INT_MAX) { std::fill(current_used.begin(), current_used.end(), 0); current_epoch = 1; }
+                for (int s : prev_slots) current_used[(size_t)s] = current_epoch;
                 int shared = 0;
-                for (int local = 0; local < tile.rows; ++local) {
-                    const int row = tile.row0 + local;
-                    const int* sel_g = h_slab_batch_sel_groups_ + (size_t)row * kQ4SlabSelGroups;
-                    for (int i = 0; i < kQ4SlabSelGroups; ++i) {
-                        const int g = sel_g[i];
-                        if (g < 0 || seen[(size_t)g] == stamp) continue;
-                        seen[(size_t)g] = stamp;
+                if (use_future_evict || slab_batch_host_fast_) {
+                    // tile_groups already holds the unique selected groups of every tile.
+                    for (int g : tile_groups[ti]) {
                         const int s = slab_cache_.slot_for_group(layer_id, g);
-                        if (s >= 0 && current_used[(size_t)s]) ++shared;
+                        if (s >= 0 && current_used[(size_t)s] == current_epoch) ++shared;
+                    }
+                } else {
+                    const int stamp = ++prefetch_stamp;
+                    for (int local = 0; local < tile.rows; ++local) {
+                        const int row = tile.row0 + local;
+                        const int* sel_g = h_slab_batch_sel_groups_ + (size_t)row * kQ4SlabSelGroups;
+                        for (int i = 0; i < kQ4SlabSelGroups; ++i) {
+                            const int g = sel_g[i];
+                            if (g < 0 || seen[(size_t)g] == stamp) continue;
+                            seen[(size_t)g] = stamp;
+                            const int s = slab_cache_.slot_for_group(layer_id, g);
+                            if (s >= 0 && current_used[(size_t)s] == current_epoch) ++shared;
+                        }
                     }
                 }
                 can_prefetch = (tile.distinct_groups - shared <= slab_slots_ - total_pinned);
             }
+            if (pipeline) {
+                if (can_prefetch) {
+                    // Map/BCS-fetch the next tile into slots disjoint from the still-queued previous tile,
+                    // then queue its launch on the in-order main list behind that tile without syncing.
+                    auto ops = map_tile_at(ti, prefetch_slots.data());
+                    wait_copy_ops(ops);
+                    prefetched = true;
+                    // No allocation happens until the next iteration waits the previous tile's event.
+                    slab_cache_.unpin_temp_slots(layer_id, prev_slots.data(), (int)prev_slots.size());
+                    std::memcpy(host_sel_banks[bank], prefetch_slots.data(),
+                                (size_t)tile.rows * kQ4SlabSelSlots * sizeof(int));
+                    launch_tile_banked(tile, bank);
+                } else {
+                    // Capacity fallback: drain the previous tile, then map/fetch/launch directly.
+                    slab_cache_.unpin_temp_slots(layer_id, prev_slots.data(), (int)prev_slots.size());
+                    wait_tile_bank(prev_bank);
+                    auto ops = map_tile_at(ti, host_sel_banks[bank]);
+                    wait_copy_ops(ops);
+                    launch_tile_banked(tile, bank);
+                }
+                continue;
+            }
             if (can_prefetch) {
                 // Map and BCS-fetch the next tile into slots disjoint from the pinned in-flight tile.
                 // The BCS wait overlaps the current tile's asynchronous attention compute.
-                auto ops = map_tile(tile, prefetch_slots.data());
+                auto ops = map_tile_at(ti, prefetch_slots.data());
                 wait_copy_ops(ops);
                 prefetched = true;
+                // Safe before sync: the BCS fetch already finished, and no further cache allocation
+                // happens until after sync guarantees the previous tile's GPU reads have completed.
+                slab_cache_.unpin_temp_slots(layer_id, prev_slots.data(), (int)prev_slots.size());
             } else {
-                slab_cache_.unpin_temp_slots(layer_id, h_slab_batch_sel_slots_, prev_slot_count);
+                slab_cache_.unpin_temp_slots(layer_id, prev_slots.data(), (int)prev_slots.size());
             }
             l0_.sync();
             if (prefetched) {
-                slab_cache_.unpin_temp_slots(layer_id, h_slab_batch_sel_slots_, prev_slot_count);
-                std::memcpy(h_slab_batch_sel_slots_, prefetch_slots.data(),
+                std::memcpy(host_sel_banks[0], prefetch_slots.data(),
                             (size_t)tile.rows * kQ4SlabSelSlots * sizeof(int));
-                launch_tile(tile);
+                launch_tile_banked(tile, 0);
             } else {
-                auto ops = map_tile(tile, h_slab_batch_sel_slots_);
+                auto ops = map_tile_at(ti, host_sel_banks[0]);
                 wait_copy_ops(ops);
-                launch_tile(tile);
+                launch_tile_banked(tile, 0);
             }
         } else {
             // The previous tile's slab attention reads the device slab/selection blocks; wait for it
             // before BCS fetches or the HSelSlots upload can overwrite those blocks.
             l0_.sync();
-            auto ops = map_tile(tile, h_slab_batch_sel_slots_);
+            auto ops = map_tile_at(ti, host_sel_banks[0]);
             wait_copy_ops(ops);
-            launch_tile(tile);
+            launch_tile_banked(tile, 0);
         }
     }
     // The last tile stays in the in-order compute list: launch_qsa_output/MLP/MoE append behind
@@ -15880,8 +16276,13 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             l0_.launch(k_idx_kpool_pack_, pack_work, 1, 1, 256, 1, 1,
                        lw.idx_k_pool, d_idx_k_pack_, idx_max_groups, idx_gs);
         }
-        for (int q0 = sparse_q_off; q0 < q_end; q0 += q_tile) {
-            int qm = std::min(q_tile, q_end - q0);
+        int early_first_rows = 0;
+        if (slab_batch_call && slab_batch_early_first_ && m_dense == 0 && sparse_q_off == 0 && sparse_m == M) {
+            const int sp_early = slab_batch_attention_splits(M, Hq);
+            const int tile_cap = slab_batch_tile_row_cap(M, Hq, sp_early);
+            if (sp_early > 0 && tile_cap > 0 && tile_cap <= q_tile) early_first_rows = tile_cap;
+        }
+        auto launch_idx_chunk = [&](int q0, int qm) {
             void* iq_tile  = static_cast<uint16_t*>(d_idx_q_) + (size_t)q0 * cfg_.idx_q_dim();
             void* pos_tile = positions + q0;
             void* sel_tile = static_cast<int*>(d_idx_sel_) + (size_t)q0 * cfg_.idx_sel_groups();
@@ -15931,6 +16332,27 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                            iq_tile, lw.idx_k_pool, pos_tile, d_idx_scores_, score_stride);
             }
             launch_qsa_topk512(d_idx_scores_, pos_tile, sel_tile, qm, score_stride, score_fused_hist);
+        };
+        if (early_first_rows > 0) {
+            l0_.event_host_reset(slab_ev_first_sel_);
+            const int first_qm = std::min(q_tile, q_end - sparse_q_off);
+            launch_idx_chunk(sparse_q_off, first_qm);
+            l0_.d2h_signal(h_slab_batch_first_sel_groups_, d_idx_sel_,
+                           (size_t)early_first_rows * (size_t)kQ4SlabSelGroups * sizeof(int),
+                           slab_ev_first_sel_);
+            for (int q0 = sparse_q_off + q_tile; q0 < q_end; q0 += q_tile) {
+                const int qm = std::min(q_tile, q_end - q0);
+                launch_idx_chunk(q0, qm);
+            }
+            l0_.event_host_reset(slab_ev_full_sel_);
+            l0_.d2h_signal(h_slab_batch_sel_groups_, d_idx_sel_,
+                           (size_t)M * (size_t)kQ4SlabSelGroups * sizeof(int),
+                           slab_ev_full_sel_);
+        } else {
+            for (int q0 = sparse_q_off; q0 < q_end; q0 += q_tile) {
+                const int qm = std::min(q_tile, q_end - q0);
+                launch_idx_chunk(q0, qm);
+            }
         }
         if (slab_batch_call) {
             if (m_dense != 0 || sparse_q_off != 0 || sparse_m != M) {
@@ -15940,7 +16362,7 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             if (sp_splits <= 0) {
                 throw std::runtime_error("Fail-closed: KV slab batch suffix has no mid attention capacity");
             }
-            slab_run_batch_attention(layer_id, M, Hq, sp_splits);
+            slab_run_batch_attention(layer_id, M, Hq, sp_splits, early_first_rows);
         } else if (kv_asym() && !asym_xmx_pre) {
             launch_qsa_asym_sparse(sparse_q_off, sparse_m, std::min(num_splits, 64));
         } else if (M > step_decode_rows_) {
@@ -18172,12 +18594,54 @@ void Qwen4Engine::init_moe_cache() {
             }
         } else {
             const i8tiers::I8TierTable no_i8;
-            MoeLoadStage moe_load_stage(l0_);
-            for (int l = 0; l < n_layers; ++l) {
-                const std::string lp = "model.language_model.layers." + std::to_string(L0 + l) + ".mlp.experts.";
-                if (l > 0) st.drop_pages();
-                layers_[L0 + l].exp_gate_up = load_q4_moe(l0_, st, lp + "gate_up_proj", E, H, 2 * cfg_.moe_intermediate_size, no_i8, &moe_load_stage);
-                layers_[L0 + l].exp_down    = load_q4_moe(l0_, st, lp + "down_proj",    E, cfg_.moe_intermediate_size, H,  no_i8, &moe_load_stage);
+            bool shared_resident_ok = shared_moe_mirror_ != nullptr && shared_moe_mirror_->find(L0, "model.language_model.layers." + std::to_string(L0) + ".mlp.experts.gate_up_proj.q_pack") != nullptr;
+            if (shared_resident_ok) {
+                for (int l = 0; l < n_layers && shared_resident_ok; ++l) {
+                    const std::string lp = "model.language_model.layers." + std::to_string(L0 + l) + ".mlp.experts.";
+                    for (int which = 0; which < 2 && shared_resident_ok; ++which) {
+                        const std::string prefix = lp + (which == 0 ? "gate_up_proj" : "down_proj");
+                        if (st.has(prefix + ".i8_weight")) { shared_resident_ok = false; break; }
+                        for (const char* suf : {".q_pack", ".u_pack", ".d_row", ".bias_corr"}) {
+                            const std::string name = prefix + suf;
+                            if (!st.has(name)) continue;
+                            const auto& tv = st.get(name);
+                            const auto* e = shared_moe_mirror_->find(L0 + l, name);
+                            if (!e || !e->ptr || e->bytes != tv.nbytes) { shared_resident_ok = false; break; }
+                        }
+                    }
+                }
+            }
+            const auto t_shared0 = std::chrono::steady_clock::now();
+            if (shared_resident_ok) {
+                std::fprintf(stderr, "[moe-cache] shared pinned host mirror reuse for resident slab engine (%.2f GiB, %d layers)\n",
+                             shared_moe_mirror_->total_bytes() / (double)GiB, n_layers);
+                const bool mirror_bcs = mirror_bcs_;
+                bool use_bcs = false;
+                if (mirror_bcs) {
+                    if (!l0_.has_copy_engine() && !l0_.init_copy_engine(1))
+                        throw std::runtime_error("Fail-closed: XE_MIRROR_BCS=1 requires a Level-Zero copy engine");
+                    use_bcs = true;
+                }
+                for (int l = 0; l < n_layers; ++l) {
+                    const std::string lp = "model.language_model.layers." + std::to_string(L0 + l) + ".mlp.experts.";
+                    layers_[L0 + l].exp_gate_up = load_q4_moe_from_shared_mirror(
+                        l0_, st, lp + "gate_up_proj", E, H, 2 * cfg_.moe_intermediate_size, *shared_moe_mirror_, L0 + l, use_bcs, false);
+                    layers_[L0 + l].exp_down = load_q4_moe_from_shared_mirror(
+                        l0_, st, lp + "down_proj", E, cfg_.moe_intermediate_size, H, *shared_moe_mirror_, L0 + l, use_bcs, false);
+                    if (use_bcs) l0_.sync_bcs();
+                    else l0_.sync();
+                }
+                std::fprintf(stderr, "[moe-cache] shared mirror %s upload of %d resident layers done in %.1f ms\n",
+                             use_bcs ? "BCS" : "H2D", n_layers,
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_shared0).count());
+            } else {
+                MoeLoadStage moe_load_stage(l0_);
+                for (int l = 0; l < n_layers; ++l) {
+                    const std::string lp = "model.language_model.layers." + std::to_string(L0 + l) + ".mlp.experts.";
+                    if (l > 0) st.drop_pages();
+                    layers_[L0 + l].exp_gate_up = load_q4_moe(l0_, st, lp + "gate_up_proj", E, H, 2 * cfg_.moe_intermediate_size, no_i8, &moe_load_stage);
+                    layers_[L0 + l].exp_down    = load_q4_moe(l0_, st, lp + "down_proj", E, cfg_.moe_intermediate_size, H, no_i8, &moe_load_stage);
+                }
             }
         }
         if (route_dump_path) throw std::runtime_error("Fail-closed: XE_MOE_ROUTE_DUMP needs a partial cache, but all experts fit; pass --moe-cache-slots <N> with N < " + std::to_string(E));
@@ -18681,13 +19145,36 @@ void Qwen4Engine::init_moe_cache() {
             }
         }
     } else {
+        bool shared_mirror_ok = full_mirror && shared_moe_mirror_ != nullptr && !shared_moe_mirror_->empty();
+        if (shared_mirror_ok) {
+            for (int l = 0; l < n_layers && shared_mirror_ok; ++l) {
+                for (const auto& t : plan[l]) {
+                    const auto& tv = st.get(t.name);
+                    const auto* e = shared_moe_mirror_->find(L0 + l, t.name);
+                    if (!e || !e->ptr || e->bytes != tv.nbytes) { shared_mirror_ok = false; break; }
+                }
+            }
+        }
+        const auto t_mirror0 = std::chrono::steady_clock::now();
+        if (shared_mirror_ok) {
+            std::fprintf(stderr, "[moe-cache] shared pinned host mirror reuse for baseline engine (%.2f GiB, %d layers)\n",
+                         shared_moe_mirror_->total_bytes() / (double)GiB, n_layers);
+            moe_shared_mirror_view_ = *shared_moe_mirror_;
+        }
         for (int l = 0; l < n_layers; ++l) {
             for (const auto& t : plan[l]) {
                 const auto& tv = st.get(t.name);
                 if (full_mirror) {
-                    uint8_t* host = static_cast<uint8_t*>(
-                        want_cpu_cold ? l0_.alloc_host_cached(tv.nbytes, 4096) : l0_.alloc_host(tv.nbytes, 4096));
-                    std::memcpy(host, tv.data, tv.nbytes);
+                    uint8_t* host = nullptr;
+                    if (shared_mirror_ok) {
+                        const auto* e = shared_moe_mirror_->find(L0 + l, t.name);
+                        host = e->ptr;
+                    } else {
+                        host = static_cast<uint8_t*>(
+                            want_cpu_cold ? l0_.alloc_host_cached(tv.nbytes, 4096) : l0_.alloc_host(tv.nbytes, 4096));
+                        std::memcpy(host, tv.data, tv.nbytes);
+                        moe_shared_mirror_view_.set(L0 + l, t.name, host, tv.nbytes);
+                    }
                     moe_host_[l].push_back(host);
                     moe_init_src_[l].push_back(host);
                     moe_pinned_bytes_ += tv.nbytes;
@@ -18696,7 +19183,11 @@ void Qwen4Engine::init_moe_cache() {
                 }
                 moe_tensors_[l].push_back({t.dev, t.per_expert});
             }
-            if (full_mirror && l > 0) st.drop_pages();
+            if (full_mirror && !shared_mirror_ok && l > 0) st.drop_pages();
+        }
+        if (shared_mirror_ok) {
+            std::fprintf(stderr, "[moe-cache] shared baseline mirror attach done in %.1f ms\n",
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_mirror0).count());
         }
         if (!full_mirror) {
             std::vector<std::vector<MoeColdRow>> cold(n_layers);
@@ -25819,7 +26310,7 @@ void Qwen4Engine::mtp_forward(const int* tok_ids, const int* positions, int M, b
     const bool use_vis = vision_ctx_.active();
     mrope_step_active_ = use_vis;
     for (int m = 0; m < M; ++m) {
-        const uint16_t* src_emb = h_embed_tokens_.data() + (size_t)tok_ids[m] * H;
+        const uint16_t* src_emb = embed_tokens().data() + (size_t)tok_ids[m] * H;
         if (!vision_ctx_.spans.empty()) {
             int next_pos = positions[m] + 1;
             for (const auto& sp : vision_ctx_.spans) {
@@ -26280,7 +26771,7 @@ void Qwen4Engine::mtp_forward_slots(const MtpSlotRequest* reqs, int num_slots, b
                 throw std::runtime_error("Fail-closed: mtp_forward_slots position exceeds max_seq");
             }
             std::memcpy(h_emb_stage_ + (size_t)(M_tot + k) * (size_t)H,
-                        h_embed_tokens_.data() + (size_t)tid * (size_t)H, (size_t)H * 2);
+                        embed_tokens().data() + (size_t)tid * (size_t)H, (size_t)H * 2);
             h_pos_stage_[M_tot + k] = mp;
             flat_pos[(size_t)(M_tot + k)] = mp;
             last_mp = mp;
@@ -27153,7 +27644,7 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
             const bool drop_pages = env_flag_on("XE_EVICT_WEIGHTS") || env_flag_on("XE_TP2_DROP_PAGES") ||
                                     (!env_flag_on("XE_NO_TP2_DROP_PAGES") &&
                                      ((host_mem_total_gib() > 0 && host_mem_total_gib() < 56) ||
-                                      r0.ngram_table_.table_bytes() >= (4ULL << 30)));
+                                      r0.ngram().table_bytes() >= (4ULL << 30)));
 
             Exl3MoeLoadPipe pipe0(*l0s_[0]);
             // Rank 1 gets its own pinned double-buffered banks & events; share pipe0's persistent worker pool!
@@ -27390,7 +27881,7 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
             }
         }
         if (want_tp2_dual && !ranks_.empty()) {
-            ranks_[0]->ngram_table_.prefault_ram();
+            ranks_[0]->ngram().prefault_ram();
         }
 
         if (tp_size_ > 1) {
@@ -27923,8 +28414,8 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
     auto run_deferred_gather_sync = [&]() {
         if (!defer_cold_gather) return;
         const HostScope prof(HostPhase::Gather);
-        r0.ngram_table_.gather_batch_with_embeds(r0.token_history_.data(), positions[0], M, r0.h_ple_stage_,
-                                                 r0.h_embed_tokens_.data(), r0.cfg_.hidden_size,
+        r0.ngram().gather_batch_with_embeds(r0.token_history_.data(), positions[0], M, r0.h_ple_stage_,
+                                                 r0.embed_tokens().data(), r0.cfg_.hidden_size,
                                                  r0.h_emb_stage_, nullptr);
     };
     int pos_max = positions[M - 1];
@@ -28029,8 +28520,8 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
                 t_gather = std::jthread([&]() {
                     try {
                         const HostScope prof(HostPhase::Gather);
-                        r0.ngram_table_.gather_batch_with_embeds(r0.token_history_.data(), positions[0], M, r0.h_ple_stage_,
-                                                                 r0.h_embed_tokens_.data(), r0.cfg_.hidden_size,
+                        r0.ngram().gather_batch_with_embeds(r0.token_history_.data(), positions[0], M, r0.h_ple_stage_,
+                                                                 r0.embed_tokens().data(), r0.cfg_.hidden_size,
                                                                  r0.h_emb_stage_, nullptr);
                     } catch (...) {
                         gather_err = std::current_exception();
@@ -28939,7 +29430,7 @@ void Qwen4Engine::gather_multi_slot_host_inputs(const int* slot_ids, const int* 
         int pos = positions[m];
         h_pos_stage_[m] = pos;
         std::memcpy(h_emb_stage_ + (size_t)m * H,
-                    h_embed_tokens_.data() + (size_t)tid * H, (size_t)H * 2);
+                    embed_tokens().data() + (size_t)tid * H, (size_t)H * 2);
         // The active slot's durable history lives in token_history_ for the
         // legacy single-slot paths. Other slots keep theirs in SlotState.
         // Use that owner directly instead of copying the full history vector
@@ -28955,7 +29446,7 @@ void Qwen4Engine::gather_multi_slot_host_inputs(const int* slot_ids, const int* 
         hists[m] = hist.data();
     }
     // One worker-pool dispatch for every slot row (decode and batched verify).
-    if (M > 0) ngram_table_.gather_multi_positions(hists, positions, M, h_ple_stage_);
+    if (M > 0) ngram().gather_multi_positions(hists, positions, M, h_ple_stage_);
     // Speculative tokens can feed later PLE rows in this span, but are only
     // added to the durable history by commit_verify after acceptance.
     if (verify) {
@@ -30607,8 +31098,8 @@ int Qwen4PPGroup::forward_prefill_pp_pipe(const int* tok_ids, int pos0, int n_to
         bg_gather_err = nullptr;
         bg_gather_th = std::thread([&, chunk_idx, ch]() {
             try {
-                front.ngram_table_.gather_batch_with_embeds(full_hist.data(), pos0 + ch.offset, ch.len,
-                                                            bg_ple.data(), front.h_embed_tokens_.data(),
+                front.ngram().gather_batch_with_embeds(full_hist.data(), pos0 + ch.offset, ch.len,
+                                                            bg_ple.data(), front.embed_tokens().data(),
                                                             cfg_.hidden_size, bg_emb.data(), bg_pos.data());
             } catch (...) {
                 bg_gather_err = std::current_exception();
@@ -30664,8 +31155,8 @@ int Qwen4PPGroup::forward_prefill_pp_pipe(const int* tok_ids, int pos0, int n_to
                         front.active_stage_bank_ = 0;
                         front.prefetch_ready_bank_ = -1;
                         front.mrope_step_active_ = false;
-                        front.ngram_table_.gather_batch_with_embeds(full_hist.data(), pos0 + ch.offset, ch.len,
-                                                                    front.h_ple_stage_, front.h_embed_tokens_.data(),
+                        front.ngram().gather_batch_with_embeds(full_hist.data(), pos0 + ch.offset, ch.len,
+                                                                    front.h_ple_stage_, front.embed_tokens().data(),
                                                                     cfg_.hidden_size, front.h_emb_stage_, front.h_pos_stage_);
                     } else {
                         front.gather_host_inputs(tok_ids + ch.offset, pos0 + ch.offset, ch.len, /*commit_hist=*/true);
