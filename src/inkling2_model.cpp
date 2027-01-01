@@ -754,7 +754,7 @@ void Inkling2Engine::load_frk1_mc_kernels() {
         const bool have_spv = std::ifstream(spv, std::ios::binary).good();
         if (have_aot || have_spv) {
             mod_frk1_128_ = l0_.load_module(
-                kernel_dir_, stem, "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
+                kernel_dir_, stem, "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_FRK1_DECODE128_ONLY");
             k_frk1_mc_w13_128_ = l0_.get_kernel(mod_frk1_128_, "ink2_frk1_mc_w13_swiglu");
             k_frk1_mc_w2_128_  = l0_.get_kernel(mod_frk1_128_, "q4_frk1_mc_w2");
         }
