@@ -141,7 +141,14 @@ inline float frk_mc_dot8_n22(uint w, float8 x) {
 }
 
 inline void frk_mc_params(int n8, uint* r_hi, uint* r_lo, int* k_hi) {
-    if      (n8 == 20) { *r_hi = 6u;  *r_lo = 5u;  *k_hi = 5; }
+    if      (n8 == 12) { *r_hi = 3u;  *r_lo = 2u;  *k_hi = 6; }
+    else if (n8 == 14) { *r_hi = 4u;  *r_lo = 3u;  *k_hi = 3; }
+    else if (n8 == 15) { *r_hi = 4u;  *r_lo = 3u;  *k_hi = 5; }
+    else if (n8 == 16) { *r_hi = 4u;  *r_lo = 4u;  *k_hi = 8; }
+    else if (n8 == 17) { *r_hi = 5u;  *r_lo = 4u;  *k_hi = 3; }
+    else if (n8 == 18) { *r_hi = 5u;  *r_lo = 4u;  *k_hi = 5; }
+    else if (n8 == 19) { *r_hi = 5u;  *r_lo = 5u;  *k_hi = 8; }
+    else if (n8 == 20) { *r_hi = 6u;  *r_lo = 5u;  *k_hi = 5; }
     else if (n8 == 21) { *r_hi = 6u;  *r_lo = 6u;  *k_hi = 8; }
     else if (n8 == 22) { *r_hi = 7u;  *r_lo = 6u;  *k_hi = 5; }
     else if (n8 == 23) { *r_hi = 7u;  *r_lo = 7u;  *k_hi = 8; }

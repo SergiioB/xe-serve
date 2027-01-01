@@ -3,6 +3,7 @@
 
 #include "inkling2_model.hpp"
 #include "loader_common.hpp"
+#include "frk1_codec.hpp"
 #include "llama_inkling2_exl3_helpers.hpp"
 #include "json_mini.hpp"
 #include <algorithm>
@@ -14,6 +15,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <thread>
+#include <unistd.h>
 
 namespace xe2 {
 
@@ -41,27 +43,46 @@ void check_e8m0_no_ff(const TensorView& tv, const std::string& name) {
     }
 }
 
-void* upload_raw(L0Runtime& l0, const TensorView& tv) {
+void read_tensor_bytes(const SafetensorsStore& st, const TensorView& tv, void* dst) {
+    if (SafetensorsStore::is_virtual(tv)) {
+        st.read_tensor(tv, dst);
+    } else {
+        std::memcpy(dst, tv.data, tv.nbytes);
+    }
+}
+
+void upload_tv_slice(L0Runtime& l0, const SafetensorsStore& st, void* dst_dev, const TensorView& tv) {
+    if (!SafetensorsStore::is_virtual(tv)) {
+        h2d_chunked(l0, dst_dev, tv.data, tv.nbytes);
+        return;
+    }
+    std::vector<uint8_t> buf(tv.nbytes);
+    st.read_tensor(tv, buf.data());
+    h2d_chunked(l0, dst_dev, buf.data(), buf.size());
+}
+
+void* upload_raw(L0Runtime& l0, const SafetensorsStore& st, const TensorView& tv) {
     void* p = l0.alloc_device(tv.nbytes);
-    h2d_chunked(l0, p, tv.data, tv.nbytes);
+    upload_tv_slice(l0, st, p, tv);
     return p;
 }
 
-void* upload_bf16_or_f16(L0Runtime& l0, const TensorView& tv, const std::string& name,
+void* upload_bf16_or_f16(L0Runtime& l0, const SafetensorsStore& st, const TensorView& tv, const std::string& name,
                          const std::vector<int64_t>& shape) {
     if (tv.shape != shape) {
         throw std::runtime_error("Inkling2 shape mismatch for " + name);
     }
     if (tv.dtype == "BF16") {
-        return upload_raw(l0, tv);
+        return upload_raw(l0, st, tv);
     }
     if (tv.dtype == "F16") {
         size_t elems = 1;
         for (int64_t s : shape) elems *= (size_t)s;
+        std::vector<uint16_t> raw(elems);
+        read_tensor_bytes(st, tv, raw.data());
         std::vector<uint16_t> bf16(elems);
-        const uint16_t* src = reinterpret_cast<const uint16_t*>(tv.data);
         for (size_t i = 0; i < elems; ++i) {
-            bf16[i] = exl3_f32_to_bf16_rtne(exl3_f16_to_f32(src[i]));
+            bf16[i] = exl3_f32_to_bf16_rtne(exl3_f16_to_f32(raw[i]));
         }
         void* p = l0.alloc_device(elems * sizeof(uint16_t));
         h2d_chunked(l0, p, bf16.data(), elems * sizeof(uint16_t));
@@ -71,15 +92,77 @@ void* upload_bf16_or_f16(L0Runtime& l0, const TensorView& tv, const std::string&
                              ": got " + tv.dtype + " expected BF16 or F16");
 }
 
-void* upload_scaled_f32(L0Runtime& l0, const TensorView& tv, float scale) {
+void* upload_scaled_f32(L0Runtime& l0, const SafetensorsStore& st, const TensorView& tv, float scale) {
     size_t n = tv.nbytes / sizeof(float);
     std::vector<float> tmp(n);
-    std::memcpy(tmp.data(), tv.data, tv.nbytes);
+    read_tensor_bytes(st, tv, tmp.data());
     for (float& v : tmp) v *= scale;
     void* p = l0.alloc_device(tv.nbytes);
-    l0.h2d(p, tmp.data(), tv.nbytes);
-    l0.sync();
+    h2d_chunked(l0, p, tmp.data(), tv.nbytes);
     return p;
+}
+
+std::string resolve_ink2_frk1_moe_base(const SafetensorsStore& st, const std::string& p,
+                                       const std::vector<std::string>& candidates) {
+    for (const auto& c : candidates) {
+        const std::string full = p + "mlp.experts." + c;
+        if (st.metadata().count(full + ".frk1_mode")) return full;
+    }
+    return {};
+}
+
+void decode_frk1_expert_slice_f32(const SafetensorsStore& st, const std::string& base, const std::string& mode,
+                                  size_t row0, size_t n_rows, size_t cols, float* dst_f32) {
+    if (n_rows == 0) return;
+    if (mode == "nvfp4") {
+        const auto& wp = st.get(base + ".frk1_w_packed");
+        const auto& ws = st.get(base + ".frk1_w_scales");
+        const float sg = std::stof(st.metadata().at(base + ".frk1_s_global"));
+        if ((row0 + n_rows) * (cols >> 1) > wp.nbytes || (row0 + n_rows) * (cols >> 4) > ws.nbytes) {
+            throw std::runtime_error("Inkling2 FRK1 nvfp4 slice out of bounds at " + base);
+        }
+        frk1::decode_nvfp4_to_f32(wp.data + row0 * (cols >> 1), ws.data + row0 * (cols >> 4),
+                                  sg, n_rows, cols, dst_f32);
+    } else if (mode == "mxfp4_h32") {
+        const auto& wp = st.get(base + ".frk1_w_packed");
+        const auto& ws = st.get(base + ".frk1_w_scales");
+        const int64_t seed = (int64_t)std::stoull(st.metadata().at(base + ".frk1_rot_seed"));
+        if ((row0 + n_rows) * (cols >> 1) > wp.nbytes || (row0 + n_rows) * (cols >> 5) > ws.nbytes) {
+            throw std::runtime_error("Inkling2 FRK1 mxfp4_h32 slice out of bounds at " + base);
+        }
+        frk1::decode_mxfp4_h32_to_f32(wp.data + row0 * (cols >> 1), ws.data + row0 * (cols >> 5),
+                                      seed, n_rows, cols, dst_f32);
+    } else if (mode == "mxfp6_h32") {
+        const auto& wp = st.get(base + ".frk1_w_packed");
+        const auto& ws = st.get(base + ".frk1_w_scales");
+        const int64_t seed = (int64_t)std::stoull(st.metadata().at(base + ".frk1_rot_seed"));
+        if ((row0 + n_rows) * ((cols * 3) >> 2) > wp.nbytes || (row0 + n_rows) * (cols >> 5) > ws.nbytes) {
+            throw std::runtime_error("Inkling2 FRK1 mxfp6_h32 slice out of bounds at " + base);
+        }
+        frk1::decode_mxfp6_h32_to_f32(wp.data + row0 * ((cols * 3) >> 2), ws.data + row0 * (cols >> 5),
+                                      seed, n_rows, cols, dst_f32);
+    } else if (mode == "fp8_row") {
+        const auto& wf = st.get(base + ".frk1_w_fp8");
+        const auto& ws = st.get(base + ".frk1_w_scales");
+        if ((row0 + n_rows) * cols > wf.nbytes || (row0 + n_rows) * sizeof(float) > ws.nbytes) {
+            throw std::runtime_error("Inkling2 FRK1 fp8_row slice out of bounds at " + base);
+        }
+        const float* sc = reinterpret_cast<const float*>(ws.data) + row0;
+        frk1::decode_fp8_row_to_f32(wf.data + row0 * cols, sc, n_rows, cols, dst_f32);
+    } else if (mode == "mode_c") {
+        const auto& wp = st.get(base + ".frk1_mc_payload");
+        const auto& ws = st.get(base + ".frk1_mc_scales");
+        const int n16 = std::stoi(st.metadata().at(base + ".frk1_mc_n16"));
+        const size_t stride = (size_t)std::stoull(st.metadata().at(base + ".frk1_mc_stride"));
+        const size_t total_rows = ws.nbytes / sizeof(uint16_t);
+        const size_t n_slabs = (wp.shape.size() >= 2 && wp.shape[0] > 0) ? (size_t)wp.shape[0] : 1u;
+        const size_t rows_per_slab = (n_slabs > 0) ? (total_rows / n_slabs) : total_rows;
+        const uint16_t* sc = reinterpret_cast<const uint16_t*>(ws.data);
+        frk1::decode_mode_c_slice_to_f32(wp.data, wp.nbytes, sc, total_rows, row0, n_rows,
+                                         rows_per_slab, cols, n16, stride, dst_f32);
+    } else {
+        throw std::runtime_error("Unsupported Inkling2 FRK1 expert mode '" + mode + "' at " + base);
+    }
 }
 
 std::vector<uint16_t> ink2_read_f16_vec(const SafetensorsStore& st, const std::string& key, size_t expected_elems) {
@@ -310,15 +393,29 @@ Inkling2Engine::Inkling2Engine(L0Runtime& l0,
             : (cfg_.is_exl3
                 ? (size_t)(((ecfg && ecfg->bits > 0.0) ? ecfg->bits : 4.0) / 4.0 * 13.5 * 1073741824.0)
                 : (size_t)(17.65 * 1073741824.0));
+        if (cfg_.is_frk1) {
+            est_weights = (size_t)(2.25 * 1073741824.0);
+            for (int l = 0; l < cfg_.num_layers; ++l) {
+                const std::string p = "model.llm.layers." + std::to_string(l) + ".";
+                const std::string b = resolve_ink2_frk1_moe_base(
+                    st, p, {"w13_weight", "w13.weight", "gate_up_proj.weight"});
+                const std::string m = (!b.empty() && st.metadata().count(b + ".frk1_mode"))
+                                          ? st.metadata().at(b + ".frk1_mode")
+                                          : std::string("nvfp4");
+                est_weights += (m == "nvfp4" || m == "mxfp4_h32") ? 605000000ULL : 1070000000ULL;
+            }
+        }
         size_t est_kv = (size_t)num_slots_ *
                         (40ULL * (size_t)ring_cap_ + 8ULL * (size_t)max_seq_) * 8ULL * 128ULL * 2ULL * 2ULL;
         size_t est_scratch = 512ULL << 20;
         l0_.check_vram_budget(est_weights + est_kv + est_scratch, "Inkling-2-Mini (weights + KV + scratch)");
     }
 
-    const char* fmt_label = cfg_.is_xefitq_v4 ? "KroQ" : (cfg_.is_exl3 ? "EXL3-mul1" : "NVFP4/MXFP8");
-    std::printf("[inkling2] Opened safetensors (%zu tensors, format=%s, slots=%d)\n",
-                st.num_tensors(), fmt_label, num_slots_);
+    const char* fmt_label = cfg_.is_xefitq_v4 ? "KroQ"
+                          : (cfg_.is_exl3 ? "EXL3-mul1"
+                                          : (cfg_.is_frk1 ? "FRK1" : "NVFP4/MXFP8"));
+    std::printf("[inkling2] Opened safetensors (%zu tensors, format=%s, slots=%d, mtp_sidecar=%s)\n",
+                st.num_tensors(), fmt_label, num_slots_, cfg_.has_mtp_sidecar ? "yes" : "no");
     upload_weights(st, ecfg.get());
     st.close_all();
     alloc_state_and_scratch();
@@ -400,7 +497,14 @@ void Inkling2Engine::load_config(const std::string& model_dir) {
                                   root.at("quantization_config").has("quant_method") &&
                                   root.at("quantization_config").at("quant_method").type == JsonVal::String &&
                                   root.at("quantization_config").at("quant_method").as_str() == "exl3";
+    const bool config_says_frank = root.has("quantization_config") &&
+                                   root.at("quantization_config").type == JsonVal::Object &&
+                                   root.at("quantization_config").has("quant_method") &&
+                                   root.at("quantization_config").at("quant_method").type == JsonVal::String &&
+                                   root.at("quantization_config").at("quant_method").as_str() == "frank";
     cfg_.is_exl3 = Exl3Config::is_exl3_dir(model_dir);
+    cfg_.is_frk1 = config_says_frank || (::access((model_dir + "/model.frk1").c_str(), R_OK) == 0);
+    cfg_.has_mtp_sidecar = (::access((model_dir + "/mtp.safetensors").c_str(), R_OK) == 0);
     if (config_says_exl3 && !cfg_.is_exl3) {
         throw std::runtime_error("Fail-closed: Inkling2 EXL3 checkpoint missing quantization_config.json with 'mul1' tensor_storage");
     }
@@ -658,16 +762,16 @@ void Inkling2Engine::upload_weights(const SafetensorsStore& st, const Exl3Config
         h2d_chunked(l0_, w_embed_, emb_bf16.data(), emb_bf16.size() * sizeof(uint16_t));
     } else {
         auto& emb = st.get("model.llm.embed.weight");
-        w_embed_ = upload_bf16_or_f16(l0_, emb, "model.llm.embed.weight", {cfg_.vocab_size, D});
+        w_embed_ = upload_bf16_or_f16(l0_, st, emb, "model.llm.embed.weight", {cfg_.vocab_size, D});
     }
 
     {
         auto& en = st.get("model.llm.embed_norm.weight");
-        w_embed_norm_ = upload_bf16_or_f16(l0_, en, "model.llm.embed_norm.weight", {D});
+        w_embed_norm_ = upload_bf16_or_f16(l0_, st, en, "model.llm.embed_norm.weight", {D});
     }
     {
         auto& fn = st.get("model.llm.norm.weight");
-        w_final_norm_ = upload_bf16_or_f16(l0_, fn, "model.llm.norm.weight", {D});
+        w_final_norm_ = upload_bf16_or_f16(l0_, st, fn, "model.llm.norm.weight", {D});
     }
 
     // unembed: EXL3 (.trellis/.suh/.svh) OR BF16/F16 weight
@@ -682,7 +786,7 @@ void Inkling2Engine::upload_weights(const SafetensorsStore& st, const Exl3Config
                                               /*allow_padded_n=*/true);
     } else {
         auto& un = st.get("model.llm.unembed.weight");
-        w_unembed_ = upload_bf16_or_f16(l0_, un, "model.llm.unembed.weight", {cfg_.vocab_size, D});
+        w_unembed_ = upload_bf16_or_f16(l0_, st, un, "model.llm.unembed.weight", {cfg_.vocab_size, D});
     }
 
     // AttnRes pseudo-queries (pre-scaled by D^-0.5)
@@ -692,19 +796,19 @@ void Inkling2Engine::upload_weights(const SafetensorsStore& st, const Exl3Config
         auto& t = st.get(name);
         if (cfg_.is_local[i]) check_tensor(t, name, "F32", {D});
         else                  check_tensor(t, name, "F32", {3, D});
-        attn_queries_[i - 1] = upload_scaled_f32(l0_, t, q_scale);
+        attn_queries_[i - 1] = upload_scaled_f32(l0_, st, t, q_scale);
     }
     mlp_queries_.resize(cfg_.num_layers);
     for (int i = 0; i < cfg_.num_layers; ++i) {
         std::string name = "model.llm.attn_res.mlp_queries." + std::to_string(i);
         auto& t = st.get(name);
         check_tensor(t, name, "F32", {D});
-        mlp_queries_[i] = upload_scaled_f32(l0_, t, q_scale);
+        mlp_queries_[i] = upload_scaled_f32(l0_, st, t, q_scale);
     }
     {
         auto& t = st.get("model.llm.attn_res.output_query");
         check_tensor(t, "model.llm.attn_res.output_query", "F32", {D});
-        output_query_ = upload_scaled_f32(l0_, t, q_scale);
+        output_query_ = upload_scaled_f32(l0_, st, t, q_scale);
     }
 
     // Cross-pass message queries: per core layer -> [4, D] = (attn, k, v, mlp) * D^-0.5
@@ -713,8 +817,12 @@ void Inkling2Engine::upload_weights(const SafetensorsStore& st, const Exl3Config
     auto& mkv_raw = st.get("model.llm.middle_cycle_cross_pass_kv_queries");
     check_tensor(mq_raw, "middle_cycle_cross_pass_queries", "F32", {2 * n_core, D});
     check_tensor(mkv_raw, "middle_cycle_cross_pass_kv_queries", "F32", {2 * n_core, D});
-    const float* mq_p = reinterpret_cast<const float*>(mq_raw.data);
-    const float* mkv_p = reinterpret_cast<const float*>(mkv_raw.data);
+    std::vector<float> mq_host((size_t)(2 * n_core) * (size_t)D);
+    std::vector<float> mkv_host((size_t)(2 * n_core) * (size_t)D);
+    read_tensor_bytes(st, mq_raw, mq_host.data());
+    read_tensor_bytes(st, mkv_raw, mkv_host.data());
+    const float* mq_p = mq_host.data();
+    const float* mkv_p = mkv_host.data();
     message_queries_.resize(n_core);
     for (int c = 0; c < n_core; ++c) {
         std::vector<float> buf(4 * D);
@@ -742,19 +850,20 @@ void Inkling2Engine::upload_weights(const SafetensorsStore& st, const Exl3Config
         // Input norms
         if (lw.is_local) {
             auto& t = st.get(p + "attn_norm.weight");
-            lw.attn_norm_w = upload_bf16_or_f16(l0_, t, p + "attn_norm.weight", {D});
+            lw.attn_norm_w = upload_bf16_or_f16(l0_, st, t, p + "attn_norm.weight", {D});
         } else {
             auto& tq = st.get(p + "q_input_norm.weight");
             auto& tk = st.get(p + "k_input_norm.weight");
             auto& tv = st.get(p + "v_input_norm.weight");
-            auto to_bf16 = [](const TensorView& t, const std::string& nm, int n_el) {
+            auto to_bf16 = [&st](const TensorView& t, const std::string& nm, int n_el) {
                 if (t.shape != std::vector<int64_t>{n_el}) throw std::runtime_error("Inkling2 shape mismatch for " + nm);
                 std::vector<uint16_t> out((size_t)n_el);
                 if (t.dtype == "BF16") {
-                    std::memcpy(out.data(), t.data, (size_t)n_el * 2);
+                    read_tensor_bytes(st, t, out.data());
                 } else if (t.dtype == "F16") {
-                    const uint16_t* sp = reinterpret_cast<const uint16_t*>(t.data);
-                    for (int i = 0; i < n_el; ++i) out[(size_t)i] = exl3_f32_to_bf16_rtne(exl3_f16_to_f32(sp[i]));
+                    std::vector<uint16_t> raw((size_t)n_el);
+                    read_tensor_bytes(st, t, raw.data());
+                    for (int i = 0; i < n_el; ++i) out[(size_t)i] = exl3_f32_to_bf16_rtne(exl3_f16_to_f32(raw[(size_t)i]));
                 } else {
                     throw std::runtime_error("Inkling2 dtype mismatch for " + nm);
                 }
@@ -773,7 +882,7 @@ void Inkling2Engine::upload_weights(const SafetensorsStore& st, const Exl3Config
         }
         {
             auto& t = st.get(p + "mlp_norm.weight");
-            lw.mlp_norm_w = upload_bf16_or_f16(l0_, t, p + "mlp_norm.weight", {D});
+            lw.mlp_norm_w = upload_bf16_or_f16(l0_, st, t, p + "mlp_norm.weight", {D});
         }
 
         // Attention projections: XeFITQ v4.1 OR EXL3 (mul1) OR BF16 fused w_all_qkv + wo_ud
@@ -793,22 +902,22 @@ void Inkling2Engine::upload_weights(const SafetensorsStore& st, const Exl3Config
             }
 
             auto& ws = st.get(p + "attn.attn_sink_proj.weight");
-            lw.w_sink_bf16 = upload_bf16_or_f16(l0_, ws, p + "attn.attn_sink_proj.weight", {24, D});
+            lw.w_sink_bf16 = upload_bf16_or_f16(l0_, st, ws, p + "attn.attn_sink_proj.weight", {24, D});
 
             if (!lw.is_local) {
                 auto& ksw = st.get(p + "attn.k_sconv.static_w");
                 auto& vsw = st.get(p + "attn.v_sconv.static_w");
                 auto& kwp = st.get(p + "attn.k_sconv.weight_proj");
                 auto& vwp = st.get(p + "attn.v_sconv.weight_proj");
-                lw.k_sconv_w = upload_bf16_or_f16(l0_, ksw, p + "attn.k_sconv.static_w", {4, 1024});
-                lw.v_sconv_w = upload_bf16_or_f16(l0_, vsw, p + "attn.v_sconv.static_w", {4, 1024});
-                lw.w_dk_bf16 = upload_bf16_or_f16(l0_, kwp, p + "attn.k_sconv.weight_proj", {32, D});
-                lw.w_dv_bf16 = upload_bf16_or_f16(l0_, vwp, p + "attn.v_sconv.weight_proj", {32, D});
+                lw.k_sconv_w = upload_bf16_or_f16(l0_, st, ksw, p + "attn.k_sconv.static_w", {4, 1024});
+                lw.v_sconv_w = upload_bf16_or_f16(l0_, st, vsw, p + "attn.v_sconv.static_w", {4, 1024});
+                lw.w_dk_bf16 = upload_bf16_or_f16(l0_, st, kwp, p + "attn.k_sconv.weight_proj", {32, D});
+                lw.w_dv_bf16 = upload_bf16_or_f16(l0_, st, vwp, p + "attn.v_sconv.weight_proj", {32, D});
             } else {
                 auto& kw = st.get(p + "attn.k_sconv.weight");
                 auto& vw = st.get(p + "attn.v_sconv.weight");
-                lw.k_sconv_w = upload_bf16_or_f16(l0_, kw, p + "attn.k_sconv.weight", {1024, 1, 4});
-                lw.v_sconv_w = upload_bf16_or_f16(l0_, vw, p + "attn.v_sconv.weight", {1024, 1, 4});
+                lw.k_sconv_w = upload_bf16_or_f16(l0_, st, kw, p + "attn.k_sconv.weight", {1024, 1, 4});
+                lw.v_sconv_w = upload_bf16_or_f16(l0_, st, vw, p + "attn.v_sconv.weight", {1024, 1, 4});
             }
         } else if (cfg_.is_exl3 && st.has(p + "attn.wq_du.trellis")) {
             lw.attn_is_exl3 = true;
@@ -820,22 +929,22 @@ void Inkling2Engine::upload_weights(const SafetensorsStore& st, const Exl3Config
             lw.wo_exl3 = load_ink2_exl3_linear(l0_, st, *ecfg, {p + "attn.wo_ud"}, 3072, D, exl3_threads);
 
             auto& ws = st.get(p + "attn.attn_sink_proj.weight");
-            lw.w_sink_bf16 = upload_bf16_or_f16(l0_, ws, p + "attn.attn_sink_proj.weight", {24, D});
+            lw.w_sink_bf16 = upload_bf16_or_f16(l0_, st, ws, p + "attn.attn_sink_proj.weight", {24, D});
 
             if (!lw.is_local) {
                 auto& ksw = st.get(p + "attn.k_sconv.static_w");
                 auto& vsw = st.get(p + "attn.v_sconv.static_w");
                 auto& kwp = st.get(p + "attn.k_sconv.weight_proj");
                 auto& vwp = st.get(p + "attn.v_sconv.weight_proj");
-                lw.k_sconv_w = upload_bf16_or_f16(l0_, ksw, p + "attn.k_sconv.static_w", {4, 1024});
-                lw.v_sconv_w = upload_bf16_or_f16(l0_, vsw, p + "attn.v_sconv.static_w", {4, 1024});
-                lw.w_dk_bf16 = upload_bf16_or_f16(l0_, kwp, p + "attn.k_sconv.weight_proj", {32, D});
-                lw.w_dv_bf16 = upload_bf16_or_f16(l0_, vwp, p + "attn.v_sconv.weight_proj", {32, D});
+                lw.k_sconv_w = upload_bf16_or_f16(l0_, st, ksw, p + "attn.k_sconv.static_w", {4, 1024});
+                lw.v_sconv_w = upload_bf16_or_f16(l0_, st, vsw, p + "attn.v_sconv.static_w", {4, 1024});
+                lw.w_dk_bf16 = upload_bf16_or_f16(l0_, st, kwp, p + "attn.k_sconv.weight_proj", {32, D});
+                lw.w_dv_bf16 = upload_bf16_or_f16(l0_, st, vwp, p + "attn.v_sconv.weight_proj", {32, D});
             } else {
                 auto& kw = st.get(p + "attn.k_sconv.weight");
                 auto& vw = st.get(p + "attn.v_sconv.weight");
-                lw.k_sconv_w = upload_bf16_or_f16(l0_, kw, p + "attn.k_sconv.weight", {1024, 1, 4});
-                lw.v_sconv_w = upload_bf16_or_f16(l0_, vw, p + "attn.v_sconv.weight", {1024, 1, 4});
+                lw.k_sconv_w = upload_bf16_or_f16(l0_, st, kw, p + "attn.k_sconv.weight", {1024, 1, 4});
+                lw.v_sconv_w = upload_bf16_or_f16(l0_, st, vw, p + "attn.v_sconv.weight", {1024, 1, 4});
             }
         } else {
             auto& wq = st.get(p + "attn.wq_du.weight");
@@ -856,13 +965,13 @@ void Inkling2Engine::upload_weights(const SafetensorsStore& st, const Exl3Config
             lw.w_all_qkv = l0_.alloc_device((size_t)lw.n_all_qkv * D * 2);
             l0_.memset_zero(lw.w_all_qkv, (size_t)lw.n_all_qkv * D * 2);
             uint8_t* dst = static_cast<uint8_t*>(lw.w_all_qkv);
-            l0_.h2d(dst + (size_t)0           * D * 2, wq.data, wq.nbytes);
-            l0_.h2d(dst + (size_t)QSIDE_R_OFF * D * 2, wr.data, wr.nbytes);
-            l0_.h2d(dst + (size_t)QSIDE_G_OFF * D * 2, wg.data, wg.nbytes);
-            l0_.h2d(dst + (size_t)QSIDE_S_OFF * D * 2, ws.data, ws.nbytes);
-            l0_.h2d(dst + (size_t)6560        * D * 2, wk.data, wk.nbytes);
-            l0_.h2d(dst + (size_t)7584        * D * 2, wv.data, wv.nbytes);
-            lw.wo_ud = upload_raw(l0_, wo);
+            upload_tv_slice(l0_, st, dst + (size_t)0           * D * 2, wq);
+            upload_tv_slice(l0_, st, dst + (size_t)QSIDE_R_OFF * D * 2, wr);
+            upload_tv_slice(l0_, st, dst + (size_t)QSIDE_G_OFF * D * 2, wg);
+            upload_tv_slice(l0_, st, dst + (size_t)QSIDE_S_OFF * D * 2, ws);
+            upload_tv_slice(l0_, st, dst + (size_t)6560        * D * 2, wk);
+            upload_tv_slice(l0_, st, dst + (size_t)7584        * D * 2, wv);
+            lw.wo_ud = upload_raw(l0_, st, wo);
             if (!lw.is_local) {
                 auto& ksw = st.get(p + "attn.k_sconv.static_w");
                 auto& vsw = st.get(p + "attn.v_sconv.static_w");
@@ -872,45 +981,49 @@ void Inkling2Engine::upload_weights(const SafetensorsStore& st, const Exl3Config
                 check_tensor(vsw, p + "attn.v_sconv.static_w", "BF16", {4, 1024});
                 check_tensor(kwp, p + "attn.k_sconv.weight_proj", "BF16", {32, D});
                 check_tensor(vwp, p + "attn.v_sconv.weight_proj", "BF16", {32, D});
-                lw.k_sconv_w = upload_raw(l0_, ksw);
-                lw.v_sconv_w = upload_raw(l0_, vsw);
-                l0_.h2d(dst + (size_t)8608 * D * 2, kwp.data, kwp.nbytes);
-                l0_.h2d(dst + (size_t)8640 * D * 2, vwp.data, vwp.nbytes);
+                lw.k_sconv_w = upload_raw(l0_, st, ksw);
+                lw.v_sconv_w = upload_raw(l0_, st, vsw);
+                upload_tv_slice(l0_, st, dst + (size_t)8608 * D * 2, kwp);
+                upload_tv_slice(l0_, st, dst + (size_t)8640 * D * 2, vwp);
             } else {
                 auto& kw = st.get(p + "attn.k_sconv.weight");
                 auto& vw = st.get(p + "attn.v_sconv.weight");
                 check_tensor(kw, p + "attn.k_sconv.weight", "BF16", {1024, 1, 4});
                 check_tensor(vw, p + "attn.v_sconv.weight", "BF16", {1024, 1, 4});
-                lw.k_sconv_w = upload_raw(l0_, kw);
-                lw.v_sconv_w = upload_raw(l0_, vw);
+                lw.k_sconv_w = upload_raw(l0_, st, kw);
+                lw.v_sconv_w = upload_raw(l0_, st, vw);
             }
         }
         {
             auto& qs = st.get(p + "attn.q_l2_clip.scale");
             auto& rs = st.get(p + "attn.rel_l2_clip.scale");
             auto& rp = st.get(p + "attn.rel_logits_proj.proj");
-            lw.q_scale  = upload_bf16_or_f16(l0_, qs, p + "attn.q_l2_clip.scale", {24, 128});
-            lw.r_scale  = upload_bf16_or_f16(l0_, rs, p + "attn.rel_l2_clip.scale", {24, 16});
-            lw.rel_proj = upload_bf16_or_f16(l0_, rp, p + "attn.rel_logits_proj.proj", {16, 1024});
+            lw.q_scale  = upload_bf16_or_f16(l0_, st, qs, p + "attn.q_l2_clip.scale", {24, 128});
+            lw.r_scale  = upload_bf16_or_f16(l0_, st, rs, p + "attn.rel_l2_clip.scale", {24, 16});
+            lw.rel_proj = upload_bf16_or_f16(l0_, st, rp, p + "attn.rel_logits_proj.proj", {16, 1024});
         }
         {
             auto& asw = st.get(p + "attn_sconv.weight");
             auto& msw = st.get(p + "mlp_sconv.weight");
-            lw.attn_sconv_w = upload_bf16_or_f16(l0_, asw, p + "attn_sconv.weight", {D, 1, 4});
-            lw.mlp_sconv_w  = upload_bf16_or_f16(l0_, msw, p + "mlp_sconv.weight", {D, 1, 4});
+            lw.attn_sconv_w = upload_bf16_or_f16(l0_, st, asw, p + "attn_sconv.weight", {D, 1, 4});
+            lw.mlp_sconv_w  = upload_bf16_or_f16(l0_, st, msw, p + "mlp_sconv.weight", {D, 1, 4});
         }
 
         // Router & MoE Experts (fail-closed format detection)
         {
             auto& gw = st.get(p + "mlp.gate.weight");
             auto& gb = st.get(p + "mlp.gate.bias");
-            lw.gate_w = upload_bf16_or_f16(l0_, gw, p + "mlp.gate.weight", {128, D});
+            lw.gate_w = upload_bf16_or_f16(l0_, st, gw, p + "mlp.gate.weight", {128, D});
             check_tensor(gb, p + "mlp.gate.bias", "F32", {128});
-            lw.gate_bias = upload_raw(l0_, gb);
+            lw.gate_bias = upload_raw(l0_, st, gb);
         }
 
         const bool has_exl3_moe_hf = cfg_.is_exl3 && st.has(p + "mlp.experts.0.gate_proj.trellis");
         const bool has_exl3_moe_w1 = cfg_.is_exl3 && st.has(p + "mlp.experts.0.w1.trellis");
+        const std::string frk1_w13 =
+            resolve_ink2_frk1_moe_base(st, p, {"w13_weight", "w13.weight", "gate_up_proj.weight"});
+        const std::string frk1_w2 =
+            resolve_ink2_frk1_moe_base(st, p, {"w2_weight", "w2.weight", "down_proj.weight"});
         if (has_exl3_moe_hf || has_exl3_moe_w1) {
             lw.moe_exl3.is_exl3 = true;
             ++n_exl3_moe;
@@ -923,6 +1036,107 @@ void Inkling2Engine::upload_weights(const SafetensorsStore& st, const Exl3Config
                                     exl3_threads, lw.moe_exl3.bu, lw.moe_exl3.w_up, lw.moe_exl3.suh_up, lw.moe_exl3.svh_up);
             load_ink2_exl3_moe_proj(l0_, st, *ecfg, lp_no_dot, d_name, cfg_.n_experts, cfg_.intermediate_size, D,
                                     exl3_threads, lw.moe_exl3.bd, lw.moe_exl3.w_down, lw.moe_exl3.suh_down, lw.moe_exl3.svh_down);
+        } else if (!frk1_w13.empty() && !frk1_w2.empty()) {
+            const std::string m13 = st.metadata().at(frk1_w13 + ".frk1_mode");
+            const std::string m2  = st.metadata().at(frk1_w2  + ".frk1_mode");
+            const bool deinterleave_w13 = (frk1_w13.find("gate_up_proj") != std::string::npos);
+            const size_t E_sz = (size_t)cfg_.n_experts;
+            const size_t I_sz = (size_t)cfg_.intermediate_size;
+            const size_t D_sz = (size_t)D;
+            const size_t rows13 = E_sz * (2 * I_sz);
+            const size_t rows2  = E_sz * D_sz;
+            const bool keep_4b = (m13 == "nvfp4" || m13 == "mxfp4_h32") && (m2 == "nvfp4" || m2 == "mxfp4_h32");
+            if (m13 == "nvfp4" && m2 == "nvfp4" && !deinterleave_w13) {
+                lw.is_mxfp8 = false;
+                ++n_nvfp4;
+                const auto& w13 = st.get(frk1_w13 + ".frk1_w_packed");
+                const auto& s13 = st.get(frk1_w13 + ".frk1_w_scales");
+                const auto& w2  = st.get(frk1_w2  + ".frk1_w_packed");
+                const auto& s2  = st.get(frk1_w2  + ".frk1_w_scales");
+                check_e4m3_no_nan(s13, frk1_w13 + ".frk1_w_scales");
+                check_e4m3_no_nan(s2,  frk1_w2  + ".frk1_w_scales");
+                lw.w13_w = upload_raw(l0_, st, w13);
+                lw.w13_s = upload_raw(l0_, st, s13);
+                lw.w2_w  = upload_raw(l0_, st, w2);
+                lw.w2_s  = upload_raw(l0_, st, s2);
+                auto make_frk1_outer = [&](double sg) -> void* {
+                    std::vector<float> out(E_sz, (float)(sg * 4194304.0));
+                    void* dev = l0_.alloc_device(E_sz * sizeof(float));
+                    l0_.h2d(dev, out.data(), E_sz * sizeof(float));
+                    l0_.sync();
+                    return dev;
+                };
+                lw.w13_outer = make_frk1_outer(std::stod(st.metadata().at(frk1_w13 + ".frk1_s_global")));
+                lw.w2_outer  = make_frk1_outer(std::stod(st.metadata().at(frk1_w2  + ".frk1_s_global")));
+            } else if (keep_4b) {
+                lw.is_mxfp8 = false;
+                ++n_nvfp4;
+                auto encode_nv4_proj = [&](const std::string& base, const std::string& mode, size_t n_rows, size_t cols,
+                                           bool interleave_gu, void*& out_w, void*& out_s, void*& out_outer) {
+                    std::vector<float> fbuf(n_rows * cols);
+                    decode_frk1_expert_slice_f32(st, base, mode, 0, n_rows, cols, fbuf.data());
+                    if (interleave_gu) {
+                        std::vector<float> ilv(n_rows * cols);
+                        for (size_t e = 0; e < E_sz; ++e) {
+                            for (size_t j = 0; j < I_sz; ++j) {
+                                std::memcpy(ilv.data() + (e * (2 * I_sz) + 2 * j) * cols,
+                                            fbuf.data() + (e * (2 * I_sz) + j) * cols, cols * sizeof(float));
+                                std::memcpy(ilv.data() + (e * (2 * I_sz) + 2 * j + 1) * cols,
+                                            fbuf.data() + (e * (2 * I_sz) + I_sz + j) * cols, cols * sizeof(float));
+                            }
+                        }
+                        fbuf.swap(ilv);
+                    }
+                    std::vector<uint8_t> pk(n_rows * (cols >> 1));
+                    std::vector<uint8_t> sc(n_rows * (cols >> 4));
+                    float sg = 1.0f;
+                    frk1::encode_f32_to_nvfp4(fbuf.data(), n_rows, cols, pk.data(), sc.data(), sg);
+                    out_w = l0_.alloc_device(pk.size());
+                    out_s = l0_.alloc_device(sc.size());
+                    h2d_chunked(l0_, out_w, pk.data(), pk.size());
+                    h2d_chunked(l0_, out_s, sc.data(), sc.size());
+                    std::vector<float> outer(E_sz, (float)((double)sg * 4194304.0));
+                    out_outer = l0_.alloc_device(E_sz * sizeof(float));
+                    l0_.h2d(out_outer, outer.data(), E_sz * sizeof(float));
+                    l0_.sync();
+                };
+                encode_nv4_proj(frk1_w13, m13, rows13, D_sz, deinterleave_w13, lw.w13_w, lw.w13_s, lw.w13_outer);
+                encode_nv4_proj(frk1_w2,  m2,  rows2,  I_sz, false,            lw.w2_w,  lw.w2_s,  lw.w2_outer);
+            } else {
+                lw.is_mxfp8 = true;
+                ++n_mxfp8;
+                auto encode_mx8_proj = [&](const std::string& base, const std::string& mode, size_t n_rows, size_t cols,
+                                           bool interleave_gu, void*& out_w, void*& out_s) {
+                    const size_t n_blk = cols >> 5;
+                    const size_t rows_per_exp = n_rows / E_sz;
+                    std::vector<uint8_t> fp8(n_rows * cols);
+                    std::vector<uint8_t> sc(n_rows * n_blk);
+                    std::vector<float> exp_buf(rows_per_exp * cols);
+                    for (size_t e = 0; e < E_sz; ++e) {
+                        decode_frk1_expert_slice_f32(st, base, mode, e * rows_per_exp, rows_per_exp, cols, exp_buf.data());
+                        if (interleave_gu) {
+                            for (size_t j = 0; j < I_sz; ++j) {
+                                const size_t dg = e * (2 * I_sz) + 2 * j;
+                                const size_t du = dg + 1;
+                                frk1::encode_f32_to_mxfp8(exp_buf.data() + j * cols, 1, cols,
+                                                          fp8.data() + dg * cols, sc.data() + dg * n_blk);
+                                frk1::encode_f32_to_mxfp8(exp_buf.data() + (I_sz + j) * cols, 1, cols,
+                                                          fp8.data() + du * cols, sc.data() + du * n_blk);
+                            }
+                        } else {
+                            frk1::encode_f32_to_mxfp8(exp_buf.data(), rows_per_exp, cols,
+                                                      fp8.data() + e * rows_per_exp * cols,
+                                                      sc.data() + e * rows_per_exp * n_blk);
+                        }
+                    }
+                    out_w = l0_.alloc_device(fp8.size());
+                    out_s = l0_.alloc_device(sc.size());
+                    h2d_chunked(l0_, out_w, fp8.data(), fp8.size());
+                    h2d_chunked(l0_, out_s, sc.data(), sc.size());
+                };
+                encode_mx8_proj(frk1_w13, m13, rows13, D_sz, deinterleave_w13, lw.w13_w, lw.w13_s);
+                encode_mx8_proj(frk1_w2,  m2,  rows2,  I_sz, false,            lw.w2_w,  lw.w2_s);
+            }
         } else {
             auto& w13 = st.get(p + "mlp.experts.w13_weight");
             auto& s13 = st.get(p + "mlp.experts.w13_weight_scale");
@@ -943,10 +1157,10 @@ void Inkling2Engine::upload_weights(const SafetensorsStore& st, const Exl3Config
                 check_tensor(d13, p + "w13_denom", "F32", {1});
                 check_tensor(a2,  p + "w2_amax", "F32", {128});
                 check_tensor(d2,  p + "w2_denom", "F32", {1});
-                lw.w13_w = upload_raw(l0_, w13);
+                lw.w13_w = upload_raw(l0_, st, w13);
                 check_e4m3_no_nan(s13, p + "w13_weight_scale");
                 check_e4m3_no_nan(s2, p + "w2_weight_scale");
-                lw.w13_s = upload_raw(l0_, s13);
+                lw.w13_s = upload_raw(l0_, st, s13);
                 auto make_outer = [&](const TensorView& am, const TensorView& dn) -> void* {
                     float denom_v = 0.0f;
                     std::memcpy(&denom_v, dn.data, sizeof(float));
@@ -960,8 +1174,8 @@ void Inkling2Engine::upload_weights(const SafetensorsStore& st, const Exl3Config
                     return dev;
                 };
                 lw.w13_outer = make_outer(a13, d13);
-                lw.w2_w = upload_raw(l0_, w2);
-                lw.w2_s = upload_raw(l0_, s2);
+                lw.w2_w = upload_raw(l0_, st, w2);
+                lw.w2_s = upload_raw(l0_, st, s2);
                 lw.w2_outer = make_outer(a2, d2);
             } else if (w13.dtype == "F8_E4M3") {
                 lw.is_mxfp8 = true;
@@ -970,14 +1184,14 @@ void Inkling2Engine::upload_weights(const SafetensorsStore& st, const Exl3Config
                 check_tensor(s13, p + "w13_weight_scale", "U8", {128, 2304, 72});
                 check_tensor(w2,  p + "w2_weight", "F8_E4M3", {128, 2304, 1152});
                 check_tensor(s2,  p + "w2_weight_scale", "U8", {128, 2304, 36});
-                lw.w13_w = upload_raw(l0_, w13);
+                lw.w13_w = upload_raw(l0_, st, w13);
                 check_e4m3_no_nan(w13, p + "w13_weight");
                 check_e4m3_no_nan(w2, p + "w2_weight");
                 check_e8m0_no_ff(s13, p + "w13_weight_scale");
                 check_e8m0_no_ff(s2, p + "w2_weight_scale");
-                lw.w13_s = upload_raw(l0_, s13);
-                lw.w2_w = upload_raw(l0_, w2);
-                lw.w2_s = upload_raw(l0_, s2);
+                lw.w13_s = upload_raw(l0_, st, s13);
+                lw.w2_w = upload_raw(l0_, st, w2);
+                lw.w2_s = upload_raw(l0_, st, s2);
             } else {
                 throw std::runtime_error("Unknown MoE expert dtype at layer " + std::to_string(l) +
                                          ": " + w13.dtype + " (DNR-014 fail-closed)");
@@ -1001,9 +1215,9 @@ void Inkling2Engine::upload_weights(const SafetensorsStore& st, const Exl3Config
                 check_tensor(dw, cp + "down_weight", "BF16", {cfg_.gate_rank, 2 * D});
                 check_tensor(gw, cp + "gain_weight", "BF16", {D, cfg_.gate_rank});
                 check_tensor(fw, cp + "forget_weight", "BF16", {D, cfg_.gate_rank});
-                l0_.h2d(dd + s * down_bytes, dw.data, dw.nbytes);
-                l0_.h2d(dg + s * (2 * half_gf_bytes), gw.data, gw.nbytes);
-                l0_.h2d(dg + s * (2 * half_gf_bytes) + half_gf_bytes, fw.data, fw.nbytes);
+                upload_tv_slice(l0_, st, dd + s * down_bytes, dw);
+                upload_tv_slice(l0_, st, dg + s * (2 * half_gf_bytes), gw);
+                upload_tv_slice(l0_, st, dg + s * (2 * half_gf_bytes) + half_gf_bytes, fw);
             }
         }
     }

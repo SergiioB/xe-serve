@@ -226,11 +226,31 @@ static std::string detect_model_type(const std::string& model_dir, int& n_ctx_tr
                                  " (pass a HuggingFace-style XeBit, EXL3, NemoChonk, or Inkling-2 checkpoint directory)");
     }
     if (xe2::NemoChonkConfig::is_nemochonk_dir(model_dir)) {
+        const auto nc_cfg = xe2::NemoChonkConfig::from_dir(model_dir);
+        if (nc_cfg.max_position_embeddings > 0) n_ctx_train = nc_cfg.max_position_embeddings;
         return "nemochonk";
     }
+    const bool has_frk1 = fs::is_regular_file(fs::path(model_dir) / "model.frk1");
     std::string cfg_path = model_dir + "/config.json";
     std::ifstream ifs(cfg_path);
     if (!ifs) {
+        if (has_frk1) {
+            std::ifstream pfs(model_dir + "/params.json");
+            if (pfs) {
+                std::string ptxt((std::istreambuf_iterator<char>(pfs)), std::istreambuf_iterator<char>());
+                JsonVal pj;
+                if (JsonParser::try_parse_strict(ptxt, pj) && pj.type == JsonVal::Object) {
+                    if (pj.has("max_position_embeddings")) {
+                        const auto& n = pj.at("max_position_embeddings");
+                        if (n.type == JsonVal::Number && n.num > 0 && n.num <= std::numeric_limits<int>::max() &&
+                            std::floor(n.num) == n.num) n_ctx_train = static_cast<int>(n.num);
+                    }
+                    if (pj.has("model_type") && pj.at("model_type").type == JsonVal::String) {
+                        return canonical_model_family(pj.at("model_type").as_str());
+                    }
+                }
+            }
+        }
         throw std::runtime_error("Cannot open " + cfg_path +
                                  " (xe-serve expects a native XeBit or Inkling-2 checkpoint directory; GGUF/AWQ/EXL2/raw BF16 are not supported)");
     }
@@ -13715,15 +13735,41 @@ static int run_main(int argc, char** original_argv) {
             throw std::runtime_error("--moe-cpu-cold must be auto, on, or off (got '" + moe_cpu_cold_arg + "')");
         }
         bool profile_known = false;
+        const auto cold_gpu_topo = xe2::doctor::gpu_topology(xe2::doctor::scan_intel_gpus("/sys"));
         xe2::hwpolicy::ModelProfile cold_profile = xe2::doctor::load_model_profile(
-            model_dir, xe2::doctor::gpu_topology(xe2::doctor::scan_intel_gpus("/sys")), profile_known);
+            model_dir, cold_gpu_topo, profile_known);
         cold_profile.model_type = model_type;
+        const bool dir_has_frk1 = fs::is_regular_file(fs::path(model_dir) / "model.frk1");
+        if (dir_has_frk1 && cold_profile.weights_bytes == 0) {
+            std::error_code ec;
+            cold_profile.weights_bytes = fs::file_size(fs::path(model_dir) / "model.frk1", ec);
+            if (fs::is_regular_file(fs::path(model_dir) / "mtp.safetensors", ec)) {
+                cold_profile.weights_bytes += fs::file_size(fs::path(model_dir) / "mtp.safetensors", ec);
+            }
+        }
         if (!profile_known || cold_profile.format == xe2::hwpolicy::ModelFormat::Unknown) {
             cold_profile.format = xe2::Exl3Config::is_exl3_dir(model_dir) ? xe2::hwpolicy::ModelFormat::Exl3Mul1
+                                  : nemochonk_type ? (xe2::hwpolicy::dir_has_kroq_safetensors_header(model_dir)
+                                                      ? xe2::hwpolicy::ModelFormat::Kroq
+                                                      : xe2::hwpolicy::ModelFormat::Mxfp4)
                                   : qwen4_moe_type ? xe2::hwpolicy::ModelFormat::XeBit : xe2::hwpolicy::ModelFormat::Unknown;
+        } else if (nemochonk_type && dir_has_frk1) {
+            cold_profile.format = xe2::hwpolicy::ModelFormat::Mxfp4;
         }
-        cold_profile.moe = qwen4_moe_type ? !qwen4_dense_type : (dsv41_type || cold_profile.moe);
-        cold_profile.expert_offload = qwen4_moe_type ? moe_cache.enabled : cold_profile.moe;
+        cold_profile.moe = qwen4_moe_type ? !qwen4_dense_type : (dsv41_type || nemochonk_type || cold_profile.moe);
+        if (nemochonk_type && !cold_profile.expert_offload) {
+            const uint64_t vram_total = cold_gpu_topo.vram_bytes * static_cast<uint64_t>(std::max(0, cold_gpu_topo.count));
+            const uint64_t usable = vram_total / 100ULL * 85ULL;
+            if (expert_vram_slots >= 0 || (vram_total > 0 && cold_profile.weights_bytes > usable)) {
+                cold_profile.expert_offload = true;
+                if (vram_total > 0 && cold_profile.weights_bytes > usable) {
+                    cold_profile.cold_expert_bytes = cold_profile.weights_bytes - usable;
+                }
+            }
+        }
+        cold_profile.expert_offload = qwen4_moe_type ? moe_cache.enabled
+                                    : nemochonk_type ? (expert_vram_slots >= 0 || cold_profile.expert_offload)
+                                                     : cold_profile.moe;
         xe2::hwpolicy::Topology cold_topo = xe2::doctor::detect_host_topology(false);
         if (cold_req == xe2::hwpolicy::CpuColdRequest::Auto && xe2::hwpolicy::cpu_cold_wants_bandwidth_probe(cold_topo, cold_profile)) {
             cold_topo = xe2::doctor::detect_host_topology(true);

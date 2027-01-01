@@ -586,6 +586,18 @@ void SafetensorsStore::open_dir(const std::string& model_dir) {
         shards.push_back(model_dir + "/consolidated.safetensors");
     } else if (::access((model_dir + "/model.frk1").c_str(), R_OK) == 0) {
         open_frk1_file(model_dir + "/model.frk1");
+        if (::access((model_dir + "/mtp.safetensors").c_str(), R_OK) == 0) {
+            bool has_mtp_in_frk1 = false;
+            for (const auto& kv : tensors_) {
+                if (kv.first.rfind("mtp.", 0) == 0 || kv.first.rfind("mtp_", 0) == 0) {
+                    has_mtp_in_frk1 = true;
+                    break;
+                }
+            }
+            if (!has_mtp_in_frk1) {
+                open_file(model_dir + "/mtp.safetensors");
+            }
+        }
         return;
     } else {
         shards.push_back(model_dir + "/model.safetensors");
@@ -869,9 +881,20 @@ void SafetensorsStore::open_frk1_file(const std::string& path) {
         std::unordered_map<std::string, const JsonVal*> bmap;
         for (const auto& b : tm.at("blobs").arr) bmap[b.at("name").as_str()] = &b;
         const bool has_em = tm.has("extra_meta") && tm.at("extra_meta").type == JsonVal::Object;
+        const uint64_t rot_seed =
+            (tm.has("rot_seed") && tm.at("rot_seed").type == JsonVal::Number)
+                ? (uint64_t)tm.at("rot_seed").as_int()
+                : ((has_em && tm.at("extra_meta").has("rot_seed") &&
+                    tm.at("extra_meta").at("rot_seed").type == JsonVal::Number)
+                       ? (uint64_t)tm.at("extra_meta").at("rot_seed").as_int()
+                       : 0ULL);
         const std::string storage = (has_em && tm.at("extra_meta").has("storage"))
                                         ? tm.at("extra_meta").at("storage").as_str()
                                         : "";
+        size_t nelems = 1;
+        for (int64_t d : lshape) nelems *= (size_t)d;
+        const size_t cols = lshape.empty() ? 0 : (size_t)lshape.back();
+        const size_t rows = (cols > 0) ? (nelems / cols) : 0;
 
         auto mk_blob_view = [&](const JsonVal* b) -> TensorView {
             TensorView tv;
@@ -907,13 +930,27 @@ void SafetensorsStore::open_frk1_file(const std::string& path) {
             continue;
         }
 
-        // 2. 3D Routed MoE experts -> zero-copy packed mmap views for direct GPU upload
-        if (name.find(".mlp.experts.") != std::string::npos) {
+        // 2. 3D Routed MoE experts (.mlp.experts.* or .feed_forward.experts.*) -> zero-copy packed mmap views for direct GPU upload
+        if (name.find(".experts.") != std::string::npos) {
             if (mode_name == "MODE_N_NVFP4" && bmap.count("w_packed") && bmap.count("w_scales")) {
                 tensors_[name + ".frk1_w_packed"] = mk_blob_view(bmap["w_packed"]);
                 tensors_[name + ".frk1_w_scales"] = mk_blob_view(bmap["w_scales"]);
                 metadata_[name + ".frk1_mode"] = "nvfp4";
                 metadata_[name + ".frk1_s_global"] = std::to_string(s_global);
+                metadata_[name + ".frk1_rows"] = std::to_string(rows);
+                metadata_[name + ".frk1_cols"] = std::to_string(cols);
+                ++registered_exp;
+                continue;
+            }
+            if ((mode_name == "MODE_M_MXFP4_H32" || mode_name == "MODE_M_MXFP6_H32") &&
+                bmap.count("w_packed") && bmap.count("w_scales")) {
+                const bool is_6b = (mode_name == "MODE_M_MXFP6_H32");
+                tensors_[name + ".frk1_w_packed"] = mk_blob_view(bmap["w_packed"]);
+                tensors_[name + ".frk1_w_scales"] = mk_blob_view(bmap["w_scales"]);
+                metadata_[name + ".frk1_mode"] = is_6b ? "mxfp6_h32" : "mxfp4_h32";
+                metadata_[name + ".frk1_rot_seed"] = std::to_string(rot_seed);
+                metadata_[name + ".frk1_rows"] = std::to_string(rows);
+                metadata_[name + ".frk1_cols"] = std::to_string(cols);
                 ++registered_exp;
                 continue;
             }
@@ -931,6 +968,8 @@ void SafetensorsStore::open_frk1_file(const std::string& path) {
                 tensors_[name + ".frk1_w_fp8"] = mk_blob_view(bmap["w_fp8"]);
                 tensors_[name + ".frk1_w_scales"] = mk_blob_view(bmap["w_scales"]);
                 metadata_[name + ".frk1_mode"] = "fp8_row";
+                metadata_[name + ".frk1_rows"] = std::to_string(rows);
+                metadata_[name + ".frk1_cols"] = std::to_string(cols);
                 ++registered_exp;
                 continue;
             }
@@ -953,6 +992,8 @@ void SafetensorsStore::open_frk1_file(const std::string& path) {
                 metadata_[name + ".frk1_mc_stride"] = std::to_string(stride);
                 metadata_[name + ".frk1_mc_meta"]   = std::to_string(n16) + "," + std::to_string(stride) + "," +
                                                       std::to_string(unpadded) + "," + std::to_string(magic);
+                metadata_[name + ".frk1_rows"] = std::to_string(rows);
+                metadata_[name + ".frk1_cols"] = std::to_string(cols);
                 ++registered_exp;
                 continue;
             }
@@ -964,8 +1005,18 @@ void SafetensorsStore::open_frk1_file(const std::string& path) {
             const JsonVal* b0 = &tm.at("blobs").arr[0];
             TensorView tv = mk_blob_view(b0);
             tv.shape = lshape;
-            // Lazily convert FP32 routers/weights to BF16 (keep A_log & dt_bias in FP32)
-            if (tv.dtype == "F32" && name.find("A_log") == std::string::npos && name.find("dt_bias") == std::string::npos) {
+            // Lazily convert FP32 linear weights/routers to BF16 while preserving genuine FP32 tensors.
+            const bool keep_f32 =
+                (name.find("A_log") != std::string::npos) ||
+                (name.find("dt_bias") != std::string::npos) ||
+                (name.find("attn_res") != std::string::npos) ||
+                (name.find("cross_pass") != std::string::npos) ||
+                (name.find("router_biases") != std::string::npos) ||
+                (name.find("qscale_weight") != std::string::npos) ||
+                (name.find("_amax") != std::string::npos) ||
+                (name.find("_denominator") != std::string::npos) ||
+                (name.size() >= 5 && name.compare(name.size() - 5, 5, ".bias") == 0);
+            if (tv.dtype == "F32" && !keep_f32) {
                 const uint8_t* src_raw = tv.data;
                 const size_t n = tv.nbytes / 4;
                 add_virtual(name, "BF16", lshape, n * 2, [src_raw, n](void* dst_v) {
@@ -978,9 +1029,6 @@ void SafetensorsStore::open_frk1_file(const std::string& path) {
             tensors_[name] = std::move(tv);
             continue;
         }
-
-        size_t nelems = 1;
-        for (int64_t d : lshape) nelems *= (size_t)d;
 
         if (storage == "linear_compensator" && bmap.count("a_weight") && bmap.count("b_weight")) {
             tensors_[name + ".frk1_comp_a"] = mk_blob_view(bmap["a_weight"]);
@@ -1093,6 +1141,27 @@ void SafetensorsStore::open_frk1_file(const std::string& path) {
             const size_t stride_sz = (size_t)stride;
             add_virtual(name, "BF16", lshape, nelems * 2, [p_ptr, s_ptr, rows, cols, n16, stride_sz](void* dst_v) {
                 frk1::decode_mode_c_to_bf16(p_ptr, s_ptr, rows, cols, n16, stride_sz, reinterpret_cast<uint16_t*>(dst_v));
+            });
+            ++decoded_non_exp;
+        } else if ((mode_name == "MODE_M_MXFP4_H32" || mode_name == "MODE_M_MXFP6_H32") &&
+                   bmap.count("w_packed") && bmap.count("w_scales")) {
+            const bool is_6b = (mode_name == "MODE_M_MXFP6_H32");
+            const TensorView v_p = mk_blob_view(bmap["w_packed"]);
+            const TensorView v_s = mk_blob_view(bmap["w_scales"]);
+            tensors_[name + ".frk1_w_packed"] = v_p;
+            tensors_[name + ".frk1_w_scales"] = v_s;
+            metadata_[name + ".frk1_mode"] = is_6b ? "mxfp6_h32" : "mxfp4_h32";
+            metadata_[name + ".frk1_rot_seed"] = std::to_string(rot_seed);
+            const uint8_t* p_ptr = v_p.data;
+            const uint8_t* s_ptr = v_s.data;
+            add_virtual(name, "BF16", lshape, nelems * 2, [p_ptr, s_ptr, rows, cols, rot_seed, is_6b](void* dst_v) {
+                if (is_6b) {
+                    frk1::decode_mxfp6_h32_to_bf16(p_ptr, s_ptr, (int64_t)rot_seed, rows, cols,
+                                                   reinterpret_cast<uint16_t*>(dst_v));
+                } else {
+                    frk1::decode_mxfp4_h32_to_bf16(p_ptr, s_ptr, (int64_t)rot_seed, rows, cols,
+                                                   reinterpret_cast<uint16_t*>(dst_v));
+                }
             });
             ++decoded_non_exp;
         } else if (mode_name == "MODE_N_INT4_G128" && bmap.count("w_packed") && bmap.count("w_scales")) {

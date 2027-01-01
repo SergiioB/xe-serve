@@ -558,7 +558,11 @@ MuseLinear load_muse_linear(L0Runtime& rt, const SafetensorsStore& st, Safetenso
             }
         }
         // 2. Native FRK1 NVFP4 dense linear (direct zero-copy H2D)
-        if (st.has(wkey + ".frk1_w_packed") && st.has(wkey + ".frk1_w_scales")) {
+        const std::string frk1_mode = st.metadata().count(wkey + ".frk1_mode")
+                                          ? st.metadata().at(wkey + ".frk1_mode")
+                                          : std::string();
+        if ((frk1_mode.empty() || frk1_mode == "nvfp4") &&
+            st.has(wkey + ".frk1_w_packed") && st.has(wkey + ".frk1_w_scales")) {
             if ((full_k % 16) != 0 || (col_off % 16) != 0 || (local_k % 16) != 0) {
                 throw std::runtime_error("MuseGlimmer FRK1: NVFP4 K/slice must be divisible by 16 for '" + base_name + "'");
             }
@@ -1015,11 +1019,14 @@ MuseLayerWeights::Frk1CompProj load_frk1_comp_proj(L0Runtime& rt, const Safetens
 bool try_fuse_qkvg_linear(L0Runtime& rt, MuseLinear& q, MuseLinear& k, MuseLinear& v, MuseLinear& g,
                           MuseLinear& out) {
     if (q.is_xefitq() || k.is_xefitq() || v.is_xefitq() || g.is_xefitq()) return false;
+    if (q.is_frk1_mc() || k.is_frk1_mc() || v.is_frk1_mc() || g.is_frk1_mc()) return false;
+    if (q.is_frk1_zipf() || k.is_frk1_zipf() || v.is_frk1_zipf() || g.is_frk1_zipf()) return false;
     if (q.fmt != k.fmt || k.fmt != v.fmt || v.fmt != g.fmt) return false;
     if (q.frk1_kind != k.frk1_kind || k.frk1_kind != v.frk1_kind || v.frk1_kind != g.frk1_kind) return false;
     if (q.K != k.K || k.K != v.K || v.K != g.K) return false;
     const bool is_fp8 = q.is_frk1_fp8();
-    if (!is_fp8 && q.fmt != MuseQuantFormat::FRACTIONAL_Q4 && q.fmt != MuseQuantFormat::BF16) return false;
+    if (!is_fp8 && (q.frk1_kind != MuseFrk1Kind::None ||
+                    (q.fmt != MuseQuantFormat::FRACTIONAL_Q4 && q.fmt != MuseQuantFormat::BF16))) return false;
 
     MuseLinear* parts[4] = {&q, &k, &v, &g};
     out = MuseLinear{};
@@ -1072,10 +1079,13 @@ bool try_fuse_qkvg_linear(L0Runtime& rt, MuseLinear& q, MuseLinear& k, MuseLinea
 // Supports FRACTIONAL_Q4 ([G, I] scales), BF16, FRK1 FP8-row ([I] scales), and NVFP4 ([I, K/16] scales when sc2 matches).
 bool try_fuse_mlp_gu_linear(L0Runtime& rt, MuseLinear& g, MuseLinear& u, MuseLinear& out) {
     if (g.is_xefitq() || u.is_xefitq()) return false;
+    if (g.is_frk1_mc() || u.is_frk1_mc() || g.is_frk1_zipf() || u.is_frk1_zipf()) return false;
     if (g.fmt != u.fmt || g.frk1_kind != u.frk1_kind || g.K != u.K || g.N != u.N) return false;
     const bool is_fp8 = g.is_frk1_fp8();
     const bool is_nvfp4 = (!is_fp8 && g.fmt == MuseQuantFormat::NVFP4 && g.sc2 == u.sc2);
-    if (!is_fp8 && !is_nvfp4 && g.fmt != MuseQuantFormat::FRACTIONAL_Q4 && g.fmt != MuseQuantFormat::BF16) return false;
+    if (!is_fp8 && !is_nvfp4 &&
+        (g.frk1_kind != MuseFrk1Kind::None ||
+         (g.fmt != MuseQuantFormat::FRACTIONAL_Q4 && g.fmt != MuseQuantFormat::BF16))) return false;
 
     MuseLinear* parts[2] = {&g, &u};
     out = MuseLinear{};
@@ -5167,7 +5177,7 @@ struct MuseGlimmerModel::Impl {
     }
 
     bool can_use_bf16_xmx_strided_top64(int M, float out_mult, float softcap) const noexcept {
-        return !lm_head.is_frk1_zipf() && !lm_head.is_frk1_fp8() &&
+        return !lm_head.is_frk1_zipf() && !lm_head.is_frk1_fp8() && !lm_head.is_frk1_mc() &&
                lm_head.fmt != MuseQuantFormat::FRACTIONAL_Q4 &&
                lm_head.fmt != MuseQuantFormat::NVFP4 &&
                lm_head.fmt != MuseQuantFormat::EXL3_MUL1 &&
@@ -5406,7 +5416,7 @@ struct MuseGlimmerModel::Impl {
             rt->launch(k_q4_embed, (uint32_t)M, 1, 1, 256, 1, 1,
                        embed_tokens.w_dev, embed_tokens.sc_dev, embed_tokens.off_dev,
                        ids_dev, out_dev, M, D, an, cfg.rms_norm_eps);
-        } else if (embed_tokens.fmt == MuseQuantFormat::BF16) {
+        } else if (embed_tokens.fmt == MuseQuantFormat::BF16 && embed_tokens.frk1_kind == MuseFrk1Kind::None) {
             rt->launch(k_bf16_embed, (uint32_t)M, 1, 1, 256, 1, 1,
                        embed_tokens.w_dev, ids_dev, out_dev, M, D, an, cfg.rms_norm_eps);
         } else {

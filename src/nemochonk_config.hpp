@@ -175,6 +175,7 @@ struct NemoChonkConfig {
     bool packed_mxfp4_routed_experts = false;
     bool exl3_mul1 = false; // EXL3 mul1 checkpoint in the Hugging Face layout (nemochonk_exl3.hpp)
     bool kroq_v1 = false;   // KroQ / XeFITQ v4.1 checkpoint (canonical KRQ1/KRZ1 or legacy XEV4/XEZ4)
+    bool frk1 = false;      // Frank FRK1 single-file quantized checkpoint (model.frk1 + params.json)
 
     // Optional FP8 quantization metadata (present on Nano, absent on Flash)
     bool has_fp8_qscales_config = false;
@@ -230,15 +231,25 @@ struct NemoChonkConfig {
         return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
     }
 
+    static bool has_frk1_artifact(const std::string& model_dir) {
+        if (std::ifstream(model_dir + "/model.frk1")) return true;
+        JsonVal j;
+        const std::string s = read_text(model_dir + "/config.json");
+        return !s.empty() && JsonParser::try_parse_strict(s, j) && j.type == JsonVal::Object &&
+               j.has("quantization_config") && j.at("quantization_config").type == JsonVal::Object &&
+               j.at("quantization_config").has("quant_method") &&
+               j.at("quantization_config").at("quant_method").type == JsonVal::String &&
+               j.at("quantization_config").at("quant_method").str == "frank";
+    }
+
     static bool is_nemochonk_dir(const std::string& model_dir) {
-        std::ifstream ifs(model_dir + "/params.json");
-        if (!ifs) return is_hf_exl3_json(read_text(model_dir + "/config.json"));
-        std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        return is_nemochonk_params_json(txt);
+        const std::string p = read_text(model_dir + "/params.json");
+        return (!p.empty() && is_nemochonk_params_json(p)) || is_hf_exl3_json(read_text(model_dir + "/config.json"));
     }
 
     static NemoChonkConfig from_dir(const std::string& model_dir) {
-        if (std::ifstream(model_dir + "/params.json")) return from_file(model_dir + "/params.json");
+        const std::string p = read_text(model_dir + "/params.json");
+        if (!p.empty() && is_nemochonk_params_json(p)) return from_json_text(p, has_frk1_artifact(model_dir));
         return from_hf_exl3_text(read_text(model_dir + "/config.json"));
     }
 
@@ -342,7 +353,7 @@ struct NemoChonkConfig {
         return from_json_text(txt);
     }
 
-    static NemoChonkConfig from_json_text(const std::string& json_text) {
+    static NemoChonkConfig from_json_text(const std::string& json_text, bool assume_frk1 = false) {
         JsonVal j;
         if (!JsonParser::try_parse_strict(json_text, j) || j.type != JsonVal::Object) {
             throw std::runtime_error("NemoChonk: malformed params.json");
@@ -370,6 +381,7 @@ struct NemoChonkConfig {
         };
 
         NemoChonkConfig c;
+        c.frk1 = assume_frk1;
         c.dim = req_int(j, "dim");
         c.n_sublayers = req_int(j, "n_layers");
         c.head_dim = req_int(j, "head_dim");
@@ -595,7 +607,7 @@ struct NemoChonkConfig {
             throw std::runtime_error("NemoChonk: EXL3 experts need latent/hidden dims that are multiples of 128");
         if (kroq_v1 && ((expert_latent_dim % 256) != 0 || (expert_hidden_dim % 256) != 0))
             throw std::runtime_error("NemoChonk: KroQ experts need latent/hidden dims that are multiples of 256");
-        if (!exl3_mul1 && !kroq_v1 && (experts_fake_quant != "mxfp4" || !packed_mxfp4_routed_experts))
+        if (!exl3_mul1 && !kroq_v1 && !frk1 && (experts_fake_quant != "mxfp4" || !packed_mxfp4_routed_experts))
             throw std::runtime_error("NemoChonk: routed experts must be packed MXFP4 (PackMxfp4RoutedExperts=true)");
         if (has_mtp) {
             if (mtp_n_layers != 1 || mtp_depth < 1 || !mtp_is_moe || mtp_norm_strategy != "megatron")
@@ -608,10 +620,17 @@ struct NemoChonkConfig {
 
 inline NemoChonkSchemaReport nemochonk_validate_schema(const NemoChonkConfig& cfg,
                                                        const std::vector<NemoChonkTensorInfo>& tensors) {
-    cfg.validate();
     std::unordered_map<std::string, const NemoChonkTensorInfo*> by_name;
     by_name.reserve(tensors.size() * 2);
-    for (const auto& t : tensors) by_name[t.name] = &t;
+    bool saw_frk1_stacked = false;
+    for (const auto& t : tensors) {
+        by_name[t.name] = &t;
+        if (t.name.find(".experts.w1.weight.frk1_") != std::string::npos ||
+            t.name.find(".experts.w2.weight.frk1_") != std::string::npos) saw_frk1_stacked = true;
+    }
+    NemoChonkConfig cfg_eff = cfg;
+    if (saw_frk1_stacked) cfg_eff.frk1 = true;
+    cfg_eff.validate();
 
     NemoChonkSchemaReport rep;
     auto check_t = [&](const std::string& name, const char* exp_dtype, std::initializer_list<int64_t> exp_shape,
@@ -706,6 +725,65 @@ inline NemoChonkSchemaReport nemochonk_validate_schema(const NemoChonkConfig& cf
             ++rep.fp8_qscale_tensors;
         }
     };
+    auto check_moe_experts = [&](const std::string& pfx, bool is_mtp) {
+        auto has_st = [&](const std::string& n) {
+            return by_name.count(n + ".frk1_w_packed") || by_name.count(n + ".frk1_w_fp8") ||
+                   by_name.count(n + ".frk1_mc_payload") || by_name.count(n);
+        };
+        const std::string ff_w1 = pfx + "feed_forward.experts.w1.weight", ex_w1 = pfx + "experts.w1.weight";
+        if ((cfg.frk1 || saw_frk1_stacked) && (has_st(ff_w1) || has_st(ex_w1))) {
+            const std::string epfx = has_st(ff_w1) ? (pfx + "feed_forward.experts.") : (pfx + "experts.");
+            auto chk = [&](const char* which, int64_t out_dim, int64_t in_dim) {
+                const std::string base = epfx + which + ".weight";
+                const uint64_t rows = (uint64_t)cfg.num_experts * (uint64_t)out_dim;
+                auto add_b = [&](uint64_t bytes, size_t cnt) {
+                    rep.required_tensors += cnt; rep.mxfp4_expert_tensors += cnt;
+                    if (is_mtp) rep.mtp_bytes += bytes; else rep.text_bytes += bytes;
+                };
+                if (auto iw = by_name.find(base + ".frk1_w_packed"), is = by_name.find(base + ".frk1_w_scales");
+                    iw != by_name.end() && is != by_name.end()) {
+                    const uint64_t b4 = rows * (uint64_t)(in_dim / 2), b6 = rows * (uint64_t)((in_dim * 3) / 4);
+                    const uint64_t s16 = rows * (uint64_t)(in_dim / 16), s32 = rows * (uint64_t)(in_dim / 32);
+                    if ((iw->second->nbytes != b4 && iw->second->nbytes != b6) ||
+                        (is->second->nbytes != s16 && is->second->nbytes != s32))
+                        throw std::runtime_error("NemoChonk FRK1 schema: size mismatch on '" + base + "'");
+                    add_b(iw->second->nbytes + is->second->nbytes, 2);
+                } else if (auto ifp = by_name.find(base + ".frk1_w_fp8"); ifp != by_name.end() && is != by_name.end()) {
+                    if (ifp->second->nbytes != rows * (uint64_t)in_dim || is->second->nbytes != rows * sizeof(float))
+                        throw std::runtime_error("NemoChonk FRK1 fp8_row schema: size mismatch on '" + base + "'");
+                    add_b(ifp->second->nbytes + is->second->nbytes, 2);
+                } else if (auto imc = by_name.find(base + ".frk1_mc_payload"), ims = by_name.find(base + ".frk1_mc_scales");
+                           imc != by_name.end() && ims != by_name.end()) {
+                    if (imc->second->nbytes == 0 || ims->second->nbytes != rows * 2ULL)
+                        throw std::runtime_error("NemoChonk FRK1 Mode-C schema: size mismatch on '" + base + "'");
+                    add_b(imc->second->nbytes + ims->second->nbytes, 2);
+                } else if (auto iraw = by_name.find(base); iraw != by_name.end() &&
+                           (iraw->second->nbytes == rows * (uint64_t)(in_dim / 2) ||
+                            iraw->second->nbytes == rows * (uint64_t)in_dim * 2ULL)) {
+                    add_b(iraw->second->nbytes, 1);
+                } else {
+                    throw std::runtime_error("NemoChonk FRK1 schema: missing stacked expert tensor '" + base + "'");
+                }
+            };
+            chk("w1", cfg.expert_hidden_dim, cfg.expert_latent_dim);
+            chk("w2", cfg.expert_latent_dim, cfg.expert_hidden_dim);
+            return;
+        }
+        for (int e = 0; e < (cfg.exl3_mul1 ? 0 : cfg.num_experts); ++e) {  // EXL3: nemochonk_exl3.hpp
+            const std::string ep = pfx + "experts." + std::to_string(e) + ".";
+            if (cfg.kroq_v1) {
+                if (by_name.count(ep + "w1.weight_scale") || by_name.count(ep + "w2.weight_scale"))
+                    throw std::runtime_error("NemoChonk KroQ schema: unexpected MXFP4 weight_scale on '" + ep + "'");
+                check_kroq_proj(ep + "w1", cfg.expert_hidden_dim, cfg.expert_latent_dim, is_mtp, true);
+                check_kroq_proj(ep + "w2", cfg.expert_latent_dim, cfg.expert_hidden_dim, is_mtp, true);
+            } else {
+                check_t(ep + "w1.weight", "U8", {cfg.expert_hidden_dim, cfg.expert_latent_dim / 2}, is_mtp, true);
+                check_t(ep + "w1.weight_scale", "U8", {cfg.expert_hidden_dim, cfg.expert_latent_dim / 32}, is_mtp, true);
+                check_t(ep + "w2.weight", "U8", {cfg.expert_latent_dim, cfg.expert_hidden_dim / 2}, is_mtp, true);
+                check_t(ep + "w2.weight_scale", "U8", {cfg.expert_latent_dim, cfg.expert_hidden_dim / 32}, is_mtp, true);
+            }
+        }
+    };
 
     check_t("tok_embeddings.weight", "BF16", {cfg.vocab_size, cfg.dim});
     check_lin("output", cfg.vocab_size, cfg.dim);
@@ -775,21 +853,7 @@ inline NemoChonkSchemaReport nemochonk_validate_schema(const NemoChonkConfig& cf
                 check_lin(fp + "shared_experts.w2", cfg.dim, cfg.expert_hidden_dim);
                 check_opt_qscale(fp + "shared_experts.w1", cfg.expert_hidden_dim, cfg.dim);
                 check_opt_qscale(fp + "shared_experts.w2", cfg.dim, cfg.expert_hidden_dim);
-                for (int e = 0; e < (cfg.exl3_mul1 ? 0 : cfg.num_experts); ++e) {  // EXL3: nemochonk_exl3.hpp
-                    const std::string ep = fp + "experts." + std::to_string(e) + ".";
-                    if (cfg.kroq_v1) {
-                        if (by_name.count(ep + "w1.weight_scale") || by_name.count(ep + "w2.weight_scale")) {
-                            throw std::runtime_error("NemoChonk KroQ schema: unexpected MXFP4 weight_scale on '" + ep + "'");
-                        }
-                        check_kroq_proj(ep + "w1", cfg.expert_hidden_dim, cfg.expert_latent_dim, false, true);
-                        check_kroq_proj(ep + "w2", cfg.expert_latent_dim, cfg.expert_hidden_dim, false, true);
-                    } else {
-                        check_t(ep + "w1.weight", "U8", {cfg.expert_hidden_dim, cfg.expert_latent_dim / 2}, false, true);
-                        check_t(ep + "w1.weight_scale", "U8", {cfg.expert_hidden_dim, cfg.expert_latent_dim / 32}, false, true);
-                        check_t(ep + "w2.weight", "U8", {cfg.expert_latent_dim, cfg.expert_hidden_dim / 2}, false, true);
-                        check_t(ep + "w2.weight_scale", "U8", {cfg.expert_latent_dim, cfg.expert_hidden_dim / 32}, false, true);
-                    }
-                }
+                check_moe_experts(fp, false);
             }
         }
     }
@@ -822,21 +886,7 @@ inline NemoChonkSchemaReport nemochonk_validate_schema(const NemoChonkConfig& cf
         check_lin(mp + "routed_expert_up_proj", cfg.dim, cfg.expert_latent_dim, true);
         check_lin(mp + "shared_experts.w1", cfg.expert_hidden_dim, cfg.dim, true);
         check_lin(mp + "shared_experts.w2", cfg.dim, cfg.expert_hidden_dim, true);
-        for (int e = 0; e < (cfg.exl3_mul1 ? 0 : cfg.num_experts); ++e) {  // EXL3: nemochonk_exl3.hpp
-            const std::string ep = mp + "experts." + std::to_string(e) + ".";
-            if (cfg.kroq_v1) {
-                if (by_name.count(ep + "w1.weight_scale") || by_name.count(ep + "w2.weight_scale")) {
-                    throw std::runtime_error("NemoChonk KroQ schema: unexpected MXFP4 weight_scale on '" + ep + "'");
-                }
-                check_kroq_proj(ep + "w1", cfg.expert_hidden_dim, cfg.expert_latent_dim, true, true);
-                check_kroq_proj(ep + "w2", cfg.expert_latent_dim, cfg.expert_hidden_dim, true, true);
-            } else {
-                check_t(ep + "w1.weight", "U8", {cfg.expert_hidden_dim, cfg.expert_latent_dim / 2}, true, true);
-                check_t(ep + "w1.weight_scale", "U8", {cfg.expert_hidden_dim, cfg.expert_latent_dim / 32}, true, true);
-                check_t(ep + "w2.weight", "U8", {cfg.expert_latent_dim, cfg.expert_hidden_dim / 2}, true, true);
-                check_t(ep + "w2.weight_scale", "U8", {cfg.expert_latent_dim, cfg.expert_hidden_dim / 32}, true, true);
-            }
-        }
+        check_moe_experts(mp, true);
     }
     return rep;
 }

@@ -47,6 +47,8 @@ struct Inkling2Config {
     int eos_token_id = 200006;
     bool is_exl3 = false;
     bool is_xefitq_v4 = false;
+    bool is_frk1 = false;
+    bool has_mtp_sidecar = false;
     Exl3PrefillDtype exl3_prefill_dtype = Exl3PrefillDtype::Auto;
     std::vector<bool> is_local;
 };
