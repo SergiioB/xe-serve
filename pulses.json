@@ -10,16 +10,16 @@
       "branch": "lastkv-qwen4-routing-stage1",
       "pr": 687,
       "url": "https://github.com/SergiioB/xe-serve/pull/687",
-      "sha": "defdd047eb3e3e62b70bacefc996ddf045f7a481",
+      "sha": "e681d1dee9a68388617b7e496ba123b2d228c950",
       "areas": [
         "src/qwen4_lastkv.hpp",
         "tests/test_qwen4_lastkv_cpu.cpp"
       ],
       "commits": 0,
-      "note": "PR #687 opened",
+      "note": "PR #687 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2027-01-01T14:35:27Z",
-      "expires_at": "2027-01-01T14:37:27Z"
+      "updated_at": "2027-01-01T16:15:57Z",
+      "expires_at": "2027-01-01T16:17:57Z"
     }
   ]
 }
