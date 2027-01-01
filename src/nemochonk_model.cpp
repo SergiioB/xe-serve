@@ -17,6 +17,7 @@
 #include "nemochonk_memory.hpp"
 #include "safetensors.hpp"
 #include "vram_reserve.hpp"
+#include "xe_host_cache.hpp"
 #include "xe_core/command_pipeline.hpp"
 #include "xe_core/tp_prefill_overlap.hpp"
 #include "xefitq_v4_moe_dispatch.hpp"
@@ -8609,10 +8610,16 @@ struct Frk1NcDiskCacheWriter {
         if (fd >= 0) {
             path = cand;
         } else {
-            const std::string tmp = "/tmp/xe-frk1-mxfp4-" + std::to_string((long)::getpid()) + "-r" + std::to_string(rank) + ".bin";
-            fd = ::open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+            const std::string cache_root = xe_user_cache_root();
+            const std::string disk_dir = (!cache_root.empty() && xe_ensure_disk_dir(cache_root)) ? cache_root : std::string();
+            if (disk_dir.empty()) {
+                throw std::runtime_error("NemoChonk FRK1: cannot open MXFP4 3-tier disk cache file");
+            }
+            const std::string fallback =
+                disk_dir + "/xe-frk1-mxfp4-" + std::to_string((long)::getpid()) + "-r" + std::to_string(rank) + ".bin";
+            fd = ::open(fallback.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
             if (fd < 0) throw std::runtime_error("NemoChonk FRK1: cannot open MXFP4 3-tier cache file");
-            path = tmp;
+            path = fallback;
         }
     }
 
