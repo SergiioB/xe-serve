@@ -412,15 +412,15 @@ TARGETS = [
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_FRK1_DECODE128_ONLY",
      11, True, None),
     # Native Frank (FRK1) Muse Glimmer 1.5 (30B) kernels (branchless Xe2 FP16-unpack E2M1/E4M3FN + Mode-C 0x3600):
-    #   - muse_glimmer_frk1: 256-GRF XMX FP8-row/NVFP4 + all 13 kernels, 0-spill gated on bmg_g21 & bmg_g31.
+    #   - muse_glimmer_frk1: 256-GRF XMX FP8-row/NVFP4 + all 14 kernels, 0-spill gated on bmg_g21 & bmg_g31.
     #   - muse_glimmer_frk1_decode128: 128-GRF 2-row pipelined NVFP4/FP8/Mode-C GEMV, fused QKV, L2-strip FP8/NVFP4/Mode-C,
-    #     Split-K BF16 SVD compensator, and native Zipf-MCKP LM head (11 kernels, 0-spill gated).
+    #     Split-K BF16 SVD compensator, NVFP4 embed_tokens, and native Zipf-MCKP LM head (12 kernels, 0-spill gated).
     ("muse_glimmer_frk1", "muse_glimmer_frk1.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     13, True, None),
+     14, True, None),
     ("muse_glimmer_frk1_decode128", "muse_glimmer_frk1.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMG_FRK1_DECODE128_ONLY",
-     11, True, None),
+     12, True, None),
 ]
 
 def ze_info_text(payload: bytes) -> str:

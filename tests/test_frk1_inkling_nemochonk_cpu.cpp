@@ -715,6 +715,65 @@ void test_inkling2_native_mode_c_moe_layout_and_vram_estimate() {
     run_layout("ink2_mc_gu", "gate_up_proj.weight");
 }
 
+void test_muse_nvfp4_embed_tokens_frk1() {
+    // Verify Muse-Glimmer untied MODE_N_NVFP4 embed_tokens loading + decode + RMSNorm parity.
+    constexpr int kV = 8, kD = 64;
+    std::vector<float> ref((size_t)kV * kD, 0.0f);
+    for (int v = 0; v < kV; ++v) {
+        for (int d = 0; d < kD; ++d) {
+            ref[(size_t)v * kD + d] = ((v + 1) * 0.125f) * std::sin((float)(d + 1) * 0.31f + (float)v);
+        }
+    }
+    std::vector<uint8_t> pk((size_t)kV * (kD >> 1));
+    std::vector<uint8_t> sc((size_t)kV * (kD >> 4));
+    float s_global = 1.0f;
+    xe2::frk1::encode_f32_to_nvfp4(ref.data(), kV, kD, pk.data(), sc.data(), s_global);
+
+    TempDirGuard td("muse_nvfp4_embed");
+    const std::string tname = "model.language_model.embed_tokens.weight";
+    std::vector<Frk1TensorSpec> specs = {
+        {tname, "MODE_N_NVFP4", {kV, kD}, (double)s_global, 0, "",
+         {{"w_packed", "uint8", {kV, kD >> 1}, pk},
+          {"w_scales", "float8_e4m3fn", {kV, kD >> 4}, sc}}},
+    };
+    write_frk1_file(td.path / "model.frk1", specs);
+
+    xe2::SafetensorsStore st;
+    st.open_dir(td.path.string());
+    assert(st.has(tname + ".frk1_w_packed"));
+    assert(st.has(tname + ".frk1_w_scales"));
+    assert(st.metadata().count(tname + ".frk1_s_global") == 1);
+    assert(st.metadata().count(tname + ".frk1_mode") == 0 ||
+           st.metadata().at(tname + ".frk1_mode") == "nvfp4");
+    const auto& tv_w = st.get(tname + ".frk1_w_packed");
+    const auto& tv_s = st.get(tname + ".frk1_w_scales");
+    assert(tv_w.nbytes + tv_s.nbytes < (size_t)kV * kD * sizeof(uint16_t) / 2);
+
+    std::vector<float> dec_row(kD, 0.0f);
+    const int tok = 5;
+    xe2::frk1::decode_nvfp4_to_f32(tv_w.data + (size_t)tok * (kD >> 1),
+                                   tv_s.data + (size_t)tok * (kD >> 4),
+                                   std::stof(st.metadata().at(tname + ".frk1_s_global")),
+                                   1, kD, dec_row.data());
+    double sum2 = 0.0, dot = 0.0, nr = 0.0, nd = 0.0;
+    for (int d = 0; d < kD; ++d) {
+        const double r = ref[(size_t)tok * kD + d];
+        const double x = dec_row[(size_t)d];
+        assert(std::isfinite(x));
+        sum2 += x * x;
+        dot += r * x;
+        nr += r * r;
+        nd += x * x;
+    }
+    const double cos_sim = dot / std::sqrt(nr * nd + 1e-12);
+    assert(cos_sim > 0.99);
+    const float inv = 1.0f / std::sqrt((float)(sum2 / (double)kD) + 1e-6f);
+    for (int d = 0; d < kD; ++d) {
+        assert(std::isfinite(dec_row[(size_t)d] * inv));
+    }
+    st.close_all();
+}
+
 } // namespace
 
 int main() {
@@ -725,6 +784,7 @@ int main() {
     test_mode_c_dense_2d_n16_variants_and_muse_metadata();
     test_parallel_frk1_mxfp4_repack_parity();
     test_inkling2_native_mode_c_moe_layout_and_vram_estimate();
+    test_muse_nvfp4_embed_tokens_frk1();
     std::printf("[PASS] test_frk1_inkling_nemochonk_cpu\n");
     return 0;
 }
