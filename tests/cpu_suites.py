@@ -410,6 +410,7 @@ SUITES = [
     py("test_ci_pr_status"),  # scripts/ci PR status bot: label and sticky-comment decision table
     py("test_xe_exec_and_check_pr"),  # xe-exec lock path, multi-GPU locks, disk preflight, check-pr jobs
     py("test_ratchet"),  # monotonic debt ratchet for src/ (try_get_kernel / getenv)
+    py("test_xe_host_cache"),  # XE_SERVE_CACHE_DIR > XDG_CACHE_HOME > HOME/.cache
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
     py("test_http_probe_lane"),  # builds tests/http_mock_server.cpp itself
     py("test_secret_argv_mask"),  # compiles a driver that proves --api-key/--hf-token are masked in /proc cmdline

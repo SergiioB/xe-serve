@@ -29,6 +29,8 @@ docker pull ghcr.io/sergiiob/xe-serve:edge     # optional pre-release (-rc.N) tr
 ```
 The image runs as the non-root `xe` user. Keep passing `--device /dev/dri` plus the host render node's numeric group, for example `--group-add "$(stat -c %g /dev/dri/renderD128)"`, so the GPU remains accessible without `--user root`.
 
+For cache files, set `XE_SERVE_CACHE_DIR` or `XDG_CACHE_HOME` to a mounted volume or an ephemeral directory. Do not set `HOME` to the source tree: that writes `.cache/` into the checkout.
+
 ---
 
 ## 2. Stop Chasing Launch Flags: Use `xe-serve run`
