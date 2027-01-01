@@ -528,6 +528,64 @@ __kernel void xefitq_v4_prefill_had128_actq_s8(
     xf_actq_row_reg_core(X_bf16, Suh_bf16, Out_s8, Sx, slm_red, M, K, use_suh, 1);
 }
 
+// (A4b) 0-ULP bit-exact 2-projection H_128 row activation quantizer (Grid: (M, 2, 1), Local: (128, 1, 1)).
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
+__kernel void xefitq_v4_prefill_had128_actq_s8_multi2(
+    __global const ushort *__restrict X_bf16,
+    __global const ushort *__restrict Suh0,
+    __global const ushort *__restrict Suh1,
+    __global char         *__restrict Out0_s8,
+    __global char         *__restrict Out1_s8,
+    __global float        *__restrict Sx0,
+    __global float        *__restrict Sx1,
+    const int M,
+    const int K,
+    const int use_suh0,
+    const int use_suh1
+) {
+    __local float slm_red[8];
+    const int j = (int)get_group_id(1);
+    if (j < 0 || j >= 2) return;
+    __global const ushort *suh = (j == 0) ? Suh0     : Suh1;
+    __global char         *out = (j == 0) ? Out0_s8  : Out1_s8;
+    __global float        *sx  = (j == 0) ? Sx0      : Sx1;
+    const int us               = (j == 0) ? use_suh0 : use_suh1;
+    xf_actq_row_reg_core(X_bf16, suh, out, sx, slm_red, M, K, us, 1);
+}
+
+// (A4c) 0-ULP bit-exact 4-projection H_128 row activation quantizer (Grid: (M, 4, 1), Local: (128, 1, 1)).
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
+__kernel void xefitq_v4_prefill_had128_actq_s8_multi4(
+    __global const ushort *__restrict X_bf16,
+    __global const ushort *__restrict Suh0,
+    __global const ushort *__restrict Suh1,
+    __global const ushort *__restrict Suh2,
+    __global const ushort *__restrict Suh3,
+    __global char         *__restrict Out0_s8,
+    __global char         *__restrict Out1_s8,
+    __global char         *__restrict Out2_s8,
+    __global char         *__restrict Out3_s8,
+    __global float        *__restrict Sx0,
+    __global float        *__restrict Sx1,
+    __global float        *__restrict Sx2,
+    __global float        *__restrict Sx3,
+    const int M,
+    const int K,
+    const int use_suh0,
+    const int use_suh1,
+    const int use_suh2,
+    const int use_suh3
+) {
+    __local float slm_red[8];
+    const int j = (int)get_group_id(1);
+    if (j < 0 || j >= 4) return;
+    __global const ushort *suh = (j == 0) ? Suh0     : ((j == 1) ? Suh1     : ((j == 2) ? Suh2     : Suh3));
+    __global char         *out = (j == 0) ? Out0_s8  : ((j == 1) ? Out1_s8  : ((j == 2) ? Out2_s8  : Out3_s8));
+    __global float        *sx  = (j == 0) ? Sx0      : ((j == 1) ? Sx1      : ((j == 2) ? Sx2      : Sx3));
+    const int us               = (j == 0) ? use_suh0 : ((j == 1) ? use_suh1 : ((j == 2) ? use_suh2 : use_suh3));
+    xf_actq_row_reg_core(X_bf16, suh, out, sx, slm_red, M, K, us, 1);
+}
+
 // Per-128-group (g128) fused rotation + INT8 activation quantizer (0 B SLM, 0 barriers).
 // Multi-row-per-SG layout: each SG owns one (mt, blk) tile of 16 consecutive rows x 128 cols.
 //   - Loads & decodes Suh ONCE across all 16 rows (16x fewer Suh reads/conversions, 0 inner branches).
@@ -5752,5 +5810,188 @@ __kernel void xefitq_v4_moe_bucket_xmx_m128_n512_k3(
 #undef XF_M128NK3_DPAS_Q
 #undef XF_M128NK3_PREFETCH_A
 #undef XF_M128N_FLUSH8
+
+// ===========================================================================
+// H2 Multi-WG Exact FP16 Activation Rotation Kernels (0 B SLM, 0 barriers, 0-ULP)
+//   Eliminates small-M GPU starvation (2 WGs -> 32..312 WGs) across Qwen4 & Muse.
+// ===========================================================================
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
+__kernel void xefitq_v4_prefill_rot_f16_multi2_mwg_h2(
+    __global const ushort *__restrict X_bf16,
+    __global const ushort *__restrict Suh0,
+    __global const ushort *__restrict Suh1,
+    __global ushort       *__restrict Out0_f16,
+    __global ushort       *__restrict Out1_f16,
+    const int M,
+    const int K,
+    const int use_suh0,
+    const int use_suh1,
+    const int h_mode
+) {
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int n128   = K >> 7;
+    const int tid_sg = (int)get_group_id(0) * 8 + sg;
+    const int r      = tid_sg / n128;
+    if (r >= M) return;
+    const int k0     = (tid_sg - r * n128) << 7;
+    const long off   = (long)r * (long)K + (long)k0;
+
+    float sv0[8], sv1[8], xf[8];
+    xf_load_suh_f8(Suh0, k0, use_suh0, lane, sv0);
+    xf_load_suh_f8(Suh1, k0, use_suh1, lane, sv1);
+    const ushort8 xr = xf_sg_load_us8(X_bf16 + off, lane);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) xf[j] = xf_bf16_to_f32(xr[j]);
+    xf_rot_f16_branch_row(xf, sv0, Out0_f16 + off, h_mode, lane);
+    xf_rot_f16_branch_row(xf, sv1, Out1_f16 + off, h_mode, lane);
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
+__kernel void xefitq_v4_prefill_rot_f16_multi3_mwg_h2(
+    __global const ushort *__restrict X_bf16,
+    __global const ushort *__restrict Suh0,
+    __global const ushort *__restrict Suh1,
+    __global const ushort *__restrict Suh2,
+    __global ushort       *__restrict Out0_f16,
+    __global ushort       *__restrict Out1_f16,
+    __global ushort       *__restrict Out2_f16,
+    const int M,
+    const int K,
+    const int use_suh0,
+    const int use_suh1,
+    const int use_suh2,
+    const int h_mode
+) {
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int n128   = K >> 7;
+    const int tid_sg = (int)get_group_id(0) * 8 + sg;
+    const int r      = tid_sg / n128;
+    if (r >= M) return;
+    const int k0     = (tid_sg - r * n128) << 7;
+    const long off   = (long)r * (long)K + (long)k0;
+
+    float sv0[8], sv1[8], sv2[8], xf[8];
+    xf_load_suh_f8(Suh0, k0, use_suh0, lane, sv0);
+    xf_load_suh_f8(Suh1, k0, use_suh1, lane, sv1);
+    xf_load_suh_f8(Suh2, k0, use_suh2, lane, sv2);
+    const ushort8 xr = xf_sg_load_us8(X_bf16 + off, lane);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) xf[j] = xf_bf16_to_f32(xr[j]);
+    xf_rot_f16_branch_row(xf, sv0, Out0_f16 + off, h_mode, lane);
+    xf_rot_f16_branch_row(xf, sv1, Out1_f16 + off, h_mode, lane);
+    xf_rot_f16_branch_row(xf, sv2, Out2_f16 + off, h_mode, lane);
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
+__kernel void xefitq_v4_muse_rot_f16_multi4_mwg_h2(
+    __global const ushort *__restrict X_bf16,
+    __global const ushort *__restrict Suh0,
+    __global const ushort *__restrict Suh1,
+    __global const ushort *__restrict Suh2,
+    __global const ushort *__restrict Suh3,
+    __global ushort       *__restrict Out0_f16,
+    __global ushort       *__restrict Out1_f16,
+    __global ushort       *__restrict Out2_f16,
+    __global ushort       *__restrict Out3_f16,
+    const int M,
+    const int K,
+    const int use_suh0,
+    const int use_suh1,
+    const int use_suh2,
+    const int use_suh3,
+    const int h_mode
+) {
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int n128   = K >> 7;
+    const int tid_sg = (int)get_group_id(0) * 8 + sg;
+    const int r      = tid_sg / n128;
+    if (r >= M) return;
+    const int k0     = (tid_sg - r * n128) << 7;
+    const long off   = (long)r * (long)K + (long)k0;
+
+    float sv[8], xf[8];
+    const ushort8 xr = xf_sg_load_us8(X_bf16 + off, lane);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) xf[j] = xf_bf16_to_f32(xr[j]);
+    xf_load_suh_f8(Suh0, k0, use_suh0, lane, sv); xf_rot_f16_branch_row(xf, sv, Out0_f16 + off, h_mode, lane);
+    xf_load_suh_f8(Suh1, k0, use_suh1, lane, sv); xf_rot_f16_branch_row(xf, sv, Out1_f16 + off, h_mode, lane);
+    xf_load_suh_f8(Suh2, k0, use_suh2, lane, sv); xf_rot_f16_branch_row(xf, sv, Out2_f16 + off, h_mode, lane);
+    xf_load_suh_f8(Suh3, k0, use_suh3, lane, sv); xf_rot_f16_branch_row(xf, sv, Out3_f16 + off, h_mode, lane);
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
+__kernel void xefitq_v4_muse_attn_sigmoid_gate_rot_f16_mwg_h2(
+    __global const ushort *__restrict Attn_bf16,
+    __global const ushort *__restrict Gate_bf16,
+    __global const ushort *__restrict Suh,
+    __global ushort       *__restrict Out_f16,
+    const int M,
+    const int K,
+    const int use_suh,
+    const int h_mode
+) {
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int n128   = K >> 7;
+    const int tid_sg = (int)get_group_id(0) * 8 + sg;
+    const int r      = tid_sg / n128;
+    if (r >= M) return;
+    const int k0     = (tid_sg - r * n128) << 7;
+    const long off   = (long)r * (long)K + (long)k0;
+
+    float sv[8], xf[8];
+    xf_load_suh_f8(Suh, k0, use_suh, lane, sv);
+    const ushort8 ar = xf_sg_load_us8(Attn_bf16 + off, lane);
+    const ushort8 gr = xf_sg_load_us8(Gate_bf16 + off, lane);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float a = xf_bf16_to_f32(ar[j]);
+        const float g = xf_bf16_to_f32(gr[j]);
+        const float y = a / (1.0f + exp(-g));
+        xf[j] = xf_bf16_to_f32(xf_f32_to_bf16(y));
+    }
+    xf_rot_f16_branch_row(xf, sv, Out_f16 + off, h_mode, lane);
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
+__kernel void xefitq_v4_muse_silu_mul_rot_f16_mwg_h2(
+    __global const ushort *__restrict Gate_bf16,
+    __global const ushort *__restrict Up_bf16,
+    __global const ushort *__restrict Suh,
+    __global ushort       *__restrict Out_f16,
+    const int M,
+    const int K,
+    const int row_stride,
+    const int use_suh,
+    const int h_mode
+) {
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int n128   = K >> 7;
+    const int tid_sg = (int)get_group_id(0) * 8 + sg;
+    const int r      = tid_sg / n128;
+    if (r >= M) return;
+    const int k0      = (tid_sg - r * n128) << 7;
+    const long in_off = (long)r * (long)row_stride + (long)k0;
+    const long o_off  = (long)r * (long)K + (long)k0;
+
+    float sv[8], xf[8];
+    xf_load_suh_f8(Suh, k0, use_suh, lane, sv);
+    const ushort8 gr = xf_sg_load_us8(Gate_bf16 + in_off, lane);
+    const ushort8 ur = xf_sg_load_us8(Up_bf16 + in_off, lane);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float g = xf_bf16_to_f32(gr[j]);
+        const float u = xf_bf16_to_f32(ur[j]);
+        const float y = (g / (1.0f + exp(-g))) * u;
+        xf[j] = xf_bf16_to_f32(xf_f32_to_bf16(y));
+    }
+    xf_rot_f16_branch_row(xf, sv, Out_f16 + o_off, h_mode, lane);
+}
+
 
 

@@ -1597,8 +1597,194 @@ struct MuseXeFitqState {
                                          /*is_gemma4_12b=*/false, env);
     }
 
+    bool try_launch_quad_batch_h2(L0Runtime& rt, int q_id, int g_id, int k_id, int v_id,
+                                  const void* x_bf16, void* y_q, void* y_g, void* y_k, void* y_v, int M) const {
+        if (env.no_fuse || no_kroq_fusion || !kernels.loaded || M < 2 || M > 16 ||
+            q_id < 0 || g_id < 0 || k_id < 0 || v_id < 0) return false;
+        const auto& w0 = slots[(size_t)q_id].w;
+        const auto& w1 = slots[(size_t)g_id].w;
+        const auto& w2 = slots[(size_t)k_id].w;
+        const auto& w3 = slots[(size_t)v_id].w;
+        if (w0.hdr.k_pad != w1.hdr.k_pad || w0.hdr.k_pad != w2.hdr.k_pad || w0.hdr.k_pad != w3.hdr.k_pad) return false;
+        const int k_dim = static_cast<int>(w0.hdr.k_pad);
+        if (w0.hdr.zeroslm_3600() && w1.hdr.zeroslm_3600() && w2.hdr.zeroslm_3600() && w3.hdr.zeroslm_3600()) {
+            if (!kernels.k_actq_had128_multi4 || (k_dim & 127) != 0 ||
+                w0.h_in != XeFitqV4HMode::H128 || w1.h_in != XeFitqV4HMode::H128 ||
+                w2.h_in != XeFitqV4HMode::H128 || w3.h_in != XeFitqV4HMode::H128) return false;
+            if (select_xefitq_v4_route(M, w0.hdr, policy, false, env) != XeFitqV4Route::DirectRegBatchXmx ||
+                select_xefitq_v4_route(M, w1.hdr, policy, false, env) != XeFitqV4Route::DirectRegBatchXmx ||
+                select_xefitq_v4_route(M, w2.hdr, policy, false, env) != XeFitqV4Route::DirectRegBatchXmx ||
+                select_xefitq_v4_route(M, w3.hdr, policy, false, env) != XeFitqV4Route::DirectRegBatchXmx) return false;
+            const size_t a8_b = static_cast<size_t>(M) * static_cast<size_t>(k_dim);
+            const size_t a8_stride = (a8_b + 255u) & ~size_t(255u);
+            const size_t sx_b = static_cast<size_t>(M) * sizeof(float);
+            const size_t sx_stride = (sx_b + 63u) & ~size_t(63u);
+            if (!scratch.d_a_i8 || scratch.a_i8_bytes < 4u * a8_stride ||
+                !scratch.d_sx || scratch.sx_bytes < 4u * sx_stride) return false;
+            int u0 = 0, u1 = 0, u2 = 0, u3 = 0;
+            const void* s0 = xefitq_v4_suh_ptr(w0, u0);
+            const void* s1 = xefitq_v4_suh_ptr(w1, u1);
+            const void* s2 = xefitq_v4_suh_ptr(w2, u2);
+            const void* s3 = xefitq_v4_suh_ptr(w3, u3);
+            auto* ab = static_cast<uint8_t*>(scratch.d_a_i8);
+            auto* sb = static_cast<uint8_t*>(scratch.d_sx);
+            void* a0 = ab; void* a1 = ab + a8_stride; void* a2 = ab + 2u * a8_stride; void* a3 = ab + 3u * a8_stride;
+            void* x0 = sb; void* x1 = sb + sx_stride; void* x2 = sb + 2u * sx_stride; void* x3 = sb + 3u * sx_stride;
+            xefitq_v4_launch_prefill_actq_multi4(
+                rt, kernels, x_bf16,
+                s0 ? s0 : x_bf16, s1 ? s1 : x_bf16, s2 ? s2 : x_bf16, s3 ? s3 : x_bf16,
+                a0, a1, a2, a3, x0, x1, x2, x3, M, k_dim, u0, u1, u2, u3);
+            launch_prepped_linear(rt, q_id, a0, x0, y_q, M, static_cast<int>(w0.hdr.n_out));
+            launch_prepped_linear(rt, g_id, a1, x1, y_g, M, static_cast<int>(w1.hdr.n_out));
+            launch_prepped_linear(rt, k_id, a2, x2, y_k, M, static_cast<int>(w2.hdr.n_out));
+            launch_prepped_linear(rt, v_id, a3, x3, y_v, M, static_cast<int>(w3.hdr.n_out));
+            return true;
+        }
+        if (!kernels.k_muse_rot_f16_multi4_mwg_h2 || !kernels.k_quad_batch_f16_m16_even_h2) return false;
+        if (w0.hdr.zeroslm_3600() || w1.hdr.zeroslm_3600() || w2.hdr.zeroslm_3600() || w3.hdr.zeroslm_3600()) return false;
+        if (!xefitq_v4_h2_even_batch_ok(w0) || !xefitq_v4_h2_even_batch_ok(w1) ||
+            !xefitq_v4_h2_even_batch_ok(w2) || !xefitq_v4_h2_even_batch_ok(w3)) return false;
+        if (w0.h_in != w1.h_in || w0.h_in != w2.h_in || w0.h_in != w3.h_in ||
+            w0.hdr.use_h128_out() != w1.hdr.use_h128_out() ||
+            w0.hdr.use_h128_out() != w2.hdr.use_h128_out() ||
+            w0.hdr.use_h128_out() != w3.hdr.use_h128_out() ||
+            w0.hdr.n_out != w0.hdr.n_pad || w1.hdr.n_out != w1.hdr.n_pad ||
+            w2.hdr.n_out != w2.hdr.n_pad || w3.hdr.n_out != w3.hdr.n_pad) return false;
+        const size_t f16_b = static_cast<size_t>(M) * static_cast<size_t>(k_dim) * sizeof(uint16_t);
+        const size_t f16_stride = (f16_b + 255u) & ~size_t(255u);
+        if (!scratch.d_a_f16 || scratch.a_f16_bytes < 4u * f16_stride) return false;
+        int u0 = 0, u1 = 0, u2 = 0, u3 = 0;
+        const void* s0 = xefitq_v4_suh_ptr(w0, u0);
+        const void* s1 = xefitq_v4_suh_ptr(w1, u1);
+        const void* s2 = xefitq_v4_suh_ptr(w2, u2);
+        const void* s3 = xefitq_v4_suh_ptr(w3, u3);
+        auto* base = static_cast<uint8_t*>(scratch.d_a_f16);
+        void* a0 = base;
+        void* a1 = base + f16_stride;
+        void* a2 = base + 2u * f16_stride;
+        void* a3 = base + 3u * f16_stride;
+        xefitq_v4_launch_muse_rot_f16_multi4_mwg_h2(
+            rt, kernels, x_bf16,
+            s0 ? s0 : x_bf16, s1 ? s1 : x_bf16, s2 ? s2 : x_bf16, s3 ? s3 : x_bf16,
+            a0, a1, a2, a3, M, k_dim, u0, u1, u2, u3, h_in_mode_int(w0));
+        xefitq_v4_launch_quad_batch_xmx_f16_even_h2(
+            rt, kernels, w0, w1, w2, w3, a0, a1, a2, a3, y_q, y_g, y_k, y_v, M);
+        return true;
+    }
+
+    bool try_launch_attn_gate_o_batch_h2(L0Runtime& rt, int o_id,
+                                         const void* d_attn_o, const void* d_gate, void* d_out,
+                                         int M, int q_dim, int out_n) const {
+        if (env.no_fuse || no_kroq_fusion || !kernels.loaded || M < 2 || M > 16 || o_id < 0) return false;
+        const auto& w = slots[(size_t)o_id].w;
+        if (w.hdr.zeroslm_3600()) {
+            const int eff_a8_cap = (scratch.a8_cap_rows > 0) ? scratch.a8_cap_rows : scratch.cap_rows;
+            if (!k_attn_sigmoid_gate_actq || M > eff_a8_cap || q_dim > 8192 || (q_dim & 127) != 0 ||
+                static_cast<int>(w.hdr.k_pad) != q_dim ||
+                (w.h_in != XeFitqV4HMode::H128 && w.h_in != XeFitqV4HMode::H16) ||
+                select_xefitq_v4_route(M, w.hdr, policy, false, env) != XeFitqV4Route::DirectRegBatchXmx) return false;
+            int us = 0;
+            const void* suh = xefitq_v4_suh_ptr(w, us);
+            const int use_h128 = (w.h_in == XeFitqV4HMode::H128) ? 1 : 0;
+            rt.launch(k_attn_sigmoid_gate_actq, static_cast<uint32_t>(M), 1u, 1u, 128u, 1u, 1u,
+                      d_attn_o, d_gate, suh ? suh : d_attn_o,
+                      scratch.d_a_i8, scratch.d_sx, M, q_dim, us, use_h128);
+            launch_prepped_linear(rt, o_id, scratch.d_a_i8, scratch.d_sx, d_out, M, out_n);
+            return true;
+        }
+        if (!kernels.k_muse_attn_gate_rot_f16_mwg_h2 || !kernels.k_dense_batch_f16_m16_even_h2) return false;
+        if (!xefitq_v4_h2_even_batch_ok(w) || static_cast<int>(w.hdr.k_pad) != q_dim ||
+            static_cast<int>(w.hdr.n_out) != out_n || w.hdr.n_out != w.hdr.n_pad) return false;
+        const size_t f16_b = static_cast<size_t>(M) * static_cast<size_t>(q_dim) * sizeof(uint16_t);
+        if (!scratch.d_a_f16 || scratch.a_f16_bytes < f16_b) return false;
+        int us = 0;
+        const void* suh = xefitq_v4_suh_ptr(w, us);
+        xefitq_v4_launch_muse_attn_gate_rot_f16_mwg_h2(
+            rt, kernels, d_attn_o, d_gate, suh ? suh : d_attn_o,
+            scratch.d_a_f16, M, q_dim, us, h_in_mode_int(w));
+        xefitq_v4_launch_dense_batch_xmx_f16_even_h2(
+            rt, kernels, w, scratch.d_a_f16, nullptr, d_out, M, out_n, 0);
+        return true;
+    }
+
+    bool try_launch_pair_batch_h2(L0Runtime& rt, int a_id, int b_id,
+                                  const void* x_bf16, void* y_a, void* y_b, int M) const {
+        if (env.no_fuse || no_kroq_fusion || !kernels.loaded || M < 2 || M > 16 ||
+            a_id < 0 || b_id < 0) return false;
+        const auto& w0 = slots[(size_t)a_id].w;
+        const auto& w1 = slots[(size_t)b_id].w;
+        if (w0.hdr.k_pad != w1.hdr.k_pad) return false;
+        const int k_dim = static_cast<int>(w0.hdr.k_pad);
+        if (w0.hdr.zeroslm_3600() && w1.hdr.zeroslm_3600()) {
+            if (!kernels.k_actq_had128_multi2 || (k_dim & 127) != 0 ||
+                w0.h_in != XeFitqV4HMode::H128 || w1.h_in != XeFitqV4HMode::H128) return false;
+            if (select_xefitq_v4_route(M, w0.hdr, policy, false, env) != XeFitqV4Route::DirectRegBatchXmx ||
+                select_xefitq_v4_route(M, w1.hdr, policy, false, env) != XeFitqV4Route::DirectRegBatchXmx) return false;
+            const size_t a8_b = static_cast<size_t>(M) * static_cast<size_t>(k_dim);
+            const size_t a8_stride = (a8_b + 255u) & ~size_t(255u);
+            const size_t sx_b = static_cast<size_t>(M) * sizeof(float);
+            const size_t sx_stride = (sx_b + 63u) & ~size_t(63u);
+            if (!scratch.d_a_i8 || scratch.a_i8_bytes < 2u * a8_stride ||
+                !scratch.d_sx || scratch.sx_bytes < 2u * sx_stride) return false;
+            int u0 = 0, u1 = 0;
+            const void* s0 = xefitq_v4_suh_ptr(w0, u0);
+            const void* s1 = xefitq_v4_suh_ptr(w1, u1);
+            auto* ab = static_cast<uint8_t*>(scratch.d_a_i8);
+            auto* sb = static_cast<uint8_t*>(scratch.d_sx);
+            void* a0 = ab; void* a1 = ab + a8_stride;
+            void* x0 = sb; void* x1 = sb + sx_stride;
+            xefitq_v4_launch_prefill_actq_multi2(
+                rt, kernels, x_bf16,
+                s0 ? s0 : x_bf16, s1 ? s1 : x_bf16,
+                a0, a1, x0, x1, M, k_dim, u0, u1);
+            launch_prepped_linear(rt, a_id, a0, x0, y_a, M, static_cast<int>(w0.hdr.n_out));
+            launch_prepped_linear(rt, b_id, a1, x1, y_b, M, static_cast<int>(w1.hdr.n_out));
+            return true;
+        }
+        if (!kernels.k_rot_f16_multi2_mwg_h2 || !kernels.k_pair_batch_f16_m16_even_h2) return false;
+        if (w0.hdr.zeroslm_3600() || w1.hdr.zeroslm_3600()) return false;
+        if (!xefitq_v4_h2_even_batch_ok(w0) || !xefitq_v4_h2_even_batch_ok(w1)) return false;
+        if (w0.h_in != w1.h_in ||
+            w0.hdr.use_h128_out() != w1.hdr.use_h128_out() ||
+            w0.hdr.n_out != w0.hdr.n_pad || w1.hdr.n_out != w1.hdr.n_pad) return false;
+        const size_t f16_b = static_cast<size_t>(M) * static_cast<size_t>(k_dim) * sizeof(uint16_t);
+        const size_t f16_stride = (f16_b + 255u) & ~size_t(255u);
+        if (!scratch.d_a_f16 || scratch.a_f16_bytes < 2u * f16_stride) return false;
+        int u0 = 0, u1 = 0;
+        const void* s0 = xefitq_v4_suh_ptr(w0, u0);
+        const void* s1 = xefitq_v4_suh_ptr(w1, u1);
+        auto* base = static_cast<uint8_t*>(scratch.d_a_f16);
+        void* a0 = base;
+        void* a1 = base + f16_stride;
+        xefitq_v4_launch_rot_f16_multi2(
+            rt, kernels, x_bf16, s0 ? s0 : x_bf16, s1 ? s1 : x_bf16,
+            a0, a1, M, k_dim, u0, u1, h_in_mode_int(w0));
+        xefitq_v4_launch_pair_batch_xmx_f16_even_h2(
+            rt, kernels, w0, w1, a0, a1, y_a, y_b,
+            M, static_cast<int>(w0.hdr.n_out), 0, static_cast<int>(w1.hdr.n_out), 0);
+        return true;
+    }
+
     bool try_launch_silu_mul_down(L0Runtime& rt, int id, void* gate_bf16, const void* up_bf16,
                                   void* y_bf16, int M, int inter_k, int out_n) const {
+        if (!env.no_fuse && !no_kroq_fusion && M >= 2 && M <= 16 && id >= 0 &&
+            kernels.k_muse_silu_mul_rot_f16_mwg_h2 != nullptr &&
+            kernels.k_dense_batch_f16_m16_even_h2 != nullptr) {
+            const auto& w = slots[(size_t)id].w;
+            const size_t f16_b = static_cast<size_t>(M) * static_cast<size_t>(inter_k) * sizeof(uint16_t);
+            if (!w.hdr.zeroslm_3600() && xefitq_v4_h2_even_batch_ok(w) && static_cast<int>(w.hdr.k_pad) == inter_k &&
+                static_cast<int>(w.hdr.n_out) == out_n && w.hdr.n_out == w.hdr.n_pad &&
+                scratch.d_a_f16 != nullptr && scratch.a_f16_bytes >= f16_b) {
+                int us = 0;
+                const void* suh = xefitq_v4_suh_ptr(w, us);
+                xefitq_v4_launch_muse_silu_mul_rot_f16_mwg_h2(
+                    rt, kernels, gate_bf16, up_bf16, suh ? suh : gate_bf16,
+                    scratch.d_a_f16, M, inter_k, inter_k, us, h_in_mode_int(w));
+                xefitq_v4_launch_dense_batch_xmx_f16_even_h2(
+                    rt, kernels, w, scratch.d_a_f16, nullptr, y_bf16, M, out_n, 0);
+                return true;
+            }
+        }
         const int eff_a8_cap = (scratch.a8_cap_rows > 0) ? scratch.a8_cap_rows : scratch.cap_rows;
         if (M <= 1 || M > eff_a8_cap || !kernels.k_silu_mul_actq || (inter_k & 127) != 0) return false;
         const auto& s = slots[(size_t)id];
@@ -5830,7 +6016,24 @@ struct MuseGlimmerModel::Impl {
                                                  lw.gate_proj.exl3_parts[0].bits2 == 8;
                         bool did_qg_pair = false;
                         bool did_kv_pair = false;
-                        if (M == 1 && xefitq &&
+                        if (opt.tp_size == 1 && !q_and_gate_deferred && lw.lora_scale == 0.0f &&
+                            M >= 2 && M <= 16 && xefitq &&
+                            lw.q_proj.is_xefitq() && lw.gate_proj.is_xefitq() &&
+                            lw.k_proj.is_xefitq() && lw.v_proj.is_xefitq()) {
+                            rt->ts_project(M, l, "qgkv_quad_h2",
+                                [&] { return lw.q_proj.weight_bytes + lw.gate_proj.weight_bytes +
+                                             lw.k_proj.weight_bytes + lw.v_proj.weight_bytes; },
+                                [&] {
+                                    if (xefitq->try_launch_quad_batch_h2(*rt,
+                                            lw.q_proj.xefitq_id, lw.gate_proj.xefitq_id,
+                                            lw.k_proj.xefitq_id, lw.v_proj.xefitq_id,
+                                            d_h, d_q, d_gate, d_k, d_v, M)) {
+                                        did_qg_pair = true;
+                                        did_kv_pair = true;
+                                    }
+                                });
+                        }
+                        if (!did_qg_pair && M == 1 && xefitq &&
                             lw.q_proj.is_xefitq() && lw.gate_proj.is_xefitq() &&
                             lw.k_proj.is_xefitq() && lw.v_proj.is_xefitq() &&
                             xefitq->can_quad_m1(lw.q_proj.xefitq_id, lw.gate_proj.xefitq_id,
@@ -6402,6 +6605,13 @@ struct MuseGlimmerModel::Impl {
                         did_fused_o_prefill = true;
                     }
                 }
+                if (!did_fused_o_prefill && opt.tp_size == 1 && !lw.fused_qkvg && !has_o_lora &&
+                    lw.lora_scale == 0.0f && lw.o_proj.is_xefitq() && M >= 2 && M <= 16 && xefitq) {
+                    rt->ts_project(M, l, "o_proj_h2", [&] { return lw.o_proj.weight_bytes; }, [&] {
+                        did_fused_o_prefill = xefitq->try_launch_attn_gate_o_batch_h2(
+                            *rt, lw.o_proj.xefitq_id, d_attn_o, d_gate, d_sub_out, M, q_dim, D);
+                    });
+                }
                 if (!did_fused_o_prefill && !lw.fused_qkvg && !has_o_lora &&
                     lw.o_proj.is_xefitq() && target_allow_xmx && (M > 16) &&
                     xefitq && xefitq->k_attn_sigmoid_gate_actq != nullptr &&
@@ -6706,7 +6916,17 @@ struct MuseGlimmerModel::Impl {
                                                  lw.mlp_gate.exl3_parts[0].bits2 == 8 &&
                                                  lw.mlp_up.exl3_parts[0].bits2 == 8;
                         bool did_gu_pair = false;
-                        if (M == 1 && xefitq && lw.mlp_gate.is_xefitq() && lw.mlp_up.is_xefitq() &&
+                        if (opt.tp_size == 1 && lw.lora_scale == 0.0f && M >= 2 && M <= 16 && xefitq &&
+                            lw.mlp_gate.is_xefitq() && lw.mlp_up.is_xefitq()) {
+                            rt->ts_project(M, l, "mlp_gu_pair_h2",
+                                [&] { return lw.mlp_gate.weight_bytes + lw.mlp_up.weight_bytes; },
+                                [&] {
+                                    did_gu_pair = xefitq->try_launch_pair_batch_h2(
+                                        *rt, lw.mlp_gate.xefitq_id, lw.mlp_up.xefitq_id,
+                                        d_h, d_mlp_g, d_mlp_u, M);
+                                });
+                        }
+                        if (!did_gu_pair && M == 1 && xefitq && lw.mlp_gate.is_xefitq() && lw.mlp_up.is_xefitq() &&
                             xefitq->can_pair_m1(lw.mlp_gate.xefitq_id, lw.mlp_up.xefitq_id)) {
                             rt->ts_project(M, l, "mlp_gu_pair_m1", [&] { return lw.mlp_gate.weight_bytes + lw.mlp_up.weight_bytes; }, [&] {
                                 did_gu_pair = xefitq->try_launch_pair_m1(*rt, lw.mlp_gate.xefitq_id, lw.mlp_up.xefitq_id,

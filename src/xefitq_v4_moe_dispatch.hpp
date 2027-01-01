@@ -116,7 +116,62 @@ inline void xefitq_v4_moe_repack_w2d_inplace(uint8_t* payload, int K, int N, int
     }
 }
 
+inline bool xefitq_v4_moe_proj_h2_m1_ok(const XeFitqV4Header& hdr) noexcept {
+    if (hdr.state_bits != 16u) return false;
+    switch (hdr.n16) {
+        case 40u: return hdr.mask16 == 0xAAAAu;
+        case 48u: return hdr.mask16 == 0u;
+        case 56u: return hdr.mask16 == 0xAAAAu;
+        case 64u: return hdr.mask16 == 0u;
+        case 68u: return hdr.mask16 == 0x8888u;
+        case 70u: return hdr.mask16 == 0xA4A4u;
+        case 72u: return hdr.mask16 == 0xAAAAu;
+        case 80u: return hdr.mask16 == 0u;
+        default:  return false;
+    }
+}
+
 #ifndef XE_SAFETENSORS_CPU_ONLY
+
+inline void xefitq_v4_launch_moe_rot_gu_m1_h2(
+    L0Runtime& l0, const XeFitqV4Kernels& k, const void* d_exp_meta, const void* d_suh_all,
+    const void* d_topk_ids, const void* d_x_bf16, void* d_x_rot_gu_f16,
+    uint32_t suh_stride, int H, int P, int E_total, int E_loc,
+    int ep_rank = 0, int ep_size = 1, int top_k = 0) {
+    if (P <= 0 || H <= 0) return;
+    if (!k.k_moe_rot_gu_m1_h2) throw std::runtime_error("missing xefitq_v4_moe_rot_gu_m1_h2");
+    const int eff_tk = (top_k > 0) ? top_k : P;
+    l0.launch(k.k_moe_rot_gu_m1_h2, static_cast<uint32_t>(H >> 7), static_cast<uint32_t>(P), 1u, 16u, 1u, 1u,
+              d_exp_meta, d_suh_all, d_topk_ids, d_x_bf16, d_x_rot_gu_f16,
+              suh_stride, H, E_total, E_loc, ep_rank, ep_size, eff_tk);
+}
+
+inline void xefitq_v4_launch_moe_grouped_m1_gateup_silu_prerot_h2(
+    L0Runtime& l0, const XeFitqV4Kernels& k, const void* d_slab, const void* d_exp_meta,
+    const void* d_suh_all, const void* d_svh_all, const void* d_topk_ids,
+    const void* d_x_rot_gu_f16, void* d_act_rot_f16,
+    uint64_t expert_stride_bytes, uint32_t suh_stride, uint32_t svh_stride,
+    int H, int I_local, int P, int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
+    if (P <= 0 || I_local <= 0 || H <= 0) return;
+    if (!k.k_moe_grouped_m1_gateup_silu_prerot_h2) throw std::runtime_error("missing xefitq_v4_moe_grouped_m1_gateup_silu_prerot_h2");
+    l0.launch(k.k_moe_grouped_m1_gateup_silu_prerot_h2,
+              static_cast<uint32_t>((I_local + 127) / 128), static_cast<uint32_t>(P), 1u, 1024u, 1u, 1u,
+              d_slab, d_exp_meta, d_suh_all, d_svh_all, d_topk_ids, d_x_rot_gu_f16, d_act_rot_f16,
+              static_cast<unsigned long>(expert_stride_bytes), suh_stride, svh_stride, H, I_local, E_total, E_loc, ep_rank, ep_size);
+}
+
+inline void xefitq_v4_launch_moe_grouped_m1_down_prerot_h2(
+    L0Runtime& l0, const XeFitqV4Kernels& k, const void* d_slab, const void* d_exp_meta,
+    const void* d_svh_all, const void* d_topk_ids, const void* d_act_rot_f16, void* d_exp_out,
+    uint64_t expert_stride_bytes, uint32_t svh_stride,
+    int H, int I_local, int P, int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
+    if (P <= 0 || I_local <= 0 || H <= 0) return;
+    if (!k.k_moe_grouped_m1_down_prerot_h2) throw std::runtime_error("missing xefitq_v4_moe_grouped_m1_down_prerot_h2");
+    l0.launch(k.k_moe_grouped_m1_down_prerot_h2,
+              static_cast<uint32_t>((H + 127) / 128), static_cast<uint32_t>(P), 1u, 256u, 1u, 1u,
+              d_slab, d_exp_meta, d_svh_all, d_topk_ids, d_act_rot_f16, d_exp_out,
+              static_cast<unsigned long>(expert_stride_bytes), svh_stride, H, I_local, E_total, E_loc, ep_rank, ep_size);
+}
 
 inline void xefitq_v4_launch_moe_grouped_m1_gateup_silu(
     L0Runtime& l0, const XeFitqV4Kernels& k, const void* d_slab, const void* d_exp_meta,
@@ -676,10 +731,11 @@ inline void xefitq_v4_launch_moe_grp_xmx_f16_m32_generic(
     int filter_exact_only, int row_splits,
     int E_total, int E_loc, int ep_rank = 0, int ep_size = 1) {
     if (P <= 0 || max_tiles <= 0 || K <= 0 || N <= 0 || proj_cnt <= 0) return;
-    if (!k.k_moe_grp_xmx_f16_m32_generic) throw std::runtime_error("missing xefitq_v4_moe_grp_xmx_f16_m32_generic");
+    ze_kernel_handle_t fn = k.k_moe_grp_xmx_f16_m32_h2 ? k.k_moe_grp_xmx_f16_m32_h2 : k.k_moe_grp_xmx_f16_m32_generic;
+    if (!fn) throw std::runtime_error("missing xefitq_v4_moe_grp_xmx_f16_m32_generic");
     const int rs = (row_splits > 1) ? row_splits : 1;
     const void* h16_1 = (d_h16_1 != nullptr) ? d_h16_1 : d_h16_0;
-    l0.launch(k.k_moe_grp_xmx_f16_m32_generic, static_cast<uint32_t>((N + 127) / 128), static_cast<uint32_t>(max_tiles),
+    l0.launch(fn, static_cast<uint32_t>((N + 127) / 128), static_cast<uint32_t>(max_tiles),
               static_cast<uint32_t>(proj_cnt * rs), 128u, 1u, 1u,
               d_slab, d_exp_meta, d_svh_all, d_tiles, d_ntiles, d_perm,
               d_h16_0, h16_1, d_out,

@@ -163,7 +163,11 @@ struct XeFitqV4Kernels {
     ze_kernel_handle_t k_pair_dec_m1_s32_k3p5 = nullptr, k_pair_dec_m1_s32_k5 = nullptr, k_pair_dec_m1_s32_gen_even = nullptr;
     ze_kernel_handle_t k_triple_dec_m1_s32_k3 = nullptr, k_triple_dec_m1_s32_k4 = nullptr;
     ze_kernel_handle_t k_triple_dec_m1_s32_k3p5 = nullptr, k_triple_dec_m1_s32_k5 = nullptr, k_triple_dec_m1_s32_gen_even = nullptr;
-    ze_kernel_handle_t k_dec_m1_s32_l512_k3 = nullptr, k_dec_m1_s32_l512_k4 = nullptr;
+    ze_kernel_handle_t k_dec_m1_s32_l512_k3 = nullptr, k_dec_m1_s32_l512_k4 = nullptr, k_dec_m1_s32_k6_h2 = nullptr;
+    ze_kernel_handle_t k_pair_dec_m1_s32_k5_flat_h2 = nullptr, k_pair_dec_m1_s32_k6_flat_h2 = nullptr, k_pair_dec_m1_s32_gen_even_flat_h2 = nullptr;
+    ze_kernel_handle_t k_triple_dec_m1_s32_k6_flat_h2 = nullptr, k_triple_dec_m1_s32_gen_even_flat_h2 = nullptr;
+    ze_kernel_handle_t k_pair_sk_rot_m1_k6_h2 = nullptr, k_sh_sk_silu_down_m1_k6_h2 = nullptr;
+    ze_kernel_handle_t k_zipf_rot_x_m1_h2 = nullptr, k_zipf_lmh_k5_m1_h2 = nullptr, k_zipf_lmh_k6_m1_h2 = nullptr, k_zipf_rot_x_m16_h2 = nullptr, k_zipf_lmh_k5_m16_h2 = nullptr, k_zipf_lmh_k6_m16_h2 = nullptr;
     ze_kernel_handle_t k_rmsnorm_had16 = nullptr, k_verify_m16_k4 = nullptr, k_verify_m16_k3 = nullptr, k_verify_m16_k2 = nullptr;
     ze_kernel_handle_t k_verify_m16_h128_k4 = nullptr, k_verify_m16_h128_k3 = nullptr, k_verify_m16_h128_k2 = nullptr;
     ze_kernel_handle_t k_quad_m1_k4 = nullptr, k_quad_m1_k3 = nullptr, k_quad_splitk_epi = nullptr;
@@ -173,6 +177,7 @@ struct XeFitqV4Kernels {
 
     // Prefill (auto-large-GRF: eu=8 ActQ/Strip, eu=4 XMX GEMM; 0 B spill on bmg_g21 & bmg_g31).
     ze_kernel_handle_t k_actq_had16 = nullptr, k_actq_had128 = nullptr, k_actq_had16_g128 = nullptr, k_actq_had128_g128 = nullptr, k_silu_mul_actq = nullptr;
+    ze_kernel_handle_t k_actq_had128_multi2 = nullptr, k_actq_had128_multi4 = nullptr;
     ze_kernel_handle_t k_actq_had128_g128_multi2 = nullptr, k_actq_had128_g128_multi3 = nullptr;
     ze_kernel_handle_t k_gdn_norm_sig_actq_g128 = nullptr, k_attn_gate_actq_g128 = nullptr, k_silu_mul_actq_g128 = nullptr;
     ze_kernel_handle_t k_strip_k2 = nullptr, k_strip_k3 = nullptr, k_strip_k4 = nullptr, k_strip_k5 = nullptr, k_strip_b18_k4 = nullptr;
@@ -182,6 +187,7 @@ struct XeFitqV4Kernels {
     ze_kernel_handle_t k_strip_k4p625 = nullptr, k_strip_k4p75 = nullptr, k_strip_k4p875 = nullptr, k_strip_k5p125 = nullptr;
     ze_kernel_handle_t k_strip_even_le48 = nullptr, k_strip_even_gt48 = nullptr, k_strip_generic = nullptr, k_strip_b18_generic = nullptr;
     ze_kernel_handle_t k_rot_f16 = nullptr, k_rot_f16_multi2 = nullptr, k_rot_f16_multi3 = nullptr, k_strip_f16 = nullptr;
+    ze_kernel_handle_t k_rot_f16_multi2_mwg_h2 = nullptr, k_rot_f16_multi3_mwg_h2 = nullptr, k_muse_rot_f16_multi4_mwg_h2 = nullptr, k_muse_attn_gate_rot_f16_mwg_h2 = nullptr, k_muse_silu_mul_rot_f16_mwg_h2 = nullptr;
     ze_kernel_handle_t k_strip_f16_vnni_k5 = nullptr, k_strip_f16_vnni_k5p5 = nullptr, k_strip_f16_vnni_k6 = nullptr, k_strip_f16_vnni_generic = nullptr;
     ze_kernel_handle_t k_gemm_s8s8_32x32 = nullptr, k_gemm_s8s8_128x128 = nullptr, k_gemm_s8s8_g128_32x32 = nullptr, k_gemm_s8s8_g128_128x128 = nullptr;
     ze_kernel_handle_t k_gemm_s8s8_kslice = nullptr, k_gemm_f16_32x32 = nullptr, k_gemm_f16_vnni_32x32 = nullptr, k_gemm_f16_vnni_128x128 = nullptr, k_direct_reg_m32_k4 = nullptr;
@@ -191,6 +197,7 @@ struct XeFitqV4Kernels {
     // Exact-FP16 modes: 0=k4, 1=k5, 2=k5p5, 3=k6, 4=even_gt48, 5=generic
     ze_kernel_handle_t k_batch_m16[11] = {}, k_batch_m32[11] = {}, k_batch_splitk_epi = nullptr;
     ze_kernel_handle_t k_batch_f16_m16[6] = {}, k_batch_f16_m32[6] = {}, k_batch_f16_splitk_epi = nullptr;
+    ze_kernel_handle_t k_dense_batch_f16_m16_even_h2 = nullptr, k_pair_batch_f16_m16_even_h2 = nullptr, k_triple_batch_f16_m16_even_h2 = nullptr, k_quad_batch_f16_m16_even_h2 = nullptr;
 
     // Optional GPU-driven zero-sync grouped MoE (128-GRF decode128 + 256-GRF M128/M64-g128 T512/T256 prefill, 0 B spill).
     ze_kernel_handle_t k_moe_grouped_m1_gateup_silu = nullptr, k_moe_grouped_m1_down = nullptr, k_moe_repack_silu_mul = nullptr, k_moe_scatter_rows = nullptr;
@@ -216,6 +223,7 @@ struct XeFitqV4Kernels {
     ze_kernel_handle_t k_moe_gdn_norm_sig_actq = nullptr, k_moe_attn_gate_mul_actq = nullptr;
     ze_kernel_handle_t k_moe_actq_pair = nullptr, k_moe_actq_triple = nullptr;
     ze_kernel_handle_t k_moe_bucket_rot_f16 = nullptr, k_moe_bucket_rot_f16_gu = nullptr, k_moe_bucket_silu_rot_f16 = nullptr, k_moe_grp_xmx_f16_m32_generic = nullptr;
+    ze_kernel_handle_t k_moe_rot_gu_m1_h2 = nullptr, k_moe_grouped_m1_gateup_silu_prerot_h2 = nullptr, k_moe_grouped_m1_down_prerot_h2 = nullptr, k_moe_grp_xmx_f16_m32_h2 = nullptr;
 
     int xe_cores = 16;
     bool loaded = false;
@@ -335,8 +343,12 @@ struct XeFitqV4Kernels {
         k_triple_dec_m1_s32_k3   = gk(mod_decode, "xefitq_v4_triple_dec_m1_s32_k3");   k_triple_dec_m1_s32_k4   = gk(mod_decode, "xefitq_v4_triple_dec_m1_s32_k4");
         k_triple_dec_m1_s32_k3p5 = gk(mod_decode, "xefitq_v4_triple_dec_m1_s32_k3p5"); k_triple_dec_m1_s32_k5   = gk(mod_decode, "xefitq_v4_triple_dec_m1_s32_k5");
         k_triple_dec_m1_s32_gen_even = gk(mod_decode, "xefitq_v4_triple_dec_m1_s32_gen_even");
-        k_dec_m1_s32_l512_k3 = gk(mod_decode, "xefitq_v4_dec_m1_s32_l512_k3");
-        k_dec_m1_s32_l512_k4 = gk(mod_decode, "xefitq_v4_dec_m1_s32_l512_k4");
+        k_dec_m1_s32_l512_k3 = gk(mod_decode, "xefitq_v4_dec_m1_s32_l512_k3"); k_dec_m1_s32_l512_k4 = gk(mod_decode, "xefitq_v4_dec_m1_s32_l512_k4");
+        k_dec_m1_s32_k6_h2 = gk(mod_decode, "xefitq_v4_dec_m1_s32_k6_h2");
+        k_pair_dec_m1_s32_k5_flat_h2 = gk(mod_decode, "xefitq_v4_pair_dec_m1_s32_k5_flat_h2"); k_pair_dec_m1_s32_k6_flat_h2 = gk(mod_decode, "xefitq_v4_pair_dec_m1_s32_k6_flat_h2"); k_pair_dec_m1_s32_gen_even_flat_h2 = gk(mod_decode, "xefitq_v4_pair_dec_m1_s32_gen_even_flat_h2");
+        k_triple_dec_m1_s32_k6_flat_h2 = gk(mod_decode, "xefitq_v4_triple_dec_m1_s32_k6_flat_h2"); k_triple_dec_m1_s32_gen_even_flat_h2 = gk(mod_decode, "xefitq_v4_triple_dec_m1_s32_gen_even_flat_h2");
+        k_pair_sk_rot_m1_k6_h2 = gk(mod_decode, "xefitq_v4_pair_sk_rot_m1_k6_h2"); k_sh_sk_silu_down_m1_k6_h2 = gk(mod_decode, "xefitq_v4_sh_sk_silu_down_m1_k6_h2");
+        k_zipf_rot_x_m1_h2 = gk(mod_decode, "xefitq_v4_zipf_rot_x_m1_h2"); k_zipf_lmh_k5_m1_h2 = gk(mod_decode, "xefitq_v4_zipf_lmhead_k5_m1_h2"); k_zipf_lmh_k6_m1_h2 = gk(mod_decode, "xefitq_v4_zipf_lmhead_k6_m1_h2"); k_zipf_rot_x_m16_h2 = gk(mod_decode, "xefitq_v4_zipf_rot_x_m16_h2"); k_zipf_lmh_k5_m16_h2 = gk(mod_decode, "xefitq_v4_zipf_lmhead_k5_m16_h2"); k_zipf_lmh_k6_m16_h2 = gk(mod_decode, "xefitq_v4_zipf_lmhead_k6_m16_h2");
         k_rmsnorm_had16    = gk(mod_decode, "xefitq_v4_rmsnorm_had16_fuse");        k_verify_m16_k4 = gk(mod_decode, "xefitq_v4_xmx_m16_i8_verify");
         k_verify_m16_k3    = gk(mod_decode, "xefitq_v4_xmx_m16_i8_verify_k3");      k_verify_m16_k2 = gk(mod_decode, "xefitq_v4_xmx_m16_i8_verify_k2");
         k_verify_m16_h128_k4 = gk(mod_decode, "xefitq_v4_xmx_m16_i8_verify_h128_k4");
@@ -354,6 +366,7 @@ struct XeFitqV4Kernels {
         k_zipf_lmh_k6_m16   = gk(mod_decode, "xefitq_v4_zipf_lmhead_k6_m16");       k_zipf_lmh_gen_even_m16 = gk(mod_decode, "xefitq_v4_zipf_lmhead_gen_even_m16");
 
         k_actq_had16 = gk(mod_prefill, "xefitq_v4_prefill_had16_actq_s8"); k_actq_had128 = gk(mod_prefill, "xefitq_v4_prefill_had128_actq_s8");
+        k_actq_had128_multi2 = gk(mod_prefill, "xefitq_v4_prefill_had128_actq_s8_multi2"); k_actq_had128_multi4 = gk(mod_prefill, "xefitq_v4_prefill_had128_actq_s8_multi4");
         k_actq_had16_g128 = gk(mod_prefill, "xefitq_v4_prefill_had16_actq_g128_s8"); k_actq_had128_g128 = gk(mod_prefill, "xefitq_v4_prefill_had128_actq_g128_s8");
         k_actq_had128_g128_multi2 = gk(mod_prefill, "xefitq_v4_prefill_had128_actq_g128_s8_multi2");
         k_actq_had128_g128_multi3 = gk(mod_prefill, "xefitq_v4_prefill_had128_actq_g128_s8_multi3");
@@ -370,6 +383,7 @@ struct XeFitqV4Kernels {
         k_strip_even_le48 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_even_le48"); k_strip_even_gt48 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_even_gt48"); k_strip_b18_k4 = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_b18_k4");
         k_strip_generic = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_generic"); k_strip_b18_generic = gk(mod_prefill, "xefitq_v4_strip_s8_zeroslm_b18_generic");
         k_rot_f16 = gk(mod_prefill, "xefitq_v4_prefill_rot_f16"); k_rot_f16_multi2 = gk(mod_prefill, "xefitq_v4_prefill_rot_f16_multi2"); k_rot_f16_multi3 = gk(mod_prefill, "xefitq_v4_prefill_rot_f16_multi3");
+        k_rot_f16_multi2_mwg_h2 = gk(mod_prefill, "xefitq_v4_prefill_rot_f16_multi2_mwg_h2"); k_rot_f16_multi3_mwg_h2 = gk(mod_prefill, "xefitq_v4_prefill_rot_f16_multi3_mwg_h2"); k_muse_rot_f16_multi4_mwg_h2 = gk(mod_prefill, "xefitq_v4_muse_rot_f16_multi4_mwg_h2"); k_muse_attn_gate_rot_f16_mwg_h2 = gk(mod_prefill, "xefitq_v4_muse_attn_sigmoid_gate_rot_f16_mwg_h2"); k_muse_silu_mul_rot_f16_mwg_h2 = gk(mod_prefill, "xefitq_v4_muse_silu_mul_rot_f16_mwg_h2");
         k_strip_f16 = gk(mod_prefill, "xefitq_v4_strip_f16_generic");
         k_strip_f16_vnni_k5 = gk(mod_prefill, "xefitq_v4_strip_f16_vnni_k5"); k_strip_f16_vnni_k5p5 = gk(mod_prefill, "xefitq_v4_strip_f16_vnni_k5p5");
         k_strip_f16_vnni_k6 = gk(mod_prefill, "xefitq_v4_strip_f16_vnni_k6"); k_strip_f16_vnni_generic = gk(mod_prefill, "xefitq_v4_strip_f16_vnni_generic");
@@ -394,8 +408,9 @@ struct XeFitqV4Kernels {
                 k_batch_f16_m32[i] = gk(mod_batch_xmx, (std::string("xefitq_v4_batch_xmx_f16_m32_") + kBF16[i]).c_str());
             }
             k_batch_f16_splitk_epi = gk(mod_batch_xmx, "xefitq_v4_batch_xmx_f16_splitk_epilogue");
+            k_dense_batch_f16_m16_even_h2 = gk(mod_batch_xmx, "xefitq_v4_dense_batch_xmx_f16_m16_even_h2"); k_pair_batch_f16_m16_even_h2 = gk(mod_batch_xmx, "xefitq_v4_pair_batch_xmx_f16_m16_even_h2"); k_triple_batch_f16_m16_even_h2 = gk(mod_batch_xmx, "xefitq_v4_triple_batch_xmx_f16_m16_even_h2"); k_quad_batch_f16_m16_even_h2 = gk(mod_batch_xmx, "xefitq_v4_quad_batch_xmx_f16_m16_even_h2");
         } catch (...) {
-            mod_batch_xmx = nullptr; k_batch_splitk_epi = nullptr; k_batch_f16_splitk_epi = nullptr;
+            mod_batch_xmx = nullptr; k_batch_splitk_epi = nullptr; k_batch_f16_splitk_epi = nullptr; k_dense_batch_f16_m16_even_h2 = k_pair_batch_f16_m16_even_h2 = k_triple_batch_f16_m16_even_h2 = k_quad_batch_f16_m16_even_h2 = nullptr;
             for (int i = 0; i < 11; ++i) k_batch_m16[i] = k_batch_m32[i] = nullptr;
             for (int i = 0; i < 6; ++i) k_batch_f16_m16[i] = k_batch_f16_m32[i] = nullptr;
         }
@@ -445,10 +460,8 @@ struct XeFitqV4Kernels {
             k_moe_attn_gate_mul_actq = gk(m128, "xefitq_v4_moe_attn_gate_mul_actq_s8");
             k_moe_actq_pair = gk(m128, "xefitq_v4_moe_actq_pair_s8");
             k_moe_actq_triple = gk(m128, "xefitq_v4_moe_actq_triple_s8");
-            k_moe_bucket_rot_f16 = gk(m128, "xefitq_v4_moe_bucket_rot_f16");
-            k_moe_bucket_rot_f16_gu = gk(m128, "xefitq_v4_moe_bucket_rot_f16_gu");
-            k_moe_bucket_silu_rot_f16 = gk(m128, "xefitq_v4_moe_bucket_silu_rot_f16");
-            k_moe_grp_xmx_f16_m32_generic = gk(m128, "xefitq_v4_moe_grp_xmx_f16_m32_generic");
+            k_moe_bucket_rot_f16 = gk(m128, "xefitq_v4_moe_bucket_rot_f16"); k_moe_bucket_rot_f16_gu = gk(m128, "xefitq_v4_moe_bucket_rot_f16_gu"); k_moe_bucket_silu_rot_f16 = gk(m128, "xefitq_v4_moe_bucket_silu_rot_f16"); k_moe_grp_xmx_f16_m32_generic = gk(m128, "xefitq_v4_moe_grp_xmx_f16_m32_generic");
+            k_moe_rot_gu_m1_h2 = gk(m128, "xefitq_v4_moe_rot_gu_m1_h2"); k_moe_grouped_m1_gateup_silu_prerot_h2 = gk(m128, "xefitq_v4_moe_grouped_m1_gateup_silu_prerot_h2"); k_moe_grouped_m1_down_prerot_h2 = gk(m128, "xefitq_v4_moe_grouped_m1_down_prerot_h2"); k_moe_grp_xmx_f16_m32_h2 = gk(m128, "xefitq_v4_moe_grp_xmx_f16_m32_h2");
         } catch (...) {
             mod_moe = mod_moe_128 = nullptr;
             k_moe_grouped_m1_gateup_silu = k_moe_grouped_m1_down = k_moe_repack_silu_mul = k_moe_scatter_rows = nullptr;
@@ -470,7 +483,7 @@ struct XeFitqV4Kernels {
             k_moe_pre_m128_t256_down_atomic_k4 = k_moe_pre_m128_t256_down_atomic_k3 = nullptr;
             k_moe_atomic_finish_sh = k_moe_silu_mul_actq = k_moe_gdn_norm_sig_actq = nullptr;
             k_moe_attn_gate_mul_actq = k_moe_actq_pair = k_moe_actq_triple = nullptr;
-            k_moe_bucket_rot_f16 = k_moe_bucket_rot_f16_gu = k_moe_bucket_silu_rot_f16 = k_moe_grp_xmx_f16_m32_generic = nullptr;
+            k_moe_bucket_rot_f16 = k_moe_bucket_rot_f16_gu = k_moe_bucket_silu_rot_f16 = k_moe_grp_xmx_f16_m32_generic = k_moe_rot_gu_m1_h2 = k_moe_grouped_m1_gateup_silu_prerot_h2 = k_moe_grouped_m1_down_prerot_h2 = k_moe_grp_xmx_f16_m32_h2 = nullptr;
         }
 
         loaded = (k_dec_m1_generic != nullptr && k_h128_epilogue != nullptr &&
@@ -647,6 +660,7 @@ inline void xefitq_v4_launch_decode_m1_fused(
         else if (w.hdr.n16 == 48u) s32_k = k.k_dec_m1_s32_k3;
         else if (w.hdr.n16 == 56u && w.hdr.mask16 == 0xAAAAu) s32_k = k.k_dec_m1_s32_k3p5;
         else if (w.hdr.n16 == 80u) s32_k = k.k_dec_m1_s32_k5;
+        else if (w.hdr.n16 == 96u && w.hdr.mask16 == 0u) s32_k = k.k_dec_m1_s32_k6_h2;
         if (s32_k == nullptr && k.k_dec_m1_s32_gen_even != nullptr) {
             s32_k = k.k_dec_m1_s32_gen_even;
             is_gen_even = true;

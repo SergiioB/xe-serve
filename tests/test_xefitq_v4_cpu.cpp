@@ -3399,6 +3399,36 @@ void test_wave10a_k4p5_even_fast_and_int8_even_gt48_parity() {
     check(ok_int8_even_gt48, "Wave 9A Pre-PR #9: INT8 (zeroslm_3600=1) xb_unpack_even_gt48_vnni src10..15 parity across even n16 in [50..94]");
 }
 
+void test_h2_moe_m1_and_rotl4_invariants() {
+    auto make_hdr = [](uint32_t n16, uint32_t m16, uint32_t sb = 16u) {
+        XeFitqV4Header h{};
+        h.n16 = n16; h.mask16 = m16; h.state_bits = sb;
+        return h;
+    };
+    check(xefitq_v4_moe_proj_h2_m1_ok(make_hdr(40u, 0xAAAAu)), "H2 MoE M=1 accepts k2p5 (40, 0xAAAA)");
+    check(xefitq_v4_moe_proj_h2_m1_ok(make_hdr(48u, 0u)),      "H2 MoE M=1 accepts k3 (48, 0)");
+    check(xefitq_v4_moe_proj_h2_m1_ok(make_hdr(56u, 0xAAAAu)), "H2 MoE M=1 accepts k3p5 (56, 0xAAAA)");
+    check(xefitq_v4_moe_proj_h2_m1_ok(make_hdr(64u, 0u)),      "H2 MoE M=1 accepts k4 (64, 0)");
+    check(xefitq_v4_moe_proj_h2_m1_ok(make_hdr(68u, 0x8888u)), "H2 MoE M=1 accepts k4p25 (68, 0x8888)");
+    check(xefitq_v4_moe_proj_h2_m1_ok(make_hdr(70u, 0xA4A4u)), "H2 MoE M=1 accepts k4p375 (70, 0xA4A4)");
+    check(xefitq_v4_moe_proj_h2_m1_ok(make_hdr(72u, 0xAAAAu)), "H2 MoE M=1 accepts k4p5 (72, 0xAAAA)");
+    check(xefitq_v4_moe_proj_h2_m1_ok(make_hdr(80u, 0u)),      "H2 MoE M=1 accepts k5 (80, 0)");
+    check(!xefitq_v4_moe_proj_h2_m1_ok(make_hdr(64u, 0u, 18u)), "H2 MoE M=1 rejects B=18");
+    check(!xefitq_v4_moe_proj_h2_m1_ok(make_hdr(72u, 0x5555u)), "H2 MoE M=1 rejects non-canonical mask16");
+    check(!xefitq_v4_moe_proj_h2_m1_ok(make_hdr(96u, 0u)),       "H2 MoE M=1 rejects unsupported n16=96");
+
+    // Verify in-register rotl4 column un-permutation used in 2-barrier H2 batch XMX kernels:
+    // lane l holds column col(l) = (l >> 1) | ((l & 1) << 3); reading from src(c) = ((c & 7) << 1) | (c >> 3)
+    // must recover natural column c for every c in [0..15].
+    bool ok_bijection = true;
+    for (int c = 0; c < 16; ++c) {
+        const int src_lane = ((c & 7) << 1) | (c >> 3);
+        const int col_at_src = (src_lane >> 1) | ((src_lane & 1) << 3);
+        if (col_at_src != c) ok_bijection = false;
+    }
+    check(ok_bijection, "H2 2-barrier batch XMX rotl4 un-permutation exact bijection [0..15]");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3431,6 +3461,7 @@ int main(int argc, char** argv) {
     test_crown22_moe_vnni_unpack_shift_parity();
     test_wave10a_per_proj_moe_slab_and_exact_fp16_meta();
     test_wave10a_k4p5_even_fast_and_int8_even_gt48_parity();
+    test_h2_moe_m1_and_rotl4_invariants();
 
     if (g_fails != 0) {
         std::fprintf(stderr, "test_xefitq_v4_cpu: %d failure(s)\n", g_fails);

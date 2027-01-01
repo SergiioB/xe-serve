@@ -6171,7 +6171,7 @@ kernel void qwen4_hc_down_w8g32_pre_m16_n160_sk2(
     if (live) {
         const float8 p = as_float8(intel_sub_group_block_read8((const local uint*)&red[1 - sk][sn][0]));
         const float8 x = (((sk == 0) ? f0 : f1) + p) * 0.25f;
-        const float8 y = x * native_recip((float8)(1.0f) + native_exp(-x));
+        const float8 y = x / ((float8)(1.0f) + native_exp(-x));
         ushort ob[8];
         vstore8(intel_convert_bfloat168_as_ushort8(y), 0, ob);
         const int col = nb * 16 + lane;
@@ -6415,7 +6415,7 @@ kernel void qwen4_hc_down_w8g32_pre_m32_n320(
     const int yb  = N * 2;
     #define Q4T_DN320_STORE8(ACC, ROFF) { \
         const float8 _x = (ACC) * 0.25f; \
-        const float8 _y = _x * native_recip((float8)(1.0f) + native_exp(-_x)); \
+        const float8 _y = _x / ((float8)(1.0f) + native_exp(-_x)); \
         ushort _ob[8]; \
         vstore8(intel_convert_bfloat168_as_ushort8(_y), 0, _ob); \
         if (m0 + (ROFF) + 8 <= M) { \

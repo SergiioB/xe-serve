@@ -3674,6 +3674,134 @@ __kernel void xefitq_v4_quad_dec_m1_s32_gen_even(
     V4_S32_M1_BODY_EVEN(0, n16_p, m16_p, 2, ks_wg_p, Xr)
 }
 
+// H2 Flattened-1D L=1024 (N_SGK=4) Pair/Triple twins (0 dead Split-K WGs, 0-ULP identical to L=1024 Arm A!)
+__attribute__((intel_reqd_sub_group_size(32), reqd_work_group_size(1024, 1, 1)))
+__kernel void xefitq_v4_pair_dec_m1_s32_k5_flat_h2(
+    __global const uint  *__restrict W_a,
+    __global const uint  *__restrict W_b,
+    __global const float *__restrict X_rot,
+    __global const half  *__restrict Svh_a,
+    __global const half  *__restrict Svh_b,
+    __global ushort      *__restrict Out_a,
+    __global ushort      *__restrict Out_b,
+    __global float       *__restrict Partial_a,
+    __global float       *__restrict Partial_b,
+    const int N_a, const int n_out_a,
+    const int N_b, const int n_out_b,
+    const int K, const int h_mode,
+    const int k_splits_a, const int k_splits_b,
+    const int xr_stride
+) {
+    __local float slm_red[4][128];
+    const int tiles_a = N_a >> 7;
+    const int w_a     = tiles_a * k_splits_a;
+    const int wg      = (int)get_group_id(0);
+    const int which   = (wg < w_a) ? 0 : 1;
+    const int loc     = which ? (wg - w_a) : wg;
+    const int tiles_p = which ? (N_b >> 7) : tiles_a;
+    const int k_splits = which ? k_splits_b : k_splits_a;
+    const int ks_wg_p  = loc / tiles_p;
+    const int wg_n0    = (loc - ks_wg_p * tiles_p) * 128;
+    __global const uint  *W_trel   = which ? W_b       : W_a;
+    __global const half  *Svh      = which ? Svh_b     : Svh_a;
+    __global ushort      *Out_bf16 = which ? Out_b     : Out_a;
+    __global float       *Partial  = which ? Partial_b : Partial_a;
+    const int N     = which ? N_b     : N_a;
+    const int n_out = which ? n_out_b : n_out_a;
+    __global const float *Xr = X_rot + (size_t)(which * xr_stride);
+    V4_S32_M1_BODY_EVEN(2, 0u, 0u, 4, ks_wg_p, Xr)
+}
+
+__attribute__((intel_reqd_sub_group_size(32), reqd_work_group_size(1024, 1, 1)))
+__kernel void xefitq_v4_pair_dec_m1_s32_gen_even_flat_h2(
+    __global const uint  *__restrict W_a,
+    __global const uint  *__restrict W_b,
+    __global const float *__restrict X_rot,
+    __global const half  *__restrict Svh_a,
+    __global const half  *__restrict Svh_b,
+    __global ushort      *__restrict Out_a,
+    __global ushort      *__restrict Out_b,
+    __global float       *__restrict Partial_a,
+    __global float       *__restrict Partial_b,
+    const int N_a, const int n_out_a,
+    const int N_b, const int n_out_b,
+    const int K, const int h_mode,
+    const int k_splits_a, const int k_splits_b,
+    const int xr_stride,
+    const uint n16_a, const uint mask16_a,
+    const uint n16_b, const uint mask16_b
+) {
+    __local float slm_red[4][128];
+    const int tiles_a = N_a >> 7;
+    const int w_a     = tiles_a * k_splits_a;
+    const int wg      = (int)get_group_id(0);
+    const int which   = (wg < w_a) ? 0 : 1;
+    const int loc     = which ? (wg - w_a) : wg;
+    const int tiles_p = which ? (N_b >> 7) : tiles_a;
+    const int k_splits = which ? k_splits_b : k_splits_a;
+    const int ks_wg_p  = loc / tiles_p;
+    const int wg_n0    = (loc - ks_wg_p * tiles_p) * 128;
+    __global const uint  *W_trel   = which ? W_b       : W_a;
+    __global const half  *Svh      = which ? Svh_b     : Svh_a;
+    __global ushort      *Out_bf16 = which ? Out_b     : Out_a;
+    __global float       *Partial  = which ? Partial_b : Partial_a;
+    const int N        = which ? N_b        : N_a;
+    const int n_out    = which ? n_out_b    : n_out_a;
+    const uint n16_p   = which ? n16_b      : n16_a;
+    const uint m16_p   = which ? mask16_b   : mask16_a;
+    __global const float *Xr = X_rot + (size_t)(which * xr_stride);
+    V4_S32_M1_BODY_EVEN(0, n16_p, m16_p, 4, ks_wg_p, Xr)
+}
+
+__attribute__((intel_reqd_sub_group_size(32), reqd_work_group_size(1024, 1, 1)))
+__kernel void xefitq_v4_triple_dec_m1_s32_gen_even_flat_h2(
+    __global const uint  *__restrict W_a,
+    __global const uint  *__restrict W_b,
+    __global const uint  *__restrict W_c,
+    __global const float *__restrict X_rot,
+    __global const half  *__restrict Svh_a,
+    __global const half  *__restrict Svh_b,
+    __global const half  *__restrict Svh_c,
+    __global ushort      *__restrict Out_a,
+    __global ushort      *__restrict Out_b,
+    __global ushort      *__restrict Out_c,
+    __global float       *__restrict Partial_a,
+    __global float       *__restrict Partial_b,
+    __global float       *__restrict Partial_c,
+    const int N_a, const int n_out_a,
+    const int N_b, const int n_out_b,
+    const int N_c, const int n_out_c,
+    const int K, const int h_mode,
+    const int k_splits_a, const int k_splits_b, const int k_splits_c,
+    const int xr_stride,
+    const uint n16_a, const uint mask16_a,
+    const uint n16_b, const uint mask16_b,
+    const uint n16_c, const uint mask16_c
+) {
+    __local float slm_red[4][128];
+    const int tiles_a = N_a >> 7;
+    const int tiles_b = N_b >> 7;
+    const int w_a     = tiles_a * k_splits_a;
+    const int w_b     = tiles_b * k_splits_b;
+    const int wg      = (int)get_group_id(0);
+    const int which   = (wg < w_a) ? 0 : ((wg < w_a + w_b) ? 1 : 2);
+    const int loc     = (which == 0) ? wg : ((which == 1) ? (wg - w_a) : (wg - w_a - w_b));
+    const int tiles_p  = (which == 0) ? tiles_a    : ((which == 1) ? tiles_b    : (N_c >> 7));
+    const int k_splits = (which == 0) ? k_splits_a : ((which == 1) ? k_splits_b : k_splits_c);
+    const int ks_wg_p  = loc / tiles_p;
+    const int wg_n0    = (loc - ks_wg_p * tiles_p) * 128;
+    __global const uint  *W_trel   = (which == 0) ? W_a       : ((which == 1) ? W_b       : W_c);
+    __global const half  *Svh      = (which == 0) ? Svh_a     : ((which == 1) ? Svh_b     : Svh_c);
+    __global ushort      *Out_bf16 = (which == 0) ? Out_a     : ((which == 1) ? Out_b     : Out_c);
+    __global float       *Partial  = (which == 0) ? Partial_a : ((which == 1) ? Partial_b : Partial_c);
+    const int N        = (which == 0) ? N_a        : ((which == 1) ? N_b        : N_c);
+    const int n_out    = (which == 0) ? n_out_a    : ((which == 1) ? n_out_b    : n_out_c);
+    const uint n16_p   = (which == 0) ? n16_a      : ((which == 1) ? n16_b      : n16_c);
+    const uint m16_p   = (which == 0) ? mask16_a   : ((which == 1) ? mask16_b   : mask16_c);
+    __global const float *Xr = X_rot + (size_t)(which * xr_stride);
+    V4_S32_M1_BODY_EVEN(0, n16_p, m16_p, 4, ks_wg_p, Xr)
+}
+
 #undef V4_DEFINE_TRIPLE_S32_CONST_EVEN
 #undef V4_DEFINE_PAIR_S32_CONST_EVEN
 #undef V4_DEFINE_SOLO_S32_CONST_EVEN
@@ -5993,3 +6121,873 @@ __kernel void xefitq_v4_zipf_lmhead_gen_even_m16(
     v4_zipf_store_xmx_m16(acc0, sg_row0 + 0, tier_rows, tier_row_off, Inv_perm, Row_scale, Logits, M, V, lane);
     v4_zipf_store_xmx_m16(acc1, sg_row0 + 8, tier_rows, tier_row_off, Inv_perm, Row_scale, Logits, M, V, lane);
 }
+
+// ===========================================================================
+// (15) H2 Xe2 Turbo Decode Kernels (Pure 128-GRF, 0 B Spill on bmg_g21 & bmg_g31):
+//   - Dedicated SIMD32 k6 (n16=96) L=1024 solo + flattened-1D pair/triple twins
+//     (0 dead Split-K WGs, exact L=1024 N_SGK=4 0-ULP parity).
+//   - Fused 2-launch shared expert M=1 (SIMD32 L=1024 N_SGK=4 pair_sk_rot_m1_k6_h2 +
+//     sh_sk_silu_down_m1_k6_h2, exact 0-ULP parity, -240 launches/step).
+//   - Pre-rotated zero-SLM zero-barrier 2-tile-unrolled Zipf lm_head M=1 & M=16 (k5, k6).
+// ===========================================================================
+#define H2Z_USE_FOLD3 0
+#define H2Z_ROWS_PER_SG 4
+
+inline ushort h2d_f32_to_bf16_hw(const float f) {
+#ifdef XEFITQ_PORTABLE_CPU
+    return v4_f32_to_bf16_rne(f);
+#else
+    return intel_convert_bfloat16_as_ushort(f);
+#endif
+}
+
+inline uint h2d_shfl_prev16(const uint v, const int lane) {
+    const uint w15 = sub_group_broadcast(v, 15u);
+    const uint up  = sub_group_shuffle_up(v, 1u);
+    return select(up, w15, lane == 0);
+}
+
+#define H2D_K6_STEP_S32_XP(R0, R1, R2, HALF_SG, LANE16, XP, A0, B0, A1, B1) \
+    do { \
+        const uint _p2 = v4_shfl_prev16_in_s32((R2), (HALF_SG), (LANE16)); \
+        const uint _m0 = (_p2 & 0xFFFF0000u) | ((R0) & 0xFFFFu); \
+        const uint _w0 = v4_load_word_be16((R0)); \
+        const uint _w1 = v4_load_word_be16((R1)); \
+        const uint _w2 = v4_load_word_be16((R2)); \
+        const uint _m1 = (_w0 << 16) | (_w1 >> 16); \
+        const uint _m2 = (_w1 << 16) | (_w2 >> 16); \
+        { \
+            const float4 _xl = vload4(0, (XP)); \
+            (A0) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_m0 >> 10)), _xl.x, (A0)); \
+            (B0) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_m0 >>  4)), _xl.y, (B0)); \
+            (A1) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_w0 >>  2)), _xl.x, (A1)); \
+            (B1) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_m1 >> 12)), _xl.y, (B1)); \
+            (A0) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_w0 >> 14)), _xl.z, (A0)); \
+            (B0) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_w0 >>  8)), _xl.w, (B0)); \
+            (A1) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_m1 >>  6)), _xl.z, (A1)); \
+            (B1) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_w1 >> 16)), _xl.w, (B1)); \
+        } \
+        { \
+            const float4 _xh = vload4(1, (XP)); \
+            (A0) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_w1 >> 10)), _xh.x, (A0)); \
+            (B0) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_w1 >>  4)), _xh.y, (B0)); \
+            (A1) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_m2 >>  2)), _xh.x, (A1)); \
+            (B1) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_w2 >> 12)), _xh.y, (B1)); \
+            (A0) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_m2 >> 14)), _xh.z, (A0)); \
+            (B0) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_m2 >>  8)), _xh.w, (B0)); \
+            (A1) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_w2 >>  6)), _xh.z, (A1)); \
+            (B1) = fma(v4_cubic02_fold3_f32_from_s16((ushort)(_w2)),       _xh.w, (B1)); \
+        } \
+    } while (0)
+
+#define H2D_S32_K6_LOOP(KS_WG_EXPR, XR_PTR) \
+    const int ks_wg     = (KS_WG_EXPR); \
+    const int wg_active = (wg_n0 < N && ks_wg < k_splits); \
+    const int sg      = (int)get_sub_group_id(); \
+    const int lane32  = (int)get_sub_group_local_id(); \
+    const int half_sg = lane32 >> 4; \
+    const int lane16  = lane32 & 15; \
+    const int odd     = lane16 & 1; \
+    const int sg_n    = sg & 7; \
+    const int sg_k    = sg >> 3; \
+    const int tiles_n = N >> 4; \
+    const int tiles_k = K >> 4; \
+    const int tn      = (wg_n0 >> 4) + sg_n; \
+    const size_t tk_stride = (size_t)tiles_n * 48u; \
+    const size_t loff = (size_t)(lane16 * 3); \
+    const int n_kblk  = K >> 7; \
+    const int w_start = (ks_wg * n_kblk) / k_splits; \
+    const int w_end   = ((ks_wg + 1) * n_kblk) / k_splits; \
+    const int tk0     = w_start << 3; \
+    const int tk1     = min(tiles_k, w_end << 3); \
+    const int k_step  = 8; \
+    float a0 = 0.0f, b0 = 0.0f, a1 = 0.0f, b1 = 0.0f; \
+    if (wg_active && tn < tiles_n && tk0 < tk1) { \
+        const int tk_base = tk0 + sg_k * 2 + half_sg; \
+        __global const uint  *tw = W_trel + ((size_t)tk_base * (size_t)tiles_n + (size_t)tn) * 48u + loff; \
+        __global const float *xp = (XR_PTR) + (tk_base << 4) + (odd << 3); \
+        const size_t w_step = (size_t)k_step * tk_stride; \
+        const int    x_step = k_step << 4; \
+        int tk = tk0 + sg_k * 2; \
+        __attribute__((opencl_unroll_hint(1))) \
+        for (; tk + k_step < tk1; tk += 2 * k_step) { \
+            const uint2 va01 = vload2(0, tw);          const uint va2 = tw[2]; \
+            const uint2 vb01 = vload2(0, tw + w_step); const uint vb2 = tw[w_step + 2]; \
+            tw += 2u * w_step; \
+            H2D_K6_STEP_S32_XP(va01.x, va01.y, va2, half_sg, lane16, xp,          a0, b0, a1, b1); \
+            H2D_K6_STEP_S32_XP(vb01.x, vb01.y, vb2, half_sg, lane16, xp + x_step, a0, b0, a1, b1); \
+            xp += 2 * x_step; \
+        } \
+        if (tk < tk1) { \
+            const uint2 va01 = vload2(0, tw); const uint va2 = tw[2]; \
+            H2D_K6_STEP_S32_XP(va01.x, va01.y, va2, half_sg, lane16, xp, a0, b0, a1, b1); \
+        } \
+    } \
+    V4_M1_S32_EPILOGUE_128(a0, b0, a1, b1, half_sg, lane16, odd, wg_active, wg_n0, N, n_out, sg_n, sg_k, 4, ks_wg, k_splits, Svh, Out_bf16, Partial, h_mode, slm_red);
+
+__attribute__((intel_reqd_sub_group_size(32), reqd_work_group_size(1024, 1, 1)))
+__kernel void xefitq_v4_dec_m1_s32_k6_h2(
+    __global const uint  *__restrict W_trel,
+    __global const float *__restrict X_rot,
+    __global const half  *__restrict Svh,
+    __global ushort      *__restrict Out_bf16,
+    __global float       *__restrict Partial,
+    const int N, const int n_out, const int K, const int h_mode
+) {
+    __local float slm_red[4][128];
+    const int wg_n0    = (int)get_group_id(0) * 128;
+    const int k_splits = (int)get_num_groups(1);
+    H2D_S32_K6_LOOP((int)get_group_id(1), X_rot)
+}
+
+__attribute__((intel_reqd_sub_group_size(32), reqd_work_group_size(1024, 1, 1)))
+__kernel void xefitq_v4_pair_dec_m1_s32_k6_flat_h2(
+    __global const uint  *__restrict W_a,
+    __global const uint  *__restrict W_b,
+    __global const float *__restrict X_rot,
+    __global const half  *__restrict Svh_a,
+    __global const half  *__restrict Svh_b,
+    __global ushort      *__restrict Out_a,
+    __global ushort      *__restrict Out_b,
+    __global float       *__restrict Partial_a,
+    __global float       *__restrict Partial_b,
+    const int N_a, const int n_out_a,
+    const int N_b, const int n_out_b,
+    const int K, const int h_mode,
+    const int k_splits_a, const int k_splits_b,
+    const int xr_stride
+) {
+    __local float slm_red[4][128];
+    const int tiles_a = N_a >> 7;
+    const int w_a     = tiles_a * k_splits_a;
+    const int wg      = (int)get_group_id(0);
+    const int which   = (wg < w_a) ? 0 : 1;
+    const int loc     = which ? (wg - w_a) : wg;
+    const int tiles_p = which ? (N_b >> 7) : tiles_a;
+    const int k_splits = which ? k_splits_b : k_splits_a;
+    const int ks_wg_p  = loc / tiles_p;
+    const int wg_n0    = (loc - ks_wg_p * tiles_p) * 128;
+    __global const uint  *W_trel   = which ? W_b       : W_a;
+    __global const half  *Svh      = which ? Svh_b     : Svh_a;
+    __global ushort      *Out_bf16 = which ? Out_b     : Out_a;
+    __global float       *Partial  = which ? Partial_b : Partial_a;
+    const int N     = which ? N_b     : N_a;
+    const int n_out = which ? n_out_b : n_out_a;
+    __global const float *Xr = X_rot + (size_t)(which * xr_stride);
+    H2D_S32_K6_LOOP(ks_wg_p, Xr)
+}
+
+__attribute__((intel_reqd_sub_group_size(32), reqd_work_group_size(1024, 1, 1)))
+__kernel void xefitq_v4_triple_dec_m1_s32_k6_flat_h2(
+    __global const uint  *__restrict W_a,
+    __global const uint  *__restrict W_b,
+    __global const uint  *__restrict W_c,
+    __global const float *__restrict X_rot,
+    __global const half  *__restrict Svh_a,
+    __global const half  *__restrict Svh_b,
+    __global const half  *__restrict Svh_c,
+    __global ushort      *__restrict Out_a,
+    __global ushort      *__restrict Out_b,
+    __global ushort      *__restrict Out_c,
+    __global float       *__restrict Partial_a,
+    __global float       *__restrict Partial_b,
+    __global float       *__restrict Partial_c,
+    const int N_a, const int n_out_a,
+    const int N_b, const int n_out_b,
+    const int N_c, const int n_out_c,
+    const int K, const int h_mode,
+    const int k_splits_a, const int k_splits_b, const int k_splits_c,
+    const int xr_stride
+) {
+    __local float slm_red[4][128];
+    const int tiles_a = N_a >> 7;
+    const int tiles_b = N_b >> 7;
+    const int w_a     = tiles_a * k_splits_a;
+    const int w_b     = tiles_b * k_splits_b;
+    const int wg      = (int)get_group_id(0);
+    const int which   = (wg < w_a) ? 0 : ((wg < w_a + w_b) ? 1 : 2);
+    const int loc     = (which == 0) ? wg : ((which == 1) ? (wg - w_a) : (wg - w_a - w_b));
+    const int tiles_p  = (which == 0) ? tiles_a    : ((which == 1) ? tiles_b    : (N_c >> 7));
+    const int k_splits = (which == 0) ? k_splits_a : ((which == 1) ? k_splits_b : k_splits_c);
+    const int ks_wg_p  = loc / tiles_p;
+    const int wg_n0    = (loc - ks_wg_p * tiles_p) * 128;
+    __global const uint  *W_trel   = (which == 0) ? W_a       : ((which == 1) ? W_b       : W_c);
+    __global const half  *Svh      = (which == 0) ? Svh_a     : ((which == 1) ? Svh_b     : Svh_c);
+    __global ushort      *Out_bf16 = (which == 0) ? Out_a     : ((which == 1) ? Out_b     : Out_c);
+    __global float       *Partial  = (which == 0) ? Partial_a : ((which == 1) ? Partial_b : Partial_c);
+    const int N     = (which == 0) ? N_a     : ((which == 1) ? N_b     : N_c);
+    const int n_out = (which == 0) ? n_out_a : ((which == 1) ? n_out_b : n_out_c);
+    __global const float *Xr = X_rot + (size_t)(which * xr_stride);
+    H2D_S32_K6_LOOP(ks_wg_p, Xr)
+}
+
+#undef H2D_S32_K6_LOOP
+
+// Fused 2-Launch Shared Expert M=1 (Exact SIMD32 L=1024 N_SGK=4 -> 0-ULP parity, -240 launches/step!)
+__attribute__((intel_reqd_sub_group_size(32), reqd_work_group_size(1024, 1, 1)))
+__kernel void xefitq_v4_pair_sk_rot_m1_k6_h2(
+    __global const uint   *__restrict W_g,
+    __global const uint   *__restrict W_u,
+    __global const ushort *__restrict X_in,
+    __global const ushort *__restrict Suh_g,
+    __global const ushort *__restrict Suh_u,
+    __global float        *__restrict Part,
+    const int I,
+    const int K,
+    const int use_suh_g,
+    const int use_suh_u,
+    const int h_in_mode
+) {
+    __local float slm_xf[4][128];
+    __local float slm_red[4][128];
+
+    const int tiles_i = I >> 7;
+    const int gid     = (int)get_group_id(0);
+    const int which   = (gid < tiles_i) ? 0 : 1;
+    const int lgid    = which ? (gid - tiles_i) : gid;
+    const int ks_wg   = (int)get_group_id(1);
+    const int SK      = (int)get_num_groups(1);
+    const int wg_n0   = lgid * 128;
+    if (wg_n0 >= I) return;
+
+    const int sg      = (int)get_sub_group_id();
+    const int lane32  = (int)get_sub_group_local_id();
+    const int half_sg = lane32 >> 4;
+    const int lane16  = lane32 & 15;
+    const int odd     = lane16 & 1;
+    const int sg_n    = sg & 7;
+    const int sg_k    = sg >> 3;
+
+    __global const uint   *W_p   = which ? W_u : W_g;
+    __global const ushort *Suh_p = which ? Suh_u : Suh_g;
+    const int use_suh            = which ? use_suh_u : use_suh_g;
+
+    const int n_kblk  = K >> 7;
+    const int w_start = (ks_wg * n_kblk) / SK;
+    const int w_end   = ((ks_wg + 1) * n_kblk) / SK;
+    const int tiles_n = I >> 4;
+    const int tn      = (wg_n0 >> 4) + sg_n;
+    const size_t tk_stride = (size_t)tiles_n * 48u;
+    const size_t w_step    = 8u * tk_stride;
+    const size_t loff      = (size_t)(lane16 * 3);
+
+    float a0 = 0.0f, b0 = 0.0f, a1 = 0.0f, b1 = 0.0f;
+    __attribute__((opencl_unroll_hint(1)))
+    for (int b0_i = w_start; b0_i < w_end; b0_i += 4) {
+        const int bn = min(4, w_end - b0_i);
+        if (sg < bn) {
+            const int base = ((b0_i + sg) << 7) + (lane32 << 2);
+            const ushort4 xr = vload4(0, X_in + base);
+            float v0 = v4_bf16_to_f32(xr.s0);
+            float v1 = v4_bf16_to_f32(xr.s1);
+            float v2 = v4_bf16_to_f32(xr.s2);
+            float v3 = v4_bf16_to_f32(xr.s3);
+            if (use_suh == 1) {
+                const ushort4 sr = vload4(0, Suh_p + base);
+                v0 *= v4_bf16_to_f32(sr.s0);
+                v1 *= v4_bf16_to_f32(sr.s1);
+                v2 *= v4_bf16_to_f32(sr.s2);
+                v3 *= v4_bf16_to_f32(sr.s3);
+            } else if (use_suh == 2) {
+                const ushort4 sr = vload4(0, Suh_p + base);
+                v0 *= (float)as_half(sr.s0);
+                v1 *= (float)as_half(sr.s1);
+                v2 *= (float)as_half(sr.s2);
+                v3 *= (float)as_half(sr.s3);
+            }
+            if (h_in_mode == 2) {
+                v4_fwht128_4elem_s32(&v0, &v1, &v2, &v3, lane32, 16);
+                v0 *= V4_INV_SQRT128; v1 *= V4_INV_SQRT128; v2 *= V4_INV_SQRT128; v3 *= V4_INV_SQRT128;
+            } else if (h_in_mode == 1) {
+                v4_fwht128_4elem_s32(&v0, &v1, &v2, &v3, lane32, 2);
+                v0 *= V4_INV_SQRT16; v1 *= V4_INV_SQRT16; v2 *= V4_INV_SQRT16; v3 *= V4_INV_SQRT16;
+            }
+            const uint p01 = as_uint((half2)(convert_half_rte(v0), convert_half_rte(v1)));
+            const uint p23 = as_uint((half2)(convert_half_rte(v2), convert_half_rte(v3)));
+            const int is_hi = (lane32 & 2);
+            const uint recv_p = sub_group_shuffle_xor(is_hi ? p01 : p23, 2u);
+            const half2 lo2 = as_half2(is_hi ? recv_p : p01);
+            const half2 hi2 = as_half2(is_hi ? p23    : recv_p);
+            const float4 out4 = (float4)(
+                (float)lo2.x * V4_FOLD3_ALPHA, (float)lo2.y * V4_FOLD3_ALPHA,
+                (float)hi2.x * V4_FOLD3_ALPHA, (float)hi2.y * V4_FOLD3_ALPHA);
+            const int t16 = lane32 >> 2;
+            const int q4  = lane32 & 3;
+            const int map_q4 = ((q4 & 1) << 1) | ((q4 >> 1) & 1);
+            vstore4(out4, 0, &slm_xf[sg][(t16 << 4) + (map_q4 << 2)]);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        const int tk0 = b0_i << 3;
+        const int tk_cnt = bn << 3;
+        const int tk_base = tk0 + sg_k * 2 + half_sg;
+        __global const uint *tw = W_p + ((size_t)tk_base * (size_t)tiles_n + (size_t)tn) * 48u + loff;
+        __local const float *xp = &slm_xf[0][0] + ((sg_k * 2 + half_sg) << 4) + (odd << 3);
+        int t_loc = sg_k * 2;
+        __attribute__((opencl_unroll_hint(1)))
+        for (; t_loc + 8 < tk_cnt; t_loc += 16) {
+            const uint2 va01 = vload2(0, tw);          const uint va2 = tw[2];
+            const uint2 vb01 = vload2(0, tw + w_step); const uint vb2 = tw[w_step + 2];
+            tw += 2u * w_step;
+            H2D_K6_STEP_S32_XP(va01.x, va01.y, va2, half_sg, lane16, xp,       a0, b0, a1, b1);
+            H2D_K6_STEP_S32_XP(vb01.x, vb01.y, vb2, half_sg, lane16, xp + 128, a0, b0, a1, b1);
+            xp += 256;
+        }
+        if (t_loc < tk_cnt) {
+            const uint2 va01 = vload2(0, tw); const uint va2 = tw[2];
+            H2D_K6_STEP_S32_XP(va01.x, va01.y, va2, half_sg, lane16, xp, a0, b0, a1, b1);
+        }
+        if (b0_i + 4 < w_end) barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    const float r0 = a0 + b0;
+    const float r1 = a1 + b1;
+    const float u0 = r0 + sub_group_shuffle_xor(r0, 16);
+    const float u1 = r1 + sub_group_shuffle_xor(r1, 16);
+    const float s0 = u0 + sub_group_shuffle_xor(u0, 1);
+    const float s1 = u1 + sub_group_shuffle_xor(u1, 1);
+    if (half_sg == 0) {
+        const int mc16 = (lane16 >> 1) + (odd << 3);
+        slm_red[sg_k][sg_n * 16 + mc16] = (odd == 0) ? s0 : s1;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int tid = (int)get_local_id(0);
+    if (tid < 128) {
+        const float sum = (slm_red[0][tid] + slm_red[1][tid]) + (slm_red[2][tid] + slm_red[3][tid]);
+        Part[((size_t)ks_wg * 2u + (size_t)which) * (size_t)I + (size_t)(wg_n0 + tid)] = sum;
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(32), reqd_work_group_size(1024, 1, 1)))
+__kernel void xefitq_v4_sh_sk_silu_down_m1_k6_h2(
+    __global const float  *__restrict Part,
+    __global const half   *__restrict Svh_g,
+    __global const half   *__restrict Svh_u,
+    __global const ushort *__restrict Suh_d,
+    __global const uint   *__restrict W_down,
+    __global const half   *__restrict Svh_d,
+    __global ushort       *__restrict Out_bf16,
+    const int I,
+    const int N,
+    const int SK,
+    const int use_suh_d,
+    const int h_in_d,
+    const int h_out_gu,
+    const int h_out_d
+) {
+    __local float  slm_p[4][2][128];
+    __local ushort slm_act[512];
+    __local float  slm_xf[4][128];
+    __local float  slm_red[4][128];
+
+    const int wg_n0 = (int)get_group_id(0) * 128;
+    if (wg_n0 >= N) return;
+    const int tid     = (int)get_local_id(0);
+    const int sg      = (int)get_sub_group_id();
+    const int lane32  = (int)get_sub_group_local_id();
+    const int half_sg = lane32 >> 4;
+    const int lane16  = lane32 & 15;
+    const int odd     = lane16 & 1;
+    const int sg_n    = sg & 7;
+    const int sg_k    = sg >> 3;
+
+    // Step 1: Exact Split-K epilogue (raw sum -> fwht16 -> h8 -> Svh -> rne BF16) + exact qwen4_silu_mul_vec_bf16
+    if (tid < 512) {
+        const int blk_i = tid >> 7;
+        const int c128  = tid & 127;
+        float ag = 0.0f, au = 0.0f;
+        for (int s = 0; s < SK; ++s) {
+            const size_t base = (size_t)s * (size_t)(2 * I) + (size_t)tid;
+            ag += Part[base];
+            au += Part[base + (size_t)I];
+        }
+        slm_p[blk_i][0][c128] = (h_out_gu != 0) ? v4_fwht16_lane(ag, c128 & 15) : ag;
+        slm_p[blk_i][1][c128] = (h_out_gu != 0) ? v4_fwht16_lane(au, c128 & 15) : au;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (tid < 512) {
+        const int blk_i = tid >> 7;
+        const int c128  = tid & 127;
+        const int grp   = c128 >> 4;
+        const int l16   = c128 & 15;
+        float gv = slm_p[blk_i][0][c128];
+        float uv = slm_p[blk_i][1][c128];
+        if (h_out_gu == 2) {
+            gv = v4_h8_row(slm_p[blk_i][0][  0 + l16], slm_p[blk_i][0][ 16 + l16],
+                           slm_p[blk_i][0][ 32 + l16], slm_p[blk_i][0][ 48 + l16],
+                           slm_p[blk_i][0][ 64 + l16], slm_p[blk_i][0][ 80 + l16],
+                           slm_p[blk_i][0][ 96 + l16], slm_p[blk_i][0][112 + l16], grp);
+            uv = v4_h8_row(slm_p[blk_i][1][  0 + l16], slm_p[blk_i][1][ 16 + l16],
+                           slm_p[blk_i][1][ 32 + l16], slm_p[blk_i][1][ 48 + l16],
+                           slm_p[blk_i][1][ 64 + l16], slm_p[blk_i][1][ 80 + l16],
+                           slm_p[blk_i][1][ 96 + l16], slm_p[blk_i][1][112 + l16], grp);
+        } else if (h_out_gu == 1) {
+            gv *= V4_INV_SQRT16;
+            uv *= V4_INV_SQRT16;
+        }
+        const float gf = v4_bf16_to_f32(v4_f32_to_bf16_rne(gv * (float)Svh_g[tid]));
+        const float uf = v4_bf16_to_f32(v4_f32_to_bf16_rne(uv * (float)Svh_u[tid]));
+#ifdef XEFITQ_PORTABLE_CPU
+        slm_act[tid] = v4_f32_to_bf16_rne((gf / (1.0f + exp(-gf))) * uf);
+#else
+        slm_act[tid] = intel_convert_bfloat16_as_ushort((gf / (1.0f + native_exp(-gf))) * uf);
+#endif
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Step 2: Exact xefitq_v4_rot_x_m1 on slm_act[512] into slm_xf[4][128]
+    if (sg < 4) {
+        const int base = (sg << 7) + (lane32 << 2);
+        const ushort4 xr = vload4(0, slm_act + base);
+        float v0 = v4_bf16_to_f32(xr.s0);
+        float v1 = v4_bf16_to_f32(xr.s1);
+        float v2 = v4_bf16_to_f32(xr.s2);
+        float v3 = v4_bf16_to_f32(xr.s3);
+        if (use_suh_d == 1) {
+            const ushort4 sr = vload4(0, Suh_d + base);
+            v0 *= v4_bf16_to_f32(sr.s0);
+            v1 *= v4_bf16_to_f32(sr.s1);
+            v2 *= v4_bf16_to_f32(sr.s2);
+            v3 *= v4_bf16_to_f32(sr.s3);
+        } else if (use_suh_d == 2) {
+            const ushort4 sr = vload4(0, Suh_d + base);
+            v0 *= (float)as_half(sr.s0);
+            v1 *= (float)as_half(sr.s1);
+            v2 *= (float)as_half(sr.s2);
+            v3 *= (float)as_half(sr.s3);
+        }
+        if (h_in_d == 2) {
+            v4_fwht128_4elem_s32(&v0, &v1, &v2, &v3, lane32, 16);
+            v0 *= V4_INV_SQRT128; v1 *= V4_INV_SQRT128; v2 *= V4_INV_SQRT128; v3 *= V4_INV_SQRT128;
+        } else if (h_in_d == 1) {
+            v4_fwht128_4elem_s32(&v0, &v1, &v2, &v3, lane32, 2);
+            v0 *= V4_INV_SQRT16; v1 *= V4_INV_SQRT16; v2 *= V4_INV_SQRT16; v3 *= V4_INV_SQRT16;
+        }
+        const uint p01 = as_uint((half2)(convert_half_rte(v0), convert_half_rte(v1)));
+        const uint p23 = as_uint((half2)(convert_half_rte(v2), convert_half_rte(v3)));
+        const int is_hi = (lane32 & 2);
+        const uint recv_p = sub_group_shuffle_xor(is_hi ? p01 : p23, 2u);
+        const half2 lo2 = as_half2(is_hi ? recv_p : p01);
+        const half2 hi2 = as_half2(is_hi ? p23    : recv_p);
+        const float4 out4 = (float4)(
+            (float)lo2.x * V4_FOLD3_ALPHA, (float)lo2.y * V4_FOLD3_ALPHA,
+            (float)hi2.x * V4_FOLD3_ALPHA, (float)hi2.y * V4_FOLD3_ALPHA);
+        const int t16 = lane32 >> 2;
+        const int q4  = lane32 & 3;
+        const int map_q4 = ((q4 & 1) << 1) | ((q4 >> 1) & 1);
+        vstore4(out4, 0, &slm_xf[sg][(t16 << 4) + (map_q4 << 2)]);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Step 3: Exact SIMD32 L=1024 N_SGK=4 k6 GEMV over K=512 (32 tiles -> 2 unrolled pairs) + V4_M1_S32_EPILOGUE_128
+    const int tiles_n = N >> 4;
+    const int tn      = (wg_n0 >> 4) + sg_n;
+    const size_t tk_stride = (size_t)tiles_n * 48u;
+    const size_t w_step    = 8u * tk_stride;
+    const int tk_base      = sg_k * 2 + half_sg;
+    __global const uint *tw = W_down + ((size_t)tk_base * (size_t)tiles_n + (size_t)tn) * 48u + (size_t)(lane16 * 3);
+    __local const float *xp = &slm_xf[0][0] + (tk_base << 4) + (odd << 3);
+    float a0 = 0.0f, b0 = 0.0f, a1 = 0.0f, b1 = 0.0f;
+    __attribute__((opencl_unroll_hint(1)))
+    for (int tk = sg_k * 2; tk + 8 < 32; tk += 16) {
+        const uint2 va01 = vload2(0, tw);          const uint va2 = tw[2];
+        const uint2 vb01 = vload2(0, tw + w_step); const uint vb2 = tw[w_step + 2];
+        tw += 2u * w_step;
+        H2D_K6_STEP_S32_XP(va01.x, va01.y, va2, half_sg, lane16, xp,       a0, b0, a1, b1);
+        H2D_K6_STEP_S32_XP(vb01.x, vb01.y, vb2, half_sg, lane16, xp + 128, a0, b0, a1, b1);
+        xp += 256;
+    }
+    V4_M1_S32_EPILOGUE_128(a0, b0, a1, b1, half_sg, lane16, odd, 1, wg_n0, N, N, sg_n, sg_k, 4, 0, 1, Svh_d, Out_bf16, ((__global float *)0), h_out_d, slm_red);
+}
+#undef H2D_K6_STEP_S32_XP
+
+// Pre-Rotated Zero-SLM, Zero-Barrier Zipf lm_head M=1 & M=16 Turbo (k5, k6 — 0-ULP bit-exact!)
+inline float h2z_w_f32_from_s16(const ushort s) {
+#if H2Z_USE_FOLD3
+    return v4_cubic02_fold3_f32_from_s16(s);
+#else
+    return v4_cubic02_f32_from_s16(s);
+#endif
+}
+
+inline uint h2z_s16_to_bf16_u(const ushort s) {
+    return (uint)h2d_f32_to_bf16_hw(h2z_w_f32_from_s16(s));
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+__kernel void xefitq_v4_zipf_rot_x_m1_h2(
+    __global const ushort *__restrict X_bf16,
+    __global const uchar  *__restrict Suh_bit1,
+    __global float        *__restrict X_rot_f32,
+    const int  K_in,
+    const int  K_pad,
+    const uint z_flags
+) {
+    const int b128   = (int)get_group_id(0);
+    const int lane   = (int)get_sub_group_local_id();
+    const int k_base = b128 << 7;
+    if (k_base >= K_pad) return;
+    const bool use_h16 = ((z_flags & V4_ZIPF_FLAG_USE_H16) != 0u);
+    const bool use_suh = ((z_flags & V4_ZIPF_FLAG_BIT1_SUH) != 0u) && (Suh_bit1 != 0);
+
+    float v[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int k_idx = k_base + (j << 4) + lane;
+        float xv = (k_idx < K_in) ? v4_bf16_to_f32(X_bf16[k_idx]) : 0.0f;
+        if (use_suh && k_idx < K_in) {
+            const uint bit = (uint)((Suh_bit1[k_idx >> 3] >> (k_idx & 7)) & 1u);
+            xv = select(xv, -xv, bit != 0u);
+        }
+        v[j] = xv;
+    }
+    if (use_h16) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) v[j] = v4_fwht16_lane(v[j], lane) * V4_INV_SQRT16;
+    } else {
+        v4_fwht128_sg16(v, lane);
+    }
+
+    const int ti     = b128 >> 1;
+    const int half_i = b128 & 1;
+    __global float *dst = X_rot_f32 + (size_t)ti * 256u + (size_t)(half_i * 128);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+#if H2Z_USE_FOLD3
+        dst[j * 16 + lane] = v[j] * V4_FOLD3_ALPHA;
+#else
+        dst[j * 16 + lane] = v[j];
+#endif
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(256, 1, 1)))
+__kernel void xefitq_v4_zipf_lmhead_k5_m1_h2(
+    __global const float *__restrict X_rot_f32,
+    __global const uint  *__restrict Tier_payload,
+    __global const half  *__restrict Row_scale,
+    __global const uint  *__restrict Inv_perm,
+    __global float       *__restrict Logits,
+    const uint tier_row_off,
+    const int  tier_rows,
+    const int  K_pad
+) {
+    const int wg_row0 = (int)get_group_id(0) * (16 * H2Z_ROWS_PER_SG);
+    if (wg_row0 >= tier_rows) return;
+    const int sg      = (int)get_sub_group_id();
+    const int lane    = (int)get_sub_group_local_id();
+    const int n_tiles = K_pad >> 8;
+    const int n_pairs = n_tiles >> 1;
+    const size_t row_stride = (size_t)n_tiles * 40u;
+
+    const uint sb      = (lane == 0) ? (80u * 16u - 16u) : ((uint)lane * 80u - 16u);
+    const uint u0_i    = sb >> 5;
+    const uint u1_i    = select(u0_i + 1u, 0u, u0_i + 1u == 40u);
+    const uint u2_i    = select(u1_i + 1u, 0u, u1_i + 1u == 40u);
+    const uint u3_i    = select(u2_i + 1u, 0u, u2_i + 1u == 40u);
+    const uint boff    = sb & 31u;
+    const uint rsh     = (32u - boff) & 31u;
+    const uint nz_mask = (uint)(-(int)(boff != 0u));
+
+    __attribute__((opencl_unroll_hint(1)))
+    for (int r = 0; r < H2Z_ROWS_PER_SG; ++r) {
+        const int lrow = wg_row0 + sg * H2Z_ROWS_PER_SG + r;
+        if (lrow >= tier_rows) break;
+        __global const uint *tw_row = Tier_payload + (size_t)lrow * row_stride;
+        float a = 0.0f;
+        __attribute__((opencl_unroll_hint(1)))
+        for (int ph = 0; ph < n_pairs; ++ph) {
+            const int ti = ph << 1;
+            __global const uint *twA = tw_row + (size_t)ti * 40u;
+            __global const uint *twB = twA + 40u;
+            const uint a0 = rotate(twA[u0_i], 16u), a1 = rotate(twA[u1_i], 16u);
+            const uint a2 = rotate(twA[u2_i], 16u), a3 = rotate(twA[u3_i], 16u);
+            const uint b0 = rotate(twB[u0_i], 16u), b1 = rotate(twB[u1_i], 16u);
+            const uint b2 = rotate(twB[u2_i], 16u), b3 = rotate(twB[u3_i], 16u);
+            __global const float *xpA = X_rot_f32 + (size_t)ti * 256u + (size_t)(lane * 16);
+            V4_ZIPF_K5_DOT(a0, a1, a2, a3, boff, rsh, nz_mask, xpA,       a);
+            V4_ZIPF_K5_DOT(b0, b1, b2, b3, boff, rsh, nz_mask, xpA + 256, a);
+        }
+        if (n_tiles & 1) {
+            const int ti = n_tiles - 1;
+            __global const uint *tw = tw_row + (size_t)ti * 40u;
+            const uint a0 = rotate(tw[u0_i], 16u), a1 = rotate(tw[u1_i], 16u);
+            const uint a2 = rotate(tw[u2_i], 16u), a3 = rotate(tw[u3_i], 16u);
+            V4_ZIPF_K5_DOT(a0, a1, a2, a3, boff, rsh, nz_mask, X_rot_f32 + (size_t)ti * 256u + (size_t)(lane * 16), a);
+        }
+        const float dot = sub_group_reduce_add(a);
+        if (lane == 0) {
+            const uint orig = Inv_perm[tier_row_off + (uint)lrow];
+            Logits[orig] = dot * (float)Row_scale[orig];
+        }
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(256, 1, 1)))
+__kernel void xefitq_v4_zipf_lmhead_k6_m1_h2(
+    __global const float *__restrict X_rot_f32,
+    __global const uint  *__restrict Tier_payload,
+    __global const half  *__restrict Row_scale,
+    __global const uint  *__restrict Inv_perm,
+    __global float       *__restrict Logits,
+    const uint tier_row_off,
+    const int  tier_rows,
+    const int  K_pad
+) {
+    const int wg_row0 = (int)get_group_id(0) * (16 * H2Z_ROWS_PER_SG);
+    if (wg_row0 >= tier_rows) return;
+    const int sg      = (int)get_sub_group_id();
+    const int lane    = (int)get_sub_group_local_id();
+    const int n_tiles = K_pad >> 8;
+    const int n_pairs = n_tiles >> 1;
+    const size_t row_stride = (size_t)n_tiles * 48u;
+    const int loff = lane * 3;
+
+    __attribute__((opencl_unroll_hint(1)))
+    for (int r = 0; r < H2Z_ROWS_PER_SG; ++r) {
+        const int lrow = wg_row0 + sg * H2Z_ROWS_PER_SG + r;
+        if (lrow >= tier_rows) break;
+        __global const uint *tw_row = Tier_payload + (size_t)lrow * row_stride + (size_t)loff;
+        float a = 0.0f;
+        __attribute__((opencl_unroll_hint(1)))
+        for (int ph = 0; ph < n_pairs; ++ph) {
+            const int ti = ph << 1;
+            __global const uint *twA = tw_row + (size_t)ti * 48u;
+            __global const uint *twB = twA + 48u;
+            const uint2 va01 = vload2(0, twA); const uint va2 = twA[2];
+            const uint2 vb01 = vload2(0, twB); const uint vb2 = twB[2];
+            const uint a0 = rotate(va01.x, 16u), a1 = rotate(va01.y, 16u), a2 = rotate(va2, 16u);
+            const uint b0 = rotate(vb01.x, 16u), b1 = rotate(vb01.y, 16u), b2 = rotate(vb2, 16u);
+            __global const float *xpA = X_rot_f32 + (size_t)ti * 256u + (size_t)(lane * 16);
+            V4_ZIPF_K6_DOT(a0, a1, a2, lane, xpA,       a);
+            V4_ZIPF_K6_DOT(b0, b1, b2, lane, xpA + 256, a);
+        }
+        if (n_tiles & 1) {
+            const int ti = n_tiles - 1;
+            __global const uint *tw = tw_row + (size_t)ti * 48u;
+            const uint2 va01 = vload2(0, tw); const uint va2 = tw[2];
+            const uint w0 = rotate(va01.x, 16u), w1 = rotate(va01.y, 16u), w2 = rotate(va2, 16u);
+            V4_ZIPF_K6_DOT(w0, w1, w2, lane, X_rot_f32 + (size_t)ti * 256u + (size_t)(lane * 16), a);
+        }
+        const float dot = sub_group_reduce_add(a);
+        if (lane == 0) {
+            const uint orig = Inv_perm[tier_row_off + (uint)lrow];
+            Logits[orig] = dot * (float)Row_scale[orig];
+        }
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(16, 1, 1)))
+__kernel void xefitq_v4_zipf_rot_x_m16_h2(
+    __global const ushort *__restrict X_bf16,
+    __global const uchar  *__restrict Suh_bit1,
+    __global ushort       *__restrict X_rot_bf16,
+    const int  M,
+    const int  K_in,
+    const int  K_pad,
+    const uint z_flags
+) {
+    const int b128   = (int)get_group_id(0);
+    const int m      = (int)get_group_id(1);
+    const int lane   = (int)get_sub_group_local_id();
+    const int k_base = b128 << 7;
+    if (m >= M || k_base >= K_pad) return;
+    const bool use_h16 = ((z_flags & V4_ZIPF_FLAG_USE_H16) != 0u);
+    const bool use_suh = ((z_flags & V4_ZIPF_FLAG_BIT1_SUH) != 0u) && (Suh_bit1 != 0);
+
+    __global const ushort *xrow = X_bf16 + (size_t)m * (size_t)K_in;
+    float v[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int k_idx = k_base + (j << 4) + lane;
+        float xv = (k_idx < K_in) ? v4_bf16_to_f32(xrow[k_idx]) : 0.0f;
+        if (use_suh && k_idx < K_in) {
+            const uint bit = (uint)((Suh_bit1[k_idx >> 3] >> (k_idx & 7)) & 1u);
+            xv = select(xv, -xv, bit != 0u);
+        }
+        v[j] = xv;
+    }
+    if (use_h16) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) v[j] = v4_fwht16_lane(v[j], lane) * V4_INV_SQRT16;
+    } else {
+        v4_fwht128_sg16(v, lane);
+    }
+
+    const int ti     = b128 >> 1;
+    const int half_i = b128 & 1;
+    const float sc   = H2Z_USE_FOLD3 ? V4_FOLD3_ALPHA : 1.0f;
+    __global ushort *dst = X_rot_bf16 + (((size_t)ti * 16u + (size_t)lane) * 16u + (size_t)m) * 16u + (size_t)(half_i * 8);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        dst[j] = h2d_f32_to_bf16_hw(v[j] * sc);
+    }
+}
+
+#define H2Z_PACK8_E(F, S0,S1,S2,S3,S4,S5,S6,S7) \
+    p0.F = h2z_s16_to_bf16_u((S0)); p1.F = h2z_s16_to_bf16_u((S1)); \
+    p2.F = h2z_s16_to_bf16_u((S2)); p3.F = h2z_s16_to_bf16_u((S3)); \
+    p4.F = h2z_s16_to_bf16_u((S4)); p5.F = h2z_s16_to_bf16_u((S5)); \
+    p6.F = h2z_s16_to_bf16_u((S6)); p7.F = h2z_s16_to_bf16_u((S7));
+
+#define H2Z_PACK8_O(F, S0,S1,S2,S3,S4,S5,S6,S7) \
+    p0.F |= (h2z_s16_to_bf16_u((S0)) << 16); p1.F |= (h2z_s16_to_bf16_u((S1)) << 16); \
+    p2.F |= (h2z_s16_to_bf16_u((S2)) << 16); p3.F |= (h2z_s16_to_bf16_u((S3)) << 16); \
+    p4.F |= (h2z_s16_to_bf16_u((S4)) << 16); p5.F |= (h2z_s16_to_bf16_u((S5)) << 16); \
+    p6.F |= (h2z_s16_to_bf16_u((S6)) << 16); p7.F |= (h2z_s16_to_bf16_u((S7)) << 16);
+
+#ifdef XEFITQ_PORTABLE_CPU
+#define H2Z_DPAS_J(J, P_VEC, ACC_VAR) do { (void)(J); (void)(P_VEC); (ACC_VAR) += (float8)(0.0f); } while (0)
+#else
+#define H2Z_DPAS_J(J, P_VEC, ACC_VAR) \
+    do { \
+        const __global uint *_xp = (const __global uint *)(X_rot_bf16 + (((size_t)ti * 16u + (size_t)(J)) * 16u + (size_t)lane) * 16u); \
+        const int8 _xb = valid_m ? as_int8(vload8(0, _xp)) : (int8)(0); \
+        (ACC_VAR) = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8((P_VEC)), _xb, (ACC_VAR)); \
+    } while (0)
+#endif
+
+#define H2Z_RUN_PASS8(ROW0, ACC, J0, RM) \
+    if ((ROW0) < tier_rows) { \
+        uint4 p0 = (uint4)(0u), p1 = (uint4)(0u), p2 = (uint4)(0u), p3 = (uint4)(0u); \
+        uint4 p4 = (uint4)(0u), p5 = (uint4)(0u), p6 = (uint4)(0u), p7 = (uint4)(0u); \
+        { const int lrow = (ROW0) + 0; if (lrow < tier_rows) { RM(H2Z_PACK8_E, x) } } \
+        { const int lrow = (ROW0) + 1; if (lrow < tier_rows) { RM(H2Z_PACK8_O, x) } } \
+        { const int lrow = (ROW0) + 2; if (lrow < tier_rows) { RM(H2Z_PACK8_E, y) } } \
+        { const int lrow = (ROW0) + 3; if (lrow < tier_rows) { RM(H2Z_PACK8_O, y) } } \
+        { const int lrow = (ROW0) + 4; if (lrow < tier_rows) { RM(H2Z_PACK8_E, z) } } \
+        { const int lrow = (ROW0) + 5; if (lrow < tier_rows) { RM(H2Z_PACK8_O, z) } } \
+        { const int lrow = (ROW0) + 6; if (lrow < tier_rows) { RM(H2Z_PACK8_E, w) } } \
+        { const int lrow = (ROW0) + 7; if (lrow < tier_rows) { RM(H2Z_PACK8_O, w) } } \
+        H2Z_DPAS_J((J0) + 0, p0, ACC); H2Z_DPAS_J((J0) + 1, p1, ACC); \
+        H2Z_DPAS_J((J0) + 2, p2, ACC); H2Z_DPAS_J((J0) + 3, p3, ACC); \
+        H2Z_DPAS_J((J0) + 4, p4, ACC); H2Z_DPAS_J((J0) + 5, p5, ACC); \
+        H2Z_DPAS_J((J0) + 6, p6, ACC); H2Z_DPAS_J((J0) + 7, p7, ACC); \
+    }
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
+__kernel void xefitq_v4_zipf_lmhead_k5_m16_h2(
+    __global const ushort *__restrict X_rot_bf16,
+    __global const uint   *__restrict Tier_payload,
+    __global const half   *__restrict Row_scale,
+    __global const uint   *__restrict Inv_perm,
+    __global float        *__restrict Logits,
+    const uint tier_row_off,
+    const int  tier_rows,
+    const int  M,
+    const int  V,
+    const int  K_pad
+) {
+    const int wg_row0 = (int)get_group_id(0) * 128;
+    if (wg_row0 >= tier_rows) return;
+    const int sg      = (int)get_sub_group_id();
+    const int lane    = (int)get_sub_group_local_id();
+    const int n_tiles = K_pad >> 8;
+    const size_t row_stride = (size_t)n_tiles * 40u;
+    const uint sb      = (lane == 0) ? (80u * 16u - 16u) : ((uint)lane * 80u - 16u);
+    const uint u0_i    = sb >> 5;
+    const uint u1_i    = select(u0_i + 1u, 0u, u0_i + 1u == 40u);
+    const uint u2_i    = select(u1_i + 1u, 0u, u1_i + 1u == 40u);
+    const uint u3_i    = select(u2_i + 1u, 0u, u2_i + 1u == 40u);
+    const uint boff    = sb & 31u;
+    const uint rsh     = (32u - boff) & 31u;
+    const uint nz_mask = (uint)(-(int)(boff != 0u));
+    const int  sg_row0 = wg_row0 + sg * 16;
+    const bool valid_m = (lane < M);
+
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f);
+    __attribute__((opencl_unroll_hint(1)))
+    for (int ti = 0; ti < n_tiles; ++ti) {
+#define H2Z_K5_LO(PACK_M, LF) \
+        __global const uint *tw = Tier_payload + (size_t)lrow * row_stride + (size_t)ti * 40u; \
+        const uint a0 = rotate(tw[u0_i], 16u), a1 = rotate(tw[u1_i], 16u), a2 = rotate(tw[u2_i], 16u); \
+        const uint hi  = (a0 << boff) | ((a1 >> rsh) & nz_mask); \
+        const uint mid = (a1 << boff) | ((a2 >> rsh) & nz_mask); \
+        PACK_M(LF, \
+            v4_ext_64_to_16(hi, mid, 43u), v4_ext_64_to_16(hi, mid, 38u), \
+            v4_ext_64_to_16(hi, mid, 33u), v4_ext_64_to_16(hi, mid, 28u), \
+            v4_ext_64_to_16(hi, mid, 23u), v4_ext_64_to_16(hi, mid, 18u), \
+            v4_ext_64_to_16(hi, mid, 13u), v4_ext_64_to_16(hi, mid,  8u))
+#define H2Z_K5_HI(PACK_M, LF) \
+        __global const uint *tw = Tier_payload + (size_t)lrow * row_stride + (size_t)ti * 40u; \
+        const uint a0 = rotate(tw[u0_i], 16u), a1 = rotate(tw[u1_i], 16u), a2 = rotate(tw[u2_i], 16u), a3 = rotate(tw[u3_i], 16u); \
+        const uint hi  = (a0 << boff) | ((a1 >> rsh) & nz_mask); \
+        const uint mid = (a1 << boff) | ((a2 >> rsh) & nz_mask); \
+        const uint lo  = (a2 << boff) | ((a3 >> rsh) & nz_mask); \
+        PACK_M(LF, \
+            v4_ext_64_to_16(hi,  mid,  3u), v4_ext_64_to_16(mid, lo,  30u), \
+            v4_ext_64_to_16(mid, lo,  25u), v4_ext_64_to_16(mid, lo,  20u), \
+            v4_ext_64_to_16(mid, lo,  15u), v4_ext_64_to_16(mid, lo,  10u), \
+            v4_ext_64_to_16(mid, lo,   5u), v4_ext_64_to_16(mid, lo,   0u))
+        H2Z_RUN_PASS8(sg_row0 + 0, acc0, 0, H2Z_K5_LO)
+        H2Z_RUN_PASS8(sg_row0 + 0, acc0, 8, H2Z_K5_HI)
+        H2Z_RUN_PASS8(sg_row0 + 8, acc1, 0, H2Z_K5_LO)
+        H2Z_RUN_PASS8(sg_row0 + 8, acc1, 8, H2Z_K5_HI)
+#undef H2Z_K5_LO
+#undef H2Z_K5_HI
+    }
+    v4_zipf_store_xmx_m16(acc0, sg_row0 + 0, tier_rows, tier_row_off, Inv_perm, Row_scale, Logits, M, V, lane);
+    v4_zipf_store_xmx_m16(acc1, sg_row0 + 8, tier_rows, tier_row_off, Inv_perm, Row_scale, Logits, M, V, lane);
+}
+
+__attribute__((intel_reqd_sub_group_size(16), reqd_work_group_size(128, 1, 1)))
+__kernel void xefitq_v4_zipf_lmhead_k6_m16_h2(
+    __global const ushort *__restrict X_rot_bf16,
+    __global const uint   *__restrict Tier_payload,
+    __global const half   *__restrict Row_scale,
+    __global const uint   *__restrict Inv_perm,
+    __global float        *__restrict Logits,
+    const uint tier_row_off,
+    const int  tier_rows,
+    const int  M,
+    const int  V,
+    const int  K_pad
+) {
+    const int wg_row0 = (int)get_group_id(0) * 128;
+    if (wg_row0 >= tier_rows) return;
+    const int sg      = (int)get_sub_group_id();
+    const int lane    = (int)get_sub_group_local_id();
+    const int n_tiles = K_pad >> 8;
+    const size_t row_stride = (size_t)n_tiles * 48u;
+    const int sg_row0 = wg_row0 + sg * 16;
+    const bool valid_m = (lane < M);
+
+    __attribute__((opencl_unroll_hint(1)))
+    for (int grp = 0; grp < 2; ++grp) {
+        const int r_base = sg_row0 + grp * 8;
+        if (r_base >= tier_rows) break;
+        float8 acc = (float8)(0.0f);
+        __attribute__((opencl_unroll_hint(1)))
+        for (int ti = 0; ti < n_tiles; ++ti) {
+#define H2Z_K6_LO(PACK_M, LF) \
+            __global const uint *tw = Tier_payload + (size_t)lrow * row_stride + (size_t)ti * 48u + (size_t)(lane * 3); \
+            const uint2 r01 = vload2(0, tw); const uint r2 = tw[2]; \
+            const uint w0 = rotate(r01.x, 16u), w1 = rotate(r01.y, 16u), w2 = rotate(r2, 16u); \
+            const uint p0_w = h2d_shfl_prev16(w2, lane); \
+            PACK_M(LF, \
+                (ushort)((p0_w <<  6) | (w0 >> 26)), (ushort)((p0_w << 12) | (w0 >> 20)), \
+                (ushort)(w0 >> 14),                  (ushort)(w0 >>  8), \
+                (ushort)(w0 >>  2),                  (ushort)((w0 <<  4) | (w1 >> 28)), \
+                (ushort)((w0 << 10) | (w1 >> 22)),   (ushort)(w1 >> 16))
+#define H2Z_K6_HI(PACK_M, LF) \
+            __global const uint *tw = Tier_payload + (size_t)lrow * row_stride + (size_t)ti * 48u + (size_t)(lane * 3); \
+            const uint w1 = rotate(tw[1], 16u), w2 = rotate(tw[2], 16u); \
+            PACK_M(LF, \
+                (ushort)(w1 >> 10),                  (ushort)(w1 >>  4), \
+                (ushort)((w1 <<  2) | (w2 >> 30)),   (ushort)((w1 <<  8) | (w2 >> 24)), \
+                (ushort)((w1 << 14) | (w2 >> 18)),   (ushort)(w2 >> 12), \
+                (ushort)(w2 >>  6),                  (ushort)(w2))
+            H2Z_RUN_PASS8(r_base, acc, 0, H2Z_K6_LO)
+            H2Z_RUN_PASS8(r_base, acc, 8, H2Z_K6_HI)
+#undef H2Z_K6_LO
+#undef H2Z_K6_HI
+        }
+        v4_zipf_store_xmx_m16(acc, r_base, tier_rows, tier_row_off, Inv_perm, Row_scale, Logits, M, V, lane);
+    }
+}
+#undef H2Z_RUN_PASS8
+#undef H2Z_DPAS_J
+#undef H2Z_PACK8_O
+#undef H2Z_PACK8_E
+
