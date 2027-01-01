@@ -1497,6 +1497,29 @@ Decode 4K 4096 gen32 medians: plain 51.32 -> 60.52 tok/s (+17.9%), partial
 20.70 -> 21.96 (+6.1%), DFlash 104.31 -> 109.71 (+5.2%); 512 decode unchanged.
 `qwen4_dg2_sg8` on `acm_g10` is 15/15 kernels with 0 spills.
 
+Follow-up strict batch-suffix routing (no kernel source/pack change):
+`XE_KV_SLAB_BATCH_SUFFIX_FAST_EXACT=1` chunks with `M > step_decode_rows_`
+now use `qwen4_qsa_indexer_score_exact_bf16` (or the non-DG2 XMX path used by
+M=1) instead of the native SG8 DPAS `qwen4_qsa_indexer_score_xmx_bf16_nb4`
+prefill shortcut: the SG8 DPAS score accumulation can differ from the M=1
+FMA-shim order by 1 ULP and flip rare top-512 selections. They also run the
+fused `qwen4_qsa_indexer_qk_pool_bf16` kernel in `<=60`-row slices so the Q
+norm keeps its two-level subgroup reduction like M=1 instead of
+`qwen4_qsa_indexer_qk_prep_bf16`'s explicit four-term sum (another rare
+top-512 flip source); slices stay within the ring read/write disjointness
+limit. The slab `M=1` serial replay branch also restored the missing
+`attn_gqa_bf16_stage2` combine after stage 1 in both the recorded graph and
+eager paths, so serial M=1 actually reduces the split-K attention partials
+like the batch paths. On an isolated cache copy with an A770M, the 131K
+cached-prefix + 1030-token suffix probe before these fixes had branch
+FAST_EXACT `-0.0314856593` vs EXACT8 `-0.0294138306` and branch M=1
+`-0.0218369568` (the production 53df probe measured a `0.02184` first-token
+logprob delta from the indexer score mismatch); after the fixes FAST_EXACT,
+M=1 and EXACT8 all return token 198 (`"\n"`), finish `stop`, and
+`-0.029413830607783034` with identical top-5 logprobs. Fast mode (`EXACT=0`,
+`FAST_EXACT=0`) keeps `nb4`/split indexing and remains token/text-exact only;
+prod was stopped/restored healthy with its cache manifest unchanged.
+
 ### Follow-up quality and warm-prefix receipt
 
 Official `--eval-seq-logits` path (`tests/quality_gate_suite.py --kl-compare`)
