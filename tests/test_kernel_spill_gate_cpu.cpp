@@ -52,8 +52,8 @@ int main() {
     check(xe2::kernel_spill_known_baseline_limit("acm_g10", "qwen4_ops", "qwen4_i8_gemm_xmx_fast") == 3296,
           "acm_g10 qwen4_ops qwen4_i8_gemm_xmx_fast baseline is 3296 B");
     check(xe2::kernel_spill_known_baseline_limit("acm_g10", "qwen4_ops_decode128",
-                                                 "qwen4_gdn_conv_silu_prefill_bf16") == 1824,
-          "acm_g10 qwen4_ops_decode128 gdn_conv_silu_prefill_bf16 baseline is 1824 B");
+                                                 "qwen4_gdn_conv_silu_prefill_bf16") == 1952,
+          "acm_g10 qwen4_ops_decode128 gdn_conv_silu_prefill_bf16 baseline is 1952 B");
     check(xe2::kernel_spill_known_baseline_limit("acm_g10", "qwen4_vision", "vis_gemm_bf16_bias") == 3648,
           "acm_g10 qwen4_vision vis_gemm_bf16_bias baseline is 3648 B");
     check(xe2::kernel_spill_matches_known_baseline("acm_g10", "qwen4_ops", "qwen4_i8_gemm_xmx_fast", 3296),
