@@ -15839,11 +15839,14 @@ void Qwen4Engine::init_moe_cache() {
         moe_clock_ = moe_clock_cur_ = 0;
     }
 
-    if (moe_opt_.kv_lend) moe_kv_lend_init();
     // Union residency needs the frequency-gated global planner; CPU-cold keeps its own tier-2 holds. Single-GPU engines only.
-    moe_ext_->union_on = moe_union_parse_switch(std::getenv("XE_MOE_UNION")) && global && !rrip && !moe_opt_.kv_lend &&
+    // With --moe-kv-lend it needs tier 2: a reclaim evicts the experts of the returned slots, which moves evictions() and
+    // makes the next union tick refill them in host RAM.
+    moe_ext_->union_on = moe_union_parse_switch(std::getenv("XE_MOE_UNION")) && global && !rrip &&
+                         (!moe_opt_.kv_lend || moe_tier_) &&
                          !want_cpu_cold && moe_prefill_stream_ && tp_size_ == 1 && !ep_active() &&
                          n_layers == cfg_.num_layers;
+    if (moe_opt_.kv_lend) moe_kv_lend_init();   // builds the planner that union_on asks for
     if (!moe_opt_.hot_profile.empty()) moe_hot_init(sig);   // reads moe_init_src_: before the mapping is released
     else if (moe_ext_->union_on) moe_union_init({});
 
@@ -15949,10 +15952,19 @@ void Qwen4Engine::init_moe_cache() {
     }
 }
 
+// One class's planner. Streaming prefill also protects the experts a prompt uses often (XE_NO_PREFILL_FREQ_RESIDENCY=1: off).
+static std::unique_ptr<MoeResidency> make_moe_residency(const Qwen4Config& cfg, int layers, int slots, int wave, bool global,
+                                                        bool rrip, int prob_slots, bool stream) {
+    const bool freq = stream && qwen4_parse_prefill_freq_residency(std::getenv("XE_NO_PREFILL_FREQ_RESIDENCY"));
+    auto res = std::make_unique<MoeResidency>(layers, cfg.num_experts, slots, wave, global, -1, rrip, prob_slots,
+                                              stream, stream ? 2 : 0, freq);
+    if (freq) res->set_freq_decay(std::max<uint64_t>(65536ULL, (uint64_t)cfg.num_layers * (uint64_t)cfg.top_k * 512ULL));
+    return res;
+}
+
 // (Re)build the residency classes: one slab per tensor kind and one planner per group of layers. Any previous slabs are
 // returned first, so the >4 GiB fallback can rebuild with smaller groups.
 void Qwen4Engine::moe_build_classes(const std::vector<std::vector<int>>& groups, const std::vector<int>& slots, bool global, bool rrip) {
-    const int E = cfg_.num_experts;
     for (auto& mc : moe_classes_) {
         for (auto& ct : mc.tensors) {
             if (ct.vm_range >= 0) throw std::logic_error("moe_build_classes: an elastic (--moe-kv-lend) slab cannot be rebuilt");
@@ -15986,13 +15998,7 @@ void Qwen4Engine::moe_build_classes(const std::vector<std::vector<int>>& groups,
             layers_[layer_begin_ + l].moe_layer = l;   // stage-local index: 0 opens a forward call, and keys the tier store
         }
         const int prob = qwen4_prob_slots((int)mc.layers.size(), mc.S, moe_wave_, global, moe_prefill_stream_);
-        const bool prefill_freq = moe_prefill_stream_ && qwen4_parse_prefill_freq_residency(std::getenv("XE_NO_PREFILL_FREQ_RESIDENCY"));
-        mc.res = std::make_unique<MoeResidency>((int)mc.layers.size(), E, mc.S, moe_wave_, global, -1, rrip, prob,
-                                                moe_prefill_stream_, moe_prefill_stream_ ? 2 : 0, prefill_freq);
-        if (prefill_freq) {
-            const uint64_t decay = std::max<uint64_t>(65536ULL, (uint64_t)cfg_.num_layers * (uint64_t)cfg_.top_k * 512ULL);
-            mc.res->set_freq_decay(decay);
-        }
+        mc.res = make_moe_residency(cfg_, (int)mc.layers.size(), mc.S, moe_wave_, global, rrip, prob, moe_prefill_stream_);
         moe_slots_ += mc.S;
     }
 }
@@ -16033,8 +16039,9 @@ void Qwen4Engine::moe_kv_lend_init() {
         layers_[layer_begin_ + l].exp_down.E = s_max;
     }
     mc.S = s_max;
-    mc.res = std::make_unique<MoeResidency>((int)mc.layers.size(), cfg_.num_experts, s_max, moe_wave_, moe_global_, -1, moe_rrip_,
-                                            0, false, 0);
+    // Union mode keeps the frequency-gated streaming planner of moe_build_classes(). No probation bank: it would sit at the
+    // end of the slab, in the slots that come and go with the loan.
+    mc.res = make_moe_residency(cfg_, (int)mc.layers.size(), s_max, moe_wave_, moe_global_, moe_rrip_, 0, /*stream=*/moe_ext_->union_on);
     mc.res->set_active_slots(S);
     moe_lend_geom_ = MoeLendGeometry{S, s_max, l0_.vmem_chunk_bytes(), pe};
     uint64_t slot_bytes = 0;

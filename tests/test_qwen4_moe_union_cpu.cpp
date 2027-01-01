@@ -181,13 +181,16 @@ static int test_backfill() {
 
 // VRAM + RAM slots >= experts: decode misses are served from RAM and every slot holds the right bytes. The only tier-3
 // demand read left is an expert evicted earlier in the same step.
-static int test_no_tier3() {
+static int test_no_tier3(bool elastic = false) {
     const int L = 3, E = 256, W = 32, S = 520, H = 400;
     Fixture fx(L, E, 4096);
     auto st = fx.store(H);
     st->enable_backfill(3);
-    const int prob = qwen4_prob_slots(L, S, W, true, true);
+    const int prob = elastic ? 0 : qwen4_prob_slots(L, S, W, true, true);
     MoeResidency r(L, E, S, W, true, -1, false, prob, true, 2, true);
+    constexpr int kFixed = 448;   // --moe-kv-lend: slots [kFixed, S) come and go with the loan
+    if (elastic) r.set_active_slots(kFixed);
+    size_t retired = 0;
     const auto order = moe_union_order({}, L, E);
     uint64_t clock = 0;
     const auto loads = r.warm_start(order, clock);
@@ -212,6 +215,16 @@ static int test_no_tier3() {
     MoeIoPlan io;
     uint64_t promoted = 0;
     for (int step = 0; step < 1500; ++step) {
+        if (elastic && step % 17 == 0) {
+            const int n = (step / 17) % 2 ? kFixed : S;
+            const auto before = r.evictions();
+            const auto gone = r.set_active_slots(n);
+            CHECK(r.evictions() - before == gone.size(), "a reclaim moves evictions(), which triggers the refill");
+            for (int32_t k : gone) CHECK(!r.resident(k / E, k % E), "an expert of a returned slot is not resident");
+            retired += gone.size();
+            std::fill(vram.begin() + n, vram.end(), -1);
+            r.check_invariants();
+        }
         for (int l = 0; l < L; ++l) {
             st->backfill_commit();
             if (l == 0) {
@@ -239,6 +252,7 @@ static int test_no_tier3() {
                 st->run_decode_io(io, 0, (int)ex.size());
                 for (size_t i = 0; i < p.loads.size(); ++i) {
                     CHECK(fx.same(src[i], p.loads[i].key), "tier-2 bytes");
+                    CHECK(!elastic || (p.loads[i].slot >= 0 && p.loads[i].slot < r.active_slots()), "no copy into a returned slot");
                     vram[(size_t)p.loads[i].slot] = p.loads[i].key;
                     ++promoted;
                 }
@@ -247,6 +261,7 @@ static int test_no_tier3() {
         }
         if (step % 100 == 0) { st->host().check_invariants(); r.check_invariants(); }
     }
+    CHECK(!elastic || retired > 0, "the reclaims evicted experts");
     CHECK(promoted > 500 && st->stats_decode().t3_reads * 100 <= promoted, "RAM serves at least 99% of the decode misses");
     std::printf("union: %llu tier-2 loads, %llu tier-3 demand reads, %llu background reads (%llu waited for)\n", (unsigned long long)promoted, (unsigned long long)st->stats_decode().t3_reads,
                 (unsigned long long)st->backfill()->landed(), (unsigned long long)st->backfill()->waits());
@@ -289,7 +304,7 @@ static int test_precold_backfill_ownership() {
 }
 
 int main() {
-    if (test_policy() || test_speculative() || test_backfill() || test_no_tier3() || test_precold_backfill_ownership()) return 1;
+    if (test_policy() || test_speculative() || test_backfill() || test_no_tier3() || test_no_tier3(/*elastic=*/true) || test_precold_backfill_ownership()) return 1;
     std::printf("QWEN4-MOE-UNION-PASS (%d checks)\n", g_checks);
     return 0;
 }
