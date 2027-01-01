@@ -2,14 +2,14 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:cursor/host-cache-home-source-7e35",
-      "source": "commit",
-      "agent": "@cursor[bot]",
-      "author": "cursor[bot]",
+      "key": "pr:684",
+      "source": "pr",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
       "topic": "fix: keep host caches out of the checkout when HOME is the source tree",
       "branch": "cursor/host-cache-home-source-7e35",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/2eda95bc2af8f2d517fff09bf452445ce72c0403",
+      "pr": 684,
+      "url": "https://github.com/SergiioB/xe-serve/pull/684",
       "sha": "2eda95bc2af8f2d517fff09bf452445ce72c0403",
       "areas": [
         "src/nemochonk_exl3_pack_cache.hpp",
@@ -22,11 +22,11 @@
         ".gitignore",
         "tools/xe_host_cache.py"
       ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to cursor/host-cache-home-source-7e35",
+      "commits": 0,
+      "note": "PR #684 opened",
       "ttl_seconds": 120,
-      "updated_at": "2027-01-01T07:58:12Z",
-      "expires_at": "2027-01-01T08:00:12Z"
+      "updated_at": "2027-01-01T07:58:26Z",
+      "expires_at": "2027-01-01T08:00:26Z"
     }
   ]
 }
