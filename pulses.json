@@ -1,4 +1,35 @@
 {
   "schema": 1,
-  "pulses": []
+  "pulses": [
+    {
+      "key": "pr:688",
+      "source": "pr",
+      "agent": "@eSlider",
+      "author": "eSlider",
+      "topic": "feat(qwen4): session branches, slab retention/preload, fast restore, and DG2 zero-spill recovery",
+      "branch": "feat/qwen4-final-stack",
+      "pr": 688,
+      "url": "https://github.com/SergiioB/xe-serve/pull/688",
+      "sha": "2a147bea72deeb57cd69dcfa9a64fdf2cfcdd463",
+      "areas": [
+        "kernels/build_all.sh",
+        "kernels/dg2_dpas.h",
+        "kernels/dg2_hc_sg8.h",
+        "kernels/dg2_hf_dpas_sg8.h",
+        "kernels/dg2_lmh_sg8.h",
+        "kernels/dg2_moe_rowset_sg8.h",
+        "kernels/dg2_moe_xebit3_decode.h",
+        "kernels/dg2_qsa_gdn_sg8.h",
+        "kernels/dg2_sg8_ops.h",
+        "kernels/exl3_dense_prefill_l2.cl",
+        "kernels/hf_int4_kernels.cl",
+        "kernels/qwen4_dflash2.cl"
+      ],
+      "commits": 0,
+      "note": "PR #688 opened",
+      "ttl_seconds": 120,
+      "updated_at": "2027-01-01T19:09:55Z",
+      "expires_at": "2027-01-01T19:11:55Z"
+    }
+  ]
 }
