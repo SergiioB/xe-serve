@@ -3580,14 +3580,30 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
     moe_x3_unpack_ = env_switch("XE_MOE_X3_UNPACK", false);
     lmh_m1_dc_pf_ = env_switch("XE_LMH_M1_DC_PF", false);
     silu_mul_par_ = env_switch("XE_SILU_MUL_PAR", false);
-    qkv_slab_packed_ = env_switch("XE_QKV_SLAB_PACKED", false);
-    qkv_slab_trig4_ = env_switch("XE_QKV_SLAB_TRIG4", false);
-    qkv_slab_fix_ = env_switch("XE_QKV_SLAB_FIX", false);
-    qkv_slab_trigtab_ = env_switch("XE_QKV_SLAB_TRIGTAB", false);
-    qk_pool_trigtab_ = env_switch("XE_QSA_QK_POOL_TRIGTAB", false);
-    qsa_slab_attn_fast_ = env_switch("XE_QSA_SLAB_ATTN_FAST", false);
-    qsa_slab_attn_geom_ = env_switch("XE_QSA_SLAB_ATTN_GEOM", false);
-    qsa_slab_attn_geom2_ = env_switch("XE_QSA_SLAB_ATTN_GEOM2", false);
+    // Strict-parse every slab-only opt-in (invalid 0|1 fails closed even for the
+    // internal slab-disabled handoff baseline engine), then mask them off when
+    // slab mode is disabled so the baseline engine skips all slab-only kernel
+    // loading/dispatch; the slab engine (slab_tokens_ > 0) honors them fully.
+    Q4SlabRecoveredOptEnv slab_opt;
+    slab_opt.qkv_slab_packed = env_switch("XE_QKV_SLAB_PACKED", false);
+    slab_opt.qkv_slab_trig = env_switch("XE_QKV_SLAB_TRIG", false);
+    slab_opt.qkv_slab_trig4 = env_switch("XE_QKV_SLAB_TRIG4", false);
+    slab_opt.qkv_slab_fix = env_switch("XE_QKV_SLAB_FIX", false);
+    slab_opt.qkv_slab_trigtab = env_switch("XE_QKV_SLAB_TRIGTAB", false);
+    slab_opt.qk_pool_trigtab = env_switch("XE_QSA_QK_POOL_TRIGTAB", false);
+    slab_opt.qsa_slab_attn_fast = env_switch("XE_QSA_SLAB_ATTN_FAST", false);
+    slab_opt.qsa_slab_attn_geom = env_switch("XE_QSA_SLAB_ATTN_GEOM", false);
+    slab_opt.qsa_slab_attn_geom2 = env_switch("XE_QSA_SLAB_ATTN_GEOM2", false);
+    slab_opt = q4_slab_effective_recovered_opt_env(slab_tokens_ > 0, slab_opt);
+    qkv_slab_packed_ = slab_opt.qkv_slab_packed;
+    qkv_slab_trig_ = slab_opt.qkv_slab_trig;
+    qkv_slab_trig4_ = slab_opt.qkv_slab_trig4;
+    qkv_slab_fix_ = slab_opt.qkv_slab_fix;
+    qkv_slab_trigtab_ = slab_opt.qkv_slab_trigtab;
+    qk_pool_trigtab_ = slab_opt.qk_pool_trigtab;
+    qsa_slab_attn_fast_ = slab_opt.qsa_slab_attn_fast;
+    qsa_slab_attn_geom_ = slab_opt.qsa_slab_attn_geom;
+    qsa_slab_attn_geom2_ = slab_opt.qsa_slab_attn_geom2;
     qsa_idx_score_hist_ = env_switch("XE_QSA_IDX_SCORE_HIST", false);
     qsa_topk_select_256_ = env_switch("XE_QSA_TOPK_SELECT_256", false);
     qsa_topk_hist_fast_ = env_switch("XE_QSA_TOPK_HIST_FAST", false);
@@ -7227,7 +7243,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
                 throw std::runtime_error("Fail-closed: XE_QKV_SLAB_PACKED=1 needs qwen4_qkv_gate_norm_rope_store_i8_v2_slab in qwen4_ops_decode128");
             }
         }
-        if (env_switch("XE_QKV_SLAB_TRIG", false)) {
+        if (qkv_slab_trig_) {
             if (!t6_dg2_) {
                 throw std::runtime_error("Fail-closed: XE_QKV_SLAB_TRIG=1 requires DG2/acm_g10 (qwen4_ops_decode128 module)");
             }
@@ -14232,16 +14248,11 @@ void Qwen4Engine::launch_lora_shared_down(const Q4LayerWeights& lw, void* dst, i
 // =========================================================================
 
 void Qwen4Engine::slab_validate_config() {
-    if (slab_tokens_ <= 0) {
-        if (qsa_slab_attn_geom_) throw std::runtime_error("Fail-closed: XE_QSA_SLAB_ATTN_GEOM requires XE_KV_SLAB_TOKENS");
-        if (qsa_slab_attn_geom2_) throw std::runtime_error("Fail-closed: XE_QSA_SLAB_ATTN_GEOM2 requires XE_KV_SLAB_TOKENS");
-        if (qkv_slab_packed_) throw std::runtime_error("Fail-closed: XE_QKV_SLAB_PACKED requires XE_KV_SLAB_TOKENS");
-        if (qkv_slab_trig4_) throw std::runtime_error("Fail-closed: XE_QKV_SLAB_TRIG4 requires XE_KV_SLAB_TOKENS");
-        if (qkv_slab_fix_) throw std::runtime_error("Fail-closed: XE_QKV_SLAB_FIX requires XE_KV_SLAB_TOKENS");
-        if (qkv_slab_trigtab_) throw std::runtime_error("Fail-closed: XE_QKV_SLAB_TRIGTAB requires XE_KV_SLAB_TOKENS");
-        if (qk_pool_trigtab_) throw std::runtime_error("Fail-closed: XE_QSA_QK_POOL_TRIGTAB requires XE_KV_SLAB_TOKENS");
-        return;
-    }
+    // An internal slab-disabled baseline engine (in-process handoff forces
+    // XE_KV_SLAB_TOKENS=0 for that build while outer prod env has slab flags)
+    // ignores slab-only features; serving startup validates their dependency and
+    // the slab engine (slab_tokens_ > 0) loads/validates them below.
+    if (slab_tokens_ <= 0) return;
     const std::string why = q4_slab_validate_config(slab_tokens_, max_seq_);
     if (!why.empty()) throw std::runtime_error("Fail-closed: XE_KV_SLAB_TOKENS: " + why);
     auto fail = [&](const std::string& msg) {

@@ -11,6 +11,7 @@
 //   5. Opt-in batch-suffix env/planner, chunking, fallback guards and fail-closed
 //      selection-tile planning.
 
+#include "qwen4_slab_engine.hpp"
 #include "qwen4_slab_live_suffix.hpp"
 
 #include <cstdint>
@@ -318,6 +319,107 @@ void test_strict_prefill_exact_policy() {
     CHECK(src.find("!slab_strict_prefill_exact_ && !no_qsa_sparse_2d") != std::string::npos);
 }
 
+void test_slab_only_opt_env_handoff_policy() {
+    const char* flags[] = {
+        "XE_QSA_SLAB_ATTN_FAST", "XE_QSA_SLAB_ATTN_GEOM", "XE_QSA_SLAB_ATTN_GEOM2",
+        "XE_QKV_SLAB_PACKED", "XE_QKV_SLAB_TRIG", "XE_QKV_SLAB_TRIG4",
+        "XE_QKV_SLAB_FIX", "XE_QKV_SLAB_TRIGTAB", "XE_QSA_QK_POOL_TRIGTAB",
+    };
+    auto clear = [] {
+        ::unsetenv("XE_KV_SLAB_TOKENS");
+        ::unsetenv("XE_KV_SLAB_INPROCESS");
+        ::unsetenv("XE_QSA_SLAB_ATTN_FAST");
+        ::unsetenv("XE_QSA_SLAB_ATTN_GEOM");
+        ::unsetenv("XE_QSA_SLAB_ATTN_GEOM2");
+        ::unsetenv("XE_QKV_SLAB_PACKED");
+        ::unsetenv("XE_QKV_SLAB_TRIG");
+        ::unsetenv("XE_QKV_SLAB_TRIG4");
+        ::unsetenv("XE_QKV_SLAB_FIX");
+        ::unsetenv("XE_QKV_SLAB_TRIGTAB");
+        ::unsetenv("XE_QSA_QK_POOL_TRIGTAB");
+    };
+    clear();
+    // Prod in-process long-context slab env: all recovered slab-only flags enabled with
+    // XE_KV_SLAB_TOKENS=32768. Slab mode accepts the valid combination.
+    ::setenv("XE_KV_SLAB_INPROCESS", "1", 1);
+    ::setenv("XE_KV_SLAB_TOKENS", "32768", 1);
+    for (const char* f : flags) ::setenv(f, "1", 1);
+    const Q4SlabRecoveredOptEnv prod = q4_slab_recovered_opt_env_from_env();
+    CHECK(prod.qsa_slab_attn_fast && prod.qsa_slab_attn_geom && prod.qsa_slab_attn_geom2);
+    CHECK(prod.qkv_slab_packed && prod.qkv_slab_trig && prod.qkv_slab_trig4);
+    CHECK(prod.qkv_slab_fix && prod.qkv_slab_trigtab && prod.qk_pool_trigtab);
+    q4_slab_validate_recovered_opt_env(true, prod);
+    CHECK(q4_slab_effective_recovered_opt_env(true, prod) == prod);
+    // In-process handoff constructs its internal baseline engine with XE_KV_SLAB_TOKENS
+    // forced to 0 while outer prod env still has these flags: it must ignore them and
+    // skip slab-only kernel load/dispatch instead of failing closed on the dependency.
+    const Q4SlabRecoveredOptEnv baseline = q4_slab_effective_recovered_opt_env(false, prod);
+    CHECK(baseline == Q4SlabRecoveredOptEnv{});
+    // The slab engine still requires valid slab tokens/geometry.
+    CHECK(q4_slab_validate_config(32768, 131072).empty());
+    CHECK(q4_slab_validate_config(32768, 262144).empty());
+    CHECK(!q4_slab_validate_config(16384, 131072).empty());
+    CHECK(!q4_slab_validate_config(32768, 8192).empty());
+    CHECK(throws_containing([] { (void)q4_slab_parse_tokens_env("abc"); },
+                            "must be a non-negative integer"));
+    // Missing XE_KV_SLAB_TOKENS fails closed for every one of the nine flags.
+    for (const char* f : flags) {
+        clear();
+        ::setenv(f, "1", 1);
+        const Q4SlabRecoveredOptEnv one = q4_slab_recovered_opt_env_from_env();
+        CHECK(throws_containing([&] { q4_slab_validate_recovered_opt_env(false, one); },
+                                "requires XE_KV_SLAB_TOKENS"));
+    }
+    // Invalid 0|1 values fail closed during env parsing.
+    clear();
+    ::setenv("XE_QKV_SLAB_PACKED", "true", 1);
+    CHECK(throws_containing([] { (void)q4_slab_recovered_opt_env_from_env(); },
+                            "must be 0 or 1"));
+    clear();
+    ::setenv("XE_QSA_SLAB_ATTN_GEOM", "2", 1);
+    CHECK(throws_containing([] { (void)q4_slab_recovered_opt_env_from_env(); },
+                            "must be 0 or 1"));
+    clear();
+    // Slab-mode cross-flag prerequisites remain fail-closed.
+    Q4SlabRecoveredOptEnv f;
+    f.qkv_slab_trig = true;
+    CHECK(throws_containing([&] { q4_slab_validate_recovered_opt_env(true, f); },
+                            "XE_QKV_SLAB_TRIG=1 requires XE_QKV_SLAB_PACKED=1"));
+    f = {};
+    f.qkv_slab_trig4 = true;
+    CHECK(throws_containing([&] { q4_slab_validate_recovered_opt_env(true, f); },
+                            "XE_QKV_SLAB_TRIG4=1 requires XE_QKV_SLAB_PACKED=1"));
+    f = {};
+    f.qkv_slab_fix = true;
+    CHECK(throws_containing([&] { q4_slab_validate_recovered_opt_env(true, f); },
+                            "XE_QKV_SLAB_FIX=1 requires XE_QKV_SLAB_PACKED=1"));
+    f = {};
+    f.qkv_slab_packed = true;
+    f.qkv_slab_trig = f.qkv_slab_trig4 = f.qkv_slab_fix = true;
+    q4_slab_validate_recovered_opt_env(true, f);
+
+    // Source wiring contract: engine masks slab-only flags off when slab tokens <= 0,
+    // slab_validate_config returns early for the baseline engine, and main startup
+    // validates the flags for both slab-enabled and slab-disabled requests.
+    std::ifstream model_in("src/qwen4_model.cpp");
+    CHECK(model_in.good());
+    const std::string model_src((std::istreambuf_iterator<char>(model_in)), std::istreambuf_iterator<char>());
+    CHECK(model_src.find("q4_slab_effective_recovered_opt_env(slab_tokens_ > 0, slab_opt)") != std::string::npos);
+    CHECK(model_src.find("env_switch(\"XE_QKV_SLAB_PACKED\", false)") != std::string::npos);
+    CHECK(model_src.find("env_switch(\"XE_QKV_SLAB_TRIG\", false)") != std::string::npos);
+    CHECK(model_src.find("if (qkv_slab_trig_)") != std::string::npos);
+    CHECK(model_src.find("if (slab_tokens_ <= 0) return;") != std::string::npos);
+    CHECK(model_src.find("XE_QSA_SLAB_ATTN_GEOM requires XE_KV_SLAB_TOKENS") == std::string::npos);
+    std::ifstream main_in("src/main.cpp");
+    CHECK(main_in.good());
+    const std::string main_src((std::istreambuf_iterator<char>(main_in)), std::istreambuf_iterator<char>());
+    CHECK(main_src.find("q4_slab_recovered_opt_env_from_env()") != std::string::npos);
+    CHECK(main_src.find("q4_slab_validate_recovered_opt_env(false, slab_recovered_opt_env)") != std::string::npos);
+    CHECK(main_src.find("q4_slab_validate_recovered_opt_env(true, slab_recovered_opt_env)") != std::string::npos);
+    CHECK(main_src.find("if (slab_tok != 32768) inproc_fail(") != std::string::npos);
+    clear();
+}
+
 void test_selection_tile_plan() {
     auto make_sel = [](int rows, std::vector<int32_t> base) {
         std::vector<int32_t> out((size_t)rows * kQ4SlabSelGroups, -1);
@@ -421,6 +523,7 @@ int main() {
     test_live_and_snapshot_plan();
     test_batch_suffix_env_and_plan();
     test_strict_prefill_exact_policy();
+    test_slab_only_opt_env_handoff_policy();
     test_selection_tile_plan();
     std::printf("test_qwen4_slab_live_suffix_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -190,6 +190,89 @@ inline bool q4_slab_prefix_suffix_exact_required_from_env() {
     return q4_slab_prefix_suffix_exact_required(live, batch, (int)system_map);
 }
 
+// Recovered slab-decode-only opt-ins (strict 0|1, default off): QKV slab store
+// variants and QSA slab attention variants. Serving startup requires
+// XE_KV_SLAB_TOKENS and validates their cross-flag prerequisites. The in-process
+// handoff constructs an internal baseline prefill engine with XE_KV_SLAB_TOKENS
+// temporarily forced to 0 while the outer process env still has prod slab flags;
+// that slab-disabled engine must ignore these flags and skip loading/dispatching
+// slab-only kernels, while the slab engine (XE_KV_SLAB_TOKENS > 0) honors and
+// validates them normally.
+struct Q4SlabRecoveredOptEnv {
+    bool qsa_slab_attn_fast = false;
+    bool qsa_slab_attn_geom = false;
+    bool qsa_slab_attn_geom2 = false;
+    bool qkv_slab_packed = false;
+    bool qkv_slab_trig = false;
+    bool qkv_slab_trig4 = false;
+    bool qkv_slab_fix = false;
+    bool qkv_slab_trigtab = false;
+    bool qk_pool_trigtab = false;
+    bool operator==(const Q4SlabRecoveredOptEnv&) const = default;
+};
+
+inline bool q4_slab_parse_recovered_opt_bool(const char* name, const char* raw) {
+    if (raw == nullptr || raw[0] == '\0' || std::strcmp(raw, "0") == 0) return false;
+    if (std::strcmp(raw, "1") == 0) return true;
+    throw std::runtime_error(std::string("Fail-closed: ") + name + " must be 0 or 1 (got '" + raw + "')");
+}
+
+inline Q4SlabRecoveredOptEnv q4_slab_recovered_opt_env_from_env() {
+    Q4SlabRecoveredOptEnv f;
+    f.qsa_slab_attn_fast = q4_slab_parse_recovered_opt_bool(
+        "XE_QSA_SLAB_ATTN_FAST", env_str("XE_QSA_SLAB_ATTN_FAST"));
+    f.qsa_slab_attn_geom = q4_slab_parse_recovered_opt_bool(
+        "XE_QSA_SLAB_ATTN_GEOM", env_str("XE_QSA_SLAB_ATTN_GEOM"));
+    f.qsa_slab_attn_geom2 = q4_slab_parse_recovered_opt_bool(
+        "XE_QSA_SLAB_ATTN_GEOM2", env_str("XE_QSA_SLAB_ATTN_GEOM2"));
+    f.qkv_slab_packed = q4_slab_parse_recovered_opt_bool(
+        "XE_QKV_SLAB_PACKED", env_str("XE_QKV_SLAB_PACKED"));
+    f.qkv_slab_trig = q4_slab_parse_recovered_opt_bool(
+        "XE_QKV_SLAB_TRIG", env_str("XE_QKV_SLAB_TRIG"));
+    f.qkv_slab_trig4 = q4_slab_parse_recovered_opt_bool(
+        "XE_QKV_SLAB_TRIG4", env_str("XE_QKV_SLAB_TRIG4"));
+    f.qkv_slab_fix = q4_slab_parse_recovered_opt_bool(
+        "XE_QKV_SLAB_FIX", env_str("XE_QKV_SLAB_FIX"));
+    f.qkv_slab_trigtab = q4_slab_parse_recovered_opt_bool(
+        "XE_QKV_SLAB_TRIGTAB", env_str("XE_QKV_SLAB_TRIGTAB"));
+    f.qk_pool_trigtab = q4_slab_parse_recovered_opt_bool(
+        "XE_QSA_QK_POOL_TRIGTAB", env_str("XE_QSA_QK_POOL_TRIGTAB"));
+    return f;
+}
+
+// Main startup validation: invalid values fail closed during parsing; flags
+// require XE_KV_SLAB_TOKENS, and slab-mode requests validate their cross-flag
+// prerequisites before the server listens.
+inline void q4_slab_validate_recovered_opt_env(bool slab_tokens_requested, const Q4SlabRecoveredOptEnv& f) {
+    if (!slab_tokens_requested) {
+        if (f.qsa_slab_attn_fast) throw std::runtime_error("Fail-closed: XE_QSA_SLAB_ATTN_FAST requires XE_KV_SLAB_TOKENS");
+        if (f.qsa_slab_attn_geom) throw std::runtime_error("Fail-closed: XE_QSA_SLAB_ATTN_GEOM requires XE_KV_SLAB_TOKENS");
+        if (f.qsa_slab_attn_geom2) throw std::runtime_error("Fail-closed: XE_QSA_SLAB_ATTN_GEOM2 requires XE_KV_SLAB_TOKENS");
+        if (f.qkv_slab_packed) throw std::runtime_error("Fail-closed: XE_QKV_SLAB_PACKED requires XE_KV_SLAB_TOKENS");
+        if (f.qkv_slab_trig) throw std::runtime_error("Fail-closed: XE_QKV_SLAB_TRIG requires XE_KV_SLAB_TOKENS");
+        if (f.qkv_slab_trig4) throw std::runtime_error("Fail-closed: XE_QKV_SLAB_TRIG4 requires XE_KV_SLAB_TOKENS");
+        if (f.qkv_slab_fix) throw std::runtime_error("Fail-closed: XE_QKV_SLAB_FIX requires XE_KV_SLAB_TOKENS");
+        if (f.qkv_slab_trigtab) throw std::runtime_error("Fail-closed: XE_QKV_SLAB_TRIGTAB requires XE_KV_SLAB_TOKENS");
+        if (f.qk_pool_trigtab) throw std::runtime_error("Fail-closed: XE_QSA_QK_POOL_TRIGTAB requires XE_KV_SLAB_TOKENS");
+        return;
+    }
+    if (f.qkv_slab_trig && !f.qkv_slab_packed)
+        throw std::runtime_error("Fail-closed: XE_QKV_SLAB_TRIG=1 requires XE_QKV_SLAB_PACKED=1");
+    if (f.qkv_slab_trig4 && !f.qkv_slab_packed)
+        throw std::runtime_error("Fail-closed: XE_QKV_SLAB_TRIG4=1 requires XE_QKV_SLAB_PACKED=1");
+    if (f.qkv_slab_fix && !f.qkv_slab_packed)
+        throw std::runtime_error("Fail-closed: XE_QKV_SLAB_FIX=1 requires XE_QKV_SLAB_PACKED=1");
+}
+
+// Engine effective flags: a slab-disabled baseline engine ignores outer slab-only
+// env flags (in-process handoff baseline construction), while the slab engine
+// honors them. Strict parsing still runs before this mask so invalid 0|1 values
+// fail closed in both cases.
+inline Q4SlabRecoveredOptEnv q4_slab_effective_recovered_opt_env(bool slab_enabled,
+                                                                 const Q4SlabRecoveredOptEnv& parsed) {
+    return slab_enabled ? parsed : Q4SlabRecoveredOptEnv{};
+}
+
 struct Q4SlabBatchSuffixPlan {
     bool use_batch = false;
     int chunk_tokens = 0; // 0 when falling back to the M=1 replay path
