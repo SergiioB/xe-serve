@@ -118,6 +118,15 @@ inline float xm_fwht16_lane(float x, const int lane) {
     return x;
 }
 
+inline float xm_fwht16_fast(float x, const uint m1, const uint m2, const uint m4, const uint m8) {
+    float o;
+    o = sub_group_shuffle_xor(x, 1); x = as_float(as_uint(x) ^ m1) + o;
+    o = sub_group_shuffle_xor(x, 2); x = as_float(as_uint(x) ^ m2) + o;
+    o = sub_group_shuffle_xor(x, 4); x = as_float(as_uint(x) ^ m4) + o;
+    o = sub_group_shuffle_xor(x, 8); x = as_float(as_uint(x) ^ m8) + o;
+    return x;
+}
+
 inline void xm_fwht128_sg16(float v[8], const int lane) {
     #pragma unroll
     for (int j = 0; j < 8; ++j) {

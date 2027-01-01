@@ -6529,9 +6529,9 @@ __kernel void xefitq_v4_sh_sk_silu_down_m1_k6_h2(
         const float gf = v4_bf16_to_f32(v4_f32_to_bf16_rne(gv * (float)Svh_g[tid]));
         const float uf = v4_bf16_to_f32(v4_f32_to_bf16_rne(uv * (float)Svh_u[tid]));
 #ifdef XEFITQ_PORTABLE_CPU
-        slm_act[tid] = v4_f32_to_bf16_rne((gf / (1.0f + exp(-gf))) * uf);
+        slm_act[tid] = v4_f32_to_bf16_rne(v4_silu_f32(gf) * uf);
 #else
-        slm_act[tid] = intel_convert_bfloat16_as_ushort((gf / (1.0f + native_exp(-gf))) * uf);
+        slm_act[tid] = intel_convert_bfloat16_as_ushort(v4_silu_f32(gf) * uf);
 #endif
     }
     barrier(CLK_LOCAL_MEM_FENCE);
