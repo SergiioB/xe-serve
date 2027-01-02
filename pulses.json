@@ -1,4 +1,29 @@
 {
   "schema": 1,
-  "pulses": []
+  "pulses": [
+    {
+      "key": "branch:pr/kroq-v4-h2-d2-xe2-turbo",
+      "source": "commit",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "perf(kroq): streamline single-row MoE, Zipf and QKV; fix NemoChonk stage discovery",
+      "branch": "pr/kroq-v4-h2-d2-xe2-turbo",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/a125c0f5430dec34ca5456b3b8b05f372a0ee96c",
+      "sha": "a125c0f5430dec34ca5456b3b8b05f372a0ee96c",
+      "areas": [
+        "kernels/xefitq_v4_decode.cl",
+        "kernels/xefitq_v4_moe.cl",
+        "src/nemochonk_exl3.hpp",
+        "src/nemochonk_model.cpp",
+        "src/qwen4_model.cpp",
+        "tests/test_nemochonk_exl3_multigpu_cpu.cpp"
+      ],
+      "commits": 11,
+      "note": "Pushed 11 commit(s) to pr/kroq-v4-h2-d2-xe2-turbo",
+      "ttl_seconds": 120,
+      "updated_at": "2027-01-02T08:54:46Z",
+      "expires_at": "2027-01-02T08:56:46Z"
+    }
+  ]
 }
