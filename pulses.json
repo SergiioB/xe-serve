@@ -2,6 +2,25 @@
   "schema": 1,
   "pulses": [
     {
+      "key": "pr:696",
+      "source": "pr",
+      "agent": "@SergiioB",
+      "author": "SergiioB",
+      "topic": "fix(nemochonk): pass FP16 suh flag in KroQ MoE slab metadata",
+      "branch": "fix/nemochonk-kroq-fp16-suh",
+      "pr": 696,
+      "url": "https://github.com/SergiioB/xe-serve/pull/696",
+      "sha": "d818efcc2ce626873daedb44665dae0aabf5fb14",
+      "areas": [
+        "src/nemochonk_model.cpp"
+      ],
+      "commits": 0,
+      "note": "PR #696 opened",
+      "ttl_seconds": 120,
+      "updated_at": "2027-01-02T10:46:19Z",
+      "expires_at": "2027-01-02T10:48:19Z"
+    },
+    {
       "key": "pr:687",
       "source": "pr",
       "agent": "@thomasmcrowe",
