@@ -17,10 +17,10 @@
         "tests/test_qwen4_canary_ms_cpu.cpp"
       ],
       "commits": 0,
-      "note": "PR #695 opened",
+      "note": "PR #695 ready_for_review",
       "ttl_seconds": 120,
-      "updated_at": "2027-01-02T10:06:15Z",
-      "expires_at": "2027-01-02T10:08:15Z"
+      "updated_at": "2027-01-02T10:20:07Z",
+      "expires_at": "2027-01-02T10:22:07Z"
     }
   ]
 }
