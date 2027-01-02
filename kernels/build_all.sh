@@ -163,6 +163,7 @@ TARGETS = [
     # 153 = 152 + 1 (qwen4_router_topk_e512_k10_sg16 zero-barrier SG16 E=512 top-10 router).
     # 166 = 157 + 9 (Wave 10B: qwen4_hc_comb_norm_i8only_pre_bf16, qwen4_hc_down_w8g32_a8_pre_m16_n256, qwen4_hc_up_w8g32_a8_i8hn_pre_m64, qwen4_gdn_conv_silu_prefill_qkab, qwen4_gdn_wy_prep_c64_kbf16, qwen4_gdn_wy_recur_c64{_bf16s}_v2_4v, qwen4_qsa_xmx_prefill_{dense,sparse}_2d_bf16).
     # 167 = 166 + 1 (Wave 11A: qwen4_hc_comb_norm_down_w8g32_a8_pre_m16_n256 fused HC Part1+Part2).
+    # DG2 (acm_g10) additionally compiles the T6/T14 SG8 kernels (see DEV_EXPECTED_COUNTS).
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      171, True, None),
@@ -185,7 +186,16 @@ TARGETS = [
          "qwen4_topk64_", "qwen4_actq8_rows", "qwen4_i8_vnni_dpas_m8",
          "qwen4_x4_bf16_dpas_", "qwen4_gdn_step_m8", "qwen4_gdn_conv_silu_m8", "qwen4_gdn_decode_core_m1",
          "qwen4_gdn_core_m4", "qwen4_gdn_core_m8", "qwen4_ue_",
+         "qwen4_bf16_pack_sg8", "qwen4_bf16_gemm_sg8_t32", "qwen4_bf16_gemm_sg8_t64",
+         "qwen4_bf16_gemm_sg8_t8", "qwen4_bf16_gemm_sg8_m64n64", "qwen4_actq_i8_pack_sg8",
+         "qwen4_dense_x4_i8_sg8_m32n128", "qwen4_dense_x4_i8_sg8_m64n128_v2",
      )),
+    # DG2-only SG8 native-DPAS kernels (QSA/GDN/W4A8 prompt GEMM + T7 XeBit3 row-set MoE),
+    # isolated from qwen4_ops/hf_int4. 15 = 6 + 5 T7 row-set + 3 T13 (QSA hoisted-Q prefill,
+    # indexer K_pool pack, indexer packed score) + 1 T18 qwen4_qsa_indexer_score_exact_bf16.
+    ("qwen4_dg2_sg8", "qwen4_dg2_sg8.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     15, True, None),
     # Packed INT4 QSA KV cache (--kv-quant int4): XMX prefill + split-K verify from 256-GRF, store/decode from 128-GRF.
     ("qwen4_kv_int4", "qwen4_kv_int4.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
@@ -210,7 +220,7 @@ TARGETS = [
          "qwen4_mf_value_coherence_p16_s4d2",
          "qwen4_qkv_gate_rope_ki8_vmf4", "qwen4_attn_gqa_ki8_vmf4_d256", "qwen4_qsa_sparse_s1_ki8_vmf4",
      )),
-    # 88 = 86 (v0.16.1 pruned) + 2 (grouped M=2..8 XeBit3 MoE verify kernels, #145).
+    # 89 = 86 (v0.16.1 pruned) + 2 (grouped M=2..8 XeBit3 MoE verify kernels, #145) + 1 (nh_moe_relu2_had128_actq8).
     ("qwen4_moe_kernels", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
      89, True, None),
@@ -221,6 +231,8 @@ TARGETS = [
          "qwen4_moe_group_", "qwen4_moe_bucket_slm", "qwen4_moe_gather_bf16", "qwen4_silu_mul_vec_bf16",
          "qwen4_moe_gather_i8", "qwen4_moe_silu_actq8_had128", "qwen4_moe_bucket_scan_par",
          "qwen4_moe_actq8_scatter_had128", "qwen4_moe_reduce_add_shared_inv_w_bf16", "nh_moe_",
+         "qwen4_moe_w3a8_dpas_tile64_bf16_r32", "qwen4_moe_w3a8_dpas_tile128_bf16_r32",
+         "qwen4_moe_w3a8_dpas_tile128_bf16_r32_pk", "qwen4_moe_pack_a8_tiles_pk",
      )),
     # GLM-5.3-Flash KDA/indexer/MLA helpers: one source, two GRF budgets.
     # 24 = 19 (removed 3 dead MLA expand/pad/compact kernels, added kda_prep, kda_step_prepped, kda_step_nobar and
@@ -264,6 +276,7 @@ TARGETS = [
          "qwen4_hc_down_w8a16_pre_s16", "qwen4_hc_down_w8a16_pre_n64", "qwen4_hc_up_w8a16_pre_v2", "qwen4_hc_up_w8a16_pre_v3",
          "qwen4_hc_down_w8g32_dec_sk", "qwen4_hc_up_w8g32_dec_fast_sk",
          "qwen4_hc_down_w8g32_pre_s16", "qwen4_hc_down_w8g32_pre_n64", "qwen4_hc_up_w8g32_pre_v3",
+         "qwen4_hc_down_w8g32_pre_m32n32_v2",
      )),
     # Batched multi-slot pointer-table decode (kernels/qwen4_multislot.cl): one launch per step for all
     # concurrent slots. Pure 128-GRF decode kernels, so every kernel is on the all-kernel 0-spill gate.
@@ -447,6 +460,27 @@ def parse_stats(ze_yaml: str) -> dict[str, tuple[int, int]]:
             stats[kname] = (int(grf.group(1)), int(spill.group(1)) if spill else 0)
     return stats
 
+# Per-device kernel count overrides for modules whose DG2 build has a different count
+# (DG2-only headers replace some Xe2 kernels and add native SG8 prefill/decode kernels).
+DEV_EXPECTED_COUNTS = {
+    # acm_g10 builds qwen4_ops_decode128 without the upstream DECODE128_ONLY guard
+    # at 128 GRF: the guarded module miscompiles natively on IGC 2.28 while the
+    # unguarded build is bit-exact and keeps the DG2 SG8 dense/pack kernels at
+    # their designed 128-GRF occupancy (256 GRF slows them ~1.7x). Same 189-kernel
+    # set as qwen4_ops on acm_g10.
+    # Under KERNEL_GATE_FREE_DEVS=acm_g10, shared-module counts are advisory so
+    # new Battlemage kernels do not desync DG2; qwen4_dg2_sg8 stays strict below.
+    ("qwen4_ops", "acm_g10"): 189,
+    ("qwen4_ops_decode128", "acm_g10"): 189,
+    # T13/T15 DG2 W3A8 tile/pack variants (both GRF builds) + upstream v0.18 verify kernels
+    # + upstream NemotronH nh_moe_relu2_had128_actq8 (both GRF builds).
+    ("qwen4_moe_kernels", "acm_g10"): 92,
+    ("qwen4_moe_kernels_decode128", "acm_g10"): 81,
+    # T13/T14 DG2 HC traffic kernels + upstream m16/m32_n160 kernels.
+    ("qwen4_i8_tiers", "acm_g10"): 57,
+    ("qwen4_i8_tiers_decode128", "acm_g10"): 44,
+}
+
 import concurrent.futures
 
 ocloc_bin = os.environ.get("OCLOC", "ocloc")
@@ -466,10 +500,13 @@ if IGPU_TARGETS:
             DEVS.append(ig)
 if not DEVS:
     raise SystemExit("KERNEL_DEVS is empty")
-# ocloc device string per target: the A770 family (PCI 0x5690-0x569x) is
-# DG2 G12, not the desktop G10; using the wrong stepping makes
-# zeModuleCreate reject the binary at load time.
-OCLOC_DEV = {"acm_g10": os.environ.get("XE_DG2_OCLOC_DEVICE", "0x5690")}
+# ocloc device target per fork architecture tag. A770M (PCI 0x5690) needs
+# the generic acm_g10 target (productConfig 0x030dc008), not PCI 0x5690:
+# ocloc resolves 0x5690 to dg2-g10-a0 (productConfig 0x030dc000), which NEO
+# rejects at zeModuleCreate on the A770M and silently rebuilds from the
+# embedded .spv, adding ~2 minutes to the first engine start.
+# Override with XE_DG2_OCLOC_DEVICE when targeting another DG2 stepping.
+OCLOC_DEV = {"acm_g10": os.environ.get("XE_DG2_OCLOC_DEVICE", "acm_g10")}
 
 def probe_ocloc_device(dev: str) -> tuple[bool, str]:
     ocloc_dev = OCLOC_DEV.get(dev, dev)
@@ -667,11 +704,13 @@ def validate_aot(job, bin_path):
     if stem == "qwen4_exl3" and "Intel_Symbol_Table_Void_Program" in stats:
         expected_n += 1
     relaxed = ALLOW_MISSING and dev in GATE_FREE
-    if len(stats) != expected_n:
-        if relaxed:
-            print(f"  [WARN] {stem:26s} | {dev} | kernel count {len(stats)} != {expected_n} (gate relaxed)")
+    relaxed_count = dev in GATE_FREE and stem != "qwen4_dg2_sg8"
+    exp_n = DEV_EXPECTED_COUNTS.get((stem, dev), expected_n)
+    if len(stats) != exp_n:
+        if relaxed_count:
+            print(f"  [WARN] {stem:26s} | {dev} | kernel count {len(stats)} != {exp_n} (count relaxed on gate-free shared module)")
         else:
-            raise RuntimeError(f"KERNEL COUNT GATE FAILED on {stem} ({dev}): got {len(stats)}, expected {expected_n}")
+            raise RuntimeError(f"KERNEL COUNT GATE FAILED on {stem} ({dev}): got {len(stats)}, expected {exp_n}")
     if check_all:
         checked = len(stats)
         spills = {k: sp for k, (_, sp) in stats.items() if sp != 0}
@@ -835,7 +874,16 @@ def build_job(job):
 jobs = []
 for stem, cl_file, opts, kernel_count, check_all, dec_prefixes in selected:
     for dev in DEVS:
-        effective_opts = opts + (" -DXE_TARGET_DG2" if dev == "acm_g10" else "")
+        # DG2-only SG8 module: never attempt Xe2 targets.
+        if stem == "qwen4_dg2_sg8" and dev != "acm_g10":
+            continue
+        effective_opts = opts
+        if stem == "qwen4_ops_decode128" and dev == "acm_g10":
+            # IGC 2.28 miscompiles the DECODE128_ONLY guard subset at 128 GRF on DG2.
+            # The unguarded build is bit-exact and keeps the SG8 dense/pack kernels at
+            # their designed 128-GRF occupancy; the full 256-GRF module is ~1.7x slower.
+            effective_opts = effective_opts.replace(" -DQWEN4_OPS_DECODE128_ONLY", "")
+        effective_opts += (" -DXE_TARGET_DG2" if dev == "acm_g10" else "")
         jobs.append({
             "stem": stem,
             "cl_file": cl_file,

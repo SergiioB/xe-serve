@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+
+name: DG2 (acm_g10) Kernel Build (non-blocking)
+
+on:
+  pull_request:
+    paths:
+      - 'kernels/**'
+      - 'Dockerfile'
+      - 'install.sh'
+      - '.github/workflows/dg2-kernels.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'kernels/**'
+      - 'Dockerfile'
+      - 'install.sh'
+      - '.github/workflows/dg2-kernels.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dg2-kernels-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  dg2-kernels:
+    name: DG2 acm_g10 ocloc build (advisory)
+    # Tier-2 community signal: report DG2 regressions without ever blocking
+    # Battlemage (bmg_g21 / bmg_g31) PRs or the CI Verdict gate.
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build the acm_g10 kernel pack
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: kernels
+          load: true
+          push: false
+          provenance: false
+          tags: xe-serve:dg2-kernels
+          build-args: |
+            BUILD_KERNELS=local
+            KERNEL_DEVS=acm_g10
+            KERNEL_GATE_FREE_DEVS=acm_g10
+            ALLOW_MISSING_KERNELS=1
+            VERIFY_KERNEL_DIR=0
+          cache-from: type=gha,scope=dg2-kernels
+          cache-to: type=gha,mode=max,scope=dg2-kernels,ignore-error=true
+
+      - name: Report the DG2 pack
+        run: |
+          docker run --rm --entrypoint sh xe-serve:dg2-kernels -c '
+            printf "DG2 AOT binaries: "; ls kernels/*_acm_g10.bin | wc -l
+            printf "DG2 SPIR-V: "; ls kernels/*_acm_g10.spv | wc -l
+            test -s kernels/qwen4_dg2_sg8_acm_g10.bin
+            test -s kernels/qwen4_dg2_sg8_acm_g10.spv'

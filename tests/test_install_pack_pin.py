@@ -331,6 +331,8 @@ def test_igpu_targets_and_messages():
              ("Panther Lake", "--prefill-chunk to 8", "KERNEL_DEVS=lnl_m,ptl")),
             ("bmg_g31", "  [0] Intel Arc Pro B70 | pci=0xe220 | ip=20.2.0 | arch=bmg_g31 | VRAM=30.30 GiB",
              ("discrete Intel Arc Battlemage",)),
+            ("acm_g10", "  [0] Intel(R) Arc(TM) A770M Graphics | pci=0x5690 | ip=12.55.8 | arch=acm_g10 | VRAM=15.11 GiB",
+             ("Alchemist / DG2", "--dg2-kernels", "XE_ALLOW_KERNEL_SPILLS=1")),
         ):
             mock_bin = Path(td) / f"xe_{label}"
             mock_bin.write_text(f"#!/usr/bin/env bash\necho '{line}'\n")
@@ -359,6 +361,14 @@ def test_dual_os_release_bundle_contract():
           "package_release_bundle.ps1 verifies install.sh stems and SHA256SUMS")
     check("windows-msvc-build:" in ci_wf and "WINDOWS_MSVC_BUILD" in ci_wf,
           "ci.yml gates windows-msvc-build inside CI Verdict")
+    check("dg2-kernels-linux-x86_64:" in rel_wf and "xe-serve-kernels-dg2-" in rel_wf,
+          "release-bundle.yml builds and uploads a separate optional DG2 kernel pack")
+    check("--dg2-kernels" in inst and "download_dg2_kernels()" in inst,
+          "install.sh offers the optional DG2 pack download flag")
+    dg2_wf = (ROOT / ".github" / "workflows" / "dg2-kernels.yml").read_text()
+    check("KERNEL_DEVS=acm_g10" in dg2_wf and "KERNEL_GATE_FREE_DEVS=acm_g10" in dg2_wf
+          and "continue-on-error: true" in dg2_wf,
+          "dg2-kernels.yml is a separate non-blocking acm_g10 ocloc workflow")
 
 
 test_symbol_gate()
