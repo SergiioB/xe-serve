@@ -140,6 +140,7 @@ SUITES = [
     cpp("test_qwen3_speculative_cpu"),
     cpp("test_qwen3_verify_cpu"),
     cpp("test_qwen38_flashnext_v014_cpu", flags=PTHREAD),
+    cpp("test_qwen4_canary_ms_cpu"),
     cpp("test_qwen4_dense_mlp_cpu"),
     cpp("test_qwen4_dflash2_tp_cpu"),
     cpp("test_qwen4_ep_and_pp_mtp_cpu"),
