@@ -87,7 +87,13 @@ int main() {
 
         const char* old_home = std::getenv("HOME");
         const std::string saved_home = old_home ? old_home : "";
+        const char* old_xdg = std::getenv("XDG_CACHE_HOME");
+        const std::string saved_xdg = old_xdg ? old_xdg : "";
+        const char* old_cache = std::getenv("XE_SERVE_CACHE_DIR");
+        const std::string saved_cache = old_cache ? old_cache : "";
         ::setenv("HOME", shm_home.c_str(), 1);
+        ::unsetenv("XDG_CACHE_HOME");
+        ::unsetenv("XE_SERVE_CACHE_DIR");
         ::unsetenv("XE_NC_EXL3_PACK_CACHE_DIR");
         ::setenv("XE_NC_EXL3_PACK_CACHE_GB", "64", 1);
 
@@ -119,6 +125,10 @@ int main() {
 
         if (!saved_home.empty()) ::setenv("HOME", saved_home.c_str(), 1);
         else ::unsetenv("HOME");
+        if (!saved_xdg.empty()) ::setenv("XDG_CACHE_HOME", saved_xdg.c_str(), 1);
+        else ::unsetenv("XDG_CACHE_HOME");
+        if (!saved_cache.empty()) ::setenv("XE_SERVE_CACHE_DIR", saved_cache.c_str(), 1);
+        else ::unsetenv("XE_SERVE_CACHE_DIR");
         std::filesystem::remove_all(shm_home, ec);
 
         // After this process exits, /dev/shm must not retain the test files.

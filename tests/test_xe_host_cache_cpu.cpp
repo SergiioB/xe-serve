@@ -7,6 +7,7 @@
 #include "../src/xe_host_cache.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -96,6 +97,84 @@ int main() {
         CHECK(!std::filesystem::exists(shm_file));
     }
 #endif
+
+    {
+        const auto prec = disk / "prec";
+        const auto override_dir = prec / "override-root";
+        const auto xdg_dir = prec / "xdg-home";
+        const auto home_dir = prec / "home";
+        std::filesystem::create_directories(override_dir);
+        std::filesystem::create_directories(xdg_dir);
+        std::filesystem::create_directories(home_dir);
+        CHECK(!xe_path_is_ram_backed(prec.string()));
+
+        auto save = [](const char* name) -> std::string {
+            const char* v = std::getenv(name);
+            return v ? std::string(v) : std::string();
+        };
+        auto restore = [](const char* name, const std::string& saved) {
+            if (saved.empty()) {
+#if defined(_WIN32)
+                _putenv_s(name, "");
+#else
+                ::unsetenv(name);
+#endif
+            } else {
+#if defined(_WIN32)
+                _putenv_s(name, saved.c_str());
+#else
+                ::setenv(name, saved.c_str(), 1);
+#endif
+            }
+        };
+        auto setv = [](const char* name, const std::string& value) {
+#if defined(_WIN32)
+            _putenv_s(name, value.c_str());
+#else
+            ::setenv(name, value.c_str(), 1);
+#endif
+        };
+
+        const std::string saved_home = save("HOME");
+        const std::string saved_xdg = save("XDG_CACHE_HOME");
+        const std::string saved_override = save("XE_SERVE_CACHE_DIR");
+
+        setv("HOME", home_dir.string());
+        setv("XDG_CACHE_HOME", xdg_dir.string());
+        setv("XE_SERVE_CACHE_DIR", override_dir.string());
+        CHECK(xe_user_cache_root() == override_dir.string());
+
+        setv("XE_SERVE_CACHE_DIR", "");
+        CHECK(xe_user_cache_root() == (xdg_dir / "xe-serve").string());
+
+        setv("XDG_CACHE_HOME", "");
+        CHECK(xe_user_cache_root() == (home_dir / ".cache" / "xe-serve").string());
+
+        CHECK(xe_nc_pack_dir() == (home_dir / ".cache" / "xe-serve" / "exl3-packed").string());
+        setv("XE_SERVE_CACHE_DIR", override_dir.string());
+        CHECK(xe_nc_pack_dir() == (override_dir / "exl3-packed").string());
+
+#if !defined(_WIN32)
+        if (std::filesystem::exists("/dev/shm")) {
+            setv("XE_SERVE_CACHE_DIR", "/dev/shm/xe-serve-cache-override");
+            setv("XDG_CACHE_HOME", xdg_dir.string());
+            CHECK(xe_user_cache_root() == (xdg_dir / "xe-serve").string());
+            setv("XDG_CACHE_HOME", "/dev/shm/xe-serve-xdg");
+            CHECK(xe_user_cache_root() == (home_dir / ".cache" / "xe-serve").string());
+        }
+#endif
+
+        const auto fake_checkout = prec / "checkout";
+        std::filesystem::create_directories(fake_checkout / ".git");
+        CHECK(xe_path_inside_git_checkout((fake_checkout / ".cache" / "xe-serve").string()));
+        CHECK(!xe_path_inside_git_checkout(override_dir.string()));
+
+        restore("HOME", saved_home);
+        restore("XDG_CACHE_HOME", saved_xdg);
+        restore("XE_SERVE_CACHE_DIR", saved_override);
+        std::error_code rec;
+        std::filesystem::remove_all(prec, rec);
+    }
 
     std::error_code ec;
     std::filesystem::remove_all(disk, ec);

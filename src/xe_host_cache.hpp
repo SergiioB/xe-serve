@@ -86,7 +86,6 @@ inline std::string xe_home_dir() {
     return {};
 }
 
-// Preferred persistent cache root. Empty when no disk location is available.
 // Historical NemoChonk pack-cache directory, including when that path is tmpfs, so a later
 // load can delete records left by older builds.
 inline std::string xe_legacy_nc_pack_dir() {
@@ -95,19 +94,96 @@ inline std::string xe_legacy_nc_pack_dir() {
     return "exl3-packed";
 }
 
+inline bool xe_path_is_absolute(const std::string& path) {
+    return !path.empty() && std::filesystem::path(path).is_absolute();
+}
+
+// True when `path` sits inside a git checkout (`.git` directory or worktree file).
+inline bool xe_path_inside_git_checkout(const std::string& path) {
+    if (path.empty()) return false;
+    std::error_code ec;
+    std::filesystem::path probe = path;
+    while (!probe.empty() && !std::filesystem::exists(probe, ec)) {
+        const auto parent = probe.parent_path();
+        if (parent == probe) break;
+        probe = parent;
+    }
+    if (probe.empty()) probe = ".";
+    probe = std::filesystem::weakly_canonical(probe, ec);
+    if (ec) probe = std::filesystem::absolute(path, ec);
+    while (!probe.empty()) {
+        if (std::filesystem::exists(probe / ".git", ec)) return true;
+        const auto parent = probe.parent_path();
+        if (parent == probe) break;
+        probe = parent;
+    }
+    return false;
+}
+
+inline void xe_hint_cache_in_source_tree(const std::string& root) {
+    static bool hinted = false;
+    if (hinted || root.empty() || !xe_path_inside_git_checkout(root)) return;
+    hinted = true;
+    std::fprintf(stderr,
+                 "[cache] hint: cache root '%s' is inside the source tree; set XE_SERVE_CACHE_DIR or "
+                 "XDG_CACHE_HOME to a directory outside the checkout\n",
+                 root.c_str());
+}
+
+// Accept an absolute disk directory. Ram-backed or relative values warn and return empty so the
+// caller can fall through. Never throws: serve must keep running.
+inline std::string xe_accept_disk_cache_dir(const std::string& dir, const char* what, bool append_xe_serve) {
+    if (dir.empty()) return {};
+    if (!xe_path_is_absolute(dir)) {
+        std::fprintf(stderr, "[cache] warning: %s '%s' is not an absolute path; ignoring it\n", what, dir.c_str());
+        return {};
+    }
+    if (xe_path_is_ram_backed(dir)) {
+        std::fprintf(stderr, "[cache] warning: %s '%s' is on tmpfs/ramfs; falling back\n", what, dir.c_str());
+        return {};
+    }
+    const std::string root =
+        append_xe_serve ? (std::filesystem::path(dir) / "xe-serve").string() : dir;
+    if (xe_path_is_ram_backed(root)) {
+        std::fprintf(stderr, "[cache] warning: %s '%s' is on tmpfs/ramfs; falling back\n", what, root.c_str());
+        return {};
+    }
+    xe_hint_cache_in_source_tree(root);
+    return root;
+}
+
+// Preferred persistent cache root. Empty when no disk location is available.
+// Precedence: XE_SERVE_CACHE_DIR (the xe-serve root itself) > XDG_CACHE_HOME/xe-serve >
+// $HOME/.cache/xe-serve. A RAM-backed or relative candidate is skipped.
 inline std::string xe_user_cache_root() {
+    const std::string override_dir = env_string("XE_SERVE_CACHE_DIR");
+    if (!override_dir.empty()) {
+        const std::string root = xe_accept_disk_cache_dir(override_dir, "XE_SERVE_CACHE_DIR", false);
+        if (!root.empty()) return root;
+    }
     const std::string xdg = env_string("XDG_CACHE_HOME");
-    if (!xdg.empty() && std::filesystem::path(xdg).is_absolute() && !xe_path_is_ram_backed(xdg)) {
-        return (std::filesystem::path(xdg) / "xe-serve").string();
+    if (!xdg.empty()) {
+        const std::string root = xe_accept_disk_cache_dir(xdg, "XDG_CACHE_HOME", true);
+        if (!root.empty()) return root;
     }
     const std::string home = xe_home_dir();
     if (!home.empty()) {
         const std::string cache = (std::filesystem::path(home) / ".cache").string();
         if (!xe_path_is_ram_backed(cache) && !xe_path_is_ram_backed(home)) {
-            return (std::filesystem::path(cache) / "xe-serve").string();
+            const std::string root = (std::filesystem::path(cache) / "xe-serve").string();
+            xe_hint_cache_in_source_tree(root);
+            return root;
         }
     }
     return {};
+}
+
+// Current NemoChonk pack-cache root. Follows xe_user_cache_root(); falls back to the historical
+// HOME path only when no disk cache root is available (tmpfs HOME still refuses later).
+inline std::string xe_nc_pack_dir() {
+    const std::string root = xe_user_cache_root();
+    if (!root.empty()) return root + "/exl3-packed";
+    return xe_legacy_nc_pack_dir();
 }
 
 inline std::string xe_user_data_root() {

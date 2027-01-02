@@ -10,6 +10,7 @@ files are unlinked immediately after creation.
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 from pathlib import Path
 
@@ -46,13 +47,74 @@ def path_is_ram_backed(path: str | Path) -> bool:
     return fstype in {"tmpfs", "ramfs"}
 
 
+_HINTED_SOURCE_TREE = False
+
+
+def path_inside_git_checkout(path: str | Path) -> bool:
+    probe = Path(path)
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        probe = probe.resolve()
+    except OSError:
+        probe = Path(path)
+    for cand in (probe, *probe.parents):
+        if (cand / ".git").exists():
+            return True
+    return False
+
+
+def hint_cache_in_source_tree(root: Path) -> None:
+    global _HINTED_SOURCE_TREE
+    if _HINTED_SOURCE_TREE or not path_inside_git_checkout(root):
+        return
+    _HINTED_SOURCE_TREE = True
+    print(
+        f"[cache] hint: cache root '{root}' is inside the source tree; set "
+        "XE_SERVE_CACHE_DIR or XDG_CACHE_HOME to a directory outside the checkout",
+        file=sys.stderr,
+    )
+
+
+def _warn_skip_cache_dir(path: str, what: str, reason: str) -> None:
+    print(f"[cache] warning: {what} '{path}' {reason}", file=sys.stderr)
+
+
+def _accept_disk_cache_dir(raw: str, what: str, append_xe_serve: bool) -> Path | None:
+    if not raw:
+        return None
+    path = Path(raw)
+    if not path.is_absolute():
+        _warn_skip_cache_dir(raw, what, "is not an absolute path")
+        return None
+    if path_is_ram_backed(path):
+        _warn_skip_cache_dir(raw, what, "is on tmpfs/ramfs; falling back")
+        return None
+    root = path / "xe-serve" if append_xe_serve else path
+    if path_is_ram_backed(root):
+        _warn_skip_cache_dir(str(root), what, "is on tmpfs/ramfs; falling back")
+        return None
+    hint_cache_in_source_tree(root)
+    return root
+
+
 def user_cache_root() -> Path | None:
+    """Disk cache root. Precedence: XE_SERVE_CACHE_DIR > XDG_CACHE_HOME > $HOME/.cache."""
+    override = os.environ.get("XE_SERVE_CACHE_DIR", "").strip()
+    if override:
+        accepted = _accept_disk_cache_dir(override, "XE_SERVE_CACHE_DIR", False)
+        if accepted is not None:
+            return accepted
     xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
-    if xdg and Path(xdg).is_absolute() and not path_is_ram_backed(xdg):
-        return Path(xdg) / "xe-serve"
+    if xdg:
+        accepted = _accept_disk_cache_dir(xdg, "XDG_CACHE_HOME", True)
+        if accepted is not None:
+            return accepted
     home = os.environ.get("HOME", "").strip()
     if home and not path_is_ram_backed(home) and not path_is_ram_backed(Path(home) / ".cache"):
-        return Path(home) / ".cache" / "xe-serve"
+        root = Path(home) / ".cache" / "xe-serve"
+        hint_cache_in_source_tree(root)
+        return root
     return None
 
 

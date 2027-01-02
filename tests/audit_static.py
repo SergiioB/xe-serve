@@ -2004,7 +2004,7 @@ def check_host_cache_centralized():
     banned = re.compile(
         r"\bshm_open\s*\(|\bmemfd_create\s*\(|\bmkstemp\s*\(|\bmkostemp\s*\(|\btmpfile\s*\(|"
         r"tempfile\.mkstemp|/dev/shm|XDG_CACHE_HOME|XDG_RUNTIME_DIR|XDG_DATA_HOME|\bTMPDIR\b|"
-        r"[\"']/tmp/|\.cache/"
+        r"XE_SERVE_CACHE_DIR|[\"']/tmp/|\.cache/"
     )
     roots = [os.path.join(ROOT, name) for name in ("src", "tools", "scripts", "kernels")]
     bad = []

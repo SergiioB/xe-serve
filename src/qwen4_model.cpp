@@ -2115,7 +2115,7 @@ static std::string exl3_ensure_pack_file(const SafetensorsStore& st, const std::
 
     // Candidate directory resolution:
     //   1. XE_EXL3_PACK_CACHE_DIR (explicit user override — fail-closed if unusable)
-    //   2. ${XDG_CACHE_HOME:-$HOME/.cache}/xe-serve/exl3_pack (if already valid or has free space + 1 GiB headroom)
+    //   2. ${XE_SERVE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/xe-serve}/exl3_pack (if already valid or has free space + 1 GiB headroom)
     //   3. model_dir (same NVMe volume as checkpoint — guarantees O_DIRECT + space when / is small)
     std::string chosen_path;
     std::string env_dir = env_string("XE_EXL3_PACK_CACHE_DIR");

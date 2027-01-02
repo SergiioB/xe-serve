@@ -58,6 +58,8 @@ inline bool exl3_pack_cache_path_is_ram_backed(const std::string& path) {
 
 inline std::string exl3_pack_cache_legacy_dir() { return xe_legacy_nc_pack_dir(); }
 
+inline std::string exl3_pack_cache_default_dir() { return xe_nc_pack_dir(); }
+
 inline bool exl3_pack_cache_legacy_name(const std::string& name) {
     // {key}_{bits1}_{bits2}.bin
     int underscores = 0;
@@ -116,6 +118,10 @@ inline Exl3PackCacheLoc exl3_pack_cache_resolve(const std::string& model_dir) {
     Exl3PackCacheLoc loc;
     const std::string legacy = exl3_pack_cache_legacy_dir();
     loc.purged_legacy_bytes = exl3_pack_cache_purge_legacy_flat(legacy);
+    const std::string current = exl3_pack_cache_default_dir();
+    if (!current.empty() && current != legacy) {
+        loc.purged_legacy_bytes += exl3_pack_cache_purge_legacy_flat(current);
+    }
 
     const long long cap_gb = env_int("XE_NC_EXL3_PACK_CACHE_GB", 64, 0, 4096);
     if (cap_gb == 0) return loc;
@@ -147,7 +153,7 @@ inline Exl3PackCacheLoc exl3_pack_cache_resolve(const std::string& model_dir) {
         if (!try_root(override_dir)) {
             throw std::runtime_error("Fail-closed: cannot use XE_NC_EXL3_PACK_CACHE_DIR '" + override_dir + "'");
         }
-    } else if (!try_root(legacy)) {
+    } else if (!try_root(current)) {
         const std::string beside_model =
             model_dir.empty() ? std::string() : (std::filesystem::path(model_dir) / ".xe-serve-exl3-packed").string();
         if (!try_root(beside_model)) {

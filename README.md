@@ -54,7 +54,7 @@ xe-serve launcher --open            # local Web UI on http://127.0.0.1:8080
 xe-serve run --model ~/models/...   # auto-profile launch (explicit flags override)
 xe-serve update                     # upgrade from source (add --prebuilt for zero-build install)
 ```
-Docker images are published at `ghcr.io/sergiiob/xe-serve:stable` (`:edge` for pre-releases). See [`docs/UPGRADING.md`](docs/UPGRADING.md) for upgrade details.
+Docker images are published at `ghcr.io/sergiiob/xe-serve:stable` (`:edge` for pre-releases). See [`docs/UPGRADING.md`](docs/UPGRADING.md) for upgrade details. When building or running in Docker, set `XE_SERVE_CACHE_DIR` or `XDG_CACHE_HOME` to a volume or ephemeral directory; do not point `HOME` at the source tree.
 
 ### 2. Download and Run `Qwen4-35B-A3B`
 ```bash

@@ -8,3 +8,9 @@ __pycache__/
 *.pyc
 .baseline_bins/
 *.local.md
+# Host caches that appear when HOME (or a cache override) points at the checkout.
+/.cache/
+/.ccache/
+/.pytest_cache/
+/.local/
+kernels/.pixtral.*/
