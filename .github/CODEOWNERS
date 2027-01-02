@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+#
+# Tier-2 community ownership for the experimental DG2 / Xe-HPG (acm_g10) port.
+# Battlemage (bmg_g21 / bmg_g31) shared kernels and release gates stay owned by
+# the core maintainers; these paths cover the DG2-specific implementation,
+# documentation and CPU/GPU tests.
+
+/kernels/dg2_*.h @eSlider
+/kernels/qwen4_dg2_sg8.cl @eSlider
+/docs/DG2.md @eSlider
+/tests/test_dg2_* @eSlider

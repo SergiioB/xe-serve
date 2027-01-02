@@ -17,4 +17,10 @@ inline bool env_flag_on(const char* name) {
     return env_bool(name);
 }
 
+// Boolean environment switch that defaults to ON when unset/empty.
+// Explicit 0/false/no/off disables it; other invalid values fail closed.
+inline bool env_flag_default_on(const char* name) {
+    return env_bool_default(name, true);
+}
+
 } // namespace xe2

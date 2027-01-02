@@ -1242,6 +1242,7 @@ private:
             }
             if (cur_bytes_ + entry_new_bytes_locked(*entry) <= max_bytes_) {
                 entry->lru_tick = ++tick_;
+                entry->self_ref = entry;
                 account_add_locked(*entry);
                 forget_dropped_locked(drop_key(*entry, ""));
                 std::shared_ptr<Q4PrefixEntry> stored_ptr = entry;
