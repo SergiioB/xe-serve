@@ -32,6 +32,27 @@ struct MoeDecodePlan {
     std::vector<MoeLoad> loads;    // misses, in the order they were assigned (ascending last-use token)
 };
 
+// Decode M values the >4 GiB canary may test. Production decode batches are capped so that
+// M * top_k <= kMaxPairs routed pairs per step (the engine caps max_decode_batch_ to
+// kMaxPairs / top_k at init), so larger M are unreachable in production -- and the canary
+// branch of moe_cache_plan_decode writes MoeDecodePlan::slot_ids[p] for p < P, so an
+// unreachable M overflows the fixed array into the plan's loads vector and segfaults the
+// canary itself (Qwen3.8-Flash-Next: top_k=10, M=16 -> P=160 > 128 -> slot_ids[130..131]
+// land on loads._M_start -> SIGSEGV in moe_cache_issue_decode_loads, core dump 2027-01-02).
+// The max_batch_ gating of M=16/256 is preserved; the filter only removes unreachable M.
+// An empty result (top_k > max_pairs) means the canary has nothing reachable to test.
+inline std::vector<int> q4_canary_decode_ms(int max_batch, int top_k, int max_pairs) {
+    std::vector<int> gated = {1, 8};
+    if (max_batch >= 16) gated.push_back(16);
+    if (max_batch >= 256) gated.push_back(256);
+    std::vector<int> ms;
+    for (int m : gated) {
+        if ((int64_t)m * top_k > (int64_t)max_pairs) continue;
+        ms.push_back(m);
+    }
+    return ms;
+}
+
 struct MoePrefillPlan {
     std::vector<MoeWave> waves;    // waves[0] = hits (may be empty), waves[1..] = loads
     int n_hits = 0, n_misses = 0;  // distinct experts of the chunk: resident vs loaded

@@ -17622,9 +17622,16 @@ bool Qwen4Engine::moe_canary(std::string& why) {
     const int E = cfg_.num_experts;
     const int H = cfg_.hidden_size;
     constexpr uint64_t kSlabLimit = (4ULL << 30) - (64ULL << 10);
-    std::vector<int> Ms = {1, 8};
-    if (max_batch_ >= 16) Ms.push_back(16);
-    if (max_batch_ >= 256) Ms.push_back(256);
+    // Only M values whose routed pairs fit MoeDecodePlan::slot_ids: production decode batches
+    // are capped to kMaxPairs/top_k rows, and the canary branch of plan_decode writes
+    // slot_ids[p] for p < P -- an unreachable M (Qwen3.8-Flash-Next: top_k=10, M=16 ->
+    // P=160 > 128) overflows into the plan's loads vector and segfaults the canary itself.
+    std::vector<int> Ms = q4_canary_decode_ms(max_batch_, cfg_.top_k, MoeDecodePlan::kMaxPairs);
+    if (Ms.empty()) {
+        why = "no canary M reachable: top_k=" + std::to_string(cfg_.top_k) +
+              " x M=1 exceeds kMaxPairs=" + std::to_string(MoeDecodePlan::kMaxPairs);
+        return false;
+    }
     const int Mmax = Ms.back();
     std::vector<uint16_t> hx((size_t)Mmax * H);
     uint32_t r = 12345u;
@@ -18511,6 +18518,9 @@ void Qwen4Engine::moe_cache_plan_decode(const Q4LayerWeights& lw, int M, bool de
     auto t_plan_end = t1, t_issue_begin = t1, t_issue_end = t1, t_slot_end = t1;
     try {
     if (moe_canary_base_ >= 0) {   // >4 GiB canary: every expert e is already in slot base + e
+        if (P > MoeDecodePlan::kMaxPairs) {   // defense in depth: moe_canary only tests reachable M
+            throw std::runtime_error("Fail-closed: canary decode step exceeds kMaxPairs");
+        }
         plan.n_pairs = P;
         for (int p = 0; p < P; ++p) {
             if (h_topk_ids_[p] < 0 || h_topk_ids_[p] >= E) throw std::runtime_error("Fail-closed: router produced expert id outside [0, E)");
