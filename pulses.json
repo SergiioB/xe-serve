@@ -2,25 +2,24 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:695",
+      "key": "pr:687",
       "source": "pr",
-      "agent": "@TehStroj",
-      "author": "TehStroj",
-      "topic": "fix(qwen4): bound the >4 GiB canary to reachable decode M values",
-      "branch": "fix/q38-canary-kmaxpairs-overflow",
-      "pr": 695,
-      "url": "https://github.com/SergiioB/xe-serve/pull/695",
-      "sha": "e11a731d3271e084f0b41a9b80f04d8814efd49e",
+      "agent": "@thomasmcrowe",
+      "author": "thomasmcrowe",
+      "topic": "feat(qwen4): LastKV (qwen4_exp) routing rule + config validation (stage 1)",
+      "branch": "lastkv-qwen4-routing-stage1",
+      "pr": 687,
+      "url": "https://github.com/SergiioB/xe-serve/pull/687",
+      "sha": "56c3457b4fe2c779ff51e2935fe84e311c082c58",
       "areas": [
-        "src/qwen4_model.cpp",
-        "src/qwen4_moe_residency_policy.hpp",
-        "tests/test_qwen4_canary_ms_cpu.cpp"
+        "src/qwen4_lastkv.hpp",
+        "tests/test_qwen4_lastkv_cpu.cpp"
       ],
       "commits": 0,
-      "note": "PR #695 ready_for_review",
+      "note": "PR #687 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2027-01-02T10:20:07Z",
-      "expires_at": "2027-01-02T10:22:07Z"
+      "updated_at": "2027-01-02T10:45:45Z",
+      "expires_at": "2027-01-02T10:47:45Z"
     }
   ]
 }
