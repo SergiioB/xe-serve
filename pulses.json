@@ -2,43 +2,23 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:696",
-      "source": "pr",
+      "key": "branch:main",
+      "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "fix(nemochonk): pass FP16 suh flag in KroQ MoE slab metadata",
-      "branch": "fix/nemochonk-kroq-fp16-suh",
-      "pr": 696,
-      "url": "https://github.com/SergiioB/xe-serve/pull/696",
-      "sha": "d818efcc2ce626873daedb44665dae0aabf5fb14",
+      "topic": "fix(nemochonk): pass FP16 suh flag in KroQ MoE slab metadata (#696)",
+      "branch": "main",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/b1603560e700d19bbf7b974b42e27f5f45ab3c2f",
+      "sha": "b1603560e700d19bbf7b974b42e27f5f45ab3c2f",
       "areas": [
         "src/nemochonk_model.cpp"
       ],
-      "commits": 0,
-      "note": "PR #696 opened",
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2027-01-02T10:46:19Z",
-      "expires_at": "2027-01-02T10:48:19Z"
-    },
-    {
-      "key": "pr:687",
-      "source": "pr",
-      "agent": "@thomasmcrowe",
-      "author": "thomasmcrowe",
-      "topic": "feat(qwen4): LastKV (qwen4_exp) routing rule + config validation (stage 1)",
-      "branch": "lastkv-qwen4-routing-stage1",
-      "pr": 687,
-      "url": "https://github.com/SergiioB/xe-serve/pull/687",
-      "sha": "56c3457b4fe2c779ff51e2935fe84e311c082c58",
-      "areas": [
-        "src/qwen4_lastkv.hpp",
-        "tests/test_qwen4_lastkv_cpu.cpp"
-      ],
-      "commits": 0,
-      "note": "PR #687 synchronize",
-      "ttl_seconds": 120,
-      "updated_at": "2027-01-02T10:45:45Z",
-      "expires_at": "2027-01-02T10:47:45Z"
+      "updated_at": "2027-01-02T10:56:41Z",
+      "expires_at": "2027-01-02T10:58:41Z"
     }
   ]
 }
