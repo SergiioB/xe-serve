@@ -2,15 +2,15 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "pr:694",
-      "source": "pr",
+      "key": "branch:main",
+      "source": "commit",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "feat(kroq): KroQ v4 runtime ABI, Exact-FP16 XMX, Xe2 decode/MoE/Zipf turbo, and NemoChonk KRQ1 staging",
-      "branch": "pr/kroq-v4-h2-d2-xe2-turbo",
-      "pr": 694,
-      "url": "https://github.com/SergiioB/xe-serve/pull/694",
-      "sha": "a125c0f5430dec34ca5456b3b8b05f372a0ee96c",
+      "topic": "feat(kroq): KroQ v4 runtime ABI, Exact-FP16 XMX, Xe2 decode/MoE/Zipf turbo, and NemoChonk KRQ1 staging (#694)",
+      "branch": "main",
+      "pr": null,
+      "url": "https://github.com/SergiioB/xe-serve/commit/78e5938d81f579d8a18d323268e3ea4bfb6393d9",
+      "sha": "78e5938d81f579d8a18d323268e3ea4bfb6393d9",
       "areas": [
         "kernels/build_all.sh",
         "kernels/muse_glimmer_ops.cl",
@@ -25,11 +25,11 @@
         "src/hy41_model.cpp",
         "src/inkling2_model.cpp"
       ],
-      "commits": 0,
-      "note": "PR #694 opened",
+      "commits": 1,
+      "note": "Pushed 1 commit(s) to main",
       "ttl_seconds": 120,
-      "updated_at": "2027-01-02T08:55:31Z",
-      "expires_at": "2027-01-02T08:57:31Z"
+      "updated_at": "2027-01-02T09:20:27Z",
+      "expires_at": "2027-01-02T09:22:27Z"
     }
   ]
 }
