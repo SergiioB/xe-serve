@@ -71,7 +71,7 @@ static std::vector<uint8_t> make_state_stream(const std::vector<uint8_t>& bytes,
     std::vector<uint8_t> wire;
     xe2::pd_encode_frame(wire, xe2::PdMsgType::PrefillStart, 9u, 3u, xe2::kPdFlagGdnState,
                          xe2::pd_serialize_prefill_start(snap.meta));
-    for (const auto [off, count] : chunks) append_state_chunk(wire, off, count, total, bytes);
+    for (const auto& [off, count] : chunks) append_state_chunk(wire, off, count, total, bytes);
     if (include_done) {
         xe2::PdPrefillDone done{};
         done.total_kv_bytes = 0;

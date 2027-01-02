@@ -74,6 +74,51 @@ int main() {
     }
     // The 8K-context prefill shape: M = 8192, max_seq 262144, exact stride 2048.
     check(qwen4_idx_q_tile(8192, true, 2048) == 1536, "8K context: 1536 rows per launch");
+
+    // Strict exact-row indexer score dispatch: M above the decode budget with exact_m1 must never take
+    // the nb4 prefill shortcut (SG8 DPAS vs M=1 FMA order), and falls back to Xmx when the exact kernel
+    // is unavailable (non-DG2), matching serial M=1. Non-exact prefill keeps nb4 for speed.
+    const auto path = [](int M, int decode, bool exact_m1, bool has_exact, bool has_nb4, int stride) {
+        return qwen4_idx_score_path(M, decode, exact_m1, has_exact, has_nb4, stride);
+    };
+    check(path(1030, 8, true, true, true, 33024) == Q4IdxScorePath::Exact,
+          "fast-exact M>decode stride>=1024 uses exact kernel");
+    check(path(1030, 8, true, true, true, 512) == Q4IdxScorePath::Exact,
+          "fast-exact M>decode stride<1024 still uses exact kernel (serial M=1 order)");
+    check(path(1030, 8, true, false, true, 33024) == Q4IdxScorePath::Xmx,
+          "fast-exact/KV-ZC M>decode without exact kernel uses Xmx, not nb4");
+    check(path(1030, 8, false, true, true, 33024) == Q4IdxScorePath::Nb4,
+          "fast prefill M>decode keeps nb4");
+    check(path(1030, 8, false, false, true, 512) == Q4IdxScorePath::Nb4,
+          "fast prefill M>decode keeps nb4 regardless of stride");
+    check(path(8, 8, true, true, true, 2048) == Q4IdxScorePath::Exact,
+          "exact_m1 decode rows use exact kernel at stride>=1024");
+    check(path(8, 8, false, true, true, 2048) == Q4IdxScorePath::Exact,
+          "decode rows use exact kernel at stride>=1024");
+    check(path(8, 8, true, false, true, 2048) == Q4IdxScorePath::Xmx,
+          "decode rows without exact kernel use Xmx");
+    check(path(8, 8, false, true, true, 512) == Q4IdxScorePath::F32,
+          "decode rows at stride<1024 use F32");
+    check(path(8, 8, true, false, true, 512) == Q4IdxScorePath::F32,
+          "decode rows without exact kernel at stride<1024 use F32");
+    // KV-ZC host stream passes has_exact=false (covered above for strict rows); fast prefill keeps nb4.
+    check(path(1030, 8, false, false, true, 33024) == Q4IdxScorePath::Nb4,
+          "KV-ZC fast prefill keeps nb4");
+    check(path(8, 8, false, false, true, 2048) == Q4IdxScorePath::Xmx,
+          "KV-ZC decode stride>=1024 uses Xmx");
+    check(path(8, 8, false, false, true, 512) == Q4IdxScorePath::F32,
+          "KV-ZC decode stride<1024 uses F32");
+
+    // Fused pool+Q/K dispatch: M<=60 always, and strict exact rows above 60 run in <=60-row slices
+    // (tree split and non-exact prefill stay on the split qk_prep path).
+    check(qwen4_idx_pool_use_fused_rows(1, false, false, true), "m_idx=1 uses fused pool");
+    check(qwen4_idx_pool_use_fused_rows(60, false, false, true), "m_idx=60 uses fused pool");
+    check(!qwen4_idx_pool_use_fused_rows(61, false, false, true), "non-exact m_idx=61 keeps split pool");
+    check(qwen4_idx_pool_use_fused_rows(1030, true, false, true), "strict exact m_idx=1030 uses fused slices");
+    check(!qwen4_idx_pool_use_fused_rows(1030, false, false, true), "fast prefill m_idx=1030 keeps split pool");
+    check(!qwen4_idx_pool_use_fused_rows(1030, true, true, true), "tree verify keeps split pool");
+    check(!qwen4_idx_pool_use_fused_rows(8, false, false, false), "missing fused kernel falls back to split");
+    check(kQ4IdxFusedPoolMaxRows == 60, "fused pool slice cap is 60 rows");
     std::printf("%d shapes, %d checks passed, %d failed\n", n, g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

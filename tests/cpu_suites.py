@@ -82,6 +82,8 @@ SUITES = [
     cpp("test_ts_mbu_cpu"),
     cpp("test_updater_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_gdn_bf16_sstate_cpu"),
+    cpp("test_gdn_decode_core_m1_cpu", flags=["-ffp-contract=off"]),
+    cpp("test_hc_comb_norm_inj_cpu", flags=["-ffp-contract=off"]),
     cpp("test_gdn_wy_recur_slm_cpu"),
     cpp("test_gemma4_exl3_cpu", flags=PTHREAD),
     cpp("test_gemma4_moe_cache_cpu", flags=PTHREAD),
@@ -120,6 +122,7 @@ SUITES = [
     cpp("test_moe_tiers_cpu", flags=["-pthread"]),
     cpp("test_qwen4_moe_iouring_cpu", flags=PTHREAD),
     cpp("test_moe_link_policy_cpu"),
+    cpp("test_moe_x3_wide_cpu"),
     cpp("test_ngram_nvme_cpu", flags=PTHREAD),
     cpp("test_nvme_prefix_cache_cpu", flags=PTHREAD),
     cpp("test_nvme_idle_persist_cpu", flags=PTHREAD),
@@ -172,12 +175,22 @@ SUITES = [
     cpp("test_qwen4_qsa_chunk_shape_cpu"),
     cpp("test_qwen4_qsa_score_stride_cpu"),
     cpp("test_qwen4_qsa_top512_cpu"),
+    cpp("test_qwen4_slab_engine_cpu", flags=["-ffp-contract=off"]),
+    cpp("test_qwen4_slab_layout_cpu", flags=["-ffp-contract=off"]),
+    cpp("test_qwen4_slab_live_suffix_cpu"),
+    cpp("test_qwen4_slab_vision_cpu"),
+    cpp("test_qwen4_slab_capture_cpu"),
+    cpp("test_qwen4_slab_restore_pack_cpu", flags=PTHREAD),
+    cpp("test_qwen4_slab_snapshot_cache_cpu", flags=PTHREAD),
+    cpp("test_qwen4_session_branches_cpu", flags=PTHREAD),
+    cpp("test_qwen4_slab_retention_preload_cpu", flags=PTHREAD),
     cpp("test_qwen4_spec_commit_cpu"),
     cpp("test_qwen4_swarm_scheduler_cpu"),
     cpp("test_swarm_row_allocator", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
     cpp("test_qwen4_tp_int8_ratio_cpu"),
     cpp("test_ngpu_mailbox_and_uneven_tp_cpu", flags=["-ffp-contract=off"]),
     cpp("test_qwen4_verify_rows_cpu"),
+    cpp("test_snapshot_restore_mirror_cpu"),
     cpp("test_sampler_partial_sort_cpu"),
     cpp("test_sampler_nucleus_topk_cpu"),
     cpp("test_sampler_unit"),
@@ -291,6 +304,7 @@ SUITES = [
     cpp("test_agent_vision_residency_cpu", srcs=VIS, flags=GC + PTHREAD),
     cpp("test_thinking_close_mask_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_moe_route_order_cpu"),
+    cpp("test_moe_rowset_cpu", flags=["-ffp-contract=off"]),
     cpp("test_moe_route_dump_cpu"),
     cpp("test_cli_validation_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_http_frame_sse_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
@@ -427,6 +441,9 @@ SUITES = [
     py("test_xe_check_hf_quant"),  # offline HF quant compatibility and hardware-fit fixtures
     py("test_build_muse_vocab_map"),  # Muse XeDraft-v2 static+ring vocab-map builder
     py("test_collapse_qwen4_moe_lora"),
+    py("test_dg2_t13_layout_cpu"),  # T13 DG2 prefill layouts (indexer pack, HC Xn recompute, W3A8 r32, Q hoist)
+    py("test_dg2_t14_layout_cpu"),  # T14 DG2 prefill M/N-reuse layouts (dense W4A8 m32, HC down m32n32)
+    py("test_dg2_t15_layout_cpu"),  # T15 DG2 prefill 128-GRF HC/dense and packed-A MoE layouts
     py("test_minicpmo55_assets_cpu"),
     py("test_engine_parity_matrix"),  # G5: universal 9-engine feature parity matrix gate
     py("test_shift_left_gates"),  # fault-injection tests for Shift-Left gates & Perf Demon
@@ -444,6 +461,9 @@ SUITES = [
     py("test_quantize_qwen4_xebit_cpu", "py-torch"),  # startup log line, expert chunk flags, chunk-size invariance
     py("test_xedraft_trainer_cpu", "py-torch"),  # tools/xedraft drafter, trainer and exporter
     py("test_quantize_o11y_flash_cpu", "py-torch"),
+    py("test_qwen4_recovered_perf_cpu"),  # recovered 53df837c DG2 prefill/decode opt-in gates
+    py("test_qwen4_host_slab_opt_cpu"),  # recovered 53df837c host/slab/suffix/swap opt-in gates
+
 ]
 
 # Suites that are in tests/ but are not run here, each with the reason. A reason that starts with KNOWN FAILING

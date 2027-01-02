@@ -81,7 +81,7 @@ public:
         static constexpr size_t kChunkBytes = 16ULL << 20;
         static constexpr size_t kMinStreamBytes = 4ULL << 20;
 
-        explicit H2DStream(L0Runtime& l0);
+        explicit H2DStream(L0Runtime& l0, std::unordered_map<uint64_t, std::vector<uint8_t>>* dense_cache = nullptr);
         ~H2DStream();
         H2DStream(const H2DStream&) = delete;
         H2DStream& operator=(const H2DStream&) = delete;
@@ -96,6 +96,7 @@ public:
         static constexpr size_t kStageCap = kChunkBytes + kIoAlign;
 
         L0Runtime& l0_;
+        std::unordered_map<uint64_t, std::vector<uint8_t>>* dense_cache_ = nullptr;
         uint8_t* stage_[2] = {nullptr, nullptr};
         bool imported_[2] = {false, false};
         bool direct_ok_ = true;

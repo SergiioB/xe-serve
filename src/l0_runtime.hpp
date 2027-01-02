@@ -24,6 +24,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace xe2 {
@@ -180,6 +181,7 @@ public:
     bool                                        use_copy_queue_fences_ = false;
 
     std::vector<ze_module_handle_t> modules_;
+    std::unordered_map<ze_module_handle_t, std::string> module_stems_;
     std::unordered_map<std::string, ze_kernel_handle_t> kernels_;
     std::vector<ze_kernel_handle_t> cloned_kernels_;
     std::unordered_map<ze_kernel_handle_t, std::string> kernel_names_;
@@ -187,10 +189,14 @@ public:
         uint32_t spill_mem_size = 0;
         uint32_t private_mem_size = 0;
         uint32_t max_subgroup_size = 0;
+        uint32_t baseline_limit_bytes = 0;
+        bool baseline_allowed = false;
+        std::string module_stem;
     };
     std::unordered_map<ze_kernel_handle_t, KernelMemoryProps> kernel_mem_props_;
     size_t spilling_kernel_count_ = 0;
     bool allow_kernel_spills_ = false;
+    bool known_spill_baseline_reported_ = false;
     std::unordered_map<void*, size_t> device_allocs_;
     std::unordered_map<void*, size_t> host_allocs_;
     ZexImportExtPtrFn  zex_import_ext_ptr_  = nullptr;
@@ -391,6 +397,10 @@ public:
     static bool can_access_peer(const L0Runtime& a, const L0Runtime& b);
     explicit L0Runtime(int device_idx = 0, ze_context_handle_t shared_ctx = nullptr);
     ~L0Runtime();
+    // Release every GPU-side object/device allocation and all non-kept host allocations on this same context,
+    // then recreate the immediate compute list + replay queue for a new engine. Kept host allocations (e.g. a
+    // handoff-owned pinned MoE mirror) stay allocated and owned by this runtime across the engine swap.
+    void reset_for_new_engine(const std::unordered_set<void*>& keep_host_ptrs);
 
     L0Runtime(const L0Runtime&) = delete;
     L0Runtime& operator=(const L0Runtime&) = delete;
@@ -475,12 +485,20 @@ public:
     void ccs_signal_event(ze_event_handle_t ev);
     void event_host_reset(ze_event_handle_t ev);
     void event_host_sync(ze_event_handle_t ev);   // blocks the host until `ev` is signalled (it must already be queued to signal)
+    bool event_host_wait(ze_event_handle_t ev, uint64_t timeout_ns); // true on signal, false on timeout; throws on other L0 errors
+    void event_host_signal(ze_event_handle_t ev);
     // Low-latency bounded spin-poll using zeEventQueryStatus (checking the clock every 32 pauses) before yielding and blocking.
     void event_host_sync_spin(ze_event_handle_t ev, uint32_t spin_us);
     void copy_bcs(void* dst, const void* src, size_t bytes, ze_event_handle_t signal,
                   uint32_t wait_count = 0, ze_event_handle_t* waits = nullptr);
     void h2d_bcs(void* dst_dev, const void* src_host, size_t bytes, ze_event_handle_t signal_or_null);
     void d2h_bcs(void* dst_host, const void* src_dev, size_t bytes, ze_event_handle_t signal_or_null);
+    // Additional BCS immediate list on the same copy-only queue group (engine-owned, e.g. slab fetches), so a
+    // long-lived list can be replaced without disturbing the runtime's shared copy list / snapshot users.
+    ze_command_list_handle_t create_bcs_immediate_list() const;
+    void destroy_bcs_immediate_list(ze_command_list_handle_t cl) const;
+    void copy_bcs_list(ze_command_list_handle_t cl, void* dst, const void* src, size_t bytes,
+                       ze_event_handle_t signal = nullptr);
     // Secondary full-duplex copy queue (BCS1 when exposed by hardware, else transparent fallback to BCS0).
     // Always pass explicit event dependencies when ordering against BCS0/CCS work.
     void h2d_bcs2(void* dst_dev, const void* src_host, size_t bytes, ze_event_handle_t signal_or_null,
@@ -500,6 +518,8 @@ public:
 
     void h2d(void* dst_dev, const void* src_host, size_t bytes);
     void d2h(void* dst_host, const void* src_dev, size_t bytes);
+    // Same as d2h() but signals `signal` (host-visible event) when the copy completes; used by event-gated recorded graphs.
+    void d2h_signal(void* dst_host, const void* src_dev, size_t bytes, ze_event_handle_t signal);
     void d2d(void* dst_dev, const void* src_dev, size_t bytes);
     // 2D device-to-device copy (works on both immediate and recorded command lists).
     void d2d_2d(void* dst_dev, size_t dst_pitch_bytes, size_t dst_col_bytes,
@@ -694,9 +714,11 @@ private:
         ze_check(r, what.c_str());
         throw std::runtime_error(what);
     }
-    void register_kernel_props(ze_kernel_handle_t k, const std::string& name, bool optional_kernel);
+    void register_kernel_props(ze_kernel_handle_t k, ze_module_handle_t mod, const std::string& name,
+                               bool optional_kernel);
     void validate_kernel_dispatch(ze_kernel_handle_t k) const;
     void* alloc_device_impl(size_t bytes, size_t align, bool uncompressed);
+    bool release_gpu_and_hosts(const std::unordered_set<void*>* keep_host_ptrs);
     void* alloc_host_impl(size_t bytes, size_t align, uint32_t flags);
     template <class Poll, class Wait> ze_result_t host_wait(Poll&& poll, Wait&& wait); // poll() / wait(timeout_ns)
     template <class Wait> ze_result_t host_wait(Wait&& wait); // wait(timeout_ns) -> ze_result_t

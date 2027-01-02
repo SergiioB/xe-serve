@@ -133,7 +133,7 @@ void stream_pread_range_exact(int fd_dir, int fd_buf, uint64_t file_off, size_t 
 } // namespace
 
 #ifndef XE_SAFETENSORS_CPU_ONLY
-SafetensorsStore::H2DStream::H2DStream(L0Runtime& l0) : l0_(l0) {}
+SafetensorsStore::H2DStream::H2DStream(L0Runtime& l0, std::unordered_map<uint64_t, std::vector<uint8_t>>* dense_cache) : l0_(l0), dense_cache_(dense_cache) {}
 
 SafetensorsStore::H2DStream::~H2DStream() noexcept {
     bool synced = true;
@@ -221,6 +221,19 @@ void SafetensorsStore::H2DStream::upload(const SafetensorsStore& st, const Tenso
         l0_.sync();
         return;
     }
+    const uint64_t cache_key = ((uint64_t)tv.file_idx << 40) ^ (uint64_t)tv.file_off;
+    std::vector<uint8_t>* cache_buf = nullptr;
+    if (dense_cache_ != nullptr) {
+        auto it = dense_cache_->find(cache_key);
+        if (it != dense_cache_->end() && it->second.size() == tv.nbytes) {
+            l0_.h2d(dst_dev, it->second.data(), tv.nbytes);
+            l0_.sync();
+            return;
+        }
+        auto& vec = (*dense_cache_)[cache_key];
+        if (vec.size() != tv.nbytes) vec.assign(tv.nbytes, 0);
+        cache_buf = &vec;
+    }
 
     ensure_stage();
     const Fds& f = fds_for(st, tv.file_idx);
@@ -231,6 +244,7 @@ void SafetensorsStore::H2DStream::upload(const SafetensorsStore& st, const Tenso
         size_t skew = 0;
         stream_pread_range_exact(f.dir, f.buf, tv.file_off + done, len,
                                  stage_[bank], kStageCap, skew, direct_ok_);
+        if (cache_buf != nullptr) std::memcpy(cache_buf->data() + done, stage_[bank] + skew, len);
         if (done != 0) l0_.sync();
         l0_.h2d(static_cast<uint8_t*>(dst_dev) + done, stage_[bank] + skew, len);
         done += len;

@@ -31,4 +31,35 @@ inline int qwen4_idx_q_tile(int M, bool prefill, int score_stride) {
     return q_tile;
 }
 
+enum class Q4IdxScorePath {
+    F32,   // short-context f32 kernel
+    Xmx,   // xmx bf16 kernel (M=1 order on non-DG2; DG2 FMA shim)
+    Exact, // DG2 SIMT kernel reproducing the FMA-shim order
+    Nb4,   // prefill 4-block grouping (DG2 builds use native SG8 DPAS; not strict M=1 order)
+};
+
+// Kernel used for one QSA indexer score tile. Strict exact-row steps (batch suffix EXACT/FAST_EXACT
+// and verify rows) keep the serial M=1 score arithmetic: when a fast-exact chunk exceeds the decode
+// row budget it must not take the nb4 prefill shortcut, whose native SG8 DPAS accumulation can differ
+// from the M=1 FMA order by 1 ULP and flip rare top-512 selections.
+inline Q4IdxScorePath qwen4_idx_score_path(int M, int step_decode_rows, bool exact_m1,
+                                           bool has_exact, bool has_nb4, int score_stride) {
+    if (exact_m1 && M > step_decode_rows) {
+        return has_exact ? Q4IdxScorePath::Exact : Q4IdxScorePath::Xmx;
+    }
+    if (M > step_decode_rows && has_nb4) return Q4IdxScorePath::Nb4;
+    if (has_exact && M <= step_decode_rows && score_stride >= 1024) return Q4IdxScorePath::Exact;
+    if (M > step_decode_rows || score_stride >= 1024) return Q4IdxScorePath::Xmx;
+    return Q4IdxScorePath::F32;
+}
+
+// Fused QSA indexer pool+Q/K kernel is limited to 60 rows so the raw-K ring read for a
+// straddling group stays disjoint from the slice's writes mod 64. Strict exact rows use it
+// in <=60-row slices even above 60 rows so their Q norm keeps the same two-level reduction
+// as serial M=1 instead of qk_prep's explicit four-term sum.
+inline constexpr int kQ4IdxFusedPoolMaxRows = 60;
+inline bool qwen4_idx_pool_use_fused_rows(int m_idx, bool exact_m1, bool tree_idx_split, bool has_fused) {
+    return has_fused && (m_idx <= kQ4IdxFusedPoolMaxRows || (exact_m1 && !tree_idx_split));
+}
+
 } // namespace xe2

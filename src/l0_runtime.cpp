@@ -484,11 +484,7 @@ bool L0Runtime::try_drain_for_teardown() noexcept {
     return drained;
 }
 
-L0Runtime::~L0Runtime() {
-    if (!try_drain_for_teardown()) {
-        std::fprintf(stderr, "[L0] warning: skipping destruction of unconfirmed GPU command lists and buffers after DMA drain fault\n");
-        return;
-    }
+bool L0Runtime::release_gpu_and_hosts(const std::unordered_set<void*>* keep_host_ptrs) {
     bool ok = true;
     auto record = [&](ze_result_t status) {
         if (status != ZE_RESULT_SUCCESS) ok = false;
@@ -496,23 +492,39 @@ L0Runtime::~L0Runtime() {
     };
     // Command lists, fences, and queues first: they may still refer to events, kernels, and backing memory.
     for (auto rc : recorded_bcs_cls_) record(zeCommandListDestroy(rc));
+    recorded_bcs_cls_.clear();
     for (auto& f : copy_queue_fences_) {
         if (f) { record(zeFenceDestroy(f)); f = nullptr; }
     }
+    copy_fence_seq_.fill(0);
     if (copy_queue2_) record(zeCommandQueueDestroy(copy_queue2_));
+    copy_queue2_ = nullptr;
     if (copy_queue_) record(zeCommandQueueDestroy(copy_queue_));
+    copy_queue_ = nullptr;
     if (copy_cl2_) record(zeCommandListDestroy(copy_cl2_));
+    copy_cl2_ = nullptr;
     if (copy_cl_) record(zeCommandListDestroy(copy_cl_));
+    copy_cl_ = nullptr;
     for (auto rc : recorded_cls_) record(zeCommandListDestroy(rc));
+    recorded_cls_.clear();
     for (auto& f : queue_fences_) {
         if (f) { record(zeFenceDestroy(f)); f = nullptr; }
     }
+    fence_seq_.fill(0);
     if (queue_) record(zeCommandQueueDestroy(queue_));
+    queue_ = nullptr;
     if (cmdlist_) record(zeCommandListDestroy(cmdlist_));
+    cmdlist_ = nullptr;
+    active_cl_ = nullptr;
     for (auto ev : ts_events_) record(zeEventDestroy(ev));
+    ts_events_.clear();
+    ts_launch_kernels_.clear();
     if (ts_pool_) record(zeEventPoolDestroy(ts_pool_));
+    ts_pool_ = nullptr;
     for (auto ev : copy_events_) record(zeEventDestroy(ev));
+    copy_events_.clear();
     if (copy_pool_) record(zeEventPoolDestroy(copy_pool_));
+    copy_pool_ = nullptr;
     for (auto ep : extra_copy_pools_) {
         if (ep) record(zeEventPoolDestroy(ep));
     }
@@ -524,7 +536,28 @@ L0Runtime::~L0Runtime() {
     for (auto k : cloned_kernels_) record(zeKernelDestroy(k));
     cloned_kernels_.clear();
     for (auto& kv : kernels_) record(zeKernelDestroy(kv.second));
+    kernels_.clear();
+    kernel_names_.clear();
+    kernel_mem_props_.clear();
+    kernel_dispatch_cache_.clear();
+    ++dispatch_cache_epoch_;
+    for (auto& set : fast_dispatch_) set = DispatchFastSet{};
+    spilling_kernel_count_ = 0;
     for (auto m : modules_) record(zeModuleDestroy(m));
+    modules_.clear();
+    module_stems_.clear();
+    copy_probed_ = false;
+    copy_pool_all_devices_ = false;
+    copy_ord_ = UINT32_MAX;
+    copy_idx_ = 0;
+    copy_ord2_ = UINT32_MAX;
+    copy_idx2_ = 0;
+    bcs_replay_submitted_ = false;
+    use_copy_queue_fences_ = false;
+    copy_submit_seq_ = 0;
+    copy_synced_seq_ = 0;
+    recorded_on_imm_ = false;
+    record_phase_.reset();
     {
         std::lock_guard<std::mutex> lk(vmem_mu_);
         // Cache arena leases are exact whole-handle mappings at slot == physical id. Unmap every live
@@ -598,14 +631,101 @@ L0Runtime::~L0Runtime() {
         }
     }
     imported_host_allocs_.clear();
-    for (const auto& hp : host_allocs_) {
-        if (record(zeMemFree(context_, hp.first)) == ZE_RESULT_SUCCESS) HostPinBudget::process().release(hp.second);
+    for (auto it = host_allocs_.begin(); it != host_allocs_.end();) {
+        if (keep_host_ptrs && keep_host_ptrs->contains(it->first)) { ++it; continue; }
+        if (record(zeMemFree(context_, it->first)) == ZE_RESULT_SUCCESS) HostPinBudget::process().release(it->second);
+        it = host_allocs_.erase(it);
     }
-    host_allocs_.clear();
     for (const auto& dp : device_allocs_) record(zeMemFree(context_, dp.first));
     device_allocs_.clear();
-    if (owns_context_ && context_) record(zeContextDestroy(context_));
+    alloc_device_bytes_.store(0, std::memory_order_relaxed);
+    return ok;
+}
+
+L0Runtime::~L0Runtime() {
+    if (!try_drain_for_teardown()) {
+        std::fprintf(stderr, "[L0] warning: skipping destruction of unconfirmed GPU command lists and buffers after DMA drain fault\n");
+        return;
+    }
+    bool ok = release_gpu_and_hosts(nullptr);
+    if (owns_context_ && context_) {
+        if (zeContextDestroy(context_) != ZE_RESULT_SUCCESS) ok = false;
+        context_ = nullptr;
+    }
     if (teardown_confirmed_) *teardown_confirmed_ = ok;
+}
+
+void L0Runtime::reset_for_new_engine(const std::unordered_set<void*>& keep_host_ptrs) {
+    if (!try_drain_for_teardown()) {
+        throw std::runtime_error("L0Runtime::reset_for_new_engine: GPU DMA drain unconfirmed");
+    }
+    const bool was_ts = ts_enabled_;
+    const double ts_gbps = ts_mbu_gbps_;
+    const bool want_queue_fences = use_queue_fences_;
+    const size_t host_before = host_allocs_.size();
+    const bool ok = release_gpu_and_hosts(&keep_host_ptrs);
+    if (!ok) throw std::runtime_error("L0Runtime::reset_for_new_engine: Level Zero teardown reported errors");
+    ts_enabled_ = false;
+    ts_recording_ = false;
+    ts_cursor_ = 0;
+    ts_mbu_.clear();
+    ts_mbu_gbps_ = 0.0;
+    submit_seq_ = 0;
+    synced_seq_ = 0;
+    deferred_seq_ = 0;
+    records_ = 0;
+    // Recreate the in-order immediate compute list + regular replay queue on the persistent context.
+    uint32_t qg_cnt = 0;
+    ze_check(zeDeviceGetCommandQueueGroupProperties(device_, &qg_cnt, nullptr), "zeDeviceGetCommandQueueGroupProperties(reset)");
+    std::vector<ze_command_queue_group_properties_t> qgp(qg_cnt);
+    for (auto& p : qgp) p.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES;
+    ze_check(zeDeviceGetCommandQueueGroupProperties(device_, &qg_cnt, qgp.data()), "zeDeviceGetCommandQueueGroupProperties(reset)");
+    uint32_t compute_ord = 0;
+    for (uint32_t i = 0; i < qg_cnt; ++i) {
+        if (qgp[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE) { compute_ord = i; break; }
+    }
+    compute_ord_ = compute_ord;
+    ze_command_queue_desc_t qdesc{}; qdesc.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+    qdesc.ordinal = compute_ord;
+    qdesc.index = 0;
+    qdesc.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+    qdesc.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+    qdesc.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
+    ze_check(zeCommandListCreateImmediate(context_, device_, &qdesc, &cmdlist_),
+             "zeCommandListCreateImmediate(reset)");
+    active_cl_ = cmdlist_;
+    ze_command_queue_desc_t rq{}; rq.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+    rq.ordinal = compute_ord_;
+    rq.index = 0;
+    rq.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+    rq.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+    ze_check(zeCommandQueueCreate(context_, device_, &rq, &queue_), "zeCommandQueueCreate(reset)");
+    use_queue_fences_ = want_queue_fences;
+    if (use_queue_fences_) {
+        bool fences_ok = true;
+        for (size_t i = 0; i < kQueueFences; ++i) {
+            ze_fence_desc_t fd{};
+            fd.stype = ZE_STRUCTURE_TYPE_FENCE_DESC;
+            fd.flags = ZE_FENCE_FLAG_SIGNALED;
+            if (zeFenceCreate(queue_, &fd, &queue_fences_[i]) != ZE_RESULT_SUCCESS) {
+                fences_ok = false;
+                break;
+            }
+        }
+        if (!fences_ok) {
+            for (auto& f : queue_fences_) {
+                if (f) { (void)zeFenceDestroy(f); f = nullptr; }
+            }
+            use_queue_fences_ = false;
+        }
+    }
+    init_imm_append_ext();
+    if (was_ts) {
+        ts_mbu_gbps_ = ts_gbps;
+        ts_init(16384);
+    }
+    std::fprintf(stderr, "[L0] runtime recycled for next engine: kept_host_allocs=%zu freed_host_allocs=%zu\n",
+                 host_allocs_.size(), host_before - host_allocs_.size());
 }
 
 namespace {
@@ -651,6 +771,10 @@ ze_module_handle_t L0Runtime::load_zebin(const std::string& path) {
     mdesc.format = ZE_MODULE_FORMAT_NATIVE;
     mdesc.inputSize = bin.size();
     mdesc.pInputModule = bin.data();
+    // DG2/Xe-HPG 256-GRF native modules (row-set MoE and other SG8 kernels): ask the
+    // driver to keep the 256-GRF register file at native-module load time. Without it
+    // the AOT binary falls back to 128 GRF / spills (T2b: moe_id_nr2 0.6977 -> 0.8415 ms).
+    if (arch_tag_ == "acm_g10") mdesc.pBuildFlags = "-ze-opt-large-register-file";
     ze_module_handle_t mod = nullptr;
     ze_module_build_log_handle_t log = nullptr;
     const auto t1 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -725,6 +849,7 @@ ze_module_handle_t L0Runtime::load_module(const std::string& kernel_dir, const s
         if (test.good()) {
             try {
                 ze_module_handle_t mod = load_zebin(aot);
+                module_stems_[mod] = stem;
                 if (l0_debug) std::fprintf(stderr, "[L0] loaded native module %s\n", aot.c_str());
                 return mod;
             } catch (const std::exception& e) {
@@ -760,6 +885,7 @@ ze_module_handle_t L0Runtime::load_module(const std::string& kernel_dir, const s
             }
             const std::string spv_flags = l0_resolve_spirv_build_flags(stem, jit_build_flags);
             ze_module_handle_t mod = load_spirv(spv, spv_flags);
+            module_stems_[mod] = stem;
             if (l0_debug) std::fprintf(stderr, "[L0] loaded SPIR-V module %s\n", spv.c_str());
             return mod;
         }
@@ -786,7 +912,8 @@ void L0Runtime::check_vram_budget(size_t extra_bytes, const char* what) const {
     }
 }
 
-void L0Runtime::register_kernel_props(ze_kernel_handle_t k, const std::string& name, bool optional_kernel) {
+void L0Runtime::register_kernel_props(ze_kernel_handle_t k, ze_module_handle_t mod, const std::string& name,
+                                      bool optional_kernel) {
     ze_kernel_properties_t zprops{};
     zprops.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
     ze_result_t zr = zeKernelGetProperties(k, &zprops);
@@ -794,29 +921,63 @@ void L0Runtime::register_kernel_props(ze_kernel_handle_t k, const std::string& n
         zeKernelDestroy(k);
         ze_check(zr, ("zeKernelGetProperties(" + name + ")").c_str());
     }
-    KernelMemoryProps props{zprops.spillMemSize, zprops.privateMemSize, zprops.maxSubgroupSize};
+    std::string module_stem;
+    if (const auto mi = module_stems_.find(mod); mi != module_stems_.end()) module_stem = mi->second;
+    const uint32_t baseline_limit = kernel_spill_known_baseline_limit(arch_tag_, module_stem, name);
+    const bool baseline_allowed =
+        !allow_kernel_spills_ &&
+        kernel_spill_matches_known_baseline(arch_tag_, module_stem, name, zprops.spillMemSize);
+    KernelMemoryProps props;
+    props.spill_mem_size = zprops.spillMemSize;
+    props.private_mem_size = zprops.privateMemSize;
+    props.max_subgroup_size = zprops.maxSubgroupSize;
+    props.baseline_limit_bytes = baseline_limit;
+    props.baseline_allowed = baseline_allowed;
+    props.module_stem = module_stem;
     kernel_mem_props_[k] = props;
 
-    const KernelSpillCreateAction action = kernel_spill_create_action(props.spill_mem_size, optional_kernel,
-                                                                      allow_kernel_spills_);
+    const KernelSpillCreateAction action = kernel_spill_create_action(
+        props.spill_mem_size, optional_kernel, allow_kernel_spills_, baseline_allowed);
     if (props.spill_mem_size != 0) {
-        const char* policy = allow_kernel_spills_ ? "allowed by XE_ALLOW_KERNEL_SPILLS=1"
-                             : action == KernelSpillCreateAction::FailAtCreate ? "failing closed now"
-                             : "optional probe; failing closed before first dispatch";
-        std::fprintf(stderr,
-                     "[L0] kernel %s: spillMemSize=%u privateMemSize=%u maxSubgroupSize=%u "
-                     "(zero-spill contract violated; %s)\n",
-                     name.c_str(), props.spill_mem_size, props.private_mem_size, props.max_subgroup_size, policy);
-        if (action == KernelSpillCreateAction::FailAtCreate) {
-            char buf[512];
-            std::snprintf(buf, sizeof(buf),
-                          "zero-spill kernel contract violated for required kernel %s: spillMemSize=%u "
-                          "privateMemSize=%u maxSubgroupSize=%u (set XE_ALLOW_KERNEL_SPILLS=1 only for diagnostics)",
-                          name.c_str(), props.spill_mem_size, props.private_mem_size, props.max_subgroup_size);
-            zeKernelDestroy(k);
-            throw std::runtime_error(buf);
+        if (baseline_allowed) {
+            if (!known_spill_baseline_reported_) {
+                known_spill_baseline_reported_ = true;
+                std::fprintf(stderr,
+                             "[L0] acm_g10 known-spill baseline active: allowing compile-time Qwen4 known-spill "
+                             "kernels up to their exact .ze_info limits (unknown or larger spills still fail closed; "
+                             "XE_ALLOW_KERNEL_SPILLS=1 is diagnostic-only)\n");
+            }
+        } else {
+            const char* policy = allow_kernel_spills_ ? "allowed by XE_ALLOW_KERNEL_SPILLS=1"
+                                 : action == KernelSpillCreateAction::FailAtCreate ? "failing closed now"
+                                 : "optional probe; failing closed before first dispatch";
+            std::fprintf(stderr,
+                         "[L0] kernel %s: spillMemSize=%u privateMemSize=%u maxSubgroupSize=%u "
+                         "(zero-spill contract violated; %s)\n",
+                         name.c_str(), props.spill_mem_size, props.private_mem_size, props.max_subgroup_size, policy);
+            if (action == KernelSpillCreateAction::FailAtCreate) {
+                std::string msg = "zero-spill kernel contract violated for required kernel " + name;
+                if (!module_stem.empty()) msg += " (module " + module_stem + ")";
+                msg += ": spillMemSize=" + std::to_string(props.spill_mem_size) +
+                       " privateMemSize=" + std::to_string(props.private_mem_size) +
+                       " maxSubgroupSize=" + std::to_string(props.max_subgroup_size);
+                if (arch_tag_ == "acm_g10") {
+                    if (baseline_limit > 0) {
+                        msg += " exceeds acm_g10 Qwen4 known-spill baseline " +
+                               std::to_string(baseline_limit) + " B";
+                    } else {
+                        msg += " is not in the acm_g10 Qwen4 known-spill baseline";
+                    }
+                } else {
+                    msg += " (arch " + (arch_tag_.empty() ? std::string("spirv-jit") : arch_tag_) +
+                           " requires 0 spills)";
+                }
+                msg += " (set XE_ALLOW_KERNEL_SPILLS=1 only for diagnostics)";
+                zeKernelDestroy(k);
+                throw std::runtime_error(msg);
+            }
+            if (action == KernelSpillCreateAction::FailAtFirstDispatch) ++spilling_kernel_count_;
         }
-        if (action == KernelSpillCreateAction::FailAtFirstDispatch) ++spilling_kernel_count_;
     } else if (env_flag_on("XE_L0_KERNEL_PROPS")) {
         std::printf("[L0] kernel %s: spillMemSize=0 privateMemSize=%u maxSubgroupSize=%u\n",
                     name.c_str(), props.private_mem_size, props.max_subgroup_size);
@@ -826,15 +987,29 @@ void L0Runtime::register_kernel_props(ze_kernel_handle_t k, const std::string& n
 void L0Runtime::validate_kernel_dispatch(ze_kernel_handle_t k) const {
     if (allow_kernel_spills_ || spilling_kernel_count_ == 0) return;
     const auto it = kernel_mem_props_.find(k);
-    if (it == kernel_mem_props_.end() || !kernel_spill_blocks_dispatch(it->second.spill_mem_size, false)) return;
+    if (it == kernel_mem_props_.end() ||
+        !kernel_spill_blocks_dispatch(it->second.spill_mem_size, false, it->second.baseline_allowed)) {
+        return;
+    }
     const auto ni = kernel_names_.find(k);
     const std::string name = ni != kernel_names_.end() ? ni->second : "unknown";
-    char buf[512];
-    std::snprintf(buf, sizeof(buf),
-                  "zero-spill kernel contract violated before dispatching optional kernel %s: spillMemSize=%u "
-                  "privateMemSize=%u maxSubgroupSize=%u (set XE_ALLOW_KERNEL_SPILLS=1 only for diagnostics)",
-                  name.c_str(), it->second.spill_mem_size, it->second.private_mem_size, it->second.max_subgroup_size);
-    throw std::runtime_error(buf);
+    std::string msg = "zero-spill kernel contract violated before dispatching optional kernel " + name;
+    if (!it->second.module_stem.empty()) msg += " (module " + it->second.module_stem + ")";
+    msg += ": spillMemSize=" + std::to_string(it->second.spill_mem_size) +
+           " privateMemSize=" + std::to_string(it->second.private_mem_size) +
+           " maxSubgroupSize=" + std::to_string(it->second.max_subgroup_size);
+    if (arch_tag_ == "acm_g10") {
+        if (it->second.baseline_limit_bytes > 0) {
+            msg += " exceeds acm_g10 Qwen4 known-spill baseline " +
+                   std::to_string(it->second.baseline_limit_bytes) + " B";
+        } else {
+            msg += " is not in the acm_g10 Qwen4 known-spill baseline";
+        }
+    } else {
+        msg += " (arch " + (arch_tag_.empty() ? std::string("spirv-jit") : arch_tag_) + " requires 0 spills)";
+    }
+    msg += " (set XE_ALLOW_KERNEL_SPILLS=1 only for diagnostics)";
+    throw std::runtime_error(msg);
 }
 
 ze_kernel_handle_t L0Runtime::get_kernel(ze_module_handle_t mod, const std::string& name) {
@@ -842,9 +1017,28 @@ ze_kernel_handle_t L0Runtime::get_kernel(ze_module_handle_t mod, const std::stri
     auto it = kernels_.find(key);
     if (it != kernels_.end()) {
         const auto pi = kernel_mem_props_.find(it->second);
-        if (!allow_kernel_spills_ && pi != kernel_mem_props_.end() && pi->second.spill_mem_size != 0) {
-            throw std::runtime_error("zero-spill kernel contract violated for required kernel " + name +
-                                     " (kernel was first obtained through an optional probe)");
+        if (pi != kernel_mem_props_.end() &&
+            kernel_spill_blocks_dispatch(pi->second.spill_mem_size, allow_kernel_spills_,
+                                         pi->second.baseline_allowed)) {
+            std::string msg = "zero-spill kernel contract violated for required kernel " + name +
+                              " (kernel was first obtained through an optional probe)";
+            if (!pi->second.module_stem.empty()) msg += " [module " + pi->second.module_stem + "]";
+            msg += ": spillMemSize=" + std::to_string(pi->second.spill_mem_size) +
+                   " privateMemSize=" + std::to_string(pi->second.private_mem_size) +
+                   " maxSubgroupSize=" + std::to_string(pi->second.max_subgroup_size);
+            if (arch_tag_ == "acm_g10") {
+                if (pi->second.baseline_limit_bytes > 0) {
+                    msg += " exceeds acm_g10 Qwen4 known-spill baseline " +
+                           std::to_string(pi->second.baseline_limit_bytes) + " B";
+                } else {
+                    msg += " is not in the acm_g10 Qwen4 known-spill baseline";
+                }
+            } else {
+                msg += " (arch " + (arch_tag_.empty() ? std::string("spirv-jit") : arch_tag_) +
+                       " requires 0 spills)";
+            }
+            msg += " (set XE_ALLOW_KERNEL_SPILLS=1 only for diagnostics)";
+            throw std::runtime_error(msg);
         }
         return it->second;
     }
@@ -857,7 +1051,7 @@ ze_kernel_handle_t L0Runtime::get_kernel(ze_module_handle_t mod, const std::stri
         std::snprintf(hex, sizeof(hex), "0x%08x", (unsigned)r);
         throw std::runtime_error("zeKernelCreate failed for " + name + " (ze_result_t=" + hex + ")");
     }
-    register_kernel_props(k, name, false);
+    register_kernel_props(k, mod, name, false);
     kernels_[key] = k;
     kernel_names_[k] = name;
     return k;
@@ -873,7 +1067,7 @@ ze_kernel_handle_t L0Runtime::try_get_kernel(ze_module_handle_t mod, const std::
     ze_result_t r = zeKernelCreate(mod, &kdesc, &k);
     if (r == ZE_RESULT_ERROR_INVALID_KERNEL_NAME) return nullptr;
     if (r != ZE_RESULT_SUCCESS) ze_check(r, ("zeKernelCreate(" + name + ")").c_str());
-    register_kernel_props(k, name, true);
+    register_kernel_props(k, mod, name, true);
     kernels_[key] = k;
     kernel_names_[k] = name;
     return k;
@@ -889,7 +1083,7 @@ ze_kernel_handle_t L0Runtime::clone_kernel(ze_module_handle_t mod, const std::st
         std::snprintf(hex, sizeof(hex), "0x%08x", (unsigned)r);
         throw std::runtime_error("zeKernelCreate(clone) failed for " + name + " (ze_result_t=" + hex + ")");
     }
-    register_kernel_props(k, name, false);
+    register_kernel_props(k, mod, name, false);
     cloned_kernels_.push_back(k);
     kernel_names_[k] = name;
     return k;
@@ -1577,6 +1771,36 @@ void L0Runtime::event_host_sync_spin(ze_event_handle_t ev, uint32_t spin_us) {
     ze_check(r, "zeEventHostSynchronize");
 }
 
+bool L0Runtime::event_host_wait(ze_event_handle_t ev, uint64_t timeout_ns) {
+    const HostScope prof(HostPhase::Sync);
+    ze_result_t r = ZE_RESULT_NOT_READY;
+    if (spin_sync_ && yield_limit_us_ > 0 && timeout_ns > 0) {
+        using std::chrono::microseconds;
+        const uint64_t spin_ns = std::min<uint64_t>((uint64_t)std::min(spin_us_, yield_limit_us_) * 1000ULL, timeout_ns);
+        const uint64_t limit_ns = std::min<uint64_t>((uint64_t)yield_limit_us_ * 1000ULL, timeout_ns);
+        const auto t0 = std::chrono::steady_clock::now();
+        r = spin_then_block_batched(
+            ZE_RESULT_NOT_READY, microseconds(spin_ns / 1000ULL), microseconds(limit_ns / 1000ULL),
+            [ev] { return zeEventQueryStatus(ev); },
+            [ev, timeout_ns, t0]() {
+                const auto elapsed = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - t0).count();
+                if (elapsed >= timeout_ns) return ZE_RESULT_NOT_READY;
+                return zeEventHostSynchronize(ev, timeout_ns - elapsed);
+            });
+    } else {
+        r = zeEventHostSynchronize(ev, timeout_ns);
+    }
+    if (r == ZE_RESULT_SUCCESS) return true;
+    if (r == ZE_RESULT_NOT_READY) return false;
+    ze_check(r, "zeEventHostSynchronize(timeout)");
+    return false;
+}
+
+void L0Runtime::event_host_signal(ze_event_handle_t ev) {
+    ze_check(zeEventHostSignal(ev), "zeEventHostSignal");
+}
+
 void L0Runtime::copy_bcs(void* dst, const void* src, size_t bytes, ze_event_handle_t signal,
                          uint32_t wait_count, ze_event_handle_t* waits) {
     if (bytes == 0) throw std::runtime_error("copy_bcs of zero bytes cannot signal its event");
@@ -1598,6 +1822,33 @@ void L0Runtime::d2h_bcs(void* dst_host, const void* src_dev, size_t bytes, ze_ev
     rt_d2h_bytes_ += bytes;
     if (host_profile_enabled_) [[unlikely]] HostProfile::note_d2h(bytes);
     ze_check(zeCommandListAppendMemoryCopy(copy_cl_, dst_host, src_dev, bytes, signal_or_null, 0, nullptr), "d2h_bcs");
+}
+
+ze_command_list_handle_t L0Runtime::create_bcs_immediate_list() const {
+    if (copy_ord_ == UINT32_MAX)
+        throw std::runtime_error("create_bcs_immediate_list without a copy engine (call init_copy_engine first)");
+    ze_command_queue_desc_t qd{};
+    qd.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+    qd.ordinal = copy_ord_;
+    qd.index = 0;
+    qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+    qd.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+    qd.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
+    ze_command_list_handle_t cl = nullptr;
+    ze_check(zeCommandListCreateImmediate(context_, device_, &qd, &cl), "zeCommandListCreateImmediate(bcs)");
+    return cl;
+}
+
+void L0Runtime::destroy_bcs_immediate_list(ze_command_list_handle_t cl) const {
+    if (cl == nullptr) return;
+    ze_check(zeCommandListDestroy(cl), "zeCommandListDestroy(bcs)");
+}
+
+void L0Runtime::copy_bcs_list(ze_command_list_handle_t cl, void* dst, const void* src, size_t bytes,
+                              ze_event_handle_t signal) {
+    if (bytes == 0) throw std::runtime_error("copy_bcs_list of zero bytes");
+    if (cl == nullptr) throw std::runtime_error("copy_bcs_list with null list");
+    ze_check(zeCommandListAppendMemoryCopy(cl, dst, src, bytes, signal, 0, nullptr), "copy_bcs_list");
 }
 
 void L0Runtime::h2d_bcs2(void* dst_dev, const void* src_host, size_t bytes, ze_event_handle_t signal_or_null,
@@ -1758,6 +2009,12 @@ void L0Runtime::d2h(void* dst_host, const void* src_dev, size_t bytes) {
     rt_d2h_bytes_ += bytes;
     if (host_profile_enabled_) [[unlikely]] HostProfile::note_d2h(bytes);
     ze_check(zeCommandListAppendMemoryCopy(active_cl_, dst_host, src_dev, bytes, nullptr, 0, nullptr), "d2h");
+}
+
+void L0Runtime::d2h_signal(void* dst_host, const void* src_dev, size_t bytes, ze_event_handle_t signal) {
+    if (bytes == 0) throw std::runtime_error("d2h_signal of zero bytes cannot signal its event");
+    drain_before_imm_append();
+    ze_check(zeCommandListAppendMemoryCopy(active_cl_, dst_host, src_dev, bytes, signal, 0, nullptr), "d2h_signal");
 }
 
 void L0Runtime::d2d(void* dst_dev, const void* src_dev, size_t bytes) {

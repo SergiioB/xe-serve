@@ -178,6 +178,10 @@ struct Q4PrefixEntry {
     // Cached hardware CRC32C over tokens (total + cumulative per Q4CowBuf::kBlockTokens block). Not serialized.
     uint32_t token_crc32c = 0;
     std::vector<uint32_t> block_crcs;
+    // Weak self-reference for engine-local caches keyed by cached entry identity (pinned restore
+    // mirror). Set when the entry is stored in Q4PrefixCache; expires with the last owner and is
+    // never serialized, so XEP3 bytes and COW/dedup accounting are unchanged.
+    std::weak_ptr<const Q4PrefixEntry> self_ref;
 
     void recompute_token_hashes() {
         const size_t n = tokens.size();
