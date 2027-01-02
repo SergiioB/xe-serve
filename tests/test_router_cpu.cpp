@@ -6,6 +6,7 @@
 // concurrency, single-flight lazy loading, queue limits, SSE streaming proxy, previous_response_id
 // survival across eviction, unconfirmed device release, and loopback controller routes.
 
+#include "../src/platform_process.hpp"
 #include "../src/router_config.hpp"
 #include "../src/router_responses_store.hpp"
 #include "../src/router_server.hpp"
@@ -21,9 +22,12 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <future>
 #include <latch>
 #include <map>
 #include <mutex>
@@ -153,7 +157,8 @@ std::string encode_chunked(const std::string& payload, size_t chunk_sz = 19) {
 // Lightweight loopback mock worker HTTP server.
 class MockHttpWorker {
 public:
-    explicit MockHttpWorker(std::string profile_id) : profile_id_(std::move(profile_id)) {
+    explicit MockHttpWorker(std::string profile_id, std::function<void()> on_request = {})
+        : on_request_(std::move(on_request)), profile_id_(std::move(profile_id)) {
         listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
         assert(listen_fd_ >= 0);
         int one = 1;
@@ -214,6 +219,18 @@ private:
             }
             if (body.size() > cl) body.resize(cl);
 
+            if (hdrs.rfind("GET /metrics ", 0) == 0 || hdrs.rfind("GET /v1/models ", 0) == 0 ||
+                hdrs.rfind("GET /v1/capabilities ", 0) == 0) {
+                assert(hdrs.find("Bearer infer") == std::string::npos);
+                assert(hdrs.find("Authorization: Bearer mock-worker") != std::string::npos);
+                const std::string out = "{\"worker\":" + json_escape(profile_id_) + "}";
+                const std::string r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                      std::to_string(out.size()) + "\r\nConnection: close\r\n\r\n" + out;
+                (void)::send(cfd, r.data(), r.size(), 0);
+                ::close(cfd);
+                continue;
+            }
+
             if (hdrs.rfind("GET /health ", 0) == 0) {
                 const std::string ok = "{\"status\":\"ok\"}";
                 const std::string r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
@@ -223,6 +240,7 @@ private:
                 continue;
             }
 
+            if (on_request_) on_request_();
             JsonVal req_j;
             try { req_j = JsonParser::parse_document(body, false, JsonParser::Order::Arguments); } catch (...) {}
 
@@ -360,6 +378,7 @@ private:
         }
     }
 
+    std::function<void()> on_request_;
     std::string profile_id_;
     int listen_fd_ = -1;
     int port_ = 0;
@@ -377,6 +396,8 @@ public:
     std::string fail_validate_id;
     std::string fail_start_id;
     std::string fail_stop_id;
+    std::function<void()> on_request;
+    std::function<void()> on_stop;
     int start_delay_ms = 0;
 
     bool validate_profile(const ProfileSpec& canonical,
@@ -433,9 +454,10 @@ public:
             error = "simulated load failure for " + canonical.id;
             return false;
         }
-        auto w = std::make_shared<MockHttpWorker>(canonical.id);
+        auto w = std::make_shared<MockHttpWorker>(canonical.id, on_request);
         out.port = w->port();
         out.pid = 10000 + w->port();
+        out.internal_api_key = "mock-worker";
         out.opaque = w;
         return true;
     }
@@ -448,6 +470,7 @@ public:
             blocked = fail_stop_id;
             ++stop_counts["all"];
         }
+        if (on_stop) on_stop();
         if (w) w->stop();
         handle = WorkerHandle{};
         if (!blocked.empty()) {
@@ -636,6 +659,75 @@ void test_responses_store_isolation() {
     assert(small_store.lookup("k3", "s").status == ResolveResponseStatus::Ok);
 
     std::printf("[PASS] test_responses_store_isolation\n");
+}
+
+void test_named_worker_probes() {
+    RouterServerConfig cfg;
+    cfg.port = 0;
+    cfg.api_key = "infer";
+    cfg.control_api_key = "control";
+    cfg.allow_control = true;
+    const std::string auth = "Authorization: Bearer infer", ctrl = "Authorization: Bearer control";
+    RouterCatalog cat;
+    std::string err;
+    // On-demand mode with a default is intentional. Probes must not load it.
+    assert(parse_router_catalog_json(R"({"default_model":"a","profiles":[
+        {"id":"a","model":"/a"},{"id":"b","model":"/b","devices":[1]},
+        {"id":"group/chat","alias_of":"a"},{"id":"a%2","alias_of":"a"},
+        {"id":"cold","model":"/cold"}]})", cat, err));
+    auto spawner = std::make_unique<MockSpawner>();
+    auto* mock = spawner.get();
+    RouterServer srv(cfg, std::move(cat), std::move(spawner));
+    assert(srv.start(err));
+    const int port = srv.bound_port();
+    auto probe = [&](const std::string& suffix) {
+        return http_call(port, "GET", "/v1/worker/" + suffix, {}, auth);
+    };
+    assert(http_call(port, "GET", "/health").status == 200);
+    assert(http_call(port, "GET", "/v1/worker/health?model=a").status == 401);
+    assert(probe("health").status == 400 && probe("health?model=").status == 400);
+    assert(probe("metrics?model=a&model=b").status == 400);
+    assert(probe("models?model=a&extra=true").status == 400);
+    for (const auto* invalid : {"a%", "a%2", "a%ZZ", "a%00", "a%20", "a+b", "a%7F"})
+        assert(probe(std::string("health?model=") + invalid).status == 400);
+    assert(probe("load?model=a").status == 404);
+    assert(probe("models?model=unknown").status == 404);
+    assert(probe("capabilities?model=a").status == 409);
+    assert(http_call(port, "GET", "/v1/capabilities?model=a", {}, auth).status == 200);
+    assert(http_call(port, "POST", "/v1/router/activate", R"({"model":"a"})", ctrl).status == 200);
+    assert(http_call(port, "POST", "/v1/router/activate", R"({"model":"b"})", ctrl).status == 200);
+    assert(probe("health?model=a").body == R"({"status":"ok"})");
+    assert(probe("health?model=a%2").status == 400);
+    assert(probe("health?model=a%252").status == 200);
+    for (const std::string kind : {"metrics", "models", "capabilities"}) {
+        assert(probe(kind + "?model=group%2Fchat").body == R"({"worker":"a"})");
+        assert(probe(kind + "?model=b").body == R"({"worker":"b"})");
+        assert(probe(kind + "?model=cold").status == 409);
+    }
+    assert(http_call(port, "GET", "/metrics", {}, auth).body.find("xe_serve_router_") != std::string::npos);
+    assert(http_call(port, "GET", "/v1/models", {}, auth).body.find("group/chat") != std::string::npos);
+    {
+        std::lock_guard<std::mutex> lk(mock->mu);
+        assert(mock->start_counts["a"] == 1 && mock->start_counts["b"] == 1);
+        assert(!mock->start_counts.count("cold") && mock->stop_counts.empty());
+    }
+    assert(http_call(port, "POST", "/v1/router/unload", R"({"model":"a"})", ctrl).status == 200);
+    assert(probe("health?model=group%2Fchat").status == 409);
+    assert(probe("health?model=b").status == 200);
+    srv.stop();
+
+    // Explicit mode likewise requires the selector. No implicit routing for
+    // model-less inference, even with exactly one worker running.
+    assert(parse_router_catalog_json(R"({"activation":"explicit","profiles":[{"id":"a","model":"/a"}]})", cat, err));
+    RouterServer explicit_srv(cfg, std::move(cat), std::make_unique<MockSpawner>());
+    assert(explicit_srv.start(err));
+    const int single = explicit_srv.bound_port();
+    assert(http_call(single, "GET", "/v1/worker/health?model=a", {}, auth).status == 409);
+    assert(http_call(single, "POST", "/v1/router/activate", R"({"model":"a"})", ctrl).status == 200);
+    assert(http_call(single, "GET", "/v1/worker/metrics", {}, auth).status == 400);
+    assert(http_call(single, "GET", "/v1/worker/metrics?model=a", {}, auth).status == 200);
+    assert(http_call(single, "POST", "/tokenize", R"({"prompt":"test"})", auth).status == 400);
+    explicit_srv.stop();
 }
 
 void test_router_server_end_to_end() {
@@ -888,6 +980,121 @@ void test_queue_limit_429() {
 
     srv.stop();
     std::printf("[PASS] test_queue_limit_429\n");
+}
+
+void test_router_credentials() {
+    constexpr const char* var = "XE_ROUTER_CONTROL_API_KEY";
+    constexpr const char* primary = "XE_API_KEY";
+    constexpr const char* legacy = "XE_SERVE_API_KEY";
+    auto parse = [](std::vector<std::string> args, bool valid,
+                    const char* expected_control = "", const char* expected_inference = "") {
+        args.insert(args.begin(), "--profiles=test.json");
+        std::vector<char*> argv;
+        for (auto& s : args) argv.push_back(s.data());
+        RouterServerConfig cfg;
+        std::string error;
+        assert(parse_router_args(static_cast<int>(argv.size()), argv.data(), cfg, error) == (valid ? 0 : 2));
+        if (valid) {
+            assert(cfg.control_api_key == expected_control);
+            assert(cfg.api_key == expected_inference);
+        } else {
+            assert(!error.empty() && error.find("test-value") == std::string::npos);
+        }
+        return cfg;
+    };
+    for (auto name : {var, primary, legacy}) assert(::unsetenv(name) == 0);
+    parse({}, true);
+    for (auto name : {var, primary, legacy}) {
+        for (const char* bad : {"", "test-value ", "\ttest-value", "test-value\n", "test-value\x7f"}) {
+            assert(::setenv(name, bad, 1) == 0);
+            parse({}, false);
+        }
+        assert(::unsetenv(name) == 0);
+    }
+    assert(::setenv(legacy, "legacy", 1) == 0);
+    parse({}, true, "", "legacy");
+    assert(::setenv(primary, "", 1) == 0);
+    parse({}, false);  // Never fall through to legacy on an empty primary.
+    parse({"--api-key", "override"}, true, "", "override");
+    assert(::setenv(primary, "infer", 1) == 0);
+    assert(::setenv(legacy, "", 1) == 0);
+    parse({}, true, "", "infer");  // An unselected source is ignored.
+    assert(::setenv(var, "", 1) == 0);
+    parse({}, false);  // An empty controller key cannot fall back to inference.
+    parse({"--control-api-key", "override"}, true, "override", "infer");
+    assert(::setenv(var, "test-value", 1) == 0);
+    assert(!parse({}, true, "test-value", "infer").allow_control);
+    parse({"--control-api-key=ctrl", "--api-key=cli"}, true, "ctrl", "cli");
+    for (const auto& flag : {std::string("--api-key"), std::string("--control-api-key")}) {
+        parse({flag + "="}, false);
+        parse({flag, "test-value "}, false);
+        parse({flag}, false);
+    }
+    auto cfg = parse({"--allow-control"}, true, "test-value", "infer");
+
+    // Re-exec this test as a short-lived real worker. It exits before
+    // readiness and reports only the result of its credential checks.
+    assert(::unsetenv("ROUTER_TEST_EXTRA") == 0);
+    cfg.xe_serve_exe = "/proc/self/exe";
+    auto spawner = make_process_worker_spawner();
+    ProfileSpec spec;
+    spec.id = "env-test";
+    spec.devices = {0};
+    for (const char* inherited : {"test-value", ""}) {
+        for (auto name : {var, primary, legacy}) assert(::setenv(name, inherited, 1) == 0);
+        for (bool with_overrides : {false, true}) {
+            // A dedicated pipe avoids depending on asynchronous worker log collection.
+            int report[2];
+            assert(::pipe(report) == 0);
+            spec.model = "env-check:" + std::to_string(report[1]);
+            spec.env.clear();
+            if (with_overrides) {
+                spec.env = {{var, "override"}, {primary, "a"}, {legacy, "b"}, {"ROUTER_TEST_EXTRA", "keep"}};
+            }
+            WorkerHandle child;
+            std::string error;
+            const std::atomic<bool> cancel{false};
+            assert(!spawner->start(spec, cfg, 3000, cancel, child, error));
+            ::close(report[1]);
+            char result = 0;
+            assert(::read(report[0], &result, 1) == 1);
+            ::close(report[0]);
+            assert(result == (with_overrides ? '1' : '0'));
+        }
+    }
+    const auto block = xe_win_merge_env_block({{"xe_router_control_api_key", "test-value"}, {"Xe_Api_Key", "a"}},
+                                              {{var, "override"}, {"xe_serve_api_key", "b"}, {"OTHER", "keep"}},
+                                              {primary, legacy, var});
+    assert(block == std::string("OTHER=keep\0\0", 12));
+    assert(xe_win_merge_env_block({{var, ""}}, {{legacy, ""}}, {primary, legacy, var}) == std::string(2, '\0'));
+    for (auto name : {var, primary, legacy}) {
+        assert(std::getenv(name) && std::getenv(name)[0] == '\0');
+        assert(::unsetenv(name) == 0);
+    }
+    cfg.port = 0;
+    RouterCatalog cat;
+    std::string err;
+    assert(parse_router_catalog_json(R"({"profiles":[{"id":"a","model":"/a"}]})", cat, err));
+    RouterServer srv(cfg, std::move(cat), std::make_unique<MockSpawner>());
+    assert(srv.start(err));
+    const auto port = srv.bound_port();
+    assert(http_call(port, "GET", "/v1/router/status").status == 401);
+    assert(http_call(port, "GET", "/v1/router/status", {}, "Authorization: Bearer infer").status == 401);
+    assert(http_call(port, "GET", "/v1/router/status", {}, "Authorization: Bearer test-value").status == 200);
+    assert(http_call(port, "GET", "/v1/models").status == 401);
+    assert(http_call(port, "GET", "/v1/models", {}, "Authorization: Bearer test-value").status == 401);
+    assert(http_call(port, "GET", "/v1/models", {}, "x-api-key: infer").status == 200);
+    srv.stop();
+
+    // Without a separate controller credential the existing fallback applies.
+    cfg.control_api_key.clear();
+    RouterCatalog fallback;
+    assert(parse_router_catalog_json(R"({"profiles":[{"id":"a","model":"/a"}]})", fallback, err));
+    RouterServer shared(cfg, std::move(fallback), std::make_unique<MockSpawner>());
+    assert(shared.start(err));
+    assert(http_call(shared.bound_port(), "GET", "/v1/router/status").status == 401);
+    assert(http_call(shared.bound_port(), "GET", "/v1/router/status", {}, "Authorization: Bearer infer").status == 200);
+    shared.stop();
 }
 
 void test_router_e2e_regressions() {
@@ -1333,6 +1540,120 @@ void test_responses_tool_calls_store_default_and_model_switch() {
     std::printf("[PASS] test_responses_tool_calls_store_default_and_model_switch\n");
 }
 
+void test_guarded_worker_unload() {
+    RouterServerConfig cfg;
+    cfg.port = 0;
+    cfg.allow_control = true;
+    cfg.control_api_key = "control";
+    const std::string ctrl = "Authorization: Bearer control";
+    RouterCatalog cat;
+    std::string err;
+    assert(parse_router_catalog_json(R"({"activation":"explicit","profiles":[
+        {"id":"a","model":"/a"},{"id":"alias","alias_of":"a"}]})", cat, err));
+    auto spawner = std::make_unique<MockSpawner>();
+    auto* mock = spawner.get();
+    std::promise<void> request_started;
+    auto started = request_started.get_future();
+    std::latch release_request{1};
+    mock->on_request = [&] {
+        request_started.set_value();
+        release_request.wait();
+    };
+    RouterServer srv(cfg, std::move(cat), std::move(spawner));
+    assert(srv.start(err));
+    const int port = srv.bound_port();
+    auto generation = [&](bool ready = true) {
+        auto status = http_call(port, "GET", "/v1/router/status", {}, ctrl);
+        assert(status.status == 200);
+        const auto json = JsonParser::parse_document(status.body);
+        const auto& workers = json.at("workers").arr;
+        assert(workers.size() == 1 && workers[0].at("id").str == "a");
+        assert(workers[0].at("phase").str == (ready ? "ready" : "stopped"));
+        const auto uptime = workers[0].at("uptime_s").as_int(-1);
+        assert(ready ? uptime >= 0 : uptime == 0);
+        return workers[0].at("generation").as_int();
+    };
+    auto action = [&](const std::string& verb, std::string value = {}) {
+        std::string body = R"({"model":"alias")";
+        if (!value.empty()) body += ",\"if_generation\":" + value;
+        return http_call(port, "POST", "/v1/router/" + verb, body + "}", ctrl).status;
+    };
+    assert(action("activate") == 200);
+    const auto first = generation();
+    assert(first > 0);
+    for (const auto* invalid : {"0", "-1", "1.5", "true", "null", "\"1\"", "9223372036854775808",
+                                "1,\"if_generation\":1"})
+        assert(action("unload", invalid) == 400);
+    assert(action("activate", "1") == 400);
+    for (const auto* path : {"/v1/router/unload", "/v1/router/activate"}) {
+        for (const auto* body : {R"({"model":"alias","generation":1})",
+                                 R"({"model":"alias","if_generaton":1})",
+                                 R"({"model":"alias","if_generation":1,"extra":false})"})
+            assert(http_call(port, "POST", path, body, ctrl).status == 400);
+    }
+    assert(generation() == first);
+    std::thread busy([&] {
+        assert(http_call(port, "POST", "/v1/chat/completions", R"({"model":"a"})").status == 200);
+    });
+    assert(started.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    assert(action("unload", std::to_string(first)) == 409);
+    release_request.count_down();
+    busy.join();
+    assert(action("unload", std::to_string(first)) == 200);
+    generation(false);
+    assert(action("activate") == 200);
+    const auto second = generation();
+    assert(second > first);
+    assert(action("unload", std::to_string(first)) == 409);
+    assert(generation() == second);
+    {
+        std::lock_guard<std::mutex> lk(mock->mu);
+        assert(mock->start_counts["a"] == 2 && mock->stop_counts["all"] == 1);
+    }
+    assert(action("unload", std::to_string(second)) == 200);
+    assert(action("unload") == 200);
+    srv.stop();
+}
+
+// Let the reaper collect two idle workers in one pass. Disabling eviction
+// while it stops the first must protect the second, even at the same generation.
+void test_deferred_worker_reap() {
+    RouterServerConfig cfg;
+    cfg.port = 0;
+    cfg.allow_control = true;
+    const auto catalog = [](int timeout) {
+        return R"({"idle_timeout_s":)" + std::to_string(timeout) + R"(,"profiles":[
+            {"id":"a","model":"/a","devices":[0]}, {"id":"b","model":"/b","devices":[1]}]})";
+    };
+    RouterCatalog cat;
+    std::string err;
+    assert(parse_router_catalog_json(catalog(0), cat, err));
+    std::promise<void> refreshed;
+    auto done = refreshed.get_future();
+    auto spawner = std::make_unique<MockSpawner>();
+    std::atomic<int> port{0};
+    std::atomic<int> automatic_stops{0};
+    const auto main_thread = std::this_thread::get_id();
+    spawner->on_stop = [&] {
+        if (std::this_thread::get_id() == main_thread) return; // Normal server shutdown.
+        if (++automatic_stops == 1) {
+            assert(http_call(port, "POST", "/v1/router/reload", catalog(0)).status == 200);
+            refreshed.set_value();
+        }
+    };
+    RouterServer srv(cfg, std::move(cat), std::move(spawner));
+    assert(srv.start(err));
+    port = srv.bound_port();
+    for (const auto* body : {R"({"model":"a"})", R"({"model":"b"})"})
+        assert(http_call(port, "POST", "/v1/router/activate", body).status == 200);
+    // Both workers must already qualify before the first reaper tick with a timeout.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1010));
+    assert(http_call(port, "POST", "/v1/router/reload", catalog(1)).status == 200);
+    assert(done.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    srv.stop(); // Joins the full reaper pass before stopping the remaining worker.
+    assert(automatic_stops == 1);
+}
+
 // Reproduces Issue #525 Bug 3 (pre-eviction validation), single-flight failure sharing,
 // real ProcessWorkerSpawner::validate_profile filesystem checks, and reload-during-Starting orphan cleanup.
 void test_pre_eviction_validation_and_single_flight_failure() {
@@ -1532,14 +1853,39 @@ void test_unsorted_preload_waves() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "serve") == 0) {
+        if (std::getenv("XE_ROUTER_CONTROL_API_KEY") || std::getenv("XE_API_KEY") ||
+            std::getenv("XE_SERVE_API_KEY")) return 1;
+        // The worker needs its own non-empty token, distinct from both
+        // parent credentials. Report success only when it is present once.
+        const char* token = nullptr;
+        for (int i = 2; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--api-key") != 0) continue;
+            if (token || i + 1 == argc) return 1;
+            token = argv[++i];
+        }
+        if (!token || !*token || std::strcmp(token, "infer") == 0 ||
+            std::strcmp(token, "test-value") == 0) return 1;
+        const auto* extra = std::getenv("ROUTER_TEST_EXTRA");
+        if (extra && std::strcmp(extra, "keep") != 0) return 1;
+        int report = -1;
+        if (argc < 4 || std::strcmp(argv[2], "--model") != 0 ||
+            std::sscanf(argv[3], "env-check:%d", &report) != 1 || report < 3) return 1;
+        const char result = extra ? '1' : '0';
+        return ::write(report, &result, 1) == 1 ? 0 : 1;
+    }
     test_catalog_validation_and_rewrites();
     test_responses_store_isolation();
+    test_named_worker_probes();
     test_router_server_end_to_end();
     test_queue_limit_429();
+    test_router_credentials();
     test_router_e2e_regressions();
     test_competing_switch_no_deadlock_and_drain_cancel();
     test_responses_tool_calls_store_default_and_model_switch();
+    test_guarded_worker_unload();
+    test_deferred_worker_reap();
     test_pre_eviction_validation_and_single_flight_failure();
     test_unsorted_preload_waves();
     std::printf("ALL ROUTER MODE CPU TESTS PASSED!\n");
