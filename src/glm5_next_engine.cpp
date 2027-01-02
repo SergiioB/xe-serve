@@ -128,27 +128,6 @@ struct G5Linear {
     bool valid() const { return kind != Kind::None; }
 };
 
-[[maybe_unused]] void free_linear(L0Runtime& rt, G5Linear& l) {
-    auto df = [&](void*& p, uint64_t bytes) {
-        if (p) rt.free_device(p, (size_t)bytes);
-        p = nullptr;
-    };
-    if (l.kind == G5Linear::Kind::BF16) {
-        df(l.w, (uint64_t)l.N * l.K * 2);
-    } else if (l.kind == G5Linear::Kind::FP8) {
-        const uint64_t nb = (uint64_t)((l.N + 127) / 128) * (uint64_t)((l.K + 127) / 128) * 4;
-        df(l.w, (uint64_t)l.N * l.K);
-        df(l.scales, nb);
-    } else if (l.kind == G5Linear::Kind::EXL3) {
-        df(l.pack, exl3_supertile_words(l.K, l.N, l.bits2) * 4);
-        df(l.suh, (uint64_t)l.K * 2);
-        df(l.svh, (uint64_t)l.N * 2);
-    } else if (l.kind == G5Linear::Kind::XeFitqV4) {
-        if (l.xf) l.xf->release();
-        l.xf.reset();
-    }
-    l = G5Linear{};
-}
 
 struct Exl3Kernels {
     ze_module_handle_t mod = nullptr;
@@ -1594,14 +1573,16 @@ struct Glm5NextModel::Impl {
         } else if (l.kind == G5Linear::Kind::XeFitqV4) {
             need(l.xf != nullptr && l.xf->valid(), "XeFITQ v4.1 linear is not loaded");
             const XeFitqV4Linear& lin = *l.xf;
-            need(lin.hdr.n_pad > 0u && lin.hdr.k_pad > 0u && lin.d_suh_bf16 != nullptr,
-                 "XeFITQ v4.1 linear header/d_suh_bf16 not initialized");
+            int use_suh = 0;
+            const void* d_suh = xefitq_v4_suh_ptr(lin, use_suh);
+            need(lin.hdr.n_pad > 0u && lin.hdr.k_pad > 0u && d_suh != nullptr,
+                 "XeFITQ v4.1 linear header/suh not initialized");
             const XeFitqV4EnvFlags env = xefitq_state_ ? xefitq_state_->env : XeFitqV4EnvFlags{};
             const int k_pad = static_cast<int>(lin.hdr.k_pad);
             const int n_pad = static_cast<int>(lin.hdr.n_pad);
             const int max_rows = std::max(1, static_cast<int>(xf_a8_bytes_ / std::max<size_t>(1u, static_cast<size_t>(k_pad))));
             const int row_step = out_f32 ? std::min(16, max_rows) : max_rows;
-            const int use_suh = (lin.d_suh_bf16 != nullptr) ? 1 : 0;
+            static const bool no_dense_g128 = env_bool("XE_KROQ_NO_DENSE_G128");
             for (int r0 = 0; r0 < M; r0 += row_step) {
                 const int rows = std::min(row_step, M - r0);
                 const void* xr = static_cast<const uint8_t*>(x) + static_cast<size_t>(r0) * static_cast<size_t>(l.K) * 2u;
@@ -1615,15 +1596,25 @@ struct Glm5NextModel::Impl {
                 const XeFitqV4Route route = select_xefitq_v4_route(rows, lin.hdr, xefitq_prefill_policy_,
                                                                    /*is_gemma4_12b=*/false, env);
                 if (route == XeFitqV4Route::DecodeM1) {
-                    xefitq_v4_launch_decode_m1_fused(rt, xefitq_kernels_, lin, xr, lin.d_suh_bf16, use_suh,
+                    xefitq_v4_launch_decode_m1_fused(rt, xefitq_kernels_, lin, xr, d_suh, use_suh,
                                                      yr_bf16, xf_strip_, xf_strip_bytes_);
-                } else if (route == XeFitqV4Route::ExactFp16) {
+                } else if (xefitq_v4_route_is_fp16(route)) {
                     xefitq_v4_launch_prefill_fp16_exact(
-                        rt, xefitq_kernels_, lin, xr, lin.d_suh_bf16, xf_h16_, xf_strip_,
-                        xf_strip_bytes_, nullptr, yr_bf16, rows, l.N, 0, use_suh);
+                        rt, xefitq_kernels_, lin, xr, d_suh, xf_h16_, xf_strip_,
+                        xf_strip_bytes_, nullptr, yr_bf16, rows, l.N, 0, use_suh,
+                        route == XeFitqV4Route::DirectRegBatchXmxF16);
+                } else if (route == XeFitqV4Route::L2StripS8S8 && !no_dense_g128 &&
+                           xefitq_kernels_.has_prefill_g128() && (k_pad & 127) == 0 &&
+                           xf_sx_bytes_ >= static_cast<size_t>(rows) * static_cast<size_t>(k_pad >> 7) * sizeof(float)) {
+                    const bool use_h128 = (lin.h_in == XeFitqV4HMode::H128);
+                    xefitq_v4_launch_prefill_actq_g128(rt, xefitq_kernels_, xr, d_suh, xf_a8_, xf_sx_,
+                                                       rows, k_pad, use_h128, use_suh);
+                    xefitq_v4_launch_prefill_linear_g128(
+                        rt, xefitq_kernels_, lin, xf_a8_, xf_sx_, xf_strip_, xf_strip_bytes_,
+                        nullptr, yr_bf16, rows, l.N, 0);
                 } else {
                     const bool use_h128 = (lin.h_in == XeFitqV4HMode::H128);
-                    xefitq_v4_launch_prefill_actq(rt, xefitq_kernels_, xr, lin.d_suh_bf16, xf_a8_, xf_sx_,
+                    xefitq_v4_launch_prefill_actq(rt, xefitq_kernels_, xr, d_suh, xf_a8_, xf_sx_,
                                                   rows, k_pad, use_h128, use_suh);
                     if (route == XeFitqV4Route::VerifyXmxM2_16) {
                         xefitq_v4_launch_verify_m2_16(rt, xefitq_kernels_, lin, xf_a8_, xf_sx_, yr_bf16, rows);
@@ -1633,7 +1624,7 @@ struct Glm5NextModel::Impl {
                             nullptr, yr_bf16, rows, l.N, 0, xefitq_prefill_policy_,
                             /*is_gemma4_12b=*/false, env, [&]() {
                                 xefitq_v4_launch_prefill_fp16_exact(
-                                    rt, xefitq_kernels_, lin, xr, lin.d_suh_bf16, xf_h16_, xf_strip_,
+                                    rt, xefitq_kernels_, lin, xr, d_suh, xf_h16_, xf_strip_,
                                     xf_strip_bytes_, nullptr, yr_bf16, rows, l.N, 0, use_suh);
                             });
                     }
@@ -3494,9 +3485,6 @@ struct Glm5NextModel::Impl {
         stat_cold_reads += cold_e.size();
     }
 
-    void* load_norm(const std::string& name) {
-        return upload_bf16_tensor(rt, st.get(name));
-    }
 
     HcW load_hc(const std::string& lp, const char* tag) {
         HcW h;
@@ -3624,9 +3612,6 @@ struct Glm5NextModel::Impl {
         return (int)std::max<size_t>(1, kExl3DpStripBytes / std::max<size_t>(item, 1));
     }
     // (chunk, head) tiles of one 512-row strip for the chunkwise KDA kernels.
-    size_t kda_chunk_tiles() const {
-        return ((size_t)cfg.linear_num_heads * kKdaStripRows + 63) / 64;
-    }
 
     void alloc_host_scratch() {
         auto A = [&](size_t bytes, void*& p) {
@@ -4091,11 +4076,6 @@ struct Glm5NextModel::Impl {
     // reads x_hc. The producer waits for free only before reusing the target, so the steady-state pipeline does
     // not serialize on the copy. Missing peer access, XE_PP_NO_P2P=1, shape changes during arena rebuilds, or
     // XE_GLM5_PP_HOST_BOUNCE=1 fall back to the synchronized pinned-host relay.
-    void disable_link_consumer(const char* why) {
-        if (link_consumer_.exchange(false)) {
-            std::fprintf(stderr, "[glm5_next] stage hand-off over P2P off (%s): pinned host relay\n", why);
-        }
-    }
     // Producer side: `next` consumes this stage's residual stream.
     void link_producer(Glm5NextModel* next, ze_event_handle_t ready, ze_event_handle_t free_ev) {
         link_next_ = next;

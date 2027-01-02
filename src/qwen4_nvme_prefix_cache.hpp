@@ -9,6 +9,7 @@
 // header + payload, bounded LRU disk quota, single background writer thread with RAII join and
 // deterministic flush(), and strict fail-closed validation on reload.
 #include "platform_compat.hpp"
+#include "xe_host_cache.hpp"
 #include "crc32c.hpp"
 #include "json_mini.hpp"
 #include "qwen4_gdn_state.hpp"
@@ -150,26 +151,6 @@ enum class NvmeLoadStatus : uint8_t {
     CorruptPayload,
 };
 
-constexpr const char* nvme_load_status_name(NvmeLoadStatus s) {
-    switch (s) {
-        case NvmeLoadStatus::Ok:                    return "ok";
-        case NvmeLoadStatus::NotFound:              return "not_found";
-        case NvmeLoadStatus::IoError:               return "io_error";
-        case NvmeLoadStatus::BadMagic:              return "bad_magic";
-        case NvmeLoadStatus::BadVersion:            return "bad_version";
-        case NvmeLoadStatus::SizeMismatch:          return "size_mismatch";
-        case NvmeLoadStatus::HeaderCrcMismatch:     return "header_crc_mismatch";
-        case NvmeLoadStatus::PayloadCrcMismatch:    return "payload_crc_mismatch";
-        case NvmeLoadStatus::ModelIdentityMismatch: return "model_identity_mismatch";
-        case NvmeLoadStatus::KvLayoutMismatch:      return "kv_layout_mismatch";
-        case NvmeLoadStatus::GdnDtypeMismatch:      return "gdn_dtype_mismatch";
-        case NvmeLoadStatus::ModeMismatch:          return "mode_mismatch";
-        case NvmeLoadStatus::TokenMismatch:         return "token_mismatch";
-        case NvmeLoadStatus::ImageMismatch:         return "image_mismatch";
-        case NvmeLoadStatus::CorruptPayload:        return "corrupt_payload";
-    }
-    return "unknown";
-}
 
 // ---------------------------------------------------------------------------
 // 3. Strict CLI / Env Parsing & Model Identity Hash
@@ -261,7 +242,7 @@ inline std::string q4_nvme_source_tag(const std::vector<std::string>& sources,
     // Hyper-Connections feed every layer's cached state. Both quantization
     // and the projection/reduction path can affect those rows. Preserve the
     // distinction between unset and explicitly disabled (e.g. XE_HC_FAST).
-    for (const char* name : {"XE_BF16_HC", "XE_HC_W8A8", "XE_LEGACY_W8A8_HC",
+    for (const char* name : {"XE_BF16_HC", "XE_HC_W8A8", "XE_HC_G32_A8", "XE_LEGACY_W8A8_HC",
                              "XE_HC_FAST", "XE_HC_ROT_FUSE", "XE_HC_SK8", "XE_HC_SK4_M8",
                              "XE_NO_HC_SK4_M8", "XE_HC_PRE_M_SUB", "XE_HC_PRE_S16_MAX_M",
                              "XE_NO_HC_PRE_V2", "XE_HC_DOWN_N64", "XE_NO_HC_UP_V2"}) {
@@ -818,6 +799,7 @@ inline void verify_nvme_prefix_dir_writable(const std::string& dir) {
     if (dir.empty()) {
         throw std::runtime_error("Fail-closed: NVMe prefix cache directory path is empty");
     }
+    xe_require_disk_dir(dir, "--prefix-cache-nvme-dir");
     namespace fs = std::filesystem;
     std::error_code ec;
     if (fs::exists(dir, ec)) {
@@ -830,14 +812,13 @@ inline void verify_nvme_prefix_dir_writable(const std::string& dir) {
                                      "': " + ec.message());
         }
     }
-    std::string probe = dir + "/.xe-serve-probe.XXXXXX";
-    const int fd = ::mkostemp(probe.data(), O_CLOEXEC);
+    std::string probe_err;
+    const int fd = xe_scratch_fd(dir, probe_err);
     if (fd < 0) {
         throw std::runtime_error("Fail-closed: --prefix-cache-nvme-dir '" + dir +
-                                 "' is not writable: " + std::strerror(errno));
+                                 "' is not writable: " + probe_err);
     }
     ::close(fd);
-    ::unlink(probe.c_str());
 }
 
 class NvmePrefixStore : public Q4PrefixTier3 {
