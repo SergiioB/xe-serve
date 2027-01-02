@@ -10,6 +10,7 @@
 #include "host_profile.hpp"
 #include "nemochonk_cpu_cold.hpp"
 #include "nemochonk_exl3.hpp"
+#include "nemochonk_exl3_pack_cache.hpp"
 #include "exl3_repack.hpp"
 #include "nemochonk_tier_io.hpp"
 #include "nemochonk_memory.hpp"
@@ -1258,6 +1259,7 @@ struct NemoChonkModel::Impl {
     L0Runtime* rt = nullptr;
     NemoChonkConfig cfg;
     NemoChonkOptions opt;
+    std::string model_dir;
     int bb = 0, be = 0;
 
     // Kernels
@@ -1308,10 +1310,6 @@ struct NemoChonkModel::Impl {
     ze_kernel_handle_t k_fp8_narrow_gemv_m16 = nullptr;
     ze_kernel_handle_t k_fp8_smallk_gemv_m16 = nullptr;
     ze_kernel_handle_t k_moe_group_m16 = nullptr;
-    bool have_m16_kernels() const {
-        return k_bf16_gemv_m16 && k_bf16_narrow_gemv_f32_m16 && k_i8_row_gemv_m16 &&
-               k_fp8_gemv_m16 && k_fp8_narrow_gemv_m16 && k_fp8_smallk_gemv_m16 && k_moe_group_m16;
-    }
     ze_kernel_handle_t k_clamped_relu2 = nullptr;
     ze_kernel_handle_t k_gdp_conv_silu = nullptr;
     ze_kernel_handle_t k_gdp_conv_silu_prefill = nullptr;
@@ -3401,9 +3399,9 @@ struct NemoChonkModel::Impl {
                     const XeFitqV4Route route = select_xefitq_v4_route(rows, lin.hdr, xefitq_prefill_policy_,
                                                                        /*is_gemma4_12b=*/false, env);
                     if (rows > 1 && a_stride != W.K) {
-                        void* compact_dst = (route == XeFitqV4Route::ExactFp16) ? xf_moe_x_ : xf_h16_;
+                        void* compact_dst = xefitq_v4_route_is_fp16(route) ? xf_moe_x_ : xf_h16_;
                         const size_t need_b = static_cast<size_t>(rows) * static_cast<size_t>(W.K) * 2u;
-                        const size_t cap_b = (route == XeFitqV4Route::ExactFp16) ? xf_moe_x_bytes_ : xf_h16_bytes_;
+                        const size_t cap_b = xefitq_v4_route_is_fp16(route) ? xf_moe_x_bytes_ : xf_h16_bytes_;
                         if (compact_dst == nullptr || cap_b < need_b) {
                             throw std::runtime_error("NemoChonk KroQ: strided input compaction scratch too small");
                         }
@@ -3418,10 +3416,11 @@ struct NemoChonkModel::Impl {
                         void* yr_col = static_cast<uint8_t*>(yr) + static_cast<size_t>(c_col_off) * 2u;
                         xefitq_v4_launch_decode_m1_fused(*rt, xefitq_kernels_, lin, xr, suh_ptr, use_suh,
                                                          yr_col, xf_strip_, xf_strip_bytes_);
-                    } else if (route == XeFitqV4Route::ExactFp16) {
+                    } else if (xefitq_v4_route_is_fp16(route)) {
                         xefitq_v4_launch_prefill_fp16_exact(
                             *rt, xefitq_kernels_, lin, xr, suh_ptr, xf_h16_, xf_strip_,
-                            xf_strip_bytes_, nullptr, yr, rows, c_stride, c_col_off, use_suh);
+                            xf_strip_bytes_, nullptr, yr, rows, c_stride, c_col_off, use_suh,
+                            route == XeFitqV4Route::DirectRegBatchXmxF16);
                     } else if (route == XeFitqV4Route::VerifyXmxM2_16 && c_col_off == 0 && c_stride == W.N) {
                         xefitq_v4_launch_prefill_actq(*rt, xefitq_kernels_, xr, suh_ptr,
                                                       xf_a8_, xf_sx_, rows, k_pad, use_h128, use_suh);
@@ -4328,6 +4327,7 @@ struct NemoChonkModel::Impl {
                                ((L & 127) == 0) && ((I & 127) == 0);
         int resident_layers = 0;
         for (size_t li = 0; li < n_layers; ++li) {
+            auto& stage_moe = nc_kroq_stage_moe(blocks, mtp, bb, xf_moe_layer_tags_.at(li));
             const XeFitqMoeExpertShape& shape = xf_moe_slabs_[li].shape;
             const bool zero_pad = (shape.raw_payload_bytes() % kMoeIoAlign) == 0;
             const XeFitqMoeEpPlan ep_plan = plan_xefitq_moe_ep(
@@ -4408,18 +4408,20 @@ struct NemoChonkModel::Impl {
                         const XeFitqV4HMode hout2 = fin.proj[2].h_out;
                         const float g1 = fin.proj[0].scales_folded_into_svh ? 1.0f : fin.proj[0].g_scale;
                         const float g2 = fin.proj[2].scales_folded_into_svh ? 1.0f : fin.proj[2].g_scale;
+                        const uint32_t use_suh1 = fin.proj[0].hdr.suh_is_fp16() ? 2u : 1u;
+                        const uint32_t use_suh2 = fin.proj[2].hdr.suh_is_fp16() ? 2u : 1u;
                         h_meta_w1[(size_t)le] = make_xefitq_v4_moe_dev_meta(
                             lay.gate_off, 0ULL, lay.gate_off,
                             fin.proj[0].hdr, XeFitqV4Header{}, fin.proj[0].hdr,
-                            hin1, hout1, 1u, g1,
+                            hin1, hout1, use_suh1, g1,
                             XeFitqV4HMode::Identity, XeFitqV4HMode::Identity, 0u, 1.0f,
-                            hin1, hout1, 1u, g1, false);
+                            hin1, hout1, use_suh1, g1, false);
                         h_meta_w2[(size_t)le] = make_xefitq_v4_moe_dev_meta(
                             lay.down_off, 0ULL, lay.down_off,
                             fin.proj[2].hdr, XeFitqV4Header{}, fin.proj[2].hdr,
-                            hin2, hout2, 1u, g2,
+                            hin2, hout2, use_suh2, g2,
                             XeFitqV4HMode::Identity, XeFitqV4HMode::Identity, 0u, 1.0f,
-                            hin2, hout2, 1u, g2, false);
+                            hin2, hout2, use_suh2, g2, false);
                         const auto& h1 = fin.proj[0].hdr;
                         const auto& h2 = fin.proj[2].hdr;
                         const bool plain_b16 = (h1.state_bits != 18u && h2.state_bits != 18u &&
@@ -4524,14 +4526,8 @@ struct NemoChonkModel::Impl {
                 std::vector<uint8_t>().swap(xf_moe_host_[li]);
                 std::vector<uint16_t>().swap(xf_moe_h_suh_[li]);
                 std::vector<uint16_t>().swap(xf_moe_h_svh_[li]);
-                const int tag = xf_moe_layer_tags_[li];
-                if (tag >= 0 && tag < (int)blocks.size() && blocks[(size_t)tag].spec.moe_idx >= 0) {
-                    blocks[(size_t)tag].moe.resident = true;
-                    blocks[(size_t)tag].moe.local_E = E_loc;
-                } else if (tag < 0 && mtp.loaded) {
-                    mtp.moe.resident = true;
-                    mtp.moe.local_E = E_loc;
-                }
+                stage_moe.resident = true;
+                stage_moe.local_E = E_loc;
                 ++resident_layers;
             } catch (...) {
                 if (resident) { try { rt->free_device(resident, host.size()); } catch (...) {} }
@@ -4691,7 +4687,7 @@ struct NemoChonkModel::Impl {
             rt->d2h(xf_moe_h_ids_, s_moe_ids, (size_t)P * sizeof(int32_t));
             rt->sync();
         }
-        const XeFitqV4RowScratch sc{xf_h16_, xf_a8_, xf_sx_, xf_strip_, xf_strip_bytes_};
+        const XeFitqV4RowScratch sc{xf_h16_, xf_a8_, xf_sx_, xf_strip_, xf_strip_bytes_, 256, 0, xf_sx_bytes_};
         const XeFitqV4EnvFlags env = xefitq_state_ ? xefitq_state_->env : XeFitqV4EnvFlags{};
         const uint32_t suh_stride = (uint32_t)(L + I);
         const uint32_t svh_stride = (uint32_t)(I + L);
@@ -8560,16 +8556,6 @@ NemoChonkValidateReport NemoChonkModel::validate(const std::string& model_dir) {
     if (is_xf) {
         if (cfg.exl3_mul1) throw std::runtime_error("NemoChonk: checkpoint cannot mix EXL3 and KroQ");
         cfg.kroq_v1 = true;
-        const auto stage_layers = nc_exl3_stage_moe_layers(cfg, 0, cfg.num_blocks(), cfg.has_mtp);
-        std::vector<std::string> moe_prefixes;
-        for (const auto& sl : stage_layers) {
-            if (nc_xefitq_has_linear(st, nc_exl3_expert_base(sl.hf_prefix, 0) + "w1")) {
-                moe_prefixes.push_back(sl.hf_prefix);
-            }
-        }
-        if (!moe_prefixes.empty()) {
-            (void)nc_xefitq_expert_layouts(st, cfg, moe_prefixes);
-        }
     }
     if (cfg.exl3_mul1 && !is_xf) nc_exl3_attach_dense(st, cfg);
     std::vector<NemoChonkTensorInfo> infos;
@@ -8579,6 +8565,10 @@ NemoChonkValidateReport NemoChonkModel::validate(const std::string& model_dir) {
     }
     NemoChonkValidateReport rep;
     rep.schema = nemochonk_validate_schema(cfg, infos);
+    if (is_xf) {
+        const auto stage = nc_kroq_stage_moe_layers(cfg, 0, cfg.num_blocks(), rep.schema.has_mtp);
+        (void)nc_xefitq_expert_layouts(st, cfg, stage.prefixes);
+    }
     char buf[256];
     std::snprintf(buf, sizeof(buf),
                   "nemochonk dim=%d blocks=%d (gdp=%d dsa=%d moe=%d dense=%d) E=%d topk=%d text=%.2fGiB mtp=%.2fGiB",
@@ -8704,58 +8694,21 @@ void NemoChonkModel::Impl::x3_load_kernels() {
 
 // All local experts in VRAM, one slab per layer, addressed through slot_map_dev like resident MXFP4 experts.
 // Double-buffered planar staging overlaps CPU packing of batch N+1 with 6 bulk H2D transfers of batch N.
-// Disk cache for repacked EXL3 expert weights. Saves the repacked record to
-// ~/.cache/xe-serve/exl3-packed/{key}_{bits1}_{bits2}.bin so the trellis re-encode
-// runs only once per expert across server restarts.
-// The canonical file layout is the padded host-slot layout (4 KiB-aligned pieces with +8 KiB
-// headroom each), exactly what the tier's zero-copy O_DIRECT / BCS path expects. The resident
-// loader converts to/from its tightly packed slab records through the same geometry.
-struct Exl3PackCacheGeom {
-    size_t off[4] = {0, 0, 0, 0};
-    size_t bytes[4] = {0, 0, 0, 0};
-    size_t slot_bytes = 0;
-};
-
-static inline Exl3PackCacheGeom exl3_pack_cache_geom(size_t w1, size_t w1s, size_t w2, size_t w2s) {
-    auto pad4k = [](size_t n) -> size_t { return (n + 4095ULL) & ~4095ULL; };
-    Exl3PackCacheGeom g;
-    g.bytes[0] = w1; g.bytes[1] = w1s; g.bytes[2] = w2; g.bytes[3] = w2s;
-    const size_t c0 = pad4k(w1 + 8192ULL), c1 = pad4k(w1s + 8192ULL);
-    const size_t c2 = pad4k(w2 + 8192ULL), c3 = pad4k(w2s + 8192ULL);
-    g.off[0] = 0;
-    g.off[1] = g.off[0] + c0;
-    g.off[2] = g.off[1] + c1;
-    g.off[3] = g.off[2] + c2;
-    g.slot_bytes = g.off[3] + c3;
-    return g;
-}
-
-static inline std::string exl3_pack_cache_dir() {
-    std::string dir = xe2::autoprofile::expand_tilde("~/.cache/xe-serve/exl3-packed");
-    if (dir.empty()) dir = ".cache/xe-serve/exl3-packed";
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    return dir;
-}
-
-static inline std::string exl3_pack_cache_path(const std::string& dir, uint64_t key, int bits1, int bits2) {
-    return dir + "/" + std::to_string(key) + "_" + std::to_string(bits1) + "_" + std::to_string(bits2) + ".bin";
-}
-
-static inline bool exl3_pack_cache_load(const std::string& dir, uint64_t key, int bits1, int bits2,
-                                        uint8_t* slot, size_t slot_bytes) {
-    std::ifstream f(exl3_pack_cache_path(dir, key, bits1, bits2), std::ios::binary | std::ios::ate);
-    if (!f) return false;
-    if (f.tellg() != static_cast<std::streamoff>(slot_bytes)) return false;  // legacy/partial layout -> repack
-    f.seekg(0);
-    f.read(reinterpret_cast<char*>(slot), static_cast<std::streamsize>(slot_bytes));
-    return f.gcount() == static_cast<std::streamsize>(slot_bytes);
-}
-
-static inline void exl3_pack_cache_save(const std::string& dir, uint64_t key, int bits1, int bits2,
-                                        const uint8_t* slot, size_t slot_bytes) {
-    std::ofstream f(exl3_pack_cache_path(dir, key, bits1, bits2), std::ios::binary | std::ios::trunc);
-    f.write(reinterpret_cast<const char*>(slot), static_cast<std::streamsize>(slot_bytes));
+static inline Exl3PackCacheLoc nc_exl3_open_pack_cache(const std::string& model_dir) {
+    const Exl3PackCacheLoc loc = exl3_pack_cache_resolve(model_dir);
+    if (loc.purged_legacy_bytes > 0) {
+        std::printf("[nemochonk] EXL3 pack cache: removed %.2f GiB of legacy flat records from %s\n",
+                    loc.purged_legacy_bytes / 1073741824.0, exl3_pack_cache_legacy_dir().c_str());
+        std::fflush(stdout);
+    }
+    if (loc.persist) {
+        std::printf("[nemochonk] EXL3 pack cache: %s (disk, cap %lld GiB)\n", loc.dir.c_str(),
+                    env_int("XE_NC_EXL3_PACK_CACHE_GB", 64, 0, 4096));
+    } else {
+        std::printf("[nemochonk] EXL3 pack cache: persistence off (no disk directory; tmpfs/ramfs refused)\n");
+    }
+    std::fflush(stdout);
+    return loc;
 }
 
 void NemoChonkModel::Impl::x3_load_experts_resident(SafetensorsStore& st, bool with_mtp) {
@@ -8782,7 +8735,8 @@ void NemoChonkModel::Impl::x3_load_experts_resident(SafetensorsStore& st, bool w
     const int n_thr = std::clamp((int)std::thread::hardware_concurrency(), 1, 16);
     // Keep rollback ability for uniform models; native mixed layers never enter the nearest-row search.
     exl3_prewarm_nearest_rows({3, 4});
-    const std::string pack_cache_dir = exl3_pack_cache_dir();
+    const Exl3PackCacheLoc pack_cache = nc_exl3_open_pack_cache(model_dir);
+    const std::string pack_cache_dir = pack_cache.dir;
     std::atomic<int> packed_count{0};
     const auto stage_layers = nc_exl3_stage_moe_layers(cfg, bb, be, with_mtp);
     const int total_experts = (int)stage_layers.size() * n;
@@ -8973,7 +8927,8 @@ void NemoChonkModel::Impl::x3_load_experts(SafetensorsStore& st, bool with_mtp) 
         for (auto& x : th) x.join();
         if (err) std::rethrow_exception(err);
     };
-    const std::string pack_cache_dir = exl3_pack_cache_dir();
+    const Exl3PackCacheLoc pack_cache = nc_exl3_open_pack_cache(model_dir);
+    const std::string pack_cache_dir = pack_cache.dir;
     int tot_vram = 0, tot_ram = 0, tot_cold = 0;
     bool all_vram_all = true;
     for (auto& kv : groups) {
@@ -9058,6 +9013,10 @@ void NemoChonkModel::Impl::x3_load_experts(SafetensorsStore& st, bool with_mtp) 
             tier.host_lru.push_back(key);
             tier.host_map[key] = {hs[(size_t)k], std::prev(tier.host_lru.end())};
         }
+        if (n_cold > 0 && pack_cache_dir.empty()) {
+            throw std::runtime_error(
+                "NemoChonk EXL3: NVMe expert overflow needs a disk pack cache; set XE_NC_EXL3_PACK_CACHE_DIR to a non-tmpfs directory");
+        }
         if (n_cold > 0) {
             // Ensure every cold expert has a canonical padded repacked record on disk before streaming it.
             parallel(n_cold, [&](int k) {
@@ -9100,6 +9059,7 @@ void NemoChonkModel::Impl::x3_load_experts(SafetensorsStore& st, bool with_mtp) 
 
 void NemoChonkModel::Impl::init(const std::string& model_dir) {
     auto& d = *this;
+    d.model_dir = model_dir;
     L0Runtime& rt = *d.rt;
     const auto& cfg = d.cfg;
     const auto& opt = d.opt;
@@ -9637,23 +9597,12 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     const size_t I = (size_t)cfg.expert_hidden_dim;
     const size_t L = (size_t)cfg.expert_latent_dim;
     if (d.xefitq) {
-        const auto stage_layers = nc_exl3_stage_moe_layers(cfg, d.bb, d.be, load_mtp);
-        std::vector<std::string> moe_prefixes;
-        for (const auto& sl : stage_layers) {
-            if (nc_xefitq_has_linear(st, nc_exl3_expert_base(sl.hf_prefix, 0) + "w1")) {
-                moe_prefixes.push_back(sl.hf_prefix);
-            }
-        }
-        if (!moe_prefixes.empty()) {
-            d.xf_moe_slabs_ = nc_xefitq_expert_layouts(st, cfg, moe_prefixes);
+        auto stage = nc_kroq_stage_moe_layers(cfg, d.bb, d.be, load_mtp);
+        if (!stage.prefixes.empty()) {
+            d.xf_moe_slabs_ = nc_xefitq_expert_layouts(st, cfg, stage.prefixes);
             d.xf_moe_meta_.resize(d.xf_moe_slabs_.size());
-            d.xf_moe_prefixes_ = moe_prefixes;
-            d.xf_moe_layer_tags_.clear();
-            for (const auto& sl : stage_layers) {
-                if (nc_xefitq_has_linear(st, nc_exl3_expert_base(sl.hf_prefix, 0) + "w1")) {
-                    d.xf_moe_layer_tags_.push_back(sl.layer_tag);
-                }
-            }
+            d.xf_moe_prefixes_ = std::move(stage.prefixes);
+            d.xf_moe_layer_tags_ = std::move(stage.tags);
             if (d.xf_moe_layer_tags_.size() != d.xf_moe_slabs_.size()) {
                 throw std::runtime_error("Fail-closed: NemoChonk KroQ MoE layer tag/layout count mismatch");
             }

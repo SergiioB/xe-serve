@@ -1795,10 +1795,11 @@ kernel void mg_gqa_splitkv_s1_bf16_d128(
             const global uint4* qptr = (const global uint4*)(Q + ((size_t)m * (size_t)H_q + (size_t)hq) * 128ULL);
             qv = mg_unpack_bf16_8(qptr[lane]) * attn_scale;
         }
+        const int ring_step16 = (ring_cap > 0) ? (16 % ring_cap) : 16;
+        int t_ld = sp_start + sg;
+        int sl = (ring_cap > 0) ? (t_ld % ring_cap) : t_ld;
         for (int t0 = sp_start; t0 < sp_end; t0 += 16) {
-            const int t_ld = t0 + sg;
             if (t_ld < sp_end) {
-                const int sl = (ring_cap > 0) ? (t_ld % ring_cap) : t_ld;
                 const size_t off = ((size_t)sl * (size_t)H_kv + (size_t)hkv) * 128ULL;
                 sm_k[sg][lane] = ((const global uint4*)(K_cache + off))[lane];
                 sm_v[sg][lane] = ((const global uint4*)(V_cache + off))[lane];
@@ -1830,6 +1831,9 @@ kernel void mg_gqa_splitkv_s1_bf16_d128(
                 }
             }
             barrier(CLK_LOCAL_MEM_FENCE);
+            t_ld += 16;
+            sl += ring_step16;
+            if (ring_cap > 0 && sl >= ring_cap) sl -= ring_cap;
         }
     }
 
@@ -2419,12 +2423,24 @@ kernel void mg_bf16_gemv_f32(
     const int k_vec = K & ~127;
 
     if (M == 1) {
-        float acc = 0.0f;
-        for (int k = lane * 8; k < k_vec; k += 128) {
-            const float8 wv = mg_unpack_bf16_8(*(const global uint4*)(wrow + k));
-            const float8 av = mg_unpack_bf16_8(*(const global uint4*)(x + k));
-            acc += mg_dot_f8_f8(av, wv);
+        const global uint4* wv4 = (const global uint4*)wrow;
+        const global uint4* xv4 = (const global uint4*)x;
+        const int chunks = k_vec >> 3;
+        float acc0 = 0.0f, acc1 = 0.0f;
+        int c = lane;
+        __attribute__((opencl_unroll_hint(1)))
+        for (; c + 16 < chunks; c += 32) {
+            const uint4 wp0 = wv4[c];
+            const uint4 wp1 = wv4[c + 16];
+            const uint4 xp0 = xv4[c];
+            const uint4 xp1 = xv4[c + 16];
+            acc0 += mg_dot_f8_f8(mg_unpack_bf16_8(xp0), mg_unpack_bf16_8(wp0));
+            acc1 += mg_dot_f8_f8(mg_unpack_bf16_8(xp1), mg_unpack_bf16_8(wp1));
         }
+        if (c < chunks) {
+            acc0 += mg_dot_f8_f8(mg_unpack_bf16_8(xv4[c]), mg_unpack_bf16_8(wv4[c]));
+        }
+        float acc = acc0 + acc1;
         for (int k = k_vec + lane; k < K; k += 16) {
             acc = fma(mg_bf2f(x[k]), mg_bf2f(wrow[k]), acc);
         }
