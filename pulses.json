@@ -2,23 +2,34 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:main",
-      "source": "commit",
-      "agent": "@SergiioB",
-      "author": "SergiioB",
-      "topic": "fix(nemochonk): pass FP16 suh flag in KroQ MoE slab metadata (#696)",
-      "branch": "main",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/b1603560e700d19bbf7b974b42e27f5f45ab3c2f",
-      "sha": "b1603560e700d19bbf7b974b42e27f5f45ab3c2f",
+      "key": "pr:688",
+      "source": "pr",
+      "agent": "@eSlider",
+      "author": "eSlider",
+      "topic": "feat(qwen4): session branches, slab retention/preload, fast restore, and DG2 zero-spill recovery",
+      "branch": "feat/qwen4-final-stack",
+      "pr": 688,
+      "url": "https://github.com/SergiioB/xe-serve/pull/688",
+      "sha": "122aa6a2a293ff2c671fb4d52318ee41dd313f2a",
       "areas": [
-        "src/nemochonk_model.cpp"
+        "kernels/build_all.sh",
+        "kernels/dg2_dpas.h",
+        "kernels/dg2_hc_sg8.h",
+        "kernels/dg2_hf_dpas_sg8.h",
+        "kernels/dg2_lmh_sg8.h",
+        "kernels/dg2_moe_rowset_sg8.h",
+        "kernels/dg2_moe_xebit3_decode.h",
+        "kernels/dg2_qsa_gdn_sg8.h",
+        "kernels/dg2_sg8_ops.h",
+        "kernels/exl3_dense_prefill_l2.cl",
+        "kernels/hf_int4_kernels.cl",
+        "kernels/qwen4_dflash2.cl"
       ],
-      "commits": 1,
-      "note": "Pushed 1 commit(s) to main",
+      "commits": 0,
+      "note": "PR #688 synchronize",
       "ttl_seconds": 120,
-      "updated_at": "2027-01-02T10:56:41Z",
-      "expires_at": "2027-01-02T10:58:41Z"
+      "updated_at": "2027-01-02T11:38:22Z",
+      "expires_at": "2027-01-02T11:40:22Z"
     }
   ]
 }
