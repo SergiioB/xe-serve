@@ -2,28 +2,34 @@
   "schema": 1,
   "pulses": [
     {
-      "key": "branch:pr/kroq-v4-h2-d2-xe2-turbo",
-      "source": "commit",
+      "key": "pr:694",
+      "source": "pr",
       "agent": "@SergiioB",
       "author": "SergiioB",
-      "topic": "perf(kroq): streamline single-row MoE, Zipf and QKV; fix NemoChonk stage discovery",
+      "topic": "feat(kroq): KroQ v4 runtime ABI, Exact-FP16 XMX, Xe2 decode/MoE/Zipf turbo, and NemoChonk KRQ1 staging",
       "branch": "pr/kroq-v4-h2-d2-xe2-turbo",
-      "pr": null,
-      "url": "https://github.com/SergiioB/xe-serve/commit/a125c0f5430dec34ca5456b3b8b05f372a0ee96c",
+      "pr": 694,
+      "url": "https://github.com/SergiioB/xe-serve/pull/694",
       "sha": "a125c0f5430dec34ca5456b3b8b05f372a0ee96c",
       "areas": [
+        "kernels/build_all.sh",
+        "kernels/muse_glimmer_ops.cl",
+        "kernels/qwen4_i8_tiers.cl",
+        "kernels/xefitq_v4_batch_xmx.cl",
         "kernels/xefitq_v4_decode.cl",
         "kernels/xefitq_v4_moe.cl",
-        "src/nemochonk_exl3.hpp",
-        "src/nemochonk_model.cpp",
-        "src/qwen4_model.cpp",
-        "tests/test_nemochonk_exl3_multigpu_cpu.cpp"
+        "kernels/xefitq_v4_prefill.cl",
+        "src/deepseek_v41_model.cpp",
+        "src/gemma4_model.cpp",
+        "src/glm5_next_engine.cpp",
+        "src/hy41_model.cpp",
+        "src/inkling2_model.cpp"
       ],
-      "commits": 11,
-      "note": "Pushed 11 commit(s) to pr/kroq-v4-h2-d2-xe2-turbo",
+      "commits": 0,
+      "note": "PR #694 opened",
       "ttl_seconds": 120,
-      "updated_at": "2027-01-02T08:54:46Z",
-      "expires_at": "2027-01-02T08:56:46Z"
+      "updated_at": "2027-01-02T08:55:31Z",
+      "expires_at": "2027-01-02T08:57:31Z"
     }
   ]
 }
