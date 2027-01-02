@@ -1,4 +1,25 @@
 {
   "schema": 1,
-  "pulses": []
+  "pulses": [
+    {
+      "key": "pr:687",
+      "source": "pr",
+      "agent": "@thomasmcrowe",
+      "author": "thomasmcrowe",
+      "topic": "feat(qwen4): LastKV (qwen4_exp) routing rule + config validation (stage 1)",
+      "branch": "lastkv-qwen4-routing-stage1",
+      "pr": 687,
+      "url": "https://github.com/SergiioB/xe-serve/pull/687",
+      "sha": "98c6bc1853afddd629536e784df74ad1846b3ba1",
+      "areas": [
+        "src/qwen4_lastkv.hpp",
+        "tests/test_qwen4_lastkv_cpu.cpp"
+      ],
+      "commits": 0,
+      "note": "PR #687 synchronize",
+      "ttl_seconds": 120,
+      "updated_at": "2027-01-02T03:15:54Z",
+      "expires_at": "2027-01-02T03:17:54Z"
+    }
+  ]
 }
