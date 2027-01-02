@@ -4,6 +4,7 @@
 #include "qwen4_model.hpp"
 #include "xe_host_cache.hpp"
 #include "env_num.hpp"
+#include "qwen4_kv_stage_cpu.hpp"
 #include "qwen4_kv_block_table.hpp"
 #include "host_util.hpp"
 #include "host_pin_budget.hpp"
@@ -98,6 +99,9 @@ struct Q4ZcKvState {
     ze_kernel_handle_t k_attn_s1_i8 = nullptr;
     ze_kernel_handle_t k_sparse_s1_i8 = nullptr;
     ze_kernel_handle_t k_xmx_pre_i8 = nullptr;
+    ze_kernel_handle_t k_kv_scatter = nullptr;
+    ze_kernel_handle_t k_kv_resolve = nullptr;
+    ze_kernel_handle_t k_kv_gather = nullptr;
 
     explicit Q4ZcKvState(L0Runtime& r) : backend(r) {}
     ~Q4ZcKvState() {
@@ -171,13 +175,13 @@ struct Q4ZcKvState {
         backend.rt.sync();
         return n_stage;
     }
-    void restore_layer_tbl(int ql, int slot_id) {
+    void restore_layer_tbl(int ql, int slot_id, bool sync = true) {
         if (!pool) return;
         const size_t row_bytes = static_cast<size_t>(max_blocks) * sizeof(uint64_t);
         uint64_t* h_row = h_tbl + (static_cast<size_t>(ql) * static_cast<size_t>(max_slots) + static_cast<size_t>(slot_id)) * static_cast<size_t>(max_blocks);
         pool->fill_slot_layer_ptrs(ql, slot_id, h_row, max_blocks);
         backend.rt.h2d(slot_tbl_dev(ql, slot_id), h_row, row_bytes);
-        backend.rt.sync();
+        if (sync) backend.rt.sync();
     }
     static std::array<uint64_t, 4> pack_sids(const int* sids, int M) noexcept {
         std::array<uint64_t, 4> out{0u, 0u, 0u, 0u};
@@ -3557,6 +3561,12 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
     }
     profile_enabled_ = env_flag_on("XE_SERVE_PROFILE");
     if (profile_enabled_) use_graph_replay_ = false;
+    kv_resident_stage_ = env_switch("XE_KV_RESIDENT_STAGE", true);
+    kv_resident_sparse_ = env_switch("XE_KV_RESIDENT_SPARSE", true);
+    if (kv_host_stream_ && tp_rank_ == 0 && layer_begin_ == 0) {
+        std::fprintf(stderr, "[KV-Stage] resident staging %s (XE_KV_RESIDENT_STAGE)\n",
+                     kv_resident_stage_ ? "enabled" : "disabled");
+    }
     reset_state();
 }
 
@@ -6269,6 +6279,12 @@ Qwen4Engine::~Qwen4Engine() {
         std::fprintf(stderr, "%s\n", moe_cache_summary().c_str());
     }
     if (moe_hot_) moe_hot_save("shutdown");
+    try {
+        if (!l0_.dma_fault_poisoned_) {
+            kv_resident_release_stage();
+            kv_resident_clear_cache();
+        }
+    } catch (...) {}
 }
 
 void Qwen4Engine::load_kernels(const std::string& kdir) {
@@ -8845,12 +8861,16 @@ void Qwen4Engine::alloc_scratch_and_kv() {
         zc->k_attn_s1_i8      = l0_.get_kernel(zc->mod, "qwen4_pg_attn_gqa_i8_d256_s1");
         zc->k_sparse_s1_i8    = l0_.get_kernel(zc->mod, "qwen4_pg_qsa_sparse_s1_i8");
         zc->k_xmx_pre_i8      = l0_.get_kernel(zc->mod, "qwen4_pg_qsa_xmx_prefill_v2_i8");
+        zc->k_kv_scatter      = l0_.get_kernel(zc->mod, "qwen4_pg_kv_scatter_slices");
+        zc->k_kv_resolve      = l0_.get_kernel(zc->mod, "qwen4_pg_kv_sparse_resolve");
+        zc->k_kv_gather       = l0_.get_kernel(zc->mod, "qwen4_pg_kv_gather_slices");
         const ze_kernel_indirect_access_flags_t ind_flags = want_kv_stream
             ? (ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE | ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST)
             : ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE;
         for (ze_kernel_handle_t k : {zc->k_qkv_rope_i8, zc->k_qkv_mrope_i8, zc->k_idx_pool_groups, zc->k_idx_pool_m1,
                                      zc->k_idx_score_f32, zc->k_idx_score_xmx, zc->k_attn_s1_i8,
-                                     zc->k_sparse_s1_i8, zc->k_xmx_pre_i8}) {
+                                     zc->k_sparse_s1_i8, zc->k_xmx_pre_i8, zc->k_kv_scatter,
+                                     zc->k_kv_resolve, zc->k_kv_gather}) {
             if (!k) continue;
             ze_check(zeKernelSetIndirectAccess(k, ind_flags),
                      "zeKernelSetIndirectAccess(zc)");
@@ -9057,6 +9077,17 @@ Qwen4Engine::MoeMetrics Qwen4Engine::moe_metrics_snapshot() const noexcept {
 }
 
 void Qwen4Engine::reset_state() {
+    // The CLOCK decode cache is shared. Clearing it when one concurrent slot finishes
+    // frees the buffer while the other slots are still decoding past the resident window.
+    bool other_slot_live = false;
+    if (kv_host_stream_ && zc_ && zc_->pool) {
+        for (int s = 0; s < (int)slots_.size(); ++s) {
+            if (s == active_slot_) continue;
+            if (zc_->pool->slot_num_blocks(s) > 0) { other_slot_live = true; break; }
+        }
+    }
+    if (other_slot_live) kv_resident_invalidate_cache();
+    else kv_resident_clear_cache();
     invalidate_prefill_prefetch();
     if (slice_in_flight_ && slice_slot_ == active_slot_) abort_prefill_layer_slice();
     flush_async_prefix_entry();
@@ -9549,6 +9580,7 @@ void Qwen4Engine::zc_prepare_slot_write(int slot_id, int start_pos, int end_pos)
 }
 
 bool Qwen4Engine::zc_try_restore_prefix(const Q4PrefixEntry& entry) {
+    kv_resident_clear_cache();
     if (!kv_zc_enabled_ || !zc_ || !zc_->pool || entry.ranks.size() != 1) return false;
     const auto& snap = entry.ranks[0];
     if (snap.len <= 0 || snap.len > max_seq_ || (int)entry.tokens.size() != snap.len) return false;
@@ -12901,6 +12933,10 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                        m_idx, cfg_.rms_norm_eps);
         }
         if (cache_only) return;
+        const bool kv_stage_prefill = kv_resident_stage_ && kv_host_stream_ &&
+                                      (M > step_decode_rows_ || (!use_sparse && M <= step_decode_rows_));
+        bool kv_stage_here = false;
+        if (kv_stage_prefill) kv_stage_here = kv_resident_stage_layer(ql);
         const int m_dense = chunk.m_dense;
         const int sparse_q_off = m_dense;
         const int sparse_m = M - sparse_q_off;
@@ -12969,6 +13005,9 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                 }
                 launch_qsa_topk512(d_idx_scores_, pos_tile, sel_tile, qm, score_stride);
             }
+            if (kv_resident_stage_ && kv_host_stream_ && M <= step_decode_rows_ && kv_stage_ql_ < 0) {
+                kv_resident_resolve_selected(ql, M);
+            }
             if (M > step_decode_rows_) {
                 const uint32_t n_tiles = (uint32_t)((sparse_m + 7) / 8);
                 auto* idx_sel_sparse = static_cast<int*>(d_idx_sel_) + (size_t)sparse_q_off * cfg_.idx_sel_groups();
@@ -12995,6 +13034,8 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             }
         }
         launch_qsa_output(lw, out, M, Hq * D, true, exact_m1);
+        if (!kv_stage_hold_ && kv_stage_ql_ == ql) kv_resident_restore_attn_tbl();
+        (void)kv_stage_here;
         return;
     }
     launch_linear(lw.qkv_gate_proj, x, d_qkv_gate_, M, x_prerot, exact_m1);
@@ -18095,6 +18136,739 @@ void Qwen4Engine::moe_cache_prefill_exl3(const Q4LayerWeights& lw, void* x, int 
     const auto t3 = clk::now();
     moe_stats_.route_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
     moe_stats_.stage_ms += std::chrono::duration<double, std::milli>(t3 - t1).count();
+}
+
+uint64_t Qwen4Engine::kv_resident_free_bytes() const {
+    if (l0_.total_vram_bytes_ == 0) return 0;
+    const uint64_t used = l0_.alloc_device_bytes_.load(std::memory_order_relaxed);
+    const uint64_t reserve = vram_reserve_bytes();
+    const uint64_t margin = 256ULL << 20;
+    const uint64_t keep = reserve + margin;
+    if (l0_.total_vram_bytes_ <= used + keep) return 0;
+    return l0_.total_vram_bytes_ - used - keep;
+}
+
+void Qwen4Engine::kv_resident_release_stage() {
+    if (kv_stage_ql_ >= 0) kv_resident_restore_attn_tbl();
+    if (d_kv_stage_) {
+        l0_.free_device(d_kv_stage_, d_kv_stage_bytes_);
+        d_kv_stage_ = nullptr;
+        d_kv_stage_bytes_ = 0;
+    }
+}
+
+void Qwen4Engine::kv_resident_release_sparse() {
+    if (d_kv_sparse_stage_) {
+        l0_.free_device(d_kv_sparse_stage_, kv_sparse_stage_bytes_);
+        d_kv_sparse_stage_ = nullptr;
+    }
+    if (h_kv_sparse_stage_) {
+        l0_.free_host(h_kv_sparse_stage_);
+        h_kv_sparse_stage_ = nullptr;
+    }
+    kv_sparse_stage_bytes_ = 0;
+    auto free_desc = [&](auto*& h, auto*& d) {
+        if (d) { l0_.free_device(d, (size_t)kv_sparse_desc_cap_ * sizeof(*d)); d = nullptr; }
+        if (h) { l0_.free_host(h); h = nullptr; }
+    };
+    free_desc(h_kv_sparse_dst_, d_kv_sparse_dst_);
+    free_desc(h_kv_sparse_tok0_, d_kv_sparse_tok0_);
+    free_desc(h_kv_sparse_ntok_, d_kv_sparse_ntok_);
+    free_desc(h_kv_sparse_off_, d_kv_sparse_off_);
+    kv_sparse_desc_cap_ = 0;
+}
+
+void Qwen4Engine::kv_resident_invalidate_cache() {
+    kv_resident_restore_attn_tbl();
+    kv_resident_wait_tbl();
+    for (auto& e : kv_res_meta_) e = KvResCacheSlot{};
+    kv_res_hand_ = 0;
+    if (d_kv_gpu_used_ && kv_gpu_slots_ > 0) {
+        l0_.memset_zero(d_kv_gpu_used_, (size_t)kv_gpu_slots_ * sizeof(uint8_t));
+        l0_.memset_zero(d_kv_gpu_ref_, (size_t)kv_gpu_slots_ * sizeof(uint8_t));
+        l0_.memset_zero(d_kv_gpu_groups_, (size_t)kv_gpu_slots_ * 4 * sizeof(uint64_t));
+        if (d_kv_gpu_map_ && kv_gpu_qsa_ > 0 && kv_gpu_map_stride_ > 0) {
+            std::vector<int> map_init((size_t)kv_gpu_qsa_ * (size_t)kv_gpu_map_stride_, -1);
+            l0_.h2d(d_kv_gpu_map_, map_init.data(), map_init.size() * sizeof(int));
+            l0_.sync();
+        }
+        if (d_kv_gpu_hand_) {
+            l0_.memset_zero(d_kv_gpu_hand_, sizeof(int));
+        }
+        l0_.sync();
+    }
+}
+
+void Qwen4Engine::kv_resident_clear_cache() {
+    kv_resident_restore_attn_tbl();
+    kv_resident_release_sparse();
+    kv_resident_release_gpu();
+    kv_res_meta_.clear();
+    kv_res_hand_ = 0;
+    if (d_kv_res_cache_) {
+        l0_.free_device(d_kv_res_cache_, (size_t)kv_res_slots_ * kv_res_slot_bytes_);
+        d_kv_res_cache_ = nullptr;
+    }
+    kv_res_slots_ = 0;
+    kv_res_slot_bytes_ = 0;
+}
+
+void Qwen4Engine::kv_resident_wait_tbl() {
+    if (!kv_tbl_restore_pending_) return;
+    l0_.sync();
+    kv_tbl_restore_pending_ = false;
+}
+
+void Qwen4Engine::kv_resident_restore_attn_tbl() {
+    if (kv_stage_ql_ < 0 || !zc_) {
+        kv_stage_ql_ = -1;
+        return;
+    }
+    const bool async_sparse = kv_resident_sparse_ && zc_->k_kv_gather;
+    if (!async_sparse) {
+        kv_resident_wait_tbl();
+        l0_.sync();
+    }
+    zc_->restore_layer_tbl(kv_stage_ql_, active_slot_, !async_sparse);
+    kv_tbl_restore_pending_ = async_sparse;
+    kv_stage_ql_ = -1;
+}
+
+bool Qwen4Engine::kv_resident_stage_layer(int ql) {
+    kv_resident_wait_tbl();
+    if (!kv_resident_stage_ || !kv_host_stream_ || !zc_ || !zc_->pool || ql < 0) return false;
+    if (kv_stage_hold_ && kv_stage_ql_ == ql) return true;
+    if (kv_stage_ql_ >= 0 && kv_stage_ql_ != ql) kv_resident_restore_attn_tbl();
+    const size_t n_cold = zc_->pool->count_slot_host_blocks(active_slot_);
+    if (n_cold == 0) return false;
+    const size_t need = n_cold * zc_->geom.pool_off();
+    if (need == 0) return false;
+    if (need > kv_resident_free_bytes() && !(d_kv_stage_ && d_kv_stage_bytes_ >= need)) {
+        if (!kv_stage_fallback_logged_) {
+            std::fprintf(stderr, "[KV-Stage] fallback: layer staging needs %.1f MiB, free %.1f MiB; attention reads Host RAM\n",
+                         (double)need / 1048576.0, (double)kv_resident_free_bytes() / 1048576.0);
+            kv_stage_fallback_logged_ = true;
+        }
+        return false;
+    }
+    try {
+        if (!d_kv_stage_ || d_kv_stage_bytes_ < need) {
+            if (d_kv_stage_) {
+                l0_.free_device(d_kv_stage_, d_kv_stage_bytes_);
+                d_kv_stage_ = nullptr;
+                d_kv_stage_bytes_ = 0;
+            }
+            d_kv_stage_ = l0_.alloc_device(need, 64);
+            d_kv_stage_bytes_ = need;
+        }
+    } catch (const std::exception& ex) {
+        if (!kv_stage_fallback_logged_) {
+            std::fprintf(stderr, "[KV-Stage] fallback: staging alloc failed (%s); attention reads Host RAM\n", ex.what());
+            kv_stage_fallback_logged_ = true;
+        }
+        d_kv_stage_ = nullptr;
+        d_kv_stage_bytes_ = 0;
+        return false;
+    }
+    const size_t staged = zc_->stage_layer_cold_to_vram(ql, active_slot_, d_kv_stage_, d_kv_stage_bytes_);
+    if (staged == 0) return false;
+    kv_stage_ql_ = ql;
+    if (!kv_stage_logged_) {
+        std::fprintf(stderr, "[KV-Stage] prefill staging ON (cold blocks copied into VRAM, experts stay resident)\n");
+        kv_stage_logged_ = true;
+    }
+    return true;
+}
+
+void Qwen4Engine::kv_resident_resolve_selected(int ql, int M) {
+    if (!kv_resident_stage_ || !kv_host_stream_ || !zc_ || !zc_->pool || ql < 0 || M <= 0) return;
+    if (kv_stage_ql_ >= 0) kv_resident_restore_attn_tbl();
+    else if (!(kv_resident_sparse_ && zc_->k_kv_gather)) kv_resident_wait_tbl();
+    const size_t n_host = zc_->pool->count_slot_host_blocks(active_slot_);
+    if (n_host == 0) return;
+
+    if (kv_resident_sparse_ && zc_->k_kv_scatter && zc_->k_kv_resolve) {
+        const size_t slot_bytes_gpu = zc_->geom.pool_off();
+        if (kv_res_slots_ <= 0 && !kv_res_cache_failed_) {
+            kv_resident_release_stage();
+            const uint64_t free_b = kv_resident_free_bytes();
+            int slots = slot_bytes_gpu ? (int)(free_b / slot_bytes_gpu) : 0;
+            const int floor_slots = 8;
+            if (slots < floor_slots) {
+                kv_res_cache_failed_ = true;
+                if (!kv_stage_fallback_logged_) {
+                    std::fprintf(stderr, "[KV-Stage] decode cache fallback: need %d slots (%.1f MiB), free %.1f MiB; attention reads Host RAM\n",
+                                 floor_slots, (double)floor_slots * (double)slot_bytes_gpu / 1048576.0, (double)free_b / 1048576.0);
+                    kv_stage_fallback_logged_ = true;
+                }
+                return;
+            }
+            const int cap = std::max(floor_slots, (int)((free_b / 2) / slot_bytes_gpu));
+            slots = std::min(slots, cap);
+            try {
+                d_kv_res_cache_ = l0_.alloc_device((size_t)slots * slot_bytes_gpu, 64);
+            } catch (const std::exception& ex) {
+                kv_res_cache_failed_ = true;
+                std::fprintf(stderr, "[KV-Stage] decode cache alloc failed (%s); attention reads Host RAM\n", ex.what());
+                return;
+            }
+            kv_res_slots_ = slots;
+            kv_res_slot_bytes_ = slot_bytes_gpu;
+            kv_res_meta_.assign((size_t)slots, KvResCacheSlot{});
+            kv_res_hand_ = 0;
+            std::fprintf(stderr, "[KV-Stage] decode CLOCK cache ON (%d slots, %.1f MiB)\n",
+                         slots, (double)slots * (double)slot_bytes_gpu / 1048576.0);
+        }
+        // GPU CLOCK resolve keys the shared map by (layer, block) only. A second live slot can
+        // leave that map pointing at the other request's cached slice after interleaved prefill.
+        // The host sparse copy rebuilds the table from this slot's own blocks.
+        bool other_slot_live = false;
+        for (int s = 0; s < (int)slots_.size(); ++s) {
+            if (s != active_slot_ && zc_->pool->slot_num_blocks(s) > 0) { other_slot_live = true; break; }
+        }
+        if (!other_slot_live && kv_res_slots_ > 0 && d_kv_res_cache_ && kv_resident_sparse_gpu(ql, M)) return;
+    }
+
+    const int sel_n = cfg_.idx_sel_groups();
+    const int ratio = cfg_.indexer_compress_ratio;
+    std::vector<int> sel((size_t)M * (size_t)sel_n);
+    l0_.d2h(sel.data(), d_idx_sel_, sel.size() * sizeof(int));
+    std::vector<int> pos((size_t)M);
+    l0_.d2h(pos.data(), d_positions_, (size_t)M * sizeof(int));
+    l0_.sync();
+
+    const size_t slot_len = zc_->pool->slot_num_blocks(active_slot_);
+    std::vector<char> want(slot_len, 0);
+    int n_want = 0;
+    auto mark_tok = [&](int tok) {
+        if (tok < 0) return;
+        const size_t b = (size_t)tok >> Q4KvBlockGeom::kBlockShift;
+        if (b >= slot_len || want[b]) return;
+        const int32_t pid = zc_->pool->slot_phys_id(active_slot_, b);
+        if (!zc_->pool->is_host_block(pid)) return;
+        want[b] = 1;
+        ++n_want;
+    };
+    for (int m = 0; m < M; ++m) {
+        mark_tok(pos[(size_t)m]);
+        const int* row = sel.data() + (size_t)m * (size_t)sel_n;
+        for (int i = 0; i < sel_n; ++i) {
+            const int g = row[i];
+            if (g < 0) continue;
+            mark_tok(g * ratio);
+        }
+    }
+    if (n_want == 0) return;
+
+    const size_t slot_bytes = zc_->geom.pool_off();
+    if (kv_res_slots_ <= 0 && !kv_res_cache_failed_) {
+        // Leave the temporary prefill stage behind; decode wants a persistent cache.
+        kv_resident_release_stage();
+        const uint64_t free_b = kv_resident_free_bytes();
+        int slots = slot_bytes ? (int)(free_b / slot_bytes) : 0;
+        // One QSA selection is 2048 tokens. Keep at least that many 1024-token blocks when VRAM allows,
+        // and never fewer than the blocks this step actually missed if they fit.
+        const int floor_slots = std::max(8, n_want);
+        if (slots < floor_slots) {
+            kv_res_cache_failed_ = true;
+            if (!kv_stage_fallback_logged_) {
+                std::fprintf(stderr, "[KV-Stage] decode cache fallback: need %d slots (%.1f MiB), free %.1f MiB; attention reads Host RAM\n",
+                             floor_slots, (double)floor_slots * (double)slot_bytes / 1048576.0, (double)free_b / 1048576.0);
+                kv_stage_fallback_logged_ = true;
+            }
+            return;
+        }
+        // Cap the cache so a later request still has room to stage a prefill layer.
+        const int cap = std::max(floor_slots, (int)((free_b / 2) / slot_bytes));
+        slots = std::min(slots, cap);
+        try {
+            d_kv_res_cache_ = l0_.alloc_device((size_t)slots * slot_bytes, 64);
+        } catch (const std::exception& ex) {
+            kv_res_cache_failed_ = true;
+            std::fprintf(stderr, "[KV-Stage] decode cache alloc failed (%s); attention reads Host RAM\n", ex.what());
+            return;
+        }
+        kv_res_slots_ = slots;
+        kv_res_slot_bytes_ = slot_bytes;
+        kv_res_meta_.assign((size_t)slots, KvResCacheSlot{});
+        kv_res_hand_ = 0;
+        std::fprintf(stderr, "[KV-Stage] decode CLOCK cache ON (%d slots, %.1f MiB)\n",
+                     slots, (double)slots * (double)slot_bytes / 1048576.0);
+    }
+    if (kv_res_slots_ <= 0 || !d_kv_res_cache_) return;
+    if (n_want > kv_res_slots_) {
+        if (!kv_stage_fallback_logged_) {
+            std::fprintf(stderr, "[KV-Stage] decode fallback: selection needs %d cold blocks, cache holds %d; attention reads Host RAM\n",
+                         n_want, kv_res_slots_);
+            kv_stage_fallback_logged_ = true;
+        }
+        return;
+    }
+
+    if (kv_resident_sparse_ && zc_->k_kv_scatter) {
+        kv_resident_sparse_copy(ql, M, sel.data(), pos.data(), sel_n, ratio);
+        return;
+    }
+
+    const size_t row_bytes = (size_t)zc_->max_blocks * sizeof(uint64_t);
+    uint64_t* h_row = zc_->h_tbl + ((size_t)ql * (size_t)zc_->max_slots + (size_t)active_slot_) * (size_t)zc_->max_blocks;
+    zc_->pool->fill_slot_layer_ptrs(ql, active_slot_, h_row, zc_->max_blocks);
+
+    auto slot_ptr = [&](int s) -> uint8_t* {
+        return static_cast<uint8_t*>(d_kv_res_cache_) + (size_t)s * kv_res_slot_bytes_;
+    };
+    auto find_hit = [&](int blk) -> int {
+        for (int s = 0; s < kv_res_slots_; ++s) {
+            const KvResCacheSlot& e = kv_res_meta_[(size_t)s];
+            if (e.used && e.ql == ql && e.blk == blk) return s;
+        }
+        return -1;
+    };
+    auto pick_victim = [&]() -> int {
+        return q4_kv_clock_pick(kv_res_meta_.data(), kv_res_slots_, kv_res_hand_);
+    };
+
+    for (int s = 0; s < kv_res_slots_; ++s) kv_res_meta_[(size_t)s].ref = 0;
+    // Pin every hit of this step before any miss may evict a slot.
+    for (size_t b = 0; b < slot_len; ++b) {
+        if (!want[b]) continue;
+        const void* host = zc_->pool->block_layer_ptr(zc_->pool->slot_phys_id(active_slot_, b), ql);
+        if (!host) continue;
+        const uint64_t host_u = (uint64_t)reinterpret_cast<uintptr_t>(host);
+        const int hit = find_hit((int)b);
+        if (hit >= 0 && kv_res_meta_[(size_t)hit].host == host_u) kv_res_meta_[(size_t)hit].ref = 1;
+    }
+    bool copied = false;
+    for (size_t b = 0; b < slot_len; ++b) {
+        if (!want[b]) continue;
+        const void* host = zc_->pool->block_layer_ptr(zc_->pool->slot_phys_id(active_slot_, b), ql);
+        if (!host) continue;
+        const uint64_t host_u = (uint64_t)reinterpret_cast<uintptr_t>(host);
+        int s = find_hit((int)b);
+        if (s >= 0 && kv_res_meta_[(size_t)s].host != host_u) s = -1;
+        if (s < 0) {
+            s = pick_victim();
+            kv_res_meta_[(size_t)s].ref = 1;
+            l0_.h2d(slot_ptr(s), host, kv_res_slot_bytes_);
+            kv_res_meta_[(size_t)s] = KvResCacheSlot{ql, (int)b, host_u, 1, 1};
+            copied = true;
+        } else {
+            kv_res_meta_[(size_t)s].ref = 1;
+        }
+        h_row[b] = (uint64_t)reinterpret_cast<uintptr_t>(slot_ptr(s));
+    }
+    if (copied) l0_.sync();
+    zc_->backend.rt.h2d(zc_->slot_tbl_dev(ql, active_slot_), h_row, row_bytes);
+    zc_->backend.rt.sync();
+    kv_stage_ql_ = ql;
+}
+
+
+void Qwen4Engine::kv_resident_sparse_copy(int ql, int M, const int* sel, const int* pos, int sel_n, int ratio) {
+    const size_t slot_len = zc_->pool->slot_num_blocks(active_slot_);
+    const int hkv = std::max(1, qsa_hkv_local_);
+    const int groups_per_block = (int)Q4KvBlockGeom::kIdxGroupsPerBlock;
+    std::vector<uint64_t> want_g(slot_len * 4, 0);
+    std::vector<int> tail_tok;
+    auto mark_group = [&](int tok) {
+        if (tok < 0) return;
+        const size_t b = (size_t)tok >> Q4KvBlockGeom::kBlockShift;
+        if (b >= slot_len) return;
+        const int32_t pid = zc_->pool->slot_phys_id(active_slot_, b);
+        if (!zc_->pool->is_host_block(pid)) return;
+        const int g = (int)(((size_t)tok & (Q4KvBlockGeom::kBlockTokens - 1)) / (size_t)std::max(1, ratio));
+        if (g < 0 || g >= groups_per_block) return;
+        q4_kv_stage_group_set(&want_g[b * 4], g);
+    };
+    auto mark_tail = [&](int p) {
+        if (p < 0) return;
+        const int tail_start = ((p + 1) >> 2) * 4;
+        const int tail_len = (p + 1) - tail_start;
+        for (int t = 0; t < tail_len; ++t) {
+            const int tok = tail_start + t;
+            const size_t b = (size_t)tok >> Q4KvBlockGeom::kBlockShift;
+            if (b >= slot_len) continue;
+            const int32_t pid = zc_->pool->slot_phys_id(active_slot_, b);
+            if (!zc_->pool->is_host_block(pid)) continue;
+            tail_tok.push_back(tok);
+        }
+    };
+    for (int m = 0; m < M; ++m) {
+        mark_tail(pos[m]);
+        const int* row = sel + (size_t)m * (size_t)sel_n;
+        for (int i = 0; i < sel_n; ++i) {
+            const int g = row[i];
+            if (g < 0) continue;
+            mark_group(g * ratio);
+        }
+    }
+
+    std::vector<int> want_blk;
+    want_blk.reserve(slot_len);
+    for (size_t b = 0; b < slot_len; ++b) {
+        if (want_g[b * 4] | want_g[b * 4 + 1] | want_g[b * 4 + 2] | want_g[b * 4 + 3]) want_blk.push_back((int)b);
+    }
+    for (int tok : tail_tok) {
+        const int b = tok >> Q4KvBlockGeom::kBlockShift;
+        if (std::find(want_blk.begin(), want_blk.end(), b) == want_blk.end()) want_blk.push_back(b);
+    }
+    if (want_blk.empty()) return;
+    if ((int)want_blk.size() > kv_res_slots_) {
+        if (!kv_stage_fallback_logged_) {
+            std::fprintf(stderr, "[KV-Stage] decode fallback: selection needs %d cold blocks, cache holds %d; attention reads Host RAM\n",
+                         (int)want_blk.size(), kv_res_slots_);
+            kv_stage_fallback_logged_ = true;
+        }
+        return;
+    }
+
+    const size_t row_bytes = (size_t)zc_->max_blocks * sizeof(uint64_t);
+    uint64_t* h_row = zc_->h_tbl + ((size_t)ql * (size_t)zc_->max_slots + (size_t)active_slot_) * (size_t)zc_->max_blocks;
+    zc_->pool->fill_slot_layer_ptrs(ql, active_slot_, h_row, zc_->max_blocks);
+    auto slot_ptr = [&](int s) -> uint8_t* {
+        return static_cast<uint8_t*>(d_kv_res_cache_) + (size_t)s * kv_res_slot_bytes_;
+    };
+    auto find_hit = [&](int blk) -> int {
+        for (int s = 0; s < kv_res_slots_; ++s) {
+            const KvResCacheSlot& e = kv_res_meta_[(size_t)s];
+            if (e.used && e.ql == ql && e.blk == blk) return s;
+        }
+        return -1;
+    };
+    auto pick_victim = [&]() -> int {
+        return q4_kv_clock_pick(kv_res_meta_.data(), kv_res_slots_, kv_res_hand_);
+    };
+    auto group_on = [](const uint64_t* mask, int g) -> bool {
+        return q4_kv_stage_group_on(mask, g);
+    };
+
+    for (int s = 0; s < kv_res_slots_; ++s) kv_res_meta_[(size_t)s].ref = 0;
+    for (int b : want_blk) {
+        const void* host = zc_->pool->block_layer_ptr(zc_->pool->slot_phys_id(active_slot_, b), ql);
+        if (!host) continue;
+        const uint64_t host_u = (uint64_t)reinterpret_cast<uintptr_t>(host);
+        const int hit = find_hit(b);
+        if (hit >= 0 && kv_res_meta_[(size_t)hit].host == host_u) kv_res_meta_[(size_t)hit].ref = 1;
+    }
+
+    struct Slice { int slot; int tok0; int ntok; };
+    std::vector<Slice> slices;
+    for (int b : want_blk) {
+        const void* host = zc_->pool->block_layer_ptr(zc_->pool->slot_phys_id(active_slot_, b), ql);
+        if (!host) continue;
+        const uint64_t host_u = (uint64_t)reinterpret_cast<uintptr_t>(host);
+        int s = find_hit(b);
+        if (s >= 0 && kv_res_meta_[(size_t)s].host != host_u) s = -1;
+        if (s < 0) {
+            s = pick_victim();
+            kv_res_meta_[(size_t)s] = KvResCacheSlot{ql, b, host_u, 1, 1, {}};
+        } else {
+            kv_res_meta_[(size_t)s].ref = 1;
+        }
+        h_row[b] = (uint64_t)reinterpret_cast<uintptr_t>(slot_ptr(s));
+        for (int g = 0; g < groups_per_block; ++g) {
+            if (!group_on(&want_g[(size_t)b * 4], g)) continue;
+            if (group_on(kv_res_meta_[(size_t)s].groups, g)) continue;
+            slices.push_back(Slice{s, (b << Q4KvBlockGeom::kBlockShift) + g * ratio, ratio});
+            q4_kv_stage_group_set(kv_res_meta_[(size_t)s].groups, g);
+        }
+    }
+    for (int tok : tail_tok) {
+        const int b = tok >> Q4KvBlockGeom::kBlockShift;
+        const int g = (tok & (int)(Q4KvBlockGeom::kBlockTokens - 1)) / std::max(1, ratio);
+        int s = find_hit(b);
+        if (s < 0) continue;
+        if (g >= 0 && g < groups_per_block && group_on(kv_res_meta_[(size_t)s].groups, g)) continue;
+        slices.push_back(Slice{s, tok, 1});
+    }
+
+    if (!slices.empty()) {
+        const size_t k_tok = (size_t)hkv * 256;
+        const size_t s_tok = (size_t)hkv * 4;
+        size_t need = 0;
+        for (const Slice& sl : slices) need += (size_t)sl.ntok * (2 * k_tok + 2 * s_tok);
+        const int nd = (int)slices.size();
+        if (need > kv_sparse_stage_bytes_ || nd > kv_sparse_desc_cap_ || !d_kv_sparse_stage_) {
+            kv_resident_release_sparse();
+            kv_sparse_stage_bytes_ = need;
+            h_kv_sparse_stage_ = l0_.alloc_host(need, 64);
+            d_kv_sparse_stage_ = l0_.alloc_device(need, 64);
+            kv_sparse_desc_cap_ = nd;
+            h_kv_sparse_dst_ = static_cast<uint64_t*>(l0_.alloc_host((size_t)nd * sizeof(uint64_t), 64));
+            h_kv_sparse_tok0_ = static_cast<int*>(l0_.alloc_host((size_t)nd * sizeof(int), 64));
+            h_kv_sparse_ntok_ = static_cast<int*>(l0_.alloc_host((size_t)nd * sizeof(int), 64));
+            h_kv_sparse_off_ = static_cast<int*>(l0_.alloc_host((size_t)nd * sizeof(int), 64));
+            d_kv_sparse_dst_ = static_cast<uint64_t*>(l0_.alloc_device((size_t)nd * sizeof(uint64_t), 64));
+            d_kv_sparse_tok0_ = static_cast<int*>(l0_.alloc_device((size_t)nd * sizeof(int), 64));
+            d_kv_sparse_ntok_ = static_cast<int*>(l0_.alloc_device((size_t)nd * sizeof(int), 64));
+            d_kv_sparse_off_ = static_cast<int*>(l0_.alloc_device((size_t)nd * sizeof(int), 64));
+        }
+        auto* stage = static_cast<uint8_t*>(h_kv_sparse_stage_);
+        size_t off = 0;
+        for (int i = 0; i < nd; ++i) {
+            const Slice& sl = slices[(size_t)i];
+            const int b = sl.tok0 >> Q4KvBlockGeom::kBlockShift;
+            const auto* host = static_cast<const uint8_t*>(
+                zc_->pool->block_layer_ptr(zc_->pool->slot_phys_id(active_slot_, b), ql));
+            const size_t local = (size_t)(sl.tok0 & (int)(Q4KvBlockGeom::kBlockTokens - 1));
+            const size_t kb = (size_t)sl.ntok * k_tok;
+            const size_t sb = (size_t)sl.ntok * s_tok;
+            q4_kv_stage_pack_slice(host, stage + off, hkv, (int)local, sl.ntok);
+            h_kv_sparse_dst_[i] = (uint64_t)reinterpret_cast<uintptr_t>(slot_ptr(sl.slot));
+            h_kv_sparse_tok0_[i] = sl.tok0 & (int)(Q4KvBlockGeom::kBlockTokens - 1);
+            h_kv_sparse_ntok_[i] = sl.ntok;
+            h_kv_sparse_off_[i] = (int)off;
+            off += 2 * kb + 2 * sb;
+        }
+        l0_.h2d(d_kv_sparse_stage_, h_kv_sparse_stage_, off);
+        l0_.h2d(d_kv_sparse_dst_, h_kv_sparse_dst_, (size_t)nd * sizeof(uint64_t));
+        l0_.h2d(d_kv_sparse_tok0_, h_kv_sparse_tok0_, (size_t)nd * sizeof(int));
+        l0_.h2d(d_kv_sparse_ntok_, h_kv_sparse_ntok_, (size_t)nd * sizeof(int));
+        l0_.h2d(d_kv_sparse_off_, h_kv_sparse_off_, (size_t)nd * sizeof(int));
+        l0_.launch(zc_->k_kv_scatter, (uint32_t)nd, 1, 1, 64, 1, 1,
+                   d_kv_sparse_stage_, d_kv_sparse_dst_, d_kv_sparse_tok0_, d_kv_sparse_ntok_, d_kv_sparse_off_,
+                   nd, hkv);
+    }
+
+    zc_->backend.rt.h2d(zc_->slot_tbl_dev(ql, active_slot_), h_row, row_bytes);
+    zc_->backend.rt.sync();
+    kv_stage_ql_ = ql;
+    if (!kv_sparse_logged_) {
+        std::fprintf(stderr, "[KV-Stage] decode sparse groups ON (copy selected 4-token slices into CLOCK slots)\n");
+        kv_sparse_logged_ = true;
+    }
+}
+
+
+void Qwen4Engine::kv_resident_release_gpu() {
+    auto drop_dev = [&](auto*& p, size_t bytes) {
+        if (p) { l0_.free_device(p, bytes); p = nullptr; }
+    };
+    auto drop_host = [&](auto*& p) {
+        if (p) { l0_.free_host(p); p = nullptr; }
+    };
+    drop_dev(d_kv_gpu_is_host_, (size_t)kv_gpu_qsa_ * (size_t)kv_gpu_blocks_ * sizeof(uint8_t));
+    drop_dev(d_kv_gpu_base_, (size_t)kv_gpu_qsa_ * (size_t)kv_gpu_blocks_ * sizeof(uint64_t));
+    drop_dev(d_kv_gpu_want_, (size_t)kv_gpu_blocks_ * 4 * sizeof(uint64_t));
+    drop_host(h_kv_gpu_is_host_);
+    drop_host(h_kv_gpu_base_);
+    drop_dev(d_kv_gpu_ql_, (size_t)kv_gpu_slots_ * sizeof(int));
+    drop_dev(d_kv_gpu_blk_, (size_t)kv_gpu_slots_ * sizeof(int));
+    drop_dev(d_kv_gpu_host_, (size_t)kv_gpu_slots_ * sizeof(uint64_t));
+    drop_dev(d_kv_gpu_ref_, (size_t)kv_gpu_slots_ * sizeof(uint8_t));
+    drop_dev(d_kv_gpu_used_, (size_t)kv_gpu_slots_ * sizeof(uint8_t));
+    drop_dev(d_kv_gpu_groups_, (size_t)kv_gpu_slots_ * 4 * sizeof(uint64_t));
+    drop_dev(d_kv_gpu_hand_, sizeof(int));
+    drop_dev(d_kv_gpu_status_, sizeof(int));
+    drop_dev(d_kv_gpu_miss_count_, sizeof(int));
+    drop_host(h_kv_gpu_status_);
+    drop_host(h_kv_gpu_miss_count_);
+    drop_dev(d_kv_gpu_miss_blk_, (size_t)kv_gpu_miss_cap_ * sizeof(int));
+    drop_dev(d_kv_gpu_miss_slot_, (size_t)kv_gpu_miss_cap_ * sizeof(int));
+    drop_dev(d_kv_gpu_miss_tok0_, (size_t)kv_gpu_miss_cap_ * sizeof(int));
+    drop_dev(d_kv_gpu_miss_ntok_, (size_t)kv_gpu_miss_cap_ * sizeof(int));
+    drop_dev(d_kv_gpu_map_, (size_t)kv_gpu_qsa_ * (size_t)kv_gpu_map_stride_ * sizeof(int));
+    drop_dev(d_kv_gpu_wanted_, (size_t)kv_gpu_blocks_ * sizeof(uint8_t));
+    drop_host(h_kv_gpu_miss_blk_);
+    drop_host(h_kv_gpu_miss_slot_);
+    drop_host(h_kv_gpu_miss_tok0_);
+    drop_host(h_kv_gpu_miss_ntok_);
+    kv_gpu_blocks_ = 0;
+    kv_gpu_slots_ = 0;
+    kv_gpu_map_stride_ = 0;
+    kv_gpu_qsa_ = 0;
+    kv_gpu_miss_cap_ = 0;
+}
+
+void Qwen4Engine::kv_resident_ensure_gpu() {
+    if (!zc_) return;
+    const int blocks = zc_->max_blocks;
+    const int slots = kv_res_slots_;
+    const int miss_cap = std::max(64, max_decode_batch_ * (cfg_.idx_sel_groups() + 4) + 8);
+    if (blocks <= 0 || slots <= 0) return;
+    const int qsa = zc_->geom.num_qsa_layers;
+    if (kv_gpu_blocks_ == blocks && kv_gpu_slots_ == slots && kv_gpu_miss_cap_ == miss_cap && d_kv_gpu_hand_ && d_kv_gpu_map_ && kv_gpu_qsa_ == qsa) return;
+    kv_resident_release_gpu();
+    kv_gpu_blocks_ = blocks;
+    kv_gpu_slots_ = slots;
+    kv_gpu_miss_cap_ = miss_cap;
+    kv_gpu_qsa_ = qsa;
+    kv_gpu_map_stride_ = blocks;
+    h_kv_gpu_is_host_ = static_cast<uint8_t*>(l0_.alloc_host((size_t)qsa * (size_t)blocks * sizeof(uint8_t), 64));
+    h_kv_gpu_base_ = static_cast<uint64_t*>(l0_.alloc_host((size_t)qsa * (size_t)blocks * sizeof(uint64_t), 64));
+    d_kv_gpu_is_host_ = static_cast<uint8_t*>(l0_.alloc_device((size_t)qsa * (size_t)blocks * sizeof(uint8_t), 64));
+    d_kv_gpu_base_ = static_cast<uint64_t*>(l0_.alloc_device((size_t)qsa * (size_t)blocks * sizeof(uint64_t), 64));
+    kv_gpu_meta_ready_.assign((size_t)qsa, 0);
+    d_kv_gpu_want_ = static_cast<uint64_t*>(l0_.alloc_device((size_t)blocks * 4 * sizeof(uint64_t), 64));
+    d_kv_gpu_ql_ = static_cast<int*>(l0_.alloc_device((size_t)slots * sizeof(int), 64));
+    d_kv_gpu_blk_ = static_cast<int*>(l0_.alloc_device((size_t)slots * sizeof(int), 64));
+    d_kv_gpu_host_ = static_cast<uint64_t*>(l0_.alloc_device((size_t)slots * sizeof(uint64_t), 64));
+    d_kv_gpu_ref_ = static_cast<uint8_t*>(l0_.alloc_device((size_t)slots * sizeof(uint8_t), 64));
+    d_kv_gpu_used_ = static_cast<uint8_t*>(l0_.alloc_device((size_t)slots * sizeof(uint8_t), 64));
+    d_kv_gpu_groups_ = static_cast<uint64_t*>(l0_.alloc_device((size_t)slots * 4 * sizeof(uint64_t), 64));
+    d_kv_gpu_hand_ = static_cast<int*>(l0_.alloc_device(sizeof(int), 64));
+    d_kv_gpu_status_ = static_cast<int*>(l0_.alloc_device(sizeof(int), 64));
+    d_kv_gpu_miss_count_ = static_cast<int*>(l0_.alloc_device(sizeof(int), 64));
+    h_kv_gpu_status_ = static_cast<int*>(l0_.alloc_host(sizeof(int), 64));
+    h_kv_gpu_miss_count_ = static_cast<int*>(l0_.alloc_host(sizeof(int), 64));
+    h_kv_gpu_miss_blk_ = static_cast<int*>(l0_.alloc_host((size_t)miss_cap * sizeof(int), 64));
+    h_kv_gpu_miss_slot_ = static_cast<int*>(l0_.alloc_host((size_t)miss_cap * sizeof(int), 64));
+    h_kv_gpu_miss_tok0_ = static_cast<int*>(l0_.alloc_host((size_t)miss_cap * sizeof(int), 64));
+    h_kv_gpu_miss_ntok_ = static_cast<int*>(l0_.alloc_host((size_t)miss_cap * sizeof(int), 64));
+    d_kv_gpu_miss_blk_ = static_cast<int*>(l0_.alloc_device((size_t)miss_cap * sizeof(int), 64));
+    d_kv_gpu_miss_slot_ = static_cast<int*>(l0_.alloc_device((size_t)miss_cap * sizeof(int), 64));
+    d_kv_gpu_miss_tok0_ = static_cast<int*>(l0_.alloc_device((size_t)miss_cap * sizeof(int), 64));
+    d_kv_gpu_miss_ntok_ = static_cast<int*>(l0_.alloc_device((size_t)miss_cap * sizeof(int), 64));
+    d_kv_gpu_map_ = static_cast<int*>(l0_.alloc_device((size_t)qsa * (size_t)blocks * sizeof(int), 64));
+    d_kv_gpu_wanted_ = static_cast<uint8_t*>(l0_.alloc_device((size_t)blocks * sizeof(uint8_t), 64));
+    l0_.memset_zero(d_kv_gpu_ql_, (size_t)slots * sizeof(int));
+    l0_.memset_zero(d_kv_gpu_blk_, (size_t)slots * sizeof(int));
+    l0_.memset_zero(d_kv_gpu_host_, (size_t)slots * sizeof(uint64_t));
+    l0_.memset_zero(d_kv_gpu_ref_, (size_t)slots * sizeof(uint8_t));
+    l0_.memset_zero(d_kv_gpu_used_, (size_t)slots * sizeof(uint8_t));
+    l0_.memset_zero(d_kv_gpu_groups_, (size_t)slots * 4 * sizeof(uint64_t));
+    {
+        std::vector<int> map_init((size_t)qsa * (size_t)blocks, -1);
+        l0_.h2d(d_kv_gpu_map_, map_init.data(), map_init.size() * sizeof(int));
+        l0_.sync();
+    }
+    const int zero = 0;
+    l0_.h2d(d_kv_gpu_hand_, &zero, sizeof(int));
+    l0_.sync();
+}
+
+bool Qwen4Engine::kv_resident_sparse_gpu(int ql, int M) {
+    const size_t slot_len = zc_->pool->slot_num_blocks(active_slot_);
+    const int n_blocks = (int)std::min(slot_len, (size_t)zc_->max_blocks);
+    const int sel_n = cfg_.idx_sel_groups();
+    const int ratio = cfg_.indexer_compress_ratio;
+    const int hkv = std::max(1, qsa_hkv_local_);
+    kv_resident_ensure_gpu();
+    if (!d_kv_gpu_hand_ || n_blocks <= 0) return false;
+
+    const size_t row_bytes = (size_t)zc_->max_blocks * sizeof(uint64_t);
+    uint64_t* h_row = zc_->h_tbl + ((size_t)ql * (size_t)zc_->max_slots + (size_t)active_slot_) * (size_t)zc_->max_blocks;
+    zc_->pool->fill_slot_layer_ptrs(ql, active_slot_, h_row, zc_->max_blocks);
+    if (ql < 0 || ql >= kv_gpu_qsa_) return false;
+    uint64_t* h_base = h_kv_gpu_base_ + (size_t)ql * (size_t)zc_->max_blocks;
+    uint8_t* h_host = h_kv_gpu_is_host_ + (size_t)ql * (size_t)zc_->max_blocks;
+    uint64_t* d_base = d_kv_gpu_base_ + (size_t)ql * (size_t)zc_->max_blocks;
+    uint8_t* d_host = d_kv_gpu_is_host_ + (size_t)ql * (size_t)zc_->max_blocks;
+    bool meta_same = ql < (int)kv_gpu_meta_ready_.size() && kv_gpu_meta_ready_[(size_t)ql];
+    for (int b = 0; b < zc_->max_blocks; ++b) {
+        uint8_t host = 0;
+        if (b < n_blocks) {
+            const int32_t pid = zc_->pool->slot_phys_id(active_slot_, (size_t)b);
+            host = zc_->pool->is_host_block(pid) ? 1 : 0;
+        }
+        if (h_base[b] != h_row[b] || h_host[b] != host) meta_same = false;
+        h_base[b] = h_row[b];
+        h_host[b] = host;
+    }
+    if (!meta_same) {
+        l0_.h2d(d_base, h_base, (size_t)zc_->max_blocks * sizeof(uint64_t));
+        l0_.h2d(d_host, h_host, (size_t)zc_->max_blocks * sizeof(uint8_t));
+        if (ql < (int)kv_gpu_meta_ready_.size()) kv_gpu_meta_ready_[(size_t)ql] = 1;
+    }
+
+    l0_.launch(zc_->k_kv_resolve, 1, 1, 1, 256, 1, 1,
+               d_idx_sel_, d_positions_, M, sel_n, ratio, n_blocks,
+               d_host, d_base, kv_res_slots_, ql,
+               d_kv_gpu_ql_, d_kv_gpu_blk_, d_kv_gpu_host_, d_kv_gpu_ref_, d_kv_gpu_used_, d_kv_gpu_groups_,
+               d_kv_gpu_hand_, zc_->slot_tbl_dev(ql, active_slot_),
+               (uint64_t)reinterpret_cast<uintptr_t>(d_kv_res_cache_), (uint64_t)kv_res_slot_bytes_,
+               d_kv_gpu_miss_blk_, d_kv_gpu_miss_slot_, d_kv_gpu_miss_tok0_, d_kv_gpu_miss_ntok_,
+               d_kv_gpu_miss_count_, d_kv_gpu_status_, d_kv_gpu_want_, kv_gpu_miss_cap_,
+               d_kv_gpu_map_, kv_gpu_map_stride_, d_kv_gpu_wanted_);
+    if (zc_->k_kv_gather) {
+        l0_.launch(zc_->k_kv_gather, 256, 1, 1, 64, 1, 1,
+                   d_base, d_kv_gpu_miss_blk_, d_kv_gpu_miss_slot_, d_kv_gpu_miss_tok0_, d_kv_gpu_miss_ntok_,
+                   d_kv_gpu_miss_count_, d_kv_gpu_status_,
+                   (uint64_t)reinterpret_cast<uintptr_t>(d_kv_res_cache_), (uint64_t)kv_res_slot_bytes_, hkv);
+        kv_stage_ql_ = ql;
+        if (!kv_sparse_logged_) {
+            std::fprintf(stderr, "[KV-Stage] decode sparse groups ON (GPU CLOCK resolve, selected 4-token slices)\n");
+            kv_sparse_logged_ = true;
+        }
+        return true;
+    }
+    l0_.d2h(h_kv_gpu_status_, d_kv_gpu_status_, sizeof(int));
+    l0_.d2h(h_kv_gpu_miss_count_, d_kv_gpu_miss_count_, sizeof(int));
+    l0_.d2h(h_kv_gpu_miss_blk_, d_kv_gpu_miss_blk_, (size_t)kv_gpu_miss_cap_ * sizeof(int));
+    l0_.d2h(h_kv_gpu_miss_slot_, d_kv_gpu_miss_slot_, (size_t)kv_gpu_miss_cap_ * sizeof(int));
+    l0_.d2h(h_kv_gpu_miss_tok0_, d_kv_gpu_miss_tok0_, (size_t)kv_gpu_miss_cap_ * sizeof(int));
+    l0_.d2h(h_kv_gpu_miss_ntok_, d_kv_gpu_miss_ntok_, (size_t)kv_gpu_miss_cap_ * sizeof(int));
+    l0_.sync();
+    const int status = *h_kv_gpu_status_;
+    const int nmiss = *h_kv_gpu_miss_count_;
+    if (status != 0 || nmiss < 0 || nmiss > kv_gpu_miss_cap_) {
+        zc_->backend.rt.h2d(zc_->slot_tbl_dev(ql, active_slot_), h_row, row_bytes);
+        zc_->backend.rt.sync();
+        if (!kv_stage_fallback_logged_) {
+            std::fprintf(stderr, "[KV-Stage] decode GPU resolve fallback: status %d misses %d; attention reads Host RAM\n",
+                         status, nmiss);
+            kv_stage_fallback_logged_ = true;
+        }
+        return true;
+    }
+    if (nmiss > 0) {
+        const size_t k_tok = (size_t)hkv * 256;
+        const size_t s_tok = (size_t)hkv * 4;
+        size_t need = 0;
+        for (int i = 0; i < nmiss; ++i) need += (size_t)h_kv_gpu_miss_ntok_[i] * (2 * k_tok + 2 * s_tok);
+        if (need > kv_sparse_stage_bytes_ || nmiss > kv_sparse_desc_cap_ || !d_kv_sparse_stage_) {
+            kv_resident_release_sparse();
+            const size_t cap_bytes = std::max(need, kv_sparse_stage_bytes_ * 2);
+            const int cap_desc = std::max(nmiss, kv_sparse_desc_cap_ * 2);
+            kv_sparse_stage_bytes_ = cap_bytes;
+            h_kv_sparse_stage_ = l0_.alloc_host(cap_bytes, 64);
+            d_kv_sparse_stage_ = l0_.alloc_device(cap_bytes, 64);
+            kv_sparse_desc_cap_ = cap_desc;
+            h_kv_sparse_dst_ = static_cast<uint64_t*>(l0_.alloc_host((size_t)cap_desc * sizeof(uint64_t), 64));
+            h_kv_sparse_tok0_ = static_cast<int*>(l0_.alloc_host((size_t)cap_desc * sizeof(int), 64));
+            h_kv_sparse_ntok_ = static_cast<int*>(l0_.alloc_host((size_t)cap_desc * sizeof(int), 64));
+            h_kv_sparse_off_ = static_cast<int*>(l0_.alloc_host((size_t)cap_desc * sizeof(int), 64));
+            d_kv_sparse_dst_ = static_cast<uint64_t*>(l0_.alloc_device((size_t)cap_desc * sizeof(uint64_t), 64));
+            d_kv_sparse_tok0_ = static_cast<int*>(l0_.alloc_device((size_t)cap_desc * sizeof(int), 64));
+            d_kv_sparse_ntok_ = static_cast<int*>(l0_.alloc_device((size_t)cap_desc * sizeof(int), 64));
+            d_kv_sparse_off_ = static_cast<int*>(l0_.alloc_device((size_t)cap_desc * sizeof(int), 64));
+        }
+        auto* stage = static_cast<uint8_t*>(h_kv_sparse_stage_);
+        size_t off = 0;
+        auto slot_ptr = [&](int s) -> uint8_t* {
+            return static_cast<uint8_t*>(d_kv_res_cache_) + (size_t)s * kv_res_slot_bytes_;
+        };
+        for (int i = 0; i < nmiss; ++i) {
+            const int b = h_kv_gpu_miss_blk_[i];
+            const int tok0 = h_kv_gpu_miss_tok0_[i];
+            const int ntok = h_kv_gpu_miss_ntok_[i];
+            const auto* host = static_cast<const uint8_t*>(
+                zc_->pool->block_layer_ptr(zc_->pool->slot_phys_id(active_slot_, (size_t)b), ql));
+            const size_t local_tok = (size_t)(tok0 & (int)(Q4KvBlockGeom::kBlockTokens - 1));
+            const size_t kb = (size_t)ntok * k_tok;
+            const size_t sb = (size_t)ntok * s_tok;
+            q4_kv_stage_pack_slice(host, stage + off, hkv, (int)local_tok, ntok);
+            h_kv_sparse_dst_[i] = (uint64_t)reinterpret_cast<uintptr_t>(slot_ptr(h_kv_gpu_miss_slot_[i]));
+            h_kv_sparse_tok0_[i] = (int)local_tok;
+            h_kv_sparse_ntok_[i] = ntok;
+            h_kv_sparse_off_[i] = (int)off;
+            off += 2 * kb + 2 * sb;
+        }
+        l0_.h2d(d_kv_sparse_stage_, h_kv_sparse_stage_, off);
+        l0_.h2d(d_kv_sparse_dst_, h_kv_sparse_dst_, (size_t)nmiss * sizeof(uint64_t));
+        l0_.h2d(d_kv_sparse_tok0_, h_kv_sparse_tok0_, (size_t)nmiss * sizeof(int));
+        l0_.h2d(d_kv_sparse_ntok_, h_kv_sparse_ntok_, (size_t)nmiss * sizeof(int));
+        l0_.h2d(d_kv_sparse_off_, h_kv_sparse_off_, (size_t)nmiss * sizeof(int));
+        l0_.launch(zc_->k_kv_scatter, (uint32_t)nmiss, 1, 1, 64, 1, 1,
+                   d_kv_sparse_stage_, d_kv_sparse_dst_, d_kv_sparse_tok0_, d_kv_sparse_ntok_, d_kv_sparse_off_,
+                   nmiss, hkv);
+    }
+    kv_stage_ql_ = ql;
+    if (!kv_sparse_logged_) {
+        std::fprintf(stderr, "[KV-Stage] decode sparse groups ON (GPU CLOCK resolve, selected 4-token slices)\n");
+        kv_sparse_logged_ = true;
+    }
+    return true;
 }
 
 bool Qwen4Engine::can_layer_major_prefill() const {
@@ -25013,6 +25787,18 @@ void Qwen4Engine::init_slot_pool(int max_slots) {
                     // Main QSA KV lives in Q4KvBlockPool (zero per-slot static allocation!).
                     if (k_sink_local) st.k_sink[l] = l0_.alloc_device(k_sink_local, 64);
                     if (v_sink_local) st.v_sink[l] = l0_.alloc_device(v_sink_local, 64);
+                    // --kv-resident scores the compact indexer from a contiguous VRAM pool, and
+                    // select_slot() swaps lw.idx_k_pool from this table. Slot 0 wraps the load-time
+                    // buffer; slots 1+ stayed null and the first concurrent prefill faulted.
+                    if (kv_host_stream_) {
+                        st.idx_k_pool[l] = l0_.alloc_device(kpool_bytes, 64);
+                        l0_.memset_zero(st.idx_k_pool[l], kpool_bytes);
+                        const size_t kpool_rms_bytes = kpool_max_groups * idx_pool_rms_bytes_per_group();
+                        if (kpool_rms_bytes) {
+                            st.idx_k_rms[l] = l0_.alloc_device(kpool_rms_bytes, 64);
+                            l0_.memset_zero(st.idx_k_rms[l], kpool_rms_bytes);
+                        }
+                    }
                 } else {
                     const uint64_t kv_before = l0_.alloc_device_bytes_.load(std::memory_order_relaxed);
                     st.k_cache[l]        = l0_.alloc_device(k_per_qsa_local, 64);
@@ -25127,6 +25913,9 @@ void Qwen4Engine::select_slot(int slot_id) {
     if (slot_id < 0 || slot_id >= (int)slots_.size())
         throw std::runtime_error("select_slot out of range");
     if (slot_id == active_slot_) return;
+    // Restore the outgoing slot table before active_slot_ changes, or the staged
+    // row is written back onto the slot that is about to run.
+    if (kv_host_stream_) kv_resident_restore_attn_tbl();
     invalidate_prefill_prefetch();
     // Save active slot's host token history
     slots_[active_slot_].token_history = std::move(token_history_);
@@ -26343,6 +27132,32 @@ void Qwen4Engine::forward_slots_batch(const int* slot_ids, const int* tok_ids, c
     certified_sparse_logits_active_ = false;
     if (M <= 0 || M > max_decode_batch_)
         throw std::runtime_error("forward_slots_batch M must be in 1.." + std::to_string(max_decode_batch_));
+    // Packed multi-slot INT8 under --kv-resident still scores the paged indexer plane, while prefill
+    // writes the compact VRAM pool. Multi-slot MTP verify is also fail-closed on that paged path.
+    // Run each slot span through the single-slot resident path, then restore the batched logit rows.
+    if (kv_host_stream_) {
+        const int V = cfg_.vocab_size;
+        std::vector<float> logits((size_t)M * (size_t)V);
+        std::vector<int> next((size_t)M, 0);
+        for (int m = 0; m < M;) {
+            int n = 1;
+            while (m + n < M && slot_ids[m + n] == slot_ids[m]) ++n;
+            if (slot_ids[m] < 0 || slot_ids[m] >= (int)slots_.size())
+                throw std::runtime_error("forward_slots_batch slot out of range");
+            select_slot(slot_ids[m]);
+            forward_batch(tok_ids + m, positions + m, n, next.data() + m, true, nullptr, verify, compute_topk);
+            l0_.d2h(logits.data() + (size_t)m * (size_t)V, d_logits_, (size_t)n * (size_t)V * sizeof(float));
+            m += n;
+        }
+        l0_.h2d(d_logits_, logits.data(), logits.size() * sizeof(float));
+        l0_.sync();
+        topk_ready_ = false;
+        imm_dirty_ = false;
+        if (out_next_tokens) {
+            for (int m = 0; m < M; ++m) out_next_tokens[m] = next[(size_t)m];
+        }
+        return;
+    }
     static const bool batch_stats = (std::getenv("XE_Q4_BATCH_STATS") != nullptr &&
                                      std::string(std::getenv("XE_Q4_BATCH_STATS")) == "1");
     if (batch_stats) {
